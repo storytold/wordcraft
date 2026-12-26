@@ -19,6 +19,8 @@ pub struct Resolved {
     pub synth_italic: bool,
     /// The requested family wasn't available.
     pub substituted: bool,
+    /// Core family whose requested candidate required substitution, if any.
+    pub substituted_core: Option<&'static str>,
 }
 
 /// Substitutes to try, in order, for a family that isn't installed. Open fonts that are
@@ -38,7 +40,37 @@ pub fn has_named_substitutes(family: &str) -> bool {
     substitutes_by_name(charset_base_family(family)).1
 }
 
+/// Whether the resolver uses its generic serif or monospace list for the family.
+pub fn uses_generic_serif_or_monospace_fallback(family: &str) -> bool {
+    let candidates = substitutes(charset_base_family(family));
+    candidates == SERIF || candidates == MONO
+}
+
 const SANS: &[&str] = &["Carlito", "Helvetica Neue", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Source Sans 3"];
+const SERIF: &[&str] = &["Caladea", "Times New Roman", "Liberation Serif", "Georgia", "Noto Serif", "DejaVu Serif", "Source Serif 4"];
+const MONO: &[&str] = &["Courier New", "Liberation Mono", "Cousine", "Menlo", "Consolas", "DejaVu Sans Mono", "JetBrains Mono"];
+
+/// Word's symbol fonts (Symbol, Wingdings…) are proprietary: their characters are drawn as their
+/// Unicode equivalents (`wordcraft_doc::symbol_fonts`) from these faces or any face that has them.
+/// A check box's ballot boxes take their face from this list too (`FontDb::fallback_for`, #7863).
+pub(crate) const SYMBOL: &[&str] = &["Apple Symbols", "Segoe UI Symbol", "DejaVu Sans", "Noto Sans Symbols", "Noto Sans Symbols 2", "Source Sans 3"];
+
+/// Serif faces known by name with no open clone of their own (lowercase): they take the generic
+/// serif list, but as fonts we know, not by a guess from the name ([`has_own_substitutes`]).
+const KNOWN_SERIFS: &[&str] = &[
+    "cambria",
+    "cambria math",
+    "georgia",
+    "garamond",
+    "constantia",
+    "baskerville old face",
+    "century",
+    "century schoolbook",
+    "bookman old style",
+    "sitka text",
+    "sitka",
+    "aptos serif",
+];
 
 /// [`substitutes`], and whether they were chosen for this family by name.
 fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
@@ -53,14 +85,10 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
             return substitutes_by_name(first);
         }
     }
-    const SERIF: &[&str] = &["Caladea", "Times New Roman", "Liberation Serif", "Georgia", "Noto Serif", "DejaVu Serif", "Source Serif 4"];
-    const MONO: &[&str] = &["Courier New", "Liberation Mono", "Menlo", "Consolas", "DejaVu Sans Mono", "JetBrains Mono"];
-    const ARIAL: &[&str] = &["Liberation Sans", "Helvetica", "Helvetica Neue", "Arimo", "Source Sans 3"];
-    const ARIAL_UNICODE: &[&str] = &["Arial", "Liberation Sans", "Helvetica", "Helvetica Neue", "Arimo", "Source Sans 3"];
-    const TIMES: &[&str] = &["Liberation Serif", "Times", "Tinos", "Source Serif 4"];
-    // Word's symbol fonts (Symbol, Wingdings…) are proprietary: their characters are drawn as their
-    // Unicode equivalents (`wordcraft_doc::symbol_fonts`) from these faces or any face that has them.
-    const SYMBOL: &[&str] = &["Apple Symbols", "Segoe UI Symbol", "DejaVu Sans", "Noto Sans Symbols", "Noto Sans Symbols 2", "Source Sans 3"];
+    const APTOS: &[&str] = &["Inter", "Carlito", "Helvetica Neue", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Source Sans 3"];
+    const ARIAL: &[&str] = &["Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
+    const ARIAL_UNICODE: &[&str] = &["Arial", "Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
+    const TIMES: &[&str] = &["Liberation Serif", "Tinos", "Times", "Source Serif 4"];
     // Persian / Arabic document fonts. Naskh (book) faces such as B Nazanin, B Lotus, B Zar and
     // Traditional Arabic, then the sans faces (B Yekan, B Titr, IRANSans) people use for
     // headings and screens. Open fonts with full Persian coverage first.
@@ -142,6 +170,9 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
         return (ARABIC_SANS, true);
     }
     match f.as_str() {
+        // Aptos (and "Aptos Display", "Aptos Narrow"…): Inter first; not a metric twin, so it is still reported missing.
+        "aptos" => (APTOS, true),
+        _ if f.starts_with("aptos ") && !f.contains("serif") && !f.contains("mono") => (APTOS, true),
         "palatino linotype" | "book antiqua" | "palatino" => (PALATINO, true),
         "arial" | "helvetica" | "arial nova" => (ARIAL, true),
         "arial unicode ms" => (ARIAL_UNICODE, true),
@@ -149,22 +180,92 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
         "courier new" | "courier" | "consolas" | "lucida console" | "cascadia code" | "cascadia mono" => (MONO, true),
         "symbol" | "wingdings" | "wingdings 2" | "wingdings 3" | "segoe ui symbol" | "webdings" => (SYMBOL, true),
         // Serif faces with no open clone of their own: the generic serif list, as for any font.
-        "cambria"
-        | "cambria math"
-        | "georgia"
-        | "garamond"
-        | "constantia"
-        | "baskerville old face"
-        | "century"
-        | "century schoolbook"
-        | "bookman old style"
-        | "sitka text"
-        | "sitka"
-        | "aptos serif" => (SERIF, false),
-        _ if f.contains("mono") || f.contains("code") => (MONO, false),
+        _ if KNOWN_SERIFS.contains(&f.as_str()) => (SERIF, false),
+        _ if is_mono_name(family) => (MONO, false),
         _ if f.contains("serif") && !f.contains("sans") => (SERIF, false),
         _ => (SANS, false),
     }
+}
+
+/// Whether `family` names a monospace/coding font by whole word (including CamelCase boundaries
+/// such as `DejaVuSansMono`, `SourceCodePro`, and `SFMono-Regular`) or case-insensitive run suffix
+/// (`dejavusansmono`, `DEJAVUSANSMONO`, `sourcecodepro`), so `Unicode`, `Monotype`, and `Barcode`
+/// do not match `code` or `mono` (#9542, #9694, #9740, #9843).
+fn is_mono_name(family: &str) -> bool {
+    const STYLE_SUFFIXES: [&str; 22] = [
+        "pro",
+        "regular",
+        "bold",
+        "italic",
+        "oblique",
+        "light",
+        "extralight",
+        "ultralight",
+        "semilight",
+        "medium",
+        "semibold",
+        "demibold",
+        "extrabold",
+        "black",
+        "thin",
+        "heavy",
+        "condensed",
+        "semicondensed",
+        "extracondensed",
+        "ultracondensed",
+        "pl",
+        "nl",
+    ];
+    const CODE_PREFIXES: [&str; 7] = ["fira", "source", "cascadia", "jetbrains", "maple", "lilex", "intelone"];
+
+    let bytes = family.as_bytes();
+    let is_token = |s: &[u8]| [b"mono".as_slice(), b"monospace", b"monospaced", b"code"].iter().any(|w| s.eq_ignore_ascii_case(w));
+    let is_joined_mono = |run: &[u8]| {
+        let lower = run.to_ascii_lowercase();
+        let mut stem = std::str::from_utf8(&lower).unwrap_or("");
+        // Shortest remaining stem = longest suffix, so `semibold` is stripped whole, not as `bold` (#9838).
+        while let Some(prefix) = STYLE_SUFFIXES.iter().filter_map(|sfx| stem.strip_suffix(sfx)).min_by_key(|p| p.len()).filter(|p| !p.is_empty()) {
+            stem = prefix;
+        }
+        if (stem.ends_with("mono") && !stem.ends_with("kimono")) || stem.ends_with("monospace") || stem.ends_with("monospaced") {
+            return true;
+        }
+        stem.strip_suffix("code").is_some_and(|prefix| CODE_PREFIXES.contains(&prefix))
+    };
+
+    let mut run_start = None;
+    let mut start = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if !b.is_ascii_alphanumeric() {
+            if let Some(s) = start.take()
+                && is_token(&bytes[s..i])
+            {
+                return true;
+            }
+            if let Some(rs) = run_start.take()
+                && is_joined_mono(&bytes[rs..i])
+            {
+                return true;
+            }
+            continue;
+        }
+        if run_start.is_none() {
+            run_start = Some(i);
+        }
+        if let Some(s) = start {
+            let prev = bytes[i - 1];
+            let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+            if b.is_ascii_uppercase() && (!prev.is_ascii_uppercase() || next_lower) {
+                if is_token(&bytes[s..i]) {
+                    return true;
+                }
+                start = Some(i);
+            }
+        } else {
+            start = Some(i);
+        }
+    }
+    start.is_some_and(|s| is_token(&bytes[s..])) || run_start.is_some_and(|rs| is_joined_mono(&bytes[rs..]))
 }
 
 /// Ascent and descent (em) of Word's symbol fonts, which aren't open fonts. Their characters are
@@ -207,11 +308,33 @@ pub fn charset_base_family(family: &str) -> &str {
         .map_or(family, str::trim_end)
 }
 
+/// Whether `family` (or the font its charset name stands for) has substitutes of its own: Times
+/// New Roman, Book Antiqua, Courier New, the symbol, Hebrew and Persian fonts, or a serif face we
+/// know (Georgia, Garamond…), rather than the generic list a font we don't know gets, also when
+/// its name only suggests one ("… Mono", "… Serif").
+pub fn has_own_substitutes(family: &str) -> bool {
+    let base = charset_base_family(family);
+    has_named_substitutes(base) || KNOWN_SERIFS.contains(&base.to_ascii_lowercase().as_str())
+}
+
+/// Whether `family` has substitutes of its own ([`has_own_substitutes`]) and one of them is
+/// installed, so [`resolve`] draws it in a face chosen for it rather than the generic fallback.
+pub fn has_installed_substitute(family: &str) -> bool {
+    has_installed_substitute_in(FontDb::global(), family)
+}
+
+/// [`has_installed_substitute`] against `db`.
+pub fn has_installed_substitute_in(db: &FontDb, family: &str) -> bool {
+    let base = charset_base_family(family);
+    has_own_substitutes(base) && substitute(db, base).is_some()
+}
+
 /// Fonts made to measure alike (the same advance widths and line height), so text drawn in one
 /// wraps and paginates as in the others: Carlito for Calibri, Caladea for Cambria, Liberation and
 /// Croscore fonts for Arial, Times New Roman and Courier New, the Palatino look-alikes for Palatino
-/// Linotype and Book Antiqua, and Arial and Helvetica (drawn to Helvetica's widths) for one
-/// another. The one list of them: a missing font is drawn in its first installed twin
+/// Linotype and Book Antiqua, Arial and Helvetica (drawn to Helvetica's widths) for one
+/// another, and TH Sarabun New and TH SarabunPSK (New is PSK revised, keeping its advance
+/// widths). The one list of them: a missing font is drawn in its first installed twin
 /// ([`substitute`]), and text drawn in a twin doesn't change the layout ([`metric_compatible`]).
 /// Not macOS Times or Courier: their advance widths differ from Times New Roman's and Courier
 /// New's.
@@ -222,6 +345,7 @@ const METRIC_TWINS: &[&[&str]] = &[
     &["Calibri", "Carlito"],
     &["Cambria", "Caladea"],
     &["Palatino Linotype", "Palatino", "Book Antiqua", "TeX Gyre Pagella", "P052", "URW Palladio L", "Palladio"],
+    &["TH Sarabun New", "TH SarabunPSK"],
 ];
 
 /// The fonts that measure like `family` ([`METRIC_TWINS`]), in the order they are tried, without
@@ -392,28 +516,29 @@ struct ListClass {
     named: bool,
 }
 
+/// Shared cache for pure string-based fallback-list classifications.
+fn list_class_cache() -> &'static Mutex<HashMap<(u64, usize), (String, ListClass)>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, usize), (String, ListClass)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// [`ListClass`] of the semicolon-separated `family`, memoised by its text.
 fn list_class(family: &str) -> ListClass {
     let key = family_list_key(family);
-    let generation = FontDb::global().generation();
     {
-        let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if c.generation != generation {
-            *c = FallbackListMemo { generation, ..Default::default() };
-        } else if let Some((cached, class)) = c.classes.get(&key)
+        let c = list_class_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached, class)) = c.get(&key)
             && cached == family
         {
             return *class;
         }
     }
     let class = ListClass { thai: classify_thai(family), named: classify_named(family) };
-    let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if c.generation == generation {
-        if c.classes.len() >= FAMILY_CACHE_MAX {
-            c.classes.clear();
-        }
-        c.classes.insert(key, (family.to_string(), class));
+    let mut c = list_class_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.len() >= FAMILY_CACHE_MAX {
+        c.clear();
     }
+    c.insert(key, (family.to_string(), class));
     class
 }
 
@@ -470,6 +595,15 @@ fn substitute(db: &FontDb, family: &str) -> Option<&'static str> {
         .or_else(|| installed.first().copied())
 }
 
+/// Core Word families covered by the conversion notice.
+pub const CORE_METRIC_FONTS: [&str; 5] = ["Times New Roman", "Arial", "Courier New", "Calibri", "Cambria"];
+
+/// The core family this name refers to.
+pub fn core_metric_font(family: &str) -> Option<&'static str> {
+    let family = charset_base_family(family.trim());
+    CORE_METRIC_FONTS.iter().copied().find(|word| word.eq_ignore_ascii_case(family))
+}
+
 fn style_name(bold: bool, italic: bool) -> &'static str {
     match (bold, italic) {
         (false, false) => "Regular",
@@ -490,7 +624,7 @@ const FAMILY_CACHE_MAX: usize = 4096;
 /// Family names longer than this (bytes) are resolved but never remembered as string keys.
 const FAMILY_KEY_MAX: usize = 256;
 /// Maximum number of direct `FontDb::has_family` catalog scans per uncached fallback list
-/// for candidate names not present in [`FontDb::families`].
+/// for candidate names not present in [`FontDb::family_set`].
 const MAX_DIRECT_CANDIDATE_PROBES: usize = 32;
 
 /// Memoised fallback-list resolutions and installed-family lookups for the current [`FontDb::generation`].
@@ -499,9 +633,8 @@ struct FallbackListMemo {
     generation: u64,
     families: std::collections::HashSet<String>,
     probed: HashMap<String, bool>,
-    lists: HashMap<(u64, usize), (String, (String, bool))>,
+    lists: HashMap<(u64, usize), (String, FamilyResolution)>,
     long_resolved: HashMap<(u64, usize, bool, bool), (String, Resolved)>,
-    classes: HashMap<(u64, usize), (String, ListClass)>,
 }
 
 /// Shared cache for fallback-list resolutions and candidate availability checks.
@@ -518,12 +651,26 @@ fn family_list_key(family: &str) -> (u64, usize) {
     (h.finish(), family.len())
 }
 
-/// Whether `cand` is an installed family in `db`, using the memoised family set and bounded
-/// direct catalog probes so long fallback lists do not rescan the font catalog for every candidate.
-fn candidate_has_family(db: &FontDb, cand: &str, direct_probes: &mut usize) -> bool {
+/// Whether `cand` is an installed family in `db`. For the global database (`local_families` is
+/// `None`) it uses the shared memoised family set and memoised, bounded direct catalog probes, so
+/// long fallback lists do not rescan the font catalog for every candidate. For a private database
+/// it checks `local_families`, `db`'s own cached family set, and loaded faces, then makes bounded
+/// direct probes that it does not memoise, and never touches the shared cache.
+fn candidate_has_family(db: &FontDb, local_families: Option<&std::collections::HashSet<String>>, cand: &str, direct_probes: &mut usize) -> bool {
     let cand = cand.trim();
     if cand.is_empty() || cand.len() > FAMILY_KEY_MAX {
         return false;
+    }
+    if let Some(local) = local_families {
+        let lower = cand.to_ascii_lowercase();
+        if local.contains(&lower) || db.is_loaded(cand) {
+            return true;
+        }
+        if *direct_probes == 0 {
+            return false;
+        }
+        *direct_probes -= 1;
+        return db.has_family(cand);
     }
     let generation = db.generation();
     let lower = cand.to_ascii_lowercase();
@@ -533,7 +680,7 @@ fn candidate_has_family(db: &FontDb, cand: &str, direct_probes: &mut usize) -> b
             *c = FallbackListMemo { generation, ..Default::default() };
         }
         if c.families.is_empty() {
-            c.families = db.families().into_iter().map(|f| f.to_ascii_lowercase()).collect();
+            c.families = db.family_set().as_ref().clone();
         }
         if c.families.contains(&lower) {
             return true;
@@ -557,8 +704,13 @@ fn candidate_has_family(db: &FontDb, cand: &str, direct_probes: &mut usize) -> b
     hit
 }
 
-/// Record a resolved `(family, substituted)` pair for a semicolon-separated fallback list.
-fn remember_list_resolution(generation: u64, key: (u64, usize), family: &str, result: (String, bool)) -> (String, bool) {
+type FamilyResolution = (String, bool, Option<&'static str>);
+
+/// Memoize the chosen family with the core candidate responsible for any substitution.
+fn remember_list_resolution(db: &FontDb, generation: u64, key: (u64, usize), family: &str, result: FamilyResolution) -> FamilyResolution {
+    if !db.is_global() {
+        return result;
+    }
     let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.generation == generation {
         if c.lists.len() >= FAMILY_CACHE_MAX {
@@ -569,22 +721,23 @@ fn remember_list_resolution(generation: u64, key: (u64, usize), family: &str, re
     result
 }
 
-/// Resolve a single family or semicolon-separated fallback list to `(family_name, substituted)`.
-fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
+/// Resolve a single family or a semicolon-separated fallback list.
+fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
     if !family.contains(';') {
         let base = if family.trim().eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(family) };
         return if db.has_family(family) {
-            (family.to_string(), false)
+            (family.to_string(), false, None)
         } else if base != family && db.has_family(base) {
-            (base.to_string(), false)
+            (base.to_string(), false, None)
         } else {
-            (substitute(db, base).unwrap_or(crate::FALLBACK_FAMILY).to_string(), true)
+            (substitute(db, base).unwrap_or(crate::FALLBACK_FAMILY).to_string(), true, core_metric_font(base))
         };
     }
 
+    let use_cache = db.is_global();
     let generation = db.generation();
     let list_key = family_list_key(family);
-    {
+    if use_cache {
         let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if c.generation != generation {
             *c = FallbackListMemo { generation, ..Default::default() };
@@ -595,9 +748,15 @@ fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
         }
     }
 
+    let local_families = (!use_cache).then(|| db.family_set());
+    let result = resolve_fallback_list(db, family, |candidate, probes| candidate_has_family(db, local_families.as_deref(), candidate, probes));
+    remember_list_resolution(db, generation, list_key, family, result)
+}
+
+fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &mut usize) -> bool) -> FamilyResolution {
     let candidates: Vec<&str> = family.split(';').map(str::trim).filter(|s| !s.is_empty() && s.len() <= FAMILY_KEY_MAX).collect();
     if candidates.is_empty() {
-        return remember_list_resolution(generation, list_key, family, (crate::FALLBACK_FAMILY.to_string(), true));
+        return (crate::FALLBACK_FAMILY.to_string(), true, None);
     }
 
     let mut direct_probes = MAX_DIRECT_CANDIDATE_PROBES;
@@ -605,11 +764,11 @@ fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
     // 1. First installed family in the list:
     for &cand in &candidates {
         let base = if cand.eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(cand) };
-        if candidate_has_family(db, cand, &mut direct_probes) {
-            return remember_list_resolution(generation, list_key, family, (cand.to_string(), false));
+        if has_family(cand, &mut direct_probes) {
+            return (cand.to_string(), false, None);
         }
-        if base != cand && candidate_has_family(db, base, &mut direct_probes) {
-            return remember_list_resolution(generation, list_key, family, (base.to_string(), false));
+        if base != cand && has_family(base, &mut direct_probes) {
+            return (base.to_string(), false, None);
         }
     }
 
@@ -620,11 +779,11 @@ fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
         if is_thai_family(base)
             && let Some(sub) = substitute(db, base)
         {
-            return remember_list_resolution(generation, list_key, family, (sub.to_string(), true));
+            return (sub.to_string(), true, core_metric_font(base));
         }
         let mut twin_probes = MAX_DIRECT_CANDIDATE_PROBES;
-        if let Some(twin) = metric_twins(base).find(|t| candidate_has_family(db, t, &mut twin_probes)) {
-            return remember_list_resolution(generation, list_key, family, (twin.to_string(), true));
+        if let Some(twin) = metric_twins(base).find(|t| has_family(t, &mut twin_probes)) {
+            return (twin.to_string(), true, core_metric_font(base));
         }
     }
 
@@ -635,7 +794,7 @@ fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
         if (named || is_thai_family(base) || subs != SANS)
             && let Some(sub) = substitute(db, base)
         {
-            return remember_list_resolution(generation, list_key, family, (sub.to_string(), true));
+            return (sub.to_string(), true, core_metric_font(base));
         }
     }
 
@@ -643,11 +802,21 @@ fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
     if let Some(&first) = candidates.first() {
         let base = if first.eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(first) };
         if let Some(sub) = substitute(db, base) {
-            return remember_list_resolution(generation, list_key, family, (sub.to_string(), true));
+            return (sub.to_string(), true, core_metric_font(base));
         }
     }
 
-    remember_list_resolution(generation, list_key, family, (crate::FALLBACK_FAMILY.to_string(), true))
+    let core = candidates.first().and_then(|candidate| core_metric_font(candidate));
+    (crate::FALLBACK_FAMILY.to_string(), true, core)
+}
+
+/// Resolve `family` with bold/italic against `db`. Uses the global memoisation cache when
+/// `db` is [`FontDb::global`].
+pub fn resolve_in(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolved {
+    if db.is_global() {
+        return resolve(family, bold, italic);
+    }
+    resolve_with_db(db, family, bold, italic)
 }
 
 /// Resolve `family` with bold/italic to a face (memoised until user fonts are added or removed,
@@ -681,9 +850,7 @@ pub fn resolve(family: &str, bold: bool, italic: bool) -> Resolved {
             return *r;
         }
     }
-    let (fam, substituted) = resolve_family(db, family);
-    let face = db.face(&fam, style_name(bold, italic));
-    let r = Resolved { synth_bold: bold && face.weight < 600.0, synth_italic: italic && !face.italic, substituted, face: FaceRef::of(&face) };
+    let r = resolve_with_db(db, family, bold, italic);
     if cacheable {
         let mut c = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if c.0 == generation {
@@ -704,6 +871,18 @@ pub fn resolve(family: &str, bold: bool, italic: bool) -> Resolved {
     r
 }
 
+pub(crate) fn resolve_with_db(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolved {
+    let (fam, substituted, substituted_core) = resolve_family(db, family);
+    let face = db.face(&fam, style_name(bold, italic));
+    Resolved {
+        synth_bold: bold && face.weight < 600.0,
+        synth_italic: italic && !face.italic,
+        substituted,
+        substituted_core,
+        face: FaceRef::of(&face),
+    }
+}
+
 /// A line's (ascent, descent) from hhea values, both positive: the line gap goes above the ascent.
 fn hhea_line(ascender: i16, descender: i16, line_gap: i16) -> (f64, f64) {
     (f64::from(ascender) + f64::from(line_gap.max(0)), f64::from(descender).abs())
@@ -715,20 +894,33 @@ fn hhea_line(ascender: i16, descender: i16, line_gap: i16) -> (f64, f64) {
 /// spacing, 11 and 20 pt): Times lines lie exactly as far apart as Times New Roman's (hhea 1825 /
 /// -443, gap 87 per 2048), Courier's as Courier New's (1705 / -615, no gap). On Windows, Word
 /// draws a "Times" document in Times New Roman anyway.
-fn borrowed_line(family: &str, upem: f64) -> Option<(f64, f64)> {
-    let (a, d) = match family.trim().to_ascii_lowercase().as_str() {
-        "times" => hhea_line(1825, -443, 87),
-        "courier" => hhea_line(1705, -615, 0),
+///
+/// Apple's Helvetica (hhea 1577 / -471 per 2048, no gap, one em) borrows no Windows font's line:
+/// Word for Mac makes it 1.2 em, its own ascent and descent with a gap of 0.2 em above the ascent.
+/// Measured in Word for Mac's PDFs of public documents (the neurotic_docx_bench fixtures, #9320):
+/// lines 1.2 em apart at 9, 10, 11 and 12 pt, and a first line's baseline 0.97 em below the top
+/// margin at 9, 12 and 14 pt.
+///
+/// These are rules for Apple's faces, told by `own`, the face's own line: its ascent and descent
+/// must each be Apple's (to 0.005 em). A different face under one of these names (a document can
+/// embed one) keeps its own line, even one that is also one em tall.
+fn borrowed_line(family: &str, own: (f64, f64), upem: f64) -> Option<(f64, f64)> {
+    // Apple's own (ascent, descent) and the line Word gives it, both per 2048 units to the em.
+    let (apple, (a, d)) = match family.trim().to_ascii_lowercase().as_str() {
+        "times" => ((1536.0, 512.0), hhea_line(1825, -443, 87)),
+        "courier" => ((1536.0, 512.0), hhea_line(1705, -615, 0)),
+        "helvetica" => ((1577.0, 471.0), (1577.0 + 0.2 * 2048.0, 471.0)),
         _ => return None,
     };
-    Some((a * upem / 2048.0, d * upem / 2048.0))
+    let near = |own: f64, apple: f64| (own / upem - apple / 2048.0).abs() < 0.005;
+    (near(own.0, apple.0) && near(own.1, apple.1)).then_some((a * upem / 2048.0, d * upem / 2048.0))
 }
 
 /// Line metrics for a face in font units: (ascent, descent), both positive, the way word
 /// processors measure single line spacing: the hhea values with the line gap above the ascent
 /// (Word puts the first baseline that far below the line top), falling back to OS/2
-/// usWinAscent/usWinDescent; Times and Courier borrow their Windows counterparts' (see
-/// [`borrowed_line`]).
+/// usWinAscent/usWinDescent; Apple's Times and Courier borrow their Windows counterparts', and
+/// Apple's Helvetica takes 1.2 em (see [`borrowed_line`]).
 pub fn line_metrics(face: &crate::FontFace) -> (f64, f64) {
     static CACHE: OnceLock<Mutex<HashMap<u32, (f64, f64)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -736,9 +928,7 @@ pub fn line_metrics(face: &crate::FontFace) -> (f64, f64) {
         return *v;
     }
     let mut v = (face.ascent.max(1.0), face.descent.abs());
-    if let Some(m) = borrowed_line(&face.family, face.upem) {
-        v = m;
-    } else if let Some(f) = face.skrifa() {
+    if let Some(f) = face.skrifa() {
         // hhea ascender + descender + line gap (Word on macOS), the gap above the ascent; OS/2
         // win metrics only when the hhea values are missing, and never more than twice the em.
         let hhea = f.hhea().ok().map(|h| hhea_line(h.ascender().to_i16(), h.descender().to_i16(), h.line_gap().to_i16()));
@@ -750,6 +940,7 @@ pub fn line_metrics(face: &crate::FontFace) -> (f64, f64) {
             v = m;
         }
     }
+    v = borrowed_line(&face.family, v, face.upem).unwrap_or(v);
     cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(face.id(), v);
     v
 }
@@ -772,12 +963,39 @@ mod tests {
     #[test]
     fn times_and_courier_take_their_windows_counterparts_line() {
         // Apple's Times has 2048 units to the em, Times New Roman's line is 1.15 em.
-        assert_eq!(borrowed_line("Times", 2048.0), Some((1912.0, 443.0)));
-        assert_eq!(borrowed_line(" times ", 1000.0), Some((1912.0 / 2.048, 443.0 / 2.048)));
-        assert_eq!(borrowed_line("Courier", 2048.0), Some((1705.0, 615.0)));
-        // Only those two: the Windows fonts themselves, and other Mac fonts, keep their own.
-        for family in ["Times New Roman", "Courier New", "Helvetica", "Hoefler Text", "Palatino", ""] {
-            assert_eq!(borrowed_line(family, 2048.0), None, "{family}");
+        let apple = (1536.0, 512.0);
+        assert_eq!(borrowed_line("Times", apple, 2048.0), Some((1912.0, 443.0)));
+        assert_eq!(borrowed_line(" times ", (750.0, 250.0), 1000.0), Some((1912.0 / 2.048, 443.0 / 2.048)));
+        assert_eq!(borrowed_line("Courier", apple, 2048.0), Some((1705.0, 615.0)));
+        // Helvetica's line is taller than its one em, the extra above the ascent.
+        let (a, d) = borrowed_line("Helvetica", (1577.0, 471.0), 2048.0).unwrap();
+        assert!(a + d > 2048.0 && d == 471.0);
+        // Only those: the Windows fonts themselves, and other Mac fonts, keep their own.
+        for family in ["Times New Roman", "Courier New", "Arial", "Helvetica Neue", "Hoefler Text", "Palatino", ""] {
+            for own in [apple, (1577.0, 471.0)] {
+                assert_eq!(borrowed_line(family, own, 2048.0), None, "{family}");
+            }
+        }
+        // Another face under one of the three names, one em tall but split unlike Apple's.
+        assert_eq!(borrowed_line("Helvetica", apple, 2048.0), None);
+        for family in ["Times", "Courier"] {
+            assert_eq!(borrowed_line(family, (1577.0, 471.0), 2048.0), None, "{family}");
+        }
+    }
+
+    #[test]
+    fn another_face_under_an_apple_family_name_keeps_its_own_line() {
+        // A document can embed any face as "Times", "Courier" or "Helvetica".
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        for name in ["Times", "Courier", "Helvetica"] {
+            let db = FontDb::with_font_dirs(Vec::new());
+            db.set_system_fallback(false);
+            db.remove_document_fonts(&[name]);
+            assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), name.to_owned())]), 1);
+            let embedded = resolve_with_db(&db, name, false, false).face;
+            assert_eq!(embedded.family, name);
+            let own = resolve("Source Sans 3", false, false).face;
+            assert_eq!(line_metrics(&embedded), line_metrics(&own), "{name}");
         }
     }
 
@@ -798,6 +1016,8 @@ mod tests {
         assert!(metric_compatible(" arial ", "Liberation Sans"));
         assert!(metric_compatible("Arial CE", "Helvetica"));
         assert!(metric_compatible("Book Antiqua", "TeX Gyre Pagella"));
+        assert!(metric_compatible("TH SarabunPSK", "TH Sarabun New") && metric_compatible("TH Sarabun New", "TH SarabunPSK"));
+        assert!(!metric_compatible("TH SarabunPSK", "Noto Sans Thai"));
         assert!(!metric_compatible("Calibri", "Helvetica Neue"));
         assert!(!metric_compatible("Open Sans", "Carlito"));
         assert!(!metric_compatible("Times New Roman", "Times"));
@@ -813,6 +1033,17 @@ mod tests {
             if r.substituted && metric_twins(family).any(|t| db.has_family(t)) {
                 assert!(metric_compatible(family, &r.face.family), "{family} → {}", r.face.family);
             }
+        }
+    }
+
+    #[test]
+    fn a_missing_aptos_is_drawn_in_inter_but_still_reported() {
+        for name in ["Aptos", "Aptos Display", "Aptos Narrow"] {
+            assert_eq!(substitutes(name).first(), Some(&"Inter"), "{name}");
+            assert!(!metric_compatible(name, "Inter"), "{name}");
+        }
+        for name in ["Aptos Serif", "Aptos Mono"] {
+            assert_ne!(substitutes(name).first(), Some(&"Inter"), "{name}");
         }
     }
 
@@ -846,6 +1077,42 @@ mod tests {
         assert_eq!(charset_base_family("Cyr"), "Cyr");
         assert_eq!(charset_base_family("Calibri"), "Calibri");
         assert_eq!(substitutes(charset_base_family("Times New Roman Cyr")), substitutes("Times New Roman"));
+    }
+
+    /// #2702 review: an alternate counts as drawable only when one of its own substitutes is
+    /// installed; a font without a list of its own never does.
+    #[test]
+    fn installed_substitutes_are_the_fonts_own_and_installed() {
+        let db = FontDb::global();
+        for f in ["Times New Roman", "Wingdings", "Courier New", "Book Antiqua"] {
+            let any = substitutes(f).iter().any(|s| db.has_family(s));
+            assert_eq!(has_installed_substitute(f), any, "{f}");
+        }
+        for f in ["No Such Brand Font", ""] {
+            assert!(!has_installed_substitute(f), "{f}");
+        }
+    }
+
+    #[test]
+    fn fonts_known_by_name_have_their_own_substitutes() {
+        for f in [
+            "Times New Roman",
+            "times",
+            "Times New Roman Cyr",
+            "Book Antiqua",
+            "Palatino Linotype",
+            "Courier New",
+            "Arial",
+            "Georgia",
+            "Wingdings",
+            "David",
+        ] {
+            assert!(has_own_substitutes(f), "{f}");
+        }
+        // A name that only suggests a list ("… Mono", "… Serif") isn't a font we know.
+        for f in ["No Such Brand Font", "NewCenturySchlbk", "", "Brand Serif", "Foo Mono", "Source Code Pro"] {
+            assert!(!has_own_substitutes(f), "{f}");
+        }
     }
 
     #[test]
@@ -1034,6 +1301,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn installed_helvetica_is_a_metric_twin_for_the_arial_notice() {
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        db.remove_document_fonts(&["Arial", "Helvetica", "Liberation Sans", "Arimo"]);
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Helvetica".to_owned())]), 1);
+        let face = resolve_with_db(&db, "Arial", false, false).face;
+        assert_eq!(face.family, "Helvetica");
+        let core = core_metric_font(" Arial CE ").unwrap();
+        assert_eq!(core, "Arial");
+        assert!(metric_compatible(core, &face.family));
+        assert!(metric_compatible(core, "Liberation Sans"));
+        assert!(!metric_compatible(core, "Source Sans 3"));
+        assert_eq!(core_metric_font("Helvetica"), None);
+
+        let original = FontDb::with_font_dirs(Vec::new());
+        original.set_system_fallback(false);
+        assert_eq!(original.add_document_fonts(vec![(SANS.to_vec(), "Times New Roman".to_owned())]), 1);
+        let requested = core_metric_font("Times New Roman").unwrap();
+        let resolved = resolve_with_db(&original, requested, false, false);
+        assert_eq!(resolved.face.family, requested);
+        assert!(metric_compatible(requested, &resolved.face.family));
+    }
+
+    #[test]
+    fn list_resolution_records_the_core_candidate_that_really_needed_substitution() {
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        db.remove_document_fonts(&["Arial", "Liberation Sans", "Helvetica", "Arimo", "Cambria", "Caladea"]);
+
+        let choose = |name| resolve_fallback_list(&db, name, |candidate, _| db.has_family(candidate));
+        let (exact_alternative, substituted, core) = choose("Arial;Source Sans 3");
+        assert!(!substituted);
+        assert_eq!(core, None);
+        let (non_metric, substituted, core) = choose("Arial;WordCraft Nonexistent");
+        assert!(substituted && !metric_compatible("Arial", &non_metric));
+        assert_eq!(core, Some("Arial"));
+        assert_eq!(non_metric, exact_alternative, "the same face is an exact alternative or a substitute");
+
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Caladea".to_owned())]), 1);
+        let (twin, substituted, core) = choose("Arial;Cambria");
+        assert!(substituted);
+        assert_eq!(core, Some("Cambria"), "a later metric twin wins over an earlier nonmetric fallback");
+        assert!(metric_compatible("Cambria", &twin));
+
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Arial".to_owned())]), 1);
+        assert_eq!(choose("Arial;Source Sans 3"), ("Arial".into(), false, None));
+    }
+
     /// Semicolon-separated fallback lists resolve to the first installed family, or to a
     /// candidate's substitute when no listed family is installed.
     #[test]
@@ -1140,7 +1458,155 @@ mod tests {
         // Both are memoised by list text: a second ask answers without rescanning, and a list
         // whose text differs only after the key's hash is not mistaken for the cached one.
         assert!(is_thai_family(&thai_list) && !is_thai_family(&named_list));
-        let cached = fallback_list_cache().lock().unwrap_or_else(|e| e.into_inner()).classes.len();
+        let cached = list_class_cache().lock().unwrap_or_else(|e| e.into_inner()).len();
         assert!(cached >= 2, "{cached} lists classified");
+    }
+
+    /// #9542, #9694, #9740: whole-word `mono`/`code` names take the monospace fallback regardless of
+    /// letter case, while sans and script fonts containing `unicode`, `monotype`, or `barcode` keep
+    /// the generic sans fallback.
+    #[test]
+    fn mono_and_code_fallback_matches_whole_words_not_unicode_monotype_or_barcode() {
+        for mono in [
+            "Fira Code",
+            "Source Code Pro",
+            "JetBrains Mono",
+            "Noto Sans Mono",
+            "Monospace",
+            "DejaVuSansMono",
+            "dejavusansmono",
+            "DEJAVUSANSMONO",
+            "SourceCodePro",
+            "sourcecodepro",
+            "SOURCECODEPRO",
+            "SFMono-Regular",
+            "sfmono-regular",
+            "SFMONO-REGULAR",
+            "UbuntuMono",
+            "ubuntumono",
+            "UBUNTUMONO",
+            "firacode",
+            "FIRACODE",
+        ] {
+            assert!(uses_generic_serif_or_monospace_fallback(mono), "{mono} should use MONO");
+        }
+        for sans in [
+            "Lucida Sans Unicode",
+            "lucida sans unicode",
+            "LUCIDA SANS UNICODE",
+            "Monotype Corsiva",
+            "monotype corsiva",
+            "MONOTYPE CORSIVA",
+            "Free 3 of 9 Barcode",
+            "free 3 of 9 barcode",
+            "FREE 3 OF 9 BARCODE",
+        ] {
+            assert!(!uses_generic_serif_or_monospace_fallback(sans), "{sans} should not use MONO");
+        }
+    }
+
+    /// #9838: a joined name ending in `semibold`, `demibold` or `extrabold` loses the whole weight,
+    /// not just its trailing `bold`, so the stem still ends in `mono` or `code`.
+    #[test]
+    fn joined_mono_names_with_compound_bold_weights_use_mono() {
+        for mono in ["jetbrainsmonosemibold", "ubuntumonodemibold", "JETBRAINSMONOEXTRABOLD", "sourcecodeprosemibold"] {
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+    }
+
+    /// #9843: joined compound-light styles leave the same monospace stem as plain light.
+    #[test]
+    fn joined_mono_names_with_compound_light_weights_use_mono() {
+        for mono in ["jetbrainsmonoextralight", "robotomonoultralight", "UBUNTUMONOSEMILIGHT", "sourcecodeproextralightitalic"] {
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+        for sans in
+            ["lucidasansunicodeextralight", "monotypecorsivaultralight", "free3of9barcodesemilight", "kimonosemilight", "paperclipcodeultralight"]
+        {
+            assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
+        }
+    }
+
+    /// A private `FontDb` still resolves an installed family after more than
+    /// `MAX_DIRECT_CANDIDATE_PROBES` absent candidates in a fallback list.
+    #[test]
+    fn private_db_resolves_installed_family_past_probe_budget() {
+        let db = FontDb::test_fonts();
+        let mut candidates: Vec<String> = (0..MAX_DIRECT_CANDIDATE_PROBES + 8).map(|i| format!("MissingPrivateCandidate{i}")).collect();
+        candidates.push("Source Serif 4".to_string());
+        let list = candidates.join(";");
+
+        let r = resolve_in(&db, &list, false, false);
+        assert!(!r.substituted);
+        assert_eq!(r.face.family, "Source Serif 4");
+    }
+
+    /// #11435: a cataloged (not loaded) font named in a fallback list by a name `has_family`
+    /// accepts but [`FontDb::families`] leaves out (its PostScript name) still resolves after more
+    /// than `MAX_DIRECT_CANDIDATE_PROBES` absent candidates.
+    #[test]
+    fn private_db_resolves_installed_alias_past_probe_budget() {
+        let dir = std::env::temp_dir().join(format!("dc-word-alias-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let family = "Sysfont Alias";
+        // The PostScript name, renamed too (same length) so it doesn't name the bundled Source Sans 3.
+        let alias = "SysfontAliasRegular";
+        let mut data = crate::fontdb::tests::sysfonts::renamed_to("SourceSans3-Regular.ttf", family);
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        for (from, to) in [(b"SourceSans3-Regular".to_vec(), alias.as_bytes().to_vec()), (utf16("SourceSans3-Regular"), utf16(alias))] {
+            while let Some(at) = data.windows(from.len()).position(|w| w == from) {
+                data[at..at + to.len()].copy_from_slice(&to);
+            }
+        }
+        std::fs::write(dir.join("Alias-Regular.ttf"), data).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir]);
+        let alias = alias.to_string();
+        assert!(db.has_family(&alias) && !db.is_loaded(&alias), "the full name is installed, not loaded");
+        assert!(!db.families().iter().any(|f| f.eq_ignore_ascii_case(&alias)), "the full name is not a family name");
+
+        let mut candidates: Vec<String> = (0..MAX_DIRECT_CANDIDATE_PROBES + 8).map(|i| format!("MissingAliasCandidate{i}")).collect();
+        candidates.push(alias);
+        let r = resolve_in(&db, &candidates.join(";"), false, false);
+        assert!(!r.substituted);
+        assert_eq!(r.face.family, family);
+    }
+
+    /// #9843: `heavy`, the condensed widths and the Powerline/no-ligature `pl`/`nl` variants leave the
+    /// same monospace stem; names that merely end in such a suffix stay sans.
+    #[test]
+    fn joined_mono_names_with_heavy_condensed_and_pl_nl_suffixes_use_mono() {
+        for mono in [
+            "ubuntumonoheavy",
+            "jetbrainsmonoheavyitalic",
+            "robotomonocondensed",
+            "robotomonosemicondensed",
+            "robotomonoextracondensed",
+            "robotomonoultracondensed",
+            "cascadiacodepl",
+            "cascadiamonopl",
+            "CASCADIACODEPL",
+            "jetbrainsmononl",
+            "jetbrainsmononlbold",
+            "JetBrainsMonoNL",
+            "JetBrainsMonoNLBold",
+        ] {
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+        for sans in [
+            "Kimono",
+            "kimonoheavy",
+            "Unicode",
+            "Monotype",
+            "monotypecondensed",
+            "Barcode",
+            "barcodepl",
+            "Arial Condensed",
+            "Gill Sans Heavy",
+            "helveticaneuecondensed",
+            "paperclipcodenl",
+        ] {
+            assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
+        }
     }
 }

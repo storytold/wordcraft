@@ -22,12 +22,12 @@ pub use filter::{FilterOp, FilterRule, SortKey, select_records};
 use filter::{apply_filter, filter_result, parse_rules, parse_sort, rules_json, sort_json};
 pub use labels::{ENVELOPE_SIZES, LABEL_PRODUCTS, LabelProduct};
 use labels::{envelopes, labels};
-use merge::{address_map, finish, go_to, merge_fields, step};
+use merge::{address_map, field_column, finish, go_to, merge_fields, step};
 pub use merge::{merge_range, refresh};
 #[cfg(test)]
 use merge::{mergefield_name, placeholder};
 use recipients::recipients;
-pub use recipients::{RECIPIENT_EXTENSIONS, is_spreadsheet_name, parse_csv};
+pub use recipients::{CsvLimits, MAX_CELLS, MAX_FIELDS, MAX_TEXT_BYTES, RECIPIENT_EXTENSIONS, RECIPIENT_LIMITS, is_spreadsheet_name, parse_csv};
 
 /// The mail-merge data source and preview state (lives in the session, not the document).
 #[derive(Clone, Debug, Default)]
@@ -110,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             apply_filter(s);
             filter_result(s)
         })
-        .params(r#"{"rules"?: [{"field": string, "op": "equal|notEqual|less|greater|lessOrEqual|greaterOrEqual|blank|notBlank|contains|notContains", "value"?: string, "join"?: "and|or" (with the rule before; And binds tighter)}], "sort"?: [{"field": string, "descending"?: bool}]} (replaces the filter; `sort` too when given; {} clears both). Preview, Finish & Merge and labels use only the matching records, in sort order"#)
+        .params(r#"{"rules"?: [{"field": string, "op": "equal|notEqual|less|greater|lessOrEqual|greaterOrEqual|blank|notBlank|contains|notContains", "value"?: string, "join"?: "and|or" (with the rule before; And binds tighter)}], "sort"?: [{"field": string, "descending"?: bool}]} (replaces the filter; `sort` too when given; `sort` also accepts a field name, one key object or null; array entries may also be field names; {} clears both). Preview, Finish & Merge and labels use only the matching records, in sort order"#)
         .when(has_list)
         .pure(),
         CommandSpec::new("mailings.sortRecipients", "Sort Recipients", "Mailings › Start Mail Merge › Edit Recipient List", |s, v| {
@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             apply_filter(s);
             filter_result(s)
         })
-        .params(r#"{"sort"?: [{"field": string, "descending"?: bool}]} | {"field": string, "descending"?: bool} (no params: the list's own order)"#)
+        .params(r#"{"sort"?: [{"field": string, "descending"?: bool}]} | {"field": string, "descending"?: bool} (`sort` also accepts a field name, one key object or null; array entries may also be field names; no params: the list's own order)"#)
         .when(has_list)
         .pure(),
         CommandSpec::new("mailings.insertField", "Insert Merge Field", "Mailings › Write & Insert Fields", |s, v| {
@@ -134,7 +134,11 @@ pub fn specs() -> Vec<CommandSpec> {
             insert_field(s, "GREETINGLINE", "«GreetingLine»")
         }),
         CommandSpec::new("mailings.rules", "Rules", "Mailings › Write & Insert Fields", |s, v| {
-            let rule = p::str(v, "rule").unwrap_or("NEXT").to_ascii_uppercase();
+            let rule = match v.get("rule") {
+                None => "NEXT",
+                Some(Value::String(name)) => name.trim(),
+                Some(_) => return Err(CmdError::Params("`rule` must be a string".into())),
+            }.to_ascii_uppercase();
             let instr = match rule.as_str() {
                 "IF" => format!(
                     "IF {{ MERGEFIELD {} }} = {} {} {}",
@@ -146,8 +150,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "SKIPIF" | "NEXTIF" => {
                     format!("{rule} {{ MERGEFIELD {} }} = {}", field_arg(p::str(v, "field").unwrap_or("Field")), quoted(p::str(v, "value").unwrap_or("")))
                 }
-                "MERGEREC" => "MERGEREC".into(),
-                _ => "NEXT".into(),
+                "MERGEREC" | "NEXT" => rule,
+                _ => return Err(CmdError::Params("`rule` must be IF, SKIPIF, NEXTIF, NEXT or MERGEREC".into())),
             };
             insert_field(s, &instr, "")
         })
@@ -192,19 +196,15 @@ pub fn specs() -> Vec<CommandSpec> {
             refresh(s);
             Ok(json!({"record": idx + 1}))
         })
+        .params(r#"{"text": string}"#)
         .when(has_recipients),
         CommandSpec::new("mailings.checkErrors", "Check for Errors", "Mailings › Finish", |s, _| {
-            let mut missing = Vec::new();
-            for f in merge_fields(&s.doc) {
-                if !s.merge.headers.iter().any(|h| h.eq_ignore_ascii_case(&f)) {
-                    missing.push(f);
-                }
-            }
+            let missing: Vec<_> = merge_fields(&s.doc).into_iter().filter(|field| field_column(&s.merge.headers, field).is_none()).collect();
             Ok(json!({"ok": missing.is_empty(), "unknownFields": missing, "records": s.merge.rows.len()}))
         })
         .pure(),
         CommandSpec::new("mailings.finish", "Finish & Merge", "Mailings › Finish", finish)
-            .params(r#"{"path"?: string (save the merged document), "records"?: "all|current" (current: the previewed record; default all, or from/to), "from"?: n, "to"?: n (record numbers, 1 = the first)}"#)
+            .params(r#"{"path"?: string (save the merged document; a protected document's merge is encrypted with its password, and a format that can't keep it is refused), "records"?: "all|current" (current: the previewed record; default all, or from/to), "from"?: n, "to"?: n (record numbers, 1 = the first)}"#)
             .key(super::non_mac("Alt+Shift+N"))
             .when(has_recipients),
         CommandSpec::new("mailings.printDocuments", "Print Documents", "Mailings › Finish › Finish & Merge", |s, v| {
