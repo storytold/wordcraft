@@ -83,12 +83,12 @@ struct ControlFrame {
 
 struct CheckTarget {
     rect: Rect,
+    checked: bool,
     radio: Option<RadioAccess>,
 }
 
 struct RadioAccess {
     label: String,
-    checked: bool,
     locked: bool,
 }
 
@@ -265,10 +265,12 @@ impl Component for ContentControls<'_> {
             if let Some(radio) = &target.radio {
                 let node = access.node(part, Role::RADIO_BUTTON);
                 node.name = Name::Text(radio.label.clone());
-                node.flags.set(Flags::CHECKED, radio.checked);
+                node.flags.set(Flags::CHECKED, target.checked);
                 node.enabled = !radio.locked;
             } else {
-                access.node(part, Role::CHECK_BOX).name = Name::Text(tl!("Check box").to_string());
+                let node = access.node(part, Role::CHECK_BOX);
+                node.name = Name::Text(tl!("Check box").to_string());
+                node.flags.set(Flags::CHECKED, target.checked);
             }
         }
         if self.button.is_some() {
@@ -300,12 +302,12 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     let mut check_at = Vec::new();
     for r in all.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { .. })).take(MAX_FRAMED) {
         if let Some(rect) = frames(app, layout, body, r).first().copied() {
+            let checked = matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. });
             let radio = r.control.radio_state().map(|_| RadioAccess {
                 label: if r.control.title.is_empty() { tl!("Radio choice").to_string() } else { r.control.title.clone() },
-                checked: matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. }),
                 locked: !r.control.lock.can_edit(),
             });
-            checks.push(CheckTarget { rect, radio });
+            checks.push(CheckTarget { rect, checked, radio });
             check_at.push(r.content_start());
         }
     }
@@ -576,6 +578,42 @@ mod tests {
         assert!(page_focused(&h), "the page keeps the keyboard");
     }
 
+    /// #11882: a screen reader learns from a check box's node whether the box is ticked.
+    #[test]
+    fn a_check_box_reports_in_the_access_tree_whether_it_is_ticked() {
+        use egui::accesskit::{Role, Toggled};
+        type Window = egui_kittest::Harness<'static, WordApp>;
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One\nTwo")), Default::default());
+        for (i, tag) in ["one", "two"].into_iter().enumerate() {
+            app.run("caret.set", json!({"pos": Pos::body(i, 0)})).unwrap();
+            app.run("developer.checkBox", json!({"tag": tag, "checked": tag == "one"})).unwrap();
+        }
+        let mut h = harness(app);
+        let click = |h: &mut Window, i: usize| {
+            let at = h.get_all_by_role_and_label(Role::CheckBox, "Check box").nth(i).unwrap().rect().center();
+            click_at(h, at);
+        };
+        let reported = |h: &Window| -> Vec<Option<Toggled>> {
+            h.get_all_by_role_and_label(Role::CheckBox, "Check box").map(|n| n.accesskit_node().toggled()).collect()
+        };
+        let (on, off) = (Some(Toggled::True), Some(Toggled::False));
+        assert_eq!(reported(&h), [on, off], "as the document has them");
+        click(&mut h, 1);
+        assert_eq!(reported(&h), [on, on], "after a click on the second");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(reported(&h), [on, off], "after Undo");
+
+        // A box that refuses the click stays as it is, and says so.
+        h.state_mut().run("developer.properties", json!({"control": "one", "lockEdit": true})).unwrap();
+        click(&mut h, 0);
+        assert_eq!(reported(&h), [on, off], "the first is locked");
+        h.state_mut().run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        click(&mut h, 1);
+        assert_eq!(reported(&h), [on, off], "the document is protected");
+    }
+
     #[test]
     fn pointer_and_accesskit_clicks_select_an_imported_radio_through_one_undo_step() {
         let input = br#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
@@ -595,6 +633,8 @@ mod tests {
         let check = |h: &egui_kittest::Harness<'static, WordApp>, selected: &str| {
             let node = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, selected);
             assert_eq!(node.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+            let other = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, if selected == "North" { "South" } else { "North" });
+            assert_eq!(other.accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
             let ranges = h.state().session.doc.control_ranges(wordcraft_doc::StoryRef::Body);
             let checked: Vec<_> = ranges.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. })).collect();
             assert_eq!(checked.len(), 1);

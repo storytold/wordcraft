@@ -453,6 +453,10 @@ impl PreferencesModel for OptionsModel<'_> {
                         custom("proofing.customDictionary", tl!("Custom dictionary")),
                     ],
                 ),
+                GroupSpec::new(
+                    Some(tl!("Your languages")),
+                    vec![custom("proofing.yourLanguages", tl!("Your languages")).keywords(tl!("Proofing language"))],
+                ),
             ],
         );
 
@@ -764,8 +768,12 @@ impl PreferencesModel for OptionsModel<'_> {
                 false
             }
             // PLAN: assumed `your_languages(app: &mut WordApp, ui: &mut Ui)` (chrome-w12)
-            "language.yourLanguages" => {
-                crate::language_packs::your_languages(self.app, ui);
+            "proofing.yourLanguages" | "language.yourLanguages" => {
+                if key == "proofing.yourLanguages" {
+                    built_in_proofing(ui);
+                }
+                // A search can show both pages' controls in one pass.
+                ui.push_id(key, |ui| crate::language_packs::your_languages(self.app, ui));
                 false
             }
             "language.dictionaryFiles" => {
@@ -1051,6 +1059,24 @@ impl OptionsModel<'_> {
         });
         changed
     }
+}
+
+/// #8053: the language table follows the default, document and installed
+/// packs. Also show the built-in data, including English variants not in use.
+fn built_in_proofing(ui: &mut Ui) {
+    use wordcraft_engine::proof::{ProofLang, packs::embedded_locales};
+    let mut names: Vec<_> = crate::ribbon::PROOFING_LANGUAGES
+        .iter()
+        .filter(|(tag, _)| ProofLang::from_tag(Some(tag)).is_english())
+        .map(|(tag, _)| crate::ribbon::display_name(Some(tag)))
+        .collect();
+    for locale in embedded_locales() {
+        if !ProofLang::from_tag(Some(locale)).is_english() {
+            names.push(crate::ribbon::display_name(Some(locale)));
+        }
+    }
+    let line = crate::i18n::fmt(tl!("Built-in language data: {languages}"), &[("languages", &names.join(", "))]);
+    Text::new(line).show(ui);
 }
 
 /// The dictionary each language found (#1063): its file, "no dictionary found", or why the file

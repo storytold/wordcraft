@@ -557,9 +557,12 @@ impl Document {
     /// The innermost content control holding `p`.
     pub fn control_at(&self, p: &Pos) -> Option<ControlRange> {
         let para = self.para_at(p)?;
-        // Cheap test first: no controls anywhere near.
+        // A control range ends at a marker in a paragraph. If the last top-level
+        // paragraph has no markers, no earlier control can reach it. This avoids
+        // walking the growing story for every paragraph typed at its end (#3973).
+        let last = p.path.0.len() == 1 && self.story(p.story).is_some_and(|blocks| p.path.last() + 1 == blocks.len());
         if !para.objects.iter().any(|o| matches!(o, InlineObject::ControlStart { .. } | InlineObject::ControlEnd))
-            && !self.story_has_controls(p.story)
+            && (last || !self.story_has_controls(p.story))
         {
             return None;
         }
@@ -573,6 +576,7 @@ impl Document {
         let Some(bl) = self.story(s) else { return false };
         let mut any = false;
         for b in bl {
+            crate::work::steps(1);
             crate::edit::each_para(b, 0, &mut |p| any |= p.objects.iter().any(|o| matches!(o, InlineObject::ControlStart { .. })));
             if any {
                 return true;
