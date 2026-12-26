@@ -596,29 +596,19 @@ impl<'e> Breaker<'e> {
         let rp = &self.rp;
         let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
         let mut any = false;
-        // The line's tallest font without a character border, and for bordered spaces their fonts
-        // with the border's room, and that room.
-        let (mut font, mut spaces, mut spaces_border) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32), 0.0f32);
+        // The line's tallest font without a character border.
+        let mut font = (0.0f32, 0.0f32);
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
             // Spaces and tabs never make a line taller, whatever their size: Word sizes a line by
             // its other characters (a line of only them takes the paragraph mark's), measured in
             // Word for Windows with 9 pt text and 11–20 pt tabs, spaces and ideographic spaces.
-            // A border around them still needs its room above and below the line's text.
             // Floating and hidden drawings have no inline extent; their anchor font takes no height.
             let anchor = matches!(c.kind, ClKind::Object(_)) && c.adv == 0.0 && c.obj_h == 0.0;
-            if c.kind == ClKind::Marker || anchor || c0 + k < dropped {
+            if matches!(c.kind, ClKind::Marker | ClKind::Space | ClKind::Tab) || anchor || c0 + k < dropped {
                 continue;
             }
             let Some(st) = pl.styles.get(c.style as usize) else { continue };
-            if matches!(c.kind, ClKind::Space | ClKind::Tab) {
-                let ((a, d), border) = (st.line_extent(), st.border_room());
-                if border > 0.0 {
-                    spaces = (spaces.0.max(a + border), spaces.1.max(d + border));
-                    spaces_border = spaces_border.max(border);
-                }
-                continue;
-            }
             let object = if let ClKind::Object(o) = c.kind { Some(o) } else { None };
             let math = object.is_some_and(|o| pl.maths.iter().any(|(k, _)| *k == o));
             let check_box = object.is_some_and(|o| pl.check_boxes.contains(&o));
@@ -675,10 +665,13 @@ impl<'e> Breaker<'e> {
             (ex.asc, ex.desc) = st.shifted(st.ascent, st.descent);
             font = (ex.asc, ex.desc);
         }
-        if spaces_border > 0.0 {
-            // Their box is no taller than they are, nor than the line's text with the border's room.
-            ex.asc = ex.asc.max(spaces.0.min(font.0 + spaces_border));
-            ex.desc = ex.desc.max(spaces.1.min(font.1 + spaces_border));
+        // A border around spaces has room above and below them, as far as they are within the text.
+        for c in pl.clusters.get(c0.max(dropped)..c1).into_iter().flatten().filter(|c| matches!(c.kind, ClKind::Space | ClKind::Tab)) {
+            if let Some(st) = pl.styles.get(c.style as usize).filter(|st| st.rc.border.is_some()) {
+                let ((a, d), border) = (st.line_extent(), st.border_room());
+                ex.asc = ex.asc.max(a.min(font.0) + border);
+                ex.desc = ex.desc.max(d.min(font.1) + border);
+            }
         }
         ex
     }

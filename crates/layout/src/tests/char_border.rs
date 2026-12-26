@@ -202,6 +202,18 @@ fn a_character_border_around_spaces_stays_in_its_line() {
         boxes(&d).0.lines[0].height
     };
     assert_eq!(height(Some(border)), height(None));
+    // A small space with a wide border and a large one with a narrow border each count on their own.
+    let height = |wide: bool, narrow: bool| {
+        let mut d = bordered("a b c", 0..0, border);
+        for (at, size, space, on) in [(1, 1.0, 20.0, wide), (3, 40.0, 0.0, narrow)] {
+            let border = on.then_some(Border { space, ..border });
+            d.format_range(&Pos::body(0, at), &Pos::body(0, at + 1), &|c| (c.size, c.border) = (Some(size), border)).unwrap();
+        }
+        let line = &boxes(&d).0.lines[0];
+        (line.baseline - line.top, line.height - line.baseline + line.top)
+    };
+    let (wide, narrow, both) = (height(true, false), height(false, true), height(true, true));
+    assert_eq!(both, (wide.0.max(narrow.0), wide.1.max(narrow.1)));
 }
 
 #[test]
