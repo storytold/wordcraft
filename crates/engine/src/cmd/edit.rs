@@ -1092,16 +1092,19 @@ fn replacement_fragment(s: &Session, f: &Found, props: &wordcraft_doc::CharProps
     // follows the split position, not the paragraph index (see split_paragraph, which
     // clears the tail's cap only when the split is past offset zero).
     let mut content_before = destination.is_some() && f.a.off > 0;
-    for (end, separator) in text.match_indices(['\r', '\u{2029}']).chain(std::iter::once((text.len(), ""))) {
+    for (index, (end, separator)) in text.match_indices(['\r', '\u{2029}']).chain(std::iter::once((text.len(), ""))).enumerate() {
         let part = &text[start..end];
         let mut p = Paragraph::new();
         if let Some(dest) = destination {
             p.props.clone_from(&dest.props);
             p.mark.clone_from(&dest.mark);
         }
-        if content_before {
+        if index > 0 && content_before {
             // A split past offset zero clears the drop cap from every paragraph that
-            // follows, and a later empty paragraph does not bring it back.
+            // follows, and a later empty paragraph does not bring it back. The first
+            // fragment paragraph keeps the destination properties: the paste path
+            // copies them onto the paragraph holding the text before the match, and
+            // that paragraph is the one the drop cap belongs to.
             p.props.drop_cap = None;
             p.props.drop_cap_margin = None;
             p.props.drop_cap_distance = None;
