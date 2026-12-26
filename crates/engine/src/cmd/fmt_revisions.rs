@@ -218,6 +218,20 @@ impl Recorder<'_> {
                 }
                 a.para_change = want;
             }
+            // The same holds for the old side an earlier command of this author recorded: its list
+            // is the parent's, so it follows the parent the style has now (and keeps the style's
+            // own level), and a change left with no other difference is no change.
+            if a.numbering_from_base && a.old_numbering_from_base {
+                let numbering = a.para.numbering;
+                let current = a.para.formatting();
+                if let Some(ch) = a.para_change.as_mut() {
+                    ch.old.numbering = numbering;
+                    if ch.old.formatting() == current {
+                        a.para_change = None;
+                        a.old_numbering_from_base = false;
+                    }
+                }
+            }
             if let Some(Replacement(want)) = self.change_values(b.chr.formatting(), a.chr.formatting(), &b.chr_change, &a.chr_change) {
                 a.chr_change = want;
             }
