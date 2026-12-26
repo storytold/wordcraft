@@ -601,7 +601,7 @@ pub(crate) fn search_full(s: &Session, story: StoryRef, with_rep: bool) -> Resul
 
 const MAX_MATCHES: usize = 100_000;
 
-enum SearchMode<'a> {
+pub(crate) enum SearchMode<'a> {
     Find,
     Replace,
     ReplaceAll { editable: Option<&'a [(Pos, Pos)]>, limit: usize },
@@ -621,22 +621,21 @@ fn over_limit(limit: usize) -> CmdError {
 /// [`search_full`] by mode. Replace All curls a typed quote by the previous replacement when two
 /// matches touch. Single Replace uses the text as it is, since it changes only the selected match
 /// (#7307).
-fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<Vec<Found>, CmdError> {
+pub(crate) fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<Vec<Found>, CmdError> {
     // Find what › Format (#6147): empty text finds the stretches with the formatting; text finds
     // the matches whose every character has it.
     if s.find.query.is_empty() {
-        let max = if matches!(mode, SearchMode::ReplaceAll { .. }) { usize::MAX } else { MAX_MATCHES };
-        let mut found = super::find_format::runs(s, story, max);
-        if let SearchMode::ReplaceAll { editable, limit } = mode {
-            // As for a text search: a protected match stays and takes no slot, and over the
-            // limit nothing changes.
-            if let Some(ranges) = editable {
-                let mut regions = ranges.iter().peekable();
-                found.retain(|m| in_editable_region(&mut regions, &m.a, &m.b));
-            }
-            if found.len() > limit {
-                return Err(over_limit(limit));
-            }
+        // Replace All collects only editable stretches, stopping at the first eligible one
+        // above the limit, so a large document is not materialised when it will be refused.
+        let (max, editable) = match mode {
+            SearchMode::ReplaceAll { editable, limit } => (limit.saturating_add(1), editable),
+            _ => (MAX_MATCHES, None),
+        };
+        let mut found = super::find_format::runs(s, story, max, editable);
+        if let SearchMode::ReplaceAll { limit, .. } = mode
+            && found.len() > limit
+        {
+            return Err(over_limit(limit));
         }
         if !matches!(mode, SearchMode::Find) {
             // Replace with text for a format-only match: the codes (`^p`, `^c`…) expand, there is no found text.
@@ -1300,6 +1299,36 @@ mod replace_all_tests {
         assert_eq!(matches.len(), 2);
         // Each editable x follows an unchanged x, so both apostrophes close.
         assert!(matches.iter().all(|m| m.rep.as_deref() == Some("’")));
+    }
+
+    /// A format-only Replace All stops at the first eligible stretch above the limit instead of
+    /// collecting the whole story: an early excess refuses, and a protected stretch before the
+    /// eligible ones takes no slot.
+    #[test]
+    fn format_only_replace_all_stops_at_the_first_excess_and_protected_matches_take_no_slot() {
+        let mut s = Session::new(Document::from_text("b1 b2\nb3\nb4\nb5"));
+        // Bold every word: each paragraph holds one stretch.
+        for word in ["b1", "b2", "b3", "b4", "b5"] {
+            s.run("select.text", &json!({"text": word})).unwrap();
+            s.run("format.bold", &json!({"value": true})).unwrap();
+        }
+        crate::cmd::find_format::read(&mut s, &json!({"format": {"bold": true}})).unwrap();
+        s.find.query.clear();
+        let before = s.doc.clone();
+        let err =
+            search_matches(&s, StoryRef::Body, SearchMode::ReplaceAll { editable: None, limit: 1 }).err().expect("an excess above the limit refuses");
+        assert!(err.to_string().contains("per story"), "{err}");
+        assert_eq!(s.doc, before, "a refused Replace All changes nothing");
+        // Protected before eligible: the two stretches in the first paragraph sit outside the
+        // editable region, so only the three eligible stretches count against the limit.
+        let regions = [(Pos::body(1, 0), Pos::body(4, 2))];
+        let found = search_matches(&s, StoryRef::Body, SearchMode::ReplaceAll { editable: Some(&regions), limit: 3 }).unwrap();
+        assert_eq!(found.len(), 3, "the protected stretches take no slot");
+        assert!(found.iter().all(|m| m.a.path != Path::top(0)), "only eligible stretches are kept");
+        let err = search_matches(&s, StoryRef::Body, SearchMode::ReplaceAll { editable: Some(&regions), limit: 1 })
+            .err()
+            .expect("an excess above the limit refuses");
+        assert!(err.to_string().contains("per story"), "{err}");
     }
 
     #[test]

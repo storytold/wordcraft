@@ -337,12 +337,30 @@ pub(crate) fn check_replace(f: &crate::session::FindState, with: Option<&FormatA
 }
 
 /// The stretches of text with the formatting in the find state (a search with empty text),
-/// paragraph by paragraph, in order, at most `max` of them.
-pub(crate) fn runs(s: &Session, story: StoryRef, max: usize) -> Vec<Found> {
+/// paragraph by paragraph, in order, at most `max` of them. With `editable` ranges, a stretch
+/// outside them is dropped as it is found and takes no slot toward `max`, so a caller can stop
+/// at the first eligible stretch above its limit instead of collecting the whole story.
+pub(crate) fn runs(s: &Session, story: StoryRef, max: usize, editable: Option<&[(Pos, Pos)]>) -> Vec<Found> {
     let Some(f) = s.find.format.as_ref() else { return Vec::new() };
     let mut out = Vec::new();
-    let push = |out: &mut Vec<Found>, path: &Path, (a, b): (usize, usize)| {
-        out.push(Found { a: Pos { story, path: path.clone(), off: a }, b: Pos { story, path: path.clone(), off: b }, rep: None, keep: false });
+    let mut regions = editable.map(|ranges| ranges.iter().peekable());
+    // A stretch counts only inside an editable region. `edit::in_editable_region` is private
+    // to `edit`, so the same advance rule runs here: regions end in document order, and a
+    // stretch whose end passes a region's end has left every earlier region.
+    let mut eligible = |a: &Pos, b: &Pos| -> bool {
+        match regions.as_mut() {
+            None => true,
+            Some(regions) => {
+                while regions.next_if(|(_, end)| end < b).is_some() {}
+                regions.peek().is_some_and(|(start, _)| start <= a)
+            }
+        }
+    };
+    let mut push = |out: &mut Vec<Found>, path: &Path, (a, b): (usize, usize)| {
+        let found = Found { a: Pos { story, path: path.clone(), off: a }, b: Pos { story, path: path.clone(), off: b }, rep: None, keep: false };
+        if eligible(&found.a, &found.b) {
+            out.push(found);
+        }
     };
     for path in s.doc.para_paths(story) {
         let Some(p) = s.doc.para(story, &path) else { continue };
@@ -365,6 +383,10 @@ pub(crate) fn runs(s: &Session, story: StoryRef, max: usize) -> Vec<Found> {
                 }
             } else if let Some(iv) = open.take() {
                 push(&mut out, &path, iv);
+            }
+            if out.len() >= max {
+                out.truncate(max);
+                return out;
             }
         }
         if let Some(iv) = open.take() {
