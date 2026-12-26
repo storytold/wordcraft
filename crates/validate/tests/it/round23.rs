@@ -374,10 +374,9 @@ fn retry_different_name_reverse() {
     retry_case(true, true, false);
 }
 fn assert_clean(r: &Report) {
-    assert_eq!(r.verdict, Verdict::Pass);
+    crate::assert_header_withheld_pass_clean(r);
     assert!(r.findings.is_empty());
-    assert!(r.coverage_notes.is_empty());
-    assert!(r.checks_run.contains(&"PKG-DUP-ENTRY"));
+    assert!(!r.checks_run.contains(&"PKG-DUP-ENTRY"));
 }
 #[test]
 fn retry_honest_forward() {
@@ -720,7 +719,8 @@ fn stored_nested_zip_preserves_outer_defects() {
     let r = run("stored nested outer defect", &z);
     assert_eq!(r.verdict, Verdict::Fail);
     assert_eq!(rules(&r), ["REF-NOTE@word/document.xml"]);
-    assert!(r.checks_run.contains(&"PKG-DUP-ENTRY"));
+    assert!(!r.checks_run.contains(&"PKG-DUP-ENTRY"));
+    assert!(r.header_withholdings.iter().any(|w| w.rule == "PKG-DUP-ENTRY"));
 }
 #[test]
 fn stored_payload_forged_eof_eocd_stays_disputed() {
@@ -934,5 +934,8 @@ fn unicode_path_case_collision_fires_from_decoded_names() {
         z[eocd_cd_size..eocd_cd_size + 4].copy_from_slice(&(old_cd_size + added as u32).to_le_bytes());
     }
     let report = validate_bytes(&z);
-    assert!(report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{report:?}");
+    // Sol B priced surrender: unmeasured PKG-CASE-COLLISION grades disappear and withhold instead;
+    // the package reader still marks unresolved case-insensitive part identity Incomplete.
+    crate::assert_header_withheld_incomplete(&report);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("multiple archive entries match word/alpha.xml case-insensitively")), "{report:?}");
 }

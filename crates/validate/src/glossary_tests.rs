@@ -86,6 +86,8 @@ fn mb2_official_and_strict_glossaries_pass_in_both_zip_orders() {
         let report = validate_bytes(&fixture(Some(OFFICIAL), Some(STRICT), reverse, true).build());
         no_false_joins(&report);
         assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert!(report.coverage_notes.iter().all(|n| crate::is_header_withholding_note(n)), "{report:?}");
+        assert_eq!(report.header_withholdings.len(), 3, "{report:?}");
     }
 }
 
@@ -107,6 +109,8 @@ fn official_glossary_isolates_custom_and_orphan_glossaries_in_both_zip_orders() 
             let report = validate_bytes(&fixture(Some(OFFICIAL), kind, reverse, true).build());
             no_false_joins(&report);
             assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+            assert!(report.coverage_notes.iter().all(|n| crate::is_header_withholding_note(n)), "{report:?}");
+            assert_eq!(report.header_withholdings.len(), 3, "{report:?}");
         }
     }
 }
@@ -138,6 +142,8 @@ fn single_glossary_fallback_and_official_selection_preserve_m1_m2() {
             let d = fixture(kind, None, reverse, false);
             let report = validate_bytes(&d.build());
             assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+            assert!(report.coverage_notes.iter().all(|n| crate::is_header_withholding_note(n)), "{report:?}");
+            assert_eq!(report.header_withholdings.len(), 3, "{report:?}");
             let pkg = loaded(&d);
             assert_eq!(
                 (match &pkg.glossary {

@@ -82,9 +82,13 @@ fn mixed_profile_after_two_agreeing_entries_is_still_uncertain() {
 fn agreeing_transitional_entries_match_single_entry_scans() {
     for body in ["<w:p/>", DANGLING] {
         let single = validate_bytes(&fixture(body, &[TRANSITIONAL], false).build());
-        assert_eq!(single.verdict, if body == DANGLING { Verdict::Fail } else { Verdict::Pass });
+        if body == DANGLING {
+            assert_eq!(single.verdict, Verdict::Fail);
+        } else {
+            crate::assert_header_withheld_pass_clean(&single);
+        }
         assert_eq!(single.findings.iter().any(|f| f.rule == "REF-NOTE"), body == DANGLING);
-        assert!(single.coverage_notes.is_empty(), "{single:?}");
+        assert!(crate::non_header_notes(&single).is_empty(), "{single:?}");
         let mut reports = Vec::new();
         for reverse in [false, true] {
             let mut d = fixture(body, &[TRANSITIONAL, TRANSITIONAL], false);
@@ -170,8 +174,7 @@ fn glossary_strict_edge_does_not_choose_a_profile_in_either_order() {
         let b = relationship("s", STRICT, "glossaryDocument", "strict.xml");
         d.set_doc_rels(&(if reverse { b + &a } else { a + &b }));
         let report = validate_bytes(&d.build());
-        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
-        assert!(report.coverage_notes.is_empty(), "{report:?}");
+        crate::assert_header_withheld_pass_clean(&report);
     }
 }
 

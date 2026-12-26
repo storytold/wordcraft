@@ -24,8 +24,6 @@ const DS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custo
 /// `COMMENTEX-LINK` and `DML-COORDINATE` require their respective input markup.
 const ALL_CHECKS: &[&str] = &[
     "PKG-NOT-ZIP",
-    "PKG-DUP-ENTRY",
-    "PKG-CASE-COLLISION",
     "PKG-NO-CONTENT-TYPES",
     "PKG-NO-MAIN",
     "XML-DOCTYPE",
@@ -111,7 +109,7 @@ fn assert_clean(report: &Report) {
 #[test]
 fn minimal_document_passes_with_every_check_run() {
     let report = validate(&Doc::minimal());
-    assert_eq!(report.verdict, Verdict::Pass);
+    crate::assert_header_withheld_pass_clean(&report);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
     assert_eq!(report.checks_run, ALL_CHECKS);
 }
@@ -151,7 +149,7 @@ fn rich_document_passes() {
         r#"<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>"#,
     ));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    crate::assert_header_withheld_pass_clean(&report);
     assert_clean(&report);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
@@ -216,8 +214,11 @@ fn pkg_dup_entry() {
     d.set("word/dB.xml", b"<b/>".to_vec());
     let zip = replace_all(&d.build(), b"word/dB.xml", b"word/dA.xml");
     let report = validate_bytes(&zip);
-    assert_eq!(report.verdict, Verdict::Fail);
-    assert_finding(&report, "PKG-DUP-ENTRY", None);
+    // Sol B priced surrender: unmeasured PKG-DUP-ENTRY is withheld instead of graded;
+    // the package reader marks collapsed duplicate records Incomplete with a skipped-body note.
+    crate::assert_header_withheld_incomplete(&report);
+    assert!(!has(&report, "PKG-DUP-ENTRY"), "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("duplicate records for word/dA.xml")), "{report:?}");
 }
 
 /// Two byte-distinct legacy-encoded entry names that map to the same UTF-8 replacement character must not trigger `PKG-DUP-ENTRY`.
@@ -236,7 +237,7 @@ fn legacy_encoded_distinct_names_do_not_fire_pkg_dup_entry() {
     );
 }
 
-/// Two identical legacy-encoded entry names must trigger `PKG-DUP-ENTRY`.
+/// Two identical legacy-encoded entry names keep D5 duplicate-record bookkeeping while PKG-DUP-ENTRY withholds under Sol B.
 #[test]
 fn legacy_encoded_duplicate_names_fire_pkg_dup_entry() {
     let mut d = Doc::minimal();
@@ -245,18 +246,21 @@ fn legacy_encoded_duplicate_names_fire_pkg_dup_entry() {
     let zip = replace_all(&d.build(), b"word/dA.xml", b"word/d\x80.xml");
     let zip = replace_all(&zip, b"word/dB.xml", b"word/d\x80.xml");
     let report = validate_bytes(&zip);
-    assert_eq!(report.verdict, Verdict::Fail);
-    assert_finding(&report, "PKG-DUP-ENTRY", None);
+    crate::assert_header_withheld_incomplete(&report);
+    assert!(!has(&report, "PKG-DUP-ENTRY"), "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("duplicate records for ")), "{report:?}");
 }
 
-/// Part names differing only by ASCII case trigger `PKG-CASE-COLLISION`.
+/// Under Sol B, unmeasured `PKG-CASE-COLLISION` grades disappear and withhold instead; the package
+/// reader marks unresolved case-insensitive part identity Incomplete.
 #[test]
 fn case_variant_duplicate_document_part() {
     let mut d = Doc::minimal();
     d.set("Word/document.xml", document_xml(r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Fail);
-    assert_finding(&report, "PKG-CASE-COLLISION", None);
+    crate::assert_header_withheld_incomplete(&report);
+    assert!(!has(&report, "PKG-CASE-COLLISION"), "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("multiple archive entries match word/document.xml case-insensitively")), "{report:?}");
 }
 
 /// §2 canary: an archive the zip reader accepts but the raw central-directory parser rejects must be
@@ -282,8 +286,13 @@ fn pkg_case_collision() {
     d.set("word/media/Image.png", b"\x89PNG".to_vec());
     d.set("word/media/image.png", b"\x89PNG".to_vec());
     let report = validate(&d);
+    // Sol B priced surrender: unmeasured PKG-CASE-COLLISION is withheld instead of graded;
+    // CT-UNDECLARED on the undeclared .png parts keeps the overall verdict Fail, while the
+    // unresolved case-insensitive identity coverage note is still recorded.
     assert_eq!(report.verdict, Verdict::Fail);
-    assert_finding(&report, "PKG-CASE-COLLISION", None);
+    crate::assert_unmeasured_header_withholdings(&report);
+    assert_finding(&report, "CT-UNDECLARED", Some("word/media/Image.png"));
+    assert!(report.coverage_notes.iter().any(|n| n.contains("multiple archive entries match word/media/image.png case-insensitively")), "{report:?}");
 }
 
 #[test]
@@ -557,6 +566,11 @@ fn xml_doctype_in_footnotes_relationships_warns() {
         doc.set(part, with_doctype(rels_xml(rel), declaration));
         let report = validate(&doc);
         assert_eq!(report.verdict, verdict, "{report:?}");
+        if verdict == Verdict::Pass {
+            crate::assert_header_withheld_pass_clean(&report);
+        } else {
+            assert!(!crate::non_header_notes(&report).is_empty(), "{report:?}");
+        }
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
         assert_eq!(report.findings.len(), 1, "{report:?}");
@@ -999,7 +1013,7 @@ fn xml_doctype_ambiguous_rels_owner_grades_warning_by_construction() {
         doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), declaration));
         let zip = replace_all(&doc.build(), b"word/header2.xml", b"word/header1.xml");
         let report = validate_bytes(&zip);
-        assert_finding(&report, "PKG-DUP-ENTRY", None);
+        assert!(report.coverage_notes.iter().any(|n| n.contains("duplicate records for word/header1.xml")), "{report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "duplicate entry: {declaration}");
     }
@@ -1801,7 +1815,7 @@ fn ct_dup_main_unreferenced_extra_part() {
     assert_eq!(report.verdict, Verdict::Pass);
     assert!(!has(&report, "CT-DUP-MAIN"));
     assert_eq!(
-        report.coverage_notes,
+        crate::non_header_notes(&report),
         [
             "CT-DUP-MAIN: word/extra.xml also carries the main document content type; the package officeDocument relationship selects word/document.xml"
         ]
@@ -2021,14 +2035,15 @@ fn ct_dup_main_default_counts_parts_but_excludes_the_manifest() {
     let types = String::from_utf8(content_types_xml(&[], &[])).unwrap().replace("application/xml", CT_MAIN);
     d.set("[Content_Types].xml", types);
     let single = validate(&d);
-    assert_eq!(single.verdict, Verdict::Pass);
-    assert!(single.findings.is_empty() && single.coverage_notes.is_empty());
+    crate::assert_header_withheld_pass_clean(&single);
+    assert!(single.findings.is_empty());
     d.set("word/extra.xml", document_xml("<w:p/>"));
     let extra = validate(&d);
-    assert_eq!(extra.verdict, Verdict::Pass);
+    crate::assert_header_withheld_pass(&extra);
     assert!(extra.findings.is_empty());
-    assert_eq!(extra.coverage_notes.len(), 1);
-    assert!(extra.coverage_notes[0].starts_with("CT-DUP-MAIN: word/extra.xml "));
+    let extra_notes = crate::non_header_notes(&extra);
+    assert_eq!(extra_notes.len(), 1);
+    assert!(extra_notes[0].starts_with("CT-DUP-MAIN: word/extra.xml "));
     assert_eq!(single.checks_run, ALL_CHECKS);
     assert_eq!(extra.checks_run, ALL_CHECKS);
 }
@@ -5084,9 +5099,9 @@ fn unreadable_entry_after_a_duplicate_keeps_its_own_identity() {
     let bytes = replace_all(&d.build(), b"word/style0.xml", b"word/styles.xml");
     let zip = claim_entry_method(&bytes, "word/comments.xml", 12); // BZIP2: unsupported here
     let report = validate_bytes(&zip);
-    // The PKG-DUP-ENTRY Error makes this run FAIL, not PASS; the point is where the unreadable
-    // entry's identity lands, not the verdict.
-    assert_eq!(report.verdict, Verdict::Fail, "findings: {:?}", report.findings);
+    // PKG-DUP-ENTRY is withheld under Sol B, and NUM-DANGLING is a Warning; the verdict is
+    // Incomplete from the collapsed duplicate styles records and the unreadable comments entry.
+    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     assert!(
         report.coverage_notes.iter().any(|n| n.contains("word/comments.xml")),
         "the coverage note must name the part that actually failed: {:?}",
@@ -7974,7 +7989,7 @@ fn doctype_overlapping_header_at_diagram_layout_path_preserves_form_precedence()
         let report = validate(&d);
         assert_eq!(report.verdict, want_verdict, "{doctype}: {report:?}");
         assert_eq!(report.findings.len(), 1, "{doctype}: {report:?}");
-        assert!(report.coverage_notes.is_empty(), "{doctype}: {report:?}");
+        assert!(crate::non_header_notes(&report).is_empty(), "{doctype}: {report:?}");
         let f = assert_finding(&report, "XML-DOCTYPE", Some("word/diagrams/layout1.xml"));
         assert_eq!((f.severity, f.evidence), (want_sev, want_ev), "{doctype}: {f:?}");
         assert_eq!(f.message.ends_with("; see corpus/EVIDENCE.md for measured outcomes"), want_suffix, "{doctype}: {}", f.message);

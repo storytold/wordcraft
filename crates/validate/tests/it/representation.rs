@@ -227,7 +227,7 @@ fn glossary_roots_keep_distinct_definitions_across_official_and_custom_edges() {
                 d.set(&format!("word/{folder}/_rels/document.xml.rels"), rels_xml(&links));
             }
             let report = report_in_all_orders(&mut d);
-            assert_eq!(report.verdict, wordcraft_validate::Verdict::Pass, "{edge} matching={matching}: {report:?}");
+            crate::assert_header_withheld_pass_clean(&report);
             assert!(report.findings.is_empty(), "{report:?}");
         }
     }

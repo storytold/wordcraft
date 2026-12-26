@@ -55,6 +55,7 @@ use resolution::Resolution;
 mod media_boundary;
 mod media_workspace;
 mod scan;
+mod sol_b;
 mod tiff_admission;
 mod xml;
 
@@ -193,13 +194,17 @@ pub(crate) use grades::{
     DML_COORDINATE_OBSERVED_CONTEXT, DML_COORDINATE_UNMEASURED, DOCTYPE_CELLS, DoctypeCell, DoctypeDisposition, DoctypeFormKey, DoctypeRole,
     FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT, ID_BOOKMARK_DUP, ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP,
     MATH_PLACEMENT, MATH_PLACEMENT_PROHIBITED_PARENT, MATH_PLACEMENT_STRAY_WARN, MEDIA_MAGIC, MEDIA_MAGIC_WARN, MOVE_RANGE_COUNT, NOTE_DUP,
-    NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_CASE_COLLISION, PKG_DUP_ENTRY, PKG_NO_CONTENT_TYPES,
-    PKG_NO_MAIN, PKG_NOT_ZIP, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID, REL_REF_MISSING,
+    NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_NO_CONTENT_TYPES, PKG_NO_MAIN, PKG_NOT_ZIP,
+    PKG_ZIP_VERSION_NEEDED, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID, REL_REF_MISSING,
     REL_TYPED, RuleSpec, STRUCT_DELTEXT, STRUCT_END_P, STRUCT_MOVE_UNPAIRED, STRUCT_TC_NO_P, STYLE_COUNT, STYLE_DUP_ID, STYLE_DUP_NAME,
     STYLE_ID_LENGTH, STYLE_RESERVED_ID, STYLE_RESERVED_NAME, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED, XML_MALFORMED_REACHABLE,
     XML_MALFORMED_UNUSED, XML_UNDECLARED_PREFIX,
 };
 pub use grades::{Findings, Report};
+pub use sol_b::{
+    HeaderWithholding, INPUT_EXCEEDS_LIMIT_REASON, OUTSIDE_MEASURED_SCOPE_REASON, OUTSIDE_VERSION_ONLY_SCOPE_REASON, RowId, RowStatus, SOL_B_TABLE,
+    SolBRow, VersionOutcome, format_header_withholding, is_header_withholding_note, sol_b_table,
+};
 
 /// Validate a document held in memory. Never fails: every problem becomes a finding.
 pub fn validate_bytes(bytes: &[u8]) -> Report {
@@ -208,12 +213,20 @@ pub fn validate_bytes(bytes: &[u8]) -> Report {
 
 /// [`validate_bytes`] with explicit [`Limits`] (used by the budget tests).
 pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
+    validate_bytes_inner(bytes, limits, &sol_b::SOL_B_TABLE)
+}
+
+/// Core validation pipeline parameterized by the Sol B table so crate tests can exercise certified
+/// rows without any production fallback. Production entry points always pass [`sol_b::SOL_B_TABLE`].
+fn validate_bytes_inner(bytes: &[u8], limits: Limits, sol_b_table: &[SolBRow]) -> Report {
     let mut acc = Acc::with_limits(limits);
     if bytes.len() > limits.input_bytes {
+        sol_b::withhold_unexamined_headers(&mut acc, sol_b::INPUT_EXCEEDS_LIMIT_REASON);
         acc.note(format!("the input is {} bytes, over the {}-byte examination limit; it was not examined", bytes.len(), limits.input_bytes));
         acc.set_incomplete();
         return acc.finish();
     }
+    sol_b::evaluate_header_rules(bytes, sol_b_table, &mut acc);
     let Some(pkg) = package::load(bytes, &mut acc) else {
         return acc.finish();
     };
@@ -728,6 +741,7 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > limits.input_bytes as u64 {
         let mut acc = Acc::with_limits(limits);
+        sol_b::withhold_unexamined_headers(&mut acc, sol_b::INPUT_EXCEEDS_LIMIT_REASON);
         acc.note(format!("{} is {} bytes, over the {}-byte examination limit; it was not examined", path.display(), meta.len(), limits.input_bytes));
         acc.set_incomplete();
         return Ok(acc.finish());
@@ -739,6 +753,7 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
     reader.read_to_end(&mut bytes)?;
     if bytes.len() > limits.input_bytes {
         let mut acc = Acc::with_limits(limits);
+        sol_b::withhold_unexamined_headers(&mut acc, sol_b::INPUT_EXCEEDS_LIMIT_REASON);
         acc.note(format!("{} grew past the {}-byte examination limit while being read; it was not examined", path.display(), limits.input_bytes));
         acc.set_incomplete();
         return Ok(acc.finish());
@@ -5769,7 +5784,7 @@ mod budget_tests {
             validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"))
         };
 
-        // Acyclic controls at depth 0 and 10: Pass / MEDIA-MAGIC Warning, no coverage notes.
+        // Acyclic controls at depth 0 and 10: Pass / MEDIA-MAGIC Warning, no non-header coverage notes.
         for depth in [0, 10] {
             let report = run(false, depth);
             assert_eq!(report.verdict, Verdict::Pass, "acyclic depth {depth}: {report:?}");
@@ -5778,7 +5793,7 @@ mod budget_tests {
                 (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
                 ("MEDIA-MAGIC", Severity::Warning, Evidence::Inferred)
             );
-            assert!(report.coverage_notes.is_empty(), "acyclic depth {depth}: {report:?}");
+            assert!(report.coverage_notes.iter().all(|n| is_header_withholding_note(n)), "acyclic depth {depth}: {report:?}");
         }
         // Acyclic control at depth 11: Incomplete, zero findings, depth-bound note only.
         let acyclic_11 = run(false, 11);
@@ -6657,7 +6672,8 @@ mod budget_tests {
             let expected_note = format!(
                 "MEDIA-MAGIC: alternate image assessment stopped at {first} at a validator bound (alternate image decode budget); the pixels there were not assessed, so the signature mismatch was not graded"
             );
-            assert_eq!(report.coverage_notes, vec![expected_note], "first={first}: must match base's single-part JPEG note");
+            let non_header: Vec<&str> = report.coverage_notes.iter().map(String::as_str).filter(|n| !is_header_withholding_note(n)).collect();
+            assert_eq!(non_header, vec![expected_note.as_str()], "first={first}: must match base's single-part JPEG note");
         }
 
         // Control: two decode-stopped TIFFs (acyclic depth-11) still disclose BOTH TIFF parts in
@@ -6673,9 +6689,10 @@ mod budget_tests {
         let tiff_ba = validate_bytes(&build_pkg([("word/media/jpeg_b.png", deep_tiff.as_slice()), ("word/media/jpeg_a.png", deep_tiff.as_slice())]));
         assert_eq!((tiff_ab.verdict, tiff_ab.findings.len()), (Verdict::Incomplete, 0), "{tiff_ab:?}");
         assert_eq!(tiff_ab.coverage_notes, tiff_ba.coverage_notes);
-        assert_eq!(tiff_ab.coverage_notes.len(), 2, "{tiff_ab:?}");
-        assert!(tiff_ab.coverage_notes[0].contains("word/media/jpeg_a.png"));
-        assert!(tiff_ab.coverage_notes[1].contains("word/media/jpeg_b.png"));
+        let tiff_notes: Vec<&str> = tiff_ab.coverage_notes.iter().map(String::as_str).filter(|n| !is_header_withholding_note(n)).collect();
+        assert_eq!(tiff_notes.len(), 2, "{tiff_ab:?}");
+        assert!(tiff_notes[0].contains("word/media/jpeg_a.png"));
+        assert!(tiff_notes[1].contains("word/media/jpeg_b.png"));
     }
 
     #[test]
@@ -7175,9 +7192,10 @@ mod budget_tests {
             assert_eq!(report.verdict, verdict, "{report:?}");
             assert_eq!(report.findings.len(), 1, "{report:?}");
             assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", severity));
-            assert_eq!(report.coverage_notes.len(), usize::from(sample_format == 2), "{report:?}");
+            let non_header: Vec<&str> = report.coverage_notes.iter().map(String::as_str).filter(|n| !is_header_withholding_note(n)).collect();
+            assert_eq!(non_header.len(), usize::from(sample_format == 2), "{report:?}");
             if sample_format == 2 {
-                assert!(report.coverage_notes[0].contains("codec declined") && report.coverage_notes[0].contains("signed"), "{report:?}");
+                assert!(non_header[0].contains("codec declined") && non_header[0].contains("signed"), "{report:?}");
             }
         }
     }
@@ -7195,16 +7213,17 @@ mod budget_tests {
         ] {
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
             assert_eq!(report.verdict, verdict, "{report:?}");
+            let non_header: Vec<&str> = report.coverage_notes.iter().map(String::as_str).filter(|n| !is_header_withholding_note(n)).collect();
             match severity {
                 Some(severity) => {
                     assert_eq!(report.findings.len(), 1, "{report:?}");
                     assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", severity));
-                    assert!(report.coverage_notes.is_empty(), "{report:?}");
+                    assert!(non_header.is_empty(), "{report:?}");
                 }
                 None => {
                     assert!(report.findings.iter().all(|f| f.rule != "MEDIA-MAGIC"), "{report:?}");
-                    assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
-                    let note = &report.coverage_notes[0];
+                    assert_eq!(non_header.len(), 1, "{report:?}");
+                    let note = non_header[0];
                     assert!(note.contains("JPEG XL") && note.contains("not assessed") && note.contains("not graded"), "{report:?}");
                 }
             }
@@ -7238,8 +7257,9 @@ mod budget_tests {
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
             assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
             assert!(report.findings.iter().all(|f| f.rule != "MEDIA-MAGIC"), "{report:?}");
-            assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
-            let note = &report.coverage_notes[0];
+            let non_header: Vec<&str> = report.coverage_notes.iter().map(String::as_str).filter(|n| !is_header_withholding_note(n)).collect();
+            assert_eq!(non_header.len(), 1, "{report:?}");
+            let note = non_header[0];
             assert!(note.contains(format.name()) && note.contains("not assessed") && note.contains("not graded"), "{report:?}");
         }
     }
@@ -7500,7 +7520,7 @@ mod budget_tests {
         assert_eq!(exact.verdict, Verdict::Fail, "{exact:?}");
         let exact_dml: Vec<_> = exact.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
         assert_eq!(exact_dml.len(), 4, "{exact_dml:?}");
-        assert!(exact.coverage_notes.is_empty(), "{:?}", exact.coverage_notes);
+        assert!(exact.coverage_notes.iter().all(|n| is_header_withholding_note(n)), "{:?}", exact.coverage_notes);
     }
 
     #[test]
@@ -7743,8 +7763,9 @@ mod budget_tests {
         mixed.push(("undeclared.bin", vec![0]));
         let zip = tiny_zip(&mixed);
         let report = validate_bytes(&zip);
-        assert_eq!(report.coverage_notes[0], control.coverage_notes[0]);
-        assert!(report.coverage_notes[1].contains("has no relationships part"));
+        let non_header: Vec<&str> = report.coverage_notes.iter().map(String::as_str).filter(|n| !is_header_withholding_note(n)).collect();
+        assert_eq!(non_header[0], control.coverage_notes[0]);
+        assert!(non_header[1].contains("has no relationships part"));
         let capped = validate_bytes_limited(&zip, limits);
         assert_eq!(capped.verdict, Verdict::Fail);
         assert_eq!(capped.findings.len(), 1);
@@ -9889,17 +9910,20 @@ mod budget_tests {
         assert_ne!(capped.verdict, Verdict::Pass, "a truncated duplicate scan must not pass silently: {:?}", capped.findings);
         assert_eq!(capped.verdict, Verdict::Incomplete, "findings: {:?}", capped.findings);
         assert!(
-            capped.coverage_notes.iter().any(|n| n.contains("duplicate entry checking")),
-            "the coverage note must name duplicate checking as the incomplete check: {:?}",
+            capped.coverage_notes.iter().any(|n| n.contains("duplicate-entry tracking")),
+            "the coverage note must name duplicate-entry tracking as the incomplete check: {:?}",
             capped.coverage_notes
         );
 
-        // Regression control: under a generous budget the duplicate is reported exactly as before.
+        // Under Sol B, PKG-DUP-ENTRY is withheld, while D5 duplicate-record tracking still records the collapsed `_rels/.rels`.
         let full = validate_bytes_limited(&zip, Limits::default());
+        assert_eq!(full.verdict, Verdict::Incomplete, "{full:?}");
+        assert!(!full.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{full:?}");
+        assert!(full.header_withholdings.iter().any(|w| w.rule == "PKG-DUP-ENTRY"), "{full:?}");
         assert!(
-            full.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"),
-            "the duplicate must still be reported under a generous budget: {:?}",
-            full.findings
+            full.coverage_notes.iter().any(|n| n.contains("duplicate records for _rels/.rels")),
+            "D5 duplicate-record bookkeeping must still run under a generous budget: {:?}",
+            full.coverage_notes
         );
     }
 
@@ -9974,7 +9998,7 @@ mod budget_tests {
         );
         let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 7, ..Limits::default() });
         assert!(
-            capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate-entry tracking stopped early")),
             "expected central-directory truncation note: {:?}",
             capped_dir.coverage_notes
         );
@@ -10005,7 +10029,7 @@ mod budget_tests {
         );
         let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 6, ..Limits::default() });
         assert!(
-            capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate-entry tracking stopped early")),
             "expected central-directory truncation note: {:?}",
             capped_hidden.coverage_notes
         );
@@ -10043,7 +10067,7 @@ mod budget_tests {
             assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
             assert!(!report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "swap={swap}: {report:?}");
             assert!(
-                report.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+                report.coverage_notes.iter().any(|n| n.contains("duplicate-entry tracking stopped early")),
                 "swap={swap}: {:?}",
                 report.coverage_notes
             );
@@ -10322,7 +10346,8 @@ mod budget_tests {
         assert!(matches!(package::entry_point_profile(&trans_pkg), Resolution::One(package::EntryPointProfile::Transitional)));
         let trans_report = validate_bytes_limited(&trans_zip, Limits::default());
         assert_eq!(trans_report.verdict, Verdict::Pass, "{trans_report:?}");
-        assert!(trans_report.coverage_notes.is_empty(), "{trans_report:?}");
+        assert!(trans_report.findings.is_empty(), "{trans_report:?}");
+        assert!(trans_report.coverage_notes.iter().all(|n| is_header_withholding_note(n)), "{trans_report:?}");
 
         let strict_zip = tiny_zip(&[
             ("[Content_Types].xml", content_types()),
@@ -13046,7 +13071,7 @@ mod round8_fallback_contributor_tests {
             assert_ne!(spec.id(), grades::XML_DOCTYPE_ID, "XML-DOCTYPE must not have a RuleSpec in RULES");
             assert!(rule_ids.insert(spec.id()), "duplicate rule id in RULES: {}", spec.id());
         }
-        assert_eq!(rule_ids.len(), 59);
+        assert_eq!(rule_ids.len(), 58);
         assert!(rule_ids.insert(grades::XML_DOCTYPE_ID));
         let mut site_keys = HashSet::new();
         for &(variant, grade) in grades::SITE_GRADES {
@@ -13091,5 +13116,321 @@ mod round8_fallback_contributor_tests {
             let cell = resolve_doctype_cell(DOCTYPE_CELLS, Some(role), form).unwrap();
             assert!(cell.disposition() == DoctypeDisposition::MeasuredTolerated);
         }
+    }
+}
+
+#[cfg(test)]
+mod sol_b_tests {
+    use super::*;
+
+    const DOS_TIME: u16 = 0;
+    const DOS_DATE: u16 = 0x21 | (1 << 5);
+    const PLAIN: u16 = 20;
+    const RAW_0314: u16 = 0x0314;
+    const UNIFORM_45: u16 = 0x002D;
+
+    const ANCHOR_PARTS: &[(&str, u32, u32, &[u8])] = &[
+        (
+            "[Content_Types].xml",
+            0x1afb_8023,
+            668,
+            &[
+                165, 82, 187, 78, 195, 48, 20, 221, 249, 10, 203, 107, 149, 56, 48, 32, 132, 146, 116, 224, 49, 66, 135, 242, 1, 150, 125, 147, 88,
+                248, 37, 95, 183, 180, 127, 207, 117, 91, 58, 160, 80, 129, 24, 157, 243, 244, 137, 219, 229, 206, 89, 182, 133, 132, 38, 248, 142,
+                95, 215, 13, 103, 224, 85, 208, 198, 143, 29, 127, 91, 63, 87, 119, 156, 97, 150, 94, 75, 27, 60, 116, 124, 15, 200, 151, 253, 85,
+                187, 222, 71, 64, 70, 98, 143, 29, 159, 114, 142, 247, 66, 160, 154, 192, 73, 172, 67, 4, 79, 200, 16, 146, 147, 153, 142, 105, 20,
+                81, 170, 119, 57, 130, 184, 105, 154, 91, 161, 130, 207, 224, 115, 149, 139, 7, 239, 219, 71, 24, 228, 198, 102, 246, 180, 163, 207,
+                199, 34, 9, 44, 114, 246, 112, 36, 150, 172, 142, 203, 24, 173, 81, 50, 19, 46, 182, 94, 127, 75, 169, 78, 9, 53, 41, 15, 28, 156,
+                76, 196, 5, 17, 184, 152, 77, 40, 200, 207, 1, 39, 221, 43, 45, 147, 140, 6, 182, 146, 41, 191, 72, 71, 44, 241, 17, 146, 22, 58,
+                168, 141, 35, 101, 125, 217, 102, 166, 103, 24, 6, 163, 224, 172, 47, 110, 49, 5, 5, 136, 52, 185, 179, 245, 25, 113, 210, 248, 197,
+                133, 30, 68, 92, 165, 16, 145, 230, 76, 240, 247, 30, 95, 123, 21, 117, 69, 13, 34, 164, 108, 0, 127, 149, 72, 214, 255, 190, 56,
+                148, 95, 161, 65, 207, 100, 139, 195, 227, 234, 63, 1,
+            ],
+        ),
+        (
+            "_rels/.rels",
+            0x56a8_166c,
+            589,
+            &[
+                173, 146, 205, 74, 3, 65, 12, 128, 239, 62, 197, 144, 123, 119, 182, 21, 68, 164, 179, 189, 136, 208, 155, 72, 125, 128, 48, 147,
+                221, 29, 186, 243, 67, 38, 173, 237, 219, 59, 136, 138, 149, 90, 122, 240, 56, 153, 228, 203, 151, 144, 229, 234, 16, 38, 181, 39,
+                46, 62, 69, 3, 243, 166, 5, 69, 209, 38, 231, 227, 96, 224, 117, 243, 52, 187, 7, 85, 4, 163, 195, 41, 69, 50, 112, 164, 2, 171, 238,
+                102, 249, 66, 19, 74, 173, 41, 163, 207, 69, 85, 72, 44, 6, 70, 145, 252, 160, 117, 177, 35, 5, 44, 77, 202, 20, 235, 79, 159, 56,
+                160, 212, 39, 15, 58, 163, 221, 226, 64, 122, 209, 182, 119, 154, 127, 50, 160, 59, 97, 170, 181, 51, 192, 107, 55, 7, 181, 57, 102,
+                186, 134, 157, 250, 222, 91, 122, 76, 118, 23, 40, 202, 153, 22, 191, 50, 42, 25, 121, 32, 49, 240, 150, 216, 105, 247, 25, 110, 42,
+                22, 244, 121, 155, 197, 245, 54, 127, 79, 170, 3, 9, 58, 20, 212, 54, 49, 205, 50, 215, 106, 22, 95, 23, 251, 45, 84, 93, 158, 107,
+                184, 124, 100, 92, 18, 186, 253, 207, 245, 208, 65, 40, 58, 114, 151, 149, 48, 231, 47, 35, 125, 114, 5, 221, 59,
+            ],
+        ),
+        (
+            "word/document.xml",
+            0x10a5_cb94,
+            431,
+            &[
+                141, 80, 77, 111, 194, 48, 12, 189, 239, 87, 68, 185, 67, 10, 98, 19, 170, 104, 185, 76, 187, 77, 154, 180, 237, 7, 132, 196, 109,
+                34, 53, 113, 228, 152, 21, 246, 235, 151, 22, 80, 175, 187, 60, 127, 63, 251, 249, 112, 188, 132, 65, 252, 0, 101, 143, 177, 145,
+                155, 117, 37, 5, 68, 131, 214, 199, 190, 145, 223, 95, 111, 171, 189, 20, 153, 117, 180, 122, 192, 8, 141, 188, 66, 150, 199, 246,
+                233, 48, 214, 22, 205, 57, 64, 100, 81, 24, 98, 174, 199, 70, 58, 230, 84, 43, 149, 141, 131, 160, 243, 26, 19, 196, 82, 235, 144,
+                130, 230, 18, 82, 175, 70, 36, 155, 8, 13, 228, 92, 22, 132, 65, 109, 171, 234, 69, 5, 237, 163, 188, 211, 208, 127, 104, 176, 235,
+                188, 129, 215, 251, 1, 55, 18, 130, 65, 115, 17, 145, 157, 79, 89, 182, 229, 192, 19, 218, 235, 100, 211, 4, 52, 1, 183, 119, 165,
+                171, 8, 96, 193, 10, 29, 141, 67, 18, 157, 191, 240, 153, 224, 160, 166, 150, 9, 105, 198, 121, 48, 131, 225, 143, 121, 58, 245, 159,
+                191, 98, 156, 132, 110, 182, 219, 93, 121, 212, 88, 187, 226, 63, 239, 139, 175, 110, 13, 239, 154, 74, 150, 49, 149, 252, 238, 214,
+                66, 190, 119, 188, 132, 39, 100, 198, 176, 196, 3, 116, 143, 170, 154, 151, 62, 246, 169, 135, 0, 181, 188, 186, 253, 3,
+            ],
+        ),
+        (
+            "docProps/core.xml",
+            0x3041_f143,
+            262,
+            &[
+                101, 206, 193, 106, 195, 48, 16, 4, 208, 123, 191, 66, 232, 30, 175, 157, 64, 9, 70, 118, 110, 61, 247, 208, 124, 192, 178, 218, 216,
+                162, 210, 74, 72, 155, 146, 254, 125, 157, 82, 124, 233, 113, 152, 225, 49, 238, 242, 72, 209, 124, 113, 109, 33, 203, 100, 135, 174,
+                183, 134, 133, 178, 15, 178, 76, 246, 250, 241, 118, 56, 91, 211, 20, 197, 99, 204, 194, 147, 253, 230, 102, 47, 243, 139, 163, 50,
+                82, 174, 252, 94, 115, 225, 170, 129, 155, 217, 32, 105, 35, 149, 201, 174, 170, 101, 4, 104, 180, 114, 194, 214, 109, 11, 217, 202,
+                91, 174, 9, 117, 139, 117, 129, 130, 244, 137, 11, 195, 177, 239, 95, 33, 177, 162, 71, 69, 120, 130, 135, 178, 139, 246, 143, 244,
+                180, 147, 229, 94, 227, 47, 224, 9, 56, 114, 98, 209, 6, 67, 55, 128, 157, 157, 167, 81, 131, 70, 158, 207, 199, 211, 201, 160, 208,
+                154, 171, 185, 133, 135, 222, 43, 59, 216, 91, 7, 255, 174, 207, 63,
+            ],
+        ),
+        (
+            "docProps/app.xml",
+            0x8a85_a3ec,
+            211,
+            &[
+                77, 142, 193, 10, 194, 48, 16, 68, 239, 126, 69, 200, 189, 77, 245, 32, 34, 105, 139, 32, 222, 68, 15, 138, 231, 144, 108, 109, 160,
+                217, 13, 201, 42, 245, 239, 13, 30, 212, 227, 240, 102, 30, 163, 251, 57, 76, 226, 9, 41, 123, 194, 86, 46, 235, 70, 10, 64, 75, 206,
+                227, 189, 149, 215, 203, 161, 218, 72, 145, 217, 160, 51, 19, 33, 180, 242, 5, 89, 246, 221, 66, 159, 19, 69, 72, 236, 33, 139, 98,
+                192, 220, 202, 145, 57, 110, 149, 202, 118, 132, 96, 114, 93, 48, 22, 50, 80, 10, 134, 75, 76, 119, 69, 195, 224, 45, 236, 201, 62,
+                2, 32, 171, 85, 211, 172, 21, 204, 12, 232, 192, 85, 241, 43, 148, 157, 222, 197, 56, 121, 107, 184, 156, 234, 142, 222, 38, 202, 52,
+                176, 56, 125, 246, 226, 70, 201, 105, 245, 95, 209, 234, 119, 167, 123, 3,
+            ],
+        ),
+    ];
+
+    fn build_anchor_zip(version_for: impl Fn(&str, bool) -> u16) -> Vec<u8> {
+        let mut body = Vec::new();
+        let mut central = Vec::new();
+        for &(name, crc, raw_len, comp) in ANCHOR_PARTS {
+            let name_b = name.as_bytes();
+            let offset = u32::try_from(body.len()).unwrap_or(0);
+            let comp_len = u32::try_from(comp.len()).unwrap_or(0);
+            let name_len = u16::try_from(name_b.len()).unwrap_or(0);
+            let local_ver = version_for(name, true);
+            let central_ver = version_for(name, false);
+            body.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            body.extend_from_slice(&local_ver.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&8u16.to_le_bytes());
+            body.extend_from_slice(&DOS_TIME.to_le_bytes());
+            body.extend_from_slice(&DOS_DATE.to_le_bytes());
+            body.extend_from_slice(&crc.to_le_bytes());
+            body.extend_from_slice(&comp_len.to_le_bytes());
+            body.extend_from_slice(&raw_len.to_le_bytes());
+            body.extend_from_slice(&name_len.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(name_b);
+            body.extend_from_slice(comp);
+
+            central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&central_ver.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&8u16.to_le_bytes());
+            central.extend_from_slice(&DOS_TIME.to_le_bytes());
+            central.extend_from_slice(&DOS_DATE.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&comp_len.to_le_bytes());
+            central.extend_from_slice(&raw_len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_b);
+        }
+        let count = u16::try_from(ANCHOR_PARTS.len()).unwrap_or(0);
+        let cd_size = u32::try_from(central.len()).unwrap_or(0);
+        let cd_off = u32::try_from(body.len()).unwrap_or(0);
+        let mut out = body;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn v1_bytes() -> Vec<u8> {
+        build_anchor_zip(|name, _| if name == "[Content_Types].xml" { RAW_0314 } else { PLAIN })
+    }
+
+    fn v4_bytes() -> Vec<u8> {
+        build_anchor_zip(|_, _| PLAIN)
+    }
+
+    fn v5_bytes() -> Vec<u8> {
+        build_anchor_zip(|_, _| UNIFORM_45)
+    }
+
+    /// Test-only synthetic certified Sol B table used solely to verify the certified-hit evaluation
+    /// path without activating any uncertified row in production `SOL_B_TABLE`.
+    fn synthetic_certified_table() -> [SolBRow; 6] {
+        let mut table = SOL_B_TABLE;
+        table[3].status = RowStatus::Certified(VersionOutcome::Refused(
+            "[Content_Types].xml carries 0x0314 at local offset 4 and central offset 1341; synthetic test certification",
+        ));
+        table[4].status = RowStatus::Certified(VersionOutcome::Clean("V4-both-normalized synthetic test certification"));
+        table[5].status = RowStatus::Certified(VersionOutcome::Clean("V5-uniform-45 synthetic test certification"));
+        table
+    }
+
+    #[test]
+    fn certified_row_hits_yield_only_their_single_version_result_and_withhold_other_headers() {
+        let table = synthetic_certified_table();
+        let limits = Limits::default();
+
+        // R4 (V1): certified Refused -> PKG-ZIP-VERSION-NEEDED Error + Verdict::Fail, other headers still withheld.
+        let r4 = validate_bytes_inner(&v1_bytes(), limits, &table);
+        assert_eq!(r4.verdict, Verdict::Fail, "{r4:?}");
+        assert!(r4.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"), "{r4:?}");
+        assert_eq!(r4.findings.len(), 1, "{r4:?}");
+        assert_eq!((r4.findings[0].rule, r4.findings[0].severity, r4.findings[0].part.as_deref()), ("PKG-ZIP-VERSION-NEEDED", Severity::Error, None));
+        assert!(r4.findings[0].message.contains("Sol B row R4"), "{r4:?}");
+        assert_eq!(r4.header_withholdings.len(), 2, "only non-version header rules withhold on certified hit: {r4:?}");
+        assert_eq!(r4.header_withholdings[0].rule, "PKG-DUP-ENTRY");
+        assert_eq!(r4.header_withholdings[1].rule, "PKG-CASE-COLLISION");
+        for w in &r4.header_withholdings {
+            assert_eq!(w.row, Some("R4"));
+            assert_eq!(w.reason, OUTSIDE_VERSION_ONLY_SCOPE_REASON);
+        }
+
+        // R5 (V4) and R6 (V5): certified Clean -> zero version findings, version rule in checks_run,
+        // non-version header rules still withheld rule-scoped -> Verdict::Pass on remaining structural checks.
+        for (row_label, bytes) in [("R5", v4_bytes()), ("R6", v5_bytes())] {
+            let report = validate_bytes_inner(&bytes, limits, &table);
+            assert_eq!(report.verdict, Verdict::Pass, "{row_label}: {report:?}");
+            assert!(report.findings.is_empty(), "{row_label}: {report:?}");
+            assert!(report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"), "{row_label}: {report:?}");
+            assert_eq!(report.header_withholdings.len(), 2, "{row_label}: {report:?}");
+            assert_eq!(report.header_withholdings[0].rule, "PKG-DUP-ENTRY");
+            assert_eq!(report.header_withholdings[1].rule, "PKG-CASE-COLLISION");
+            for w in &report.header_withholdings {
+                assert_eq!(w.row, Some(row_label));
+                assert_eq!(w.reason, OUTSIDE_VERSION_ONLY_SCOPE_REASON);
+            }
+        }
+
+        // Near-miss (valid ZIP with 1-byte comment appended to V1) misses even the certified table ->
+        // withheld as outside scope, zero findings, no PKG-ZIP-VERSION-NEEDED credit, remaining checks Pass.
+        let mut near_miss = v1_bytes();
+        let eocd = near_miss.len() - 22;
+        near_miss[eocd + 20..eocd + 22].copy_from_slice(&1u16.to_le_bytes());
+        near_miss.push(b' ');
+        let miss = validate_bytes_inner(&near_miss, limits, &table);
+        assert_eq!(miss.verdict, Verdict::Pass, "{miss:?}");
+        assert!(miss.findings.is_empty(), "{miss:?}");
+        assert!(!miss.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"), "{miss:?}");
+        assert_eq!(miss.header_withholdings.len(), 3, "{miss:?}");
+        assert!(miss.header_withholdings.iter().all(|w| w.row.is_none() && w.reason == OUTSIDE_MEASURED_SCOPE_REASON));
+    }
+
+    #[test]
+    fn withheld_only_run_with_no_executed_checks_is_incomplete() {
+        // Direct withheld-only run (table hit and table miss) with zero executed checks must land
+        // Incomplete — never Pass — even though withhold_header does not set incomplete unconditionally.
+        for (label, bytes, expected_row) in [("hit-r4", v1_bytes(), Some("R4")), ("miss", b"unmeasured".to_vec(), None)] {
+            let mut acc = Acc::with_limits(Limits::default());
+            sol_b::evaluate_header_rules(&bytes, &SOL_B_TABLE, &mut acc);
+            let report = acc.finish();
+            assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+            assert!(report.checks_run.is_empty(), "{label}: {report:?}");
+            assert!(report.findings.is_empty(), "{label}: {report:?}");
+            assert_eq!(report.header_withholdings.len(), 3, "{label}: {report:?}");
+            assert_eq!(report.header_withholdings[0].row, expected_row, "{label}: {report:?}");
+        }
+
+        // Once at least one check actually executes with no real gap or error, rule-scoped
+        // withholdings allow Pass; a real Error still wins as Fail even with zero executed checks.
+        let mut with_check = Acc::with_limits(Limits::default());
+        sol_b::evaluate_header_rules(&v4_bytes(), &SOL_B_TABLE, &mut with_check);
+        with_check.ran("PKG-NOT-ZIP");
+        let passed = with_check.finish();
+        assert_eq!(passed.verdict, Verdict::Pass, "{passed:?}");
+        assert_eq!(passed.header_withholdings.len(), 3, "{passed:?}");
+
+        let mut with_error = Acc::with_limits(Limits::default());
+        sol_b::evaluate_header_rules(&v4_bytes(), &SOL_B_TABLE, &mut with_error);
+        with_error.add(&PKG_NOT_ZIP, None, "synthetic corrupt error".into());
+        let failed = with_error.finish();
+        assert_eq!(failed.verdict, Verdict::Fail, "{failed:?}");
+        assert_eq!(failed.header_withholdings.len(), 3, "{failed:?}");
+    }
+
+    #[test]
+    fn real_error_plus_coverage_gap_and_note_cap_stays_fail() {
+        // Verdict precedence: Fail > Incomplete (real gaps / note cap / withheld-only) > Pass.
+        let table = synthetic_certified_table();
+        let report = validate_bytes_inner(&v1_bytes(), Limits { notes: 1, ..Limits::default() }, &table);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-ZIP-VERSION-NEEDED" && f.severity == Severity::Error), "{report:?}");
+        assert_eq!(report.header_withholdings.len(), 2, "{report:?}");
+    }
+
+    #[test]
+    fn r1_digest_hits_withheld_row_and_length_mismatch_rejects_match() {
+        let Some(r1_sha) = SOL_B_TABLE[0].sha256 else {
+            panic!("R1 digest must be pinned");
+        };
+        let hit = sol_b::lookup_digest(12_345, &r1_sha, &SOL_B_TABLE);
+        let Some(row) = hit else {
+            panic!("R1 digest must match R1");
+        };
+        assert_eq!(row.id, RowId::R1);
+        assert!(matches!(row.status, RowStatus::Withheld(reason) if reason.contains("bytes lost")));
+
+        // MAJ-2 length binding: matching R4's digest at a different byte length must reject.
+        let Some(r4_sha) = SOL_B_TABLE[3].sha256 else {
+            panic!("R4 digest must be pinned");
+        };
+        assert!(sol_b::lookup_digest(1667, &r4_sha, &SOL_B_TABLE).is_some());
+        assert!(sol_b::lookup_digest(1668, &r4_sha, &SOL_B_TABLE).is_none());
+    }
+
+    #[test]
+    fn full_coverage_note_buffer_still_preserves_named_header_withholdings_and_incomplete() {
+        for note_cap in [0usize, 1, 2] {
+            let report = validate_bytes_limited(&v1_bytes(), Limits { notes: note_cap, ..Limits::default() });
+            assert_eq!(report.verdict, Verdict::Incomplete, "notes={note_cap}: {report:?}");
+            assert_eq!(report.header_withholdings.len(), 3, "notes={note_cap}: {report:?}");
+            assert_eq!(report.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED");
+            assert_eq!(report.header_withholdings[0].row, Some("R4"));
+            assert_eq!(report.header_withholdings[1].rule, "PKG-DUP-ENTRY");
+            assert_eq!(report.header_withholdings[2].rule, "PKG-CASE-COLLISION");
+        }
+    }
+
+    #[test]
+    fn unmeasured_archive_carrying_0314_is_withheld_not_graded() {
+        // Distinct archive bytes carrying 0x0314 in [Content_Types].xml (same version field as V1,
+        // different archive bytes -> different SHA-256) must NOT receive an extrapolated grade.
+        let mut custom = v1_bytes();
+        // Append a benign 1-byte ZIP comment (updating EOCD comment length from 0 to 1) so the ZIP
+        // stays a valid readable archive with identical entry contents and 0x0314 headers.
+        let eocd = custom.len() - 22;
+        custom[eocd + 20..eocd + 22].copy_from_slice(&1u16.to_le_bytes());
+        custom.push(b' ');
+        let report = validate_bytes(&custom);
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert!(report.findings.is_empty(), "{report:?}");
+        let non_header: Vec<&str> = report.coverage_notes.iter().map(String::as_str).filter(|n| !is_header_withholding_note(n)).collect();
+        assert_eq!(non_header, ["the main part word/document.xml has no relationships part; typed targets were not checked"], "{report:?}");
+        assert!(!report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"));
+        assert!(report.header_withholdings.iter().all(|w| w.row.is_none() && w.reason == OUTSIDE_MEASURED_SCOPE_REASON));
     }
 }

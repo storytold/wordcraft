@@ -33,7 +33,7 @@ fn case1_orphan_role_typed_parts_do_not_receive_measured_doctype_grade() {
         let mut orphan = Doc::minimal();
         orphan.add_with_override(part, ct, xml.clone());
         let report = validate_bytes(&orphan.build());
-        assert_eq!(report.verdict, Verdict::Pass, "{part}: orphan should not Fail: {report:?}");
+        crate::assert_header_withheld_pass_clean(&report);
         let finding = report
             .findings
             .iter()
@@ -78,7 +78,7 @@ fn case2_orphan_rels_cannot_select_custom_xml_item() {
     let mut base = Doc::minimal();
     base.add_with_override("customXml/item1.xml", "application/xml", item_xml);
     let base_report = validate_bytes(&base.build());
-    assert_eq!(base_report.verdict, Verdict::Pass, "{base_report:?}");
+    crate::assert_header_withheld_pass_clean(&base_report);
     let base_f = base_report.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
     assert_eq!((base_f.severity, base_f.evidence), (Severity::Warning, Evidence::ByConstruction));
 
@@ -87,7 +87,7 @@ fn case2_orphan_rels_cannot_select_custom_xml_item() {
     orphan_rels.add_with_override("customXml/item1.xml", "application/xml", item_xml);
     orphan_rels.set("word/_rels/unreached.xml.rels", rels_xml(&custom_rel));
     let orphan_report = validate_bytes(&orphan_rels.build());
-    assert_eq!(orphan_report.verdict, Verdict::Pass, "orphan .rels must not promote customXml to Fail: {orphan_report:?}");
+    crate::assert_header_withheld_pass_clean(&orphan_report);
     let orphan_f = orphan_report.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
     assert_eq!(
         (orphan_f.severity, orphan_f.evidence),
@@ -173,7 +173,7 @@ fn adjacent_other_measured_part_types_stay_warning_when_unreferenced_and_error_w
         let mut orphan = Doc::minimal();
         orphan.add_with_override(part, ct, xml.clone());
         let report = validate_bytes(&orphan.build());
-        assert_eq!(report.verdict, Verdict::Pass, "orphan {part}: {report:?}");
+        crate::assert_header_withheld_pass_clean(&report);
         let f = report
             .findings
             .iter()
@@ -208,7 +208,7 @@ fn adjacent_other_measured_part_types_stay_warning_when_unreferenced_and_error_w
     let mut upper_orphan = Doc::minimal();
     upper_orphan.add_with_override("word/settings.xml", upper_ct, settings_xml.clone());
     let uor = validate_bytes(&upper_orphan.build());
-    assert_eq!(uor.verdict, Verdict::Pass, "{uor:?}");
+    crate::assert_header_withheld_pass_clean(&uor);
     let uorf = uor
         .findings
         .iter()
@@ -245,7 +245,7 @@ fn adjacent_other_measured_part_types_stay_warning_when_unreferenced_and_error_w
         let mut orphan = Doc::minimal();
         orphan.add_with_override(part, ct, xml.clone());
         let report = validate_bytes(&orphan.build());
-        assert_eq!(report.verdict, Verdict::Pass, "orphan {part}: {report:?}");
+        crate::assert_header_withheld_pass_clean(&report);
         let f = report.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)).unwrap();
         assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "orphan {part}: {report:?}");
 
@@ -270,7 +270,7 @@ fn adjacent_other_measured_part_types_stay_warning_when_unreferenced_and_error_w
     let mut orphan_we = Doc::minimal();
     orphan_we.add_with_override("word/webextensions/webextension1.xml", webext_ct, webext_xml.clone());
     let orphan_we_report = validate_bytes(&orphan_we.build());
-    assert_eq!(orphan_we_report.verdict, Verdict::Pass, "{orphan_we_report:?}");
+    crate::assert_header_withheld_pass_clean(&orphan_we_report);
     let f = orphan_we_report
         .findings
         .iter()
@@ -318,7 +318,7 @@ fn custom_xml_item_rels_doctype_is_gated_on_owner_establishment() {
     orphan.set("customXml/_rels/item1.xml.rels", rels_doctype);
     orphan.set("word/_rels/unreached.xml.rels", rels_xml(&custom_rel));
     let orphan_report = validate_bytes(&orphan.build());
-    assert_eq!(orphan_report.verdict, Verdict::Pass, "orphan-selected customXml item rels must not Fail: {orphan_report:?}");
+    crate::assert_header_withheld_pass_clean(&orphan_report);
     let orphan_f = orphan_report
         .findings
         .iter()
@@ -466,7 +466,7 @@ fn incomplete_relationship_discovery_keeps_the_measured_grade() {
     let mut orphan = Doc::minimal();
     orphan.add_with_override("word/header1.xml", CT_HEADER, header_with_doctype());
     let orphan_report = validate_bytes(&orphan.build());
-    assert_eq!(orphan_report.verdict, Verdict::Pass, "{orphan_report:?}");
+    crate::assert_header_withheld_pass_clean(&orphan_report);
     assert_eq!(doctype_finding(&orphan_report, "word/header1.xml").severity, Severity::Warning);
 }
 
