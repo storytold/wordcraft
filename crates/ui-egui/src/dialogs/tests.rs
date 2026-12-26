@@ -3802,3 +3802,76 @@ fn modify_style_for_new_documents_with_a_read_only_template() {
     let fields = fields_of(h.state(), "modifyStyle");
     assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
 }
+
+/// Even a focused number field leaves both the mouse wheel and trackpad to the view.
+#[test]
+fn formatting_fields_ignore_scroll_and_keep_arrow_keys() {
+    use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, accesskit::Role};
+
+    for (dialog, label) in [("font", "Spacing (pt):"), ("font", "Points and above"), ("paragraph", "Spacing before")] {
+        let mut app = app_with("Kilns");
+        let _ = app.run("select.all", json!({}));
+        let _ = app.run("format.set", json!({"props": {"kern": 14, "spacing": 2}}));
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        open_named(&mut h, dialog, json!({}));
+        h.run_steps(3);
+        let value = |h: &egui_kittest::Harness<'_, WordApp>| {
+            h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().numeric_value().expect("number")
+        };
+        let before = value(&h);
+        for (source, unit, amount) in
+            [(MouseWheelSource::Wheel, MouseWheelUnit::Line, 1.0), (MouseWheelSource::Trackpad, MouseWheelUnit::Point, 30.0)]
+        {
+            for modifiers in [Modifiers::NONE, Modifiers::ALT] {
+                let field = h.get_by_role_and_label(Role::SpinButton, label);
+                field.click();
+                h.run_steps(3);
+                let field = h.get_by_role_and_label(Role::SpinButton, label);
+                assert!(field.is_focused(), "{label} has focus");
+                h.event(egui::Event::PointerMoved(field.rect().center()));
+                h.step();
+                h.event(egui::Event::MouseWheel { unit, delta: egui::vec2(0.0, amount), phase: egui::TouchPhase::Move, modifiers, source });
+                h.run_steps(3);
+                assert_eq!(value(&h), before, "{source:?} with {modifiers:?} must not edit {label}");
+            }
+        }
+        h.key_press(egui::Key::ArrowUp);
+        h.run_steps(3);
+        assert!(value(&h) > before, "ArrowUp still steps {label}");
+        h.key_press(egui::Key::ArrowDown);
+        h.run_steps(3);
+        assert_eq!(value(&h), before, "ArrowDown reverses the step for {label}");
+    }
+}
+
+/// In a short window the Font body must actually scroll, even with the pointer over a focused field.
+#[test]
+fn font_dialog_scroll_over_spacing_moves_the_body() {
+    use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, accesskit::Role};
+
+    for (source, unit, delta) in [(MouseWheelSource::Wheel, MouseWheelUnit::Line, -1.0), (MouseWheelSource::Trackpad, MouseWheelUnit::Point, -30.0)] {
+        let mut h = app_harness(app_with("Kilns"));
+        h.set_size(egui::vec2(1000.0, 360.0));
+        h.run_steps(2);
+        open_named(&mut h, "font", json!({}));
+        h.run_steps(3);
+        let field = |h: &egui_kittest::Harness<'_, WordApp>| {
+            let spacing = h.get_by_role_and_label(Role::SpinButton, "Spacing (pt):");
+            let top = h.get_by_role_and_label(Role::Dialog, "Font").rect().top();
+            (spacing.rect().center().y - top, spacing.accesskit_node().numeric_value().expect("spacing"))
+        };
+        h.get_by_role_and_label(Role::SpinButton, "Spacing (pt):").click();
+        h.run_steps(3);
+        let spacing = h.get_by_role_and_label(Role::SpinButton, "Spacing (pt):");
+        assert!(spacing.is_focused());
+        h.event(egui::Event::PointerMoved(spacing.rect().center()));
+        h.step();
+        let (before, value) = field(&h);
+        h.event(egui::Event::MouseWheel { unit, delta: egui::vec2(0.0, delta), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE, source });
+        h.run_steps(3);
+        let (after, current) = field(&h);
+        assert!(after < before, "{source:?} should scroll the dialog body up: {before} -> {after}");
+        assert_eq!(current, value, "{source:?} must leave spacing unchanged");
+    }
+}
