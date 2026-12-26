@@ -13,7 +13,8 @@ fn lines(text: &[(&str, &CharProps)], props: ParaProps) -> Vec<Line> {
         p.insert_text(n, t, c).unwrap();
         p.mark = (*c).clone();
     }
-    p.props = ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Multiple(1.0)), ..props };
+    p.props =
+        ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: props.line_spacing.or(Some(LineSpacing::Multiple(1.0))), ..props };
     let mut d = Document::new();
     d.body = vec![wordcraft_doc::para_block(p)];
     let l = super::lay(&d);
@@ -41,6 +42,24 @@ fn a_wrapped_line_of_only_a_tab_or_spaces_is_as_tall_as_they_are() {
         assert!(small < text - 1.0, "10 pt {blank:?}: {small}, 14 pt text: {text}");
         assert!(big > text2 + 1.0, "20 pt {blank:?}: {big}, 14 pt text: {text2}");
     }
+}
+
+/// Double spacing adds the height of the tallest run to a line of only spaces, as to a line of
+/// text, not that of the ascent and descent its fonts reach together.
+#[test]
+fn double_spacing_adds_the_tallest_run_to_a_line_of_only_spaces() {
+    let font = |f: &str, size: f32| CharProps { font: Some(f.into()), size: Some(size), ..Default::default() };
+    let (sans, serif, wide) = (font("Inter", 12.0), font("Source Serif 4", 10.5), "n".repeat(100));
+    let height = |blanks: &[&CharProps], m: f32| {
+        let mut text: Vec<_> = blanks.iter().map(|c| (" ", *c)).collect();
+        text.push((&wide, &sans));
+        lines(&text, ParaProps { line_spacing: Some(LineSpacing::Multiple(m)), ..Default::default() })[0].height
+    };
+    let tallest = height(&[&sans], 1.0).max(height(&[&serif], 1.0));
+    let mixed = height(&[&sans, &serif], 1.0);
+    assert!(mixed > tallest + 0.1, "the fonts don't make a taller line together: {mixed} vs {tallest}");
+    let double = height(&[&sans, &serif], 2.0);
+    assert!((double - mixed - tallest).abs() < 0.01, "double {double}, single {mixed}, tallest run {tallest}");
 }
 
 /// Word (docxide-pdf `top-aligned-lowered-run`): lowered text makes a line with

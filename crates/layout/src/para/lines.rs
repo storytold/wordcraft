@@ -664,6 +664,7 @@ impl<'e> Breaker<'e> {
             let blanks = pl.clusters.get(c0..c1).into_iter().flatten().filter(|c| matches!(c.kind, ClKind::Space | ClKind::Tab));
             for (a, d) in blanks.filter_map(|c| pl.styles.get(c.style as usize)).map(|s| s.line_extent(false)) {
                 (ex.asc, ex.desc) = (ex.asc.max(a), ex.desc.max(d));
+                ex.single = ex.single.max(a + d);
             }
         }
         if ex.asc == 0.0
