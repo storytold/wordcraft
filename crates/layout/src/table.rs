@@ -457,7 +457,7 @@ pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
         return first_row_left_border(t, &borders, last) / 2.0 - start;
     }
     if ctx.doc.settings.effective_compat_mode() < 15 {
-        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - table_indent(ctx, t, style.as_ref()).unwrap_or(0.0)
+        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - table_indent(ctx, t).unwrap_or(0.0)
     } else {
         -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0
     }
@@ -499,9 +499,9 @@ fn legacy_outdent(t: &Table, indent: Option<f32>, style: Option<&TableStyleProps
     if indent.is_some() || style.is_some() { first_cell_left_margin_in(t, def) } else { 0.0 }
 }
 
-/// A table's indent: its own, else the default table style's when it has no style (`style`).
-fn table_indent(ctx: &Ctx, t: &Table, style: Option<&TableStyleProps>) -> Option<f32> {
-    t.props.indent.or_else(|| if style.is_none() { ctx.doc.styles.default_table_style_indent() } else { None })
+/// A table's indent: its own, else the default table style's when it names no style.
+fn table_indent(ctx: &Ctx, t: &Table) -> Option<f32> {
+    t.props.indent.or_else(|| if t.props.style.is_none() { ctx.doc.styles.default_table_style_indent() } else { None })
 }
 
 /// What a table style gives the cells in one set of parts: shading, vertical alignment and each
@@ -746,7 +746,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // Word 2013 and later (compatibility mode 15) put the table's border at the margin (plus its
     // indent); earlier modes line the first cell's text up with it instead, outside cells.
     let margins_def = default_margins(t, style);
-    let set_indent = table_indent(ctx, t, style);
+    let set_indent = table_indent(ctx, t);
     let indent = set_indent.unwrap_or(0.0);
     let tborders = table_borders(t, style);
     // A right-to-left table (`w:bidiVisual`) mirrors: its first column stands at the right, its
