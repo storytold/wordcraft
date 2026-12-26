@@ -289,6 +289,66 @@ pub fn symbol_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
     (resolved.substituted || one_em(line_metrics(&resolved.face), resolved.face.upem)).then_some(m)
 }
 
+/// The (ascent, descent) in em of the line Word gives an East Asian font that isn't installed here
+/// (`resolved` is a substitute): Word makes the line of such a font 1.3 times its own ascent and
+/// descent, half of the extra above and half below. Measured in Word's PDFs: SimSun 12 pt fills one
+/// 15.6 pt grid line with its baseline 12.15 pt down, Microsoft YaHei 12 pt needs two, and lines in
+/// Arial Unicode MS, which also has the East Asian scripts, are 1.742 em apart; Yu Mincho 10.5 pt
+/// lines are 17.5 pt apart and Meiryo UI 9 pt ones at 1.6 spacing 23.76 pt.
+///
+/// The numbers are the ascent and descent in the `hhea` table of the font embedded in Word's PDFs,
+/// except for: NSimSun, MS PMincho, MS PGothic, MS UI Gothic and MingLiU, taken as the font whose
+/// file they share (Microsoft's font list); Gulim and Dotum, as Windows reports them (#12066); and
+/// KaiTi and FangSong, not measured, taken as SimHei from the same foundry.
+/// Yu Gothic Light and DengXian Light have no entry: no PDF at hand shows a line in them.
+///
+/// Only for fonts that aren't installed: an installed one keeps the line of its own metrics, without
+/// the 1.3 (#2713).
+pub fn east_asian_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
+    if !resolved.substituted {
+        return None;
+    }
+    let (ascent, descent) = family.split(';').find_map(|f| match f.trim().to_lowercase().as_str() {
+        "arial unicode ms" => Some((1.069, 0.271)),
+        "simsun"
+        | "宋体"
+        | "nsimsun"
+        | "新宋体"
+        | "simhei"
+        | "黑体"
+        | "kaiti"
+        | "楷体"
+        | "fangsong"
+        | "仿宋"
+        | "ms mincho"
+        | "ｍｓ 明朝"
+        | "ms pmincho"
+        | "ｍｓ ｐ明朝"
+        | "ms gothic"
+        | "ｍｓ ゴシック"
+        | "ms pgothic"
+        | "ｍｓ ｐゴシック"
+        | "ms ui gothic"
+        | "batang"
+        | "바탕"
+        | "gulim"
+        | "굴림"
+        | "dotum"
+        | "돋움" => Some((0.859, 0.141)),
+        "pmingliu" | "新細明體" | "mingliu" | "細明體" => Some((0.801, 0.199)),
+        "microsoft yahei" | "微软雅黑" => Some((1.058, 0.262)),
+        "malgun gothic" | "맑은 고딕" => Some((1.088, 0.242)),
+        "yu mincho" | "游明朝" => Some((0.995, 0.292)),
+        "yu gothic" | "游ゴシック" => Some((0.880, 0.222)),
+        "meiryo" | "メイリオ" => Some((1.060, 0.440)),
+        "meiryo ui" => Some((1.060, 0.210)),
+        "dengxian" | "等线" => Some((0.810, 0.232)),
+        _ => None,
+    })?;
+    let extra = 0.15 * (ascent + descent);
+    Some((ascent + extra, descent + extra))
+}
+
 /// Is a line's (ascent, descent) one `upem` em tall?
 fn one_em((ascent, descent): (f64, f64), upem: f64) -> bool {
     upem > 0.0 && ((ascent + descent) / upem - 1.0).abs() < 0.005
