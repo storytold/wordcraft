@@ -184,7 +184,7 @@ fn is_a_commands_page_key(app: &WordApp, ctx: &egui::Context, mv: NavMove, m: Mo
     };
     let chord = craft::keymap::Chord::parse(&format!("Mod+{}{key}", if m.extend { "Shift+" } else { "" }));
     let Some(command) = chord.ok().and_then(|chord| holder(ctx, &chord)) else { return false };
-    let finds = ["edit.findNext", "edit.findPrevious"].map(CommandRef::new).contains(&command);
+    let finds = crate::app::command_board::FIND_COMMANDS.map(CommandRef::new).contains(&command);
     !(finds && app.session.find.query.is_empty())
 }
 

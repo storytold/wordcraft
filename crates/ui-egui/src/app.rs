@@ -307,7 +307,7 @@ impl WordApp {
         if self.host.lang() != lang.craft_lang() {
             self.host = std::sync::Arc::new(self.host.with_lang(lang.craft_lang()));
         }
-        let commands: CommandInput = self.command_input();
+        let commands: CommandInput = self.command_input().shortcut_repeats(self.active_viewport(), command_board::repeated_while_held());
         FrameInput::new(self.root_env()).commands(commands).host(self.host.clone())
     }
 
