@@ -1044,8 +1044,9 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     // story (or restore the saved selection if that story had no match, #9063 / #9186).
     for results in found.into_iter().rev() {
         let is_orig = results[0].a.story == orig_story;
+        let changed = results.iter().any(|f| !f.identity);
         replace_found(s, results)?;
-        if s.doc.settings.track_changes && is_orig {
+        if s.doc.settings.track_changes && is_orig && changed {
             orig_story_sel = Some(s.sel.clone());
         }
     }
@@ -1080,6 +1081,8 @@ fn replacement_fragment(s: &Session, f: &Found, props: &wordcraft_doc::CharProps
     let mut fragment = s.doc.copy_range(&f.a, &f.b);
     fragment.source = Some(s.document_id());
     fragment.blocks.clear();
+    let destination = s.doc.para_at(&f.a);
+    let mut sources = std::collections::HashMap::new();
     let mut seen = std::collections::HashSet::new();
     let mut objects = f.objects.iter().peekable();
     let text = f.rep.as_deref().unwrap_or_default();
@@ -1087,13 +1090,18 @@ fn replacement_fragment(s: &Session, f: &Found, props: &wordcraft_doc::CharProps
     for (end, separator) in text.match_indices(['\r', '\u{2029}']).chain(std::iter::once((text.len(), ""))) {
         let part = &text[start..end];
         let mut p = Paragraph::new();
+        if let Some(dest) = destination {
+            p.props.clone_from(&dest.props);
+            p.mark.clone_from(&dest.mark);
+        }
         let mut from = 0;
         while let Some((offset, pos)) = objects.next_if(|(off, _)| *off < end) {
             let off = offset - start;
             p.insert_text(p.len(), &part[from..off], props)?;
             from = off + OBJ.len_utf8();
             let Some(src) = s.doc.para_at(pos) else { continue };
-            let Some(obj) = src.object_at(pos.off) else { continue };
+            let by_offset = sources.entry(&pos.path).or_insert_with(|| src.objects_with_offsets().collect::<std::collections::HashMap<_, _>>());
+            let Some(&obj) = by_offset.get(&pos.off) else { continue };
             if matches!(
                 obj,
                 InlineObject::NoteRef { .. }
@@ -1125,7 +1133,10 @@ fn paste_replacement(s: &mut Session, f: &Found) -> Result<(), CmdError> {
     if f.objects.is_empty() {
         return super::paste_text(s, f.rep.as_deref().unwrap_or_default());
     }
-    let fragment = replacement_fragment(s, f, &s.typing_props())?;
+    let mut props = s.typing_props().without_symbol();
+    props.ins = None;
+    props.del = None;
+    let fragment = replacement_fragment(s, f, &props)?;
     super::paste::insert_as_is(s, fragment)
 }
 

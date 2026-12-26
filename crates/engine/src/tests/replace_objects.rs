@@ -119,3 +119,52 @@ fn retained_read_only_control_skips_only_its_match() {
     assert_eq!(run(&mut s, "edit.replaceAll", params)["replaced"], 1);
     assert_eq!(s.doc.body[0].as_para().unwrap().text, "\u{fffc}old\u{fffc} new");
 }
+
+fn replace_around_note(props: wordcraft_doc::CharProps) -> wordcraft_doc::CharProps {
+    let mut s = with_note("a", 1);
+    s.doc.para_mut(s.sel.focus.story, &s.sel.focus.path).unwrap().runs[0].props = props;
+    let params = json!({"text":"a^g","with":"b^&"});
+    run(&mut s, "edit.find", params.clone());
+    run(&mut s, "edit.replace", params);
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.text, "ba\u{fffc}");
+    p.props_of_char(0).clone()
+}
+
+#[test]
+fn replacement_text_drops_inherited_revision() {
+    let props = replace_around_note(wordcraft_doc::CharProps { ins: Some(7), ..Default::default() });
+    assert_eq!((props.ins, props.del), (None, None));
+}
+
+#[test]
+fn replacement_text_drops_symbol_font() {
+    let props = replace_around_note(wordcraft_doc::CharProps { sym_font: Some("Symbol".into()), ..Default::default() });
+    assert!(props.sym_font.is_none());
+}
+
+#[test]
+fn tracked_identity_keeps_waiting_format() {
+    let mut s = mixed();
+    s.doc.settings.track_changes = true;
+    s.pending = Some(wordcraft_doc::CharProps { bold: Some(true), ..Default::default() });
+    s.pending_at = Some(s.sel.focus.clone());
+    run(&mut s, "edit.replaceAll", json!({"text":"^g","with":"^&"}));
+    assert_eq!(s.pending.and_then(|p| p.bold), Some(true));
+    assert_eq!(s.pending_at, Some(s.sel.focus));
+}
+
+#[test]
+fn split_replacement_keeps_paragraph_format() {
+    let mut s = mixed();
+    let p = s.doc.para_mut(s.sel.focus.story, &s.sel.focus.path).unwrap();
+    p.props.align = Some(wordcraft_doc::props::Align::Right);
+    p.mark.italic = Some(true);
+    let expected = (p.props.clone(), p.mark.clone());
+    run(&mut s, "edit.replaceAll", json!({"text":"o^g","with":"^&^pmiddle^pnext"}));
+    assert_eq!(s.doc.body.len(), 3);
+    for block in &s.doc.body {
+        let p = block.as_para().unwrap();
+        assert_eq!((&p.props, &p.mark), (&expected.0, &expected.1));
+    }
+}
