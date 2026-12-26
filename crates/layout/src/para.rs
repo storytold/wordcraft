@@ -43,9 +43,7 @@ pub use grid::{Exclusion, Grid, is_east_asian};
 #[cfg(test)]
 use lines::break_lines;
 pub(crate) use lines::{block_spans, takes_room};
-pub use model::{
-    CellText, ClKind, Cluster, Enclosed, FitObjects, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, VisCl,
-};
+pub use model::{CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, VisCl};
 #[cfg(test)]
 pub(crate) use paragraph::glue_objects;
 pub use paragraph::layout_para;
@@ -103,7 +101,8 @@ pub struct ParaLayout {
     /// Inline objects that hold text (text boxes and shapes with a story): a line of them is not
     /// a line of only pictures, and keeps its font's descent (#2454).
     pub text_objects: Vec<usize>,
-    /// Inline pictures, shapes, groups and charts that hold no text: what a text box cuts off.
+    /// Inline pictures, shapes, groups and charts laid out at their own size
+    /// ([`ParaEnv::fit_objects`]): what a text box cuts off.
     pub(crate) pictures: Vec<usize>,
     /// Ruby (Phonetic Guide) text over base-text clusters, in cluster order.
     pub rubies: Vec<RubyLayout>,
@@ -234,7 +233,7 @@ impl ParaLayout {
             })
             .collect()
     }
-    /// The room `line`'s inline pictures, shapes and charts without text take, in the paragraph's frame.
+    /// The room `line`'s inline pictures, shapes and charts of their own size take, in the paragraph's frame.
     pub(crate) fn drawings<'a>(&'a self, line: &'a Line) -> impl Iterator<Item = wordcraft_geom::Rect> + 'a {
         (line.c0..line.c1).filter_map(|k| {
             let c = self.clusters.get(k)?;
@@ -403,7 +402,7 @@ mod label_spacing_tests {
             eq_number: 0,
             numeral: crate::NumeralMode::default(),
             read_line_spacing: None,
-            fit_objects: FitObjects::No,
+            fit_objects: false,
             fitted: &[],
             joined: false,
         };
@@ -621,7 +620,7 @@ mod tests {
             eq_number: 0,
             numeral: Default::default(),
             read_line_spacing: None,
-            fit_objects: FitObjects::No,
+            fit_objects: false,
             fitted: &[],
             joined: false,
         };

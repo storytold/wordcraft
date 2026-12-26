@@ -4,7 +4,7 @@ use super::chars::caps_char;
 use super::grid::{auto_space, snap_chars};
 use super::justify::hyphenation_points;
 use super::lines::break_lines;
-use super::model::{ClKind, Cluster, Enclosed, FitObjects, Glyph, Label, LabelRun, ParaEnv, RubyLayout, StyleRun, undrawable_bullet};
+use super::model::{ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, ParaEnv, RubyLayout, StyleRun, undrawable_bullet};
 use super::proof::{ProofRun, is_list_item, proof_issues};
 use wordcraft_fonts::ShapeContext;
 
@@ -401,8 +401,8 @@ impl<'a> Shaped<'a> {
             && float.wrap == wordcraft_doc::para::Wrap::Inline
             && !float.hidden
         {
-            // In Print Layout a picture wider than the line keeps its size; reading columns
-            // scale oversized drawings to fit, and text boxes those with text (`FitObjects`).
+            // In Print Layout a picture wider than the line keeps its size. Reading columns
+            // and some lines of text boxes scale oversized drawings to fit (`ParaEnv::fit_objects`).
             let maxw = (env.width - cx.rp.indent_left.max(0.0) - cx.rp.indent_right.max(0.0)).max(18.0);
             let h = env.fitted.iter().find(|(i, _)| *i == k).map_or(saved_h, |(_, h)| *h);
             // A horizontal rule takes its whole line; display draws it at its share. Measured for
@@ -421,12 +421,10 @@ impl<'a> Shaped<'a> {
             // so a rounding error in the stored points cannot cost a whole twip.
             let h = if env.doc.settings.odf.is_some() { h } else { (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32 };
             let (w, h) = (w.clamp(1.0, 4000.0), h.clamp(1.0, 4000.0));
-            let text = !o.text_boxes().is_empty();
-            if !text {
+            if !env.fit_objects {
                 self.pictures.push(k);
             }
-            let fit = env.fit_objects == FitObjects::All || (env.fit_objects == FitObjects::Text && text);
-            let s = if fit && w > maxw { maxw / w } else { 1.0 };
+            let s = if env.fit_objects && w > maxw { maxw / w } else { 1.0 };
             // The line makes room for effects (shadows) around the picture too, and
             // for a rotated one's bounds, as Word does.
             let [el, et, er, eb] = float.effect_extent();

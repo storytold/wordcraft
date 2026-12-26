@@ -557,9 +557,9 @@ impl DocLayout {
         let frames: Vec<_> = [&p.items, &p.header, &p.footer].into_iter().flat_map(|items| crate::display::text_frames(items)).collect();
         cands.retain(|o| {
             let StoryRef::Part(id) = o.story else { return true };
-            // (A text box, alone or in a group, is drawn whole.)
-            let holds_text = |b: GroupBox<'_>| b.story == o.story && *b.path == o.path && b.off == o.off;
-            if o.floating() || o.text_box.is_some() || [&p.items, &p.header, &p.footer].into_iter().flat_map(|i| group_boxes_in(i)).any(holds_text) {
+            // (Drawings fitted to their line are drawn whole.)
+            let whole = |it: &Placed| matches!(it, Placed::Lines { story, path, para, .. } if *story == o.story && *path == o.path && para.pictures.is_empty());
+            if o.floating() || [&p.items, &p.header, &p.footer].into_iter().flatten().any(whole) {
                 return true;
             }
             let frame = crate::display::box_of(&frames, id, o.rect.x, o.rect.y).and_then(|k| frames.get(k));

@@ -1070,3 +1070,50 @@ fn a_line_with_a_check_box_that_does_not_fit_is_left_out() {
     let (_, small) = shown(all[1].1 - top + 5.0 + BOX_INSET_Y);
     assert_eq!(small.len(), 1);
 }
+
+/// What is cut off is measured for pictures in a box's own paragraphs only: in a table's cells they
+/// are fitted to the cell and left whole, so they don't run over the cells beside them.
+#[test]
+fn a_picture_in_a_table_cell_of_a_text_box_is_fitted_to_the_cell() {
+    crate::test_fonts();
+    for turn in [TextDirection::Down, TextDirection::Horizontal] {
+        let mut d = Document::from_text("");
+        let id = text_box(&mut d, 0, "", 144.0, 72.0, TextBody::default());
+        let mut t = wordcraft_doc::Table::new(1, 2, 120.0);
+        t.props.fixed = true;
+        t.rows[0].cells[0].props.text_direction = turn;
+        t.rows[0].cells[0].blocks = vec![para_with("x", super::picture(100.0, 20.0, Default::default()))];
+        d.parts.get_mut(&id).unwrap().blocks = vec![std::sync::Arc::new(Block::Table(t))];
+        let draws = display::page_display(&d, &lay(&d).pages[0], &Default::default());
+        let mut found = Vec::new();
+        cuts(&draws, None, &mut found);
+        assert!(found.iter().any(|(drawing, _)| *drawing) && found.iter().all(|(_, clip)| clip.is_none()), "{turn:?}: {found:?}");
+        if turn == TextDirection::Horizontal {
+            let w = super::flat(draws).iter().find_map(|x| match x {
+                display::Draw::Shape { rect, kind: wordcraft_doc::para::ShapeKind::Rectangle, .. } => Some(rect.w),
+                _ => None,
+            });
+            assert!(w.is_some_and(|w| w <= 60.0), "{w:?}");
+        }
+    }
+}
+
+/// A box with text beside a picture that is too wide isn't cut off either: its text wouldn't be.
+#[test]
+fn a_text_box_beside_a_picture_too_wide_for_their_box_stays_whole() {
+    crate::test_fonts();
+    let mut d = Document::from_text("");
+    let outer = text_box(&mut d, 0, "", 144.0, 72.0, TextBody::default());
+    let inner = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Words", Default::default()))]);
+    let mut nested = super::picture(100.0, 100.0, Default::default());
+    if let InlineObject::Shape { story, .. } = &mut nested {
+        *story = Some(inner);
+    }
+    let mut p = Paragraph::with_text("", Default::default());
+    p.insert_object(0, nested, &Default::default()).unwrap();
+    p.insert_object(0, super::picture(400.0, 20.0, Default::default()), &Default::default()).unwrap();
+    d.parts.get_mut(&outer).unwrap().blocks = vec![para_block(p)];
+    let mut found = Vec::new();
+    cuts(&display::page_display(&d, &lay(&d).pages[0], &Default::default()), None, &mut found);
+    assert!(found.iter().any(|(drawing, _)| *drawing) && found.iter().all(|(_, clip)| clip.is_none()), "{found:?}");
+}
