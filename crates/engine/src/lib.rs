@@ -89,6 +89,9 @@ pub enum CmdError {
     ClipboardEmpty,
     #[error("{0}")]
     Failed(String),
+    /// A file to be read needs a password, or the one given is wrong.
+    #[error("{0}")]
+    Password(String),
 }
 
 impl From<wordcraft_doc::DocError> for CmdError {

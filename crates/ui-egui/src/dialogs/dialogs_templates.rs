@@ -3,6 +3,8 @@
 //! `styles.copyFrom`, `styles.delete`, `styles.rename`), so agents get the same result without
 //! the dialogs.
 
+use std::path::PathBuf;
+
 use craft::behavior::{ColumnWidth, EditEvent, Selection, SelectionChange, item_source::keyed};
 use craft::host::PickRequest;
 use craft::ui::choice::Checkbox;
@@ -21,8 +23,12 @@ use craft::ui::style::SurfaceKind;
 use egui::{Context, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wordcraft_engine::cmd::templates::local_path;
+use wordcraft_engine::file_access::{self, check_read};
+use wordcraft_engine::io::{FileStamp, Password, file_stamp, needs_password, wrong_password};
 
 use super::host::{Asks, DialogHooks, Filed, Settle, WordForm, open_form, open_with};
+use super::prompts::open_organizer_password;
 use super::styles::{action, label};
 use crate::WordApp;
 
@@ -173,6 +179,37 @@ pub(crate) struct OrganizerDialog {
     right: String,
     message: String,
     requests: Vec<Request>,
+    /// The file whose styles `other` lists.
+    loaded: Option<LoadedFile>,
+}
+
+/// A file the Organizer reads.
+struct LoadedFile {
+    /// As `file` named it.
+    path: String,
+    /// Taken before reading it.
+    source: FileSource,
+    /// Kept in memory only, for the person's own Copy.
+    password: Option<Password>,
+}
+
+impl LoadedFile {
+    /// `path` as it is now, to be read without a password.
+    fn new(app: &WordApp, path: &str) -> LoadedFile {
+        LoadedFile { path: path.to_string(), source: file_source(app, path), password: None }
+    }
+}
+
+/// The local file a path names, with its stamp; `None` when it names none.
+pub(crate) type FileSource = Option<(PathBuf, Option<FileStamp>)>;
+
+/// The local file `path` names from this document, as it is on disk now.
+pub(super) fn file_source(app: &WordApp, path: &str) -> FileSource {
+    local_path(path, app.session.path.as_deref()).map(|file| {
+        // Not even a look at a file the engine wouldn't read (an agent's folders).
+        let stamp = check_read(&file.to_string_lossy()).ok().and_then(|()| file_stamp(&file));
+        (file, stamp)
+    })
 }
 
 fn glyph(ty: &str) -> &'static str {
@@ -192,10 +229,35 @@ fn text_of(x: &Value, k: &str) -> String {
 /// Opens the Organizer with `file` (the typed or attached template) on the right, over `parent` when it has one.
 pub(crate) fn open_organizer(app: &mut WordApp, file: &str, parent: Option<DialogId>) -> DialogId {
     let mut dialog = OrganizerDialog::new(app, file);
-    if !file.is_empty() {
-        dialog.load(app, file);
+    let loaded = (!file.is_empty()).then(|| (LoadedFile::new(app, file), OrganizerDialog::read_other(app, file, None)));
+    let mut protected = None;
+    if let Some((record, loaded)) = loaded {
+        if matches!(&loaded, Err(e) if needs_password(e)) {
+            protected = Some(record.source);
+        } else {
+            dialog.apply_loaded(record, loaded);
+        }
     }
-    open_with(app, parent, dialog, DialogHooks { prepare: Some(organizer_prepare), settle: organizer_settle })
+    let id = open_with(app, parent, dialog, DialogHooks { prepare: Some(organizer_prepare), settle: organizer_settle });
+    if let Some(source) = protected {
+        open_organizer_password(app, id, file, source);
+    }
+    id
+}
+
+/// Loads the protected file at `path` into the Organizer `id` with `password`, which it keeps for
+/// Copy. A wrong password is returned for the prompt to ask again; other errors show in the dialog.
+pub(super) fn load_protected(app: &mut WordApp, id: DialogId, path: &str, source: FileSource, password: Password) -> Result<(), String> {
+    let loaded = OrganizerDialog::read_other(app, path, Some(password.as_str()));
+    if let Err(e) = &loaded
+        && wrong_password(e)
+    {
+        return Err(e.clone());
+    }
+    if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
+        d.apply_loaded(LoadedFile { path: path.to_string(), source, password: Some(password) }, loaded);
+    }
+    Ok(())
 }
 
 impl OrganizerDialog {
@@ -210,21 +272,34 @@ impl OrganizerDialog {
             right: String::new(),
             message: String::new(),
             requests: Vec::new(),
+            loaded: None,
         }
     }
 
     /// The styles of the file at `path`: (name, type).
-    fn read_other(app: &mut WordApp, path: &str) -> Result<Vec<(String, String)>, String> {
-        let v = app.session.run("styles.organizer", &json!({"path": path})).map_err(|e| e.to_string())?;
+    fn read_other(app: &mut WordApp, path: &str, password: Option<&str>) -> Result<Vec<(String, String)>, String> {
+        let mut params = json!({"path": path});
+        if let (Some(password), Some(o)) = (password, params.as_object_mut()) {
+            o.insert("password".into(), json!(password));
+        }
+        let status = app.session.status.clone();
+        let v = app.session.run("styles.organizer", &params).map_err(|e| e.to_string());
+        // The password prompt says these itself.
+        if matches!(&v, Err(e) if needs_password(e) || wrong_password(e)) {
+            app.session.status = status;
+        }
+        let v = v?;
         let list = v.get("file").and_then(|f| f.get("styles")).and_then(Value::as_array).cloned().unwrap_or_default();
         Ok(list.iter().map(|x| (text_of(x, "name"), text_of(x, "type"))).collect())
     }
 
-    fn apply_loaded(&mut self, path: &str, loaded: Result<Vec<(String, String)>, String>) {
+    /// Lists what was read from `file`; a failed read keeps the file listed before.
+    fn apply_loaded(&mut self, file: LoadedFile, loaded: Result<Vec<(String, String)>, String>) {
         match loaded {
             Ok(other) => {
                 self.other = other;
-                self.file = path.to_string();
+                self.file = file.path.clone();
+                self.loaded = Some(file);
                 self.right.clear();
                 self.message.clear();
             }
@@ -232,14 +307,17 @@ impl OrganizerDialog {
         }
     }
 
-    fn load(&mut self, app: &mut WordApp, path: &str) {
-        let loaded = Self::read_other(app, path);
-        self.apply_loaded(path, loaded);
-    }
-
     /// The command Copy runs: the selected style of the other file into this document.
     fn copy_command(&self) -> (&'static str, Value) {
-        ("styles.copyFrom", json!({"path": self.file, "styles": [self.right]}))
+        let mut params = json!({"path": self.file, "styles": [self.right]});
+        // Not in an agent's folders: its Copy asks the person, who typed the password, to approve it.
+        if file_access::current().is_none()
+            && let Some(password) = self.loaded.as_ref().and_then(|l| l.password.as_ref())
+            && let Some(o) = params.as_object_mut()
+        {
+            o.insert("password".into(), json!(password.as_str()));
+        }
+        ("styles.copyFrom", params)
     }
 
     fn left_builtin(&self) -> bool {
@@ -385,19 +463,14 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) else { return Settle::Done };
     let requests = std::mem::take(&mut d.requests);
     for request in requests {
-        let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) else { return Settle::Done };
+        if app.dialog_host.get_mut_by_id::<OrganizerDialog>(id).is_none() {
+            return Settle::Done;
+        }
         match request {
             Request::Load(path) => {
-                let loaded = OrganizerDialog::read_other(app, &path);
-                if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
-                    d.apply_loaded(&path, loaded);
-                }
+                load(app, id, &path);
             }
-            Request::Copy => {
-                let (command, params) = d.copy_command();
-                let r = app.run(command, params);
-                set_message(app, id, r);
-            }
+            Request::Copy => copy(app, id),
             Request::Delete(style) => {
                 let r = app.run("styles.delete", json!({"style": style}));
                 if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
@@ -414,6 +487,51 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     Settle::Keep
 }
 
+/// Reads the file at `path` into the Organizer `id`, asking for its password when it is
+/// protected. True when its styles are listed.
+fn load(app: &mut WordApp, id: DialogId, path: &str) -> bool {
+    let record = LoadedFile::new(app, path);
+    let loaded = OrganizerDialog::read_other(app, path, None);
+    if matches!(&loaded, Err(e) if needs_password(e)) {
+        open_organizer_password(app, id, path, record.source);
+        return false;
+    }
+    let ok = loaded.is_ok();
+    if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
+        d.apply_loaded(record, loaded);
+    }
+    ok
+}
+
+/// Copy: only from the file that was listed. When it is another one now, or it changed on disk,
+/// it is read again instead, for the style to be chosen from what it holds.
+fn copy(app: &mut WordApp, id: DialogId) {
+    let Some(file) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id).map(|d| d.file.clone()) else { return };
+    let source = file_source(app, &file);
+    // A file the folders in force refuse has no stamp to compare: that isn't a change.
+    if let Some((path, _)) = &source
+        && let Err(e) = check_read(&path.to_string_lossy())
+    {
+        set_message(app, id, Err(e));
+        return;
+    }
+    let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) else { return };
+    if d.loaded.as_ref().is_some_and(|l| l.path == file && l.source == source) {
+        let (command, params) = d.copy_command();
+        let r = app.run(command, params);
+        set_message(app, id, r);
+        return;
+    }
+    d.right.clear();
+    d.other.clear();
+    d.loaded = None;
+    if load(app, id, &file)
+        && let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id)
+    {
+        d.message = tl!("The file or its contents changed, so the styles were read again. Choose the style again.").to_string();
+    }
+}
+
 fn set_message(app: &mut WordApp, id: DialogId, result: Result<Value, String>) {
     if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
         d.message = result.err().unwrap_or_default();
@@ -422,8 +540,10 @@ fn set_message(app: &mut WordApp, id: DialogId, result: Result<Value, String>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::host::testing;
     use super::*;
     use crate::Services;
+    use egui_kittest::Harness;
     use wordcraft_engine::Session;
 
     /// OK attaches the typed template; the Organizer copies a style from it into the document through
@@ -468,5 +588,405 @@ mod tests {
         assert_eq!(settled, Settle::Keep, "the organizer stays open after a copy");
         assert!(a.session.doc.styles.get("Memo").is_some(), "the settler runs styles.copyFrom");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A template with a "Memo" style, saved with the password "sesame" in its own folder.
+    fn protected_template(name: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("wordcraft-ui-templates-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Locked.dotx");
+        let mut t = wordcraft_doc::Document::new();
+        std::sync::Arc::make_mut(&mut t.styles).upsert(wordcraft_doc::styles::Style {
+            id: "Memo".into(),
+            name: "Memo".into(),
+            kind: wordcraft_doc::styles::StyleKind::Paragraph,
+            ..Default::default()
+        });
+        wordcraft_engine::io::save_path_with(&path, &t, Some("sesame"), &Default::default()).unwrap();
+        let p = path.to_string_lossy().to_string();
+        (dir, p)
+    }
+
+    /// The fields of the password prompt, when it is the dialog on top.
+    fn asked(h: &Harness<'_, WordApp>) -> Option<Value> {
+        h.state().dialog_host.open_dialogs().pop().filter(|d| d.key.as_deref() == Some("password")).and_then(|d| d.fields)
+    }
+
+    /// Types into the prompt's focused field and presses Enter.
+    fn answer(h: &mut Harness<'_, WordApp>, password: &str) {
+        h.input_mut().events.push(egui::Event::Text(password.into()));
+        h.run_steps(3);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(5);
+    }
+
+    fn app() -> Harness<'static, WordApp> {
+        testing::harness(WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()))
+    }
+
+    /// #11787: OK in Templates and Add-ins on a protected template asks for its password, also
+    /// after a wrong one, and attaches and updates as one undo step; Cancel changes nothing.
+    /// Update Styles names the attached template, and scripts get the error, not the prompt.
+    #[test]
+    fn protected_template_asks_for_its_password() {
+        let (dir, p) = protected_template("protected");
+        let mut h = app();
+        let form = TemplatesForm { path: p.clone(), link: true, ..Default::default() };
+        let id = open_form(h.state_mut(), None, form);
+        h.run_steps(4);
+        let depth = h.state().session.undo_depth();
+        testing::confirm(&mut h, id);
+        h.run_steps(3);
+        assert_eq!(h.state().dialog_host.open_dialogs().len(), 1, "the form closed and the prompt stayed");
+        assert_eq!(asked(&h).expect("the prompt")["name"], "Locked.dotx");
+        answer(&mut h, "wrong");
+        assert!(asked(&h).expect("asked again")["error"].is_string());
+        assert_eq!(h.state().session.doc.settings.attached_template, None);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert_eq!(h.state().session.doc.settings.attached_template.as_deref(), Some(p.as_str()));
+        assert!(h.state().session.doc.styles.get("Memo").is_some());
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert!(h.state().session.doc.styles.get("Memo").is_none());
+        assert_eq!(h.state().session.doc.settings.attached_template, None);
+
+        h.state_mut().run("tools.attachTemplate", json!({"path": p})).unwrap();
+        assert!(h.state_mut().execute("tools.updateStyles", json!({})).is_err(), "a script gets the error");
+        assert!(h.state().dialog_host.is_empty());
+        // Nor can it open the prompt, under a name of its choosing, for the person to answer.
+        let ask = |then: &str| json!({"name": "password", "then": then, "params": {}});
+        assert!(h.state_mut().execute("ui.dialog", ask("tools.updateStyles")).is_err());
+        assert!(h.state_mut().execute("ui.dialog", ask("styles.organizer")).is_err());
+        assert!(h.state().dialog_host.is_empty());
+        h.state_mut().execute("ui.dialog", ask("file.open")).unwrap();
+        h.run_steps(4);
+        assert!(asked(&h).is_some());
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        h.state_mut().run("tools.updateStyles", json!({})).unwrap();
+        h.run_steps(4);
+        assert_eq!(asked(&h).expect("the prompt")["name"], "Locked.dotx");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        assert!(h.state().dialog_host.is_empty());
+        assert!(h.state().session.doc.styles.get("Memo").is_none(), "cancelled");
+
+        // Another template is attached while the prompt is up: the answer changes nothing.
+        h.state_mut().run("tools.updateStyles", json!({})).unwrap();
+        h.run_steps(4);
+        let other = dir.join("Other.dotx");
+        let mut t = wordcraft_doc::Document::new();
+        std::sync::Arc::make_mut(&mut t.styles).upsert(wordcraft_doc::styles::Style {
+            id: "Elsewhere".into(),
+            name: "Elsewhere".into(),
+            kind: wordcraft_doc::styles::StyleKind::Paragraph,
+            ..Default::default()
+        });
+        wordcraft_engine::io::save_path(&other, &t).unwrap();
+        h.state_mut().execute("tools.attachTemplate", json!({"path": other.to_string_lossy()})).unwrap();
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert!(h.state().session.doc.styles.get("Elsewhere").is_none());
+        assert!(h.state().session.doc.styles.get("Memo").is_none());
+
+        // The template is replaced on disk while the prompt is up: nothing is imported.
+        h.state_mut().run("tools.attachTemplate", json!({"path": p})).unwrap();
+        h.state_mut().run("tools.updateStyles", json!({})).unwrap();
+        h.run_steps(4);
+        assert!(asked(&h).is_some());
+        wordcraft_engine::io::save_path(std::path::Path::new(&p), &t).unwrap();
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert!(h.state().session.doc.styles.get("Elsewhere").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11787: an attach waiting for its password doesn't undo settings made meanwhile.
+    #[test]
+    fn a_waiting_attach_keeps_newer_settings() {
+        let (dir, p) = protected_template("waiting");
+        let mut h = app();
+        let meanwhile = [("tools.attachTemplate", json!({"path": "Newer.dotx"})), ("tools.linkStyles", json!({"value": true}))];
+        for (command, params) in meanwhile {
+            h.state_mut().run("tools.attachTemplate", json!({"path": p, "update": true})).unwrap();
+            h.run_steps(4);
+            h.state_mut().execute(command, params).unwrap();
+            let settings = |h: &Harness<'_, WordApp>| {
+                let s = &h.state().session.doc.settings;
+                (s.attached_template.clone(), s.link_styles)
+            };
+            let newer = settings(&h);
+            answer(&mut h, "sesame");
+            assert!(h.state().dialog_host.is_empty(), "{command}");
+            assert_eq!(settings(&h), newer, "{command}");
+            assert!(h.state().session.doc.styles.get("Memo").is_none(), "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11787: a prompt opened over another one is the one that gets answered.
+    #[test]
+    fn a_prompt_that_replaces_another_is_answered() {
+        let (dir, first) = protected_template("replaced");
+        let (second_dir, second) = protected_template("replacing");
+        let attach = |path: &str| json!({"path": path, "update": true});
+
+        let mut h = app();
+        h.state_mut().run("tools.attachTemplate", attach(&first)).unwrap();
+        h.run_steps(4);
+        h.state_mut().run("tools.attachTemplate", attach(&second)).unwrap();
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert_eq!(h.state().session.doc.settings.attached_template.as_deref(), Some(second.as_str()));
+
+        h.state_mut().run("tools.attachTemplate", attach(&first)).unwrap();
+        h.run_steps(4);
+        let id = open_organizer(h.state_mut(), &second, None);
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(asked(&h).is_none());
+        let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        assert!(org.other.iter().any(|(n, _)| n == "Memo"), "{:?}", org.other);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+
+        // The document's own password prompt has another id, both ways round.
+        h.state_mut().run("tools.attachTemplate", attach(&first)).unwrap();
+        h.run_steps(4);
+        h.state_mut().execute("ui.dialog", json!({"name": "encryptPassword"})).unwrap();
+        h.run_steps(4);
+        // Two empty entries, accepted, remove the password.
+        answer(&mut h, "");
+        assert!(h.state().dialog_host.is_empty());
+        let status = format!("{:?}", h.state().status_message().expect("a status").text);
+        assert!(status.contains("removed"), "{status}");
+        h.state_mut().execute("ui.dialog", json!({"name": "encryptPassword"})).unwrap();
+        h.run_steps(4);
+        h.state_mut().run("tools.attachTemplate", attach(&first)).unwrap();
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert_eq!(h.state().session.doc.settings.attached_template.as_deref(), Some(first.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&second_dir);
+    }
+
+    /// #11787: no look at a file outside an agent's folders, which the engine wouldn't read.
+    #[test]
+    fn a_file_outside_the_folders_is_not_stamped() {
+        use wordcraft_engine::file_access::{AutomationRoots, confine};
+        let (dir, inside) = protected_template("stamped");
+        let (outside_dir, outside) = protected_template("unstamped");
+        let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
+        let h = app();
+        let stamped = |path: &str| confine(roots.as_ref(), || file_source(h.state(), path)).and_then(|(_, stamp)| stamp).is_some();
+        assert!(stamped(&inside));
+        assert!(!stamped(&outside));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    /// #11787: a prompt opened in an agent's folders keeps them for its answer, and only a
+    /// password error asks for one, also when a file's name reads like one.
+    #[test]
+    fn a_password_prompt_keeps_the_folders_it_was_opened_in() {
+        use wordcraft_engine::file_access::{AutomationRoots, confine};
+        let (dir, inside) = protected_template("roots");
+        let (outside_dir, outside) = protected_template("roots-outside");
+        let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
+        let mut h = app();
+
+        let named = outside_dir.join("this document is protected with a password.dotx").to_string_lossy().into_owned();
+        let refused = confine(roots.as_ref(), || h.state_mut().run("tools.updateStyles", json!({"path": named})));
+        assert!(refused.is_err());
+        assert!(h.state().dialog_host.is_empty());
+        confine(roots.as_ref(), || open_organizer(h.state_mut(), &named, None));
+        h.run_steps(4);
+        assert!(asked(&h).is_none());
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        assert!(h.state().dialog_host.is_empty());
+
+        confine(roots.as_ref(), || h.state_mut().run("tools.updateStyles", json!({"path": inside}))).unwrap();
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert!(h.state().session.doc.styles.get("Memo").is_some());
+
+        let ask = json!({"name": "password", "then": "file.open", "params": {"path": outside}});
+        confine(roots.as_ref(), || h.state_mut().execute("ui.dialog", ask)).unwrap();
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        assert_eq!(h.state().session.path, None, "the file outside stays closed");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    /// #11787: a failure another password can't mend closes the prompt and says why.
+    #[test]
+    fn a_failure_after_the_right_password_closes_the_prompt() {
+        let (dir, p) = protected_template("failure");
+        let mut h = app();
+        h.state_mut().run("styles.copyFrom", json!({"path": p, "styles": ["Absent"]})).unwrap();
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        assert!(h.state().dialog_host.is_empty());
+        let status = format!("{:?}", h.state().status_message().expect("a status").text);
+        assert!(status.contains("Absent"), "{status}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11787: a relative path that names another file by the time the password is typed, because
+    /// the document moved, isn't read.
+    #[test]
+    fn organizer_password_is_for_the_file_asked_about() {
+        let (dir, p) = protected_template("asked");
+        let (other_dir, _) = protected_template("moved");
+        let mut h = app();
+        h.state_mut().session.path = Some(dir.join("Letter.docx"));
+        let name = std::path::Path::new(&p).file_name().unwrap().to_string_lossy().into_owned();
+        let id = open_organizer(h.state_mut(), &name, None);
+        h.run_steps(4);
+        assert!(asked(&h).is_some());
+        h.state_mut().session.path = Some(other_dir.join("Letter.docx"));
+        answer(&mut h, "sesame");
+        assert!(asked(&h).is_none());
+        let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        assert!(org.other.is_empty(), "{:?}", org.other);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+    }
+
+    /// #11787: the Organizer asks for a protected file's password over itself and keeps it for
+    /// Copy, which reads the file again instead when it changed on disk.
+    #[test]
+    fn organizer_asks_for_a_password_once() {
+        let (dir, p) = protected_template("organizer");
+        let (second_dir, second) = protected_template("organizer-second");
+        let mut h = app();
+        let status = h.state().session.status.clone();
+        let id = open_organizer(h.state_mut(), &p, None);
+        h.run_steps(4);
+        assert!(asked(&h).is_some());
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        assert_eq!(h.state().dialog_host.open_dialogs().len(), 1, "the Organizer stays");
+
+        h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap().requests.push(Request::Load(p.clone()));
+        h.run_steps(4);
+        answer(&mut h, "wrong");
+        assert!(asked(&h).expect("asked again")["error"].is_string());
+        answer(&mut h, "sesame");
+        assert!(asked(&h).is_none());
+        let fields = h.state().dialog_host.open_dialogs().pop().and_then(|d| d.fields).expect("the Organizer");
+        assert!(!fields.to_string().contains("sesame"), "{fields}");
+        assert_eq!(h.state().session.status, status, "the prompt handled the password errors");
+        // Giving up on another file keeps this one and its password.
+        h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap().requests.push(Request::Load(second));
+        h.run_steps(4);
+        assert!(asked(&h).is_some());
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        assert!(org.other.iter().any(|(n, _)| n == "Memo"), "{:?}", org.other);
+        org.right = "Memo".into();
+        org.requests.push(Request::Copy);
+        h.run_steps(4);
+        assert!(asked(&h).is_none(), "no second prompt");
+        assert!(h.state().session.doc.styles.get("Memo").is_some());
+
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        let mut t = wordcraft_doc::Document::new();
+        for name in ["Memo", "Note"] {
+            std::sync::Arc::make_mut(&mut t.styles).upsert(wordcraft_doc::styles::Style {
+                id: name.into(),
+                name: name.into(),
+                kind: wordcraft_doc::styles::StyleKind::Paragraph,
+                ..Default::default()
+            });
+        }
+        wordcraft_engine::io::save_path(std::path::Path::new(&p), &t).unwrap();
+        h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap().requests.push(Request::Copy);
+        h.run_steps(4);
+        assert!(h.state().session.doc.styles.get("Memo").is_none(), "nothing is copied from the changed file");
+        let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        assert!(org.right.is_empty());
+        assert!(org.other.iter().any(|(n, _)| n == "Note"), "{:?}", org.other);
+        assert!(!org.message.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&second_dir);
+    }
+
+    /// #11787: a Copy in an agent's folders doesn't use the password a person typed: it asks
+    /// for it, and the person's own Copy still doesn't.
+    #[test]
+    fn an_agents_copy_asks_for_the_persons_password() {
+        use wordcraft_engine::file_access::{AutomationRoots, confine};
+        let (dir, p) = protected_template("agent-copy");
+        let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
+        let mut h = app();
+        let id = open_organizer(h.state_mut(), &p, None);
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        let agent_copies = |h: &mut Harness<'_, WordApp>| {
+            let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+            org.right = "Memo".into();
+            org.requests.push(Request::Copy);
+            confine(roots.as_ref(), || organizer_settle(h.state_mut(), &egui::Context::default(), id));
+            h.run_steps(4);
+            assert!(h.state().session.doc.styles.get("Memo").is_none(), "nothing is imported unasked");
+            assert!(asked(h).is_some());
+        };
+
+        agent_copies(&mut h);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap().requests.push(Request::Copy);
+        h.run_steps(4);
+        assert!(asked(&h).is_none(), "the person isn't asked again");
+        assert!(h.state().session.doc.styles.get("Memo").is_some());
+
+        // Answering the prompt approves the agent's Copy.
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        agent_copies(&mut h);
+        answer(&mut h, "sesame");
+        assert!(asked(&h).is_none());
+        assert!(h.state().session.doc.styles.get("Memo").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11787: a Copy the agent's folders refuse isn't taken for a changed file: the list, the
+    /// selection and the password stay for the person.
+    #[test]
+    fn a_refused_copy_keeps_the_organizer_as_it_was() {
+        use wordcraft_engine::file_access::{AutomationRoots, confine};
+        let (dir, p) = protected_template("refused-copy");
+        let (agent_dir, _) = protected_template("refused-copy-agent");
+        let roots = AutomationRoots::new(Some(&agent_dir), Some(&agent_dir)).unwrap();
+        let mut h = app();
+        let id = open_organizer(h.state_mut(), &p, None);
+        h.run_steps(4);
+        answer(&mut h, "sesame");
+        let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        org.right = "Memo".into();
+        org.requests.push(Request::Copy);
+        confine(roots.as_ref(), || organizer_settle(h.state_mut(), &egui::Context::default(), id));
+        h.run_steps(4);
+        assert!(h.state().session.doc.styles.get("Memo").is_none());
+        assert!(asked(&h).is_none());
+        let org = h.state_mut().dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        assert!(!org.message.is_empty());
+        assert_eq!(org.right, "Memo");
+        assert!(org.other.iter().any(|(n, _)| n == "Memo"), "{:?}", org.other);
+        org.requests.push(Request::Copy);
+        h.run_steps(4);
+        assert!(asked(&h).is_none(), "the password was kept");
+        assert!(h.state().session.doc.styles.get("Memo").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent_dir);
     }
 }

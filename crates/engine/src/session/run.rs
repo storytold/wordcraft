@@ -402,12 +402,13 @@ impl Session {
         result
     }
 
-    /// Puts Repeat and the macro being recorded back as they were before a command that was
-    /// refused as not available noted itself (and any command it ran) in them: a refused command
-    /// is neither repeated nor replayed. The macro keeps its steps when it was stopped meanwhile.
-    /// Other failures keep their record, so Repeat can try the command again.
+    /// Puts Repeat and the macro being recorded back as they were before a command noted itself
+    /// (and any command it ran) in them, when it was refused as not available or stopped for a
+    /// missing or wrong password: a refused command is neither repeated nor replayed, and only the
+    /// attempt with the right password is. The macro keeps its steps when it was stopped
+    /// meanwhile. Other failures keep their record, so Repeat can try the command again.
     fn forget_note(&mut self, mutates: bool, why: &CmdError, (last_command, steps): (Option<(String, Value)>, Option<usize>)) {
-        if !mutates || !matches!(why, CmdError::Disabled(_)) {
+        if !mutates || !matches!(why, CmdError::Disabled(_) | CmdError::Password(_)) {
             return;
         }
         self.last_command = last_command;
