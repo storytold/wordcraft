@@ -1216,6 +1216,75 @@ fn xml_doctype_evidence_survives_a_document_profile_gate_or_encoding_error() {
 }
 
 #[test]
+fn xml_doctype_behind_leading_bom_matches_plain_and_single_bom() {
+    let ext_xml = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY e "v">]><w15:commentsEx xmlns:w15="{W15_NS}" xmlns:mc="{MC_NS}"><w15:commentEx w15:paraId="00000001"/></w15:commentsEx>"#
+    );
+    let ids_xml = format!(
+        r#"<?xml version="1.0"?><w16cid:commentsIds xmlns:w16cid="{W16CID_NS}" xmlns:mc="{MC_NS}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+    );
+    let comments_xml = format!(
+        r#"<?xml version="1.0"?><w:comments xmlns:w="{W_NS}" xmlns:w14="{W14_NS}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+    );
+    let make_report = |ext_bytes: Vec<u8>| {
+        let mut d = Doc::minimal();
+        d.set(
+            "[Content_Types].xml",
+            content_types_xml(
+                &[],
+                &[
+                    ("/word/document.xml", CT_MAIN),
+                    ("/word/comments.xml", CT_COMMENTS),
+                    ("/word/commentsExtended.xml", CT_COMMENTS_EXT),
+                    ("/word/commentsIds.xml", CT_COMMENTS_IDS),
+                ],
+            ),
+        );
+        d.set_doc_rels(concat!(
+            r#"<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#,
+            r#"<Relationship Id="rCE" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>"#,
+            r#"<Relationship Id="rCID" Type="http://schemas.microsoft.com/office/2016/09/relationships/commentsIds" Target="commentsIds.xml"/>"#,
+        ));
+        d.set("word/comments.xml", comments_xml.clone());
+        d.set("word/commentsExtended.xml", ext_bytes);
+        d.set("word/commentsIds.xml", ids_xml.clone());
+        validate(&d)
+    };
+    let shape = |r: &Report| {
+        (
+            r.verdict,
+            r.findings.iter().map(|f| (f.rule, f.severity, f.evidence, f.part.clone(), f.message.clone())).collect::<Vec<_>>(),
+            r.coverage_notes.clone(),
+            r.checks_run.clone(),
+        )
+    };
+
+    const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let plain = make_report(ext_xml.as_bytes().to_vec());
+    let bom1 = make_report([BOM, ext_xml.as_bytes()].concat());
+    let bom2 = make_report([BOM, BOM, ext_xml.as_bytes()].concat());
+    assert_eq!(plain.verdict, Verdict::Fail, "{plain:?}");
+    let doc_f = assert_finding(&plain, "XML-DOCTYPE", Some("word/commentsExtended.xml"));
+    assert_eq!((doc_f.severity, doc_f.evidence), (Severity::Error, Evidence::ByConstruction));
+    assert_eq!(shape(&bom1), shape(&plain));
+    assert_eq!(shape(&bom2), shape(&plain));
+
+    // Double UTF-16 BOMs also leave a leading U+FEFF after `xml_encoding` strips the first BOM.
+    let utf16_le_bom2: Vec<u8> = [0xFF, 0xFE, 0xFF, 0xFE].into_iter().chain(ext_xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let utf16_be_bom2: Vec<u8> = [0xFE, 0xFF, 0xFE, 0xFF].into_iter().chain(ext_xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+    for bytes in [utf16_le_bom2, utf16_be_bom2] {
+        let report = make_report(bytes);
+        assert_eq!(shape(&report), shape(&plain));
+    }
+
+    // Malformed UTF-8 after a double-BOM prolog still detects the DOCTYPE via `decoded_prefix`.
+    let malformed = make_report([BOM, BOM, ext_xml.as_bytes(), &[0xFF]].concat());
+    let doc_f = assert_finding(&malformed, "XML-DOCTYPE", Some("word/commentsExtended.xml"));
+    assert_eq!((doc_f.severity, doc_f.evidence), (Severity::Error, Evidence::ByConstruction));
+    assert_finding(&malformed, "XML-MALFORMED", Some("word/commentsExtended.xml"));
+}
+
+#[test]
 fn xml_doctype_requires_readable_declaration_evidence() {
     let mut doc = Doc::minimal();
     let xml = document_xml("<w:p><w:r><w:t><![CDATA[<!DOCTYPE w:document>]]></w:t></w:r></w:p>");

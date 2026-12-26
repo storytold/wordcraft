@@ -482,3 +482,67 @@ fn too_many_paragraphs_are_refused_before_any_change() {
     let kept = s.doc.para_paths(StoryRef::Body).len();
     assert!((15_000..=15_001).contains(&kept), "nothing changed, {kept}");
 }
+
+/// Whether each body paragraph shows a list marker, its style's included.
+fn listed(s: &Session) -> Vec<bool> {
+    let numbered =
+        |p: &Path| s.doc.para(StoryRef::Body, p).is_some_and(|x| s.doc.styles.resolve_para(&x.props).numbering.is_some_and(|n| n.num != 0));
+    s.doc.para_paths(StoryRef::Body).iter().map(numbered).collect()
+}
+
+/// The list each body paragraph is in by its own numbering.
+fn list_ids(s: &Session) -> Vec<Option<u32>> {
+    let own = |p: &Path| s.doc.para(StoryRef::Body, p).and_then(|x| x.props.numbering).map(|n| n.num).filter(|n| *n != 0);
+    s.doc.para_paths(StoryRef::Body).iter().map(own).collect()
+}
+
+#[test]
+fn a_list_skips_the_blank_paragraphs_among_the_selected_text() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
+    select_all(&mut s);
+    run(&mut s, "para.numbering", json!({}));
+    assert_eq!(listed(&s), [true, false, true]);
+    let ids = list_ids(&s);
+    assert_eq!(ids[0], ids[2], "the numbers go on across the blank");
+    // The unnumbered blank does not stop the button from switching the list off.
+    run(&mut s, "para.numbering", json!({}));
+    assert_eq!(listed(&s), [false; 3]);
+
+    run(&mut s, "file.options", json!({"skipBlankListParagraphs": false}));
+    run(&mut s, "para.bullets", json!({}));
+    assert_eq!(listed(&s), [true; 3], "with the option off, blanks are listed too");
+    // Changing the kind of list leaves no old bullet on the blank, nor the list's indent.
+    run(&mut s, "file.options", json!({"skipBlankListParagraphs": true}));
+    run(&mut s, "para.numbering", json!({}));
+    assert_eq!(listed(&s), [true, false, true]);
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).and_then(|p| p.props.style.clone()), None);
+}
+
+#[test]
+fn a_selection_of_only_blank_paragraphs_is_numbered() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("\n\nend"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(2, 0)}));
+    run(&mut s, "para.numbering", json!({}));
+    assert_eq!(listed(&s), [true, true, false], "the selection stops before the last paragraph");
+
+    // An empty table cell selected as a cell, which looks like a caret.
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "table.selectCell", json!({}));
+    assert!(s.cell_range().is_some());
+    run(&mut s, "para.numbering", json!({}));
+    assert_eq!(listed(&s).iter().filter(|on| **on).count(), 1);
+}
+
+#[test]
+fn numbering_below_a_numbered_heading_starts_its_own_list() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Heading\nitem"));
+    run(&mut s, "list.multilevelPreset", json!({"preset": "headings"}));
+    let heading = s.doc.para_at(&Pos::body(0, 0)).and_then(|p| s.doc.styles.resolve_para(&p.props).numbering).map(|n| n.num);
+    assert!(heading.is_some(), "the heading is numbered by its style");
+    run(&mut s, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut s, "para.numbering", json!({}));
+    let item = list_ids(&s)[1];
+    assert!(item.is_some());
+    assert_ne!(item, heading, "the item does not take the next heading number");
+}

@@ -1419,6 +1419,286 @@ fn a_right_click_on_a_selected_issue_is_for_that_issue() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "A sentense sentence.");
 }
 
+/// The menu stays open while its bar gives the page the keyboard back, and while an agent works in
+/// the document. The rows for the word clicked stay when it is formatted, and go when its text or
+/// its mark does: a suggestion picked then would change other text.
+#[test]
+fn the_rows_for_the_word_clicked_go_when_it_does() {
+    // Ignored last: that lasts for the whole process, so the word is this test's own.
+    let changes: [(&str, fn(&mut H)); 2] = [
+        ("typed over", |h| h.event(egui::Event::Text("x".into()))),
+        ("ignored", |h| assert!(h.state_mut().run("review.ignoreAll", json!({"word": "zqecho"})).is_ok())),
+    ];
+    for (name, change) in changes {
+        let mut h = text_window("The zqecho there.");
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 16) });
+        steps(&mut h, 2);
+        let at = caret_point(&mut h, &Pos::body(0, 6));
+        right_click(&mut h, at);
+        pick(&mut h, &["Bold"]);
+        assert!(menu_entry(&h, "Ignore All").is_some(), "{name}: Bold leaves the rows");
+        change(&mut h);
+        steps(&mut h, 3);
+        assert!(menu_entry(&h, "Ignore All").is_none(), "{name}: the rows are gone");
+        assert!(menu_entry(&h, "Keep Text Only").is_some(), "{name}: the menu is still open");
+    }
+}
+
+/// With nothing selected the rows are for the word at the caret, and a chosen one acts on the word
+/// that is there by then: they stay when the word is formatted, and go when it is typed into.
+#[test]
+fn the_rows_for_the_word_at_the_caret_go_when_it_is_typed_into() {
+    let mut h = text_window("The helo and wrld there.");
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    pick(&mut h, &["Bold"]);
+    assert_menu(&h, &["Ignore All"], true);
+    h.event(egui::Event::Text("x".into()));
+    steps(&mut h, 3);
+    assert_menu(&h, &["Ignore All"], false);
+    assert_menu(&h, &["Keep Text Only"], true);
+}
+
+/// The same word elsewhere has the same synonyms, but it is another word: Synonyms stays while the
+/// caret is in the word that it was for, and goes when an agent moves the caret to the other one.
+#[test]
+fn the_synonyms_go_when_the_caret_goes_to_the_same_word_elsewhere() {
+    let mut h = text_window("A good dog and a good cat.");
+    let at = caret_point(&mut h, &Pos::body(0, 3));
+    right_click(&mut h, at);
+    for (off, there) in [(5, true), (19, false)] {
+        h.state_mut().run("caret.set", json!({"pos": Pos::body(0, off)})).unwrap();
+        steps(&mut h, 3);
+        assert_menu(&h, &["Synonyms"], there);
+    }
+    assert_menu(&h, &["Keep Text Only"], true);
+}
+
+/// The word clicked in a selection is told by more than its place and its synonyms: when an agent
+/// deletes text before the other occurrence of the word, that one is at the place clicked, and
+/// Synonyms and the suggestions go all the same.
+#[test]
+fn the_rows_for_the_word_clicked_go_when_another_occurrence_takes_its_place() {
+    for (text, row, word) in [("A good dog and a good cat.", "Synonyms", "good"), ("A zqfoxtrot dog and a zqfoxtrot cat.", "Ignore All", "zqfoxtrot")]
+    {
+        let mut h = text_window(text);
+        let end = text.len() - 1;
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 2), focus: Pos::body(0, end) });
+        steps(&mut h, 2);
+        let at = caret_point(&mut h, &Pos::body(0, 4));
+        right_click(&mut h, at);
+        pick(&mut h, &["Bold"]);
+        assert_menu(&h, &[row], true);
+        let removed = word.len() + " dog and a ".len();
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 2), focus: Pos::body(0, 2 + removed) });
+        h.state_mut().run("text.insert", json!({"text": ""})).unwrap();
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 2), focus: Pos::body(0, end - removed) });
+        steps(&mut h, 3);
+        assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), format!("A {word} cat."), "{row}: the text");
+        assert_menu(&h, &[row], false);
+        assert_menu(&h, &["Keep Text Only"], true);
+    }
+}
+
+/// With nothing selected the rows are for the word at the caret. They go when the text of its
+/// paragraph changes, also where the caret's word has the same rows then: another occurrence that
+/// came to its place, or the word with a capital, as the thesaurus ignores case.
+#[test]
+fn the_rows_for_the_word_at_the_caret_go_when_the_text_of_its_paragraph_changes() {
+    for (text, from, to, row) in [
+        ("A good dog and a good cat.", "good dog and a ", "", "Synonyms"),
+        ("A helo dog and a helo cat.", "helo dog and a ", "", "Ignore All"),
+        ("A good dog.", "good", "Good", "Synonyms"),
+    ] {
+        let mut h = text_window(text);
+        let at = caret_point(&mut h, &Pos::body(0, 3));
+        right_click(&mut h, at);
+        assert_menu(&h, &[row], true);
+        h.state_mut().run("edit.replaceAll", json!({"text": from, "with": to})).unwrap();
+        steps(&mut h, 3);
+        assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), text.replacen(from, to, 1));
+        assert_menu(&h, &[row], false);
+        assert_menu(&h, &["Keep Text Only"], true);
+    }
+}
+
+/// The rows of the menu from the keyboard go when an agent moves the caret out of the word. The
+/// first of them had the keyboard, which stays in the menu, and Escape gives it back to the page.
+#[test]
+fn the_keyboards_menu_keeps_the_keyboard_when_its_rows_go() {
+    let mut h = text_window("The helo and wrld there.");
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 6)})).unwrap();
+    steps(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    steps(&mut h, 3);
+    assert_menu(&h, &["Ignore All"], true);
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    steps(&mut h, 3);
+    assert_menu(&h, &["Ignore All"], false);
+    assert!(h.query_all_by_role(egui::accesskit::Role::MenuItem).any(|n| n.is_focused()), "another row has the keyboard");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    h.event(egui::Event::Text("y".into()));
+    steps(&mut h, 2);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "The helo and wrld there.y");
+}
+
+/// After a button on the bar the page has the keyboard, and a press on a row takes it from there until
+/// the row runs. No row has gone, so the first one does not get it: a long menu would scroll back to
+/// that one under the pressed pointer.
+#[test]
+fn a_press_on_a_row_gives_no_other_row_the_keyboard() {
+    let mut h = text_window("The helo and wrld there.");
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    pick(&mut h, &["Bold"]);
+    let row = menu_entry(&h, "Paragraph…").expect("the row");
+    h.event(egui::Event::PointerMoved(row));
+    h.event(button(row, egui::PointerButton::Primary, true));
+    steps(&mut h, 3);
+    assert!(h.query_all_by_role(egui::accesskit::Role::MenuItem).all(|n| !n.is_focused()), "no row has the keyboard");
+}
+
+/// Rows go from the menu between the press on a row and the release, or in the very pass of the
+/// release: the row that has the pressed one's place in the order by then does not run.
+#[test]
+fn a_press_on_a_row_runs_no_other_row_when_rows_go() {
+    let mut ran = Vec::new();
+    for row in ["hello", "Add to Dictionary", "Cut"] {
+        for at_once in [false, true] {
+            let mut h = text_window("The helo and wrld there.");
+            h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 17) });
+            h.state_mut().run("edit.copy", json!({})).unwrap();
+            let at = caret_point(&mut h, &Pos::body(0, 6));
+            right_click(&mut h, at);
+            let at = menu_entry(&h, row).expect("the row");
+            h.event(egui::Event::PointerMoved(at));
+            h.event(button(at, egui::PointerButton::Primary, true));
+            steps(&mut h, 2);
+            h.state_mut().run("edit.replaceAll", json!({"text": "helo", "with": "hello"})).unwrap();
+            if !at_once {
+                steps(&mut h, 2);
+            }
+            h.event(button(at, egui::PointerButton::Primary, false));
+            steps(&mut h, 3);
+            assert_menu(&h, &["hello", "Add to Dictionary"], false);
+            if !h.state().canvas.context_menu_open {
+                ran.push((row, at_once));
+            }
+        }
+    }
+    assert!(ran.is_empty(), "another row ran: {ran:?}");
+}
+
+/// A change that takes no row from the menu leaves a press on one alone: the word has no synonyms.
+#[test]
+fn a_press_on_a_row_counts_when_no_row_goes() {
+    let mut h = text_window("The dog and there it was.");
+    let at = caret_point(&mut h, &Pos::body(0, 13));
+    right_click(&mut h, at);
+    assert_menu(&h, &["Synonyms", "Ignore All"], false);
+    let at = menu_entry(&h, "Font…").expect("the row");
+    h.event(egui::Event::PointerMoved(at));
+    h.event(button(at, egui::PointerButton::Primary, true));
+    steps(&mut h, 2);
+    h.state_mut().run("edit.replaceAll", json!({"text": "it was", "with": "they were"})).unwrap();
+    steps(&mut h, 2);
+    h.event(button(at, egui::PointerButton::Primary, false));
+    steps(&mut h, 3);
+    assert!(h.state().modal_open(), "Font… ran");
+}
+
+/// The pass in which rows go may be the last one of its frame, as when an agent's edit comes in a frame's second pass.
+/// A click on a row that is left counts in the very next frame all the same.
+#[test]
+fn a_click_on_a_row_counts_right_after_rows_went() {
+    let mut h = text_window("The helo and wrld there.");
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    h.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    h.app_frame();
+    assert_menu(&h, &["Ignore All"], false);
+    let at = menu_entry(&h, "Font…").expect("the row");
+    click_at(&mut h, at);
+    steps(&mut h, 2);
+    assert!(h.state().modal_open(), "Font… ran");
+}
+
+/// An agent's request that comes while the first pass of a frame runs is served in the second, if there is one, and that
+/// pass may show the window twice: to measure it and to draw it. Rows go there as in any other pass: a press
+/// on one runs nothing, and the keyboard goes to a row that is left.
+#[test]
+fn rows_go_in_the_second_pass_of_a_frame_as_in_the_first() {
+    let mut wrong = Vec::new();
+    for pressed in [true, false] {
+        let request = std::rc::Rc::new(std::cell::Cell::new(false));
+        let waiting = request.clone();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            move |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                if waiting.get() && ctx.current_pass_index() == 0 {
+                    ctx.request_discard("the test: run this pass again");
+                } else if waiting.take() {
+                    app.run("caret.docEnd", json!({})).unwrap();
+                }
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("The helo and wrld there.")), Default::default()),
+        );
+        steps(&mut h, 6);
+        let at = caret_point(&mut h, &Pos::body(0, 6));
+        right_click(&mut h, at);
+        let at = menu_entry(&h, "Add to Dictionary").expect("the row");
+        if pressed {
+            h.event(egui::Event::PointerMoved(at));
+            h.event(button(at, egui::PointerButton::Primary, true));
+            steps(&mut h, 2);
+        }
+        request.set(true);
+        steps(&mut h, 3);
+        assert_menu(&h, &["Add to Dictionary"], false);
+        if pressed {
+            h.event(button(at, egui::PointerButton::Primary, false));
+            steps(&mut h, 3);
+            if !h.state().canvas.context_menu_open {
+                wrong.push("another row ran");
+            }
+        } else if h.query_all_by_role(egui::accesskit::Role::MenuItem).all(|n| !n.is_focused()) {
+            wrong.push("no row has the keyboard");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A typed letter and a screen reader's click name a row of the menu as it was last shown. When rows go in that frame,
+/// or went in the one before, they run no other row.
+#[test]
+fn a_letter_and_a_screen_readers_click_run_no_other_row_when_rows_go() {
+    let mut ran = Vec::new();
+    for by in ["the letter C", "a screen reader"] {
+        let mut h = text_window("The helo and wrld there.");
+        h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 17) });
+        let at = caret_point(&mut h, &Pos::body(0, 6));
+        right_click(&mut h, at);
+        // Each event has a frame of its own, and the rows go in the first.
+        if by == "the letter C" {
+            h.key_press(egui::Key::C);
+        } else {
+            h.event(egui::Event::PointerMoved(at));
+            h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "Cut").click_accesskit();
+        }
+        h.state_mut().run("edit.replaceAll", json!({"text": "helo", "with": "hello"})).unwrap();
+        steps(&mut h, 4);
+        assert_menu(&h, &["Add to Dictionary"], false);
+        if !h.state().canvas.context_menu_open {
+            ran.push(by);
+        }
+    }
+    assert!(ran.is_empty(), "another row ran than Cut, by {ran:?}");
+}
+
 /// The menu from the keyboard has no pointer: in a selection it is for the word at the caret, also
 /// after a right click on another word of it.
 #[test]
@@ -2029,4 +2309,48 @@ fn comment_balloon_card_stays_inside_narrow_markup_column() {
     let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
     let column_right = page.rect.max.x + super::super::geometry::markup_width(h.state()) * page.scale as f32;
     assert!(card.max.x <= column_right + 0.5, "the card ends inside the markup column: {} vs {column_right}", card.max.x);
+}
+
+/// #11865: where the page and its markup column are wider than the window, the column and the balloons end before the
+/// scroll bars: the bars show along their whole length, and one can be dragged from beside a balloon.
+#[test]
+fn balloons_and_their_column_keep_clear_of_the_scroll_bars() {
+    /// The last filled rectangle painted at `at`, as far as its clip shows it.
+    fn top_fill(h: &H, at: Pos2) -> Option<Rect> {
+        fn walk(shape: &egui::Shape, clip: Rect, at: Pos2, top: &mut Option<Rect>) {
+            match shape {
+                egui::Shape::Vec(children) => children.iter().for_each(|child| walk(child, clip, at, top)),
+                egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|child| walk(&child.shape, clip.intersect(child.clip_rect), at, top)),
+                egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT && clip.intersect(r.rect).contains(at) => *top = Some(clip.intersect(r.rect)),
+                _ => {}
+            }
+        }
+        let mut top = None;
+        h.output().shapes.iter().for_each(|clipped| walk(&clipped.shape, clipped.clip_rect, at, &mut top));
+        top
+    }
+
+    let (mut h, id) = comment_harness();
+    // The zoom shows both bars, Page Width the vertical one alone.
+    for (command, params, count) in [("view.zoom", json!({"value": 140}), 2), ("view.pageWidth", json!({}), 1)] {
+        h.state_mut().run(command, params).unwrap();
+        h.run_steps(6);
+        let bars: Vec<Rect> = h.query_all_by_role(egui::accesskit::Role::ScrollBar).map(|bar| bar.rect()).collect();
+        assert_eq!(bars.len(), count, "{command}: the page view's scroll bars");
+        for bar in bars {
+            for step in 1..20 {
+                let along = bar.lerp_inside(egui::Vec2::splat(step as f32 / 20.0));
+                let at = if bar.width() > bar.height() { pos2(along.x, bar.center().y) } else { pos2(bar.center().x, along.y) };
+                let painted = top_fill(&h, at).expect("the bar is painted");
+                assert!(bar.expand(1.0).contains_rect(painted), "{command}: {painted:?} is painted over the scroll bar {bar:?} at {at:?}");
+            }
+        }
+    }
+
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    let bar = h.get_by_label("Vertical scroll bar").rect();
+    let top = |h: &H| h.state().canvas.shown.pages.first().expect("a placed page").rect.min.y;
+    let (from, before) = (pos2(bar.center().x, card.center().y), top(&h));
+    drag_between(&mut h, from, from + vec2(0.0, 60.0));
+    assert!(top(&h) < before, "a drag of the scroll bar that starts beside a balloon scrolls the page");
 }
