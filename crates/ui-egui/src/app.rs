@@ -118,6 +118,7 @@ impl WordApp {
             search_cache: None,
             fonts_frames: 0,
             clipboard_published: false,
+            clipboard_fenced: false,
             primary_published: 0,
             printing: Default::default(),
             pending_print_properties: None,
@@ -131,6 +132,9 @@ impl WordApp {
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             pass_roots: None,
+            pass_synthetic: false,
+            deferred_synthetic: false,
+            synthetic_input: false,
             capture_token: 0,
             native_scale: 1.0,
             software_drawing: false,
@@ -278,16 +282,45 @@ impl WordApp {
         self.ctx.as_ref().is_none_or(|ctx| !craft::ui::runtime::env::system_appearance(ctx).appearance.reduced_motion.unwrap_or(false))
     }
 
+    /// Whether the current execution is driven by synthetic (control-channel) input and must not
+    /// overwrite the user's system clipboard (#10737).
+    pub(crate) fn synthetic_clipboard_fenced(&self, ctx: &egui::Context) -> bool {
+        self.synthetic_input || system_clipboard::is_fenced(ctx)
+    }
+
+    /// Runs `f` with the synthetic-clipboard fence set to `active` (mirrored on `ctx` so host
+    /// clipboard sinks such as `wordcraft-web` observe it too), restoring the previous state on return.
+    pub(crate) fn with_synthetic_fence<R>(&mut self, ctx: &egui::Context, active: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.synthetic_input, active);
+        system_clipboard::set_fenced(ctx, active);
+        let result = f(self);
+        self.synthetic_input = prev;
+        system_clipboard::set_fenced(ctx, prev);
+        result
+    }
+
+    /// Runs `f`, the clipboard sink of an action an event of this pass made (a key the page took, a click on a
+    /// dialog's button), fenced only by this pass's own synthetic input: the frame after a synthetic step stays
+    /// fenced for what that step queued, not for the user's own Copy and Cut (#10737).
+    pub(crate) fn with_pass_fence<R>(&mut self, ctx: &egui::Context, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_synthetic_fence(ctx, self.pass_synthetic, f)
+    }
+
     /// Before each frame's passes, from `embed::before_input`: runs the commands the runtime
     /// collected, binds the interface language, and returns the frame's input (root values,
     /// command states, host). It runs before `logic`, so what needs the frame's own flags
     /// (a late paste, the control channel) is in `logic`.
     pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
+        let from_synthetic = std::mem::take(&mut self.pass_synthetic);
+        self.deferred_synthetic = from_synthetic;
         if let Some(ctx) = self.ctx.clone() {
             // The commands the last pass's keys fired act for whoever pressed them: an agent's
-            // run inside its folders, as that pass did.
+            // run inside its folders, as that pass did, and synthetic input stays off the system
+            // clipboard (#10737).
             let roots = self.pass_roots.take();
-            wordcraft_engine::file_access::confine(roots.as_ref(), || self.run_fired(&ctx, &out));
+            self.with_synthetic_fence(&ctx, from_synthetic, |app| {
+                wordcraft_engine::file_access::confine(roots.as_ref(), || app.run_fired(&ctx, &out));
+            });
             self.native_scale = theme::usable_scale(ctx.native_pixels_per_point().unwrap_or(1.0));
             if let Some(native) = ctx.native_pixels_per_point()
                 && let Some(old) = self.legacy_interface_size.take()
@@ -463,9 +496,15 @@ impl WordApp {
     /// ([`windows`]), on the web the one window.
     /// A frame that plays input an agent sent runs inside the agent's folders ([`crate::agents`]).
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        let roots = self.frame_roots(ui.ctx()).or_else(|| self.pass_roots.clone());
+        let ctx = ui.ctx().clone();
+        let roots = self.frame_roots(&ctx).or_else(|| self.pass_roots.clone());
         self.pass_roots = roots.clone();
-        wordcraft_engine::file_access::confine(roots.as_ref(), || self.frame_ui(ui));
+        let injected = WindowHost::of(&ctx).injected_pass();
+        self.pass_synthetic |= injected;
+        let active = injected || self.pass_synthetic || self.deferred_synthetic;
+        self.with_synthetic_fence(&ctx, active, |app| {
+            wordcraft_engine::file_access::confine(roots.as_ref(), || app.frame_ui(ui));
+        });
     }
 
     /// [`WordApp::ui`] inside the frame's roots, if any.
@@ -494,6 +533,11 @@ impl WordApp {
         let t0 = monotonic_ms();
         let ctx = ui.ctx().clone();
         self.canvas.take_focus_after_pass(&ctx);
+        let injected = WindowHost::of(&ctx).injected_pass();
+        self.pass_synthetic |= injected;
+        let next_synthetic = injected || self.pass_synthetic || self.deferred_synthetic;
+        let prev_synthetic = std::mem::replace(&mut self.synthetic_input, next_synthetic);
+        system_clipboard::set_fenced(&ctx, next_synthetic);
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active
@@ -521,5 +565,7 @@ impl WordApp {
         }
         // The synthetic step this frame took is done even when drawing ended early.
         self.control_ui(&ctx);
+        self.synthetic_input = prev_synthetic;
+        system_clipboard::set_fenced(&ctx, prev_synthetic);
     }
 }

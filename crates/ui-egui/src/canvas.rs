@@ -115,6 +115,9 @@ pub struct CanvasState {
     /// Whether the page had the keyboard when the window's last pass ended: another window's menu reads it, since egui's
     /// focus is per viewport ([`WordApp::page_has_keys`]).
     pub(crate) page_has_keys: bool,
+    /// In the frame after a synthetic step, how many of the Copy and Cut the page takes this pass came with an event
+    /// of the pass: the user's own, run unfenced. Those the step queued come after them with no event (#10737).
+    pub(crate) user_clips: usize,
     /// The page asks for the keyboard as the window's next pass starts ([`CanvasState::focus_page_after_pass`]): always
     /// (no ids), or only while focus is still on one of the ids.
     focus_after_pass: Option<Vec<egui::Id>>,
@@ -483,6 +486,7 @@ impl Default for CanvasState {
             shown: ShownPages::default(),
             focus_pending: true,
             page_has_keys: false,
+            user_clips: 0,
             focus_after_pass: None,
             settled_pages: Vec::new(),
             resident_pictures: 0,
@@ -906,6 +910,20 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     }
 }
 
+/// How many Copy and Cut (Shift+Delete cuts too) routed to the page `page` this pass came with an event of the pass.
+/// Read before the page view takes them; an edit a menu or ribbon pick queued for this pass (`keys::queue_edit`) has
+/// no place (#10737).
+fn user_clips(ctx: &egui::Context, page: Option<egui::Id>) -> usize {
+    use craft::behavior::intent::Granularity;
+    use craft::ui::runtime::keys::{Intent, intents_of};
+    let Some(page) = page else { return 0 };
+    let mut intents = intents_of(ctx, Some(page), false);
+    let clip = |i: &Intent| {
+        matches!(i, Intent::Edit(EditCommand::Copy | EditCommand::Cut) | Intent::Delete { forward: true, by: Granularity::Unit, shift: true, .. })
+    };
+    std::iter::from_fn(|| intents.take_where_placed(clip)).filter(|(_, place)| place.is_some()).count()
+}
+
 /// The page view and everything shown over it.
 fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rect) {
     // The document's layout the pages are drawn from: the pass's keys and press run inside the page view, after the
@@ -953,6 +971,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let described = preview_sel(app).unwrap_or(app.session.sel_ends()).clone();
     let describer = crate::a11y::DocumentDescriber::new(source.doc(), layout.clone(), (described.anchor.clone(), described.focus.clone()));
     let regions = crate::table_pen::regions(app, layout);
+    app.canvas.user_clips = if app.deferred_synthetic && !app.pass_synthetic { user_clips(ui.ctx(), app.canvas.shown.canvas) } else { 0 };
 
     let mut tool_response: Option<ToolHostResponse> = None;
     let mut strip_click: Option<Pos2> = None;

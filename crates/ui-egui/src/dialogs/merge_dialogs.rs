@@ -451,7 +451,10 @@ fn copy_report(app: &mut WordApp, ctx: &egui::Context, id: DialogId) -> Settle {
     let Some(report) = app.dialog_host.get_mut_by_id::<HostedReport>(id) else {
         return Settle::Done;
     };
-    if let Some(text) = report.take_copied() {
+    // The Copy button was pressed in this pass: the report's dialog ran just before it settles (#10737).
+    if let Some(text) = report.take_copied()
+        && !app.with_pass_fence(ctx, |app| app.synthetic_clipboard_fenced(ctx))
+    {
         ctx.copy_text(text);
     }
     Settle::Keep

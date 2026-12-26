@@ -452,6 +452,9 @@ pub struct WordApp {
     pub(crate) fonts_frames: u8,
     /// Only a successfully published copy may reuse this window's private fragment.
     pub clipboard_published: bool,
+    /// True when the latest Copy/Cut was fenced off the system clipboard, so a synthetic Paste
+    /// still reaches WordCraft's internal fragment while a user's Paste reads the system clipboard (#10737).
+    pub(crate) clipboard_fenced: bool,
     /// Successful writes to the primary selection so far, from any window (#6473): a failed
     /// write is retried only while no newer one has been published since.
     pub(crate) primary_published: u64,
@@ -508,6 +511,17 @@ pub struct WordApp {
     /// The agent's folders while this pass plays input an agent sent ([`WordApp::logic`]); the
     /// commands its keys fired run inside them at the next `frame_input`.
     pub(crate) pass_roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
+    /// Whether any pass since the last `frame_input` carried synthetic (control-channel) input;
+    /// promoted to `deferred_synthetic` in `frame_input` so deferred commands (`run_fired` and
+    /// `keys::queue_edit`) from that pass stay off the system clipboard (#10737).
+    pub(crate) pass_synthetic: bool,
+    /// True for the single follow-up frame after an injected pass, while commands fired or queued
+    /// by that pass (`FrameOutput.fired` and `EditCommand`s from ribbon/menu clicks) are delivered (#10737);
+    /// the Copy and Cut the page takes in it with an event of that frame are the user's own (`CanvasState::user_clips`).
+    pub(crate) deferred_synthetic: bool,
+    /// True while applying synthetic (control-channel) input or commands it fired: Copy and Cut
+    /// update WordCraft's internal clipboard without replacing the user's system clipboard (#10737).
+    pub(crate) synthetic_input: bool,
     /// The last screenshot token handed out; tokens start at 1.
     pub(crate) capture_token: u64,
     /// The Navigation pane's search box takes the keyboard on its next frame (Ctrl+F, #712).

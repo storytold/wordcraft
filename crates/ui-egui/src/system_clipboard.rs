@@ -39,6 +39,22 @@ pub(crate) fn handle(app: &WordApp) -> Option<ClipboardHandle> {
     app.ctx.as_ref().map(ClipboardHandle::of)
 }
 
+/// Context-local key for the synthetic-input clipboard fence (#10737).
+fn fence_key() -> egui::Id {
+    egui::Id::unique("wordcraft.synthetic_clipboard_fence")
+}
+
+/// Sets whether the running frame/command on `ctx` is fenced off the system clipboard (#10737).
+pub(crate) fn set_fenced(ctx: &egui::Context, fenced: bool) {
+    ctx.data_mut(|d| d.insert_temp(fence_key(), fenced));
+}
+
+/// Whether `ctx` is currently fenced off the system clipboard because synthetic control-channel
+/// input (or a command deferred from it) is running (#10737).
+pub fn is_fenced(ctx: &egui::Context) -> bool {
+    craft::ui::runtime::windows::WindowHost::of(ctx).injected_pass() || ctx.data(|d| d.get_temp::<bool>(fence_key()).unwrap_or(false))
+}
+
 /// The text of the `mime` flavour of the clipboard when it is there, not blank and within
 /// [`MAX_PASTE_BYTES`].
 fn read_markup(clip: &ClipboardHandle, mime: &str) -> Option<String> {
@@ -146,6 +162,26 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
         return PasteFill::Continue;
     };
     let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
+    if !explicit
+        && !o.contains_key("privateClipboard")
+        && app.clipboard_fenced
+        && app.session.clipboard.is_some()
+        && app.ctx.as_ref().is_some_and(|ctx| app.synthetic_clipboard_fenced(ctx))
+    {
+        // A fenced Copy/Cut updated only WordCraft's internal clipboard (#10737); a synthetic
+        // Paste keeps reaching that fragment without pulling the user's system clipboard.
+        o.insert("privateClipboard".into(), Value::Bool(true));
+        o.insert("text".into(), Value::String(app.session.clipboard_text.clone()));
+        if id == "edit.pasteSpecial"
+            && let Some(png) = paste_picture::clipboard_png(app)
+        {
+            let data = wordcraft_engine::cmd::insert::base64_encode(&png);
+            if data.len() <= MAX_PICTURE_BYTES {
+                o.insert("picture".into(), Value::String(data));
+            }
+        }
+        return PasteFill::Continue;
+    }
     let mut live_text = None;
     if let Some(raw_event_text) = raw_event_text {
         let read = clip.read_text().ok().flatten();
@@ -271,6 +307,20 @@ pub(crate) fn copy_path(app: &mut WordApp, path: &str) -> Result<bool, String> {
     Ok(written)
 }
 
+/// Publish a Copy or Cut command result to the system clipboard when it came from a user gesture;
+/// programmatic control-channel `execute` calls update only WordCraft's own clipboard (#10737).
+pub(crate) fn put_command_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
+    if !has_copied_content(r) {
+        return;
+    }
+    if !app.user_origin {
+        app.clipboard_published = false;
+        app.clipboard_fenced = true;
+        return;
+    }
+    put_result(app, ctx, r);
+}
+
 /// Put what Copy or Cut returned on the system clipboard: a lone picture as an image with its
 /// HTML and text; anything else as text, HTML and RTF (equations as MathML, #816; a lone
 /// equation in the MathML formats too, #1297; formatting for other programs, #1523).
@@ -278,10 +328,19 @@ pub(crate) fn copy_path(app: &mut WordApp, path: &str) -> Result<bool, String> {
 /// When `r` contains no copied content (e.g. Copy on a collapsed selection),
 /// this does nothing: it avoids overwriting external clipboard contents with
 /// previously-copied fragments or modifying the published ownership state.
+///
+/// Synthetic control-channel gestures keep the engine's internal clipboard updated
+/// without overwriting the user's system clipboard (#10737).
 pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
     if !has_copied_content(r) {
         return;
     }
+    if app.synthetic_clipboard_fenced(ctx) {
+        app.clipboard_published = false;
+        app.clipboard_fenced = true;
+        return;
+    }
+    app.clipboard_fenced = false;
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
     let item = |make: fn(Arc<str>) -> ClipItem, text: &str| (!text.is_empty()).then(|| make(Arc::from(text)));
     let items: Vec<ClipItem> = match copied_image(app) {
@@ -1424,5 +1483,66 @@ mod tests {
         assert_eq!(stale_pasted.chars().count(), INPUT_TEXT_LIMIT);
         assert_eq!(stale_pasted, cut);
         assert!(!bold_at(&stale, 0));
+    }
+
+    /// #10737: while the synthetic-input fence is active, Copy and Cut update the engine clipboard
+    /// and clear `clipboard_published` without emitting `ctx.copy_text` or writing to the backend;
+    /// once cleared, normal copies publish again.
+    #[test]
+    fn synthetic_input_skips_copy_text_fallback_and_clears_published() {
+        let mut a = app_with_write_error(|| ClipboardError::Unavailable);
+        a.clipboard_published = true;
+        a.synthetic_input = true;
+        a.run("document.setText", json!({"text": "Synthetic copy"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("edit.copy", json!({})).unwrap();
+        let ctx = a.ctx.clone().unwrap();
+        assert_eq!(a.session.clipboard_text, "Synthetic copy");
+        assert!(copied_texts(&ctx).is_empty(), "fenced copy must not emit copy_text");
+        assert!(!a.clipboard_published, "fenced copy must clear clipboard_published");
+
+        a.clipboard_published = true;
+        a.run("edit.cut", json!({})).unwrap();
+        assert_eq!(a.session.clipboard_text, "Synthetic copy");
+        assert!(copied_texts(&ctx).is_empty(), "fenced cut must not emit copy_text");
+        assert!(!a.clipboard_published, "fenced cut must clear clipboard_published");
+
+        a.synthetic_input = false;
+        a.run("document.setText", json!({"text": "User copy"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("edit.copy", json!({})).unwrap();
+        assert_eq!(copied_texts(&ctx), ["User copy"], "un-fenced copy emits copy_text again");
+        assert!(!a.clipboard_fenced, "un-fenced copy clears clipboard_fenced");
+    }
+
+    /// #10737: a fenced Copy keeps its internal fragment reachable from a synthetic Paste
+    /// (including when `pasteEventText` carries the untouched system clipboard), while a real
+    /// user Paste still reads the system clipboard instead of the fenced fragment.
+    #[test]
+    fn fenced_copy_is_reachable_from_synthetic_paste_only() {
+        let mut a = app_holding(&[Flavor::text("user-system-clipboard")]);
+        a.run("document.setText", json!({"text": "Secret"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+
+        a.synthetic_input = true;
+        a.run("edit.copy", json!({})).unwrap();
+        assert!(!a.clipboard_published);
+        assert!(a.clipboard_fenced);
+
+        let ctx = a.ctx.clone().unwrap();
+        assert_eq!(ClipboardHandle::of(&ctx).read_text().unwrap().as_deref(), Some("user-system-clipboard"));
+
+        // Synthetic Paste (even with pasteEventText from the system clipboard) pastes the fenced fragment.
+        a.run("document.setText", json!({"text": ""})).unwrap();
+        a.run("edit.paste", json!({"pasteEventText": "user-system-clipboard"})).unwrap();
+        assert_eq!(first_para(&a), "Secret", "synthetic paste must reach the fenced internal fragment");
+        assert!(bold_at(&a, 0), "synthetic paste must preserve the fenced fragment's formatting");
+
+        // A real user Paste still reads the untouched system clipboard.
+        a.synthetic_input = false;
+        a.run("document.setText", json!({"text": ""})).unwrap();
+        a.run("edit.paste", json!({})).unwrap();
+        assert_eq!(first_para(&a), "user-system-clipboard", "user paste must read the system clipboard");
     }
 }
