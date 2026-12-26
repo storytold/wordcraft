@@ -188,8 +188,14 @@ mod native {
         let matches = || {
             fs::symlink_metadata(stage).is_ok_and(|meta| {
                 let mut displaced = EntryFacts::from(&meta);
+                let after_exchange = displaced.changed;
                 displaced.changed = old.facts.changed;
-                displaced == old.facts && fingerprint(&old.handle, &meta).is_ok_and(|content| content == old.content)
+                displaced == old.facts
+                    && fingerprint(&old.handle, &meta).is_ok_and(|content| content == old.content)
+                    && fs::symlink_metadata(stage).is_ok_and(|current| {
+                        displaced.changed = after_exchange;
+                        EntryFacts::from(&current) == displaced
+                    })
             })
         };
         if !owns(target, owned) {
@@ -198,7 +204,9 @@ mod native {
                 recovery_path(stage).display()
             )));
         }
-        if !matches() || !selected() {
+        // A writer can keep the original descriptor across the exchange. An edit
+        // during selection is a conflict, not an ordinary cleanup failure.
+        if !matches() || !selected() || !matches() {
             // Selection checks may have raced a replacement. Do not move
             // a known successor out of the public name during rollback.
             if !owns(target, owned) {
@@ -217,9 +225,7 @@ mod native {
         }
         // The exchange committed the new document. A cleanup failure must not
         // tell the caller to restore the old save stamp.
-        // The old inode may still be open for writing after the exchange.
-        let cleaned = if matches() { cleanup(stage) } else { Err(io::Error::other("displaced entry changed")) };
-        if let Err(error) = cleaned {
+        if let Err(error) = cleanup(stage) {
             let location = recovery_path(stage);
             log::warn!("Saved document but could not remove displaced entry at {}: {error}", location.display());
         }
@@ -794,6 +800,35 @@ mod native {
         }
 
         #[test]
+        fn exchange_refuses_a_late_write_through_a_previously_open_descriptor() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let stage = root.path("staging");
+            fs::write(&path, b"old").unwrap();
+            let captured = capture(&path).unwrap();
+            let mut writer = OpenOptions::new().write(true).open(&path).unwrap();
+            let modified = writer.metadata().unwrap().modified().unwrap();
+            fs::write(&stage, b"new").unwrap();
+            let id = identity(&fs::metadata(&stage).unwrap());
+            let result = exchange_checked(
+                &stage,
+                &path,
+                id,
+                captured.entry.as_ref().unwrap(),
+                || {
+                    // The old entry has already passed its first post-exchange check.
+                    writer.write_all(b"alt").unwrap();
+                    writer.set_modified(modified).unwrap();
+                    true
+                },
+                |_| panic!("must not remove the other writer's file"),
+            );
+            assert!(result.is_err());
+            assert_eq!(fs::read(path).unwrap(), b"alt");
+            assert_eq!(fs::read(stage).unwrap(), b"new");
+        }
+
+        #[test]
         fn an_edit_to_the_displaced_file_survives_cleanup() {
             let root = Fixture::new();
             let path = root.path("copy");
@@ -813,9 +848,9 @@ mod native {
                 },
                 |p| fs::remove_file(p),
             )
-            .unwrap();
-            assert_eq!(fs::read(stage).unwrap(), b"late edit");
-            assert_eq!(fs::read(path).unwrap(), b"new");
+            .unwrap_err();
+            assert_eq!(fs::read(path).unwrap(), b"late edit");
+            assert_eq!(fs::read(stage).unwrap(), b"new");
         }
 
         #[test]
