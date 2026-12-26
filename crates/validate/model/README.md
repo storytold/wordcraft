@@ -148,7 +148,8 @@ in the seven in-scope schema files
 - Attribute models and simple-type facets are not extracted, apart from `ST_NumberFormat`.
 - An element with no row is not checked internally: an unresolved type, `<any>` content such as
   `a:graphicData`, a Transitional-only name, or `w14:`/`w15:`/`mc:` (no ECMA XSD exists for
-  these). It is still checked as a child of its parent.
+  these). It is judged as a child of its parent only where the parent's model declares it;
+  otherwise it is counted, not judged.
 - Choice-group flattening loses a `choice` with `maxOccurs="1"` nested in repeated content, so
   choice-group aggregate maxima cannot be read from the tables.
 - `extract_content_model.py`'s docstring mentions the v1 extractor and its `content_model.json`
