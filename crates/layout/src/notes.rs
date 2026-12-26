@@ -398,6 +398,12 @@ pub(crate) fn place_endnotes(ctx: &mut Ctx, pb: &mut PageBuilder, ids: Vec<u32>,
     }
 }
 
+/// Whether `notes` ([`para_notes`]) reference a footnote before cluster `c1`: the line loop lets
+/// no leading hang below such lines.
+pub(crate) fn footnote_before(doc: &Document, notes: &[(usize, u32)], c1: usize) -> bool {
+    notes.iter().any(|(ci, id)| *ci < c1 && doc.parts.get(id).is_some_and(|q| q.kind == wordcraft_doc::PartKind::Footnote))
+}
+
 /// Footnotes referenced in a paragraph laid out as `pl`: in its text, and inside its text boxes
 /// (on the box's cluster), as (cluster, note id).
 pub(crate) fn para_notes(doc: &Document, p: &Paragraph, pl: &ParaLayout) -> Vec<(usize, u32)> {

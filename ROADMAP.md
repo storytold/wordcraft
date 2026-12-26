@@ -536,6 +536,7 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 
 | Date | What landed |
 |---|---|
+| 2026-12-06 | Pages break where Word breaks them in more documents: a picture taller than the text sits four fifths down an exact-spaced line, keep with next counts the leading a last line may hang into the bottom margin, that leading stays on the page under borders and shading, and bordered paragraph groups draw their between borders and close at page breaks with their bottom border on the page |
 | 2026-12-13 | **Page breaks (#3403):** Ctrl+Enter, Insert › Page Break and Blank Page put the break in a paragraph of its own and the caret goes on after it, on the new page, so the first Enter adds a line there. Backspace and Delete by the break join paragraphs as usual. Follows Word for Mac and Windows (user-checked on Mac); Word for the web differs. In a table cell or a one-line content control the break stays in the paragraph |
 | 2026-10-27 | Tracked multi-paragraph replacements keep inserted paragraph breaks on Accept All and original marks on Reject All (#4530) |
 | 2026-11-18 | trivial | Progress log: an MCP tool call with an extra top-level argument still runs (#6972) |
@@ -1068,6 +1069,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 > 2026-12-21 · Helvetica lines are 1.2 em, as in Word for Mac (#9320); readiness estimates unchanged.
 > 2026-12-20 · Empty cell AutoFit width measurement (part of #11535); readiness estimates unchanged.
 > 2026-12-20 · New document windows retain the predecessor’s maximized state (#11593); readiness estimates unchanged.
+> 2026-12-06 · Progress log: paragraph borders, picture lines and the page bottom.
 
 > 2026-11-27 · A hidden end-of-cell mark after a closing line break takes no room, with its space after; readiness unchanged.
 >
