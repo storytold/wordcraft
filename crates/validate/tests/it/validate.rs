@@ -3088,9 +3088,10 @@ fn fld_word_accepted_spellings() {
     assert!(failures.is_empty(), "Word-accepted field spellings falsely fail: {failures:#?}");
 }
 
-/// Regression test for #8926 probe (1): an unclosed canonical `begin` in one paragraph must not
-/// be hidden by a separate `Begin` + `end` pair in another paragraph. Provisional (†): the Fail
-/// depends on the unmeasured Q1 reservation in `reserves_8926_pair`.
+/// Provisional (†) pending-disposition test for #8926 probe (1): the provisional Fail for an
+/// unclosed canonical `begin` followed by a `Begin` + `end` pair in a later paragraph of the same
+/// owner is DEFERRED pending the Q1 reference measurement (`reserves_8926_pair`), preserving the
+/// pre-PR non-Fail outcome (Pass, no `FLD-UNBALANCED`) until consumer behavior is measured.
 #[test]
 fn fld_noncanonical_pair_in_other_paragraph_does_not_hide_unclosed_begin() {
     let mut d = Doc::minimal();
@@ -3099,8 +3100,9 @@ fn fld_noncanonical_pair_in_other_paragraph_does_not_hide_unclosed_begin() {
         r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
     ));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
-    assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(report.coverage_notes.is_empty(), "{report:?}");
 }
 
 /// Regression test for #8926 probe (2): a canonical `end` at depth 0 followed later by a

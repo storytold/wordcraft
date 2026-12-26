@@ -165,7 +165,7 @@ fn acceptance_f1_split_single_fields_pass_for_all_seven_spellings() {
             run_doc_case(c);
         }
     }
-    // F1 split `[b] [Y e]` for all six Y spellings (including `sep`), keeping `[b] [Begin e]` U.
+    // F1 split `[b] [Y e]` for all six Y spellings (including `sep`).
     for y in Y_ALL {
         run_doc_case(&OracleCase {
             name: "F1 [b] [Y e]",
@@ -278,11 +278,11 @@ fn acceptance_f2_textbox_masks_all_fail() {
 #[test]
 fn oracle_4a_complete_matrix_and_i3_continuity() {
     // Remaining §4A rows beyond acceptance_f1:
-    // Row 9: #8926 probe 1 [b] [Begin e] † -> U
+    // Row 9: #8926 probe 1 [b] [Begin e] † -> Pass (Q1 Fail deferred pending measurement)
     run_doc_case(&OracleCase {
         name: "4A [b] [Begin e] probe 1",
         body: cat(&[p(&fld("begin")), p(&cat(&[fld("Begin"), fld("end")]))]),
-        expect: Expect::Unclosed(1),
+        expect: Expect::Pass,
         provisional: true,
     });
     // Row 10: canonical endpoint controls
@@ -293,7 +293,7 @@ fn oracle_4a_complete_matrix_and_i3_continuity() {
     ] {
         run_doc_case(&OracleCase { name, body, expect: Expect::Pass, provisional: false });
     }
-    // Row 15 (O charge 5, provisional): text and separate are inert inside reserved pair
+    // Row 15 (O charge 5, provisional †): Q1 reservation Fail deferred pending measurement -> Pass
     for (name, body) in [
         ("4A [b PAGE] [Begin r e]", cat(&[p(&cat(&[fld("begin"), instr(" PAGE ")])), p(&cat(&[fld("Begin"), text_run("1"), fld("end")]))])),
         (
@@ -304,7 +304,7 @@ fn oracle_4a_complete_matrix_and_i3_continuity() {
             ]),
         ),
     ] {
-        run_doc_case(&OracleCase { name, body, expect: Expect::Unclosed(1), provisional: true });
+        run_doc_case(&OracleCase { name, body, expect: Expect::Pass, provisional: true });
     }
     // Row 16 (O charge 5, provisional): same-segment controls pass
     for (name, body) in [
@@ -879,11 +879,12 @@ fn structural_stress_deep_ancestors_sibling_boxes_and_direct_nested_paragraphs()
         expect: Expect::Pass,
         provisional: true,
     });
-    // Directly nested w:p: [[b] Begin e] ends b's segment on inner close, so Begin e reserves.
+    // Directly nested w:p: [[b] Begin e] ends b's segment on inner close; Q1 reservation Fail is
+    // deferred pending measurement (†) -> Pass.
     run_doc_case(&OracleCase {
         name: "direct nested w:p [[b] Begin e] reserves pair",
         body: p(&cat(&[p(&fld("begin")), fld("Begin"), fld("end")])),
-        expect: Expect::Unclosed(1),
+        expect: Expect::Pass,
         provisional: true,
     });
     // Stale preference cleared when child discharges D: [T([b]) X T([e]) T([b]) e] passes!
@@ -893,4 +894,107 @@ fn structural_stress_deep_ancestors_sibling_boxes_and_direct_nested_paragraphs()
         expect: Expect::Pass,
         provisional: false,
     });
+}
+
+/// Empty-paragraph spelling parity: `<w:p/>` and `<w:p></w:p>` must produce identical validation
+/// reports for field pairing in the tie window, in the deferred Q1 reservation shape, in I3
+/// continuity, inside textboxes, and in unbalanced/F2 controls.
+#[test]
+fn empty_paragraph_spellings_behave_identically_for_field_pairing() {
+    let assert_same = |label: &str, template: &str, expect: Expect, provisional: bool| {
+        let mut d_self = Doc::minimal();
+        d_self.set_document(&template.replace("{EMPTY_P}", "<w:p/>"));
+        let rep_self = validate(&d_self);
+
+        let mut d_pair = Doc::minimal();
+        d_pair.set_document(&template.replace("{EMPTY_P}", "<w:p></w:p>"));
+        let rep_pair = validate(&d_pair);
+
+        assert_fld_expect(&rep_self, "word/document.xml", expect, &format!("{label} (<w:p/>)"), provisional);
+        assert_fld_expect(&rep_pair, "word/document.xml", expect, &format!("{label} (<w:p></w:p>)"), provisional);
+        assert_eq!(rep_self.verdict, rep_pair.verdict, "{label}: verdict diverged");
+        let findings_of = |r: &Report| r.findings.iter().map(|f| (f.rule, f.part.clone(), f.message.clone())).collect::<Vec<_>>();
+        assert_eq!(findings_of(&rep_self), findings_of(&rep_pair), "{label}: findings diverged");
+        assert_eq!(rep_self.coverage_notes, rep_pair.coverage_notes, "{label}: coverage_notes diverged");
+    };
+
+    // (a) Empty paragraph in the tie window of the field matcher
+    assert_same(
+        "tie window inside outer w:p [b EMPTY Begin e]",
+        &p(&cat(&[fld("begin"), "{EMPTY_P}".to_string(), fld("Begin"), fld("end")])),
+        Expect::Pass,
+        true,
+    );
+    assert_same(
+        "tie window inside second w:p [b] [Begin EMPTY e]",
+        &cat(&[p(&fld("begin")), p(&cat(&[fld("Begin"), "{EMPTY_P}".to_string(), fld("end")]))]),
+        Expect::Pass,
+        true,
+    );
+    assert_same(
+        "tie window inside outer w:p [b EMPTY sep e]",
+        &p(&cat(&[fld("begin"), "{EMPTY_P}".to_string(), fld("sep"), fld("end")])),
+        Expect::Pass,
+        true,
+    );
+    assert_same(
+        "tie window inside textbox [T([b EMPTY Begin e])]",
+        &p(&txbx(&p(&cat(&[fld("begin"), "{EMPTY_P}".to_string(), fld("Begin"), fld("end")])))),
+        Expect::Pass,
+        true,
+    );
+    for x in X_ALL {
+        assert_same(
+            "I3 tie/continuity [X] EMPTY [separate] [e]",
+            &cat(&[p(&fld(x)), "{EMPTY_P}".to_string(), p(&fld("separate")), p(&fld("end"))]),
+            Expect::Pass,
+            false,
+        );
+        assert_same(
+            "I3 tie/continuity [b] EMPTY [separate] [X]",
+            &cat(&[p(&fld("begin")), "{EMPTY_P}".to_string(), p(&fld("separate")), p(&fld(x))]),
+            Expect::Pass,
+            false,
+        );
+    }
+
+    // (b) Deferred Q1 reservation shape of Item 1 with the empty paragraph spelled each way
+    assert_same(
+        "deferred Q1 [b] EMPTY [Begin e]",
+        &cat(&[p(&fld("begin")), "{EMPTY_P}".to_string(), p(&cat(&[fld("Begin"), fld("end")]))]),
+        Expect::Pass,
+        true,
+    );
+    assert_same(
+        "deferred Q1 [b EMPTY] [Begin e]",
+        &cat(&[p(&cat(&[fld("begin"), "{EMPTY_P}".to_string()])), p(&cat(&[fld("Begin"), fld("end")]))]),
+        Expect::Pass,
+        true,
+    );
+    assert_same(
+        "deferred Q1 [b] [EMPTY Begin e]",
+        &cat(&[p(&fld("begin")), p(&cat(&["{EMPTY_P}".to_string(), fld("Begin"), fld("end")]))]),
+        Expect::Pass,
+        true,
+    );
+    assert_same(
+        "deferred Q1 inside textbox [T([b] EMPTY [Begin e])]",
+        &p(&txbx(&cat(&[p(&fld("begin")), "{EMPTY_P}".to_string(), p(&cat(&[fld("Begin"), fld("end")]))]))),
+        Expect::Pass,
+        true,
+    );
+
+    // Unbalanced & F2 controls: both spellings report the same failure
+    assert_same(
+        "F2 control [T([b])] EMPTY [Begin e]",
+        &cat(&[p(&txbx(&p(&fld("begin")))), "{EMPTY_P}".to_string(), p(&cat(&[fld("Begin"), fld("end")]))]),
+        Expect::Unclosed(1),
+        false,
+    );
+    assert_same(
+        "unclosed canonical control [b] EMPTY [b]",
+        &cat(&[p(&fld("begin")), "{EMPTY_P}".to_string(), p(&fld("begin"))]),
+        Expect::Unclosed(2),
+        false,
+    );
 }

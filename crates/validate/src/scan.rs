@@ -3892,6 +3892,10 @@ fn on_empty(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespace
     if id.w() && id.local == "tc" && role.is_main() {
         acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
     }
+    if id.w() && id.local == "p" {
+        open_fld_scope(state, id);
+        close_fld_scope(state, true, false);
+    }
     record_ids(state, id, attrs, res, role, part);
     record_structure(state, id, attrs, res, part, acc, true);
 }
@@ -4428,16 +4432,29 @@ enum FieldTie {
     HeldBegin(usize),
 }
 
+/// Provisional Q1 policy switch (#8926, PR #12027 review 6515136267): `false` while the
+/// provisional Fail for the isolated `[begin]` / `[Begin end]` reservation case is deferred
+/// pending reference consumer measurement. Flipping this single constant back to `true`
+/// re-enables [`reserves_8926_pair`] without redesign.
+const Q1_RESERVE_8926_PAIR: bool = false;
+
+/// Shape predicate for the isolated Q1 reservation seam (#8926): exact operative `"Begin"`
+/// immediately following an eligible paragraph `begin` (entered at zero part-wide required depth
+/// `Rq == 0` in the same owner, whose paragraph segment has already ended) while the current owner
+/// is inside a later paragraph segment.
+fn matches_8926_pair_shape(operative: Option<&str>, tie: FieldTie, cur_owner: usize, in_para: bool) -> bool {
+    operative == Some("Begin") && in_para && matches!(tie, FieldTie::EligibleBegin(owner, true) if owner == cur_owner)
+}
+
 /// Provisional Q1 validator policy (#8926): whether a noncanonical `w:fldCharType` value arriving
 /// in a paragraph segment should be held as the first half of a reserved `(Begin, end)` pair.
 ///
 /// This predicate is the single seam isolating Q1 (literal regression precedence vs. spelling
 /// uniformity) pending consumer measurement; no Word alias or paragraph-break semantics are
-/// assumed. Recognizes exact operative `"Begin"` immediately following an eligible paragraph
-/// `begin` (entered at zero part-wide required depth `Rq == 0` in the same owner, whose paragraph
-/// segment has already ended) while the current owner is inside a later paragraph segment.
+/// assumed. Currently deferred (`Q1_RESERVE_8926_PAIR == false`), preserving the pre-PR non-Fail
+/// outcome for the isolated reservation shape until reference behavior has been measured.
 fn reserves_8926_pair(operative: Option<&str>, tie: FieldTie, cur_owner: usize, in_para: bool) -> bool {
-    operative == Some("Begin") && in_para && matches!(tie, FieldTie::EligibleBegin(owner, true) if owner == cur_owner)
+    Q1_RESERVE_8926_PAIR && matches_8926_pair_shape(operative, tie, cur_owner, in_para)
 }
 
 /// Active owner index (`0` = root, `1..=fld_boxes.len()` = innermost open `w:txbxContent`).
@@ -9088,7 +9105,7 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_field_char_withholds_nothing_when_a_noncanonical_marker_suppresses_field_pairing() {
+    fn unresolved_field_char_withholds_nothing_when_noncanonical_marker_can_close_open_begin() {
         let scan = |fields: &str| {
             let mut acc = Acc::with_limits(crate::Limits::default());
             let xml = format!(
@@ -9297,7 +9314,7 @@ mod tests {
     }
 
     #[test]
-    fn fld_char_present_non_operative_type_suppresses_balance_while_absent_and_canonical_keep_checking() {
+    fn fld_char_present_non_operative_type_pairs_in_order_while_absent_and_canonical_keep_checking() {
         let scan_fields = |doctype: &str, body_runs: &str| {
             let xml = format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{body_runs}</w:r></w:p></w:body></w:document>"#
@@ -9307,9 +9324,10 @@ mod tests {
             acc.finish()
         };
 
-        // 1. A fldChar with entity-tainted (or otherwise rejected) w:fldCharType suppresses
-        //    FLD-UNBALANCED for canonical markers that can pair with it, without suppressing an
-        //    earlier depth-0 canonical end that cannot pair with it (#8926).
+        // 1. A fldChar with entity-tainted (or otherwise rejected) w:fldCharType enters the
+        //    ordered field matcher as a noncanonical balance event that can pair with an open
+        //    canonical begin or supply a possible opening for a later end, without cancelling an
+        //    earlier depth-0 canonical end (#8926).
         let tainted_unclosed =
             scan_fields(r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#, r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&e;"/>"#);
         assert!(
@@ -9432,8 +9450,8 @@ mod tests {
             );
         }
 
-        // Valid NCName prefix aliases with non-operative values still suppress FLD-UNBALANCED
-        // while completing syntax cleanly.
+        // Valid NCName prefix aliases with non-operative values still enter the ordered field
+        // matcher as pairable noncanonical markers while completing syntax cleanly.
         for good_prefix in ["w1", "_w-1.a"] {
             let (tainted_scan, tainted) = scan_fld_with_prefix(
                 r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#,
@@ -9515,7 +9533,8 @@ mod tests {
             );
 
             // Two begins + one (bad-attr + canonical end) must report 1 unclosed begin (proving
-            // the canonical end actually decremented depth AND the bad attr did not set fld_noncanonical).
+            // the canonical end actually decremented depth AND the bad attr was not treated as a
+            // noncanonical field marker).
             let (dec_scan, dec_report) = scan_fld_with_prefix(
                 "",
                 "&#119;",
@@ -9994,48 +10013,48 @@ mod tests {
             WExpect::Pass,
             false,
         );
-        // Row 4 & 5 (†): [b] [u:T(Begin) e], [b] [Begin u:T(e)] -> U (resolved P)
+        // Row 4 & 5 (†, Q1 Fail deferred pending measurement): [b] [u:T(Begin) e], [b] [Begin u:T(e)] -> P (resolved P)
         check(
             "4D [b] [u:T(Begin) e]",
             r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><u:txbxContent><w:fldChar w:fldCharType="Begin"/></u:txbxContent><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
-            WExpect::Unclosed,
+            WExpect::Pass,
             WExpect::Pass,
             true,
         );
         check(
             "4D [b] [Begin u:T(e)]",
             r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/><u:txbxContent><w:fldChar w:fldCharType="end"/></u:txbxContent></w:r></w:p>"#,
-            WExpect::Unclosed,
+            WExpect::Pass,
             WExpect::Pass,
             true,
         );
-        // Row 8 (†): u:p(b) [Begin e], [b] u:p(Begin e) -> P (resolved U)
+        // Row 8 (†, Q1 Fail deferred pending measurement): u:p(b) [Begin e], [b] u:p(Begin e) -> P (resolved P)
         check(
             "4D u:p(b) [Begin e]",
             r#"<u:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></u:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
             WExpect::Pass,
-            WExpect::Unclosed,
+            WExpect::Pass,
             true,
         );
         check(
             "4D [b] u:p(Begin e)",
             r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><u:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></u:p>"#,
             WExpect::Pass,
-            WExpect::Unclosed,
+            WExpect::Pass,
             true,
         );
-        // Row 9 (†): [b] [u:p(Begin) e], [b] [Begin u:p(e)] -> U (resolved P)
+        // Row 9 (†, Q1 Fail deferred pending measurement): [b] [u:p(Begin) e], [b] [Begin u:p(e)] -> P (resolved P)
         check(
             "4D [b] [u:p(Begin) e]",
             r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><u:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r></u:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
-            WExpect::Unclosed,
+            WExpect::Pass,
             WExpect::Pass,
             true,
         );
         check(
             "4D [b] [Begin u:p(e)]",
             r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r><u:p><w:r><w:fldChar w:fldCharType="end"/></w:r></u:p></w:p>"#,
-            WExpect::Unclosed,
+            WExpect::Pass,
             WExpect::Pass,
             true,
         );
@@ -10115,10 +10134,13 @@ mod tests {
     }
 
     /// §4D Hidden markers inside the provisional pair (l1, both PROVISIONAL †):
-    /// neither unresolved `u:fldChar` nor skipped `mc:AlternateContent` releases or completes a hold.
+    /// pending the Q1 measurement (`Q1_RESERVE_8926_PAIR == false`), the provisional reservation is
+    /// deferred so `Begin` widens as an ordinary noncanonical marker and `e` debits canonical
+    /// capacity, leaving nothing pending for `u:fldChar` or skipped `mc:AlternateContent`
+    /// (matching the pre-PR Pass outcome).
     #[test]
     fn oracle_4d_hidden_markers_inside_provisional_pair() {
-        // Row 1 [PROVISIONAL †]: [b] [Begin u:fldChar e] -> I+n
+        // Row 1 [PROVISIONAL †, Q1 deferred]: [b] [Begin u:fldChar e] -> P, no pairing note
         let xml_u = format!(
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#,
@@ -10131,11 +10153,11 @@ mod tests {
             w = NS_W,
         );
         let (_, rep_u) = scan_fld_xml(&xml_u, crate::Limits::default());
-        assert_eq!(rep_u.verdict, crate::Verdict::Incomplete, "[PROVISIONAL †] [b] [Begin u:fldChar e]: {rep_u:?}");
+        assert_eq!(rep_u.verdict, crate::Verdict::Pass, "[PROVISIONAL †] [b] [Begin u:fldChar e]: {rep_u:?}");
         assert!(!has_any_fld(&rep_u), "{rep_u:?}");
-        assert!(rep_u.coverage_notes.iter().any(|n| n.contains("namespace is not resolved")), "{rep_u:?}");
+        assert!(!rep_u.coverage_notes.iter().any(|n| n.contains("namespace is not resolved")), "{rep_u:?}");
 
-        // Release control: removing the visible `e` releases `Begin` at paragraph end -> P, no note.
+        // Release control: removing the visible `e` leaves `Begin` widening `b` -> P, no note.
         let xml_u_rel = format!(
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#,
@@ -10152,7 +10174,7 @@ mod tests {
         assert!(!has_any_fld(&rep_u_rel));
         assert!(!has_pairing_note(&rep_u_rel));
 
-        // Row 2 [PROVISIONAL †]: [b] [Begin AC(b/b) e] -> I+n
+        // Row 2 [PROVISIONAL †, Q1 deferred]: [b] [Begin AC(b/b) e] -> P, no pairing note
         let xml_ac = format!(
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#,
@@ -10168,29 +10190,142 @@ mod tests {
             mc = NS_MC,
         );
         let (_, rep_ac) = scan_fld_xml(&xml_ac, crate::Limits::default());
-        assert_eq!(rep_ac.verdict, crate::Verdict::Incomplete, "[PROVISIONAL †] [b] [Begin AC(b/b) e]: {rep_ac:?}");
+        assert_eq!(rep_ac.verdict, crate::Verdict::Pass, "[PROVISIONAL †] [b] [Begin AC(b/b) e]: {rep_ac:?}");
         assert!(!has_any_fld(&rep_ac), "{rep_ac:?}");
-        assert!(has_pairing_note(&rep_ac), "{rep_ac:?}");
+        assert!(!has_pairing_note(&rep_ac), "{rep_ac:?}");
     }
 
-    /// Direct unit test of the isolated Q1 seam [`reserves_8926_pair`].
+    /// Direct unit test of the isolated Q1 seam [`reserves_8926_pair`] and its shape predicate
+    /// [`matches_8926_pair_shape`]. While Q1 is deferred (`Q1_RESERVE_8926_PAIR == false`),
+    /// `reserves_8926_pair` returns `false` for all inputs while the isolated shape boundary stays
+    /// intact for re-enabling after consumer measurement.
     #[test]
     fn q1_seam_reserves_8926_pair_isolation() {
-        assert!(reserves_8926_pair(Some("Begin"), FieldTie::EligibleBegin(0, true), 0, true));
-        assert!(reserves_8926_pair(Some("Begin"), FieldTie::EligibleBegin(2, true), 2, true));
+        // Deferred policy (`Q1_RESERVE_8926_PAIR == false`): `reserves_8926_pair` returns false
+        // even on the isolated reservation shape.
+        assert!(!reserves_8926_pair(Some("Begin"), FieldTie::EligibleBegin(0, true), 0, true));
+        assert!(!reserves_8926_pair(Some("Begin"), FieldTie::EligibleBegin(2, true), 2, true));
+
+        // Underlying shape predicate remains isolated to exact `"Begin"` + ended eligible begin in same owner + in_para.
+        assert!(matches_8926_pair_shape(Some("Begin"), FieldTie::EligibleBegin(0, true), 0, true));
+        assert!(matches_8926_pair_shape(Some("Begin"), FieldTie::EligibleBegin(2, true), 2, true));
         // Wrong spelling (every Y spelling + unreadable None + canonical values)
         for y in FLD_Y_ALL {
+            assert!(!matches_8926_pair_shape(Some(y), FieldTie::EligibleBegin(0, true), 0, true), "Y={y:?}");
             assert!(!reserves_8926_pair(Some(y), FieldTie::EligibleBegin(0, true), 0, true), "Y={y:?}");
         }
-        assert!(!reserves_8926_pair(None, FieldTie::EligibleBegin(0, true), 0, true));
-        assert!(!reserves_8926_pair(Some("begin"), FieldTie::EligibleBegin(0, true), 0, true));
-        assert!(!reserves_8926_pair(Some("end"), FieldTie::EligibleBegin(0, true), 0, true));
+        assert!(!matches_8926_pair_shape(None, FieldTie::EligibleBegin(0, true), 0, true));
+        assert!(!matches_8926_pair_shape(Some("begin"), FieldTie::EligibleBegin(0, true), 0, true));
+        assert!(!matches_8926_pair_shape(Some("end"), FieldTie::EligibleBegin(0, true), 0, true));
         // Same segment, outside paragraph, wrong owner, or no/held tie
-        assert!(!reserves_8926_pair(Some("Begin"), FieldTie::EligibleBegin(0, false), 0, true));
-        assert!(!reserves_8926_pair(Some("Begin"), FieldTie::EligibleBegin(0, true), 0, false));
-        assert!(!reserves_8926_pair(Some("Begin"), FieldTie::EligibleBegin(0, true), 1, true));
-        assert!(!reserves_8926_pair(Some("Begin"), FieldTie::None, 0, true));
-        assert!(!reserves_8926_pair(Some("Begin"), FieldTie::HeldBegin(0), 0, true));
+        assert!(!matches_8926_pair_shape(Some("Begin"), FieldTie::EligibleBegin(0, false), 0, true));
+        assert!(!matches_8926_pair_shape(Some("Begin"), FieldTie::EligibleBegin(0, true), 0, false));
+        assert!(!matches_8926_pair_shape(Some("Begin"), FieldTie::EligibleBegin(0, true), 1, true));
+        assert!(!matches_8926_pair_shape(Some("Begin"), FieldTie::None, 0, true));
+        assert!(!matches_8926_pair_shape(Some("Begin"), FieldTie::HeldBegin(0), 0, true));
+    }
+
+    /// Empty `<w:p/>` and `<w:p></w:p>` must produce identical field-pairing state transitions
+    /// (segment folding `L -> C`, `FieldTie::EligibleBegin` segment-ended flip, and `HeldBegin`
+    /// release) and identical scan reports in every tie-window and reservation-shape position.
+    #[test]
+    fn empty_paragraph_spellings_produce_identical_fld_state_and_reports() {
+        fn snapshot(state: &State) -> (Vec<(u64, u64, u64, u64, u64, u64, usize, u64)>, (u64, u64, u64), FieldTie, usize) {
+            let owner_snap = |o: &FieldOwner| (o.c.lo, o.c.canon, o.c.hi, o.l.lo, o.l.canon, o.l.hi, o.para_depth, o.pref);
+            let mut owners = Vec::with_capacity(1 + state.fld_boxes.len());
+            owners.push(owner_snap(&state.fld_root));
+            for b in &state.fld_boxes {
+                owners.push(owner_snap(b));
+            }
+            (owners, (state.fld_closed.lo, state.fld_closed.canon, state.fld_closed.hi), state.fld_tie, state.fld_extra_end)
+        }
+
+        let p_id = ElemId { ns: Some(NS_W.as_bytes()), local: "p".to_string(), unknown: None, unresolved: false };
+        let box_id = ElemId { ns: Some(NS_W.as_bytes()), local: "txbxContent".to_string(), unknown: None, unresolved: false };
+        let reader = XmlReader::new("");
+        let res = reader.resolver();
+
+        let apply_both = |setup: fn(&mut State, &ElemId, &ElemId)| {
+            let mut s_empty = State::default();
+            let mut s_pair = State::default();
+            setup(&mut s_empty, &p_id, &box_id);
+            setup(&mut s_pair, &p_id, &box_id);
+
+            let mut acc_e = Acc::with_limits(crate::Limits::default());
+            on_empty(&mut s_empty, &p_id, &[], res, PartRole::Main, "word/document.xml", &mut acc_e);
+
+            let mut acc_p = Acc::with_limits(crate::Limits::default());
+            on_open(&mut s_pair, &p_id, &[], res, PartRole::Main, "word/document.xml", &mut acc_p);
+            close_fld_scope(&mut s_pair, true, false);
+
+            assert!(snapshot(&s_empty) == snapshot(&s_pair), "state diverged between <w:p/> and <w:p></w:p>");
+            (s_empty, s_pair)
+        };
+
+        // (a) Inside an open paragraph right after canonical `begin` (tie window):
+        // both spellings fold `L` into `C` and flip `EligibleBegin(0, false)` -> `EligibleBegin(0, true)`.
+        let (s_empty, _) = apply_both(|state, p_id, _| {
+            open_fld_scope(state, p_id);
+            record_fld_char_kind(state, Some("begin"));
+        });
+        assert_eq!((s_empty.fld_root.c.lo, s_empty.fld_root.c.canon, s_empty.fld_root.c.hi), (1, 1, 1));
+        assert_eq!((s_empty.fld_root.l.lo, s_empty.fld_root.l.canon, s_empty.fld_root.l.hi), (0, 0, 0));
+        assert_eq!(s_empty.fld_root.para_depth, 1);
+        assert!(s_empty.fld_tie == FieldTie::EligibleBegin(0, true));
+
+        // (b) Inside an open paragraph while a `HeldBegin(0)` is active: both spellings release the hold.
+        let (s_held, _) = apply_both(|state, p_id, _| {
+            open_fld_scope(state, p_id);
+            record_fld_char_kind(state, Some("begin"));
+            close_fld_scope(state, true, false);
+            open_fld_scope(state, p_id);
+            state.fld_tie = FieldTie::HeldBegin(0);
+        });
+        assert!(s_held.fld_tie == FieldTie::None);
+        assert_eq!((s_held.fld_root.c.lo, s_held.fld_root.c.canon, s_held.fld_root.c.hi), (0, 1, 2));
+
+        // (c) Between paragraphs (`para_depth == 0`) in the deferred reservation window:
+        // both spellings keep `EligibleBegin(0, true)` and `para_depth == 0`.
+        let (s_between, _) = apply_both(|state, p_id, _| {
+            open_fld_scope(state, p_id);
+            record_fld_char_kind(state, Some("begin"));
+            close_fld_scope(state, true, false);
+        });
+        assert_eq!(s_between.fld_root.para_depth, 0);
+        assert!(s_between.fld_tie == FieldTie::EligibleBegin(0, true));
+
+        // (d) Inside a textbox paragraph right after canonical `begin`:
+        // both spellings fold the textbox owner's `L` into `C` and flip `EligibleBegin(1, true)`.
+        let (s_box, _) = apply_both(|state, p_id, box_id| {
+            open_fld_scope(state, p_id);
+            open_fld_scope(state, box_id);
+            open_fld_scope(state, p_id);
+            record_fld_char_kind(state, Some("begin"));
+        });
+        assert_eq!(s_box.fld_boxes.len(), 1);
+        assert_eq!((s_box.fld_boxes[0].c.lo, s_box.fld_boxes[0].l.lo, s_box.fld_boxes[0].para_depth), (1, 0, 1));
+        assert!(s_box.fld_tie == FieldTie::EligibleBegin(1, true));
+
+        // End-to-end `scan_part` report equality for both spellings across tie-window and reservation shapes.
+        let templates = [
+            // Empty paragraph in tie window inside one outer paragraph
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>{EMPTY_P}<w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // Deferred reservation shape with empty paragraph between paragraphs
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>{EMPTY_P}<w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // Deferred reservation shape with empty paragraph inside second paragraph between Begin and end
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r>{EMPTY_P}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // Empty paragraph inside a textbox paragraph tie window
+            r#"<w:p><w:r><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>{EMPTY_P}<w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p></w:txbxContent></w:r></w:p>"#,
+        ];
+        for tmpl in templates {
+            let xml_self = format!(r#"<w:document xmlns:w="{NS_W}"><w:body>{}</w:body></w:document>"#, tmpl.replace("{EMPTY_P}", "<w:p/>"));
+            let xml_pair = format!(r#"<w:document xmlns:w="{NS_W}"><w:body>{}</w:body></w:document>"#, tmpl.replace("{EMPTY_P}", "<w:p></w:p>"));
+            let (_, rep_self) = scan_fld_xml(&xml_self, crate::Limits::default());
+            let (_, rep_pair) = scan_fld_xml(&xml_pair, crate::Limits::default());
+            assert_eq!(rep_self.verdict, rep_pair.verdict, "verdict mismatch on {tmpl}");
+            assert_eq!(rep_self.findings.len(), rep_pair.findings.len(), "findings mismatch on {tmpl}");
+            assert_eq!(rep_self.coverage_notes, rep_pair.coverage_notes, "notes mismatch on {tmpl}");
+        }
     }
 
     /// Event-cut sweep (I7 prefix permanence and I8 completion discipline): test every budget stop
