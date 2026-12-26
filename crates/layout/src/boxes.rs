@@ -1019,10 +1019,13 @@ fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_e
         let (l, r) = (rect.x + pl.box_outset.0, rect.right() - pl.box_outset.1);
         let l = match left {
             Some(left) if l <= 0.01 => l.min(left),
+            // ODF's outset is padding the indent holds: past the cell it is the indent's doing.
+            Some(left) if !pl.odf => rect.x.max(left),
             _ => rect.x,
         };
         let r = match right {
             Some(right) if r >= width - 0.01 => r.max(right),
+            Some(right) if !pl.odf => rect.right().min(right),
             _ => rect.right(),
         };
         *rect = Rect::new(l, rect.y, r - l, rect.h);

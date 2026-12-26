@@ -72,6 +72,20 @@ fn indented_paragraph_shading_starts_at_its_indent() {
     assert!((para.right() - cell.right()).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
 }
 
+/// With no cell margin to stand in, the shading of a paragraph indented by less than its outset ends
+/// at the cell's edge.
+#[test]
+fn slightly_indented_paragraph_shading_stays_in_a_cell_without_margins() {
+    for bidi in [false, true] {
+        let mut p = rtl_para(0.5);
+        p.props.bidi = Some(bidi);
+        p.props.indent_right = Some(0.5);
+        let f = page_fills_with_margin(p, 0.0);
+        let (cell, para) = (fill(&f, CELL), fill(&f, PARA));
+        assert!(para.x >= cell.x - 0.01 && para.right() <= cell.right() + 0.01, "bidi {bidi}: cell {cell:?} paragraph {para:?}");
+    }
+}
+
 #[test]
 fn unshaded_paragraph_with_a_highlight_adds_no_fill_over_the_cell_margins() {
     let p = Paragraph::with_text("Header", CharProps { highlight: Some(Highlight::Yellow), ..Default::default() });
