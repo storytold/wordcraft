@@ -5567,6 +5567,34 @@ fn modify_style_parent_keeps_the_list_level_across_parents_without_a_list() {
 }
 
 #[test]
+fn rejecting_a_tracked_parent_change_keeps_the_inherited_list_consistent_with_the_parent() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::Style;
+    let mut s = s();
+    let listed = |num, level| wordcraft_doc::ParaProps { numbering: Some(NumRef { num, level }), ..Default::default() };
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        sheet.upsert(Style { id: "A".into(), para: listed(1, 0), ..Default::default() });
+        sheet.upsert(Style { id: "B".into(), ..Default::default() });
+        sheet.upsert(Style { id: "Derived".into(), based_on: Some("A".into()), para: listed(1, 1), numbering_from_base: true, ..Default::default() });
+    }
+    for parent in [json!(null), json!("B")] {
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":parent, "para":{"spaceAfter":6.0}}));
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, None);
+        run(&mut s, "review.rejectAll", json!({}));
+        let d = s.doc.styles.get("Derived").unwrap();
+        // The parent stays changed, so the style gets no list from it; its own level is kept.
+        assert_eq!(d.para.numbering, None);
+        assert_eq!(d.unlisted_level, Some(1));
+        assert_eq!(d.para.space_after, None, "the formatting edit is still rejected");
+        run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"A"}));
+        assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, Some(NumRef { num: 1, level: 1 }));
+    }
+}
+
+#[test]
 fn modify_style_parent_is_refused_under_tracked_changes_protection() {
     let mut s = s();
     run(&mut s, "review.restrict", json!({"mode":"trackedChanges"}));

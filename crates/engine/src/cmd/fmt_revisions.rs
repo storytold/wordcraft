@@ -451,8 +451,13 @@ pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<Strin
     let mut changed = Vec::new();
     for i in inheriting {
         let Some(level) = sheet.styles.get(i).and_then(|s| s.para.numbering.map(|n| n.level).or(s.unlisted_level)) else { continue };
-        let Some(base_idx) = parent.get(i).copied().flatten() else { continue };
-        let mut cur = Some(base_idx);
+        let base = parent.get(i).copied().flatten();
+        // A style with no parent has no list to inherit (rejecting a change can restore the list of
+        // a parent the style no longer has); a parent missing from the sheet keeps what it has.
+        if base.is_none() && sheet.styles[i].based_on.is_some() {
+            continue;
+        }
+        let mut cur = base;
         let mut visited = [usize::MAX; MAX_CHAIN];
         let mut seen = 0usize;
         let mut found_num = None;

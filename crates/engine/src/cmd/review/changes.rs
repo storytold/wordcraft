@@ -157,9 +157,11 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
     if !s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
         return Ok(false);
     }
-    for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
+    let sheet = std::sync::Arc::make_mut(&mut s.doc.styles);
+    for st in &mut sheet.styles {
         fmt_revisions::resolve_style(st, accept);
     }
+    keep_inherited_numbering(sheet, accept);
     Ok(true)
 }
 
@@ -201,10 +203,21 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
     if !s.doc.styles.styles.iter().any(|st| st.id == style && revs(st).contains(&Some(rev))) {
         return false;
     }
-    for st in std::sync::Arc::make_mut(&mut s.doc.styles).styles.iter_mut().filter(|st| st.id == style) {
+    let sheet = std::sync::Arc::make_mut(&mut s.doc.styles);
+    for st in sheet.styles.iter_mut().filter(|st| st.id == style) {
         fmt_revisions::resolve_style_rev(st, rev, accept);
     }
+    keep_inherited_numbering(sheet, accept);
     true
+}
+
+/// A rejected style change puts back the list the style had, which a style that takes its list
+/// from its parent may no longer get from the parent it has now (rejecting restores no parent): the
+/// list is worked out again from the style's current parent chain.
+fn keep_inherited_numbering(sheet: &mut wordcraft_doc::styles::StyleSheet, accept: bool) {
+    if !accept {
+        fmt_revisions::recompute_inherited_numbering(sheet);
+    }
 }
 
 /// Select change `c` and remember which style or table change it is, if it is one.
@@ -435,9 +448,11 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     }
     fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
     if s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
-        for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
+        let sheet = std::sync::Arc::make_mut(&mut s.doc.styles);
+        for st in &mut sheet.styles {
             fmt_revisions::resolve_style(st, accept);
         }
+        keep_inherited_numbering(sheet, accept);
     }
     // The note separators are block lists of their own, not stories; they must not keep ids of
     // revisions that are about to be dropped.
