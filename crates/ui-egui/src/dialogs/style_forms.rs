@@ -49,6 +49,10 @@ pub(crate) struct ModifyStyleForm {
     right: f64,
     /// First-line indent in points (negative = hanging).
     first: f64,
+    keep_next: bool,
+    keep_lines: bool,
+    page_break_before: bool,
+    widow_control: bool,
     /// True if this is a character style (paragraph formatting hidden).
     is_char: bool,
     /// Right-to-left paragraph text direction.
@@ -95,6 +99,10 @@ impl ModifyStyleForm {
             left: f64::from(vl),
             right: f64::from(vr),
             first: f64::from(rp.indent_first),
+            keep_next: rp.keep_next,
+            keep_lines: rp.keep_lines,
+            page_break_before: rp.page_break_before,
+            widow_control: rp.widow_control,
             is_char,
             bidi: rp.bidi,
             tab: 0,
@@ -130,6 +138,18 @@ impl ModifyStyleForm {
         }
         let mut para = serde_json::Map::new();
         if !self.is_char {
+            if w.is_none_or(|w| w.keep_next != self.keep_next) {
+                para.insert("keepNext".into(), json!(self.keep_next));
+            }
+            if w.is_none_or(|w| w.keep_lines != self.keep_lines) {
+                para.insert("keepLines".into(), json!(self.keep_lines));
+            }
+            if w.is_none_or(|w| w.page_break_before != self.page_break_before) {
+                para.insert("pageBreakBefore".into(), json!(self.page_break_before));
+            }
+            if w.is_none_or(|w| w.widow_control != self.widow_control) {
+                para.insert("widowControl".into(), json!(self.widow_control));
+            }
             if w.is_none_or(|w| w.align != self.align) {
                 let logical_align = if bidi {
                     match self.align.as_str() {
@@ -358,6 +378,19 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
             });
             form.before = before.unwrap_or(form.before);
             form.after = after.unwrap_or(form.after);
+            Section::fixed(label(tl!("Pagination"))).show(ui, |ui, _| {
+                Row::new().wrap(true).show(ui, |ui, _| {
+                    Checkbox::new(Bind::bound(&mut form.widow_control)).label(label(tl!("Widow/Orphan control"))).id_salt("widowControl").show(ui);
+                    Checkbox::new(Bind::bound(&mut form.keep_next)).label(label(tl!("Keep with next"))).id_salt("keepNext").show(ui);
+                });
+                Row::new().wrap(true).show(ui, |ui, _| {
+                    Checkbox::new(Bind::bound(&mut form.keep_lines)).label(label(tl!("Keep lines together"))).id_salt("keepLines").show(ui);
+                    Checkbox::new(Bind::bound(&mut form.page_break_before))
+                        .label(label(tl!("Page break before")))
+                        .id_salt("pageBreakBefore")
+                        .show(ui);
+                });
+            });
         }
         _ => {}
     }
@@ -414,6 +447,10 @@ impl StackDialog for ModifyStyleDialog {
             "left" => f.left = value.as_f64().ok_or_else(wrong)?,
             "right" => f.right = value.as_f64().ok_or_else(wrong)?,
             "first" => f.first = value.as_f64().ok_or_else(wrong)?,
+            "keepNext" if !f.is_char => f.keep_next = value.as_bool().ok_or_else(wrong)?,
+            "keepLines" if !f.is_char => f.keep_lines = value.as_bool().ok_or_else(wrong)?,
+            "pageBreakBefore" if !f.is_char => f.page_break_before = value.as_bool().ok_or_else(wrong)?,
+            "widowControl" if !f.is_char => f.widow_control = value.as_bool().ok_or_else(wrong)?,
             "tab" => {
                 // Only the tabs the dialog draws: Font (0), and Paragraph (1) for paragraph styles.
                 let tab = value.as_u64().and_then(|t| u8::try_from(t).ok()).filter(|&t| t == 0 || (t == 1 && !f.is_char)).ok_or_else(wrong)?;
@@ -427,7 +464,7 @@ impl StackDialog for ModifyStyleDialog {
 
     fn json_fields(&self) -> Option<Value> {
         let f = &self.form;
-        Some(json!({
+        let mut fields = json!({
             "name": f.name,
             "font": f.font,
             "size": f.size,
@@ -444,7 +481,14 @@ impl StackDialog for ModifyStyleDialog {
             "bidi": f.bidi,
             "tab": f.tab,
             "newDocuments": f.new_documents,
-        }))
+        });
+        if !f.is_char {
+            fields["keepNext"] = json!(f.keep_next);
+            fields["keepLines"] = json!(f.keep_lines);
+            fields["pageBreakBefore"] = json!(f.page_break_before);
+            fields["widowControl"] = json!(f.widow_control);
+        }
+        Some(fields)
     }
 }
 

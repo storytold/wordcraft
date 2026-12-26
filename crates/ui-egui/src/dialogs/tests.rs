@@ -3265,6 +3265,42 @@ fn modify_style_configures_paragraph_options_and_indents() {
     assert_eq!(foot_rp.align, wordcraft_doc::Align::Center);
 }
 
+/// #4544: turning off an inherited setting writes an explicit false. A setting
+/// left alone must still follow the parent when it changes.
+#[test]
+fn modify_style_pagination_keeps_unedited_settings_inherited_through_docx() {
+    use egui::accesskit::{Role, Toggled};
+
+    let mut app = app_with("A caption.");
+    app.run("styles.modify", json!({"style":"Normal","para":{"keepNext":true,"keepLines":true,"widowControl":true}})).unwrap();
+    let created = app.run("styles.create", json!({"name":"Example","basedOn":"Normal","fromSelection":false})).unwrap();
+    let id = created["id"].as_str().unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "modifyStyle", json!({"style":id}));
+    h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+    h.run_steps(2);
+    let next = h.get_by_role_and_label(Role::CheckBox, "Keep with next");
+    assert_eq!(next.accesskit_node().toggled(), Some(Toggled::True));
+    next.focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert_eq!(fields_of(h.state(), "modifyStyle")["keepNext"], false);
+    set_field(&mut h, "modifyStyle", "pageBreakBefore", json!(true));
+    set_field(&mut h, "modifyStyle", "widowControl", json!(false));
+    press(&mut h, "OK");
+    let bytes = wordcraft_engine::io::save_bytes("styles.docx", &h.state().session.doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("styles.docx", &bytes).unwrap();
+    let own = &reopened.styles.get(id).unwrap().para;
+    assert_eq!(own.keep_lines, None);
+    let effective = reopened.styles.resolve_para(&reopened.para_at(&Pos::body(0, 0)).unwrap().props);
+    assert!(!effective.keep_next && effective.keep_lines && effective.page_break_before && !effective.widow_control);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    let restored = &h.state().session.doc.styles.get(id).unwrap().para;
+    assert_eq!((restored.keep_next, restored.page_break_before, restored.widow_control), (None, None, None));
+}
+
 /// #5833: right-to-left styles round-trip unchanged on OK without swapping visual left/right coordinates,
 /// and visual edits convert back to logical values on save.
 #[test]
