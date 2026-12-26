@@ -2287,6 +2287,18 @@ impl Document {
     /// lacks, names none (`0`), as it showed no numbers there. Every paragraph is changed, in
     /// tables too, and the old numbering of a tracked paragraph change with it.
     pub fn adopt_lists(&mut self, src: &crate::numbering::Numbering, blocks: &mut [Arc<Block>]) {
+        let _ = self.adopt_lists_mapped(src, blocks, &BTreeMap::new());
+    }
+
+    /// Same as [`Document::adopt_lists`], returning `(num_map, abs_map)` from `src` IDs to the
+    /// adopted/reused IDs in `self.numbering`. `reserved` maps `src` lists already assigned a list
+    /// here: such a list keeps its destination, and no other list of `src` takes one of them.
+    pub fn adopt_lists_mapped(
+        &mut self,
+        src: &crate::numbering::Numbering,
+        blocks: &mut [Arc<Block>],
+        reserved: &BTreeMap<u32, u32>,
+    ) -> (BTreeMap<u32, u32>, BTreeMap<u32, u32>) {
         let mut used = std::collections::BTreeSet::new();
         for b in blocks.iter() {
             each_para(b, 0, &mut |p| {
@@ -2295,16 +2307,18 @@ impl Document {
             });
         }
         if used.is_empty() {
-            return;
+            return (BTreeMap::new(), BTreeMap::new());
         }
-        // A definition apart from its own id.
-        let same_abs = |a: &crate::numbering::AbstractNum, b: &crate::numbering::AbstractNum| {
-            a.levels == b.levels && a.name == b.name && a.nsid == b.nsid && a.tmpl == b.tmpl && a.multi_level_type == b.multi_level_type
-        };
         let mut map: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut abs_map: BTreeMap<u32, u32> = BTreeMap::new();
         // A list here is taken by one list of `src` at most, so two lists there keep counting
         // apart here. Those of the same id go first, so a list both have keeps its own.
-        let mut taken = std::collections::BTreeSet::new();
+        let mut taken: std::collections::BTreeSet<u32> = reserved.values().copied().filter(|d| *d != 0).collect();
+        for &id in &used {
+            if let Some(&dst) = reserved.get(&id).filter(|d| **d != 0) {
+                map.insert(id, dst);
+            }
+        }
         for same_id in [true, false] {
             for &id in &used {
                 if map.contains_key(&id) {
@@ -2315,20 +2329,19 @@ impl Document {
                     continue;
                 };
                 let abs = src.abstracts.iter().find(|a| a.id == n.abstract_id);
-                let same_list = |m: &crate::numbering::Num| {
-                    m.start_overrides == n.start_overrides
-                        && m.level_overrides == n.level_overrides
-                        && match (abs, self.numbering.abstracts.iter().find(|a| a.id == m.abstract_id)) {
-                            (Some(x), Some(y)) => same_abs(x, y),
-                            (None, None) => true,
-                            _ => false,
-                        }
-                };
-                let here =
-                    self.numbering.nums.iter().filter(|m| (!same_id || m.id == id) && !taken.contains(&m.id) && same_list(m)).map(|m| m.id).min();
+                let here = self
+                    .numbering
+                    .nums
+                    .iter()
+                    .filter(|m| (!same_id || m.id == id) && !taken.contains(&m.id) && self.numbering.same_list(m, src, n))
+                    .map(|m| m.id)
+                    .min();
                 if let Some(here) = here {
                     map.insert(id, here);
                     taken.insert(here);
+                    if let (Some(a), Some(m)) = (abs, self.numbering.nums.iter().find(|m| m.id == here)) {
+                        abs_map.entry(a.id).or_insert(m.abstract_id);
+                    }
                     continue;
                 }
                 if same_id {
@@ -2341,7 +2354,7 @@ impl Document {
                     continue;
                 };
                 let abstracts = &self.numbering.abstracts;
-                let abstract_id = match abstracts.iter().find(|b| same_abs(a, b)) {
+                let abstract_id = match abstracts.iter().find(|b| crate::numbering::Numbering::same_abstract(a, b)) {
                     Some(b) => Some(b.id),
                     None => crate::parts::free_id(abstracts.iter().map(|b| b.id).max(), abstracts.iter().map(|b| b.id), 0).inspect(|fresh| {
                         Arc::make_mut(&mut self.numbering).abstracts.push(crate::numbering::AbstractNum { id: *fresh, ..a.clone() });
@@ -2356,11 +2369,12 @@ impl Document {
                 };
                 Arc::make_mut(&mut self.numbering).nums.push(crate::numbering::Num { id: fresh, abstract_id, ..n.clone() });
                 map.insert(id, fresh);
+                abs_map.entry(a.id).or_insert(abstract_id);
                 taken.insert(fresh);
             }
         }
         if map.iter().all(|(a, b)| a == b) {
-            return;
+            return (map, abs_map);
         }
         let remap = |n: &mut Option<crate::props::NumRef>| {
             if let Some(n) = n.as_mut()
@@ -2383,6 +2397,7 @@ impl Document {
                 p.touch();
             });
         }
+        (map, abs_map)
     }
 
     /// Copies `media` into `self.media`, returning a remap for keys whose bytes differ from an

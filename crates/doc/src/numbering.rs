@@ -271,6 +271,38 @@ pub fn levels_for(kind: ListKind) -> Vec<Level> {
 }
 
 impl Numbering {
+    /// Whether two abstract lists are the same definition apart from their own ids.
+    pub fn same_abstract(a: &AbstractNum, b: &AbstractNum) -> bool {
+        a.levels == b.levels
+            && a.name == b.name
+            && a.nsid == b.nsid
+            && a.tmpl == b.tmpl
+            && a.multi_level_type == b.multi_level_type
+            && a.restart_after_section_break == b.restart_after_section_break
+    }
+
+    /// Whether list `m` here is the same list as `n` of `src`, another document's numbering: the
+    /// same start and level overrides over the same abstract definition, whatever their num and
+    /// abstract ids (as two versions of one document have). Both lacking a definition match.
+    pub fn same_list(&self, m: &Num, src: &Numbering, n: &Num) -> bool {
+        m.start_overrides == n.start_overrides
+            && m.level_overrides == n.level_overrides
+            && match (src.abstracts.iter().find(|a| a.id == n.abstract_id), self.abstracts.iter().find(|a| a.id == m.abstract_id)) {
+                (Some(x), Some(y)) => Self::same_abstract(x, y),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// [`Numbering::same_list`] for list `id` here and list `src_id` of `src`; false when either
+    /// list is missing.
+    pub fn same_list_as(&self, id: u32, src: &Numbering, src_id: u32) -> bool {
+        match (self.num(id), src.num(src_id)) {
+            (Some(m), Some(n)) => self.same_list(m, src, n),
+            _ => false,
+        }
+    }
+
     pub fn num(&self, id: u32) -> Option<&Num> {
         self.nums.iter().find(|n| n.id == id)
     }
@@ -624,6 +656,18 @@ const MAX_LABEL_BYTES: usize = 256;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_abstract_distinguishes_restart_after_section_break() {
+        let mut numbering = Numbering::default();
+        numbering.add_list(ListKind::Numbered);
+        let a = numbering.abstracts[0].clone();
+        let mut b = a.clone();
+        b.id += 1;
+        assert!(Numbering::same_abstract(&a, &b), "ids alone do not distinguish definitions");
+        b.restart_after_section_break = true;
+        assert!(!Numbering::same_abstract(&a, &b), "a list that restarts after section breaks is a different definition");
+    }
 
     #[test]
     fn spelled_out_list_numbers_stop_after_999999() {
