@@ -763,8 +763,14 @@ fn created_at(stamp: &str) -> Option<(u64, i64)> {
 
 /// Word's default date or time picture when a field instruction carries no `\@` picture switch.
 fn default_picture(name: &str, lang: Option<&str>) -> String {
-    if name == "TIME" { crate::cmd::insert::default_time_picture(lang).into() } else { crate::cmd::insert::default_date_picture(lang).into() }
+    let us_english = lang.is_none_or(|tag| matches!(tag.trim().to_ascii_lowercase().as_str(), "" | "en" | "en-us" | "en_us"));
+    match name {
+        "TIME" => crate::cmd::insert::default_time_picture(lang).into(),
+        "CREATEDATE" | "SAVEDATE" if us_english => "M/d/yy h:mm:ss am/pm".into(),
+        _ => crate::cmd::insert::default_date_picture(lang).into(),
+    }
 }
+
 /// Most names SET fields give values.
 const MAX_SET: usize = 10_000;
 
@@ -792,4 +798,21 @@ fn set_values(s: &Session, paths: &[(StoryRef, Path)]) -> std::collections::Hash
         }
     }
     out
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::default_picture;
+
+    #[test]
+    fn us_timestamp_defaults_include_seconds() {
+        for field in ["SAVEDATE", "CREATEDATE"] {
+            let picture = default_picture(field, Some("en-US"));
+            let shown = crate::cmd::insert::format_date_parts(&picture, 2026, 12, 20, (5, 0, 0), 0);
+            assert_eq!(shown, "12/20/26 5:00:00 AM", "{field}");
+        }
+        assert_eq!(default_picture("DATE", Some("en-US")), "M/d/yyyy");
+        assert_eq!(default_picture("TIME", Some("en-US")), "h:mm am/pm");
+        assert_eq!(default_picture("CREATEDATE", Some("de-DE")), "dd.MM.yyyy");
+    }
 }
