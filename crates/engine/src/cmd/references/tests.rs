@@ -898,6 +898,195 @@ fn caption_for_an_object_in_a_cell_stays_in_the_cell() {
     assert_eq!(texts.get(1).map(String::as_str), Some("Figure 1"), "{texts:?}");
 }
 
+/// F9 fills IF fields as Word for Windows does: each code below with its stored result "stale",
+/// and the result Word's update put in it.
+#[test]
+fn update_fields_evaluates_if_fields_as_word_does() {
+    let cases = [
+        (r#"IF 1 = 1 "yes" "no""#, "yes"),
+        (r#"IF 2 > 10 "gt" "le""#, "le"),
+        (r#"IF "2" > "10" "gt" "le""#, "gt"),
+        (r#"IF 10 = 10.0 "eq" "ne""#, "eq"),
+        (r#"IF 5 <> 5 "ne" "eq""#, "eq"),
+        (r#"IF 3 <= 3 "le" "gt""#, "le"),
+        (r#"IF 4 >= 5 "ge" "lt""#, "lt"),
+        (r#"IF 3 < 4 "lt" "ge""#, "lt"),
+        (r#"IF "apple" < "banana" "lt" "ge""#, "lt"),
+        (r#"IF "Apple" = "apple" "same" "differ""#, "differ"),
+        (r#"IF "abc" = "a*" "match" "nomatch""#, "match"),
+        (r#"IF "abc" = "a?c" "match" "nomatch""#, "match"),
+        (r#"IF "abc" <> "x*" "nomatch" "match""#, "nomatch"),
+        (r#"IF abc = abc "words" "nowords""#, "words"),
+        (r#"IF "a b" = "a b" "spaced" "not""#, "spaced"),
+        (r#"IF 1 = 2 "only""#, ""),
+        (r#"IF 1 = 1 "only""#, "only"),
+        (r#"IF 1=1 "tight" "loose""#, super::properties::IF_UNKNOWN_OP),
+        (r#"IF 1 = 1 "yes" "no" \* Upper"#, "YES"),
+        ("IF 1 = 1 yes no", "yes"),
+        (r#"IF "" = "" "empty" "nonempty""#, "empty"),
+        (r#"IF 1,000 = 1000 "comma" "nocomma""#, "comma"),
+        ("IF 1 = 1", ""),
+        (r#"IF "z" > "Z" "lower" "upper""#, "upper"),
+        // A backslash keeps a quote from ending the text, and Word shows both.
+        (r#"IF 1 = 1 "He said \"yes\"" "no""#, r#"He said \"yes\""#),
+        (r#"IF 1 = 2 "no" "She said \"no\"""#, r#"She said \"no\""#),
+        (r#"IF 1 = 1 "a\\b" "no""#, r"a\\b"),
+        (r#"IF 1 = 1 "a\b" "no""#, r"a\b"),
+        (r#"IF 1 = 1 "end\\" "no""#, r"end\\"),
+        (r#"IF 1 = 1 "x \* y" "no""#, r"x \* y"),
+        (r#"IF "a\"b" = "a\"b" "T" "F""#, "T"),
+        (r#"IF "a\"b" = "a" "T" "F""#, "F"),
+        // A field written out in braces isn't evaluated: the IF keeps its result.
+        (r#"IF { PAGE } = 1 "first" "other""#, "stale"),
+        // A nested field read from DOCX is flattened into its result: an empty one or one of
+        // several words moves the words, and the IF keeps its result.
+        (r#"IF  = "" "empty" "set""#, "stale"),
+        (r#"IF  <> "" "x" "y""#, "stale"),
+        (r#"IF John Smith = "John Smith" "a" "b""#, "stale"),
+        (r#"IF "John Smith" = John Smith "a" "b""#, "stale"),
+        (r#"IF foo =  "same" "diff""#, "stale"),
+        (r#"IF foo = "same" "diff""#, "stale"),
+        (r#"IF "x" =  "yes" "no""#, "stale"),
+        (r#"IF "x" = John Smith "yes""#, "stale"),
+        (r#"IF "x" = John Smith"#, "stale"),
+        (r#"IF 1 = 1  "none""#, "stale"),
+        // Blanks before a switch hide nothing.
+        (r#"IF 1 = 1 "yes" "no"  \* Upper"#, "YES"),
+        // A number in the code before a quoted one compares as a number, after it as text.
+        (r#"IF 5 = "5.0" "T" "F""#, "T"),
+        (r#"IF "5" = 5.0 "T" "F""#, "F"),
+        (r#"IF 5 < "10" "T" "F""#, "T"),
+        (r#"IF "5" < 10 "T" "F""#, "F"),
+        (r#"IF 1,000.50 = 1000.5 "T" "F""#, "T"),
+        (r#"IF 5 < abc "T" "F""#, "T"),
+        (r#"IF 5 > "" "T" "F""#, "T"),
+        // A word starting with a letter is text, whatever digits it holds.
+        (r#"IF Plan2 = Plan3 "T" "F""#, "F"),
+        (r#"IF Plan2 = 2 "T" "F""#, "F"),
+        (r#"IF Plan10 < Plan9 "T" "F""#, "T"),
+        (r#"IF abc = a* "T" "F""#, "T"),
+        (r#"IF 25 = "2*" "T" "F""#, "T"),
+        // Word reads a number out of these, or text, in ways not followed: they keep their result.
+        (r#"IF 2+3 = 5 "T" "F""#, "stale"),
+        (r#"IF 50% = 0.5 "T" "F""#, "stale"),
+        (r#"IF $12.50 = 12.5 "T" "F""#, "stale"),
+        (r#"IF -5 = -5.0 "T" "F""#, "stale"),
+        (r#"IF 1e3 = 1000 "T" "F""#, "stale"),
+        (r#"IF 1,00 = 100 "T" "F""#, "stale"),
+        (r#"IF 25 = 2* "T" "F""#, "stale"),
+        (r#"IF a=b "T" "F""#, "stale"),
+        // Text in one case comes before, and case variants compare the same both ways round.
+        (r#"IF "aB" < "Ab" "T" "F""#, "T"),
+        (r#"IF "Ab" < "aB" "T" "F""#, "F"),
+        ("IF \"\u{212a}\" < \"K\" \"T\" \"F\"", "F"),
+        ("IF \"K\" < \"\u{212a}\" \"T\" \"F\"", "F"),
+        ("IF \"\u{212a}\" = \"K\" \"T\" \"F\"", "T"),
+        ("IF \"k\" < \"\u{212a}\" \"T\" \"F\"", "T"),
+        ("IF \"\u{1c5}\" < \"\u{1c4}\" \"T\" \"F\"", "T"),
+        ("IF \"\u{1c4}\" < \"\u{1c5}\" \"T\" \"F\"", "F"),
+        ("IF \"\u{1c6}\" < \"\u{1c5}\" \"T\" \"F\"", "T"),
+        ("IF \"\u{1c5}\" < \"\u{1c6}\" \"T\" \"F\"", "F"),
+        // Word puts the Thai `เก` before `ขา`, which code points don't.
+        (r#"IF "เก" < "ขา" "T" "F""#, "stale"),
+        (r#"IF "เก" = "เก" "T" "F""#, "T"),
+    ];
+    let mut s = Session::new(wordcraft_doc::Document::from_text("If "));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    for (instr, _) in cases {
+        s.run("insert.field", &json!({"instr": instr, "result": "stale"})).unwrap();
+        s.run("text.insert", &json!({"text": " "})).unwrap();
+    }
+    // A locked IF keeps what it shows.
+    s.run("insert.field", &json!({"instr": r#"IF 1 = 1 "yes" "no""#, "result": "stale"})).unwrap();
+    let para = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    for o in &mut para.objects {
+        if let InlineObject::Field { result, .. } = o {
+            *result = "stale".into();
+        }
+    }
+    if let Some(InlineObject::Field { locked, .. }) = para.objects.last_mut() {
+        *locked = true;
+    }
+    para.touch();
+    update_fields(&mut s).unwrap();
+    let got: Vec<String> = fields(&s).into_iter().map(|(_, r)| r).collect();
+    let mut expected: Vec<&str> = cases.iter().map(|(_, r)| *r).collect();
+    expected.push("stale");
+    assert_eq!(got, expected);
+}
+
+/// An unquoted name in an IF's two expressions is the text of the bookmark (or SET value) of that
+/// name, in any case, as measured in Word for Windows; a quoted one, a name nothing has, and the
+/// result texts are themselves.
+#[test]
+fn update_fields_reads_bookmarks_named_in_if_fields() {
+    let cases = [
+        (r#"IF bm = "hello" "T" "F""#, "T"),
+        (r#"IF bm = hello "T" "F""#, "T"),
+        (r#"IF BM = "hello" "T" "F""#, "T"),
+        (r#"IF "hello" = bm "T" "F""#, "T"),
+        (r#"IF "bm" = "hello" "T" "F""#, "F"),
+        (r#"IF bm = "bm" "T" "F""#, "F"),
+        (r#"IF bm = "Hello" "T" "F""#, "F"),
+        (r#"IF bm = "h*" "T" "F""#, "T"),
+        (r#"IF nope = "nope" "T" "F""#, "T"),
+        (r#"IF two = "hello world" "T" "F""#, "T"),
+        (r#"IF spc = " hello " "T" "F""#, "T"),
+        (r#"IF spc = "hello" "T" "F""#, "F"),
+        (r#"IF "hello" = pat "T" "F""#, "F"),
+        (r#"IF sv = "hello" "T" "F""#, "T"),
+        // Its number compares as a number, but as text with a quoted one.
+        (r#"IF num = 5.0 "T" "F""#, "T"),
+        (r#"IF num < 10 "T" "F""#, "T"),
+        (r#"IF big > 999 "T" "F""#, "T"),
+        (r#"IF num = "5" "T" "F""#, "T"),
+        (r#"IF num = "5.0" "T" "F""#, "F"),
+        (r#"IF num < "10" "T" "F""#, "F"),
+        (r#"IF num = bm "T" "F""#, "F"),
+        // Word finds the number in this text; comparing it as text would be wrong.
+        (r#"IF item = 5 "T" "F""#, "stale"),
+        (r#"IF item = "item 5" "T" "F""#, "T"),
+        // The result texts aren't looked up.
+        (r#"IF 1 = 1 bm "F""#, "bm"),
+        (r#"IF 1 = 2 "T" bm"#, "bm"),
+        // A bookmark over more than a paragraph isn't read: the result stays.
+        (r#"IF multi = "one" "T" "F""#, "stale"),
+    ];
+    let marks = [("bm", "hello"), ("two", "hello world"), ("spc", " hello "), ("pat", "h*"), ("num", "5"), ("big", "1,000"), ("item", "item 5")];
+    let mut text: String = marks.iter().map(|(n, t)| format!("<{n}>{t}<tail>\n")).collect();
+    text.push_str("one\ntwo\nFields ");
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&text));
+    let mark = |s: &mut Session, name: &str, from: (usize, usize), to: (usize, usize)| {
+        let at = |(p, off): (usize, usize)| Pos { story: StoryRef::Body, path: Path::top(p), off };
+        s.sel = Selection { anchor: at(from), focus: at(to) };
+        s.run("insert.bookmark", &json!({"name": name})).unwrap();
+    };
+    for (i, (name, t)) in marks.iter().enumerate() {
+        let start = name.len() + 2;
+        mark(&mut s, name, (i, start), (i, start + t.len()));
+    }
+    mark(&mut s, "multi", (marks.len(), 0), (marks.len() + 1, 3));
+    assert_eq!(s.doc.bookmarks().len(), marks.len() + 1, "{:?}", s.doc.bookmarks());
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"SET sv "hello""#, "result": ""})).unwrap();
+    for (instr, _) in cases {
+        s.run("insert.field", &json!({"instr": instr, "result": "stale"})).unwrap();
+        s.run("text.insert", &json!({"text": " "})).unwrap();
+    }
+    let last = s.sel.focus.path.clone();
+    let para = s.doc.para_mut(StoryRef::Body, &last).unwrap();
+    for o in &mut para.objects {
+        if let InlineObject::Field { result, .. } = o {
+            *result = "stale".into();
+        }
+    }
+    para.touch();
+    update_fields(&mut s).unwrap();
+    let got: Vec<(String, String)> = fields(&s).into_iter().filter(|(i, _)| i.trim_start().starts_with("IF")).collect();
+    let want: Vec<(String, String)> = cases.iter().map(|(i, r)| (i.to_string(), r.to_string())).collect();
+    assert_eq!(got, want);
+}
+
 /// A TOC inserted before a heading leaves the caret at the heading's first character, past the
 /// `_Toc` bookmark its entry links to: Delete then deletes that character, and the entry still
 /// finds its heading (Delete at offset zero took the bookmark).

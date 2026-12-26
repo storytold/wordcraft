@@ -2,8 +2,8 @@ use crate::cmd::table_formula::{FormulaBookmarks, evaluate_field_with_bookmarks}
 
 use super::numbers::{body_bookmark_paths, para_numbers, ref_number};
 use super::properties::{
-    bookmark_ends_in_its_paragraph, bookmark_text, bookmark_text_at, count_text, date_picture, doc_property, doc_property_arg, new_property_value,
-    set_summary_property, summary_property, text_result,
+    IfName, bookmark_ends_in_its_paragraph, bookmark_text, bookmark_text_at, count_text, date_picture, doc_property, doc_property_arg, if_bookmark,
+    if_result, new_property_value, set_summary_property, summary_property, text_result,
 };
 use super::toc::{heading_style_level, update_toc};
 use super::{
@@ -497,6 +497,8 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     // SET <name> "<text>" (ECMA-376 §17.16.5.58): the values it gives, which REF <name> shows; a
     // REF before the SET shows the last value set, as Word's bookmark does after an update.
     let last_set = set_values(s, &paths);
+    // The bookmarks by lowercase name, the first of a name: looked up once, for the first IF.
+    let mut if_marks = None;
     let mut set: std::collections::HashMap<String, String> = Default::default();
     for (story, path) in paths {
         let Some(p) = s.doc.para(story, &path) else { continue };
@@ -606,6 +608,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                     updates.push((k, count_text(instr, chars)));
                 }
                 "REVNUM" => updates.push((k, count_text(instr, core.revision as usize))),
+                "IF" => updates.extend(if_update(&s.doc, &mut if_marks, [&set, &last_set], instr).map(|r| (k, r))),
                 // DOCPROPERTY <name>: a custom property first, then a built-in one (#1798).
                 "DOCPROPERTY" => {
                     if let Some(name) = doc_property_arg(instr)
@@ -724,6 +727,42 @@ fn set_args(instr: &str) -> Option<(String, String)> {
     let name = f.args.first().map(|n| n.trim()).filter(|n| !n.is_empty() && n.chars().count() <= 40)?;
     let value: String = f.args.get(1..).map(|v| v.join(" ")).unwrap_or_default().chars().take(MAX_SET).collect();
     Some((name.to_lowercase(), value))
+}
+
+/// The document's bookmarks, the first of each lowercase name.
+fn if_bookmarks(doc: &wordcraft_doc::Document) -> std::collections::HashMap<String, (String, Pos)> {
+    let mut out = std::collections::HashMap::new();
+    for (name, pos) in doc.bookmarks() {
+        out.entry(name.to_lowercase()).or_insert((name, pos));
+    }
+    out
+}
+
+/// The result F9 gives the IF field `instr`, if any. `marks` is filled from the document for the
+/// first one.
+fn if_update(
+    doc: &wordcraft_doc::Document,
+    marks: &mut Option<std::collections::HashMap<String, (String, Pos)>>,
+    sets: [&std::collections::HashMap<String, String>; 2],
+    instr: &str,
+) -> Option<String> {
+    let marks = marks.get_or_insert_with(|| if_bookmarks(doc));
+    if_result(instr, |word| if_name(doc, marks, sets, word)).map(|r| text_result(instr, r))
+}
+
+/// What the unquoted `word` of an IF expression names: one of `marks`, else a value of the first
+/// of `sets` that has it (as a REF to it shows), in any case.
+fn if_name(
+    doc: &wordcraft_doc::Document,
+    marks: &std::collections::HashMap<String, (String, Pos)>,
+    sets: [&std::collections::HashMap<String, String>; 2],
+    word: &str,
+) -> IfName {
+    let key = word.to_lowercase();
+    match marks.get(&key) {
+        Some((name, pos)) => if_bookmark(doc, name, pos),
+        None => sets.into_iter().find_map(|s| s.get(&key)).map_or(IfName::Word, |v| IfName::Text(v.clone())),
+    }
 }
 
 /// The value each name has after the last SET giving it one, in the stories at `paths`.
