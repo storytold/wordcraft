@@ -271,7 +271,7 @@ fn core_properties_doc(core_xml: &str, competing_rel: bool, unlinked_lookalike: 
 fn absent_core_properties_do_not_claim_timestamp_check_ran() {
     both_orders(Doc::minimal(), |r| {
         assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
-        assert!(r.coverage_notes.is_empty(), "{r:?}");
+        assert!(crate::non_header_notes(r).is_empty(), "{r:?}");
         assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
     });
 }

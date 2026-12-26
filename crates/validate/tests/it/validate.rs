@@ -1547,8 +1547,9 @@ fn utf8_bytes_declaring_utf16_make_the_report_incomplete() {
             let report = validate(&d);
             assert_eq!(report.verdict, Verdict::Incomplete, "{encoding}, {count} BOMs: {report:?}");
             assert!(report.findings.is_empty(), "{report:?}");
-            assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
-            let note = &report.coverage_notes[0];
+            let non_header = crate::non_header_notes(&report);
+            assert_eq!(non_header.len(), 1, "{report:?}");
+            let note = non_header[0];
             assert!(note.contains("word/document.xml") && note.contains("UTF-8") && note.contains("UTF-16"), "{note}");
             assert_eq!(&report.coverage_notes, baseline.get_or_insert_with(|| report.coverage_notes.clone()));
         }
@@ -3674,14 +3675,14 @@ fn struct_tc_ordinary_cells_and_plain_entity_unchanged() {
         let report = validate(&d);
         assert_eq!(report.verdict, Verdict::Fail, "{cell}: {report:?}");
         assert_finding(&report, "STRUCT-TC-NO-P", Some("word/document.xml"));
-        assert!(report.coverage_notes.is_empty(), "{cell}: {report:?}");
+        assert!(crate::non_header_notes(&report).is_empty(), "{cell}: {report:?}");
     }
 
     let mut clean = Doc::minimal();
     clean.set_document("<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>");
     let report = validate(&clean);
     assert_clean(&report);
-    assert!(report.coverage_notes.is_empty(), "{report:?}");
+    assert!(crate::non_header_notes(&report).is_empty(), "{report:?}");
 
     // Plain-text entity expansion (GeneralRefOutcome::Ok) cannot supply a block element,
     // so STRUCT-TC-NO-P still fires and is not withheld.
@@ -10160,7 +10161,7 @@ fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
         let plain = make_footnotes_report(xml.as_bytes().to_vec());
         assert_eq!(plain.verdict, *expect_verdict, "{label} plain: {plain:?}");
         assert_eq!(plain.findings.iter().any(|f| f.rule == "REL-DANGLING"), *expect_dangling, "{label} plain: {plain:?}");
-        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        assert!(crate::non_header_notes(&plain).is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
         let dt = assert_finding(&plain, "XML-DOCTYPE", Some(footnotes_rels_part));
         assert_eq!((dt.severity, dt.evidence), (Severity::Warning, Evidence::ByConstruction));
 
@@ -10239,7 +10240,7 @@ fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
         let plain = make_core_report(xml.as_bytes().to_vec(), modified);
         assert!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
         assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_ts_finding, "{label} plain: {plain:?}");
-        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        assert!(crate::non_header_notes(&plain).is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
 
         for bom_count in 0..=2 {
             for (enc, bytes) in encode_variants(&xml, bom_count) {
@@ -10342,7 +10343,7 @@ fn rels_expand_content_entities_bom_multiplicity_matches_work_budget_boundary() 
                 plain.coverage_notes
             );
         } else {
-            assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+            assert!(crate::non_header_notes(&plain).is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
         }
 
         for bom_count in 0..=2 {

@@ -16,6 +16,13 @@ fn has(report: &Report, rule: &str) -> bool {
     report.findings.iter().any(|f| f.rule == rule)
 }
 
+/// Coverage notes excluding the Sol B header-rule withholdings: this stack's
+/// `PKG-ZIP-VERSION-NEEDED` withholding note rides on every readable report and
+/// is not part of the upstream expectations asserted below.
+fn notes(report: &Report) -> Vec<String> {
+    crate::non_header_notes(report).into_iter().map(str::to_string).collect()
+}
+
 fn assert_finding<'a>(report: &'a Report, rule: &str, part: Option<&str>) -> &'a Finding {
     report
         .findings
@@ -751,7 +758,7 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         assert_eq!(report.verdict, Verdict::Pass, "unmeasured modified {val:?}: {report:?}");
         assert!(!has(&report, "COREPROP-TIMESTAMP"), "unmeasured modified {val:?}: {:?}", report.findings);
         assert_eq!(
-            report.coverage_notes,
+            notes(&report),
             vec!["docProps/core.xml contains a dcterms:modified value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value".to_string()],
             "unmeasured modified {val:?}: {:?}",
             report.coverage_notes
@@ -783,7 +790,7 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         assert_eq!(report.verdict, Verdict::Pass, "unmeasured created {val:?}: {report:?}");
         assert!(!has(&report, "COREPROP-TIMESTAMP"), "unmeasured created {val:?}: {:?}", report.findings);
         assert_eq!(
-            report.coverage_notes,
+            notes(&report),
             vec!["docProps/core.xml contains a dcterms:created value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value".to_string()],
             "unmeasured created {val:?}: {:?}",
             report.coverage_notes
@@ -1513,7 +1520,7 @@ fn n1_f7_case_variant_external_target_mode_withholds_selection() {
     assert_eq!(exact_ext.verdict, Verdict::Pass, "sole exact External: {exact_ext:?}");
     assert!(!has(&exact_ext, "COREPROP-TIMESTAMP"), "{:?}", exact_ext.findings);
     assert!(!exact_ext.checks_run.contains(&"COREPROP-TIMESTAMP"), "{exact_ext:?}");
-    assert!(exact_ext.coverage_notes.is_empty(), "{:?}", exact_ext.coverage_notes);
+    assert!(notes(&exact_ext).is_empty(), "{:?}", exact_ext.coverage_notes);
 
     for (label, attr) in [
         ("sole omitted TargetMode", ""),
@@ -1831,7 +1838,7 @@ fn finding3_genuine_core_properties_root_empty_and_no_timestamps_preserve_pass()
         let report = validate(&doc_with_core_xml(xml));
         assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
         assert!(report.findings.is_empty(), "{label}: {:?}", report.findings);
-        assert!(report.coverage_notes.is_empty(), "{label}: {:?}", report.coverage_notes);
+        assert!(notes(&report).is_empty(), "{label}: {:?}", report.coverage_notes);
         assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
     }
 
@@ -1963,7 +1970,7 @@ fn coreprop_timestamp_single_abstain_controls_remain_named() {
         assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
         assert!(report.findings.is_empty(), "{label}: {:?}", report.findings);
         assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
-        assert_eq!(report.coverage_notes.len(), 1, "{label}: {:?}", report.coverage_notes);
+        assert_eq!(notes(&report).len(), 1, "{label}: {:?}", report.coverage_notes);
         assert_abstain_note(label, &report, "docProps/core.xml", elem, detail);
     }
 
@@ -1986,7 +1993,7 @@ fn coreprop_timestamp_single_abstain_controls_remain_named() {
     let open_rep = validate(&doc_with_core_xml(&core_xml_with_elements(None, &format!("{clean_created}{clean_modified}"))));
     assert_eq!(open_rep.verdict, Verdict::Pass, "measured open control: {open_rep:?}");
     assert!(open_rep.findings.is_empty(), "{:?}", open_rep.findings);
-    assert!(open_rep.coverage_notes.is_empty(), "{:?}", open_rep.coverage_notes);
+    assert!(notes(&open_rep).is_empty(), "{:?}", open_rep.coverage_notes);
     assert!(open_rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{open_rep:?}");
 
     let neg_body = format!(r#"{clean_created}<dcterms:modified xsi:type="dcterms:W3CDTF">not-a-timestamp</dcterms:modified>"#);
@@ -1994,7 +2001,7 @@ fn coreprop_timestamp_single_abstain_controls_remain_named() {
     assert_eq!(rep_neg.verdict, Verdict::Pass, "ordinary unmeasured control: {rep_neg:?}");
     assert!(rep_neg.findings.is_empty(), "{:?}", rep_neg.findings);
     assert_eq!(
-        rep_neg.coverage_notes,
+        notes(&rep_neg),
         vec![
             "docProps/core.xml contains a dcterms:modified value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value"
                 .to_string()
@@ -2172,13 +2179,12 @@ fn coreprop_timestamp_bucket_notes_do_not_hide_finding_limit_disclosure() {
     assert_eq!(r_5000.findings.iter().filter(|f| f.rule == "ID-DOCPR-DUP").count(), 5_000);
     assert!(!r_5000.checks_run.contains(&"COREPROP-TIMESTAMP"));
     assert_eq!(r_5000.coverage_notes.len(), 10_000);
+    // With this stack's header-withholding note occupying one budget slot, the
+    // two bucket notes fold into their combined summary (the pressure form that
+    // still names both buckets) instead of fitting as separate notes.
     assert_eq!(
-        r_5000.coverage_notes[0],
-        "docProps/core.xml contains a dcterms:created value that contains a nested child element; that value was not checked for COREPROP-TIMESTAMP"
-    );
-    assert_eq!(
-        r_5000.coverage_notes[1],
-        "docProps/core.xml contains a dcterms:modified value that exceeds the capture budget; that value was not checked for COREPROP-TIMESTAMP"
+        notes(&r_5000)[0],
+        "docProps/core.xml contains a dcterms:created value that contains a nested child element and a dcterms:modified value that exceeds the capture budget; those values were not checked for COREPROP-TIMESTAMP"
     );
     assert!(!r_5000.coverage_notes.iter().any(|n| n.contains("more than 5000 ID-DOCPR-DUP findings")));
     assert!(!r_5000.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")));
@@ -2275,7 +2281,7 @@ fn coreprop_timestamp_abstain_survives_finding_cap_and_note_budget_pressure() {
         assert_eq!(report.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 5_000, "{label}");
         assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
         assert_eq!(
-            report.coverage_notes,
+            notes(&report),
             vec![
                 "more than 5000 COREPROP-TIMESTAMP findings were found; further ones were not recorded".to_string(),
                 "docProps/core.xml contains a dcterms:created value that contains a nested child element; that value was not checked for COREPROP-TIMESTAMP"
@@ -2655,7 +2661,7 @@ fn coreprop_timestamp_crlf_straddling_capture_cap_follows_normalized_stream() {
             assert_eq!(report.verdict, Verdict::Pass, "{label} {kind} 255+'\\r\\n' must not truncate: {report:?}");
             assert!(report.findings.is_empty(), "{label} {kind}: {:?}", report.findings);
             assert_eq!(
-                report.coverage_notes,
+                notes(&report),
                 vec![format!(
                     "docProps/core.xml contains a {elem} value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value"
                 )],
@@ -2788,7 +2794,7 @@ fn assert_n6_doctype_withheld_base(label: &str, rep: &Report, expected_note_coun
         "{label}: expected DOCTYPE subset note, got {:?}",
         rep.coverage_notes
     );
-    assert_eq!(rep.coverage_notes.len(), expected_note_count, "{label}: {:?}", rep.coverage_notes);
+    assert_eq!(notes(rep).len(), expected_note_count, "{label}: {:?}", rep.coverage_notes);
 }
 
 /// Issue #11917 / Astra finding N6: a nested unresolved entity reference inside `dcterms:modified`
@@ -2860,7 +2866,7 @@ fn n6_multiple_repeated_and_overflow_prefixed_losses_are_order_independent() {
         assert_abstain_note(label, rep, "docProps/core.xml", "dcterms:modified", "contains an unresolved entity reference");
         assert_abstain_note(label, rep, "docProps/core.xml", "dcterms:created", "exceeds the capture budget");
         assert!(rep.coverage_notes.iter().any(|n| n.contains("unevaluated DOCTYPE subset") && n.contains("COREPROP-TIMESTAMP")), "{label}");
-        assert_eq!(rep.coverage_notes.len(), 4, "{label}: {:?}", rep.coverage_notes);
+        assert_eq!(notes(rep).len(), 4, "{label}: {:?}", rep.coverage_notes);
     }
     assert_disclosure_sets_match("N6 with 5003 prefix", &rep_pfx_mod_first, &rep_pfx_cre_first);
 }
@@ -3276,7 +3282,7 @@ fn coreprop_timestamp_unprobed_values_emit_bounded_coverage_note() {
         assert_eq!(rep.verdict, Verdict::Pass, "{label}: {rep:?}");
         assert!(rep.findings.is_empty(), "{label}: {:?}", rep.findings);
         assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {rep:?}");
-        assert_eq!(rep.coverage_notes, vec![expected_both.to_string()], "{label}: {:?}", rep.coverage_notes);
+        assert_eq!(notes(rep), vec![expected_both.to_string()], "{label}: {:?}", rep.coverage_notes);
     }
 
     // Custom core-properties target path is named in the unprobed note.
@@ -3284,7 +3290,7 @@ fn coreprop_timestamp_unprobed_values_emit_bounded_coverage_note() {
     assert_eq!(custom.verdict, Verdict::Pass, "custom part: {custom:?}");
     assert!(custom.checks_run.contains(&"COREPROP-TIMESTAMP"), "custom part: {custom:?}");
     assert_eq!(
-        custom.coverage_notes,
+        notes(&custom),
         vec![
             "custom/meta.xml contains a dcterms:modified value outside the measured COREPROP-TIMESTAMP table; no finding was emitted for that value"
                 .to_string()
@@ -3297,7 +3303,7 @@ fn coreprop_timestamp_unprobed_values_emit_bounded_coverage_note() {
     assert!(flood.findings.is_empty(), "{:?}", flood.findings);
     assert!(flood.checks_run.contains(&"COREPROP-TIMESTAMP"), "{flood:?}");
     assert_eq!(
-        flood.coverage_notes,
+        notes(&flood),
         vec![
             "docProps/core.xml contains 15000 dcterms:modified values outside the measured COREPROP-TIMESTAMP table; no finding was emitted for those values"
                 .to_string()
@@ -3512,7 +3518,7 @@ fn coreprop_timestamp_alternate_content_respects_direct_child_scope() {
         assert_eq!(rep.verdict, Verdict::Pass, "{label}: {rep:?}");
         assert!(rep.findings.is_empty(), "{label}: {:?}", rep.findings);
         assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {rep:?}");
-        assert!(rep.coverage_notes.is_empty(), "{label}: {:?}", rep.coverage_notes);
+        assert!(notes(&rep).is_empty(), "{label}: {:?}", rep.coverage_notes);
     }
 
     // Ordinary ancestor sandwiched between outer and inner MC blocks, stray mc:Fallback outside
@@ -3656,7 +3662,7 @@ fn coreprop_xml_model_pi_agrees_across_bom_multiplicity_and_budget_boundary() {
         let plain = coreprop_validate_raw_core(xml.as_bytes().to_vec());
         assert_eq!(plain.verdict, expect_verdict, "{label} plain: {plain:?}");
         assert!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
-        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        assert!(notes(&plain).is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
         assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_verdict == Verdict::Fail, "{label} plain: {plain:?}");
 
         for bom_count in 0..=2 {
@@ -3773,7 +3779,7 @@ fn coreprop_rels_xml_model_pi_before_entity_doctype_preserves_selection() {
         let plain = make_rels_report(rels.as_bytes().to_vec(), modified);
         assert!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
         assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_ts_finding, "{label} plain: {plain:?}");
-        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        assert!(notes(&plain).is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
 
         for bom_count in 0..=2 {
             for (enc, bytes) in coreprop_encode_variants(&rels, bom_count) {
@@ -3852,7 +3858,7 @@ fn coreprop_comment_with_xml_decl_lookalike_agrees_across_bom_multiplicity() {
         assert_eq!(plain.verdict, Verdict::Fail, "{label} plain: {plain:?}");
         assert!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
         assert!(has(&plain, "COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
-        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        assert!(notes(&plain).is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
         for bom_count in 0..=2 {
             for (enc, bytes) in coreprop_encode_variants(xml, bom_count) {
                 let rep = coreprop_validate_raw_core(bytes);
@@ -3913,10 +3919,10 @@ fn coreprop_real_xml_decl_encoding_agrees_across_bom_multiplicity() {
     let plain_utf16_decl = coreprop_validate_raw_core(utf16_decl.as_bytes().to_vec());
     assert_eq!(plain_utf16_decl.verdict, Verdict::Fail, "utf16-decl plain: {plain_utf16_decl:?}");
     assert!(has(&plain_utf16_decl, "COREPROP-TIMESTAMP"), "utf16-decl plain: {plain_utf16_decl:?}");
-    assert_eq!(plain_utf16_decl.coverage_notes.len(), 1, "{plain_utf16_decl:?}");
-    assert!(plain_utf16_decl.coverage_notes[0].contains("docProps/core.xml") && plain_utf16_decl.coverage_notes[0].contains("UTF-16"));
+    assert_eq!(notes(&plain_utf16_decl).len(), 1, "{plain_utf16_decl:?}");
+    assert!(notes(&plain_utf16_decl)[0].contains("docProps/core.xml") && notes(&plain_utf16_decl)[0].contains("UTF-16"));
     let utf16_baseline = coreprop_validate_raw_core(coreprop_encode_variants(&utf16_decl, 0)[1].1.clone());
-    assert!(utf16_baseline.coverage_notes.is_empty(), "{utf16_baseline:?}");
+    assert!(notes(&utf16_baseline).is_empty(), "{utf16_baseline:?}");
     assert_eq!(plain_utf16_decl.findings, utf16_baseline.findings);
     for bom_count in 0..=2 {
         for (enc, bytes) in coreprop_encode_variants(&utf16_decl, bom_count) {
@@ -4523,7 +4529,7 @@ fn assert_m5_post_zero_rels_split(prefix_label: &str, rels: &str, make_rels_repo
     let plain = make_rels_report(rels.as_bytes().to_vec());
     assert_eq!(plain.verdict, Verdict::Fail, "rels {prefix_label}: {plain:?}");
     assert_eq!(plain.checks_run.len(), 58, "rels {prefix_label} checks: {:?}", plain.checks_run);
-    assert_eq!(plain.coverage_notes.len(), 1, "rels {prefix_label} notes: {:?}", plain.coverage_notes);
+    assert_eq!(notes(&plain).len(), 1, "rels {prefix_label} notes: {:?}", plain.coverage_notes);
     assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
     assert!(plain.checks_run.contains(&"ID-COMMENT-REF"), "rels {prefix_label} should run ID-COMMENT-REF: {:?}", plain.checks_run);
     assert!(plain.checks_run.contains(&"REF-NOTE"), "rels {prefix_label} should run REF-NOTE: {:?}", plain.checks_run);
@@ -4545,7 +4551,7 @@ fn assert_m5_post_zero_rels_split(prefix_label: &str, rels: &str, make_rels_repo
                 assert_eq!(rep.checks_run.len(), 56, "{tag} checks: {:?}", rep.checks_run);
                 assert!(!rep.checks_run.contains(&"ID-COMMENT-REF"), "{tag}");
                 assert!(!rep.checks_run.contains(&"REF-NOTE"), "{tag}");
-                assert_eq!(rep.coverage_notes.len(), 3, "{tag} notes: {:?}", rep.coverage_notes);
+                assert_eq!(notes(&rep).len(), 3, "{tag} notes: {:?}", rep.coverage_notes);
             } else {
                 assert_reports_grade_identically(&tag, &rep, &plain);
                 assert_eq!(rep.coverage_notes, plain.coverage_notes, "{tag} notes mismatch");
@@ -4766,7 +4772,7 @@ fn coreprop_full_nine_variant_matrix_sweep_under_scope_cut() {
         };
         let utf16_baseline = (label == "prolog empty+xml-decl-utf16").then(|| {
             let report = coreprop_validate_raw_core(coreprop_encode_variants(xml, 0)[1].1.clone());
-            assert!(report.coverage_notes.is_empty(), "{report:?}");
+            assert!(notes(&report).is_empty(), "{report:?}");
             assert_eq!(report.findings, baseline.findings);
             assert_eq!(report.checks_run, baseline.checks_run);
             report
@@ -4988,7 +4994,7 @@ fn coreprop_r8_f2_valid_cjk_root_and_pi_prefixed_bodies_agree_across_all_nine() 
     assert_eq!(cjk_plain.checks_run.len(), 59, "cjk root checks count: {:?}", cjk_plain.checks_run);
     assert!(cjk_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
     assert!(cjk_plain.findings.is_empty());
-    assert!(cjk_plain.coverage_notes.is_empty());
+    assert!(notes(&cjk_plain).is_empty());
     for bom_count in 0..=2 {
         for (enc, bytes) in coreprop_encode_variants(cjk_root, bom_count) {
             let rep = coreprop_validate_raw_core(bytes);
@@ -5031,7 +5037,7 @@ fn coreprop_r8_f2_valid_cjk_root_and_pi_prefixed_bodies_agree_across_all_nine() 
         assert!(rels_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
         let ts = assert_finding(&rels_plain, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
         assert_eq!((ts.severity, ts.evidence), (Severity::Error, Evidence::Observed));
-        assert!(rels_plain.coverage_notes.is_empty());
+        assert!(notes(&rels_plain).is_empty());
         for bom_count in 0..=2 {
             for (enc, bytes) in coreprop_encode_variants(&rels_xml_s, bom_count) {
                 let rep = make_rels(bytes);
@@ -5349,14 +5355,14 @@ fn coreprop_r8_f5_reference_only_rels_residual_and_budget_bound() {
     // Specific diagnostic differences noted on `&amp;` for both parts.
     let amp_rels_plain = make_rels(b"&amp;".to_vec());
     assert!(has(&amp_rels_plain, "PKG-NO-MAIN"));
-    assert_eq!(amp_rels_plain.coverage_notes.len(), 1);
+    assert_eq!(notes(&amp_rels_plain).len(), 1);
     assert!(assert_finding(&amp_rels_plain, "XML-MALFORMED", Some("_rels/.rels")).message.contains("a reference before the document element"));
     let amp_rels_le0 = make_rels(coreprop_encode_variants("&amp;", 0)[1].1.clone());
     let amp_rels_be0 = make_rels(coreprop_encode_variants("&amp;", 0)[2].1.clone());
     for (tag, rep) in [("amp rels le0", &amp_rels_le0), ("amp rels be0", &amp_rels_be0)] {
         assert!(!has(rep, "PKG-NO-MAIN"), "{tag}: {rep:?}");
         assert_finding(rep, "XML-INVALID-CHAR", Some("_rels/.rels"));
-        assert_eq!(rep.coverage_notes.len(), 3, "{tag} notes: {:?}", rep.coverage_notes);
+        assert_eq!(notes(rep).len(), 3, "{tag} notes: {:?}", rep.coverage_notes);
         assert!(rep.coverage_notes.iter().any(|n| n.contains("were not fully examined")), "{tag}: {:?}", rep.coverage_notes);
     }
     assert!(assert_finding(&amp_rels_be0, "XML-MALFORMED", Some("_rels/.rels")).message.contains("text before the document element"));
@@ -5657,7 +5663,7 @@ fn assert_raw_fallback_active_split(
                 if expect_pass_unmarked {
                     assert_eq!(rep.verdict, Verdict::Pass, "{tag}: {rep:?}");
                     assert!(rep.findings.is_empty(), "{tag}: {:?}", rep.findings);
-                    assert!(rep.coverage_notes.is_empty(), "{tag}: {:?}", rep.coverage_notes);
+                    assert!(notes(&rep).is_empty(), "{tag}: {:?}", rep.coverage_notes);
                 } else {
                     assert_eq!(rep.verdict, Verdict::Fail, "{tag}: {rep:?}");
                     let ts = assert_finding(&rep, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
@@ -5693,7 +5699,7 @@ fn coreprop_r9_m1_raw_fallback_pass_readings() {
         let logical = coreprop_bytes_as_utf16_logical(&core_raw, is_le);
         assert!(logical.starts_with('\u{2020}') && !logical.contains('<') && !logical.contains('&'));
         let plain = coreprop_validate_raw_core(logical.as_bytes().to_vec());
-        assert_eq!((plain.verdict, plain.checks_run.len(), plain.coverage_notes.len()), (Verdict::Fail, 58, 1));
+        assert_eq!((plain.verdict, plain.checks_run.len(), notes(&plain).len()), (Verdict::Fail, 58, 1));
         assert!(assert_finding(&plain, "XML-MALFORMED", Some("docProps/core.xml")).message.contains("text before the document element"));
         assert_raw_fallback_active_split(&format!("M1 core {target_enc}"), &logical, target_enc, &plain, true, &coreprop_validate_raw_core);
     }
@@ -5776,7 +5782,7 @@ fn assert_signature_pass_outcome(tag: &str, rep: &Report, expect_pass: bool) {
     if expect_pass {
         assert_eq!(rep.verdict, Verdict::Pass, "{tag}: {rep:?}");
         assert!(rep.findings.is_empty(), "{tag}: {:?}", rep.findings);
-        assert!(rep.coverage_notes.is_empty(), "{tag}: {:?}", rep.coverage_notes);
+        assert!(notes(rep).is_empty(), "{tag}: {:?}", rep.coverage_notes);
     } else {
         assert_eq!(rep.verdict, Verdict::Fail, "{tag}: {rep:?}");
         let ts = assert_finding(rep, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
@@ -5882,7 +5888,7 @@ fn coreprop_r9_m3_at_zero_rels_and_prefix_losses() {
         let r0 = make_rels(payload.to_vec());
         let r1 = make_rels([UTF8_BOM, payload].concat());
         let r2 = make_rels([UTF8_BOM, UTF8_BOM, payload].concat());
-        assert_eq!((r1.verdict, r1.checks_run.len(), r1.coverage_notes.len()), (Verdict::Fail, 58, 1));
+        assert_eq!((r1.verdict, r1.checks_run.len(), notes(&r1).len()), (Verdict::Fail, 58, 1));
         assert_finding(&r1, lost_rule, Some("_rels/.rels"));
         assert_finding(&r1, "XML-INVALID-CHAR", Some("_rels/.rels"));
         assert_finding(&r1, "XML-MALFORMED", Some("_rels/.rels"));
@@ -5890,7 +5896,7 @@ fn coreprop_r9_m3_at_zero_rels_and_prefix_losses() {
         assert_reports_grade_identically(&format!("m3 {label} bom1 vs bom2"), &r2, &r1);
         assert_eq!(r2.checks_run, r1.checks_run);
 
-        assert_eq!((r0.verdict, r0.findings.len(), r0.checks_run.len(), r0.coverage_notes.len()), (Verdict::Fail, 1, 56, 3));
+        assert_eq!((r0.verdict, r0.findings.len(), r0.checks_run.len(), notes(&r0).len()), (Verdict::Fail, 1, 56, 3));
         assert!(!has(&r0, lost_rule) && !has(&r0, "XML-INVALID-CHAR"));
         assert!(assert_finding(&r0, "XML-MALFORMED", Some("_rels/.rels")).message.contains(expected_bom0_msg));
         assert!(!r0.checks_run.contains(&"ID-COMMENT-REF") && !r0.checks_run.contains(&"REF-NOTE"));
@@ -5938,7 +5944,7 @@ fn coreprop_r9_m3_decl_preempts_odd_length_truncation() {
             let r0 = run(raw.clone());
             assert_eq!(r0.verdict, Verdict::Incomplete, "m3 decl-preempt {part_label} {enc_label}: {r0:?}");
             assert!(r0.findings.is_empty(), "m3 decl-preempt {part_label} {enc_label}: {:?}", r0.findings);
-            assert_eq!(r0.coverage_notes.len(), expected_notes, "m3 decl-preempt {part_label} {enc_label} notes: {:?}", r0.coverage_notes);
+            assert_eq!(notes(&r0).len(), expected_notes, "m3 decl-preempt {part_label} {enc_label} notes: {:?}", r0.coverage_notes);
             assert!(r0.coverage_notes.iter().any(|n| n.contains("windows-1252")));
             for extra in 1..=2 {
                 let ctrl = run([UTF8_BOM.repeat(extra), raw.clone()].concat());
@@ -5982,8 +5988,8 @@ fn coreprop_r10_m1_strict_profile_preempts_leading_whitespace_and_no_markup() {
         assert_eq!(rep.checks_run.len(), 6, "{tag} checks: {:?}", rep.checks_run);
         assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}: {:?}", rep.checks_run);
         assert!(rep.findings.is_empty(), "{tag}: {:?}", rep.findings);
-        assert_eq!(rep.coverage_notes.len(), 1, "{tag} notes: {:?}", rep.coverage_notes);
-        assert!(rep.coverage_notes[0].contains("Strict OOXML profile is unsupported"), "{tag} note: {:?}", rep.coverage_notes);
+        assert_eq!(notes(rep).len(), 1, "{tag} notes: {:?}", rep.coverage_notes);
+        assert!(notes(rep)[0].contains("Strict OOXML profile is unsupported"), "{tag} note: {:?}", rep.coverage_notes);
     };
 
     // 1. Strict-profile package context + leading-space clean core (and plain `a` two-view
@@ -6075,7 +6081,7 @@ fn coreprop_r10_m2_two_view_no_markup_part_scoping() {
     assert_eq!(extra_plain.findings.len(), 1, "M2 extra findings: {:?}", extra_plain.findings);
     let extra_f = assert_finding(&extra_plain, "XML-MALFORMED", Some("extra.xml"));
     assert_eq!((extra_f.severity, extra_f.evidence), (Severity::Warning, Evidence::Observed));
-    assert!(extra_plain.coverage_notes.is_empty(), "M2 extra notes: {:?}", extra_plain.coverage_notes);
+    assert!(notes(&extra_plain).is_empty(), "M2 extra notes: {:?}", extra_plain.coverage_notes);
     for bom_count in 0..=3 {
         for (enc, bytes) in coreprop_encode_variants(payload, bom_count) {
             let rep = run_extra(bytes.clone());
@@ -6106,12 +6112,8 @@ fn coreprop_r10_m2_two_view_no_markup_part_scoping() {
     let rels_f = assert_finding(&rels_plain, "XML-MALFORMED", Some("word/_rels/document.xml.rels"));
     assert_eq!(rels_f.severity, Severity::Warning);
     assert!(!rels_plain.coverage_notes.is_empty(), "M2 doc.rels notes: {:?}", rels_plain.coverage_notes);
-    assert_eq!(rels_plain.coverage_notes.len(), 1, "M2 doc.rels note count: {:?}", rels_plain.coverage_notes);
-    assert!(
-        rels_plain.coverage_notes[0].contains("reachability of word/_rels/document.xml.rels is not established"),
-        "{:?}",
-        rels_plain.coverage_notes
-    );
+    assert_eq!(notes(&rels_plain).len(), 1, "M2 doc.rels note count: {:?}", rels_plain.coverage_notes);
+    assert!(notes(&rels_plain)[0].contains("reachability of word/_rels/document.xml.rels is not established"), "{:?}", rels_plain.coverage_notes);
     for bom_count in 0..=3 {
         for (enc, bytes) in coreprop_encode_variants(payload, bom_count) {
             let rep = run_doc_rels(bytes.clone());
@@ -6196,7 +6198,7 @@ fn coreprop_r10_m3_per_part_byte_limit_splits_utf16_boms() {
             assert_eq!(rep.checks_run.len(), expected_checks, "M3 {enc_label} bom={bom_count} checks: {:?}", rep.checks_run);
             assert_eq!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), expected_ts, "M3 {enc_label} bom={bom_count}");
             assert!(rep.findings.is_empty(), "M3 {enc_label} bom={bom_count} findings: {:?}", rep.findings);
-            assert_eq!(rep.coverage_notes.len(), expected_notes, "M3 {enc_label} bom={bom_count} notes: {:?}", rep.coverage_notes);
+            assert_eq!(notes(&rep).len(), expected_notes, "M3 {enc_label} bom={bom_count} notes: {:?}", rep.coverage_notes);
             if bom_count > 0 {
                 assert!(
                     rep.coverage_notes.iter().any(|n| n.contains("268435456-byte per-part limit")),
@@ -6233,7 +6235,7 @@ fn assert_at_zero_pair(
     assert_eq!(sorted_finding_rules(&coreprop_validate_raw_core(payload.to_vec())), bom0_core, "{label} core bom=0");
     let r0 = make_rels(payload.to_vec());
     assert_eq!(sorted_finding_rules(&r0), bom0_rels, "{label} rels bom=0");
-    assert_eq!((r0.checks_run.len(), r0.coverage_notes.len()), (56, 3), "{label} rels bom=0");
+    assert_eq!((r0.checks_run.len(), notes(&r0).len()), (56, 3), "{label} rels bom=0");
     for bom_count in 1..=2 {
         let prefix = UTF8_BOM.repeat(bom_count);
         assert_eq!(
@@ -6243,7 +6245,7 @@ fn assert_at_zero_pair(
         );
         let r = make_rels([prefix.as_slice(), payload].concat());
         assert_eq!(sorted_finding_rules(&r), marked_rels, "{label} rels bom={bom_count}");
-        assert_eq!((r.checks_run.len(), r.coverage_notes.len()), (marked_rels_meta.0, marked_rels_meta.1), "{label} rels meta bom={bom_count}");
+        assert_eq!((r.checks_run.len(), notes(&r).len()), (marked_rels_meta.0, marked_rels_meta.1), "{label} rels meta bom={bom_count}");
         assert_eq!(
             r.checks_run.contains(&"ID-COMMENT-REF") && r.checks_run.contains(&"REF-NOTE"),
             marked_rels_meta.2,
@@ -6336,7 +6338,7 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
     assert_eq!(nul_dt_rels.len(), 412);
     let dt_rels_0 = make_rels_bad(nul_dt_rels.clone());
     assert_eq!(sorted_finding_rules(&dt_rels_0), vec!["XML-MALFORMED"]);
-    assert_eq!((dt_rels_0.checks_run.len(), dt_rels_0.coverage_notes.len()), (56, 3));
+    assert_eq!((dt_rels_0.checks_run.len(), notes(&dt_rels_0).len()), (56, 3));
 
     let clean_core = coreprop_bare_body("2026-12-02T15:04:05Z");
     let lt_nul_dt_core = format!("<\0!DOCTYPE cp:coreProperties>{clean_core}").into_bytes();
@@ -6354,7 +6356,7 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
         let prefix = UTF8_BOM.repeat(bom_count);
         let dt_rels_m = make_rels_bad([prefix.as_slice(), &nul_dt_rels].concat());
         assert_eq!(sorted_finding_rules(&dt_rels_m), vec!["XML-DOCTYPE", "XML-INVALID-CHAR", "XML-MALFORMED"]);
-        assert_eq!((dt_rels_m.checks_run.len(), dt_rels_m.coverage_notes.len()), (58, 1));
+        assert_eq!((dt_rels_m.checks_run.len(), notes(&dt_rels_m).len()), (58, 1));
         assert_eq!(
             sorted_finding_rules(&coreprop_validate_raw_core([prefix.as_slice(), &lt_nul_dt_core].concat())),
             vec!["XML-INVALID-CHAR", "XML-MALFORMED"]
@@ -6397,7 +6399,7 @@ fn coreprop_r10_f4_swapped_rels_and_sig_incomplete() {
             if bom_count == 0 && enc != "utf8" {
                 assert_eq!((rep.verdict, rep.checks_run.len()), (Verdict::Pass, 59), "{tag}: {rep:?}");
                 assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"));
-                assert!(rep.findings.is_empty() && rep.coverage_notes.is_empty());
+                assert!(rep.findings.is_empty() && notes(&rep).is_empty());
             } else {
                 assert_reports_grade_identically(&tag, &rep, &swapped_plain);
                 assert_eq!(rep.checks_run, swapped_plain.checks_run, "{tag} checks_run");
@@ -6444,7 +6446,7 @@ fn coreprop_r10_f6_note_splits_and_identical_shapes() {
         for (enc, bytes) in coreprop_encode_variants("&foo;", bom_count) {
             let rep = make_rels_bad(bytes);
             assert!(!has(&rep, "PKG-NO-MAIN"), "F6 &foo; ({enc}, bom={bom_count}) must never emit PKG-NO-MAIN");
-            assert_eq!(rep.coverage_notes.len(), 3, "F6 &foo; ({enc}, bom={bom_count}) notes: {:?}", rep.coverage_notes);
+            assert_eq!(notes(&rep).len(), 3, "F6 &foo; ({enc}, bom={bom_count}) notes: {:?}", rep.coverage_notes);
         }
     }
     for (label, sample) in [("&amp;", "&amp;"), (" &amp;", " &amp;"), ("&amp;&amp;", "&amp;&amp;"), ("U+2600", "\u{2600}"), ("U+413C", "\u{413C}")] {
@@ -6453,7 +6455,7 @@ fn coreprop_r10_f6_note_splits_and_identical_shapes() {
                 let rep = make_rels_bad(bytes);
                 let unmarked_utf16 = bom_count == 0 && enc != "utf8";
                 assert_eq!(has(&rep, "PKG-NO-MAIN"), !unmarked_utf16, "F6 {label} ({enc}, bom={bom_count}) PKG-NO-MAIN");
-                assert_eq!(rep.coverage_notes.len(), if unmarked_utf16 { 3 } else { 1 }, "F6 {label} ({enc}, bom={bom_count}) notes");
+                assert_eq!(notes(&rep).len(), if unmarked_utf16 { 3 } else { 1 }, "F6 {label} ({enc}, bom={bom_count}) notes");
             }
         }
     }
@@ -6498,8 +6500,8 @@ fn coreprop_r11_f1_profile_gate_prior_error_produces_fail() {
                 assert_eq!(rep.findings.len(), 1, "{tag} findings: {:?}", rep.findings);
                 let f = assert_finding(&rep, "XML-DOCTYPE", Some("_rels/.rels"));
                 assert_eq!(f.severity, Severity::Error, "{tag}");
-                assert_eq!(rep.coverage_notes.len(), 1, "{tag} notes: {:?}", rep.coverage_notes);
-                assert!(rep.coverage_notes[0].contains("Strict OOXML profile is unsupported"), "{tag}");
+                assert_eq!(notes(&rep).len(), 1, "{tag} notes: {:?}", rep.coverage_notes);
+                assert!(notes(&rep)[0].contains("Strict OOXML profile is unsupported"), "{tag}");
             }
         }
     }
@@ -6518,8 +6520,8 @@ fn coreprop_r11_f1_profile_gate_prior_error_produces_fail() {
     assert_eq!(rep.findings.len(), 1, "R11-F1 missing-main strict findings: {:?}", rep.findings);
     let f = assert_finding(&rep, "PKG-NO-MAIN", None);
     assert_eq!(f.severity, Severity::Error);
-    assert_eq!(rep.coverage_notes.len(), 1, "R11-F1 missing-main strict notes: {:?}", rep.coverage_notes);
-    assert!(rep.coverage_notes[0].contains("Strict OOXML profile is unsupported"));
+    assert_eq!(notes(&rep).len(), 1, "R11-F1 missing-main strict notes: {:?}", rep.coverage_notes);
+    assert!(notes(&rep)[0].contains("Strict OOXML profile is unsupported"));
 }
 
 #[test]
@@ -6793,7 +6795,7 @@ fn coreprop_r11_f5_two_view_raw_control_differs_in_media_magic() {
     assert_eq!(rep_raw.verdict, Verdict::Fail, "R11-F5 raw BM: {rep_raw:?}");
     assert_eq!(rep_raw.checks_run.len(), 56, "R11-F5 raw BM checks: {:?}", rep_raw.checks_run);
     assert!(!rep_raw.checks_run.contains(&"COREPROP-TIMESTAMP"));
-    assert_eq!(rep_raw.coverage_notes.len(), 1, "R11-F5 raw BM notes: {:?}", rep_raw.coverage_notes);
+    assert_eq!(notes(&rep_raw).len(), 1, "R11-F5 raw BM notes: {:?}", rep_raw.coverage_notes);
     assert_eq!(sorted_finding_rules(&rep_raw), vec!["XML-MALFORMED"]);
 
     for extra in 1..=2 {
@@ -6831,7 +6833,7 @@ fn coreprop_r11_f6_unclosed_declaration_bound_split() {
                 if expect_incomplete {
                     assert_eq!(rep.verdict, Verdict::Incomplete, "{tag}: {rep:?}");
                     assert!(rep.findings.is_empty(), "{tag} findings: {:?}", rep.findings);
-                    assert_eq!(rep.coverage_notes.len(), 2, "{tag} notes: {:?}", rep.coverage_notes);
+                    assert_eq!(notes(&rep).len(), 2, "{tag} notes: {:?}", rep.coverage_notes);
                 } else {
                     assert_eq!(rep.verdict, Verdict::Fail, "{tag}: {rep:?}");
                     assert_eq!(sorted_finding_rules(&rep), vec!["XML-MALFORMED"], "{tag} findings: {:?}", rep.findings);
@@ -6856,7 +6858,7 @@ fn coreprop_r11_f8_post_zero_markup_can_preserve_findings_and_joins() {
     ] {
         let base = run(payload.as_bytes().to_vec());
         assert_eq!(base.verdict, Verdict::Fail, "R11-F8 {part_label} base: {base:?}");
-        assert_eq!((base.checks_run.len(), base.coverage_notes.len()), (expected_checks, expected_notes), "R11-F8 {part_label} base");
+        assert_eq!((base.checks_run.len(), notes(&base).len()), (expected_checks, expected_notes), "R11-F8 {part_label} base");
         assert!(!base.checks_run.contains(&"COREPROP-TIMESTAMP"), "R11-F8 {part_label} base");
         assert_eq!(sorted_finding_rules(&base), vec!["XML-INVALID-CHAR", "XML-MALFORMED"], "R11-F8 {part_label} base");
 
