@@ -73,3 +73,28 @@ fn a_fixed_table_without_a_width_takes_its_cells_widths_over_its_grid() {
     let (got, _) = columns(t);
     assert!(got.iter().zip(asked).all(|(w, a)| (w - a).abs() < 0.01), "{got:?}");
 }
+
+#[test]
+fn a_nested_fixed_tables_cells_widths_size_the_column_around_it() {
+    crate::test_fonts();
+    for grid in [vec![50.0, 50.0], vec![]] {
+        let mut nested = table(&["a", "b"], &[&[100.0, 100.0]]);
+        nested.props.fixed = true;
+        nested.grid = grid.clone();
+        let mut outer = Table::new(1, 1, 80.0);
+        outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(nested)), para_block(Paragraph::default())];
+        let mut d = Document::from_text("After");
+        let contents = crate::measure_table_columns(&d, &outer)[0].0;
+        assert!(contents >= 200.0, "AutoFit to Contents gives {contents} for a grid of {grid:?}");
+        d.body.insert(0, Arc::new(Block::Table(outer)));
+        let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+        let right = |depth: usize| {
+            let cells = l.pages[0].items.iter().filter_map(|i| match i {
+                Placed::Cell { rect, table, .. } if table.0.len() == depth => Some(rect.right()),
+                _ => None,
+            });
+            cells.fold(0.0, f32::max)
+        };
+        assert!(right(4) > 200.0 && right(4) <= right(1), "grid {grid:?}: the nested table ends at {}, its cell at {}", right(4), right(1));
+    }
+}

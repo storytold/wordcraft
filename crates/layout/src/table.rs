@@ -375,7 +375,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
                         }
                         // A nested table keeps its own column widths.
                         Block::Table(inner) => {
-                            let w: f32 = inner.grid.iter().filter(|w| w.is_finite()).map(|w| w.clamp(0.0, 1584.0)).sum();
+                            let w = nested_grid_width(inner).min(1584.0);
                             min = min.max(w);
                             max = max.max(w);
                         }
@@ -2284,9 +2284,7 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
             // A nested table: its fixed width, else its columns' but at least its preferred width
             // (its own, else its grid's when it has preferred widths at all).
             Block::Table(nt) if depth < 8 => {
-                let cells = stale_grid_widths(nt, &nt.grid);
-                let grid = cells.as_ref().unwrap_or(&nt.grid);
-                let grid = if is_automatic(nt) { 0.0 } else { grid.iter().filter(|w| w.is_finite()).map(|w| w.max(0.0)).sum() };
+                let grid = if is_automatic(nt) { 0.0 } else { nested_grid_width(nt) };
                 let width = nt.props.width.filter(|w| w.is_finite()).unwrap_or(grid).clamp(0.0, UNBOUNDED);
                 if nt.props.fixed && width > 0.0 {
                     (width, width)
@@ -2353,6 +2351,14 @@ fn is_automatic(t: &Table) -> bool {
     t.props.width.is_none()
         && t.props.width_pct.is_none()
         && t.rows.iter().all(|r| r.cells.iter().all(|c| c.props.width.is_none() && c.props.width_pct.is_none()))
+}
+
+/// The width a nested table's columns come to where its content doesn't size them: its cells'
+/// widths where layout takes those over its grid ([`stale_grid_widths`]), else its saved grid's.
+fn nested_grid_width(t: &Table) -> f32 {
+    let ncols = grid_cols(t);
+    let cells = if t.grid.len() == ncols { stale_grid_widths(t, &t.grid) } else { stale_grid_widths(t, &vec![0.0; ncols]) };
+    cells.as_ref().unwrap_or(&t.grid).iter().filter(|w| w.is_finite()).map(|w| w.max(0.0)).sum()
 }
 
 /// Consistent cell boundaries replace a stale grid without changing its total width
