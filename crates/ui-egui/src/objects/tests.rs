@@ -1726,6 +1726,136 @@ fn rotation_drag_turns_picture_pixels_live_and_commits_once_or_cancels() {
     }
 }
 
+/// Rotating the same picture twice in a row at the same zoom (#11064) must render the live
+/// preview at the second angle and 1:1 scale (not stale 0° pixels stretched into the rotated
+/// bounds), hide the stationary copy on the page while turning, and restore it on release.
+#[test]
+fn consecutive_rotation_drag_updates_preview_and_hides_stationary_picture() {
+    use crate::table_resize::tests::{button, gpu_turn, steps};
+    let _gpu = gpu_turn();
+    let colours = [[230, 20, 20, 255], [20, 200, 20, 255], [20, 20, 230, 255], [230, 200, 20, 255]];
+    let image = image::RgbaImage::from_fn(80, 40, |x, y| {
+        let quadrant = match (x < 40, y < 20) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        };
+        image::Rgba(colours[quadrant])
+    });
+    let bytes = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(image), image::ImageFormat::Png).unwrap();
+    let picture = InlineObject::Image {
+        media: "consecutive-rotation-test".into(),
+        w: 200.0,
+        h: 100.0,
+        alt: String::new(),
+        float: wordcraft_doc::para::Float { wrap: Wrap::InFrontOfText, x: 200.0, y: 240.0, rot: 0.0, ..Default::default() },
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let (mut app, _) = app_with(picture);
+    app.session.doc.media.insert("consecutive-rotation-test".into(), Arc::new(bytes));
+    app.session.touch();
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    app.run("select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, OBJ.len_utf8())})).unwrap();
+    let (mut h, jobs) = rotation_window_with_jobs(app);
+
+    let o = h.state_mut().session.layout().object(&Pos::body(0, 0), 0).unwrap();
+    let (cx, cy) = (o.rect.x + o.rect.w / 2.0, o.rect.y + o.rect.h / 2.0);
+    let center = crate::canvas::page_to_screen(h.state_mut(), 0, cx, cy).unwrap();
+    let top = crate::canvas::page_to_screen(h.state_mut(), 0, cx, o.rect.y).unwrap();
+    let radius = center.distance(top) + 22.0;
+    let handle = |degrees: f32| center + egui::emath::Rot2::from_angle(degrees.to_radians()) * egui::vec2(0.0, -radius);
+    let angle_diff = |a: f32, b: f32| {
+        let d = (a - b).rem_euclid(360.0);
+        d.min(360.0 - d)
+    };
+
+    // Turn 1: 0° -> 105°, then commit and settle.
+    let start_1 = handle(0.0);
+    let end_1 = handle(105.0);
+    h.event(egui::Event::PointerMoved(start_1));
+    button(&h, start_1, true);
+    h.step();
+    h.event(egui::Event::PointerMoved(end_1));
+    steps(&mut h, 2);
+    button(&h, end_1, false);
+    jobs.run_all();
+    steps(&mut h, 3);
+    jobs.run_all();
+    steps(&mut h, 1);
+
+    let o = h.state_mut().session.layout().object(&Pos::body(0, 0), 0).unwrap();
+    assert!(angle_diff(o.spin.deg, 105.0) < 1.0, "first turn committed near 105°, got {}", o.spin.deg);
+    assert!(h.state().canvas.turning.is_none());
+
+    // Turn 2: 105° -> 90° on the same picture at the same anchor and zoom.
+    let start_2 = handle(o.spin.deg);
+    let end_2 = handle(90.0);
+    h.event(egui::Event::PointerMoved(start_2));
+    button(&h, start_2, true);
+    h.step();
+    h.event(egui::Event::PointerMoved(end_2));
+    jobs.run_all();
+    steps(&mut h, 2);
+    jobs.run_all();
+    steps(&mut h, 2);
+
+    assert!(h.state().canvas.frame_gesture(), "second rotation drag active");
+    assert!(h.state().canvas.turning.is_some(), "turning preview active on second rotation");
+
+    let rendered = h.render().unwrap();
+    let ppp = h.ctx.pixels_per_point();
+    let pixel_at = |h: &mut crate::table_resize::tests::H, x: f32, y: f32| {
+        let at = crate::canvas::page_to_screen(h.state_mut(), 0, x, y).unwrap();
+        rendered.get_pixel((at.x * ppp).round() as u32, (at.y * ppp).round() as u32).0
+    };
+
+    // 1. All four quadrants render at the live 90° positions (not stale 0° pixels at -15°).
+    let spin_90 = wordcraft_geom::Spin::new(90.0, false, false);
+    for ((x, y), colour) in [(-75.0, -20.0), (75.0, -20.0), (75.0, 20.0), (-75.0, 20.0)].into_iter().zip(colours) {
+        let (px, py) = spin_90.apply(cx, cy, cx + x, cy + y);
+        let pixel = pixel_at(&mut h, px, py);
+        for (actual, expected) in pixel.into_iter().zip(colour).take(3) {
+            if expected > 150 {
+                assert!(actual > 170, "live 90° quadrant missing: {colour:?} -> {pixel:?}");
+            } else {
+                assert!(actual < 150, "live 90° quadrant missing: {colour:?} -> {pixel:?}");
+            }
+        }
+    }
+
+    // 2. Stationary 105° overhang outside the 90° frame must be clean white paper (hidden while turning).
+    let (overhang_x, overhang_y) = wordcraft_geom::Spin::new(105.0, false, false).apply(cx, cy, cx + 90.0, cy + 40.0);
+    let overhang_px = pixel_at(&mut h, overhang_x, overhang_y);
+    assert!(
+        overhang_px[0] > 240 && overhang_px[1] > 240 && overhang_px[2] > 240,
+        "stationary 105° picture should be hidden while turning: got {overhang_px:?} at ({overhang_x}, {overhang_y})"
+    );
+
+    // 3. Area covered by a stale 0°/-15° preview outside the 90° frame must be clean white paper.
+    let stale_px = pixel_at(&mut h, cx - 75.0, cy);
+    assert!(stale_px[0] > 240 && stale_px[1] > 240 && stale_px[2] > 240, "stale unrotated preview must not appear: got {stale_px:?}");
+
+    // Release at 90° and verify the committed picture reappears cleanly.
+    button(&h, end_2, false);
+    jobs.run_all();
+    steps(&mut h, 3);
+    jobs.run_all();
+    steps(&mut h, 1);
+
+    assert!(h.state().canvas.turning.is_none());
+    let final_deg = selected(h.state()).unwrap().1.frame().unwrap().2.rot;
+    assert!(angle_diff(final_deg, 90.0) < 1.0, "second turn committed near 90°, got {final_deg}");
+
+    let after = h.render().unwrap();
+    let (qx, qy) = spin_90.apply(cx, cy, cx - 75.0, cy - 20.0);
+    let at = crate::canvas::page_to_screen(h.state_mut(), 0, qx, qy).unwrap();
+    let red_px = after.get_pixel((at.x * ppp).round() as u32, (at.y * ppp).round() as u32).0;
+    assert!(red_px[0] > 170 && red_px[1] < 150 && red_px[2] < 150, "committed 90° picture visible after release: {red_px:?}");
+}
+
 #[test]
 fn rotation_drag_keeps_text_boxes_outline_only_until_their_text_can_rotate() {
     use crate::table_resize::tests::{button, steps};
