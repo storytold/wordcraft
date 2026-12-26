@@ -206,9 +206,10 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
     Ok(())
 }
 
-/// In a table: next cell (adds a row at the end). At the start of a list item: demote. With "Set
-/// left- and first-indent with tabs and backspaces" on, at the start of a line of a paragraph with
-/// text: indent. Else a tab.
+/// In a table: next cell (adds a row at the end). At the start of a list item (including a bullet
+/// whose numbering comes from its paragraph style, when the next level is a bullet too): demote.
+/// With "Set left- and first-indent with tabs and backspaces" on, at the start of a line of a
+/// paragraph with text: indent. Else a tab.
 pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
     if let Some((tpath, r, c)) = s.sel.focus.path.cell() {
         let story = s.sel.focus.story;
@@ -234,9 +235,15 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
     let f = s.sel.focus.clone();
     if s.sel.is_collapsed()
         && f.off == 0
-        && let Some(n) = s.doc.para_at(&f).and_then(|x| x.props.numbering)
-        && n.num != 0
+        && let Some(para) = s.doc.para_at(&f)
+        && let Some(n) = s.doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0)
+        && (para.props.numbering.is_some()
+            || (!formatting_restricted(s)
+                && is_bullet(s, n.num, n.level)
+                && is_bullet(s, n.num, n.level.saturating_add(1).min(8))
+                && crate::cmd::protect::editable_ranges(s).is_none()))
     {
+        crate::cmd::controls::check_edit_at(s, &f)?;
         let para = s.doc.para_mut(f.story, &f.path)?;
         let level = n.level.saturating_add(1).min(8);
         para.props.numbering = Some(NumRef { num: n.num, level });
@@ -260,11 +267,21 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
     ins_char(s, '\t')
 }
 
+/// Is `level` of list `num` a bullet? A style list that defines only level 0 (Word's List Bullet)
+/// reads back with empty, unindented levels 1 to 8, so Tab must not demote into them.
+fn is_bullet(s: &Session, num: u32, level: u8) -> bool {
+    s.doc.numbering.level(num, level).is_some_and(|l| l.format == wordcraft_doc::section::NumFormat::Bullet)
+}
+
+fn formatting_restricted(s: &Session) -> bool {
+    crate::cmd::protect::enforced(&s.doc) && s.doc.settings.protect_formatting
+}
+
 /// Is AutoFormat As You Type's "Set left- and first-indent with tabs and backspaces" on? Not
 /// while the document limits formatting to its styles: the indents are direct formatting.
 pub(super) fn tab_indent_on(s: &Session) -> bool {
     let ac = &s.prefs.autocorrect;
-    ac.enabled && ac.tab_indent && !(crate::cmd::protect::enforced(&s.doc) && s.doc.settings.protect_formatting)
+    ac.enabled && ac.tab_indent && !formatting_restricted(s)
 }
 
 /// Does Tab at `f` indent instead of typing a tab? Only at the start of a line of a paragraph

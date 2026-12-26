@@ -411,6 +411,16 @@ pub fn check_edit(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
     if refused { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
 }
 
+/// Refuse an edit at `at` when it falls inside any content control that can't be edited
+/// (including outer controls when nested, and at the start or end of a block-level control).
+pub(crate) fn check_edit_at(s: &mut Session, at: &Pos) -> Result<(), CmdError> {
+    let at = s.doc.typing_pos(at);
+    if s.doc.control_ranges(at.story).into_iter().any(|r| r.contains(&at) && !r.control.lock.can_edit()) {
+        return Err(locked(s, CANT_EDIT));
+    }
+    Ok(())
+}
+
 /// After the user deleted something: a control left empty shows its placeholder again.
 pub fn restore_placeholder(s: &mut Session) -> Result<(), CmdError> {
     let at = s.sel.focus.clone();
