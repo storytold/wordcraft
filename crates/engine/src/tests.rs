@@ -5545,6 +5545,43 @@ fn modify_style_parent_refuses_cycles_and_invalid_parents_before_other_edits() {
     }
 }
 
+#[test]
+fn modify_style_parent_keeps_the_list_level_across_parents_without_a_list() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::Style;
+    let mut s = s();
+    let listed = |num, level| wordcraft_doc::ParaProps { numbering: Some(NumRef { num, level }), ..Default::default() };
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        sheet.upsert(Style { id: "A".into(), para: listed(1, 0), ..Default::default() });
+        sheet.upsert(Style { id: "B".into(), ..Default::default() });
+        sheet.upsert(Style { id: "C".into(), para: listed(2, 0), ..Default::default() });
+        sheet.upsert(Style { id: "Derived".into(), based_on: Some("A".into()), para: listed(1, 1), numbering_from_base: true, ..Default::default() });
+    }
+    for parent in [json!("B"), json!(null)] {
+        run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":parent}));
+        assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, None);
+        run(&mut s, "styles.modify", json!({"style":"Derived", "basedOn":"C"}));
+        assert_eq!(s.doc.styles.get("Derived").unwrap().para.numbering, Some(NumRef { num: 2, level: 1 }));
+    }
+}
+
+#[test]
+fn modify_style_parent_is_refused_under_tracked_changes_protection() {
+    let mut s = s();
+    run(&mut s, "review.restrict", json!({"mode":"trackedChanges"}));
+    let before = s.doc.styles.clone();
+    for parent in [json!("Strong"), json!("Emphasis")] {
+        let style = if parent == "Strong" { "Emphasis" } else { "Strong" };
+        assert!(s.run("styles.modify", &json!({"style":style, "basedOn":parent, "chr":{"italic":true}})).is_err());
+    }
+    assert_eq!(s.doc.styles, before);
+    // Sending the parent a style already has changes nothing, so the rest of the edit goes through.
+    let parent = before.get("Strong").unwrap().based_on.clone();
+    run(&mut s, "styles.modify", json!({"style":"Strong", "basedOn":parent, "chr":{"italic":true}}));
+    assert!(s.doc.styles.get("Strong").unwrap().chr_change.is_some());
+}
+
 /// #5841: Giving a style an explicit list via `styles.modify` or `list.define` clears `numbering_from_base`.
 #[test]
 fn setting_style_numbering_clears_numbering_from_base() {

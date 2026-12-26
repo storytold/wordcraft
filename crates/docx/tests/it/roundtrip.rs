@@ -280,6 +280,7 @@ fn styles_and_lists_round_trip() {
         locked: true,
         default: false,
         numbering_from_base: false,
+        unlisted_level: None,
         old_numbering_from_base: false,
         table: None,
         para_change: None,

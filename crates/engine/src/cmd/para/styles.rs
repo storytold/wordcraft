@@ -466,11 +466,18 @@ fn change_parent(s: &mut Session, id: &str, value: &Value) -> Result<bool, CmdEr
     if style.based_on == parent {
         return Ok(false);
     }
+    // A change of parent has no tracked form (`w:basedOn`), so a reviewer couldn't reject it.
+    if s.doc.settings.protection.as_deref() == Some("trackedChanges") {
+        return Err(CmdError::Disabled("styles.modify: stop protection before changing a style's parent".into()));
+    }
     let st = Arc::make_mut(&mut s.doc.styles).get_mut(id).ok_or_else(|| CmdError::Params("no such style".into()))?;
     st.based_on = parent;
-    if st.based_on.is_none() && st.numbering_from_base {
-        st.para.numbering = None;
-        st.numbering_from_base = false;
+    // The inherited list goes with the parent; the style keeps its own level for the next one.
+    if st.based_on.is_none()
+        && st.numbering_from_base
+        && let Some(n) = st.para.numbering.take()
+    {
+        st.unlisted_level = Some(n.level);
     }
     Ok(true)
 }
