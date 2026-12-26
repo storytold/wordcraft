@@ -4360,6 +4360,20 @@ fn deep_tables_opened_from_a_word_file_reopen_from_a_json_save() {
     assert!(back == opened, "the reopened document is the one saved");
 }
 
+/// #5837: Reject All can still restore the flags Compare changed after a native save and reopen,
+/// also when section breaks changed since the record was made.
+#[test]
+fn json_save_keeps_the_flags_compare_changed() {
+    let mut d = wordcraft_doc::Document::from_text("Text");
+    d.last_section.title_page = true;
+    d.last_section.compare_title_page.0 = Some(false);
+    d.compare_hf = Some(wordcraft_doc::CompareHfFlags { title_page: vec![(Some(4), false)], even_odd: None });
+    let mut back = crate::io::open_bytes("a.json", &crate::io::save_bytes("a.json", &d).unwrap()).unwrap();
+    assert!(back.last_section.title_page);
+    back.restore_compare_hf();
+    assert!(!back.last_section.title_page);
+}
+
 /// #10209: the native reader's raised nesting bound still holds. A document nested right up to it
 /// reads back without exhausting a 1 MB stack (the smallest a UI thread has); one level past it,
 /// and hostile brackets, are errors.

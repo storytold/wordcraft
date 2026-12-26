@@ -248,6 +248,13 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
         source.passthrough.remove(&key);
     }
 
+    let compare_key = source.passthrough.keys().find(|k| k.eq_ignore_ascii_case(crate::compare_hf::PART)).cloned();
+    let compare_hf = compare_key.and_then(|key| {
+        let flags = crate::compare_hf::read_from_bytes(source.passthrough.get(&key)?)?;
+        source.passthrough.remove(&key);
+        Some(flags)
+    });
+
     let craft_wordmodel::Document {
         body,
         last_section,
@@ -292,6 +299,9 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
     document.glossary = glossary.into_iter().map(|g| glossary_value_from_shared(g, &mut graphics)).collect::<Result<_, _>>()?;
     document.missing_pictures = missing_pictures_from_shared(missing_pictures)?;
     document.fit_state = fit_state;
+    if let Some(flags) = compare_hf {
+        document.hydrate_compare_hf(flags);
+    }
     Ok(document)
 }
 
@@ -470,6 +480,9 @@ pub fn to_shared_model(source: &wordcraft_doc::Document) -> Result<craft_wordmod
     // Handle fit_state preservation through custom XML passthrough
     if let Some(fit) = &source.fit_state {
         keep_store(&mut document, crate::fit::PART, crate::fit::write(fit)?);
+    }
+    if let Some(flags) = source.compare_hf_for_save() {
+        keep_store(&mut document, crate::compare_hf::PART, crate::compare_hf::write(&flags)?);
     }
 
     Ok(document)

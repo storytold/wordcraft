@@ -260,6 +260,9 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
         "json" => {
             let mut d = read_native(bytes).map_err(|e| format!("{name}: {e}"))?;
             d.normalize_runs();
+            if let Some(flags) = d.compare_hf.take() {
+                d.hydrate_compare_hf(flags);
+            }
             d
         }
         other => match crate::io_ext::open(other, bytes, page) {
@@ -568,7 +571,12 @@ pub fn save_bytes_opts(name: &str, doc: &Document, opts: &ExportOptions) -> Resu
             let bytes = wordcraft_formats::txt::export(doc);
             Ok(if opts.markup && opts.comments { wordcraft_formats::comments::append("txt", doc, bytes) } else { bytes })
         }
-        "json" => serde_json::to_vec_pretty(doc).map_err(|e| e.to_string()),
+        "json" => {
+            // The section tags this record is read from are not in the file, so it must be up to date.
+            let mut doc = doc.clone();
+            doc.compare_hf = doc.compare_hf_for_save();
+            serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())
+        }
         other => match crate::io_ext::save(other, doc, opts) {
             Some(r) => r,
             None => Err(format!("{name}: can't save as `.{other}`")),

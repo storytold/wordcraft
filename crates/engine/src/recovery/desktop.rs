@@ -348,9 +348,12 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
         return Err("not a regular recovery file".into());
     }
     // Snapshot wraps Document one JSON level deeper than a native `.json` file.
-    let s: Snapshot = crate::io::read_json_file_bounded(&mut file, MAX_BYTES, crate::io::NATIVE_MAX_DEPTH + 1)?;
+    let mut s: Snapshot = crate::io::read_json_file_bounded(&mut file, MAX_BYTES, crate::io::NATIVE_MAX_DEPTH + 1)?;
     if s.version != 1 || !id_ok(&s.info.id) {
         return Err("unsupported recovery file".into());
+    }
+    if let Some(flags) = s.document.compare_hf.take() {
+        s.document.hydrate_compare_hf(flags);
     }
     Ok(s)
 }
@@ -770,6 +773,8 @@ impl Store {
         result
     }
     fn write_snapshot(&mut self, mut s: Snapshot) -> Result<(), SaveError> {
+        // The section tags this record is read from are not in the copy, so it must be up to date.
+        s.document.compare_hf = s.document.compare_hf_for_save();
         let dir = self.root.join(&s.info.id);
         if !dir.exists() {
             if self.directories()?.len() >= MAX_RECORDS {

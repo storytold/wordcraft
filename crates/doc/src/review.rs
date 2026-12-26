@@ -110,6 +110,38 @@ impl Document {
         }
     }
 
+    /// The record to save with the document, `None` when nothing is tracked. `title_page` comes
+    /// from the section tags, as the stored list goes stale when section breaks change.
+    pub fn compare_hf_for_save(&self) -> Option<CompareHfFlags> {
+        let title_page = self.live_compare_title_page();
+        let even_odd = self.compare_hf.as_ref().and_then(|f| f.even_odd);
+        (!title_page.is_empty() || even_odd.is_some()).then_some(CompareHfFlags { title_page, even_odd })
+    }
+
+    /// Takes on a saved record: tags the sections it names, leaving `title_page` as it is. The
+    /// record comes from a file, so unknown sections and repeats (the first wins) are dropped.
+    pub fn hydrate_compare_hf(&mut self, flags: CompareHfFlags) {
+        let mut saved = std::collections::BTreeMap::new();
+        for &(section, orig) in &flags.title_page {
+            saved.entry(section).or_insert(orig);
+        }
+        let mut index = 0;
+        for b in &mut self.body {
+            if matches!(&**b, crate::Block::Para(p) if p.section.is_some()) {
+                if let Some(&orig) = saved.get(&Some(index))
+                    && let crate::Block::Para(p) = std::sync::Arc::make_mut(b)
+                    && let Some(sec) = p.section.as_deref_mut()
+                {
+                    sec.compare_title_page.0 = Some(orig);
+                }
+                index += 1;
+            }
+        }
+        self.last_section.compare_title_page.0 = saved.get(&None).copied();
+        self.compare_hf = Some(flags);
+        self.sync_compare_hf_title_page();
+    }
+
     /// Drops the record and the section tags, leaving the flags as they are.
     pub fn clear_compare_hf(&mut self) {
         self.end_compare_hf(false);

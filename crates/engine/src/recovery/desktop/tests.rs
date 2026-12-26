@@ -284,6 +284,24 @@ fn size_limit_and_lossy_values_fail_without_committing() {
     assert_eq!(Store::files(&t.0.join(id)).unwrap().len(), 1);
 }
 
+/// #5837: Reject All can still restore the flags Compare changed after a crash, also when section
+/// breaks changed since the record was made.
+#[test]
+fn a_recovered_document_keeps_the_flags_compare_changed() {
+    let t = Temp::new();
+    let id = new_id().unwrap();
+    let mut s = snapshot(&id, "Synthetic draft");
+    s.document.last_section.title_page = true;
+    s.document.last_section.compare_title_page.0 = Some(false);
+    s.document.compare_hf = Some(wordcraft_doc::CompareHfFlags { title_page: vec![(Some(4), false)], even_odd: None });
+    let mut store = Store::new(t.0.clone()).unwrap();
+    store.save(s).unwrap();
+    let mut back = store.load(&id).unwrap().document;
+    assert!(back.last_section.title_page);
+    back.restore_compare_hf();
+    assert!(!back.last_section.title_page);
+}
+
 /// Copies are written with picture bytes in base64 (#586 follow-up); those written before kept
 /// them as arrays of numbers and are still listed and restored, bytes intact.
 #[test]
