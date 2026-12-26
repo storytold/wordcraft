@@ -1,4 +1,4 @@
-//! Screen readers: what a formatting shortcut did, said as Word says it ("Bold On", "Center Off",
+//! Screen readers: what a drawing or formatting shortcut did, said as Word says it ("Bold On", "Center Off",
 //! "Font 14pt"). Word raises these itself; here they go through a polite live region, which
 //! screen readers read when it appears.
 
@@ -38,6 +38,19 @@ pub(crate) fn after_shortcut(app: &mut WordApp, id: &str, ctx: &egui::Context) {
 /// The words for what command `id` did: the command's name and whether its formatting is now on,
 /// or the font size the selection now has.
 fn describe(app: &WordApp, id: &str) -> Option<String> {
+    if id == "draw.toggleEraser" {
+        use wordcraft_doc::freeform::InkTool;
+        use wordcraft_engine::cmd::draw::DrawMode;
+        let tool = match app.session.view.draw.mode {
+            DrawMode::Select => tl!("Select"),
+            DrawMode::Lasso => tl!("Lasso Select"),
+            DrawMode::Eraser => tl!("Eraser"),
+            DrawMode::Pen(InkTool::Pen) => tl!("Pen"),
+            DrawMode::Pen(InkTool::Pencil) => tl!("Pencil"),
+            DrawMode::Pen(InkTool::Highlighter) => tl!("Highlighter"),
+        };
+        return Some(tool.to_owned());
+    }
     let on_off = |name: &str, on: bool| format!("{name} {}", if on { tl!("On") } else { tl!("Off") });
     let state = || wordcraft_engine::cmd::format::state(&app.session);
     let character = match id {
@@ -153,6 +166,21 @@ mod tests {
         h.key_press_modifiers(m, key);
         crate::test_harness::frames(h, 2);
         heard(h)
+    }
+
+    #[test]
+    fn toggle_eraser_shortcut_announces_the_tool_on_each_press() {
+        use wordcraft_doc::freeform::InkTool;
+        use wordcraft_engine::cmd::draw::DrawMode;
+
+        let mut h = harness("Lanterns glow");
+        h.state_mut().run("tools.customizeKeyboard", json!({"assign":{"command":"draw.toggleEraser","key":"Mod+B"}})).unwrap();
+        h.state_mut().run("draw.pencil", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        for (mode, name) in [(DrawMode::Eraser, "Eraser"), (DrawMode::Pen(InkTool::Pencil), "Pencil")] {
+            assert_eq!(press(&mut h, Modifiers::COMMAND, Key::B).unwrap().0, name);
+            assert_eq!(h.state().session.view.draw.mode, mode);
+        }
     }
 
     /// Ctrl+B, Ctrl+I, Ctrl+U and the alignment keys say what they did, as Word does ("Bold On",

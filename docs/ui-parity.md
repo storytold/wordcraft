@@ -113,6 +113,12 @@ The `table.sort` command requires an explicit `column` to be a non-negative JSON
 
 > **Table gridlines update:** 2026-12-11 · Table gridlines start hidden. Table Layout › View Gridlines shows the guides without printing them (#7990).
 
+## Programmable pen buttons (#5391)
+
+If your tablet driver can send keystrokes, set a pen button to send an unused key
+combination. In Customize Keyboard, assign that combination to Toggle Eraser
+(`draw.toggleEraser`). Press once to erase ink and again to resume the previous tool.
+
 ## Screen paper colors (#3398)
 
 File › Options › General › Screen paper color selects Document background (the default),
