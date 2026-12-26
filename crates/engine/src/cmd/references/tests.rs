@@ -806,6 +806,40 @@ fn createdate_keeps_the_creation_date_on_update() {
     assert_eq!(results, ["2019-06", "6/7/2019"]);
 }
 
+/// SAVEDATE shows when the document was last saved (ECMA-376 §17.16.5.54): the core `modified`
+/// instant, which is stored in UTC, on the local calendar -- not the moment of the update
+/// (#11818). Half an hour before midnight UTC is the next day east of Greenwich.
+#[test]
+fn savedate_shows_the_last_saved_time_on_update() {
+    use crate::cmd::TEST_ZONE;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ZONE.with(|z| z.set(None));
+        }
+    }
+    let _reset = Reset;
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.doc.core.modified = "2019-06-06T23:30:00Z".into();
+    s.run("insert.field", &json!({"instr": r#"SAVEDATE \@ "yyyy-MM-dd HH:mm""#, "result": "2019-05-05 09:00"})).unwrap();
+    for (zone, shown) in [((|_| 2 * 3600) as fn(u64) -> i64, "2019-06-07 01:30"), (|_| -5 * 3600, "2019-06-06 18:30")] {
+        TEST_ZONE.with(|z| z.set(Some(zone)));
+        s.run("references.updateFields", &json!({})).unwrap();
+        assert_eq!(fields(&s)[0].1, shown);
+    }
+    // Saving stamps a new time, and the next update shows it.
+    s.stamp_save();
+    let saved = super::fields::stamp_at(&s.doc.core.modified).expect("a save stamps a readable time").0;
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(fields(&s)[0].1, crate::cmd::insert::format_date_at_in("yyyy-MM-dd HH:mm", None, saved, -5 * 3600));
+    // A save time that can't be read keeps the result of a file's field, as CREATEDATE does.
+    s.doc.core.modified = "last week".into();
+    s.path = Some(std::env::temp_dir().join("opened.docx"));
+    let before = fields(&s)[0].1.clone();
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(fields(&s)[0].1, before);
+}
+
 /// A creation date that can't be read leaves the field's result as it was; a document that has
 /// never been saved is created now (saving stamps that time as its creation date).
 #[test]
