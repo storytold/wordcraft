@@ -52,6 +52,9 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
         deselect_balloon(app);
     }
     if mw <= 0.0 && !float {
+        if !app.session.view.comments_pane {
+            app.canvas.set_comment_hover(ui, None);
+        }
         return;
     }
     let only_shown = app.session.prefs.markup.comment_display == CommentDisplay::Selected;
@@ -108,6 +111,14 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
         crate::panes::bind_balloon_comment_draft(app);
     }
     app.canvas.balloon_rects = shown.cards.iter().filter_map(|(t, r)| Some((app_id(*t)?, *r))).collect();
+    if !app.session.view.comments_pane {
+        let hovered = app
+            .canvas
+            .balloon_rects
+            .iter()
+            .find(|(_, rect)| ui.ctx().dragged_id().is_none() && ui.ctx().rect_contains_pointer(shown.response.layer_id, rect.intersect(view)));
+        app.canvas.set_comment_hover(ui, hovered.map(|(id, _)| (app.session.document_id(), *id)));
+    }
     let edits: Vec<_> = shown
         .edits
         .into_iter()

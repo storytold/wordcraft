@@ -6,10 +6,57 @@ use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Role, Show}
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, StyleColor, StyleCx};
 use egui::{CornerRadius, Rect, Response, Ui};
-use wordcraft_doc::{Document, InlineObject, Pos};
+use wordcraft_doc::{Document, InlineObject, Pos, StoryRef};
 
 use super::{DocLayout, WordApp, page_doc, screen_rects};
 use crate::i18n;
+
+/// Show the innermost complete comment on the text under the pointer. A hit can snap to a
+/// neighbouring word, so the point must also lie in the range drawn on this page.
+pub(super) fn tip(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32, pos: &Pos) -> Option<String> {
+    let session = &app.session;
+    if !session.view.show_markup || !session.prefs.markup.comments || session.doc.comments.is_empty() {
+        return None;
+    }
+    let doc = &session.doc;
+    let para = doc.para_at(pos)?;
+    if para.objects.is_empty() {
+        return None;
+    }
+    let mut starts = std::collections::HashMap::new();
+    let mut target = None;
+    let point = wordcraft_geom::Point::new(x, y);
+    for (off, object) in para.objects_with_offsets() {
+        match object {
+            InlineObject::CommentStart { id } => {
+                starts.insert(*id, off);
+            }
+            InlineObject::CommentEnd { id } => {
+                if let Some(start) = starts.remove(id)
+                    && target.is_none_or(|(prev, _)| start > prev)
+                {
+                    // The caret hit can snap to the preceding comment's end marker.
+                    let a = Pos { off: start, ..pos.clone() };
+                    let b = Pos { off, ..pos.clone() };
+                    if layout.selection_rects(doc, &a, &b, page).iter().any(|(pi, rect)| *pi == page && rect.contains(point)) {
+                        target = Some((start, *id));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (_, id) = target?;
+    let comment = doc.comments.get(&id)?;
+    let text = doc.plain_text(StoryRef::Part(comment.part));
+    let mut chars = text.trim().chars();
+    let mut preview: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    let author = if comment.author.trim().is_empty() { tl!("Author") } else { &comment.author };
+    Some(format!("{}\n{}\n{}", tl!("Comment"), preview, author))
+}
 
 /// The selected comment and its start marker in the session's document: the selected balloon's, which puts the caret
 /// on that marker, or the comment picked in the Comments pane (#10108), which leaves the caret where it was.
@@ -49,11 +96,11 @@ pub(crate) fn go_to_anchor(session: &wordcraft_engine::Session, id: u32) -> Opti
     anchor(session, id).map(|(_, pos)| pos)
 }
 
-/// The selected comment's range in the displayed document, from its start marker to its end marker. Matching the other
+/// The comment's range in the displayed document, from its start marker to its end marker. Matching the other
 /// marker by id keeps a neighbouring comment on the same line in its ordinary shading.
-fn span(app: &WordApp) -> Option<(&Document, Pos, Pos)> {
+fn span(app: &WordApp, target: Option<(u32, Pos)>) -> Option<(&Document, Pos, Pos)> {
     let session = &app.session;
-    let (id, native) = selected(app)?;
+    let (id, native) = target?;
     let native_para = session.doc.para_at(&native)?;
     let is_start = |object: &InlineObject| matches!(object, InlineObject::CommentStart { id: marker } if *marker == id);
     if !native_para.object_at(native.off).is_some_and(is_start) {
@@ -80,15 +127,24 @@ fn span(app: &WordApp) -> Option<(&Document, Pos, Pos)> {
     Some((doc, start, end))
 }
 
-/// The page rects of the selected comment's range, outlined over the ordinary comment shading.
+/// A hover previews the card's text without changing the selection or the spoken feedback.
 pub(super) fn ranges(app: &WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
-    span(app).map(|(doc, start, end)| layout.selection_rects(doc, &start, &end, app.session.page_hint)).unwrap_or_default()
+    let session = &app.session;
+    let hovered = app
+        .canvas
+        .hovered_comment
+        .filter(|(doc, _)| *doc == session.document_id() && session.view.show_markup && session.prefs.markup.comments)
+        .filter(|_| session.balloons_shown() || session.view.comments_pane)
+        .and_then(|(_, id)| anchor(session, id));
+    span(app, hovered).or_else(|| span(app, selected(app)))
+        .map(|(doc, start, end)| layout.selection_rects(doc, &start, &end, session.page_hint))
+        .unwrap_or_default()
 }
 
 /// Says which text the newly selected comment is on: its outline is drawn on the page, away from the focus, so a
 /// screen reader would not hear of it otherwise.
 pub(crate) fn announce(app: &mut WordApp) {
-    let Some((doc, start, end)) = span(app) else { return };
+    let Some((doc, start, end)) = span(app, selected(app)) else { return };
     let text: String = doc.copy_range(&start, &end).plain_text().chars().filter(|c| *c != wordcraft_doc::para::OBJ).collect();
     let text = text.trim().to_owned();
     if !text.is_empty() {
@@ -169,6 +225,24 @@ mod tests {
     use serde_json::json;
     use wordcraft_doc::Document;
     use wordcraft_engine::{Selection, Session};
+
+    #[test]
+    fn adjacent_comment_tip_uses_the_range_under_the_pointer() {
+        let mut app = WordApp::new(Session::new(Document::from_text("AmberBlue")), Default::default());
+        for word in ["Amber", "Blue"] {
+            app.run("select.text", json!({"text": word})).unwrap();
+            app.run("review.newComment", json!({"text": word})).unwrap();
+        }
+        let layout = shown_layout(&mut app);
+        let para = app.session.doc.para_at(&Pos::body(0, 0)).unwrap();
+        let end = para.objects_with_offsets().find(|(_, o)| matches!(o, InlineObject::CommentEnd { .. })).unwrap().0;
+        let start = para.objects_with_offsets().find(|(i, o)| *i > end && matches!(o, InlineObject::CommentStart { .. })).unwrap().0;
+        let a = Pos::body(0, start);
+        let b = Pos::body(0, para.len());
+        let (page, rect) = layout.selection_rects(&app.session.doc, &a, &b, 0)[0];
+        let hit = tip(&app, &layout, page, rect.x + rect.w / 8.0, rect.y + rect.h / 2.0, &Pos::body(0, end));
+        assert!(hit.is_some_and(|text| text.contains("Blue")));
+    }
 
     /// #10108: a reply to a reply, which has no markers, is on the text of the comment at the top of its thread; a loop
     /// of parents with no markers on it outlines nothing, and ends.
