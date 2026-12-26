@@ -89,7 +89,7 @@ fn resolve_para(
         let sectioned = story == StoryRef::Body
             && path.0.len() == 1
             && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::has_next_para(s, story, path);
+            && (crate::cmd::has_next_para(s, story, path) || crate::cmd::can_remove_empty_para_before_table(s, story, path));
         if sectioned {
             s.doc.remove_section_break(path.last());
         }
@@ -398,6 +398,17 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
     }
 }
 
+/// Where a caret goes from an empty paragraph removed before a table, which now holds `path`: the
+/// end of the paragraph before. `None` when `path` still names a paragraph.
+fn caret_before_removed_para(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> Option<Pos> {
+    if path.last() == 0 || s.doc.para(story, path).is_some() {
+        return None;
+    }
+    let prev = path.with_last(path.last() - 1);
+    let off = s.doc.para(story, &prev)?.len();
+    Some(Pos { story, path: prev, off })
+}
+
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let resolution = if accept { Resolution::AcceptAll } else { Resolution::Reject };
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, resolution));
@@ -420,6 +431,16 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
                     if end.story == st && end.path == path {
                         *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
                         *offset = end.off;
+                    }
+                }
+            }
+            if prefix_len == Some(0)
+                && let Some(to) = caret_before_removed_para(s, st, &path)
+            {
+                for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
+                    if end.story == st && end.path == path {
+                        *offset = to.off;
+                        *end = to.clone();
                     }
                 }
             }
@@ -1139,6 +1160,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             resolve_cell(s, a.story, &path, accept)?;
         }
     }
+    let a = caret_before_removed_para(s, a.story, &a.path).unwrap_or(a);
     crate::cmd::moves::resolve(s, &moves, accept)?;
     resolve_styles_sel(s, whole_body, accept)?;
     s.sel = Selection::caret(a);

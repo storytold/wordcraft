@@ -305,12 +305,21 @@ pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Pa
     Ok(true)
 }
 
-/// Remove the paragraph at `path` when it is empty, carries no section break and another
-/// paragraph follows in the same container: the next paragraph keeps its own properties. Returns
-/// `false`, changing nothing, otherwise.
+/// Whether `path` sits immediately before a table and is already preceded by a paragraph, so
+/// removing an empty `path` will not leave two tables adjacent or empty the container.
+pub(crate) fn can_remove_empty_para_before_table(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> bool {
+    let idx = path.last();
+    let next_is_table = s.doc.block(story, &path.with_last(idx.saturating_add(1))).is_some_and(|b| b.as_table().is_some());
+    let prev_is_para = idx > 0 && s.doc.block(story, &path.with_last(idx - 1)).is_some_and(|b| b.as_para().is_some());
+    next_is_table && prev_is_para
+}
+
+/// Remove the empty paragraph at `path`, leaving no revision behind, when another
+/// paragraph follows in the same container (or when a surviving paragraph precedes a following
+/// table). Returns `false`, changing nothing, otherwise.
 pub fn remove_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
     let empty = s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none());
-    if !empty || !has_next_para(s, story, path) {
+    if !empty || (!has_next_para(s, story, path) && !can_remove_empty_para_before_table(s, story, path)) {
         return Ok(false);
     }
     s.doc.remove_block(story, path)?;

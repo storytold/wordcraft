@@ -324,6 +324,44 @@ fn resolving_a_selected_terminal_paragraph_puts_the_caret_before_it() {
 }
 
 #[test]
+fn reject_all_moves_a_caret_from_a_removed_empty_paragraph_before_a_table_to_the_end_of_the_previous_one() {
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let mut empty = Paragraph::default();
+    empty.mark.ins = Some(0);
+    let table = std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 100.0)));
+    doc.body = vec![para_block(Paragraph::with_text("Keep", Default::default())), para_block(empty), table];
+    let mut s = Session::new(doc);
+    s.sel = Selection::caret(Pos::body(1, 0));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(s.doc.body.iter().any(|b| matches!(**b, Block::Table(_))));
+    assert_eq!(s.doc.plain_text(StoryRef::Body).lines().next(), Some("Keep"));
+    assert_eq!(s.sel, Selection::caret(Pos::body(0, "Keep".len())));
+}
+
+#[test]
+fn resolving_one_removed_empty_paragraph_before_a_table_puts_the_caret_at_the_end_of_the_previous_one() {
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    for (kind, cmd) in [(RevisionKind::Insert, "review.reject"), (RevisionKind::Delete, "review.accept")] {
+        let mut doc = Document::from_text("");
+        let mut empty = Paragraph::default();
+        match kind {
+            RevisionKind::Insert => empty.mark.ins = Some(0),
+            _ => empty.mark.del = Some(0),
+        }
+        doc.revisions.push(wordcraft_doc::Revision::new(kind, "Alice", ""));
+        let table = std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 100.0)));
+        doc.body = vec![para_block(Paragraph::with_text("Keep", Default::default())), para_block(empty), table];
+        let mut s = Session::new(doc);
+        s.sel = Selection::caret(Pos::body(1, 0));
+        s.run(cmd, &json!({})).unwrap();
+        assert!(matches!(*s.doc.body[1], Block::Table(_)), "{cmd} kept the empty paragraph");
+        assert_eq!(s.sel, Selection::caret(Pos::body(0, "Keep".len())), "{cmd}");
+    }
+}
+
+#[test]
 fn reject_all_keeps_an_empty_inserted_paragraph_between_tables() {
     // An empty paragraph between two tables is not the container's last block: removing it
     // would make the tables adjacent, and they would join into one on reopen. Reject All only
@@ -483,6 +521,83 @@ fn compare_options_ignore_case_and_white_space() {
     let _ = std::fs::remove_file(&path);
     assert_eq!(r["changes"], 1);
     assert!(s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format));
+}
+
+/// Saves `rev` as a temporary docx and compares the session's document with it.
+fn compare_with_docx(s: &mut Session, rev: &Document, tag: &str) {
+    let path = std::env::temp_dir().join(format!("wc-compare-{tag}-{}.docx", std::process::id()));
+    crate::io::save_path(&path, rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn mark_inserted_block_drops_deleted_runs_and_their_objects_in_one_pass() {
+    use wordcraft_doc::{CharProps, InlineObject, Paragraph};
+    let field = |r: &str| InlineObject::Field { instr: "X".into(), result: r.into(), locked: false, dirty: false, code: false, form: String::new() };
+    let plain = CharProps::default();
+    let deleted = CharProps { del: Some(3), ..Default::default() };
+    let mut p = Paragraph::new();
+    p.insert_text(0, "keep1 ", &plain).unwrap();
+    p.insert_object(p.len(), field("K1"), &plain).unwrap();
+    p.insert_text(p.len(), "gone1", &deleted).unwrap();
+    p.insert_object(p.len(), field("G"), &deleted).unwrap();
+    p.insert_text(p.len(), " keep2", &plain).unwrap();
+    p.insert_object(p.len(), field("K2"), &plain).unwrap();
+    p.insert_text(p.len(), "gone2", &deleted).unwrap();
+    let Block::Para(out) = mark_inserted_block(&Block::Para(p), 9, None) else { panic!("paragraph expected") };
+    assert_eq!(out.plain_text(), "keep1 K1 keep2K2");
+    assert_eq!(out.objects.len(), 2);
+    assert_eq!(out.text.matches(wordcraft_doc::para::OBJ).count(), 2);
+    assert!(out.run_ranges().all(|(_, c)| c.ins == Some(9) && c.del.is_none()));
+    assert_eq!(out.runs.iter().map(|r| r.len).sum::<usize>(), out.text.len());
+}
+
+#[test]
+fn compare_same_token_across_runs_records_formatting_only_where_runs_differ() {
+    // "abcd" is one token spanning two runs on both sides. The revised formatting equals the
+    // original's run for run, so no formatting change is recorded (the first run's props used to
+    // be compared with every slice).
+    let mut original = Document::from_text("abcd efgh");
+    original.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| c.bold = Some(true)).unwrap();
+    let mut rev = Document::from_text("abcd xyz");
+    rev.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| c.bold = Some(true)).unwrap();
+    let mut s = Session::new(original);
+    compare_with_docx(&mut s, &rev, "same-runs");
+    assert!(!s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format), "{:?}", s.doc.revisions);
+    // A real difference in the second run is still recorded.
+    let mut original = Document::from_text("abcd efgh");
+    original.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| c.bold = Some(true)).unwrap();
+    let mut rev = Document::from_text("abcd xyz");
+    rev.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| c.bold = Some(true)).unwrap();
+    rev.format_range(&Pos::body(0, 2), &Pos::body(0, 4), &|c| c.italic = Some(true)).unwrap();
+    let mut s = Session::new(original);
+    compare_with_docx(&mut s, &rev, "diff-runs");
+    assert!(s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format));
+}
+
+#[test]
+fn compare_token_with_an_object_expanded_to_text_is_not_sliced_by_run_lengths() {
+    use wordcraft_doc::{CharProps, InlineObject};
+    let mut rev = Document::from_text("");
+    {
+        let p = rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let plain = CharProps::default();
+        let bold = CharProps { bold: Some(true), ..Default::default() };
+        p.insert_text(0, "Total: ", &plain).unwrap();
+        let field = InlineObject::Field { instr: "X".into(), result: "12345".into(), locked: false, dirty: false, code: false, form: String::new() };
+        p.insert_object(p.len(), field, &bold).unwrap();
+        p.insert_text(p.len(), " fin", &plain).unwrap();
+    }
+    let mut s = Session::new(Document::from_text("Total: 12345 end"));
+    compare_with_docx(&mut s, &rev, "object-token");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Total: 12345 fin");
+    // Inserting the same paragraph whole keeps its text too.
+    let mut s = Session::new(Document::from_text("x"));
+    compare_with_docx(&mut s, &rev, "object-token-ins");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Total: 12345 fin");
 }
 
 #[test]
@@ -4662,6 +4777,176 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, _)| *t == "四" && ins.is_some()), "四 must be marked as inserted");
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
+}
+
+/// #5861: Verifies that lcs_len_bounded charges prefix, suffix, and core DP cells to budget.
+#[test]
+fn lcs_len_charges_prefix_and_suffix_budget() {
+    let mut dp_buf = Vec::new();
+    let a = vec![1, 2, 3, 4, 5];
+    let mut small_budget = 3u64;
+    assert_eq!(super::lcs_len_bounded(&a, &a, &mut dp_buf, &mut small_budget), None);
+    assert_eq!(small_budget, 0);
+
+    let mut budget = 100u64;
+    let a2 = vec![1, 2, 3, 9, 8, 7];
+    let b2 = vec![1, 2, 3, 0, 8, 7];
+    assert_eq!(super::lcs_len_bounded(&a2, &b2, &mut dp_buf, &mut budget), Some(5));
+    assert_eq!(budget, 92);
+}
+
+/// #5861: Verifies head, interior, and tail sampling for word and character tokens on long inputs.
+#[test]
+fn sample_words_and_chars_interior_sampling() {
+    assert_eq!(super::sample_words("one two three four five", 5), vec!["one", "two", "three", "four", "five"]);
+    assert_eq!(super::sample_words("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10", 6), vec!["w1", "w2", "w5", "w6", "w9", "w10"]);
+    assert_eq!(super::sample_chars("abcdefghij", 6), vec!['a', 'b', 'e', 'f', 'i', 'j']);
+
+    let head = "boilerplate_head ".repeat(300);
+    let tail = "boilerplate_tail ".repeat(300);
+    let para_a = format!("{head} middle_a_unique {tail}");
+    let para_b = format!("{head} middle_b_unique {tail}");
+    let sample_a = super::sample_words(&para_a, super::MAX_SIM_WORDS);
+    let sample_b = super::sample_words(&para_b, super::MAX_SIM_WORDS);
+    assert_ne!(sample_a, sample_b, "samples must differ when interior differs");
+}
+
+/// #5861: Verifies para_similarity scoring on long prefixes, single-token headings, and differing paragraphs.
+#[test]
+fn para_similarity_scores_bounded_samples_and_single_tokens() {
+    use super::compare::{para_similarity, precompute_blocks};
+
+    let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false, ..Default::default() };
+    let mut dp_buf = Vec::new();
+    let mut budget = 100_000u64;
+
+    let common_prefix = "word ".repeat(500);
+    let orig = format!("{common_prefix}unique_original_ending");
+    let rev = format!("{common_prefix}unique_revised_ending");
+    let blocks = [
+        Arc::new(Block::Para(Paragraph::with_text(&orig, CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text(&rev, CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("Introduction", CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("Introductions", CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("first", CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("fifth", CharProps::default()))),
+    ];
+    let keys: Vec<_> = blocks.iter().map(|b| Some(opts.key(&b.as_para().unwrap().text))).collect();
+    let pre = precompute_blocks(&blocks, &keys);
+
+    let long_sim = para_similarity(&pre[0], &pre[1], &opts, &mut dp_buf, &mut budget).unwrap();
+    assert!((400..1000).contains(&long_sim), "long_sim={long_sim}");
+    let heading_sim = para_similarity(&pre[2], &pre[3], &opts, &mut dp_buf, &mut budget).unwrap();
+    assert!(heading_sim >= 700, "heading_sim={heading_sim}");
+    assert_eq!(para_similarity(&pre[4], &pre[5], &opts, &mut dp_buf, &mut budget).unwrap(), 0);
+}
+
+/// #5861: Verifies oversize run fallback in align_block_run.
+#[test]
+fn align_block_run_oversize_fallback() {
+    let dummy_para = Arc::new(Block::Para(Paragraph::with_text("Dummy paragraph text.", CharProps::default())));
+    let dummy_table = Arc::new(Block::Table(wordcraft_doc::Table::new(1, 1, 100.0)));
+    let mut old_blocks = vec![dummy_para.clone(); 1001];
+    old_blocks[5] = dummy_table;
+    let new_blocks = vec![dummy_para; 1000];
+    let opts = CompareOptions::default();
+    let mut budget = 50_000_000u64;
+
+    let pairs = super::align_block_run(&old_blocks, &new_blocks, &opts, false, &mut budget);
+    assert_eq!(pairs.len(), 1002);
+    assert_eq!(pairs[0], super::RunPair::Diff(0, 0));
+    assert_eq!(pairs[5], super::RunPair::Del(5));
+    assert_eq!(pairs[6], super::RunPair::Ins(5));
+    assert_eq!(pairs[1001], super::RunPair::Del(1000));
+    assert_eq!(budget, 50_000_000);
+}
+
+/// #5861: Verifies below-cap budget exhaustion falls back to positional pairing.
+#[test]
+fn align_block_run_budget_exhaustion_fallback() {
+    let p1 = Arc::new(Block::Para(Paragraph::with_text("alpha beta gamma delta epsilon", CharProps::default())));
+    let p2 = Arc::new(Block::Para(Paragraph::with_text("alpha beta gamma delta zeta", CharProps::default())));
+    let q1 = Arc::new(Block::Para(Paragraph::with_text("alpha beta gamma delta eta", CharProps::default())));
+    let q2 = Arc::new(Block::Para(Paragraph::with_text("alpha beta gamma delta theta", CharProps::default())));
+    let old_blocks = vec![p1, p2];
+    let new_blocks = vec![q1, q2];
+    let opts = CompareOptions::default();
+    let mut budget = 10u64;
+
+    let pairs = super::align_block_run(&old_blocks, &new_blocks, &opts, false, &mut budget);
+    assert_eq!(pairs, vec![super::RunPair::Diff(0, 0), super::RunPair::Diff(1, 1)]);
+    assert!(budget < 10);
+}
+
+/// #5861: Equal-count unrelated paragraphs pair positionally.
+#[test]
+fn compare_equal_count_unrelated_paragraphs_pairs_positionally() {
+    let original = "Alpha bravo charlie.\nDelta echo foxtrot.";
+    let revised = "Golf hotel india.\nJuliet kilo lima.";
+    let mut s = Session::new(Document::from_text(original));
+    s.run("review.compare", &json!({"text": revised})).unwrap();
+    assert_eq!(s.doc.body.len(), 2);
+    let mut s_accept = Session::new(s.doc.clone());
+    s_accept.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s_accept.doc.plain_text(StoryRef::Body), revised);
+    let mut s_reject = Session::new(s.doc.clone());
+    s_reject.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_reject.doc.plain_text(StoryRef::Body), original);
+}
+
+/// #5861: Single-token headings pair across insertions via character similarity.
+#[test]
+fn compare_single_token_headings_paired_across_insertion() {
+    let original = "Introduction\nKeep anchor.";
+    let revised = "Preamble note.\nIntroductions\nKeep anchor.";
+    let mut s = Session::new(Document::from_text(original));
+    s.run("review.compare", &json!({"text": revised})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    let p_heading = s.doc.body[1].as_para().unwrap();
+    assert!(p_heading.run_ranges().any(|(r, c)| c.del.is_some() && p_heading.text[r].contains("Introduction")));
+    assert!(p_heading.run_ranges().any(|(r, c)| c.ins.is_some() && p_heading.text[r].contains("Introductions")));
+}
+
+/// #5861: Long paragraphs sharing a prefix pair cleanly across an unrelated leading insertion.
+#[test]
+fn compare_long_paragraphs_sharing_prefix_diff_cleanly() {
+    let common_prefix = "word ".repeat(500);
+    let original = format!("{common_prefix}unique_original_ending");
+    let revised = format!("Unrelated leading paragraph.\n{common_prefix}unique_revised_ending");
+    let mut s = Session::new(Document::from_text(&original));
+    s.run("review.compare", &json!({"text": revised})).unwrap();
+    assert_eq!(s.doc.body.len(), 2);
+    let p_ins = s.doc.body[0].as_para().unwrap();
+    assert!(p_ins.text.contains("Unrelated leading paragraph."));
+    assert!(p_ins.run_ranges().all(|(_, c)| c.ins.is_some()));
+    let p = s.doc.body[1].as_para().unwrap();
+    assert!(p.run_ranges().any(|(r, c)| c.del.is_some() && p.text[r].contains("unique_original_ending")));
+    assert!(p.run_ranges().any(|(r, c)| c.ins.is_some() && p.text[r].contains("unique_revised_ending")));
+}
+
+#[test]
+fn compare_inserted_para_omits_revised_tracked_deletions_on_accept_all() {
+    let orig = Document::from_text("Keep anchor.");
+    let mut ins_p = Paragraph::with_text("ship obsolete", CharProps::default());
+    ins_p.format(4, 13, &|c| c.del = Some(0)).unwrap();
+    let mut rev = Document::new();
+    rev.revisions.push(wordcraft_doc::Revision {
+        author: "Alice".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        kind: RevisionKind::Delete,
+        move_name: None,
+        date_utc: None,
+    });
+    rev.body = vec![para_block(ins_p), para_block(Paragraph::with_text("Keep anchor.", CharProps::default()))];
+
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-ins-del-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body[0].as_para().unwrap().plain_text(), "ship");
 }
 
 /// #5861: Verifies that WordBuilder borrows source text and CharProps references without cloning.
