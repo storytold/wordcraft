@@ -237,7 +237,8 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
         // A symbol's own font is the symbol's, not the style's.
         // A character style samples a selection at its first character, as Update to Match does:
         // at a run boundary the focus's run lies to the left, outside a backward selection.
-        let (start, _) = s.sel.ordered();
+        // A column block samples the start of its first piece, which is what the style is applied to.
+        let start = crate::cmd::format::column_rows(s).and_then(|rows| rows.into_iter().next()).map_or_else(|| s.sel.ordered().0, |(a, _)| a);
         let direct = if kind == StyleKind::Paragraph || s.sel.is_collapsed() {
             para.props_at(s.sel.focus.off)
         } else {

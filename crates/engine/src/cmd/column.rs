@@ -142,9 +142,10 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     }
     // The proofing language goes on the block's pieces and leaves the block as it is, like character
     // formatting. A block without text takes it at its corner, like any other edit.
-    // A character style made from the selection formats each piece the same way.
+    // A character style made from the selection formats each piece the same way; a block without
+    // text falls back to its corner like any other edit.
     let marks_block = (id == "review.language" && super::format::column_rows(s).is_some())
-        || (id == "styles.create" && v.get("kind").and_then(Value::as_str) == Some("character"));
+        || (id == "styles.create" && v.get("kind").and_then(Value::as_str) == Some("character") && super::format::column_rows(s).is_some());
     if matches!(id, "caret.set" | "select.collapse") || (mutates && !marks_block && !id.starts_with("format.") && !id.starts_with("para.")) {
         s.column_mode = false;
     }

@@ -1606,6 +1606,37 @@ fn create_character_style_formats_each_piece_of_a_column_selection() {
 }
 
 #[test]
+fn create_character_style_samples_the_first_piece_of_a_column_selection() {
+    let mut s = column_doc();
+    select(&mut s, (0, 4), (0, 5));
+    run(&mut s, "format.italic", json!({}));
+    let a = serde_json::to_value(Pos::body(0, 4)).unwrap();
+    let f = serde_json::to_value(Pos::body(2, 2)).unwrap();
+    let r = run(&mut s, "select.column", json!({"anchor": a, "focus": f}));
+    assert_eq!(r["rows"], json!(["cd", "cd", "cd"]));
+    let id = run(&mut s, "styles.create", json!({"name": "Accent", "kind": "character"}))["id"].as_str().unwrap().to_string();
+    // The unselected `e` at the corner is not what the style is made from.
+    assert_eq!(s.doc.styles.get(&id).unwrap().chr.italic, None);
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char(4).style, None);
+}
+
+#[test]
+fn create_character_style_from_an_empty_column_block_leaves_other_lines_alone() {
+    let mut s = column_doc();
+    let a = serde_json::to_value(Pos::body(0, 2)).unwrap();
+    let f = serde_json::to_value(Pos::body(2, 2)).unwrap();
+    run(&mut s, "select.column", json!({"anchor": a, "focus": f}));
+    run(&mut s, "styles.create", json!({"name": "Accent", "kind": "character"}));
+    assert_eq!(text(&s), "abcdef\nabcdef\nabcdef");
+    for row in 1..3 {
+        let p = s.doc.para_at(&Pos::body(row, 0)).unwrap();
+        for off in 1..=6 {
+            assert_eq!(p.props_of_char(off).style, None, "row {row} off {off}");
+        }
+    }
+}
+
+#[test]
 fn find_replace() {
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "cat dog cat\nCat bird"}));
