@@ -15,10 +15,10 @@ use serde_json::{Value, json};
 
 /// An exclusively created folder holding `in` (the read root, with `a.txt`), `out` (the write
 /// root) and `outside` (with `secret.txt`). Removed on drop, even when an assertion fails.
-struct Folders(PathBuf);
+pub(crate) struct Folders(pub(crate) PathBuf);
 
 impl Folders {
-    fn new(tag: &str) -> Self {
+    pub(crate) fn new(tag: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let base = loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);

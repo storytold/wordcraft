@@ -344,10 +344,10 @@ impl WordApp {
         let pending = self.file_dialog.take()?;
         self.forget_file_pick(pending.pick);
         self.ui.backstage = false;
-        let folder = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok());
+        let folder = folder.filter(|path| wordcraft_engine::file_access::may_read(path));
         Some(wordcraft_engine::file_access::confine(pending.roots.as_ref(), || {
             let mut request = with_open_filters(PickRequest::open("object"), "document").fallback(true);
-            if let Some(folder) = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok()) {
+            if let Some(folder) = folder.filter(|path| wordcraft_engine::file_access::may_read(path)) {
                 request = request.directory(folder);
             }
             if let Asked::Done(Err(err)) = self.ask_file(request, pending.after) {
@@ -698,7 +698,7 @@ impl WordApp {
     fn in_document_folder(&self, req: PickRequest) -> PickRequest {
         let opened = self.session.path.as_deref().and_then(|path| std::path::absolute(path).ok());
         match opened.as_deref().and_then(std::path::Path::parent) {
-            Some(dir) if wordcraft_engine::file_access::check_read(&dir.to_string_lossy()).is_ok() => req.directory(dir),
+            Some(dir) if wordcraft_engine::file_access::may_read(&dir.to_string_lossy()) => req.directory(dir),
             _ => req,
         }
     }

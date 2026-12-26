@@ -1434,7 +1434,7 @@ impl WordApp {
             _ => (PickRequest::open("document"), file_dialogs::AfterPick::OpenDocument { document }),
         };
         let request = request.fallback(true);
-        let inside_roots = |dir: &std::path::PathBuf| wordcraft_engine::file_access::check_read(&dir.to_string_lossy()).is_ok();
+        let inside_roots = |dir: &std::path::PathBuf| wordcraft_engine::file_access::may_read(&dir.to_string_lossy());
         let request = match folder.map(std::path::PathBuf::from).filter(inside_roots) {
             Some(dir) => request.directory(dir),
             None => request,
