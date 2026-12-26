@@ -271,6 +271,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let mut items = Vec::new();
     // Pictures behind the text go first; `behind` counts them.
     let mut behind = 0;
+    // Where each block's items start: behind the text, and after those.
+    let mut starts: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
     // Wrap areas of the box's floating objects.
     let mut excl: Vec<WrapArea> = Vec::new();
     // Areas of the box's floating tables, which other floating tables may have to avoid.
@@ -313,7 +315,12 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
     let mut joint: Option<Joint> = None;
     let outer_joined = ctx.joined;
+    // A linked text box's line start moved onto a copy taken up by the line before, to put back
+    // once the copy is laid out (`textbox::Chains::follow`).
+    let mut followed = None;
     for (i, b) in blocks.iter().enumerate() {
+        ctx.chains.put_back(followed.take());
+        starts.push((behind, items.len().saturating_sub(behind)));
         last_top = y;
         mark_top = None;
         let mut path = prefix.to_vec();
@@ -323,6 +330,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 // A paragraph after one whose mark is hidden goes on from that one's last line
                 // (Word, #3986; see `Joint`); one that shows nothing passes the place on.
                 let (mark_hidden, shows_nothing, taken) = Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame);
+                // A linked text box going on with the paragraph starts its line in the copy (#4400).
+                followed = ctx.chains.follow(p, taken.as_ref().map(|t| &t.para));
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
@@ -517,11 +526,23 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
             }
         }
     }
+    ctx.chains.put_back(followed);
     y = y.max(legacy_header_reach(y, &legacy_reach));
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+    BoxLayout {
+        items,
+        starts,
+        behind,
+        height: y.max(0.0),
+        reach_above,
+        floats_bottom,
+        last_top: last_top.max(0.0),
+        mark_top,
+        table_areas,
+        page_table_wraps,
+    }
 }
 
 /// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
@@ -620,6 +641,11 @@ pub(crate) fn frame_float(fr: &wordcraft_doc::props::TextFrame) -> Float {
 /// height without it).
 pub(crate) struct BoxLayout {
     pub(crate) items: Vec<Placed>,
+    /// Where each block's items start in `items`: among those behind the text, which come first,
+    /// and among the rest ([`BoxLayout::owners`]).
+    starts: Vec<(usize, usize)>,
+    /// How many of `items` are behind the text.
+    behind: usize,
     pub(crate) table_areas: Vec<Rect>,
     pub(crate) page_table_wraps: Vec<WrapArea>,
     pub(crate) height: f32,
@@ -631,6 +657,22 @@ pub(crate) struct BoxLayout {
     /// Where the last paragraph's last line starts when that line holds only the paragraph mark,
     /// after a closing line break (`text<w:br/>¶`).
     pub(crate) mark_top: Option<f32>,
+}
+
+impl BoxLayout {
+    /// The block each of `items` is of: all that is laid out for it, its objects and the text of
+    /// text boxes in it too (whose own paragraphs are counted in their own story).
+    pub(crate) fn owners(&self) -> Vec<u32> {
+        (0..self.items.len())
+            .map(|i| {
+                let after = match i.checked_sub(self.behind) {
+                    None => self.starts.partition_point(|(b, _)| *b <= i),
+                    Some(k) => self.starts.partition_point(|(_, f)| *f <= k),
+                };
+                after.saturating_sub(1) as u32
+            })
+            .collect()
+    }
 }
 
 /// How a floating table placed by an offset stands from it.
@@ -728,13 +770,87 @@ pub(crate) const BOX_INSET_X: f32 = 7.2;
 #[cfg(test)]
 pub(crate) const BOX_INSET_Y: f32 = 3.6;
 
+/// Which lines of a box's text stay in it, looked at in order ([`fit_box`]; where a linked box
+/// stops, `textbox::fit_flow`): those that fit, and the box's first row whatever its height.
+pub(crate) struct LineFit {
+    limit: f32,
+    /// The top of the topmost line. Lines on its row stay even when they don't fit (a taller
+    /// cell's beside it, say): even a tiny box shows the start of its text, the whole of its first
+    /// row, as in Word (measured: a box a line too short for a row's 28 pt cell shows that cell's
+    /// first line and the 10 pt one beside it).
+    first_row: Option<f32>,
+    /// Whether the last run of lines looked at was kept whole.
+    row_kept: bool,
+    /// The stories of text boxes in this one: their lines are none of its rows.
+    inner: Vec<u32>,
+}
+
+impl LineFit {
+    /// For `items` in a box `height` tall. The first row is that of the topmost line, wherever it
+    /// comes among them: a table's cells come one after another, so a short cell aligned to its
+    /// bottom can come before the lines of a taller one that start above it.
+    pub(crate) fn new(height: f32, items: &[Placed]) -> Self {
+        let mut inner: Vec<u32> = Vec::new();
+        for it in items {
+            if let Placed::Object { text_box, group_boxes, .. } = it {
+                inner.extend(text_box.iter().copied().chain(group_boxes.iter().map(|(_, id)| *id)));
+            }
+        }
+        inner.sort_unstable();
+        inner.dedup();
+        let first_row = items
+            .iter()
+            .filter(|it| it.turned_bounds().is_none())
+            .filter_map(|it| match it {
+                Placed::Lines { story, para, l0, l1, y, .. } if l1 > l0 && para.lines.get(*l0).is_some() && !holds(&inner, *story) => Some(*y),
+                _ => None,
+            })
+            .reduce(f32::min);
+        LineFit { limit: height + 0.5, first_row, row_kept: false, inner }
+    }
+
+    /// The top of the box's first row.
+    pub(crate) fn first_row(&self) -> Option<f32> {
+        self.first_row
+    }
+
+    /// Where lines `l0..l1` of `para`, of `story`, placed at `y`, stop staying: the first that doesn't (`l1`
+    /// when all do). A paragraph's first line on the row it shares with the paragraph before,
+    /// whose mark is hidden (#3986), stays with that row when its line stays: it is one line.
+    pub(crate) fn fit(&mut self, story: StoryRef, para: &ParaLayout, (l0, l1): (usize, usize), y: f32) -> usize {
+        let Some(first) = para.lines.get(l0) else { return l0 };
+        let mut end = l0;
+        for k in l0..l1 {
+            let Some(l) = para.lines.get(k) else { break };
+            let ly = y + (l.top - first.top);
+            let first_row = self.first_row.is_none_or(|t| ly <= t + 0.5);
+            let shared = k == 0 && self.row_kept && para.shares_line();
+            if ly + l.height > self.limit && !first_row && !shared {
+                break;
+            }
+            self.first_row.get_or_insert(ly);
+            end = k + 1;
+        }
+        if !holds(&self.inner, story) {
+            self.row_kept = end == l1 && end > l0;
+        }
+        end
+    }
+}
+
+/// Whether `story` is one of the parts `inner` (sorted).
+fn holds(inner: &[u32], story: StoryRef) -> bool {
+    matches!(story, StoryRef::Part(id) if inner.binary_search(&id).is_ok())
+}
+
 /// Keep what fits in a box `height` tall (items relative to its top): lines that don't fit are
 /// dropped (whole lines; a line that only partly fits too) and so is anything starting below.
-/// The first line always stays, so even a tiny box shows the start of its text.
+/// The first row of lines always stays, so even a tiny box shows the start of its text
+/// ([`LineFit`]).
 pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
     let limit = height + 0.5;
     let mut out = Vec::with_capacity(items.len());
-    let mut kept_line = false;
+    let mut fit = LineFit::new(height, &items);
     for it in items {
         if let Some(r) = it.turned_bounds() {
             // Turned text (in a table cell) stays whole.
@@ -745,16 +861,7 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
         }
         match it {
             Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
-                let Some(first) = para.lines.get(l0) else { continue };
-                let mut end = l0;
-                for k in l0..l1 {
-                    let Some(l) = para.lines.get(k) else { break };
-                    if y + (l.top - first.top) + l.height > limit && kept_line {
-                        break;
-                    }
-                    end = k + 1;
-                    kept_line = true;
-                }
+                let end = fit.fit(story, &para, (l0, l1), y);
                 if end > l0 {
                     out.push(Placed::Lines { story, path, para, l0, l1: end, x, y, turn });
                 }
@@ -908,7 +1015,13 @@ impl Joint {
         let chr = table.map(|t| &t.chr);
         let mark_hidden = ctx.mark_hidden(p, chr);
         let shows_nothing = mark_hidden && ctx.text_hidden(p, chr);
-        let came = joint.take().filter(|j| j.next == i);
+        let mut came = joint.take().filter(|j| j.next == i);
+        // A linked text box starting with this paragraph: the box before showed the line it (or,
+        // when it shows nothing, the one after it) would share, so that one starts on a line of
+        // its own below it, as when its first word doesn't fit there.
+        if let Some(j) = came.as_mut().filter(|_| ctx.chains.break_in(p) == Some(0)) {
+            j.end = j.end.max(j.left + width);
+        }
         *joint = came.filter(|_| shows_nothing).map(|j| Joint { next: i + 1, ..j });
         let taken = came.filter(|_| !shows_nothing).and_then(|j| j.take_up(ctx, p, (width, frames), table, cell_frame));
         (mark_hidden, shows_nothing, taken)

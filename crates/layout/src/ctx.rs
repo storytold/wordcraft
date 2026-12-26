@@ -131,6 +131,7 @@ struct ParaEnvInput<'a> {
     typing_word: Option<(usize, usize)>,
     fitted: &'a [(usize, f32)],
     joined: bool,
+    break_at: Option<usize>,
 }
 
 /// The flow's wrap context for a paragraph's layout, as its cache key needs it: the areas text
@@ -292,6 +293,7 @@ impl Ctx<'_> {
             fit_objects: false,
             fitted: &[],
             joined: false,
+            break_at: None,
         };
         let pl = Arc::new(para::layout_para(&p, &env));
         self.numbers.insert(n, pl.clone());
@@ -349,7 +351,9 @@ impl Ctx<'_> {
         label: Option<(String, Level)>,
     ) -> Arc<ParaLayout> {
         let fitted = self.fitted_boxes(p);
-        let (key, eq_number) = self.para_key(p, width, table, WrapAreas { exclusions, space_before }, label.as_ref(), &fitted);
+        // Where a linked text box goes on with `p` (see `textbox::flow`).
+        let break_at = self.chains.break_in(p).filter(|&byte| byte > 0);
+        let (key, eq_number) = self.para_key(p, (width, break_at), table, WrapAreas { exclusions, space_before }, label.as_ref(), &fitted);
         self.cache.used.insert(key.clone());
         if let Some(pl) = self.cache.paras.get(&key) {
             self.cache.hits += 1;
@@ -369,6 +373,7 @@ impl Ctx<'_> {
                 typing_word: typing,
                 fitted: &fitted,
                 joined: self.shares_line(p),
+                break_at,
             }),
         ));
         self.cache.paras.insert(key, pl.clone());
@@ -389,7 +394,7 @@ impl Ctx<'_> {
             return None;
         }
         let kept = (self.eq_count, self.uses_totals);
-        let (key, eq_number) = self.para_key(p, width, None, WrapAreas { exclusions: &[], space_before: 0.0 }, label.as_ref(), &[]);
+        let (key, eq_number) = self.para_key(p, (width, None), None, WrapAreas { exclusions: &[], space_before: 0.0 }, label.as_ref(), &[]);
         (self.eq_count, self.uses_totals) = kept;
         if key.typing.is_some() {
             return None;
@@ -412,6 +417,7 @@ impl Ctx<'_> {
                 typing_word: None,
                 fitted: &[],
                 joined: self.shares_line(p),
+                break_at: None,
             }),
         ));
         self.cache.paras.insert(key, pl.clone());
@@ -430,7 +436,7 @@ impl Ctx<'_> {
         measure: impl FnOnce(&ParaLayout) -> (f32, f32),
     ) -> (f32, f32) {
         let fitted = self.fitted_boxes(p);
-        let (key, eq_number) = self.para_key(p, width, table, WrapAreas { exclusions: &[], space_before: 0.0 }, label.as_ref(), &fitted);
+        let (key, eq_number) = self.para_key(p, (width, None), table, WrapAreas { exclusions: &[], space_before: 0.0 }, label.as_ref(), &fitted);
         self.cache.used.insert(key.clone());
         if let Some(m) = self.cache.measures.get(&key) {
             self.cache.hits += 1;
@@ -450,6 +456,7 @@ impl Ctx<'_> {
                 typing_word: typing,
                 fitted: &fitted,
                 joined: self.shares_line(p),
+                break_at: None,
             }),
         ));
         self.cache.measures.insert(key, m);
@@ -492,12 +499,12 @@ impl Ctx<'_> {
         }
     }
 
-    /// The cache key of `p` laid out with these inputs, and its first automatic equation number
-    /// (advancing the count past its equations).
+    /// The cache key of `p` laid out with these inputs (its width, and the byte a line must start
+    /// at), and its first automatic equation number (advancing the count past its equations).
     fn para_key(
         &mut self,
         p: &Paragraph,
-        width: f32,
+        (width, break_at): (f32, Option<usize>),
         table: Option<&para::CellText>,
         wrap: WrapAreas<'_>,
         label: Option<&(String, Level)>,
@@ -539,6 +546,7 @@ impl Ctx<'_> {
             sref: if self.fields.styleref.is_some() && styleref::has_styleref(p) { self.fields.styleref_key(p) } else { 0 },
             typing: self.opts.typing_word.filter(|t| t.rev == p.rev).map(|t| (t.start, t.end)),
             joined: self.joined.filter(|j| j.rev == p.rev).map(Joining::key),
+            break_at,
         };
         (key, eq_number)
     }
@@ -559,7 +567,7 @@ impl Ctx<'_> {
     }
 
     fn para_env<'b>(&'b self, input: ParaEnvInput<'b>) -> para::ParaEnv<'b> {
-        let ParaEnvInput { width, label, table, exclusions, space_before, eq_number, typing_word, fitted, joined } = input;
+        let ParaEnvInput { width, label, table, exclusions, space_before, eq_number, typing_word, fitted, joined, break_at } = input;
         para::ParaEnv {
             doc: self.doc,
             width,
@@ -580,6 +588,7 @@ impl Ctx<'_> {
             fit_objects: self.fit_inline_objects(),
             fitted,
             joined,
+            break_at,
         }
     }
 

@@ -86,6 +86,8 @@ struct Breaker<'e> {
     tabs_behind_floats: bool,
     /// Where tabs that ran behind a float left the text: the next span's line starts there.
     carry: Option<f32>,
+    /// The cluster a line must start at ([`ParaEnv::break_at`]).
+    break_at: Option<usize>,
 }
 
 /// One line being broken: where it is, and what has been put on it.
@@ -283,6 +285,8 @@ impl<'e> Breaker<'e> {
             wrapped_tab: None,
             tabs_behind_floats: settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT,
             carry: None,
+            // The first cluster at or after the byte; one at the paragraph's start breaks nothing.
+            break_at: env.break_at.map(|b| pl.clusters.partition_point(|c| c.start < b)).filter(|&k| k > 0),
         }
     }
 
@@ -1069,6 +1073,19 @@ impl Scan {
 
     /// Put the cluster at `j` on the line. True when the line ends here.
     fn step(&mut self, bk: &mut Breaker, pl: &mut ParaLayout) -> bool {
+        // A line must start here ([`ParaEnv::break_at`]): the one before ends, as if it wrapped,
+        // and so does its row. The line from here starts a row of its own, as the next box's text
+        // starts at its top. Were it to go on beside a floating object, on the row of the line
+        // before, the next box (which shows the rows from the one its first line is on) would
+        // show that line again.
+        if bk.break_at == Some(self.j) && self.j > self.c0 {
+            bk.row_rest.clear();
+            // A tab that ran behind a floating object (before Word 2013 mode) leaves no place
+            // for the text to go on from: that is on the row's far side, and the row ends here.
+            self.behind_float = None;
+            self.end = LineEnd::Wrap;
+            return true;
+        }
         let Some(c) = pl.clusters.get(self.j).cloned() else { return true };
         match c.kind {
             ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak => {

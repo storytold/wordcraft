@@ -108,6 +108,7 @@ fn test_env<'a>(doc: &'a Document, fields: &'a FieldCtx) -> ParaEnv<'a> {
         fit_objects: false,
         fitted: &[],
         joined: false,
+        break_at: None,
     }
 }
 

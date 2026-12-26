@@ -1848,6 +1848,7 @@ fn para_ahead_or_lay(ctx: &mut Ctx, p: &Paragraph, width: f32, label: Option<(St
                 fit_objects: false,
                 fitted: &[],
                 joined: false,
+                break_at: None,
             };
             Arc::new(para::layout_para(p, &env))
         }
