@@ -359,8 +359,9 @@ impl Numbering {
 
     /// Define `level` of list `num` when the list leaves it out, so an item moved there keeps a label
     /// and steps in from the level above. It carries on the nearest defined level above: bullets
-    /// under a bullet, numbers under a number. Other lists sharing the definition stay as they are:
-    /// this list then gets the level as its own. `false` when there was nothing to define.
+    /// under a bullet, numbers under a number. Other lists sharing the definition keep their levels
+    /// as they are: this list then gets the level as its own. Their numbers can still change, as
+    /// lists sharing a definition share its counters. `false` when there was nothing to define.
     pub fn define_missing_level(&mut self, num: u32, level: u8) -> bool {
         if !self.lacks_level(num, level) {
             return false;
