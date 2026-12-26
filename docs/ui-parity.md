@@ -20,6 +20,8 @@ Recovery discovery no longer interrupts an explicitly created or opened document
 
 > **Window placement update** · 2026-12-11 · New windows keep the previous window’s client size and include its frame when checking whether the next step fits on the monitor (#8943).
 
+> **Recent documents** · 2026-12-16 · Right-click a recent file or focus it and press Shift+F10 to reach Show in Folder. On Windows the platform service calls Explorer directly. A missing file leaves the list open with an error (#10777).
+
 > **Export folder update:** 2026-12-11 · Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855).
 
 How WordCraft looks and feels next to Word: ribbon, dialogs, panes, keyboard, mouse and touch.
@@ -418,6 +420,7 @@ Text from File (`insert.textFromFile`) follows the imported media keys for table
 | 2026-10-11 | trivial | Tables on the page: selection areas for columns, rows and cells, "+" insert buttons, the move handle and double-click AutoFit; Select Column in the ribbon |
 | 2026-10-12 | trivial | Quick Access Toolbar: Undo list to undo several steps at once (#701) |
 | 2026-10-13 | trivial | Start screen (#1129): no document is created behind it; Esc or Back shows an empty window (no page, ribbon greyed out but for Help, Info/Save/Save As/Print/Export off in File, title "WordCraft") until Blank document, a template or a file is opened; closing asks nothing; commands that need a document say so (only listed interface commands and font.add work without one; the control channel's document.inspect and ui.render say no document is open) |
+| 2026-12-16 | trivial | The Recent menu on Home and Open exposes Show in Folder on desktop and announces errors through a live region (#10777). |
 | 2026-10-12 | trivial | Start screen (#766): launched with no file, the app opens on File › Home (Blank document, templates, Recent) as Word does; Esc or the back arrow leaves an empty blank document; File › Options › General › Start-up turns it off, kept between runs; `ui.startScreen` for agents. Not shown with files, `--sample` or `--control` |
 | 2026-10-12 | trivial | Alt+Q moves to "Tell me" command search, as in Word for Windows (#819) |
 | 2026-10-12 | trivial | Ribbon groups fit above their labels: View › Show puts Hide White Space (#645) in a second column instead of a fourth row over the "Show" label; Developer › Controls drops the gaps that pushed it into its label; Layout › Paragraph (#654) puts its column gap inside cells (no `add_space` in the grid, a debug assertion) and 1.5 pt between rows so it fits; `ribbon_groups_fit_above_their_labels` checks every tab in every language |
