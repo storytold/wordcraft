@@ -2193,7 +2193,8 @@ fn modal_accesskit_guard_blocks_actions_in_child_viewport() {
             ..Default::default()
         });
         let mut callback = viewport.viewport_ui_cb;
-        let _ = ctx.run_ui(input, |ui| callback(ui));
+        let mut out = ctx.run_ui(input, |ui| callback(ui));
+        out.textures_delta.clear();
     });
 
     let behind_clicks = Rc::new(Cell::new(0usize));
@@ -2217,7 +2218,7 @@ fn modal_accesskit_guard_blocks_actions_in_child_viewport() {
             ..Default::default()
         };
         CHILD_INPUT.with(|slot| *slot.borrow_mut() = Some(child_input));
-        let _ = ctx.run_ui(root_input, |ui| {
+        let mut out = ctx.run_ui(root_input, |ui| {
             let ctx = ui.ctx().clone();
             ctx.show_viewport_immediate(child_id, egui::ViewportBuilder::default(), |ui, _| {
                 let behind = ui.button("Behind");
@@ -2236,6 +2237,7 @@ fn modal_accesskit_guard_blocks_actions_in_child_viewport() {
                 }
             });
         });
+        out.textures_delta.clear();
     };
 
     // Two frames so the child modal layer and its blocked AccessKit node set settle.
