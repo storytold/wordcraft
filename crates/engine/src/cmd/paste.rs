@@ -9,6 +9,7 @@
 //! Plain text has no formatting to keep, so Paste inserts it as Keep Text Only does.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -191,7 +192,12 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
-        "formatted" => copied_fragment(s, s.clipboard.as_ref().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?)?,
+        "formatted" => {
+            let mut f = s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?;
+            let revs = Arc::clone(&s.clipboard_revisions);
+            prepare_clipboard_fragment(s, &mut f, &revs)?;
+            f
+        }
         "html" => {
             // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
             let text = p::str(v, "html").and(p::str(v, "text"));
@@ -359,18 +365,160 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
     Ok(pasted)
 }
 
-fn copied_fragment(s: &Session, source: &Fragment) -> Result<Fragment, CmdError> {
-    let mut fragment = source.clone();
-    s.remap_pasted_radio_forms(&mut fragment)?;
-    Ok(fragment)
+/// Collect only the revisions referenced by `frag` from `src` so clipboard history neither
+/// duplicates nor charges unrelated entries from the source document's revision table.
+pub(crate) fn collect_fragment_revisions(frag: &Fragment, src: &[wordcraft_doc::Revision]) -> Arc<BTreeMap<u32, wordcraft_doc::Revision>> {
+    if src.is_empty() {
+        return Arc::default();
+    }
+    let mut used = BTreeMap::new();
+    let mut take = |r: Option<u32>| {
+        if let Some((k, rev)) = r.and_then(|k| src.get(k as usize).map(|v| (k, v))) {
+            used.entry(k).or_insert_with(|| rev.clone());
+        }
+    };
+    let mut todo: Vec<&Block> = frag.blocks.iter().chain(frag.parts.values().flat_map(|p| p.blocks.iter().map(|b| &**b))).collect();
+    while let Some(b) = todo.pop() {
+        match b {
+            Block::Para(p) => {
+                for c in p.runs.iter().map(|r| &r.props).chain([&p.mark]) {
+                    for r in [c.ins, c.del, c.fmt_change.as_ref().map(|x| x.rev)] {
+                        take(r);
+                    }
+                }
+                take(p.props.fmt_change.as_ref().map(|x| x.rev));
+                take(p.section.as_deref().and_then(|s| s.fmt_change.as_ref().map(|x| x.rev)));
+                take(p.props.num_change.as_ref().map(|x| x.rev));
+            }
+            Block::Table(t) => {
+                take(t.props.fmt_change.as_ref().map(|x| x.rev));
+                for row in &t.rows {
+                    take(row.props.fmt_change.as_ref().map(|x| x.rev));
+                    for cell in &row.cells {
+                        let mut props = &cell.props;
+                        loop {
+                            take(props.merge_change.map(|m| m.rev));
+                            let Some(ch) = props.fmt_change.as_deref() else { break };
+                            take(Some(ch.rev));
+                            props = &ch.old;
+                        }
+                        todo.extend(cell.blocks.iter().map(|b| &**b));
+                    }
+                }
+            }
+        }
+    }
+    Arc::new(used)
+}
+
+fn map_prop_change<T>(c: &mut Option<Box<wordcraft_doc::props::PropChange<T>>>, rev_id: &mut impl FnMut(u32) -> Option<u32>) {
+    match (c.as_ref().and_then(|c| rev_id(c.rev)), c.as_mut()) {
+        (Some(v), Some(x)) => x.rev = v,
+        _ => *c = None,
+    }
+}
+
+fn map_cell_revs(mut props: &mut wordcraft_doc::props::CellProps, rev_id: &mut impl FnMut(u32) -> Option<u32>) {
+    loop {
+        props.merge_change = props.merge_change.and_then(|m| rev_id(m.rev).map(|rev| wordcraft_doc::props::CellMergeChange { rev, ..m }));
+        map_prop_change(&mut props.fmt_change, rev_id);
+        let Some(change) = props.fmt_change.as_deref_mut() else { break };
+        props = &mut change.old;
+    }
+}
+
+fn map_block_revs(b: &mut Block, rev_id: &mut impl FnMut(u32) -> Option<u32>) {
+    let mut todo = vec![b];
+    while let Some(b) = todo.pop() {
+        match b {
+            Block::Para(p) => {
+                for c in p.runs.iter_mut().map(|r| &mut r.props).chain([&mut p.mark]) {
+                    c.ins = c.ins.and_then(&mut *rev_id);
+                    c.del = c.del.and_then(&mut *rev_id);
+                    map_prop_change(&mut c.fmt_change, rev_id);
+                }
+                map_prop_change(&mut p.props.fmt_change, rev_id);
+                if let Some(s) = p.section.as_deref_mut() {
+                    map_prop_change(&mut s.fmt_change, rev_id);
+                }
+                match (p.props.num_change.as_ref().and_then(|c| rev_id(c.rev)), p.props.num_change.as_mut()) {
+                    (Some(v), Some(c)) => c.rev = v,
+                    _ => p.props.num_change = None,
+                }
+                p.touch();
+            }
+            Block::Table(t) => {
+                map_prop_change(&mut t.props.fmt_change, rev_id);
+                for row in &mut t.rows {
+                    map_prop_change(&mut row.props.fmt_change, rev_id);
+                    for cell in &mut row.cells {
+                        map_cell_revs(&mut cell.props, rev_id);
+                        todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn remap_fragment_revisions(doc: &mut Document, frag: &mut Fragment, src_revs: &BTreeMap<u32, wordcraft_doc::Revision>) {
+    let mut map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut move_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut used_moves: Option<BTreeSet<String>> = None;
+    let mut rev_id = |r: u32| -> Option<u32> {
+        if let Some(&mapped) = map.get(&r) {
+            return Some(mapped);
+        }
+        let src_rev = src_revs.get(&r)?;
+        let next = u32::try_from(doc.revisions.len()).ok()?;
+        let mut imported = src_rev.clone();
+        if let Some(src_name) = &src_rev.move_name {
+            let dest_name = match move_names.get(src_name) {
+                Some(name) => name.clone(),
+                None => {
+                    let used = used_moves.get_or_insert_with(|| doc.revisions.iter().filter_map(|r| r.move_name.clone()).collect());
+                    let name = (1u64..).map(|n| format!("move{n}")).find(|n| !used.contains(n))?;
+                    used.insert(name.clone());
+                    move_names.insert(src_name.clone(), name.clone());
+                    name
+                }
+            };
+            imported.move_name = Some(dest_name);
+        }
+        doc.revisions.push(imported);
+        map.insert(r, next);
+        Some(next)
+    };
+    for b in &mut frag.blocks {
+        map_block_revs(b, &mut rev_id);
+    }
+    for part in frag.parts.values_mut() {
+        for b in &mut part.blocks {
+            map_block_revs(Arc::make_mut(b), &mut rev_id);
+        }
+    }
+}
+
+pub(crate) fn prepare_clipboard_fragment(
+    s: &mut Session,
+    f: &mut Fragment,
+    source_revisions: &BTreeMap<u32, wordcraft_doc::Revision>,
+) -> Result<(), CmdError> {
+    s.remap_pasted_radio_forms(f)?;
+    if f.source.is_some_and(|src| src != s.document_id()) {
+        remap_fragment_revisions(&mut s.doc, f, source_revisions);
+    }
+    Ok(())
 }
 
 fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
     if matches_session_clipboard(s, v)
-        && let Some(f) = &s.clipboard
+        && let Some(mut f) = s.clipboard.clone()
     {
+        let revs = Arc::clone(&s.clipboard_revisions);
+        prepare_clipboard_fragment(s, &mut f, &revs)?;
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
-        return Ok((Pasted::Fragment(copied_fragment(s, f)?), styles));
+        return Ok((Pasted::Fragment(f), styles));
     }
     if let Some(doc) = rich_document(v) {
         let styles = doc.styles.clone();

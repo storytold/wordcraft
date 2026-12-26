@@ -19767,3 +19767,55 @@ fn docx_radio_export_refuses_before_writing_and_warns_only_on_flattened_copy() {
     assert!(checkbox_only.is_file());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// #10999: pasting from `s.clipboard` or `s.clip_history` into another open document remaps
+/// tracked revisions (including cell merges and move names) instead of pointing into the
+/// destination document's own revision table.
+#[test]
+fn paste_from_session_clipboard_across_documents_remaps_revisions() {
+    use wordcraft_doc::props::{CellMergeChange, MergeMark, PropChange};
+    use wordcraft_doc::{Block, Cell, CharProps, Document, Revision, RevisionKind, Table};
+
+    let mut doc = Document::new();
+    doc.revisions = vec![
+        Revision::new(RevisionKind::Delete, "Unused", ""),
+        Revision { kind: RevisionKind::Delete, move_name: Some("move1".into()), ..Revision::new(RevisionKind::Delete, "Alice", "2026-01-01") },
+        Revision::new(RevisionKind::Format, "Alice", "2026-01-02"),
+    ];
+    let mut t = Table::new(2, 1, 200.0);
+    t.rows[0].cells[0].props.merge_change = Some(CellMergeChange { rev: 1, v_merge: Some(MergeMark::Restart), v_merge_orig: None });
+    t.rows[1].cells[0].props.merge_change = Some(CellMergeChange { rev: 1, v_merge: Some(MergeMark::Continue), v_merge_orig: None });
+    t.rows[0].cells[0].blocks = Cell::with_text("Cell").blocks;
+    if let Block::Para(p) = Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) {
+        p.runs[0].props.del = Some(1);
+        p.runs[0].props.fmt_change = PropChange::boxed(2, CharProps::default());
+        p.touch();
+    }
+    doc.body.insert(0, Arc::new(Block::Table(t)));
+
+    let mut s = Session::new(doc);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+
+    run(&mut s, "file.new", json!({}));
+    s.doc.revisions.push(Revision { kind: RevisionKind::Insert, move_name: Some("move1".into()), ..Revision::new(RevisionKind::Insert, "Dest", "") });
+
+    for (cmd, args) in [
+        ("edit.paste", json!({})),
+        ("edit.pasteSpecial", json!({"as": "formatted"})),
+        ("edit.pasteClipboardItem", json!({"index": 0})),
+        ("edit.pasteAllClipboard", json!({})),
+    ] {
+        run(&mut s, cmd, args);
+        let pasted = s.doc.body.iter().find_map(|b| b.as_table()).unwrap_or_else(|| panic!("{cmd}: expected pasted table"));
+        let merge_rev = pasted.rows[0].cells[0].props.merge_change.unwrap().rev as usize;
+        assert_eq!(s.doc.revisions[merge_rev].author, "Alice", "{cmd}: cell merge author");
+        assert_eq!(s.doc.revisions[merge_rev].move_name.as_deref(), Some("move2"), "{cmd}: fresh move name");
+        let p = pasted.rows[0].cells[0].blocks[0].as_para().unwrap();
+        assert_eq!(p.runs[0].props.del, Some(merge_rev as u32), "{cmd}: run del");
+        let fmt_rev = p.runs[0].props.fmt_change.as_ref().unwrap().rev as usize;
+        assert_eq!(s.doc.revisions[fmt_rev].author, "Alice", "{cmd}: run fmt author");
+        assert_eq!(s.doc.revisions.len(), 3, "{cmd}: unreferenced source revision is not imported");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}

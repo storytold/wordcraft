@@ -90,6 +90,9 @@ pub struct Session {
     pub clipboard: Option<Fragment>,
     /// The document styles at Copy or Cut, for Merge Formatting after switching documents.
     pub(crate) clipboard_styles: Option<Arc<wordcraft_doc::styles::StyleSheet>>,
+    /// Revisions referenced by [`Self::clipboard`] from its source document, so pasting into
+    /// another open document remaps revision indices into the destination.
+    pub(crate) clipboard_revisions: Arc<std::collections::BTreeMap<u32, wordcraft_doc::Revision>>,
     /// A tracked cut the next paste can turn into a move (see `cmd::moves`).
     pub pending_move: Option<crate::cmd::moves::PendingMove>,
     /// Plain text mirror of the clipboard (for the system clipboard).
