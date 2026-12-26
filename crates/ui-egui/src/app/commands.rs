@@ -588,6 +588,7 @@ impl WordApp {
 
     /// Which file on disk the document is in, after `file.save`, `file.saveAs` or `file.open`.
     fn note_file_on_disk(&mut self, id: &str, params: &Value, v: &Value) {
+        let mut on_disk = false;
         // A save makes the file eligible for AutoSave without changing the document's switch choice.
         if matches!(id, "file.save" | "file.saveAs")
             && v.get("saved").and_then(Value::as_bool) == Some(true)
@@ -595,6 +596,7 @@ impl WordApp {
         {
             self.autosave_path = self.session.path.clone();
             self.read_from = self.session.path.clone();
+            on_disk = true;
         }
         // A file read from disk may have AutoSave turned on for it; one opened from bytes only
         // names a file it never read.
@@ -602,6 +604,14 @@ impl WordApp {
         // ignored (the file is read from disk).
         if id == "file.open" && params.get("path").and_then(Value::as_str).is_some() && v.get("alreadyOpen").and_then(Value::as_bool) == Some(false) {
             self.read_from = if params.get("data").and_then(Value::as_str).is_some() { None } else { self.session.path.clone() };
+            on_disk = self.read_from.is_some();
+        }
+        if on_disk
+            && !self.browser_saves()
+            && self.agent_roots().is_none()
+            && let (Some(path), Some(stamp)) = (self.session.path.as_deref(), self.session.disk_stamp)
+        {
+            self.recent_details.opened(path, stamp, &self.ui.recent, self.ctx.as_ref());
         }
     }
 
