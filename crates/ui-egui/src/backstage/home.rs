@@ -50,10 +50,18 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
                 app.backstage_state.open_error = failed;
             }
             StartAction::RemoveRecent(path) => {
-                let _ = app.run("ui.recentRemove", json!({"path": path.to_string_lossy()}));
+                let result = app.run("ui.recentRemove", json!({"path": path.to_string_lossy()}));
+                recent_saved(app, result);
             }
             StartAction::ClearRecent => {
-                let _ = app.run("ui.recentClear", json!({}));
+                let result = app.run("ui.recentClear", json!({}));
+                // Focus was on the button, which is gone from the next draw, and the status bar is
+                // hidden here: say what happened.
+                if let Ok(r) = &result {
+                    let count = r["removed"].as_u64().unwrap_or(0).to_string();
+                    crate::announce::say(app, crate::i18n::fmt(tl!("Removed {count} documents from the recent list"), &[("count", &count)]));
+                }
+                recent_saved(app, result);
             }
             StartAction::UseTemplate(id) => {
                 let _ = app.run("file.new", json!({"template": id}));
@@ -64,6 +72,16 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
             _ => {}
         }
     }
+}
+
+/// Shows on the page a failed save of the Recent list after a removal or clear: the change holds
+/// for this run only, and the status bar is hidden here. A successful save drops an earlier one.
+fn recent_saved(app: &mut WordApp, result: Result<serde_json::Value, String>) {
+    let Ok(r) = result else { return };
+    app.backstage_state.open_error = (r["saved"] == false).then(|| {
+        let error = r["saveError"].as_str().unwrap_or_default();
+        crate::i18n::fmt(tl!("Couldn't save the Recent list: {error}"), &[("error", error)])
+    });
 }
 
 /// Home: a greeting, Blank plus a short row of templates with a link to New, then Recent.
