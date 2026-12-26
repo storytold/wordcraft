@@ -304,6 +304,16 @@ pub(super) fn finish(s: &mut Session, v: &Value) -> CmdResult {
         crate::cmd::file::check_keeps_password(s, &name).map_err(CmdError::Params)?;
     }
     let (from, to) = merge_range(s, v)?;
+    // A Labels merge without a template uses the same address sheets as New Document.
+    // Keep an authored body, including a field with an empty result, on the ordinary merge path.
+    if s.merge.kind == "labels" && s.doc.parts.is_empty() && s.doc.body.len() == 1 && s.doc.body[0].as_para().is_some_and(|p| p == &Paragraph::new())
+    {
+        let sheets = super::labels::merge_labels(s, v, from..to)?;
+        let mut out = s.doc.clone();
+        out.body = sheets.body;
+        out.last_section = sheets.last_section;
+        return publish_merge(s, v, out, to - from);
+    }
     let directory = s.merge.kind == "directory";
     let hf: Vec<u32> =
         header_footer_ids(&s.doc).into_iter().filter(|id| s.doc.story(StoryRef::Part(*id)).is_some_and(|b| has_merge_fields(b, 0))).collect();
@@ -391,6 +401,10 @@ pub(super) fn finish(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     out.ensure_nonempty();
+    publish_merge(s, v, out, count)
+}
+
+fn publish_merge(s: &mut Session, v: &Value, out: Document, count: usize) -> CmdResult {
     if let Some(path) = p::str(v, "path") {
         let password = s.password.as_ref().map(crate::io::Password::as_str);
         crate::io::save_path_with(std::path::Path::new(path), &out, password, &Default::default()).map_err(CmdError::Failed)?;

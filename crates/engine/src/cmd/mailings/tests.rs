@@ -878,6 +878,74 @@ fn envelope_sizes_add_to_document_and_label_products() {
     assert!(s.run("mailings.labels", &json!({"product": "nope"})).is_err());
 }
 
+fn blank_label_merge() -> Session {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.start", &json!({"kind": "labels"})).unwrap();
+    let rows: Vec<_> = (1..=65).map(|i| json!({"FirstName": format!("Recipient{i:02}"), "LastName": "Lee", "Address": "Oak Street"})).collect();
+    s.run("mailings.recipients", &json!({"rows": rows})).unwrap();
+    s
+}
+
+#[test]
+fn finish_labels_fills_three_sheets_instead_of_65_blank_pages() {
+    let mut s = blank_label_merge();
+    let source = s.document_id();
+    assert_eq!(s.run("mailings.finish", &json!({"records": "all"})).unwrap()["records"], 65);
+    assert_eq!(s.print_layout(false).pages.len(), 3);
+    let text = s.doc.plain_text(StoryRef::Body);
+    let labels: Vec<_> = text.split(['\t', '\n']).filter(|l| !l.is_empty()).collect();
+    assert_eq!(labels, (1..=65).map(|i| format!("Recipient{i:02} Lee Oak Street")).collect::<Vec<_>>());
+    s.run("view.switchWindows", &json!({"id": source})).unwrap();
+    assert!(s.doc.plain_text(StoryRef::Body).is_empty());
+}
+
+#[test]
+fn print_labels_uses_the_range_and_product() {
+    let mut s = blank_label_merge();
+    let result = s.run("mailings.printDocuments", &json!({"from": 20, "to": 34, "product": "a4-2x7"})).unwrap();
+    assert_eq!(result["records"], 15);
+    assert_eq!(s.print_layout(false).pages.len(), 2);
+    assert!(s.ui_requests.contains(&json!({"open": "print"})));
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert_eq!(text.matches("Recipient").count(), 15);
+    assert!(text.contains("Recipient20 Lee") && text.contains("Recipient34 Lee"));
+    assert!(!text.contains("Recipient19") && !text.contains("Recipient35"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finish_labels_to_file_keeps_the_source_and_current_record() {
+    let dir = ScratchDir::new("merge-labels");
+    let path = dir.join("labels.docx");
+    let mut s = blank_label_merge();
+    s.run("mailings.goToRecord", &json!({"record": 31})).unwrap();
+    let source = s.document_id();
+    let result = s.run("mailings.finish", &json!({"records": "current", "path": path.to_string_lossy()})).unwrap();
+    assert_eq!(result["records"], 1);
+    assert_eq!(s.document_id(), source);
+    assert_eq!(s.merge.record, 30);
+    assert!(s.doc.plain_text(StoryRef::Body).is_empty());
+    let (doc, _) = crate::io::open_path_with(&path, None).unwrap();
+    assert_eq!(doc.plain_text(StoryRef::Body).trim(), "Recipient31 Lee Oak Street");
+    assert_eq!(Session::new(doc).print_layout(false).pages.len(), 1);
+}
+
+#[test]
+fn finish_labels_keeps_a_template_and_refuses_empty_addresses() {
+    let mut s = blank_label_merge();
+    s.run("mailings.insertField", &json!({"field": "FirstName"})).unwrap();
+    s.run("mailings.finish", &json!({"from": 2, "to": 3})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Recipient02\u{000C}\nRecipient03");
+
+    let mut s = blank_label_merge();
+    let source = s.document_id();
+    assert!(s.run("mailings.finish", &json!({"product": "unknown"})).is_err());
+    s.run("mailings.recipients", &json!({"rows": [{"Code": "123"}]})).unwrap();
+    assert!(s.run("mailings.printDocuments", &json!({"records": "all"})).is_err());
+    assert_eq!(s.document_id(), source);
+    assert!(s.ui_requests.is_empty());
+}
+
 /// #4880: every selected recipient gets a label, including those beyond the first sheet.
 #[test]
 fn recipient_labels_continue_on_product_sheets() {

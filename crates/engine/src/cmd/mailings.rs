@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::{Align, CharProps};
 use wordcraft_doc::section::{SectionProps, SectionStart};
-use wordcraft_doc::{Block, Blocks, Document, Paragraph, Part, PartKind, Pos, StoryRef, Table, para_block};
+use wordcraft_doc::{Block, Blocks, Document, Paragraph, Part, PartKind, StoryRef, Table, para_block};
 
 use super::references::{field_arg, field_words, quoted};
 use super::{delete_selection, sel_result};
@@ -56,8 +56,8 @@ fn has_list(s: &Session) -> Option<&'static str> {
     if s.merge.headers.is_empty() && s.merge.rows.is_empty() { Some("select recipients first") } else { None }
 }
 
-/// The kinds of document Start Mail Merge makes. `normal` is an ordinary document again; only
-/// `directory` changes how Finish & Merge joins the records (no page break between them).
+/// Start Mail Merge kinds. A directory joins records without page breaks. A blank Labels
+/// document uses address sheets. `normal` is an ordinary document again.
 pub const MERGE_KINDS: [&str; 6] = ["letters", "emails", "envelopes", "labels", "directory", "normal"];
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -204,7 +204,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .pure(),
         CommandSpec::new("mailings.finish", "Finish & Merge", "Mailings › Finish", finish)
-            .params(r#"{"path"?: string (save the merged document; a protected document's merge is encrypted with its password, and a format that can't keep it is refused), "records"?: "all|current" (current: the previewed record; default all, or from/to), "from"?: n, "to"?: n (record numbers, 1 = the first)}"#)
+            .params(r#"{"path"?: string (save the merged document; a protected document's merge is encrypted with its password, and a format that can't keep it is refused), "records"?: "all|current" (current: the previewed record; default all, or from/to), "from"?: n, "to"?: n (record numbers, 1 = the first), "product"?: string (blank Labels merge only, as for mailings.labels, default letter-3x10)}"#)
             .key(super::non_mac("Alt+Shift+N"))
             .when(has_recipients),
         CommandSpec::new("mailings.printDocuments", "Print Documents", "Mailings › Finish › Finish & Merge", |s, v| {
@@ -216,7 +216,7 @@ pub fn specs() -> Vec<CommandSpec> {
             s.push_ui_request(json!({"open": "print"}));
             Ok(r)
         })
-        .params(r#"{"records"?: "all|current", "from"?: n, "to"?: n} (merges into a new document, as Finish & Merge does, and opens Print for it)"#)
+        .params(r#"{"records"?: "all|current", "from"?: n, "to"?: n, "product"?: string (blank Labels merge only, as for mailings.finish)} (merges into a new document, as Finish & Merge does, and opens Print for it)"#)
         .key(super::non_mac("Alt+Shift+M"))
         .when(has_recipients),
         CommandSpec::new("mailings.envelopes", "Envelopes", "Mailings › Create", envelopes).params(
