@@ -156,7 +156,17 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         Entry::new(CommandRef::with_params("review.trackChanges", json!({"value": true})), tl!("Reviewing — edits become suggestions").to_string())
             .checked(track),
     ];
-    let ends = [
+    // The strip folds its last actions to icons first, then the search itself, before tabs overflow.
+    let mut ends = Vec::with_capacity(4);
+    if crate::chrome::search::in_strip(app) {
+        let command = CommandRef::with_params("ui.dialog", json!({"name": "commands"}));
+        let mut label = tl!("Search").to_string();
+        if let Some(chord) = craft::ui::runtime::commands::chord(ui.ctx(), &command) {
+            label = format!("{label} ({})", chord.display(craft::ui::runtime::windows::os_of(ui.ctx())));
+        }
+        ends.push(StripEnd::command(label, IconSpec::svg(IconId::new("wordcraft.search")), command));
+    }
+    ends.extend([
         // The strip lays these out start to end, so Share, the old strip's outermost button, comes last. Comments and
         // Editing are plain (ghost) buttons, as in v0.18.1; Share is a filled accent button.
         StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane")),
@@ -167,7 +177,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
             CommandRef::with_params("ui.backstage", json!({"value": true, "page": "export"})),
         )
         .variant(Variant::PRIMARY),
-    ];
+    ]);
     // The context menu's body captures these, never `app`, which the row body borrows.
     let qat: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
     let qat_shown = app.ui.quick_access_toolbar;

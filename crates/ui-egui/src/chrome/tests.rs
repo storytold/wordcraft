@@ -18,7 +18,10 @@ fn integrated_harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
         let layout = craft::window::Layout { left: vec![], right: vec![Caption::Minimize, Caption::Maximize, Caption::Close] };
         let frame = Frame::Integrated(Captions { family: CaptionFamily::Windows, layout });
         let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
-        crate::test_harness::install_spec().frame(Decision { frame, overridden: None, desktop })
+        // The command catalog follows the shell OS, not the caption family (Option+Q types on macOS).
+        let mut spec = crate::test_harness::install_spec();
+        spec.shell_info.os = craft::host::target::Os::Windows;
+        spec.frame(Decision { frame, overridden: None, desktop })
     };
     let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(app_frame, a);
     crate::test_harness::frames(&mut h, 6);
@@ -436,6 +439,108 @@ fn the_integrated_title_bar_moves_and_closes_the_window() {
     let sent = commands_over(&mut h, 3);
     assert!(sent.iter().any(|c| matches!(c, egui::ViewportCommand::Close)), "Close asks the OS to close the window");
     assert!(h.state().has_document(), "and closes nothing by itself");
+}
+
+/// In the integrated frame the page band takes over the window actions while the editor is hidden.
+#[test]
+fn backstage_pages_keep_the_integrated_window_controls() {
+    use egui::accesskit::Role;
+    for page in ["home", "options"] {
+        let mut h = integrated_harness(new_app());
+        h.state_mut().run("ui.backstage", json!({"value": true, "page": page})).unwrap();
+        crate::test_harness::frames(&mut h, 5);
+        // The File rail also has Close, for the document. The window's button is in the top band.
+        let close = h.query_all_by_role_and_label(Role::Button, "Close").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).expect("Close");
+        let at = egui::pos2(h.ctx.content_rect().center().x, close.center().y);
+        assert!(drag_moves_the_window(&mut h, at), "{page}: dragging the page band moves the window");
+        h.query_all_by_role_and_label(Role::Button, "Close").find(|n| n.rect() == close).expect("window Close").click();
+        assert!(commands_over(&mut h, 3).iter().any(|c| matches!(c, egui::ViewportCommand::Close)), "{page}: Close asks the OS to close");
+    }
+}
+
+/// Even when the labels fold down to icons the search trigger stays on the strip, clear of both neighbours.
+fn search_on_strip(h: &egui_kittest::Harness<'static, WordApp>) -> egui::Rect {
+    use egui::accesskit::Role;
+    let search = h.get_by_role_and_label(Role::Button, "Search (Alt+Q)").rect();
+    let comments = h.get_by_role_and_label(Role::Button, "Comments").rect();
+    let tabs = h.query_all_by_role(Role::Tab).map(|t| t.rect()).filter(|r| r.contains(egui::pos2(r.center().x, comments.center().y)));
+    let last = tabs.max_by(|a, b| a.right().total_cmp(&b.right())).expect("ribbon tabs");
+    assert!(search.contains(egui::pos2(search.center().x, last.center().y)), "{search:?} should be on the tab row {last:?}");
+    assert!(last.right() <= search.left() && search.right() <= comments.left(), "{last:?}, {search:?}, {comments:?}");
+    search
+}
+
+#[test]
+fn the_integrated_strip_keeps_search_reachable_at_minimum_width_with_large_controls() {
+    let mut app = new_app();
+    app.run("ui.interfaceSize", json!({"percent": 150})).unwrap();
+    let mut h = integrated_harness(app);
+    h.set_size(crate::window_geometry::MIN_SIZE);
+    crate::test_harness::frames(&mut h, 6);
+    let search = search_on_strip(&h);
+    let close = h.get_by_role_and_label(egui::accesskit::Role::Button, "Close").rect();
+    assert!(h.ctx.content_rect().contains_rect(search) && close.bottom() <= search.top(), "search {search:?} below the captions {close:?}");
+    click_at(&mut h, search.center(), egui::PointerButton::Primary);
+    assert!(h.state().chrome.search, "the compact search button opens the palette");
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 3);
+    h.key_press(egui::Key::F10);
+    crate::test_harness::frame(&mut h);
+    assert!(h.state().keytips_active && !h.state().chrome.search);
+    h.key_press(egui::Key::Q);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().chrome.search && !h.state().keytips_active, "F10, Q opens search when its label is hidden");
+}
+
+#[test]
+fn search_follows_a_live_frame_change_between_the_ribbon_and_title_bar() {
+    use craft::ui::runtime::windows::WindowHost;
+    use craft::ui::shell::Frame;
+    use craft::window::policy::{Decision, Desktop, DesktopKind};
+    let mut h = integrated_harness(new_app());
+    let host = WindowHost::of(&h.ctx);
+    let integrated = host.frame();
+    let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
+    let strip = search_on_strip(&h);
+    assert!(host.set_root_frame(Decision { frame: Frame::Native, overridden: None, desktop: desktop.clone() }));
+    crate::test_harness::frames(&mut h, 4);
+    assert!(h.query_by_label("Search (Alt+Q)").is_none(), "the ribbon must give up its trigger");
+    let field = h.get_by_label("Search commands and help").rect();
+    assert!(field.bottom() <= strip.top(), "the native frame leaves Search in the title bar: {field:?}");
+    assert!(host.set_root_frame(Decision { frame: integrated, overridden: None, desktop }));
+    crate::test_harness::frames(&mut h, 4);
+    search_on_strip(&h);
+    assert!(h.query_by_label("Search commands and help").is_none(), "no duplicate field");
+}
+
+#[test]
+fn the_title_bar_cannot_replay_the_strip_layout_in_focus_or_immersive_mode() {
+    use craft::ui::shell::ScreenMode;
+    let mut h = integrated_harness(new_app());
+    let app = h.state_mut();
+    let standard = app.title_bar_slot_version().expect("the settled bar is cached");
+    for mode in [ScreenMode::Focus, ScreenMode::Immersive] {
+        app.follow_screen_mode(mode);
+        assert_ne!(app.title_bar_slot_version(), Some(standard), "{mode:?}");
+    }
+    app.follow_screen_mode(ScreenMode::Standard);
+    assert_eq!(app.title_bar_slot_version(), Some(standard));
+}
+
+#[test]
+fn integrated_search_fits_between_tabs_and_actions_and_opens() {
+    let mut h = integrated_harness(new_app());
+    let search = search_on_strip(&h);
+    click_at(&mut h, search.center(), egui::PointerButton::Primary);
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.state().chrome.search, "clicking {search:?} opens the palette");
+    assert!(h.query_by_label_contains("Word Count").is_some(), "the open palette offers commands");
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(!h.state().chrome.search);
+    h.key_combination_modifiers(egui::Modifiers::ALT, &[egui::Key::Q]);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().chrome.search, "Alt+Q reopens the palette");
 }
 
 /// Under the OS's own title bar (a native frame) the app's bar still names the document in its middle, as the old

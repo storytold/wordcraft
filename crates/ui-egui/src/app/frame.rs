@@ -5,7 +5,8 @@ use craft::ui::bars::StatusMessage;
 use craft::ui::contract::Bind;
 use craft::ui::runtime::commands::{CommandState, Commands as _, WindowCommand};
 use craft::ui::runtime::env::ShellRegions;
-use craft::ui::shell::{AppShell, ScreenModeSet, Slot, SlotSize};
+use craft::ui::runtime::windows::WindowHost;
+use craft::ui::shell::{AppShell, Frame, ScreenModeSet, Slot, SlotSize};
 
 use crate::i18n;
 use crate::language_packs;
@@ -88,6 +89,8 @@ impl WordApp {
         if chrome_focus_live {
             self.chrome.focus_tick = self.chrome.focus_tick.wrapping_add(1);
         }
+        // Both cached bars must agree on where Search belongs even when the window changes frame in place.
+        self.chrome.integrated_frame = matches!(WindowHost::of(ui.ctx()).frame(), Frame::Integrated(_));
         // The status bar replays on this count; the layout is cached, and the bar reads it anyway.
         self.chrome.page_total = if self.has_document() { self.session.layout().pages.len() } else { 0 };
         let window = self.windows.shown();
