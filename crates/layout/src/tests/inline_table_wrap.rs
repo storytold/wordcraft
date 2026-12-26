@@ -134,6 +134,28 @@ fn inline_table_and_following_paragraph_use_the_space_beside_a_square_body_drawi
     }
 }
 
+/// The room text keeps off a floating table's right border is the text's alone: a table in the text
+/// that just fits beside the floating one goes right beside it.
+#[test]
+fn inline_table_starts_right_at_a_floating_tables_edge() {
+    let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+    // From 346 pt to the right margin, clear of the floating table where it would start by itself.
+    table(&mut doc, 230.0, 1);
+    let floating = table(&mut doc, 46.0, 1);
+    floating.rows[0].props.height = Some(200.0);
+    floating.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x: 300.0, y: 36.0, ..Default::default() });
+    let l = lay(&doc);
+    let cell = |block: u32| {
+        let rect = |item: &Placed| match item {
+            Placed::Cell { table, rect, .. } if table.0 == [block] => Some(*rect),
+            _ => None,
+        };
+        l.pages[0].items.iter().find_map(rect).expect("a cell of the table")
+    };
+    let (floating, inline) = (cell(1), cell(2));
+    assert!((inline.x - floating.right()).abs() < EPS && inline.y < floating.bottom(), "{inline:?} beside {floating:?}");
+}
+
 #[test]
 fn inline_table_goes_below_a_drawing_if_its_side_is_too_narrow_or_forbidden() {
     for (wrap, side, width) in

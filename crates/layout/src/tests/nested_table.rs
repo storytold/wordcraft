@@ -3,7 +3,7 @@
 //! text one left cell margin further in; only the outer table moves out by its margin.
 
 use crate::{Arc, Block, Document, LayoutCache, LayoutOptions, Placed, StoryRef, layout};
-use wordcraft_doc::para::{Anchor, InlineObject, ShapeKind};
+use wordcraft_doc::para::{Anchor, FloatAlign, InlineObject, ShapeKind};
 use wordcraft_doc::props::{Border, Borders, TableFloat};
 use wordcraft_doc::{Paragraph, PartKind, Pos, Table, para_block};
 
@@ -140,6 +140,24 @@ fn the_reading_view_fits_a_floating_nested_table_by_its_old_outdent() {
         l.pages.iter().flat_map(|p| &p.items).filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(rect.w) } else { None }).collect();
     let nested = widths.iter().copied().fold(f32::MAX, f32::min);
     assert!(widths.len() >= 2 && (nested - (300.0 - (20.0 - MARGIN))).abs() < 0.01, "cell widths {widths:?}");
+}
+
+/// Right-aligned in its cell, a floating table from Word 2013 layout ends the same room short of the
+/// cell's text edge that text beside it keeps (Word's PDFs of the docxide-pdf
+/// `nested-float-align-m15-right-*` fixtures); before it, at that edge.
+#[test]
+fn a_right_aligned_floating_nested_table_ends_short_of_its_cells_text_edge_in_mode_15() {
+    let start = |mode: u32| {
+        let mut d = document(1);
+        d.settings.compat_mode = Some(mode);
+        let float = TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, h_align: Some(FloatAlign::End), ..Default::default() };
+        nested(&mut d).props.float = Some(float);
+        inset(&d) - MARGIN
+    };
+    // A 300 pt table in the 400 pt cell.
+    let (old, new) = (start(12), start(15));
+    assert!((old - 100.0).abs() < 0.01, "mode 12: {old}pt in");
+    assert!(new < old - 0.5 && new > old - 1.0, "mode 15: {new}pt in, mode 12: {old}pt");
 }
 
 /// Mode 15 never moved a table out, nested or not: each level's margin insets its text.

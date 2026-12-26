@@ -9,8 +9,9 @@ use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
 
 use crate::boxes::BoxContext;
+use crate::floats::align_in;
 use crate::para::{CellText, ClKind, ParaLayout};
-use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
+use crate::{BoxInput, BoxLayout, Ctx, FloatAlign, Placed, ViewMode, layout_box};
 
 /// Largest preferred table width, as a share of the text column, that a file can ask for.
 const MAX_WIDTH_SHARE: f32 = 10.0;
@@ -437,6 +438,53 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
     cols.iter().map(|c| c.0 + (c.1 - c.0) * k).collect()
 }
 
+/// How a floating table stands across in its area.
+#[derive(Clone, Copy)]
+pub(crate) struct FloatPlace {
+    /// How far left of an offset its edge stands ([`float_offset_shift`]).
+    pub(crate) shift: f32,
+    /// How far it reaches past its last column: text after it starts that much further right than
+    /// its distance from text ([`float_overhang`]).
+    pub(crate) overhang: f32,
+    /// Word 2013 layout (compatibility mode 15).
+    pub(crate) modern: bool,
+    /// How far in from the area's left and right a centred or right-aligned one is fitted.
+    insets: (f32, f32),
+}
+
+impl FloatPlace {
+    pub(crate) fn of(ctx: &Ctx, t: &Table) -> Self {
+        let (shift, overhang) = (float_offset_shift(ctx, t), float_overhang(ctx, t));
+        let modern = ctx.doc.settings.effective_compat_mode() >= 15;
+        Self { shift, overhang, modern, insets: if modern && !t.props.bidi_visual { (-shift, overhang) } else { (0.0, 0.0) } }
+    }
+
+    /// The left edge of a table `w` wide placed in `area` (its start and extent) by `offset` or `align`.
+    pub(crate) fn x(&self, (start, extent): (f32, f32), offset: f32, w: f32, align: Option<FloatAlign>) -> f32 {
+        let (left, right) = match align {
+            None => return align_in((start, extent), offset, w, None) - self.shift,
+            Some(FloatAlign::Start | FloatAlign::Inside) => (0.0, 0.0),
+            Some(_) => self.insets,
+        };
+        align_in((start + left, extent - left - right), offset, w, align)
+    }
+}
+
+/// How far a floating left-to-right table reaches past its last column in Word: half the right
+/// border of its first row's last cell, or 0.72 pt without one, whatever the cell margins and in
+/// every compatibility mode (docxide-pdf's fixtures: text beside tables with and without
+/// borders). A right-to-left one isn't measured and doesn't.
+fn float_overhang(ctx: &Ctx, t: &Table) -> f32 {
+    if t.props.bidi_visual {
+        return 0.0;
+    }
+    let row = t.rows.first();
+    let own = row.and_then(|r| r.cells.last()).and_then(|c| c.props.borders.and_then(|b| b.right));
+    let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(|b| b.right);
+    let width = visible_width(own.or(exception).or(table_borders(t, table_style(ctx, t).as_ref()).right));
+    if width > 0.0 { width / 2.0 } else { FLOAT_BARE_SIDE }
+}
+
 /// How far left of its offset (`w:tblpX`) a floating table placed by one has its edge. Before
 /// Word 2013 layout the first cell's text is at the offset, moved by the table's indent; from it
 /// the edge is, moved in by half its left border, the indent ignored (measured in Word for
@@ -445,7 +493,7 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 /// it Word moves it by the `w:left` borders of its first row's first and last cells, as XML names
 /// them (the first cell's is drawn on the table's right). It moves it out by half the last cell's,
 /// and in by 0.72 pt when the first cell has none (#8949).
-pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
+fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
     let style = table_style(ctx, t);
     if t.props.bidi_visual {
         if ctx.doc.settings.effective_compat_mode() < 15 {
@@ -453,7 +501,7 @@ pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
         }
         let borders = table_borders(t, style.as_ref());
         let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
-        let start = if first_row_left_border(t, &borders, 0) > 0.0 { 0.0 } else { RTL_FLOAT_BARE_START };
+        let start = if first_row_left_border(t, &borders, 0) > 0.0 { 0.0 } else { FLOAT_BARE_SIDE };
         return first_row_left_border(t, &borders, last) / 2.0 - start;
     }
     if ctx.doc.settings.effective_compat_mode() < 15 {
@@ -463,9 +511,16 @@ pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
     }
 }
 
-/// How far in Word (from mode 15) moves a floating right-to-left table whose first cell has no
-/// `w:left` border, in points (measured in Word for Windows, #8949).
-const RTL_FLOAT_BARE_START: f32 = 0.72;
+/// The room Word gives a floating table's right side without a border there, in points: from mode
+/// 15 it moves a right-to-left table whose first cell has no `w:left` border in by this (measured
+/// in Word for Windows, #8949), and a left-to-right one keeps text after it this far off
+/// ([`float_overhang`]).
+const FLOAT_BARE_SIDE: f32 = 0.72;
+
+/// The width of a visible border, 0 without one.
+fn visible_width(b: Option<Border>) -> f32 {
+    b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
+}
 
 /// The width of the `w:left` border of cell `cell` in a table's first row: the cell's own border,
 /// else its row's `w:tblPrEx`, else the table's (`borders`, with its style's). The table's is its
@@ -476,7 +531,7 @@ fn first_row_left_border(t: &Table, borders: &Borders, cell: usize) -> f32 {
     let table_side = |b: Borders| if cell == 0 { b.left } else { b.inside_v };
     let own = row.and_then(|r| r.cells.get(cell)).and_then(|c| c.props.borders.and_then(|b| b.left));
     let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(table_side);
-    own.or(exception).or(table_side(*borders)).filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
+    visible_width(own.or(exception).or(table_side(*borders)))
 }
 
 fn first_cell_left_margin_in(t: &Table, def: [f32; 4]) -> f32 {
