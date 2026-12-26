@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::{BTreeMap, CharProps, Document, InlineObject, Paragraph, SectionProps, StyleSheet, Table, edit, numbering, para, section};
+use super::{BTreeMap, CharProps, Document, InlineObject, Paragraph, SectionProps, StyleSheet, Table, edit, para, section};
 
 /// [`Document::media`] by content, so adding media is linear in the bytes added rather than a
 /// scan of every earlier image (CWE-407). Rebuilt whenever `media` changed size behind its back;
@@ -305,7 +305,7 @@ impl Document {
     pub fn para_paths(&self, s: StoryRef) -> Vec<Path> {
         let mut out = Vec::new();
         if let Some(bl) = self.story(s) {
-            walk(bl, &mut Vec::new(), &mut out, 0);
+            walk(bl, &mut Vec::new(), &mut |path| out.push(Path(path.to_vec())), 0);
         }
         out
     }
@@ -505,8 +505,7 @@ impl Document {
     /// Word count of one story, including generated numbered-list labels.
     pub fn story_word_count(&self, s: StoryRef) -> usize {
         let Some(bl) = self.story(s) else { return 0 };
-        let mut counters = numbering::Counters::default();
-        story_word_count_of(bl, &self.numbering, &self.styles, &mut counters, 0)
+        story_word_count_of(bl, &self.numbering, &self.styles)
     }
 
     /// The body, then the text boxes, footnotes and endnotes it shows (nested ones too), in
@@ -1054,7 +1053,9 @@ impl Document {
 
     /// Number of paragraphs in the body (all depths).
     pub fn paragraph_count(&self) -> usize {
-        self.para_paths(StoryRef::Body).len()
+        let mut count = 0;
+        walk(&self.body, &mut Vec::new(), &mut |_| count += 1, 0);
+        count
     }
 
     /// Add a media item; returns its key (deduplicated by content).
