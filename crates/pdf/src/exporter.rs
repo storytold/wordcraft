@@ -88,8 +88,9 @@ pub(crate) struct Exporter<'a> {
     pub(crate) picture_link_at: HashMap<usize, usize>,
     /// Indices in `links` of the linked pictures drawn inside the figure being tagged.
     pub(crate) figure_links: Vec<usize>,
-    /// Exact and ASCII-folded names, indexed once in document order. The first position
-    /// with a destination in the exported pages wins in either index.
+    /// Exact and ASCII-folded names, indexed once in document order. In either index the first
+    /// position whose own line is in the exported pages wins, then the first with the rest of its
+    /// paragraph there.
     pub(crate) bookmarks: std::cell::OnceCell<(HashMap<String, BookmarkCandidates>, HashMap<String, BookmarkCandidates>)>,
 }
 

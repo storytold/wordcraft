@@ -5787,3 +5787,37 @@ fn pdf_link_to_duplicate_bookmark_skips_undrawn_cell() {
         assert_eq!(linked_page, pdf.pages()[1].raw().obj_id(), "the link points at the drawn bookmark on page 2");
     }
 }
+
+/// The paragraph with the first of two bookmarks begins on a page that is left out, and ends on the exported one.
+#[test]
+fn pdf_link_goes_to_the_duplicate_bookmark_whose_own_line_is_exported() {
+    use hayro_syntax::object::{Array, Dict, MaybeRef, Object, String as PdfString};
+
+    let mut split = Paragraph::with_text(&"This paragraph goes on. ".repeat(150), CharProps::default());
+    let mut target = Paragraph::with_text("The target", CharProps::default());
+    for (p, own) in [(&mut split, "begins_before"), (&mut target, "own_line")] {
+        for name in ["dup", own] {
+            p.insert_object(0, InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
+        }
+    }
+    let mut links = Paragraph::new();
+    for name in ["#dup", "#begins_before", "#own_line"] {
+        links.insert_text(links.len(), name, &CharProps { link: Some(name.into()), ..Default::default() }).unwrap();
+    }
+    let mut d = Document::new();
+    d.body = [split, target, links].into_iter().map(para_block).collect();
+    let all = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    assert_eq!(all.pages().len(), 2, "the first paragraph is on both pages");
+    let second = export(&d, &PdfOptions { pages: Some(vec![1]), compress: false, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(second).unwrap();
+    let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("the links are on the exported page");
+    let height = |target: &str| {
+        let link = annotations.iter::<Dict>().find(|a| a.get::<PdfString>(b"Contents").is_some_and(|c| c.as_ref() == target.as_bytes()));
+        let dest = link.and_then(|a| a.get::<Array>(b"Dest")).unwrap_or_else(|| panic!("{target} has a destination"));
+        // [page /XYZ x y zoom]
+        let Some(MaybeRef::NotRef(Object::Number(y))) = dest.raw_iter().nth(3) else { panic!("{target} has a height") };
+        y.as_f64()
+    };
+    assert_eq!(height("#dup"), height("#own_line"), "the second one is on the exported page");
+    assert!(height("#begins_before") > height("#own_line"), "a name that is there once goes to the rest of its paragraph");
+}

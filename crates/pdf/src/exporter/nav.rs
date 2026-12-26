@@ -36,11 +36,17 @@ impl Exporter<'_> {
         // Only fall back to a folded name if there was no exact match, not if an exact
         // match exists but has no destination.
         let candidates = exact.get(name).or_else(|| folded.get(&name.to_ascii_lowercase()))?;
-        *candidates.destination.get_or_init(|| candidates.positions.iter().find_map(|pos| self.bookmark_at(pos)))
+        *candidates.destination.get_or_init(|| {
+            let places = || candidates.positions.iter().filter_map(|pos| self.bookmark_at(pos));
+            places().find(|(_, own_line)| *own_line).or_else(|| places().next()).map(|(place, _)| place)
+        })
     }
 
-    fn bookmark_at(&self, pos: &wordcraft_doc::Pos) -> Option<(usize, f32, f32)> {
-        if let Some(c) = self.lay.caret(pos)
+    /// Where one bookmark is, and whether that is its own line. When that line is on a page left
+    /// out, it is the rest of the paragraph in the exported pages.
+    fn bookmark_at(&self, pos: &wordcraft_doc::Pos) -> Option<((usize, f32, f32), bool)> {
+        let caret = self.lay.caret(pos);
+        if let Some(c) = &caret
             && let Some((out, fit)) = self.out_index.get(&c.page)
         {
             // The left edge of the paragraph's piece on that page, at the top of the line.
@@ -57,9 +63,9 @@ impl Exporter<'_> {
                 })
                 .unwrap_or(c.x);
             let (x, y) = fit.point(x, c.top);
-            return Some((*out, x, y));
+            return Some(((*out, x, y), true));
         }
-        self.locate(pos.story, &pos.path)
+        self.locate(pos.story, &pos.path).map(|place| (place, caret.is_none()))
     }
 
     /// The first output page showing a paragraph, with the top of its first line.
