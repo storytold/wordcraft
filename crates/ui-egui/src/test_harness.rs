@@ -39,6 +39,7 @@ pub(crate) fn builder_with<S>(spec: impl FnOnce() -> InstallSpec + 'static) -> H
     egui_kittest::Harness::builder().with_context_setup(move |ctx| {
         // A frame may draw a file name or language name in CJK on its first pass; a CI runner has no CJK font.
         cjk_stand_in(ctx);
+        crate::install_modal_accesskit_guard(ctx);
         craft::ui::shell::embed::install(ctx, spec(), &crate::ui_fonts(Lang::EN)).expect("the craft runtime installs on a fresh test context");
     })
 }
@@ -47,6 +48,7 @@ pub(crate) fn builder_with<S>(spec: impl FnOnce() -> InstallSpec + 'static) -> H
 pub(crate) fn builder_with_fonts<S>(fonts: impl FnOnce() -> craft::ui::fonts::UiFonts<'static> + 'static) -> HarnessBuilder<S> {
     egui_kittest::Harness::builder().with_context_setup(move |ctx| {
         cjk_stand_in(ctx);
+        crate::install_modal_accesskit_guard(ctx);
         craft::ui::shell::embed::install(ctx, install_spec(), &fonts()).expect("the craft runtime installs on a fresh test context");
     })
 }
@@ -98,6 +100,7 @@ impl craft::ui::fonts::FontCandidates for RecordingCandidates {
 /// `embed::before_input(ctx, |out| app.frame_input(out))`.
 pub(crate) fn context() -> egui::Context {
     let ctx = egui::Context::default();
+    crate::install_modal_accesskit_guard(&ctx);
     craft::ui::shell::embed::install(&ctx, install_spec(), &crate::ui_fonts(Lang::EN)).expect("the craft runtime installs on a fresh test context");
     ctx
 }
@@ -106,6 +109,7 @@ pub(crate) fn context() -> egui::Context {
 /// once per context, so a test that wants its own spec makes the context here, not by installing on [`context`]'s.
 pub(crate) fn context_with(spec: impl FnOnce() -> InstallSpec) -> egui::Context {
     let ctx = egui::Context::default();
+    crate::install_modal_accesskit_guard(&ctx);
     craft::ui::shell::embed::install(&ctx, spec(), &crate::ui_fonts(Lang::EN)).expect("the craft runtime installs on a fresh test context");
     ctx
 }

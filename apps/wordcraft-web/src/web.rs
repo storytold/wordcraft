@@ -90,6 +90,7 @@ pub fn start() {
                         .app_id("wordcraft")
                         .system(SystemReader::start(waker(&ctx)))
                         .clipboard(Clipboard::new(event_clipboard));
+                    wordcraft_ui_egui::install_modal_accesskit_guard(&ctx);
                     if let Err(e) = embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)) {
                         log::error!("wordcraft-web: the UI runtime did not install: {e:?}");
                     }
