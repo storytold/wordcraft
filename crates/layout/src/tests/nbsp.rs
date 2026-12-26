@@ -47,6 +47,31 @@ fn justified_odf_lines_stretch_interior_no_break_spaces() {
     assert!(odf[0].abs() < 0.01 && odf[3].abs() < 0.01, "{odf:?}");
 }
 
+#[test]
+fn word_justification_keeps_spaces_before_a_floating_anchor_in_the_line() {
+    use wordcraft_doc::para::{Float, Wrap};
+    use wordcraft_doc::{Align, Paragraph};
+
+    let mut p = Paragraph::with_text("a b  \nnext", Default::default());
+    p.props.align = Some(Align::Justify);
+    let picture = super::picture(20.0, 20.0, Float { wrap: Wrap::InFrontOfText, ..Default::default() });
+    p.insert_object("a b  ".len(), picture, &Default::default()).unwrap();
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let para = l.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { para, .. } => Some(para),
+            _ => None,
+        })
+        .unwrap();
+    let line = &para.lines[0];
+    let extra = |k: usize| line.cl_right(k).unwrap() - line.cl_left(k).unwrap() - para.clusters[k].adv;
+    assert!(extra(3) > 0.0 && (extra(1) - extra(3)).abs() < 0.01);
+}
+
 /// Inter with its U+00A0 glyph twice as wide as its space, under the family name "Wnbsp".
 /// Built from the bundled font so the test needs no installed font.
 fn wide_nbsp_family() -> &'static str {

@@ -1035,7 +1035,7 @@ fn justify_line(
     let gaps: Vec<usize> = (text_from..c1)
         .filter(|&k| {
             (k + 1 < c1 && breaker.aksara_gaps.get(k) == Some(&true))
-                || (k < text_to
+                || ((breaker.odf_text.is_none() || k < text_to)
                     && pl.clusters.get(k).is_some_and(|c| c.kind == ClKind::Space || odf_nbsp(c))
                     && xs.get(k - c0).copied().unwrap_or(f32::MAX) < content_end - 0.01)
         })
