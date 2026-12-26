@@ -68,9 +68,22 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         app.nav_query = q.clone();
         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
         if !q.is_empty() {
+            // An edit starts a fresh search from where the search session began, not from the selected hit
+            // (resuming after it would step on every letter) and not from the document's start. The session
+            // began at the caret when the user first typed; later edits reuse that origin as long as the
+            // selection is still the match this search put there and the document is unchanged. If the user
+            // moved the selection (Enter, next, previous, a click) or edited the text, the session starts
+            // over from the selection as it is now, so the search follows them instead of jumping back.
+            let oid = app.window_id("nav_origin");
+            let kept = ui.data(|d| d.get_temp::<(Pos, wordcraft_engine::Selection, u64)>(oid));
+            let origin = match kept {
+                Some((origin, landed, rev)) if picked.is_none() && landed == app.session.sel && rev == app.session.rev() => origin,
+                _ => app.session.sel.ordered().0,
+            };
             let before = app.session.sel.clone();
-            let _ = app.session.run("edit.find", &json!({"text": q}));
+            let _ = app.session.run("edit.find", &json!({"text": q, "origin": origin}));
             crate::mini_toolbar::put_away_if_moved(app, &before);
+            ui.data_mut(|d| d.insert_temp(oid, (origin, app.session.sel.clone(), app.session.rev())));
             app.nav_results_gen = Some(app.session.find.results_gen);
         } else {
             app.session.find.clear_results();

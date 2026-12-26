@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::{Path, Pos, StoryRef};
 
-use super::{find_pattern, pos_json, sel_result};
+use super::{find_pattern, parse_pos, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 /// Ribbon location of the linked Cut, Copy and Paste commands.
@@ -126,10 +126,10 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("edit.find", "Find", "Home › Editing", find)
             .key("Mod+F")
-            .params(r#"{"text"?: string (omit to open Navigation), "matchCase"?: bool, "wholeWord"?: bool, "matchPrefix"?: bool, "matchSuffix"?: bool, "ignorePunct"?: bool, "ignoreSpace"?: bool, "wildcards"?: bool, "special"?: bool (^p ^t ^# … codes, default true), "regex"?: bool}"#)
+            .params(r#"{"text"?: string (omit to open Navigation), "fromStart"?: bool (first match in the current story), "origin"?: {Pos} (the first match at or after this position, wrapping to the first match; instead of the caret, and instead of fromStart), "matchCase"?: bool, "wholeWord"?: bool, "matchPrefix"?: bool, "matchSuffix"?: bool, "ignorePunct"?: bool, "ignoreSpace"?: bool, "wildcards"?: bool, "special"?: bool (^p ^t ^# … codes, default true), "regex"?: bool}"#)
             .pure(),
         CommandSpec::new("edit.advancedFind", "Advanced Find", "Home › Editing › Find", advanced_find)
-            .params(r#"{"text"?: string, …options of edit.find, "in"?: "main|selection", "highlight"?: bool}"#)
+            .params(r#"{"text"?: string, "matchCase"?: bool, "wholeWord"?: bool, "matchPrefix"?: bool, "matchSuffix"?: bool, "ignorePunct"?: bool, "ignoreSpace"?: bool, "wildcards"?: bool, "special"?: bool (^p ^t ^# … codes, default true), "regex"?: bool, "in"?: "main|selection", "highlight"?: bool} — unlike edit.find it never moves the selection to a match, so it has no "fromStart""#)
             .pure(),
         CommandSpec::new("edit.findNext", "Find Next", "Home › Editing › Find", |s, v| {
             read_opts(s, v);
@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"tab"?: "find|replace|goto" (default replace)}"#)
         .pure(),
         CommandSpec::new("edit.replaceAll", "Replace All", "Home › Editing › Replace", |s, v| replace_all(s, v, MAX_MATCHES))
-            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed."#),
+            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), "matchCase"?: bool, "wholeWord"?: bool, "matchPrefix"?: bool, "matchSuffix"?: bool, "ignorePunct"?: bool, "ignoreSpace"?: bool, "wildcards"?: bool, "special"?: bool (^p ^t ^# … codes, default true), "regex"?: bool} (no "fromStart": every match is replaced, wherever the caret is; with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed."#),
         CommandSpec::new("edit.goto", "Go To", "Home › Editing › Find", goto)
             .key("Mod+Alt+G / F5")
             .params(r#"{"page"?: n, "pageBy"?: int (pages forward, negative back, from the caret's page), "bookmark"?: string (selects its text), "paragraph"?: n}; none opens Find and Replace on its Go To tab"#)
@@ -835,9 +835,13 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
     s.find.set_results(search(s, story)?, story, false);
     s.find.results_revision = Some((s.rev(), story));
     s.find.results_selection = None;
-    // Select the first match after the caret.
-    let caret = s.sel.focus.clone();
-    let idx = s.find.results.iter().position(|(a, _)| *a >= caret).unwrap_or(0);
+    // `origin` replaces the caret as the place the search resumes from; without it the caret is used, or the story's start with `fromStart`.
+    let origin = v.get("origin").filter(|o| !o.is_null()).and_then(parse_pos);
+    let idx = match origin {
+        Some(o) => s.find.results.iter().position(|(a, _)| *a >= o).unwrap_or(0),
+        None if p::bool(v, "fromStart") == Some(true) => 0,
+        None => s.find.results.iter().position(|(a, _)| *a >= s.sel.focus).unwrap_or(0),
+    };
     s.find.current = idx;
     if let Some((a, b)) = s.find.results.get(idx).cloned() {
         s.sel = Selection { anchor: a, focus: b };
@@ -956,9 +960,10 @@ const SEARCH_BOOL_PARAMS: &[&str] =
 
 /// Validate search options before mutating retained search state or the document. `null`
 /// parameters or values count as absent, matching `p::props` and `read_opts`.
-fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Result<(), CmdError> {
+fn validate_search_params(s: &Session, v: &Value, replacing: bool) -> Result<(), CmdError> {
     let empty = serde_json::Map::new();
     let params = if v.is_null() { &empty } else { v.as_object().ok_or_else(|| CmdError::Params("parameters must be an object".into()))? };
+    let is_bool = |key: &str| SEARCH_BOOL_PARAMS.contains(&key) || (!replacing && key == "fromStart");
     for (key, value) in params {
         if value.is_null() {
             continue;
@@ -967,18 +972,22 @@ fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Resul
             if !value.is_string() {
                 return Err(CmdError::Params(format!("`{key}` must be a string")));
             }
-        } else if SEARCH_BOOL_PARAMS.contains(&key.as_str()) && !value.is_boolean() {
+        } else if key == "origin" && !replacing {
+            if parse_pos(value).is_none() {
+                return Err(CmdError::Params("`origin` must be a position".into()));
+            }
+        } else if is_bool(key) && !value.is_boolean() {
             return Err(CmdError::Params(format!("`{key}` must be a boolean")));
         }
     }
     // Both replacement commands need a query (given or retained). Keep the established error
     // for a missing query even when the caller supplied a misspelled field instead.
-    if requires_query {
+    if replacing {
         need_query(s, v)?;
     }
     if let Some(key) = params.keys().find(|key| {
         let k = key.as_str();
-        !SEARCH_STR_PARAMS.contains(&k) && !SEARCH_BOOL_PARAMS.contains(&k)
+        !SEARCH_STR_PARAMS.contains(&k) && !is_bool(k) && !(k == "origin" && !replacing)
     }) {
         return Err(CmdError::Params(format!("unknown parameter `{key}`")));
     }

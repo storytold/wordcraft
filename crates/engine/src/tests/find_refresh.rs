@@ -399,3 +399,17 @@ fn edit_snapshot_restore_preserves_retained_undo_metadata_after_joined_edit() {
     assert_eq!(s.find.results_selection, Some((Pos::body(0, 0), Pos::body(0, 3))));
     assert_eq!(offsets(&mut s), [(0, 3)]);
 }
+
+#[test]
+fn find_origin_picks_the_first_match_at_or_after_it_instead_of_the_caret() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "cat one cat two cat three"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    let origin = serde_json::to_value(Pos::body(0, 5)).unwrap();
+    run(&mut s, "edit.find", json!({"text": "cat", "origin": origin}));
+    assert_eq!(s.sel.ordered().0.off, 8, "the match after the origin, not the one after the caret");
+    let past = serde_json::to_value(Pos::body(0, 24)).unwrap();
+    run(&mut s, "edit.find", json!({"text": "cat", "origin": past}));
+    assert_eq!(s.sel.ordered().0.off, 0, "wraps to the first match");
+    assert!(s.run("edit.find", &json!({"text": "cat", "origin": "start"})).is_err());
+}
