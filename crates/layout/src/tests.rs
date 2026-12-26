@@ -27,6 +27,7 @@ pub(crate) mod linear;
 mod missing_glyphs;
 mod nbsp;
 mod nested_cant_split;
+mod nested_float;
 mod nested_table;
 mod numeral;
 mod pages;
@@ -14237,9 +14238,11 @@ fn a_cells_end_mark_below_its_floating_table_adds_no_line() {
     // A table first in its cell isn't raised above the cell's top: no line for the mark.
     let (g, line, _, _) = gap(-2.0, 0, false, 0.0, 0.0, "");
     assert!(g < line * 1.5, "no line below a table first in its cell: gap {g}, line {line}");
-    // Raised above text before it in the cell, the table leaves the mark its line, as in Word.
-    let (g, line, _, _) = gap(-2.0, 1, false, 0.0, 0.0, "");
-    assert!(g > line * 1.5, "the mark keeps its line below a raised table: gap {g}, line {line}");
+    // Raised over the paragraph before it in the cell, the table pushes that one below itself, and
+    // the cell ends with it: the mark adds no line, and stands on that one's.
+    let (g, line, _, mark) = gap(-2.0, 1, false, 0.0, 0.0, "");
+    assert!(g > line * 1.5 && g < line * 2.5, "only the paragraph before goes below a raised table: gap {g}, line {line}");
+    assert!(mark > line * 0.5 && mark < line * 1.5, "the mark's line starts {mark} above the text below the table");
     // A mark whose own space before already takes it below the table wasn't pushed: it keeps its line.
     let (g, line, _, _) = gap(0.0, 0, false, 60.0, 0.0, "");
     assert!(g > 60.0 + line * 0.5, "the mark below the table by its space before keeps its line: gap {g}, line {line}");

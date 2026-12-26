@@ -8,8 +8,8 @@ use super::page::{PageFrame, margin_y};
 use super::placed::Placed;
 use super::table_flow::below;
 use super::{
-    Anchor, Arc, Block, Blocks, Border, Document, Float, FloatAlign, HashMap, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat, TextDirection,
-    Wrap, WrapText, display, para, table,
+    Anchor, Arc, Block, Blocks, Border, Document, Float, FloatAlign, HashMap, InlineObject, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat,
+    TextDirection, Wrap, WrapText, display, para, table,
 };
 
 /// Cell identity is independent of optional table-style formatting.
@@ -306,6 +306,10 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let mut prev_style: Option<(String, bool)> = None;
     let mut last_top = 0.0f32;
     let mut mark_top = None;
+    // In a cell, the plain paragraph right before a floating table, and, when that table was raised
+    // over it, whether it went below the table (see `Above`).
+    let mut last_para: Option<Above> = None;
+    let mut raised = None;
     // Word has no frames in a text box: a framed paragraph there (its style's frame, usually)
     // runs with the box's text (#2357).
     let frames = !matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
@@ -319,6 +323,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     for (i, b) in blocks.iter().enumerate() {
         last_top = y;
         mark_top = None;
+        let over = last_para.take();
         let mut path = prefix.to_vec();
         path.push(i as u32);
         match &**b {
@@ -488,9 +493,11 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 let last = i + 1 == blocks.len();
                 let normal = || pl.rp.style == "Normal" || ctx.doc.styles.get(&pl.rp.style).is_none();
                 let after = if last && (pl.rp.after_auto || (in_cell && ctxl && normal())) { 0.0 } else { pl.rp.space_after };
+                let y_text = y;
                 y += edges.top + pl.height + edges.bottom;
                 // One going on from the line of the paragraph before ends below that line (#3986).
                 y = TakenUp::end(taken.as_ref(), ctx, (y, after), outer_joined);
+                last_para = Above::new(blocks, i + 1, &pl, pushed, (y_text, applied)).filter(|_| in_cell && taken.is_none() && joint.is_none());
                 prev_after = after;
                 prev_after_auto = pl.rp.after_auto;
                 prev_listed = listed;
@@ -518,6 +525,9 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }) {
                     continue;
                 }
+                let over =
+                    over.filter(|_| t.props.float.zip(table_areas.last()).is_some_and(|(f, area)| area.y + f.dist_from_text()[1] < last_top - 0.01));
+                raised = over.map(|over| over.keep_clear(ctx, &mut items, &excl, (width, table), &mut y));
             }
         }
     }
@@ -525,7 +535,57 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, raised, table_areas, page_table_wraps }
+}
+
+/// A paragraph of a cell right before a floating table. Word keeps its lines clear of the table
+/// when that is raised over them, as it does in the body (`EarlyFloats`); the table stays where
+/// it was placed. Multiple spacing's extra room below a line is no part of it (docxide-pdf
+/// `nested-adjacent-*`, `nested-negative-*`).
+/// shortcut: only the paragraph right before the table, without a number, shading, border,
+/// drawing, footnote reference, simple field or equation; a table raised over more needs the cell
+/// laid out again, as the body is.
+struct Above<'a> {
+    para: &'a Paragraph,
+    /// Its lines among the box's items.
+    item: usize,
+    top: f32,
+    before: f32,
+    height: f32,
+}
+
+impl<'a> Above<'a> {
+    /// The paragraph before block `next`, laid out as `pl` with its lines at `item`, the first at
+    /// `top` below its space before.
+    fn new(blocks: &'a Blocks, next: usize, pl: &ParaLayout, item: usize, (top, before): (f32, f32)) -> Option<Self> {
+        let floats = matches!(blocks.get(next).map(|b| &**b), Some(Block::Table(t)) if t.props.float.is_some());
+        let para = next.checked_sub(1).and_then(|i| blocks.get(i))?.as_para().filter(|_| floats)?;
+        let plain = pl.label.is_none() && pl.rp.shading.is_none() && pl.rp.borders.is_none() && para.objects.iter().all(InlineObject::is_marker);
+        plain.then_some(Self { para, item, top, before, height: pl.height })
+    }
+
+    /// Lays the paragraph out around the areas `excl` if its text reaches into the last one, of a
+    /// table anchored at `y`, which moves with what the paragraph gains. Says whether its first line
+    /// went below that table.
+    fn keep_clear(
+        &self,
+        ctx: &mut Ctx,
+        items: &mut [Placed],
+        excl: &[WrapArea],
+        (width, table): (f32, Option<&para::CellText>),
+        y: &mut f32,
+    ) -> bool {
+        let (Some(Placed::Lines { para, l1, y: line_y, .. }), Some((area, ..))) = (items.get_mut(self.item), excl.last()) else { return false };
+        if para.lines.last().is_none_or(|l| self.top + l.top + l.height - l.leading <= area.y) {
+            return false;
+        }
+        let around = ctx.para_labelled(self.para, width, table, &rel_exclusions(excl, 0.0, self.top, self.before), self.before, None);
+        *line_y = self.top + around.lines.first().map_or(0.0, |l| l.top.max(0.0));
+        *l1 = around.lines.len();
+        *y += around.height - self.height;
+        *para = around;
+        *line_y >= area.bottom() - 0.01
+    }
 }
 
 /// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
@@ -635,6 +695,9 @@ pub(crate) struct BoxLayout {
     /// Where the last paragraph's last line starts when that line holds only the paragraph mark,
     /// after a closing line break (`text<w:br/>¶`).
     pub(crate) mark_top: Option<f32>,
+    /// When the last floating table was raised over the paragraph before it and that paragraph
+    /// laid out around it ([`Above`]): whether the paragraph went below the table.
+    pub(crate) raised: Option<bool>,
 }
 
 /// Where floating table `tl` goes in a box `width` wide whose next paragraph starts at `y`, and

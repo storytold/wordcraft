@@ -1182,7 +1182,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
                 (items, len)
             } else {
-                let BoxLayout { mut items, mut height, floats_bottom, last_top, mark_top, table_areas, .. } = layout_box(
+                let BoxLayout { mut items, mut height, floats_bottom, last_top, mark_top, raised, table_areas, .. } = layout_box(
                     ctx,
                     BoxInput {
                         context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], clamp: true },
@@ -1199,8 +1199,11 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     // after (Word: "text<w:br/>¶" rows are as tall as their text, 0 or 12pt after).
                     if let Some(top) = mark_top.filter(|_| cell.props.hide_mark) {
                         height = top;
-                    } else if hide_end_mark_below_float(&cell.blocks, &mut items, EndMark { depth: cpath.len(), last_top, areas: &table_areas }) {
-                        height = last_top;
+                    } else {
+                        let mark = EndMark { depth: cpath.len(), last_top, raised, areas: &table_areas };
+                        if hide_end_mark_below_float(&cell.blocks, &mut items, mark) {
+                            height = last_top;
+                        }
                     }
                 }
                 for it in &mut items {
@@ -1267,6 +1270,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
 struct EndMark<'a> {
     depth: usize,
     last_top: f32,
+    raised: Option<bool>,
     areas: &'a [Rect],
 }
 
@@ -1276,39 +1280,43 @@ struct EndMark<'a> {
 /// inside the cell (the caret and the end-of-cell marker stay off the next row), and says
 /// whether the cell drops it. A mark that shows something (a number, shading, a border) keeps
 /// its line.
-/// A table raised above text before it in the cell keeps the line in Word. One first in its
-/// cell counts as not raised: Word keeps it at the cell's top (WordCraft still draws it a
-/// little above).
+/// A table raised over text that WordCraft doesn't lay out around it (see `Above`) leaves the
+/// mark its line. One first in its cell counts as not raised: Word keeps it at the cell's top
+/// (WordCraft still draws it a little above).
 fn hide_end_mark_below_float(blocks: &Blocks, items: &mut [Placed], at: EndMark<'_>) -> bool {
-    let EndMark { depth, last_top, areas } = at;
+    let EndMark { depth, last_top, raised, areas } = at;
     let n = blocks.len();
     if !blocks.last().and_then(|b| b.as_para()).is_some_and(|p| crate::flow::only_markers(p, 0..p.text.len())) {
         return false;
     }
     let Some(Block::Table(t)) = n.checked_sub(2).and_then(|i| blocks.get(i)).map(|b| &**b) else { return false };
     let (Some(f), Some(area)) = (t.props.float, areas.last()) else { return false };
-    // The table as placed (its area less its distance from the text) starts at the mark's top.
-    if (area.y + f.dist_from_text()[1]).max(0.0) < last_top - 0.01 {
+    // The table as placed (its area less its distance from the text) starts at the mark's top,
+    // or the text it was raised over keeps clear of it.
+    if raised.is_none() && (area.y + f.dist_from_text()[1]).max(0.0) < last_top - 0.01 {
         return false;
     }
     let last = u32::try_from(n.saturating_sub(1)).unwrap_or(u32::MAX);
-    // Pushed below the floats: a line moved past an exclusion starts below its paragraph's top.
-    let Some(y) = items.iter_mut().find_map(|it| match it {
+    // Pushed below the floats: a line moved past an exclusion starts below its paragraph's top,
+    // or the paragraph comes after text pushed there.
+    let text_pushed = raised == Some(true);
+    let Some((y, line)) = items.iter_mut().find_map(|it| match it {
         Placed::Lines { path, para, y, .. }
             if path.0.len() == depth + 1
                 && path.0.last() == Some(&last)
-                && para.lines.first().is_some_and(|l| l.top > 0.01)
+                && (text_pushed || para.lines.first().is_some_and(|l| l.top > 0.01))
                 && para.label.is_none()
                 && para.rp.shading.is_none()
                 && !para.rp.borders.is_some_and(|b| b.any_visible()) =>
         {
-            Some(y)
+            Some((y, para.lines.first().map_or(0.0, |l| l.height)))
         }
         _ => None,
     }) else {
         return false;
     };
-    *y = last_top;
+    // After text pushed below the table: on that text's last line, not above it over the table.
+    *y = if text_pushed { last_top - line } else { last_top };
     true
 }
 
