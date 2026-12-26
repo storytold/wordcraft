@@ -123,7 +123,9 @@ impl App {
         #[cfg(target_os = "macos")]
         if let Some(owner) = self.app.file_panel_owner() {
             let window = self.app.window_viewport(owner).and_then(|viewport| self.dialog_windows.get(viewport));
-            if window.is_some() {
+            // Open is a free-standing panel on macOS, even after the last window closed.
+            // With a window, wait for its handle so Save can still attach as a sheet.
+            if window.is_some() || self.app.window_count() == 0 {
                 self.app.submit_file_panel(owner);
             }
             // The native macOS backend resolves the borrowed handle and starts the sheet

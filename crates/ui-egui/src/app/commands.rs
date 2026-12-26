@@ -567,7 +567,15 @@ impl WordApp {
         // Opening a file, or a new document from a template, reads a file that may be protected.
         let retry = matches!(id, "file.open" | "file.newFromTemplate").then(|| params.clone());
         let retry_path = retry.clone();
+        // A successful New or Open leaves Home. While the picker is pending or cancelled,
+        // no document has opened and Home stays available.
+        let from_home =
+            matches!(id, "file.new" | "file.newFromTemplate" | "file.open") && !self.has_document() && self.ui.backstage && self.keeps_app_open();
         let r = self.execute(id, params);
+        if from_home && r.is_ok() && self.has_document() {
+            self.ui.backstage = false;
+            self.canvas.focus_page_after_pass();
+        }
         if let (Err(e), Some(params)) = (&r, retry)
             && wordcraft_engine::io::needs_password(e)
         {
@@ -855,6 +863,14 @@ impl WordApp {
         Ok(json!({"answered": answer}))
     }
 
+    /// Opening a File page can bring back a dismissed Home window on macOS.
+    fn set_backstage_visible(&mut self, visible: bool) {
+        self.ui.backstage = visible;
+        if visible {
+            self.windows.show_empty_window();
+        }
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -886,7 +902,7 @@ impl WordApp {
                 }
                 let was_shown = self.ui.backstage;
                 let was_page = self.ui.backstage_page.clone();
-                self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
+                self.set_backstage_visible(p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage));
                 if let Some(pg) = pg.filter(|p| *p != "close") {
                     crate::backstage::go_to_page(self, pg);
                 }

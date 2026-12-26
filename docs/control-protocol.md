@@ -7,7 +7,7 @@ A missing or invalid port after `--control` (not 1–65535) prints an error and 
 File › Options › Agents › Allow Agent Control off refuses it (the app says so and runs without
 it). It listens on `127.0.0.1` only. Agents don't need it: they use the [MCP server](mcp.md), which
 reaches the open window through [the agent link](#the-agent-link).
-Authenticate once per connection with the window's token (see
+Authenticate once per connection with the control server's token (see
 [Token](#token)), then send one JSON object per line; each gets one reply line:
 
 ```json
@@ -26,10 +26,15 @@ connection stays open.
 ## Token
 
 Any local program (and possibly a web page) can reach a loopback port, so every connection must
-authenticate with the window's token. Unless a token is supplied (below), once the port is bound
-the app writes a random token (256 bits, as hex) to
-`<settings>/control-key.<instance>` and removes the file when the window closes; a new start
-writes a new token. `WORDCRAFT_PROFILE_DIR` overrides the whole profile folder for isolated runs,
+authenticate with the control server's token. Unless you supply a token (below), WordCraft
+generates a fresh random token (256 bits, as hex) each time it starts the server and writes it
+to `<settings>/control-key.<instance>` after binding the port.
+
+On macOS, closing the last window leaves the `--control` server running and its generated token
+file in place. Use **Quit** (⌘Q) to end the session. WordCraft removes
+the generated token file on normal exit.
+
+`WORDCRAFT_PROFILE_DIR` overrides the whole profile folder for isolated runs,
 including recovery copies. See [local recovery](recovery.md). `<settings>` is the folder that holds the preferences: on Linux
 `$XDG_CONFIG_HOME/wordcraft` (by default `~/.config/wordcraft`), on macOS
 `~/Library/Application Support/WordCraft`, on Windows `%APPDATA%\WordCraft`. `<instance>` is the
@@ -63,7 +68,14 @@ tests you run yourself. `wordcraft-cli mcp` doesn't use it.
 While File › Options › Agents › *Let AI agents use this window* is on (saved as
 `integrations.connectAgents`, off by default), the window serves this channel for agents without
 `--control`, and stops when it goes off, with no restart. With the suite's `AI-MCP` flag, ArtCraft
-Launcher › Settings › AI agents › *Let AI agents use Craft apps* decides instead. Agents reach it
+Launcher › Settings › AI agents › *Let AI agents use Craft apps* decides instead.
+
+On macOS, dismissing the last window stops the agent link and discards queued requests under
+either setting. A temporary dialog such as About leaves it stopped. Opening Home or an editor
+window starts the link again if access is still enabled. An explicit `--control` server continues
+until WordCraft quits.
+
+Agents reach the link
 through `wordcraft-cli mcp` given the agent folders as both roots ([MCP server](mcp.md#in-the-open-window));
 nothing else needs setting up. File › Options › Agents shows where it stands; its Control Port is 0 (any free port)
 unless set there. Allow Agent Control off refuses it, as it refuses `--control`. A settings file
@@ -285,10 +297,14 @@ changes (`unsaved changes: pass save or force`); `{"save": true}` writes it firs
 file yet is an error, never a prompt) and then closes it; the bare form `{"method": "file.close", "params": {"force": true}}` (a method name that is a
 command id) is guarded the same way, and only a boolean `true` counts as `force`. A document
 without unsaved changes closes at once (#1268). Closing closes the document and its window, and
-the window focused before it becomes the active one. The last window stays open with no page,
-and `file.new` or `file.open` goes on from there (#1712); closing it doesn't quit the app. With
-`doc` naming a document in the background, `file.close` closes that document and its window under
-the same rule (unsaved changes need `{"force": true}`), and the active window stays active.
+the window focused before it becomes the active one. After the last document closes, the window
+stays open with no page (#1712). On macOS it shows File › Home if the Start screen is enabled.
+A second `file.close` on macOS dismisses the empty window when no dialog is open and returns
+`{"closed": true}` without quitting. With no window left, `file.close` returns `{"closed": false}`.
+Both `file.new` and `file.open` remain available.
+
+With `doc` naming a document in the background, `file.close` closes that document and its window
+under the same rule (unsaved changes need `{"force": true}`), and the active window stays active.
 
 When another window shows the same document, `file.close` closes only the window it is sent to:
 the document and its unsaved work stay open, so nothing is lost and the command is **not**

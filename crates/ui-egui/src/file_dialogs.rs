@@ -275,6 +275,17 @@ impl WordApp {
 
     /// Finishes what the dialog `d` was for with its answer `picked`.
     fn finish_dialog(&mut self, d: PendingDialog, picked: Picked) -> Option<Result<Value, String>> {
+        // With no window, the Open picker cannot report a failure in the status bar.
+        // The generic unavailable message below includes Linux-specific setup advice.
+        if matches!(d.after, AfterPick::OpenDocument { .. })
+            && let Picked::Unavailable(reason) | Picked::Failed(reason) = &picked
+            && self.window_count() == 0
+        {
+            let message = crate::i18n::fmt(tl!("Couldn't open the file picker. {error}"), &[("error", reason)]);
+            self.alert_windowless_open_failure(&message);
+            self.status(message);
+            return Some(self.finish_pick(d.after, None));
+        }
         match picked {
             Picked::Cancelled => Some(self.finish_pick(d.after, None)),
             Picked::Unavailable(cause) => {
