@@ -1047,3 +1047,56 @@ fn interface_size_steps_from_auto_percent() {
     let stepped = h.state().ui.interface_size.percent().expect("stepping from Auto should set a manual percent");
     assert!(stepped > 51, "stepping up from Auto should start from Auto size, got {stepped}%");
 }
+
+/// Polish numeral choices use the numerals context without changing stored IDs.
+#[test]
+fn polish_numeral_labels_keep_context_and_ids() {
+    if !crate::i18n::catalogs_embedded() {
+        return;
+    }
+
+    let mut a = app();
+    a.run("ui.language", json!({"value": "pl"})).unwrap();
+
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(crate::i18n::current().code(), "pl");
+
+    let labels = super::Strings::build(h.state_mut(), 1.0).numerals;
+    let expected = [
+        ("arabic", "Arabskie"),
+        ("hindi", "Arabsko-indyjskie"),
+        ("context", "Kontekstowe"),
+        ("system", "Systemowe"),
+    ];
+
+    assert_eq!(
+        labels.iter().map(|(id, label)| (id.as_str(), label.as_str())).collect::<Vec<_>>(),
+        expected.to_vec()
+    );
+
+    h.state_mut().run("ui.language", json!({"value": "en"})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(crate::i18n::current().code(), "en");
+
+    let labels = super::Strings::build(h.state_mut(), 1.0).numerals;
+    let expected = [
+        ("arabic", "Arabic"),
+        ("hindi", "Hindi"),
+        ("context", "Context"),
+        ("system", "System"),
+    ];
+
+    assert_eq!(
+        labels.iter().map(|(id, label)| (id.as_str(), label.as_str())).collect::<Vec<_>>(),
+        expected.to_vec()
+    );
+}
