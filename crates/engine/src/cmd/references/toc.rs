@@ -115,18 +115,61 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
         .unwrap_or_default();
     let tc = f.has('f').then(|| f.arg('f').unwrap_or("").to_ascii_uppercase());
     let tc_levels = f.arg('l').and_then(level_range).unwrap_or((1, 9));
-    let mut v = Vec::new();
+    let mut v: Vec<TocEntry> = Vec::new();
     // Every numbered paragraph advances the list counters, so an entry carries the number its
     // heading shows (`1.1`), followed by the level's separator, as Word writes it.
     let mut counters = Counters::default();
     // The paragraph before ended a section: the lists that start over there do (#7382).
     let mut section_ended = false;
+    // Entries are taken as the body reads with its tracked changes accepted (#4535). Accepting a
+    // deleted paragraph mark removes a paragraph left with nothing at all, so the next one keeps
+    // its own properties; anything else left (text, a picture, a bookmark) takes the next paragraph
+    // in, and the result keeps its properties. Before a table nothing can join.
+    // The entry the paragraphs being joined add their text to: its index in `v`, number and text.
+    let mut joined: Option<(usize, Option<String>, String)> = None;
+    let mut joining = false;
     for path in s.doc.para_paths(StoryRef::Body) {
         if std::mem::take(&mut section_ended) {
             counters.section_break(&s.doc.numbering);
         }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        section_ended = p.section.is_some();
+        // The TOC's own paragraphs are replaced on update, so they take nothing in.
+        let toc_own = p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC")) || toc_field(p).is_some();
+        let joins = p.mark.del.is_some() && !toc_own && crate::cmd::has_next_para(s, StoryRef::Body, &path);
+        // The section of the last paragraph joined is the one the result keeps.
+        section_ended = p.section.is_some() && !joins;
+        if std::mem::replace(&mut joining, joins) {
+            // Joined into the paragraph before: no number, style or entry of its own.
+            if let Some((_, _, text)) = joined.as_mut() {
+                text.push_str(&p.final_text());
+            }
+            if !joins && let Some((at, number, text)) = joined.take() {
+                match entry_text(number, &text) {
+                    Some(text) => {
+                        if let Some(e) = v.get_mut(at) {
+                            e.text = text;
+                        }
+                    }
+                    None if at < v.len() => {
+                        v.remove(at);
+                    }
+                    None => {}
+                }
+            }
+            tc_entries(p, &path, tc.as_deref(), tc_levels, &mut v);
+            continue;
+        }
+        // The last paragraph of its container, with no section break, in a container that keeps
+        // another paragraph: accepting its deleted mark removes it whole (`remove_trailing_para`).
+        let trailing = p.mark.del.is_some()
+            && p.section.is_none()
+            && s.doc.block(StoryRef::Body, &path.with_last(path.last().saturating_add(1))).is_none()
+            && s.doc.container(StoryRef::Body, &path).is_some_and(|c| c.iter().filter(|b| b.as_para().is_some()).count() > 1);
+        if (joins || trailing) && p.runs.iter().all(|r| r.props.del.is_some()) && !is_left_alone_in_its_container(s, &path) {
+            // Removed whole once accepted: it takes no number, so the headings after it keep theirs.
+            joining = false;
+            continue;
+        }
         let number = p
             .props
             .numbering
@@ -160,29 +203,71 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             (a..=b).contains(&l).then_some(l)
         });
         if let Some(l) = by_style.or(by_outline).or(if hidden { None } else { by_heading }) {
-            let t = p.plain_text().replace(['\u{000C}', '\n', '\t'], " ").trim().to_string();
-            if !t.is_empty() {
-                let text = number.map_or_else(|| t.clone(), |n| format!("{n}{t}"));
+            // The heading without its tracked-deleted text (#4535).
+            if joins {
+                // Its text is known once the paragraphs it takes in are; it keeps this place.
+                joined = Some((v.len(), number, p.final_text()));
+                v.push(TocEntry { path: path.clone(), level: l - 1, text: String::new(), lead });
+            } else if let Some(text) = entry_text(number, &p.final_text()) {
                 v.push(TocEntry { path: path.clone(), level: l - 1, text, lead });
             }
         }
-        if let Some(id) = &tc {
-            for off in p.object_offsets() {
-                let Some(InlineObject::Field { instr, .. }) = p.object_at(off) else { continue };
-                let c = FieldCode::parse(instr);
-                if c.name != "TC" {
-                    continue;
-                }
-                let kind = c.arg('f').unwrap_or("C").to_ascii_uppercase();
-                let l = c.arg('l').and_then(|l| l.trim().parse::<u8>().ok()).unwrap_or(1).clamp(1, 9);
-                let text = c.args.first().map(|t| t.trim().to_string()).unwrap_or_default();
-                if (id.is_empty() || *id == kind) && (tc_levels.0..=tc_levels.1).contains(&l) && !text.is_empty() {
-                    v.push(TocEntry { path: path.clone(), level: l - 1, text, lead: off });
-                }
-            }
-        }
+        tc_entries(p, &path, tc.as_deref(), tc_levels, &mut v);
     }
     v
+}
+
+/// Whether the paragraph at `path`, whose text and mark are tracked-deleted, is the one paragraph
+/// Accept All leaves in its container: it is the first paragraph there, and every block after it
+/// is a paragraph deleted as a whole too, the last without a section break. Accept All goes from
+/// the end, removing each of those but never the container's last paragraph, so the first one
+/// stays, emptied, and keeps its number.
+fn is_left_alone_in_its_container(s: &Session, path: &Path) -> bool {
+    let Some(container) = s.doc.container(StoryRef::Body, path) else { return false };
+    let at = path.last();
+    if container.iter().take(at).any(|b| b.as_para().is_some()) {
+        return false;
+    }
+    let mut after = container.iter().skip(at.saturating_add(1)).peekable();
+    if after.peek().is_none() {
+        return false;
+    }
+    while let Some(b) = after.next() {
+        let Some(q) = b.as_para() else { return false };
+        if q.mark.del.is_none() || !q.runs.iter().all(|r| r.props.del.is_some()) || (after.peek().is_none() && q.section.is_some()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// An entry's text: the heading's text on one line after its number, or `None` when it has none.
+fn entry_text(number: Option<String>, text: &str) -> Option<String> {
+    let t = text.replace(['\u{000C}', '\n', '\t'], " ").trim().to_string();
+    (!t.is_empty()).then(|| number.map_or_else(|| t.clone(), |n| format!("{n}{t}")))
+}
+
+/// The entries of the TC fields in `p` that the TOC's `\f` (`id`) and `\l` (`levels`) take.
+fn tc_entries(p: &Paragraph, path: &Path, id: Option<&str>, levels: (u8, u8), v: &mut Vec<TocEntry>) {
+    let Some(id) = id else { return };
+    // A TC field in tracked-deleted text is gone once accepted, like the text (#4535).
+    let deleted = p.deleted_ranges();
+    for off in p.object_offsets() {
+        if deleted.iter().any(|r| r.contains(&off)) {
+            continue;
+        }
+        let Some(InlineObject::Field { instr, .. }) = p.object_at(off) else { continue };
+        let c = FieldCode::parse(instr);
+        if c.name != "TC" {
+            continue;
+        }
+        let kind = c.arg('f').unwrap_or("C").to_ascii_uppercase();
+        let l = c.arg('l').and_then(|l| l.trim().parse::<u8>().ok()).unwrap_or(1).clamp(1, 9);
+        let text = c.args.first().map(|t| t.trim().to_string()).unwrap_or_default();
+        if (id.is_empty() || id == kind) && (levels.0..=levels.1).contains(&l) && !text.is_empty() {
+            v.push(TocEntry { path: path.clone(), level: l - 1, text, lead: off });
+        }
+    }
 }
 
 /// The TOC block range in the body: the paragraph holding the TOC field and the TOC entries after
