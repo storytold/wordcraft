@@ -811,3 +811,202 @@ fn batch_walk_skips_escaping_file_symlinks_but_validates_in_tree_and_explicit_sy
         assert_batch_json_row_matches_single_file_raw(exp_lines[idx], &one.stdout, path);
     }
 }
+
+/// Real-OS deep-path regression (Item 3): from a working directory whose absolute path exceeds the
+/// OS path limit so `canonicalize("directory")` fails with `File name too long`, a short relative
+/// operand `directory` still validates link-free trees, trees with non-candidate links
+/// (`other.txt -> item`), and trees with relative in-tree links (`linked.docx -> item`), while
+/// failing closed on an unverified escaping absolute link.
+#[cfg(target_os = "macos")]
+#[test]
+fn batch_walk_under_uncanonicalizable_deep_root_handles_regular_and_non_candidate_links() {
+    let scratch = Scratch::new("deep-root");
+    let sample = scratch.0.join("sample.docx");
+    assert!(cli().args(["run", "--template", "sample", "--save", &sample.to_string_lossy()]).output().unwrap().status.success());
+    let sample_bytes = std::fs::read(&sample).unwrap();
+
+    // Build a directory chain whose canonical path exceeds macOS PATH_MAX (1024 bytes) using short
+    // relative `mkdir` steps via child processes so the test process CWD is never mutated.
+    let seg = "d".repeat(120);
+    let mut depth = 0usize;
+    let mut cur = scratch.0.clone();
+    while cur.as_os_str().len() <= 1120 {
+        let next = cur.join(&seg);
+        if std::fs::create_dir(&next).is_err() {
+            // Once `cur` itself approaches PATH_MAX, step one segment at a time with `sh -c` from
+            // `cur`? Keep `cur` < 980 first, then add 2 more relative levels via a helper python/sh
+            // or openat. Simpler: stop `cur` at ~960 bytes (still valid for Command::current_dir!),
+            // then nest `sub/directory` inside it so `cur.join("sub").join("directory")` > 1050.
+            break;
+        }
+        cur = next;
+        depth += 1;
+    }
+
+    // Ensure `deep_parent` is valid as `current_dir` (< 1024 bytes) while `deep_parent/directory`
+    // exceeds macOS MAXPATHLEN (1024 bytes) after `/var` -> `/private/var` canonicalization.
+    let canon_cur = std::fs::canonicalize(&cur).unwrap();
+    let pad_len = 1015usize.saturating_sub(canon_cur.as_os_str().len());
+    let deep_parent = if pad_len > 2 {
+        let pad = cur.join("p".repeat(pad_len.min(200)));
+        std::fs::create_dir(&pad).unwrap();
+        pad
+    } else {
+        cur.clone()
+    };
+
+    // Guard cleanup: shorten all long segment names bottom-up before `Scratch::drop` runs
+    // `remove_dir_all`, so cleanup never trips over PATH_MAX.
+    struct DeepCleanup {
+        base: PathBuf,
+        seg: String,
+        depth: usize,
+        deep_parent: PathBuf,
+        dir_name: &'static str,
+        pad_name: Option<std::ffi::OsString>,
+    }
+    impl Drop for DeepCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("/bin/rm").args(["-rf", self.dir_name]).current_dir(&self.deep_parent).status();
+            let mut chain = vec![self.base.clone()];
+            for _ in 0..self.depth {
+                let next = chain.last().unwrap().join(&self.seg);
+                chain.push(next);
+            }
+            if let Some(pad) = &self.pad_name {
+                let p = chain.last().unwrap().join(pad);
+                let _ = std::fs::remove_dir_all(&p);
+            }
+            for i in (1..chain.len()).rev() {
+                let parent = &chain[i - 1];
+                let old = &chain[i];
+                let short = parent.join("x");
+                let _ = std::fs::rename(old, &short);
+                let _ = std::fs::remove_dir_all(&short);
+            }
+        }
+    }
+    let dir_name = "directory-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let _cleanup = DeepCleanup {
+        base: scratch.0.clone(),
+        seg: seg.clone(),
+        depth,
+        deep_parent: deep_parent.clone(),
+        dir_name,
+        pad_name: (deep_parent != cur).then(|| deep_parent.file_name().unwrap().to_os_string()),
+    };
+
+    // Create `directory` inside `deep_parent` with a name long enough that its canonical path
+    // fails `canonicalize` (`os error 63`), yet relative `directory/f.docx` succeeds.
+    let dir_in_parent = deep_parent.join(dir_name);
+    let make_dir = Command::new("/bin/mkdir").arg(dir_name).current_dir(&deep_parent).status().unwrap();
+    assert!(make_dir.success(), "mkdir inside deep_parent failed");
+    let canon_probe = std::fs::canonicalize(&dir_in_parent);
+    assert!(
+        canon_probe.is_err(),
+        "expected canonicalize({}) to exceed macOS PATH_MAX (len={}): {canon_probe:?}",
+        dir_in_parent.display(),
+        dir_in_parent.as_os_str().len()
+    );
+
+    // 1. Link-free tree: `directory/f.docx` -> PASS, exit 0.
+    let write_file = |rel: &str, bytes: &[u8]| {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\"", "sh", rel])
+            .current_dir(&deep_parent)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        assert!(child.wait().unwrap().success(), "write {rel}");
+    };
+    write_file(&format!("{dir_name}/f.docx"), &sample_bytes);
+
+    let out = cli().args(["validate", dir_name]).current_dir(&deep_parent).output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!((out.status.code(), stderr.as_str()), (Some(0), ""), "link-free deep walk failed: {stdout}");
+    assert!(stdout.contains(&format!("{dir_name}/f.docx: PASS (0 findings)")), "{stdout}");
+    assert!(stdout.contains("1 files: 1 passed, 0 failed, 0 incomplete, 0 errors"), "{stdout}");
+
+    // 2. Non-candidate link (`other.txt -> item`) only: behaves identically to base (PASS, exit 0).
+    write_file(&format!("{dir_name}/item"), &sample_bytes);
+    assert!(Command::new("/bin/ln").args(["-s", "item", &format!("{dir_name}/other.txt")]).current_dir(&deep_parent).status().unwrap().success());
+    let out = cli().args(["validate", dir_name]).current_dir(&deep_parent).output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "non-candidate link deep walk failed: {stdout}");
+    assert!(stdout.contains("1 files: 1 passed, 0 failed, 0 incomplete, 0 errors"), "{stdout}");
+
+    // 3. Relative in-tree eligible link (`linked.docx -> item`): stays inside root_fd, PASS, exit 0.
+    assert!(Command::new("/bin/ln").args(["-s", "item", &format!("{dir_name}/linked.docx")]).current_dir(&deep_parent).status().unwrap().success());
+    let out = cli().args(["validate", dir_name]).current_dir(&deep_parent).output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "relative in-tree link deep walk failed: {stdout}");
+    assert!(stdout.contains("2 files: 2 passed, 0 failed, 0 incomplete, 0 errors"), "{stdout}");
+
+    // 4. Absolute escaping link (`escape.docx -> outside_fail`) under uncanonicalizable root:
+    // fails closed with an error row rather than admitting an unverified link.
+    let outside_fail = scratch.0.join("outside-fail.docx");
+    std::fs::write(&outside_fail, failing_docx("deep-escape")).unwrap();
+    assert!(
+        Command::new("/bin/ln")
+            .args(["-s", &outside_fail.to_string_lossy(), &format!("{dir_name}/escape.docx")])
+            .current_dir(&deep_parent)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = cli().args(["validate", dir_name]).current_dir(&deep_parent).output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "unverified escaping link must fail closed: {stdout}");
+    assert!(stdout.contains(&format!("{dir_name}/escape.docx: ERROR cannot read file metadata:")), "{stdout}");
+    assert!(stdout.contains("3 files: 2 passed, 0 failed, 0 incomplete, 1 errors"), "{stdout}");
+}
+
+/// End-to-end check for Item 4: a listable, non-searchable (`chmod 0444`) directory emits the raw
+/// OS permission error for a regular `.docx` file while preserving the `cannot read file metadata:`
+/// prefix for a walked symlink failure.
+#[cfg(unix)]
+#[test]
+fn batch_unsearchable_directory_matches_base_raw_error_for_regular_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("chmod-0444");
+    let list = scratch.0.join("list");
+    std::fs::create_dir_all(&list).unwrap();
+    let reg = list.join("a-file.docx");
+    let link = list.join("b-link.docx");
+    assert!(cli().args(["run", "--template", "sample", "--save", &reg.to_string_lossy()]).output().unwrap().status.success());
+    std::os::unix::fs::symlink(&reg, &link).unwrap();
+
+    let original = std::fs::metadata(&list).unwrap().permissions();
+    std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let probe = std::fs::symlink_metadata(&reg);
+
+    let list_s = list.to_string_lossy().into_owned();
+    let (text_bytes, text_err, text_code) = run_batch(&[&list_s, "--jobs", "1"], "on");
+    let (json_bytes, json_err, json_code) = run_batch(&[&list_s, "--json", "--jobs", "1"], "on");
+
+    std::fs::set_permissions(&list, original).unwrap();
+
+    if let Err(os_err) = probe {
+        let raw_err = os_err.to_string();
+        assert_eq!((text_code, text_err.as_str()), (Some(1), ""));
+        assert_eq!((json_code, json_err.as_str()), (Some(1), ""));
+
+        let text = String::from_utf8(text_bytes).unwrap();
+        let tlines: Vec<&str> = text.lines().collect();
+        assert_eq!(tlines.len(), 3, "{text}");
+        assert_eq!(tlines[0], format!("{}: ERROR {raw_err}", reg.display()));
+        assert_eq!(tlines[1], format!("{}: ERROR cannot read file metadata: {raw_err}", link.display()));
+
+        let json = String::from_utf8(json_bytes).unwrap();
+        let jlines: Vec<&str> = json.lines().collect();
+        assert_eq!(jlines.len(), 3, "{json}");
+        let reg_row: serde_json::Value = serde_json::from_str(jlines[0]).unwrap();
+        let link_row: serde_json::Value = serde_json::from_str(jlines[1]).unwrap();
+        assert_eq!(reg_row["error"], raw_err);
+        assert_eq!(link_row["error"], format!("cannot read file metadata: {raw_err}"));
+    }
+}

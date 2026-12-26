@@ -1604,9 +1604,45 @@ fn atomic_replace_file(scratch: &Path, tag: &str, target: &Path, contents: &[u8]
     std::fs::rename(&tmp, target).unwrap();
 }
 
+/// Atomically replace `target` with a distinct filesystem object holding `contents` of the exact
+/// same length while preserving `target`'s exact modification timestamp (`File::set_modified`),
+/// proving that verification binds to the object identifier rather than `(path, len, mtime)`.
+fn atomic_replace_preserving_mtime(scratch: &Path, tag: &str, target: &Path, contents: &[u8]) {
+    let before = std::fs::metadata(target).unwrap();
+    let orig_mtime = before.modified().unwrap();
+    assert_eq!(before.len(), contents.len() as u64, "same-length replacement precondition");
+    #[cfg(windows)]
+    let before_file_index = {
+        let f = std::fs::File::open(target).unwrap();
+        winapi_util::file::information(winapi_util::HandleRef::from_file(&f)).unwrap().file_index()
+    };
+
+    let tmp = scratch.join(format!(".replacement-{tag}.tmp"));
+    std::fs::write(&tmp, contents).unwrap();
+    std::fs::File::options().write(true).open(&tmp).unwrap().set_modified(orig_mtime).unwrap();
+    std::fs::rename(&tmp, target).unwrap();
+
+    let after = std::fs::metadata(target).unwrap();
+    assert_eq!(after.len(), before.len(), "replacement must keep identical byte length");
+    assert_eq!(after.modified().unwrap(), orig_mtime, "replacement must keep identical mtime");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!((after.mtime(), after.mtime_nsec()), (before.mtime(), before.mtime_nsec()));
+        assert_ne!(after.ino(), before.ino(), "replacement must be a distinct inode");
+    }
+    #[cfg(windows)]
+    {
+        let f = std::fs::File::open(target).unwrap();
+        let after_file_index = winapi_util::file::information(winapi_util::HandleRef::from_file(&f)).unwrap().file_index();
+        assert_ne!(after_file_index, before_file_index, "replacement must have a distinct file index");
+    }
+}
+
 /// Replacing a discovered file with a different filesystem object between collection and worker
-/// execution must yield a per-file IO-error entry, never a verdict computed from the replacement
-/// bytes (with or without the shared part cache, in both text and JSONL modes).
+/// execution — including an equal-length, equal-mtime replacement at the same path on both Unix
+/// and Windows — must yield a per-file IO-error entry, never a verdict computed from the
+/// replacement bytes (with or without the shared part cache, in both text and JSONL modes).
 #[test]
 fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict() {
     use crate::validate_batch::{BatchConfig, collect_batch_files, run_batch_collected_to};
@@ -1616,30 +1652,36 @@ fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict(
     std::fs::create_dir_all(&tree).unwrap();
     let pass_bytes = validate_fixture_zip(&[]);
     let fail_bytes = b"not a zip";
+    let mut same_len_fail = vec![b'X'; pass_bytes.len()];
+    same_len_fail[..fail_bytes.len()].copy_from_slice(fail_bytes);
+    assert_eq!(wordcraft_validate::validate_bytes(&same_len_fail).verdict, wordcraft_validate::Verdict::Fail);
 
     let pass_swapped = tree.join("a-pass-swapped.docx");
     let fail_swapped = tree.join("b-fail-swapped.docx");
-    let unchanged = tree.join("c-unchanged.docx");
+    let same_len_mtime_swapped = tree.join("c-same-len-mtime-swapped.docx");
+    let unchanged = tree.join("d-unchanged.docx");
     std::fs::write(&pass_swapped, &pass_bytes).unwrap();
     std::fs::write(&fail_swapped, fail_bytes).unwrap();
+    std::fs::write(&same_len_mtime_swapped, &pass_bytes).unwrap();
     std::fs::write(&unchanged, &pass_bytes).unwrap();
 
     #[cfg(unix)]
     let retargeted_link = {
-        let link = tree.join("d-link-retargeted.docx");
+        let link = tree.join("e-link-retargeted.docx");
         std::os::unix::fs::symlink(&unchanged, &link).unwrap();
         link
     };
 
     let (collected, errors) = collect_batch_files(std::slice::from_ref(&tree));
     assert!(errors.is_empty(), "{errors:?}");
-    let expected_errors = if cfg!(unix) { 3 } else { 2 };
+    let expected_errors = if cfg!(unix) { 4 } else { 3 };
     assert_eq!(collected.len(), expected_errors + 1, "{collected:?}");
 
-    // Swap after discovery: PASS -> FAIL, FAIL -> PASS, and (on Unix) retarget the in-tree link
-    // to an outside failing document.
+    // Swap after discovery: PASS -> FAIL, FAIL -> PASS, equal-length + equal-mtime PASS -> FAIL,
+    // and (on Unix) retarget the in-tree link to an outside failing document.
     atomic_replace_file(&scratch.0, "pass-to-fail", &pass_swapped, fail_bytes);
     atomic_replace_file(&scratch.0, "fail-to-pass", &fail_swapped, &pass_bytes);
+    atomic_replace_preserving_mtime(&scratch.0, "same-len-mtime", &same_len_mtime_swapped, &same_len_fail);
     #[cfg(unix)]
     {
         let outside = scratch.0.join("outside-fail.docx");
@@ -1658,9 +1700,10 @@ fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict(
         assert_eq!(lines.len(), expected_errors + 2, "{text}");
         assert!(lines[0].contains("a-pass-swapped.docx: ERROR "), "swapped PASS->FAIL must error: {}", lines[0]);
         assert!(lines[1].contains("b-fail-swapped.docx: ERROR "), "swapped FAIL->PASS must error: {}", lines[1]);
-        assert!(lines[2].contains("c-unchanged.docx: PASS (0 findings)"), "unchanged file must still PASS: {}", lines[2]);
+        assert!(lines[2].contains("c-same-len-mtime-swapped.docx: ERROR "), "equal-length equal-mtime replacement must error: {}", lines[2]);
+        assert!(lines[3].contains("d-unchanged.docx: PASS (0 findings)"), "unchanged file must still PASS: {}", lines[3]);
         #[cfg(unix)]
-        assert!(lines[3].contains("d-link-retargeted.docx: ERROR "), "retargeted symlink must error: {}", lines[3]);
+        assert!(lines[4].contains("e-link-retargeted.docx: ERROR "), "retargeted symlink must error: {}", lines[4]);
         assert!(
             lines.last().unwrap().starts_with(&format!("{} files: 1 passed, 0 failed, 0 incomplete, {expected_errors} errors", expected_errors + 1)),
             "{text}"
@@ -1673,16 +1716,16 @@ fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict(
         let jsonl = String::from_utf8(json_out).unwrap();
         let jlines: Vec<&str> = jsonl.lines().collect();
         assert_eq!(jlines.len(), expected_errors + 2, "{jsonl}");
-        for idx in [0, 1] {
+        for idx in [0, 1, 2] {
             let row: Value = serde_json::from_str(jlines[idx]).unwrap();
             assert!(row.get("error").and_then(Value::as_str).is_some(), "expected error row at {idx}: {row}");
             assert!(row.get("verdict").is_none(), "swapped file must never carry a verdict: {row}");
         }
-        let ok_row: Value = serde_json::from_str(jlines[2]).unwrap();
+        let ok_row: Value = serde_json::from_str(jlines[3]).unwrap();
         assert_eq!(ok_row["verdict"], "Pass");
         #[cfg(unix)]
         {
-            let link_row: Value = serde_json::from_str(jlines[3]).unwrap();
+            let link_row: Value = serde_json::from_str(jlines[4]).unwrap();
             assert!(link_row.get("error").and_then(Value::as_str).is_some(), "{link_row}");
             assert!(link_row.get("verdict").is_none(), "{link_row}");
         }
@@ -1843,4 +1886,280 @@ fn batch_swapped_explicit_operands_and_dir_replacement_emit_io_errors() {
     assert_eq!(summary["summary"]["errors"], 3);
     assert_eq!(summary["summary"]["passed"], 0);
     assert_eq!(summary["summary"]["failed"], 0);
+}
+
+/// Mutating an intermediate directory into a directory symlink DURING discovery (distinct from
+/// post-collection retargeting) must never cause recursion or symlink-containment identity lookups
+/// to escape the selected directory handle or validate an outside file.
+#[cfg(unix)]
+#[test]
+fn batch_directory_mutation_during_discovery_cannot_escape_selected_tree() {
+    use crate::validate_batch::{BatchConfig, DiscoveryHookPoint, collect_batch_files_with_controls, run_batch_collected_to};
+
+    let pass_bytes = validate_fixture_zip(&[]);
+    let fail_bytes = b"not a zip";
+
+    // Case A: `tree/sub` is replaced by a directory symlink to `outside` AFTER `readdir`
+    // classified `sub` as a directory and BEFORE recursion opens `sub`.
+    {
+        let scratch = BatchScratch::new("mid-walk-descend");
+        let tree = scratch.0.join("tree");
+        let sub = tree.join("sub");
+        let outside = scratch.0.join("outside");
+        let parked = scratch.0.join("parked-sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(sub.join("in-tree.docx"), &pass_bytes).unwrap();
+        std::fs::write(outside.join("secret.docx"), fail_bytes).unwrap();
+
+        let mut fired = false;
+        let (files, errors) = collect_batch_files_with_controls(std::slice::from_ref(&tree), false, |point| {
+            if let DiscoveryHookPoint::DescendDir(path) = point
+                && path == sub
+            {
+                fired = true;
+                std::fs::rename(&sub, &parked).unwrap();
+                std::os::unix::fs::symlink(&outside, &sub).unwrap();
+            }
+        });
+        assert!(fired, "DescendDir hook must fire on tree/sub");
+        assert!(files.is_empty(), "swapped directory symlink must never be descended into: {files:?}");
+        assert!(
+            errors.iter().any(|(p, msg)| p == &sub && msg.starts_with("cannot read directory:")),
+            "swapped subdirectory must fail closed: {errors:?}"
+        );
+    }
+
+    // Case B: `tree/sub` is replaced by a directory symlink to `outside` AFTER canonical symlink
+    // resolution approved `tree/sub/nested.docx` and BEFORE the constrained lookup derives
+    // `FileIdentity`. Discovery must fail closed instead of recording `outside/nested.docx`'s id.
+    {
+        let scratch = BatchScratch::new("mid-walk-symlink");
+        let tree = scratch.0.join("tree");
+        let sub = tree.join("sub");
+        let outside = scratch.0.join("outside");
+        let parked = scratch.0.join("parked-sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let nested = sub.join("nested.docx");
+        std::fs::write(&nested, &pass_bytes).unwrap();
+        std::fs::write(outside.join("nested.docx"), fail_bytes).unwrap();
+        let abs_link = tree.join("abs-link.docx");
+        std::os::unix::fs::symlink(&nested, &abs_link).unwrap();
+
+        let mut fired = false;
+        let (files, errors) = collect_batch_files_with_controls(std::slice::from_ref(&tree), false, |point| {
+            if let DiscoveryHookPoint::VerifySymlinkTarget(path) = point
+                && path == abs_link
+            {
+                fired = true;
+                std::fs::rename(&sub, &parked).unwrap();
+                std::os::unix::fs::symlink(&outside, &sub).unwrap();
+            }
+        });
+        assert!(fired, "VerifySymlinkTarget hook must fire on tree/abs-link.docx");
+        assert!(!files.iter().any(|f| f.path == abs_link), "swapped intermediate dir must not admit abs-link.docx: {files:?}");
+        assert!(
+            errors.iter().any(|(p, msg)| p == &abs_link && msg.starts_with("cannot read file metadata:")),
+            "swapped intermediate dir must fail closed on abs-link.docx: {errors:?}"
+        );
+
+        let cfg = BatchConfig { jobs: 1, quiet: false, json: true, use_cache: false, spawn_error_at: None };
+        let mut out = Vec::new();
+        let code = run_batch_collected_to(files, errors, cfg, &mut out).unwrap();
+        assert_eq!(code, 1);
+        let jsonl = String::from_utf8(out).unwrap();
+        assert!(!jsonl.contains("\"verdict\":\"Fail\""), "outside failing file must never receive a verdict: {jsonl}");
+    }
+
+    // Case C: while enumerating inside open `sub_fd`, an ancestor (`tree/sub`) is swapped to a
+    // symlink `tree/sub -> outside` right before `statat(sub_fd, "nested.docx", NOFOLLOW)`.
+    // Discovery binds to the original in-tree object, so the worker rejects the outside file.
+    {
+        let scratch = BatchScratch::new("mid-walk-regular");
+        let tree = scratch.0.join("tree");
+        let sub = tree.join("sub");
+        let outside = scratch.0.join("outside");
+        let parked = scratch.0.join("parked-sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let nested = sub.join("nested.docx");
+        std::fs::write(&nested, &pass_bytes).unwrap();
+        std::fs::write(outside.join("nested.docx"), fail_bytes).unwrap();
+
+        let mut fired = false;
+        let (files, errors) = collect_batch_files_with_controls(std::slice::from_ref(&tree), false, |point| {
+            if let DiscoveryHookPoint::StatWalkedFile(path) = point
+                && path == nested
+            {
+                fired = true;
+                std::fs::rename(&sub, &parked).unwrap();
+                std::os::unix::fs::symlink(&outside, &sub).unwrap();
+            }
+        });
+        assert!(fired, "StatWalkedFile hook must fire on tree/sub/nested.docx");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(files.len(), 1);
+
+        let cfg = BatchConfig { jobs: 1, quiet: false, json: true, use_cache: false, spawn_error_at: None };
+        let mut out = Vec::new();
+        let code = run_batch_collected_to(files, errors, cfg, &mut out).unwrap();
+        assert_eq!(code, 1);
+        let jsonl = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(lines.len(), 2, "{jsonl}");
+        let row: Value = serde_json::from_str(lines[0]).unwrap();
+        assert!(row.get("error").and_then(Value::as_str).is_some(), "outside file must fail identity verification: {row}");
+        assert!(row.get("verdict").is_none(), "outside file must never receive a verdict: {row}");
+    }
+}
+
+/// Root-canonicalization failure must not gate link-free walks, non-candidate links, or relative
+/// in-tree links; broken non-candidate links keep base's metadata error; and unverified absolute
+/// or escaping eligible file links fail closed rather than being admitted.
+#[test]
+fn collect_batch_files_keeps_regular_and_non_candidate_walks_independent_of_root_canonicalization() {
+    use crate::validate_batch::{BatchConfig, collect_batch_files_with_controls, run_batch_collected_to};
+
+    let pass_bytes = validate_fixture_zip(&[]);
+
+    // 1. Link-free tree under an uncanonicalizable root: behaves identically to base (PASS, 0 errors).
+    {
+        let scratch = BatchScratch::new("uncanon-link-free");
+        let tree = scratch.0.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        let a = tree.join("a.docx");
+        let b = tree.join("sub").join("b.docx");
+        std::fs::write(&a, &pass_bytes).unwrap();
+        std::fs::write(&b, &pass_bytes).unwrap();
+
+        let (files, errors) = collect_batch_files_with_controls(std::slice::from_ref(&tree), true, |_| {});
+        assert!(errors.is_empty(), "link-free tree must ignore root-canonicalize failure: {errors:?}");
+        let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(paths, vec![a, b]);
+
+        let cfg = BatchConfig { jobs: 1, quiet: false, json: false, use_cache: false, spawn_error_at: None };
+        let mut out = Vec::new();
+        assert_eq!(run_batch_collected_to(files, errors, cfg, &mut out).unwrap(), 0);
+    }
+
+    // 2. Tree whose only link is a valid non-candidate (`other.txt -> item`), plus relative
+    // in-tree link, broken non-candidate link, and escaping absolute link under an
+    // uncanonicalizable root.
+    #[cfg(unix)]
+    {
+        let scratch = BatchScratch::new("uncanon-links");
+        let tree = scratch.0.join("tree");
+        let outside = scratch.0.join("outside");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let doc = tree.join("good.docx");
+        let item = tree.join("item");
+        std::fs::write(&doc, &pass_bytes).unwrap();
+        std::fs::write(&item, &pass_bytes).unwrap();
+        std::os::unix::fs::symlink("item", tree.join("other.txt")).unwrap();
+        std::os::unix::fs::symlink("sub", tree.join("dirlink")).unwrap();
+
+        let (files, errors) = collect_batch_files_with_controls(std::slice::from_ref(&tree), true, |_| {});
+        assert!(errors.is_empty(), "non-candidate-only links must not trigger canonicalize error: {errors:?}");
+        let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
+        assert_eq!(paths, vec![doc.clone()]);
+
+        // A relative in-tree eligible file link stays inside `root_fd` and succeeds without
+        // needing root canonicalization.
+        let rel_link = tree.join("linked.docx");
+        std::os::unix::fs::symlink("item", &rel_link).unwrap();
+        let (files, errors) = collect_batch_files_with_controls(std::slice::from_ref(&tree), true, |_| {});
+        assert!(errors.is_empty(), "relative in-tree link must not need canonicalize: {errors:?}");
+        let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
+        assert_eq!(paths, vec![doc.clone(), rel_link.clone()]);
+
+        // A broken non-candidate link preserves base's `cannot read file metadata:` error.
+        let broken_txt = tree.join("broken.txt");
+        std::os::unix::fs::symlink("missing", &broken_txt).unwrap();
+        // An absolute or escaping eligible file link under an uncanonicalizable root must FAIL
+        // CLOSED (never admitted unverified).
+        let outside_doc = outside.join("secret.docx");
+        std::fs::write(&outside_doc, b"not a zip").unwrap();
+        let abs_escape = tree.join("escape.docx");
+        let up_escape = tree.join("up-escape.docx");
+        std::os::unix::fs::symlink(&outside_doc, &abs_escape).unwrap();
+        std::os::unix::fs::symlink("../outside/secret.docx", &up_escape).unwrap();
+
+        let (files, errors) = collect_batch_files_with_controls(std::slice::from_ref(&tree), true, |_| {});
+        let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
+        assert_eq!(paths, vec![doc, rel_link], "unverified links must never be admitted: {paths:?}");
+        for expected in [&broken_txt, &abs_escape, &up_escape] {
+            assert!(
+                errors.iter().any(|(p, msg)| p == expected && msg.starts_with("cannot read file metadata:")),
+                "expected fail-closed metadata error for {}: {errors:?}",
+                expected.display()
+            );
+        }
+    }
+}
+
+/// A listable, non-searchable (`chmod 0444`) directory emits the raw OS permission error for a
+/// walked regular `.docx` file (matching base) while preserving the `cannot read file metadata: `
+/// prefix for a walked symlink failure.
+#[cfg(unix)]
+#[test]
+fn batch_unsearchable_directory_emits_raw_error_for_regular_file_and_prefixed_error_for_symlink() {
+    use crate::validate_batch::{BatchConfig, run_batch_to};
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = BatchScratch::new("unsearchable-dir");
+    let list = scratch.0.join("list");
+    std::fs::create_dir_all(&list).unwrap();
+    let reg = list.join("a-file.docx");
+    let link = list.join("b-link.docx");
+    std::fs::write(&reg, validate_fixture_zip(&[])).unwrap();
+    std::os::unix::fs::symlink(&reg, &link).unwrap();
+
+    let original = std::fs::metadata(&list).unwrap().permissions();
+    std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let stat_while_locked = std::fs::symlink_metadata(&reg);
+
+    let text_cfg = BatchConfig { jobs: 1, quiet: false, json: false, use_cache: false, spawn_error_at: None };
+    let mut text_out = Vec::new();
+    let text_res = run_batch_to(std::slice::from_ref(&list), text_cfg, &mut text_out);
+
+    let json_cfg = BatchConfig { jobs: 1, quiet: false, json: true, use_cache: false, spawn_error_at: None };
+    let mut json_out = Vec::new();
+    let json_res = run_batch_to(std::slice::from_ref(&list), json_cfg, &mut json_out);
+
+    std::fs::set_permissions(&list, original).unwrap();
+
+    if let Err(os_err) = stat_while_locked {
+        let raw_err = os_err.to_string();
+        assert_eq!(text_res.unwrap(), 1);
+        assert_eq!(json_res.unwrap(), 1);
+
+        let text = String::from_utf8(text_out).unwrap();
+        let tlines: Vec<&str> = text.lines().collect();
+        assert_eq!(tlines.len(), 3, "{text}");
+        assert_eq!(tlines[0], format!("{}: ERROR {raw_err}", reg.display()), "regular file must emit raw OS error");
+        assert_eq!(tlines[1], format!("{}: ERROR cannot read file metadata: {raw_err}", link.display()), "walked symlink must keep metadata prefix");
+        assert!(tlines[2].starts_with("2 files: 0 passed, 0 failed, 0 incomplete, 2 errors"), "{text}");
+
+        let jsonl = String::from_utf8(json_out).unwrap();
+        let jlines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(jlines.len(), 3, "{jsonl}");
+        let reg_row: Value = serde_json::from_str(jlines[0]).unwrap();
+        let link_row: Value = serde_json::from_str(jlines[1]).unwrap();
+        assert_eq!(reg_row["error"], raw_err);
+        assert_eq!(link_row["error"], format!("cannot read file metadata: {raw_err}"));
+    }
+}
+
+/// `validate --help` documents the file-link split (explicit operands vs walk-discovered
+/// containment) and that a walk of only outside links exits 0 with 0 files.
+#[test]
+fn validate_help_documents_symlink_policy_split() {
+    let parse = |argv: &[&str]| crate::args::parse(&argv.iter().map(OsString::from).collect::<Vec<_>>());
+    let help = parse(&["validate", "--help"]).unwrap_err().render().to_string();
+    assert!(help.contains("directory symlinks"), "{help}");
+    assert!(help.contains("Explicit") && help.contains("file-symlink"), "{help}");
+    assert!(help.contains("walk-discovered") && help.contains("within the walked folder"), "{help}");
+    assert!(help.contains("exits") && help.contains("0 files"), "{help}");
 }
