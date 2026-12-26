@@ -1609,6 +1609,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-epub"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=c09cc994ba803972cbf7ae7f0c911035a6f43ce4#c09cc994ba803972cbf7ae7f0c911035a6f43ce4"
+dependencies = [
+ "craft-xml",
+ "craft-zip",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-flags"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=c09cc994ba803972cbf7ae7f0c911035a6f43ce4#c09cc994ba803972cbf7ae7f0c911035a6f43ce4"
@@ -9085,6 +9095,7 @@ version = "0.22.0"
 dependencies = [
  "chardetng",
  "chrono",
+ "craft-epub",
  "craft-flow",
  "craft-html",
  "craft-image-codecs",
