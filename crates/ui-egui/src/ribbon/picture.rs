@@ -169,7 +169,7 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     let mut v = Some(f64::from(crop0[i]) * scale);
                     let mut field = NumberField::new(tl!(side), Bind::bound(&mut v)).unit_kind(unit).id_salt((side, &media, dimensions.is_some()));
                     if dimensions.is_some() {
-                        let limit = (scale * (0.95 - f64::from(other)).max(0.0)).floor();
+                        let limit = wordcraft_engine::cmd::objects::pixel_crop_limit(scale, other);
                         field = field.range(0.0..=limit).step(1.0);
                     } else {
                         field = field.range(0.0..=95.0);

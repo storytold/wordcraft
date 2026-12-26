@@ -22,12 +22,25 @@ pub(super) fn crop(s: &mut Session, v: &Value) -> CmdResult {
     c[2] = c[2].min(0.95 - c[0]);
     c[3] = c[3].min(0.95 - c[1]);
     let size = |k: &str| p::f32(v, k).map(|x| x.clamp(1.0, 4000.0));
-    apply_crop(s, c, size("width"), size("height"), false)
+    apply_crop(s, c, size("width"), size("height"), None)
 }
 
 /// Dimensions of the bitmap actually being cropped, including after compression.
 pub fn bitmap_pixels(s: &Session, media: &str) -> Option<(u32, u32)> {
     wordcraft_render::image_size(s.doc.media.get(media)?).filter(|&(w, h)| w > 0 && h > 0)
+}
+
+/// Convert an existing edge back to pixels, recovering integer edges that made
+/// a round trip through the stored fraction. Keep fractional percentage crops.
+fn source_pixels(side: f32, extent: f64) -> f64 {
+    let pixels = f64::from(side.max(0.0)) * extent;
+    let whole = pixels.round();
+    if (whole / extent) as f32 == side { whole } else { pixels }
+}
+
+/// Largest whole-pixel trim that leaves at least 5% after the opposite edge.
+pub fn pixel_crop_limit(extent: f64, opposite: f32) -> f64 {
+    (extent * 0.95 - source_pixels(opposite, extent)).max(0.0).floor()
 }
 
 /// An edge in source pixels sets that edge's total trim. The display scale of the
@@ -41,53 +54,69 @@ fn crop_in_pixels(s: &mut Session, v: &Value) -> CmdResult {
     if v.get("width").is_some() || v.get("height").is_some() || !sides.iter().any(|key| v.get(*key).is_some()) {
         return Err(CmdError::Params("give at least one crop edge and no display size for a pixel crop".into()));
     }
-    let mut next = crop;
+    let mut next = wordcraft_layout::crop_sides(crop);
+    let dimensions = [f64::from(pw), f64::from(ph)];
+    let mut edges = std::array::from_fn::<_, 4, _>(|i| source_pixels(next[i], dimensions[i % 2]));
     for (i, key) in sides.iter().enumerate() {
         let Some(value) = v.get(*key) else { continue };
-        let extent = f64::from(if i % 2 == 0 { pw } else { ph });
+        let extent = dimensions[i % 2];
         let pixels = value
             .as_f64()
             .filter(|n| *n >= 0.0 && *n <= extent && n.fract() == 0.0)
             .ok_or_else(|| CmdError::Params(format!("`{key}` must be a non-negative whole number of source pixels")))?;
+        edges[i] = pixels;
         next[i] = (pixels / extent) as f32;
     }
-    if next[0] + next[2] > 0.95 || next[1] + next[3] > 0.95 {
+    if (0..2).any(|i| edges[i] + edges[i + 2] > dimensions[i] * 0.95) {
         return Err(CmdError::Params("leave at least 5% of the picture on each axis".into()));
     }
     let (w, h) = drawn_frame_size(s, &pos, (w, h, &float));
     let resize = |len: f32, i: usize| {
-        let visible = |c: [f32; 4]| (1.0 - c[i] - c[i + 2]).max(0.05);
+        let visible = |c: [f32; 4]| wordcraft_layout::crop_window(c)[i + 2] as f32;
         (next[i] != crop[i] || next[i + 2] != crop[i + 2]).then(|| len * visible(next) / visible(crop))
     };
     let (nw, nh) = (resize(w, 0), resize(h, 1));
     if [nw, nh].into_iter().flatten().any(|len| !(1.0..=4000.0).contains(&len)) {
         return Err(CmdError::Params("the cropped picture must fit between 1 and 4000 points on each side".into()));
     }
-    apply_crop(s, next, nw, nh, true)
+    apply_crop(s, next, nw, nh, Some((w, h)))
 }
 
-fn apply_crop(s: &mut Session, c: [f32; 4], nw: Option<f32>, nh: Option<f32>, pixels: bool) -> CmdResult {
+fn apply_crop(s: &mut Session, c: [f32; 4], nw: Option<f32>, nh: Option<f32>, pixel_frame: Option<(f32, f32)>) -> CmdResult {
     with_obj(s, |o| {
         if let InlineObject::Image { crop, w, h, float, .. } = o {
             // The source's full size at the new display size (the visible part is 1-lo-hi of it).
             let full = |len: f32, lo: f32, hi: f32| len / (1.0 - lo - hi).max(0.05);
             // Flipped, the source's right (bottom) edge is the one on the page's left (top).
             let (left, top) = (if float.flip_h { 2 } else { 0 }, if float.flip_v { 3 } else { 1 });
+            let old = wordcraft_layout::crop_sides(*crop);
+            let dx = nw.map_or(0.0, |len| (c[left] - old[left]) * full(len, c[0], c[2]));
+            let dy = nh.map_or(0.0, |len| (c[top] - old[top]) * full(len, c[1], c[3]));
+            // Rotation is about the frame centre. Rotate the change of centre
+            // and then recover the new unrotated frame's top left.
+            let (dx, dy) = if let Some((ow, oh)) = pixel_frame {
+                let dw = (nw.unwrap_or(ow) - ow) / 2.0;
+                let dh = (nh.unwrap_or(oh) - oh) / 2.0;
+                let (x, y) = wordcraft_geom::Spin::new(float.rot, false, false).apply(0.0, 0.0, dx + dw, dy + dh);
+                (x - dw, y - dh)
+            } else {
+                (dx, dy)
+            };
+            if float.wrap != Wrap::Inline && float.h_align.is_none() {
+                float.x += dx;
+            }
+            if float.wrap != Wrap::Inline && float.v_align.is_none() {
+                float.y += dy;
+            }
             if let Some(nw) = nw {
-                if pixels {
+                if pixel_frame.is_some() {
                     float.rel_w = None;
-                }
-                if float.wrap != Wrap::Inline && float.h_align.is_none() {
-                    float.x += (c[left] - crop[left]) * full(nw, c[0], c[2]);
                 }
                 *w = nw;
             }
             if let Some(nh) = nh {
-                if pixels {
+                if pixel_frame.is_some() {
                     float.rel_h = None;
-                }
-                if float.wrap != Wrap::Inline && float.v_align.is_none() {
-                    float.y += (c[top] - crop[top]) * full(nh, c[1], c[3]);
                 }
                 *h = nh;
             }

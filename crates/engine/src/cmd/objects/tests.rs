@@ -1487,6 +1487,27 @@ fn pixel_crop_shrinks_the_frame_and_keeps_the_visible_pixels_in_place() {
     assert_eq!(object_area(&mut s).rect, trimmed);
 }
 
+#[test]
+fn pixel_crop_keeps_the_last_pixel_and_the_rotated_images_visible_corner() {
+    let mut s = inline_picture_session();
+    s.run("arrange.wrap", &json!({"wrap": "inFrontOfText"})).unwrap();
+    s.run("arrange.bounds", &json!({"x": 120, "y": 120})).unwrap();
+    s.run("arrange.rotation", &json!({"degrees": 90})).unwrap();
+    let before = object_area(&mut s);
+    s.run("picture.crop", &json!({"pixels": true, "left": 7, "right": 12})).unwrap();
+    let after = object_area(&mut s);
+    let corner = |hit: &wordcraft_layout::hit::ObjectHit, x: f32| {
+        let r = hit.rect;
+        hit.spin.apply(r.x + r.w / 2.0, r.y + r.h / 2.0, x, r.y)
+    };
+    let a = corner(&before, before.rect.x + before.rect.w * 7.0 / 20.0);
+    let b = corner(&after, after.rect.x);
+    assert!((a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1);
+    assert!((after.rect.w - before.rect.w / 20.0).abs() < 0.1);
+    assert!(s.run("picture.crop", &json!({"pixels": true, "left": 8})).is_err());
+    assert_eq!(super::picture::pixel_crop_limit(20.0, 0.2), 15.0);
+}
+
 /// A crop handle drop: `picture.crop` with the new size is one edit, one undo step.
 #[test]
 fn picture_crop_with_size_is_one_undo_step() {
