@@ -187,6 +187,153 @@ fn clipboard_delete_returns_focus_to_the_document() {
     assert!(h.state().session.clip_history.items().is_empty(), "the item was deleted");
 }
 
+/// The Pages tab shows each page as a picture, the caret's page selected; a click on one goes to that page.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn pages_tab_shows_page_thumbnails_that_go_to_their_page() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    for text in ["Two", "Three"] {
+        app.run("insert.pageBreak", serde_json::json!({})).unwrap();
+        app.run("text.insert", serde_json::json!({"text": text})).unwrap();
+    }
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "pages".into();
+    let mut h = pane_harness(app);
+    h.run_steps(6);
+    assert_eq!(h.state_mut().session.layout().pages.len(), 3);
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0, "the pages in the pane's view have their pictures");
+    assert_eq!(h.state().session.page_hint, 2, "the caret is on the last page");
+    assert!(h.query_by_label("Page 3").is_some());
+
+    h.get_by_label("Page 1").click();
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0, "a click goes to its page");
+}
+
+/// The Pages tab keeps pictures only for pages near its view and drops them all once the tab or the pane closes.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn page_thumbnails_are_kept_near_the_view_and_dropped_when_the_tab_closes() {
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("1")), crate::Services::default());
+    for n in 2..=40 {
+        app.run("insert.pageBreak", serde_json::json!({})).unwrap();
+        app.run("text.insert", serde_json::json!({"text": n.to_string()})).unwrap();
+    }
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "pages".into();
+    let mut h = pane_harness(app);
+    let pages = h.state_mut().session.layout().pages.len();
+    assert!(pages > 30);
+    h.run_steps(30);
+    let held = crate::canvas::page_thumbs::held(&h.ctx);
+    assert!(held > 0 && held < pages, "pictures only near the view: {held} of {pages}");
+
+    h.state_mut().ui.nav_tab = "headings".into();
+    h.run_steps(3);
+    assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "the Headings tab drops them");
+    assert!(h.state().canvas.thumb_keys.layout.is_none(), "and the layout their fingerprints were taken from");
+
+    h.state_mut().ui.nav_tab = "pages".into();
+    h.run_steps(6);
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+    h.state_mut().run("view.navigationPane", serde_json::json!({"value": false})).unwrap();
+    h.run_steps(3);
+    assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "closing the pane drops them");
+}
+
+/// Closing the Navigation pane or switching to Headings while Markdown Source is active still drops thumbnails and
+/// the layout their fingerprints hold.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn page_thumbnails_are_dropped_in_markdown_source_when_tab_or_pane_closes() {
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    app.session.path = Some("doc.md".into());
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "pages".into();
+    let mut h = pane_harness(app);
+    h.run_steps(6);
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+    assert!(h.state().canvas.thumb_keys.layout.is_some());
+
+    h.state_mut().run("view.markdownSource", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.md_source.is_some());
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+
+    h.state_mut().ui.nav_tab = "headings".into();
+    h.run_steps(3);
+    assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "the Headings tab drops them in Markdown Source");
+    assert!(h.state().canvas.thumb_keys.layout.is_none(), "and the layout their fingerprints were taken from");
+
+    h.state_mut().ui.nav_tab = "pages".into();
+    h.run_steps(6);
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+    assert!(h.state().canvas.thumb_keys.layout.is_some());
+
+    h.state_mut().run("view.navigationPane", serde_json::json!({"value": false})).unwrap();
+    h.run_steps(3);
+    assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "closing the pane drops them in Markdown Source");
+    assert!(h.state().canvas.thumb_keys.layout.is_none());
+}
+
+/// Switching to a document whose Navigation pane is closed drops the old document's page pictures.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn page_thumbnails_are_dropped_when_another_document_without_the_pane_is_shown() {
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    // As in the browser: the new document takes the window over.
+    app.windows.single();
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "pages".into();
+    let mut h = pane_harness(app);
+    h.run_steps(6);
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+
+    let first = h.state().session.document_id();
+    h.state_mut().run("file.new", serde_json::json!({})).unwrap();
+    h.state_mut().run("view.navigationPane", serde_json::json!({"value": false})).unwrap();
+    assert_ne!(h.state().session.document_id(), first);
+    h.run_steps(3);
+    assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "the old document's pictures are dropped");
+}
+
+/// Closing the last document leaves an empty window and still drops its page pictures.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn page_thumbnails_are_dropped_when_the_last_document_closes() {
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "pages".into();
+    let mut h = pane_harness(app);
+    h.run_steps(6);
+    assert!(crate::canvas::page_thumbs::held(&h.ctx) > 0);
+    assert!(h.state().canvas.thumb_keys.layout.is_some());
+
+    h.state_mut().run("file.close", serde_json::json!({})).unwrap();
+    assert!(!h.state().has_document());
+    h.run_steps(3);
+    assert_eq!(crate::canvas::page_thumbs::held(&h.ctx), 0, "closing the last document drops them");
+    assert!(h.state().canvas.thumb_keys.layout.is_none());
+}
+
+/// A page's picture is not reused for another document's page, even one with the same content and view.
+#[test]
+fn page_thumbnail_revisions_differ_between_documents() {
+    use craft::ui::primitives::{ThumbRequest, ThumbSource};
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    let layout = app.session.layout();
+    let revision = |app: &mut crate::WordApp| {
+        let source = crate::canvas::page_thumbs::PageThumbs::new(app, layout.clone());
+        source.revision(&(0, 0), &ThumbRequest::for_cell(100.0, 1.0))
+    };
+    let first = revision(&mut app);
+    assert!(first == revision(&mut app), "the same document keeps its pictures");
+    let same = app.session.doc.clone();
+    app.session.set_document(same);
+    assert!(first != revision(&mut app), "another document's page is drawn again");
+}
+
 fn pane_harness(app: crate::WordApp) -> egui_kittest::Harness<'static, crate::WordApp> {
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut crate::WordApp| {

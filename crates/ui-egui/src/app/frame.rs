@@ -143,9 +143,11 @@ impl WordApp {
                     // is not a dead end (#3126). The page itself stays empty until one is made or
                     // opened, as #1129 has it.
                     crate::canvas::empty_state(app, ui);
+                    canvas::settle_page_thumbs(app, ui.ctx());
                     return;
                 }
                 panes::show(app, ui, |ui, _cx, app| {
+                    canvas::settle_page_thumbs(app, ui.ctx());
                     if app.session.md_source.is_some() {
                         crate::md_source::show(app, ui);
                     } else {
