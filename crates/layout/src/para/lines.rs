@@ -1479,7 +1479,7 @@ fn tight_row_start(exclusions: &[Exclusion], (top, h, table_h): (f32, f32, f32),
         .iter()
         .filter(|e| !e.top_bottom && e.side != WrapText::Left && e.right <= lo && e.intersects_row(top, h, table_h, f32::NEG_INFINITY, lo))
         .filter_map(|e| match &e.contour {
-            None => Some(e.right + e.overhang.1),
+            None => Some(e.right),
             Some(c) => c.occupied(top - e.top, top + h - e.top).into_iter().map(|(_, b)| b + e.left).reduce(f32::max),
         })
         .reduce(f32::max)
@@ -1696,6 +1696,19 @@ mod tests {
         };
         assert!((start(0.0) - 0.7).abs() < 0.01 && (start(-0.3) - 0.4).abs() < 0.01, "{} and {}", start(0.0), start(-0.3));
         assert!(start(-1.0).abs() < 0.01, "one further off is out of reach: {}", start(-1.0));
+    }
+
+    /// Under Word 2003's indent rules too, that room is no part of the gap between two tables.
+    #[test]
+    fn the_tight_indent_measures_the_gap_from_the_tables_edge() {
+        let tables = |gap: f32| {
+            let first = Exclusion { overhang: (0.0, 0.7), ..area(50.0, true, false) };
+            let second = Exclusion { left: 50.0 + gap, right: 300.0, ..first.clone() };
+            row_spans(&[first, second], (0.0, 12.0, 12.0), (100.0, 300.0), (0.0, 300.0), true, false)
+        };
+        assert!(tables(19.9).is_err());
+        let spans = tables(20.0).unwrap();
+        assert!((spans[0].0 - 50.7).abs() < 0.01 && (spans[0].1 - 70.0).abs() < 0.01, "{spans:?}");
     }
 
     #[test]
