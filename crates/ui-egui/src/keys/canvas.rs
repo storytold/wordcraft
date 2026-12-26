@@ -173,6 +173,21 @@ fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> boo
     false
 }
 
+/// Whether a page key with Ctrl (⌘ on macOS) is a command's: the one that has the key, by default Find Next or Find Previous, runs
+/// from the same press (#11910). Without a search these two have no match to go to, and the key moves the caret by a page.
+fn is_a_commands_page_key(app: &WordApp, ctx: &egui::Context, mv: NavMove, m: MoveMods) -> bool {
+    use craft::ui::runtime::commands::{CommandRef, holder};
+    let key = match mv {
+        NavMove::PageUp if m.lead => "PageUp",
+        NavMove::PageDown if m.lead => "PageDown",
+        _ => return false,
+    };
+    let chord = craft::keymap::Chord::parse(&format!("Mod+{}{key}", if m.extend { "Shift+" } else { "" }));
+    let Some(command) = chord.ok().and_then(|chord| holder(ctx, &chord)) else { return false };
+    let finds = crate::app::command_board::FIND_COMMANDS.map(CommandRef::new).contains(&command);
+    !(finds && app.session.find.query.is_empty())
+}
+
 /// Whether the input is a key's, not text or an input method's.
 fn is_key_input(e: &EditorInput) -> bool {
     matches!(
@@ -567,6 +582,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
                 app.canvas.ime_preedit_range = None;
             }
         }
+        EditorInput::Move(mv, m) if is_a_commands_page_key(app, ctx, *mv, *m) => {}
         EditorInput::Move(mv, m) => move_input(app, *mv, *m),
         // Shift+Delete alone cuts the selection and does nothing without one, as in Word for Windows
         // (#1669); Shift+Backspace erases (#707).
