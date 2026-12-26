@@ -283,6 +283,19 @@ impl PageText {
         }
         Pos { off, ..pos.clone() }
     }
+
+    /// Whether the map may be missing characters: a row reached the per-row cap or the page
+    /// reached its whole-page cap, so the characters after it are not in the map.
+    fn capped(&self) -> bool {
+        let mut total = 0usize;
+        for row in &self.rows {
+            if row.cells.len() >= MAX_ROW_CELLS {
+                return true;
+            }
+            total += row.cells.len();
+        }
+        total >= MAX_CELLS
+    }
 }
 
 fn band_distance(y: f32, row: &RowBox) -> f32 {
@@ -330,34 +343,45 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
         return None;
     }
     // The map must cover the range without gaps, as `crossed` requires for a deletion: a
-    // per-row cap or a missing paragraph must not let the selection span text the map omits.
-    if a.story == b.story && a.path == b.path {
-        let mut covered: Vec<(usize, usize)> = Vec::new();
-        for row in &text.rows {
-            if row.story != a.story || row.path != a.path {
+    // per-row cap, a page-wide cell cap or a missing paragraph must not let the selection span
+    // text the map omits. Inside one paragraph the covered cells run from `a` to `b`; a range
+    // that spans paragraphs needs every paragraph in it covered from its start, and a map cut
+    // short by its caps cannot vouch for a range that leaves its first paragraph.
+    if text.capped() && (a.story != b.story || a.path != b.path) {
+        return None;
+    }
+    let mut covered: Vec<(Pos, usize)> = Vec::new();
+    for row in &text.rows {
+        for c in &row.cells {
+            let start = c.pos.clone();
+            let end = Pos { off: c.end, ..c.pos.clone() };
+            if end <= a || start >= b {
                 continue;
             }
-            for c in &row.cells {
-                if c.end <= a.off || c.pos.off >= b.off {
-                    continue;
-                }
-                if c.pos.off < a.off || c.end > b.off {
-                    return None;
-                }
-                covered.push((c.pos.off, c.end));
-            }
-        }
-        covered.sort_unstable();
-        let mut cursor = a.off;
-        for (start, end) in covered {
-            if start > cursor {
+            if start < a || end > b {
                 return None;
             }
-            cursor = cursor.max(end);
+            covered.push((start, c.end));
         }
-        if cursor != b.off {
+    }
+    covered.sort_by(|x, y| x.0.cmp(&y.0));
+    let mut at = a.clone();
+    for (start, end) in covered {
+        if start.story != at.story || start.path != at.path {
+            // A later paragraph of the range begins at its own start: everything before it is
+            // inside the selection.
+            if start.off != 0 {
+                return None;
+            }
+            at = Pos { off: 0, ..start };
+        }
+        if start.off > at.off {
             return None;
         }
+        at.off = at.off.max(end);
+    }
+    if at != b {
+        return None;
     }
     // One logical selection: every mapped non-whitespace character between the first and the
     // last enclosed ones must itself be enclosed; spaces between adjacent words may be skipped.
@@ -1111,5 +1135,47 @@ mod tests {
         // must not take the whole-word shortcut that would select the omitted glyph too.
         let g = classify(&loop_around(Rect::new(95.0, 95.0, 45.0, 22.0)), &text);
         assert_ne!(g.map(|g| g.name()), Some("select"), "the omitted visual extreme keeps the stroke out of a whole-word selection");
+    }
+
+    /// Two paragraphs on one page: `first` in block 0, `second` in block 1.
+    fn two_paragraphs(first: &str, second: &str) -> PageText {
+        fn row(block: usize, top: f32, text: &str) -> RowBox {
+            let path = Path::top(block);
+            let mut cells = Vec::new();
+            for (i, ch) in text.char_indices() {
+                let x = 100.0 + (i / ch.len_utf8().max(1)) as f32 * 10.0;
+                cells.push(CharBox {
+                    pos: Pos { story: StoryRef::Body, path: path.clone(), off: i },
+                    end: i + ch.len_utf8(),
+                    rect: Rect::new(x, top, 10.0, 12.0),
+                    start_x: x,
+                    end_x: x + 10.0,
+                    ch,
+                });
+            }
+            RowBox { story: StoryRef::Body, path, top, bottom: top + 12.0, cells }
+        }
+        PageText { page: 0, w: 6200.0, h: 800.0, rows: vec![row(0, 100.0, first), row(1, 120.0, second)] }
+    }
+
+    /// A closed rectangular loop around both rows' text.
+    fn around_both() -> Vec<[f32; 2]> {
+        vec![[50.0, 90.0], [6200.0, 90.0], [6200.0, 140.0], [50.0, 140.0], [50.0, 90.0]]
+    }
+
+    #[test]
+    fn a_loop_spanning_paragraphs_is_rejected_when_a_row_hit_the_cell_cap() {
+        // A row cut short at MAX_ROW_CELLS leaves characters the map does not hold inside a
+        // selection that spans paragraphs: the loop is not taken as a selection.
+        let long: String = "x".repeat(MAX_ROW_CELLS);
+        let capped = two_paragraphs(&long, "second");
+        assert!(capped.capped(), "the row hit the per-row cap");
+        assert!(enclosed(&around_both(), &capped).is_none(), "a capped cross-paragraph loop is not a selection");
+        // The same loop across two fully mapped paragraphs still selects.
+        let full = two_paragraphs("alpha", "second");
+        assert!(!full.capped());
+        let (a, b) = enclosed(&around_both(), &full).expect("both words are enclosed");
+        assert_eq!((a.path.clone(), a.off), (Path::top(0), 0));
+        assert_eq!((b.path.clone(), b.off), (Path::top(1), 6));
     }
 }

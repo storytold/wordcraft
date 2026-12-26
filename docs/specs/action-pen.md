@@ -49,7 +49,8 @@ A stroke drawn with Gesture Pen is classified against the page's laid-out text, 
 - **Vertical line inside a word → split.** A space is inserted at the line's position through
   the typing path (tracked when Track Changes is on).
 - **Caret between words → insert point.** The caret snaps past gap whitespace to before the next
-  word; `text.insert` or the command's optional `text` seam types there in the same step.
+  word. Text passed through the command's optional `text` seam is typed in the same step; a
+  later `text.insert` after the gesture is its own undo step.
 - **Backwards L → new line.** The paragraph breaks at the top of the vertical arm, snapping past
   gap whitespace; Enter's content-control rules apply to the resolved target.
 - **Track Changes.** Recorded gestures use the existing revision model; Review › Tracking's

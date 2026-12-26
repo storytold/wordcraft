@@ -1135,3 +1135,88 @@ fn typing_boundary_keeps_duplicate_ids_across_stories_and_start_precedence() {
     // A start to the right wins over an end to the left.
     assert_eq!(typing_pos(&s, &Pos::body(0, 3)), Pos::body(0, 6));
 }
+
+/// Restrict Editing: an editable shape inside an exception can be moved, but a glued connector
+/// outside the exception must not be rerouted by that move without a comparison: the command is
+/// refused and the document restored.
+#[test]
+fn a_connector_rerouted_outside_the_editable_exception_is_refused() {
+    use wordcraft_doc::connector::{ConnEnd, ShapeExtra};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    fn shape(kind: ShapeKind, extra: ShapeExtra, x: f32, y: f32) -> InlineObject {
+        InlineObject::Shape {
+            kind,
+            w: 40.0,
+            h: 20.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 1.0,
+            float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y, ..Default::default() },
+            story: None,
+            freeform: None,
+            effects: Default::default(),
+            extra,
+        }
+    }
+    let mut s = Session::new(Document::from_text("Fill here.\nLocked."));
+    // The exception covers the shape in the first paragraph.
+    let a_at = Pos::body(0, 10);
+    s.doc.insert_object(&a_at, shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, 100.0, 200.0), &CharProps::default()).unwrap();
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 10 + OBJ.len_utf8()) };
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    // The connector is glued to that shape and to a shape in the protected second paragraph;
+    // its stored frame is out of date, so rerouting moves it.
+    let after_b = s
+        .doc
+        .insert_object(&Pos::body(1, 7), shape(ShapeKind::Ellipse, ShapeExtra { id: 2, ..Default::default() }, 300.0, 200.0), &CharProps::default())
+        .unwrap();
+    let conn = shape(
+        ShapeKind::ElbowConnector,
+        ShapeExtra { start: Some(ConnEnd { id: 1, site: 3 }), end: Some(ConnEnd { id: 2, site: 2 }), ..Default::default() },
+        0.0,
+        200.0,
+    );
+    s.doc.insert_object(&after_b, conn, &CharProps::default()).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    let frame = |s: &Session| -> (f32, f32, f32, f32) {
+        let InlineObject::Shape { w, h, float, .. } = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().objects.last().unwrap().clone() else {
+            panic!("connector")
+        };
+        (w, h, float.x, float.y)
+    };
+    let stored = frame(&s);
+    // The exception's markers moved the paragraph's object offsets: find the shape where it is now.
+    let select_a = |s: &mut Session| {
+        let para = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        let off = para
+            .objects_with_offsets()
+            .into_iter()
+            .find(|(_, o)| matches!(o, InlineObject::Shape { extra: ShapeExtra { id: 1, .. }, .. }))
+            .map(|(off, _)| off)
+            .expect("shape A");
+        let anchor = Pos::body(0, off);
+        s.sel = Selection { anchor: anchor.clone(), focus: Pos { off: anchor.off + OBJ.len_utf8(), ..anchor } };
+    };
+    select_a(&mut s);
+    let refused = s.run("arrange.nudge", &json!({"dx": 20.0, "dy": 0.0})).unwrap_err();
+    assert!(refused.to_string().contains("only the editable regions"), "{refused}");
+    assert_eq!(frame(&s), stored, "the protected connector is as it was");
+    let InlineObject::Shape { float, .. } = s
+        .doc
+        .para(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .objects
+        .iter()
+        .find(|o| matches!(o, InlineObject::Shape { extra: ShapeExtra { id: 1, .. }, .. }))
+        .unwrap()
+        .clone()
+    else {
+        panic!("shape A")
+    };
+    assert_eq!(float.x, 100.0, "the editable shape is as it was, the command rolled back");
+    // With the protection stopped the same nudge works and the connector follows the shape.
+    s.run("review.restrict", &json!({"stop": true})).unwrap();
+    select_a(&mut s);
+    s.run("arrange.nudge", &json!({"dx": 20.0, "dy": 0.0})).unwrap();
+    assert_ne!(frame(&s), stored, "the reroute moved the connector once the protection was stopped");
+}

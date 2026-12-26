@@ -847,3 +847,26 @@ fn a_strike_through_a_wrapped_line_of_one_character_deletes_only_that_character(
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), "abcdef", "one undo step");
 }
+
+/// Undoing only the selection a circle made keeps the pending link from a tracked cut to the
+/// paste that follows: the cut itself is still in the document.
+#[test]
+fn undoing_a_circle_selection_before_the_paste_keeps_the_tracked_move() {
+    let mut s = Session::new(Document::new());
+    s.run("document.setText", &json!({"text": "First one.\nSecond one.\nThird one."})).unwrap();
+    s.run("file.setAuthor", &json!({"name": "Ana"})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 2, "off": 0}})).unwrap();
+    s.run("edit.cut", &json!({})).unwrap();
+    // A circle around a word: a selection-only stroke with its own undo step.
+    let r = word_box(&text_map(&mut s), 0, 5);
+    let pts = around(r.expand(4.0));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("select"), "{out}");
+    s.run("edit.undo", &json!({})).unwrap();
+    s.run("caret.set", &json!({"pos": {"block": 0, "off": 0}})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    let moved = s.doc.revisions.iter().filter(|r| r.move_name.as_deref() == Some("move1")).count();
+    let names: Vec<Option<String>> = s.doc.revisions.iter().map(|r| r.move_name.clone()).collect();
+    assert_eq!(moved, 2, "the cut and the paste are the two halves of move1: {names:?}");
+}

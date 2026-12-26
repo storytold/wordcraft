@@ -23,6 +23,8 @@ struct SuccessContext<'a> {
     sel_before: &'a Selection,
     edit_after_before: Option<Selection>,
     results_selection_before: Option<(Pos, Pos)>,
+    /// Whether the connector reroute (run before the protected-region check) moved a connector.
+    rerouted: bool,
 }
 
 struct ElsewhereContext {
@@ -247,10 +249,12 @@ impl Session {
         }
         let step_depth = self.undo_steps_so_far();
         // Only the paste right after a tracked cut makes it a move. A command that fails
-        // changed nothing, so the move it would have dropped is put back (below).
+        // changed nothing, so the move it would have dropped is put back (below). Undo and Redo
+        // are settled further down by what history restored: a step that only moved the
+        // selection keeps the cut's pending link, a step that restored content ends it.
         let move_before = self.pending_move.clone();
-        if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")) && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial")
-        {
+        let undo_or_redo = matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo");
+        if spec.mutates && !undo_or_redo && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial") {
             self.pending_move = None;
         }
         let sel_before = self.sel.clone();
@@ -284,6 +288,20 @@ impl Session {
             }
         };
         let elsewhere = self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark));
+        // Glued connectors follow the shapes they join. The reroute writes connector geometry,
+        // so it runs before the protected-region check below: a reroute that changes content
+        // outside the editable exceptions then fails the command and rolls back like any other.
+        let rerouted = if !elsewhere && result.is_ok() && spec.mutates && !self.gesture_refused && crate::cmd::connectors::reroutes_after(id) {
+            if let Some((before, ..)) = &before_doc
+                && !self.doc.same_content(before)
+            {
+                // The layout the connectors are rerouted against is the new one.
+                self.touch();
+            }
+            crate::cmd::connectors::reroute(self)
+        } else {
+            false
+        };
         // Restrict Editing: outside the exceptions nothing may change.
         if !elsewhere
             && result.is_ok()
@@ -350,9 +368,15 @@ impl Session {
                     sel_before: &sel_before,
                     edit_after_before,
                     results_selection_before,
+                    rerouted,
                 });
                 if preserve_pending_move {
                     self.pending_move = move_before;
+                }
+                if undo_or_redo && self.pending_move.is_some() && before_doc.as_ref().is_some_and(|(doc, ..)| !self.doc.same_content(doc)) {
+                    // Undo/Redo that restores content ends the cut's pending link; one that only
+                    // restored the selection (a Gesture Pen step) leaves it for the next paste.
+                    self.pending_move = None;
                 }
             }
             Err(e) => {
@@ -521,11 +545,11 @@ impl Session {
             sel_before,
             edit_after_before,
             results_selection_before,
+            rerouted,
         } = context;
         let mut selection_only = std::mem::take(&mut self.selection_only_edit);
         let refused = std::mem::take(&mut self.gesture_refused);
         let mut no_op = refused;
-        let mut rerouted = false;
         let mut content_changed = false;
         if spec.mutates && !refused {
             // Formatting changed while tracking becomes a formatting revision.
@@ -557,8 +581,6 @@ impl Session {
                 // The layout the connectors are rerouted against is the new one.
                 self.touch();
             }
-            // Glued connectors follow the shapes they join.
-            rerouted = crate::cmd::connectors::reroutes_after(id) && crate::cmd::connectors::reroute(self);
             if rerouted {
                 self.touch();
             }
