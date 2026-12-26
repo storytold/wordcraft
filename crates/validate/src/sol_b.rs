@@ -6,12 +6,11 @@
 //! decision, and zero local-header inspection. A row activates only after offline Step 0
 //! certification (complete fixture byte inventory, positive directory-consumption binding on both
 //! Word legs including before/at refusal, and ordinary-vs-instrumented comparison). Every uncertified
-//! row and every input outside the closed table is withheld rule-by-rule with a named structured
-//! record and coverage note (no finding, no Pass credit, no `checks_run` credit); non-version header
-//! rules (`PKG-DUP-ENTRY`, `PKG-CASE-COLLISION`) are always withheld, even on the six rows. Callers
-//! requiring ZIP-header assurance must inspect `header_withholdings` / `coverage_notes`: at 0/6
+//! row and every input outside the closed table is withheld with a named structured record and
+//! coverage note (no finding, no Pass credit, no `checks_run` credit). Callers requiring
+//! `PKG-ZIP-VERSION-NEEDED` assurance must inspect `header_withholdings` / `coverage_notes`: at 0/6
 //! certified rows no `#8233` fix or Word-open assurance is claimed, and `Verdict::Pass` covers the
-//! remaining structural checks only.
+//! executed structural checks only.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -20,9 +19,6 @@ use crate::Acc;
 
 /// Named withholding reason when an input is outside the closed six-row `#8233` Sol B table.
 pub const OUTSIDE_MEASURED_SCOPE_REASON: &str = "outside measured #8233 scope, directory unestablished";
-
-/// Named withholding reason for non-version header rules when an input matches a Sol B row.
-pub const OUTSIDE_VERSION_ONLY_SCOPE_REASON: &str = "outside measured #8233 version-only scope";
 
 /// Named withholding reason when input size exceeds the examination byte ceiling before hashing.
 pub const INPUT_EXCEEDS_LIMIT_REASON: &str = "input exceeds examination byte limit; full-file SHA-256 not computed";
@@ -94,7 +90,7 @@ pub struct SolBRow {
 /// A named header-rule withholding preserved in [`crate::Report`] even if `coverage_notes` hits its cap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeaderWithholding {
-    /// Withheld header rule identifier (`PKG-ZIP-VERSION-NEEDED`, `PKG-DUP-ENTRY`, or `PKG-CASE-COLLISION`).
+    /// Withheld header rule identifier (currently `PKG-ZIP-VERSION-NEEDED`).
     pub rule: &'static str,
     /// Matched Sol B row id (`"R1"`–`"R6"`), when the input matched a pinned table row.
     pub row: Option<&'static str>,
@@ -191,11 +187,9 @@ pub fn format_header_withholding(w: &HeaderWithholding) -> String {
     }
 }
 
-/// Whether `note` is one of the Sol B header-rule withholding notes.
+/// Whether `note` is a Sol B header-rule withholding note.
 pub fn is_header_withholding_note(note: &str) -> bool {
     note.starts_with("PKG-ZIP-VERSION-NEEDED withheld")
-        || note.starts_with("PKG-DUP-ENTRY withheld")
-        || note.starts_with("PKG-CASE-COLLISION withheld")
 }
 
 /// Exact full-file SHA-256 (plus pinned byte length) lookup against `table`.
@@ -211,16 +205,15 @@ pub(crate) fn lookup_digest<'a>(byte_len: usize, digest: &[u8; 32], table: &'a [
         .find(|row| row.sha256.is_some_and(|expected| expected == *digest) && row.byte_len.is_none_or(|expected_len| expected_len == byte_len))
 }
 
-/// Evaluate the three ZIP-header-derived rules (`PKG-ZIP-VERSION-NEEDED`, `PKG-DUP-ENTRY`,
-/// `PKG-CASE-COLLISION`) purely through the closed Sol B table over the raw immutable `bytes`,
-/// without candidate search or runtime directory decoding.
+/// Evaluate `PKG-ZIP-VERSION-NEEDED` purely through the closed Sol B table over the raw immutable
+/// `bytes`, without candidate search or runtime directory decoding.
 pub(crate) fn evaluate_header_rules(bytes: &[u8], table: &[SolBRow], acc: &mut Acc) {
     observation_contract! {
         rules: "PKG-ZIP-VERSION-NEEDED";
         collections: "-";
         scope: "closed-table full-byte SHA-256 and length lookup over immutable input bytes; no runtime candidate search or directory decoding";
         loss: "uncertified row or input outside the closed six-row #8233 table";
-        fallback: "withhold uncertified or out-of-scope header rules with named structured reasons and coverage notes without findings or checks_run credit; remaining checks determine the verdict (withheld-only runs with no executed checks remain Incomplete)";
+        fallback: "withhold uncertified or out-of-scope PKG-ZIP-VERSION-NEEDED with a named structured reason and coverage note without findings or checks_run credit; remaining checks determine the verdict (withheld-only runs with no executed checks remain Incomplete)";
         package_loss: "independent";
     }
 
@@ -239,21 +232,14 @@ pub(crate) fn evaluate_header_rules(bytes: &[u8], table: &[SolBRow], acc: &mut A
                     acc.withhold_header("PKG-ZIP-VERSION-NEEDED", Some(row_label), reason);
                 }
             }
-            // No other header grades even for the six Sol B rows.
-            acc.withhold_header("PKG-DUP-ENTRY", Some(row_label), OUTSIDE_VERSION_ONLY_SCOPE_REASON);
-            acc.withhold_header("PKG-CASE-COLLISION", Some(row_label), OUTSIDE_VERSION_ONLY_SCOPE_REASON);
         }
         None => {
             acc.withhold_header("PKG-ZIP-VERSION-NEEDED", None, OUTSIDE_MEASURED_SCOPE_REASON);
-            acc.withhold_header("PKG-DUP-ENTRY", None, OUTSIDE_MEASURED_SCOPE_REASON);
-            acc.withhold_header("PKG-CASE-COLLISION", None, OUTSIDE_MEASURED_SCOPE_REASON);
         }
     }
 }
 
-/// Record named header withholdings when an input is rejected before hashing (e.g. > 512 MiB).
+/// Record named header withholding when an input is rejected before hashing (e.g. > 512 MiB).
 pub(crate) fn withhold_unexamined_headers(acc: &mut Acc, reason: &'static str) {
     acc.withhold_header("PKG-ZIP-VERSION-NEEDED", None, reason);
-    acc.withhold_header("PKG-DUP-ENTRY", None, reason);
-    acc.withhold_header("PKG-CASE-COLLISION", None, reason);
 }
