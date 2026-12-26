@@ -1,3 +1,4 @@
+use super::options::MarkupOptions;
 use super::page::revision_color;
 use super::paint::Stroke;
 use super::{Document, Draw, HashMap, Rect, Rgb, ShapeKind, Spin, TextColor};
@@ -26,10 +27,14 @@ impl<'a> Authors<'a> {
         Authors { doc, order: std::cell::OnceCell::new() }
     }
 
-    /// The colour of revision `r`'s author.
-    pub(super) fn color(&self, r: u32) -> Rgb {
+    /// The colour of revision `r`'s author: the one chosen for them in `m`, else their place's.
+    pub(super) fn color(&self, r: u32, m: &MarkupOptions) -> Rgb {
+        let Some(author) = self.doc.revisions.get(r as usize).map(|v| v.author.as_str()) else { return revision_color(0) };
+        if let Some(c) = m.author_colors.get(author) {
+            return *c;
+        }
         let order = self.order.get_or_init(|| author_order(self.doc.revisions.iter().map(|v| v.author.as_str())));
-        revision_color(self.doc.revisions.get(r as usize).and_then(|v| order.get(v.author.as_str()).copied()).unwrap_or(0))
+        revision_color(order.get(author).copied().unwrap_or(0))
     }
 }
 

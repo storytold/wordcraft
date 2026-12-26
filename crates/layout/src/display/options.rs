@@ -220,6 +220,10 @@ pub struct MarkupOptions {
     pub move_to_mark: InsertMark,
     /// `None` = by author.
     pub move_to_color: Option<Rgb>,
+    /// The colour the user chose for an author, by the author's name as the document records it:
+    /// where a colour is by author, this author's changes and comments take it instead of the
+    /// colour their place among the document's authors gives.
+    pub author_colors: std::collections::BTreeMap<String, Rgb>,
 }
 
 impl Default for MarkupOptions {
@@ -242,6 +246,7 @@ impl Default for MarkupOptions {
             move_from_color: Some(MOVE_COLOR),
             move_to_mark: InsertMark::DoubleUnderline,
             move_to_color: Some(MOVE_COLOR),
+            author_colors: Default::default(),
         }
     }
 }
