@@ -3404,6 +3404,7 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         variant: "default",
         basis: Basis::Construction { kind: ConstructionKind::UnreadableContainer, why: "input bytes cannot be opened as a ZIP container" },
     },
+    ProvenanceEntry { rule: "PKG-ZIP-VERSION-NEEDED", variant: "default", basis: pending_attestation(&[], Isolation::OneFactor, None) },
     ProvenanceEntry { rule: "PKG-DUP-ENTRY", variant: "default", basis: pending_attestation(&["02-dup-entry"], Isolation::OneFactor, None) },
     ProvenanceEntry {
         rule: "PKG-CASE-COLLISION",
@@ -3715,6 +3716,11 @@ const PROVENANCE: &[ProvenanceEntry] = &[
             citation: "ECMA-376 Part 1 §20.1.10.16, §20.1.10.42, §20.1.10.2 (ST_AdjCoordinate, ST_PositiveCoordinate, ST_AdjAngle)",
             tolerated_probes: &[],
         },
+    },
+    ProvenanceEntry {
+        rule: "PKG-ZIP-VERSION-NEEDED",
+        variant: "unmeasured",
+        basis: Basis::Interim { owes: "#8233", added: "2026-12-24", spec: Some("PKWARE APPNOTE.TXT §4.4.3") },
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",

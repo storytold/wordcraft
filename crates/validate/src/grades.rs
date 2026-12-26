@@ -195,6 +195,13 @@ pub(crate) const XML_DOCTYPE_ID: &str = "XML-DOCTYPE";
 
 /// `PKG-NOT-ZIP`: the input is not a readable zip archive.
 pub(crate) const PKG_NOT_ZIP: RuleSpec = RuleSpec { id: "PKG-NOT-ZIP", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
+/// `PKG-ZIP-VERSION-NEEDED`: a raw entry version-needed-to-extract field is malformed.
+/// `0x0314` in either header copy is graded `Error`/`ByConstruction` pending attestation (#8233,
+/// desktop Word on Windows and macOS). EXPEDIENT INTERIM: any other raw value above `0x003f` (63,
+/// above every APPNOTE-defined version) is graded `Warning`/`MsDocumented` via
+/// [`PKG_ZIP_VERSION_NEEDED_UNMEASURED`] pending consumer measurement (see `corpus/EVIDENCE.md`).
+pub(crate) const PKG_ZIP_VERSION_NEEDED: RuleSpec =
+    RuleSpec { id: "PKG-ZIP-VERSION-NEEDED", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `PKG-DUP-ENTRY`: the same entry name appears twice. Observed: Word web shows the view-only
 /// corruption banner.
 pub(crate) const PKG_DUP_ENTRY: RuleSpec = RuleSpec { id: "PKG-DUP-ENTRY", severity: Severity::Error, evidence: Evidence::ByConstruction };
@@ -405,10 +412,11 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 59 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 60 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
+    &PKG_ZIP_VERSION_NEEDED,
     &PKG_DUP_ENTRY,
     &PKG_CASE_COLLISION,
     &PKG_NO_CONTENT_TYPES,
@@ -507,6 +515,11 @@ pub(crate) static DML_COORDINATE_OBSERVED_CONTEXT: SiteGrade =
 /// or unresolved `mc:AlternateContent` selections.
 pub(crate) static DML_COORDINATE_UNMEASURED: SiteGrade =
     SiteGrade { rule: "DML-COORDINATE", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `PKG-ZIP-VERSION-NEEDED` Warning branch for unmeasured raw version-needed-to-extract values
+/// above `0x003f` (other than `0x0314`), pending consumer measurement (#8233; PKWARE APPNOTE.TXT
+/// §4.4.3).
+pub(crate) static PKG_ZIP_VERSION_NEEDED_UNMEASURED: SiteGrade =
+    SiteGrade { rule: "PKG-ZIP-VERSION-NEEDED", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 
 /// Every site-specific grade in the crate, paired with its provenance variant name;
 /// [`Acc::add_graded`] accepts only `&'static SiteGrade`.
@@ -521,6 +534,7 @@ pub(crate) const SITE_GRADES: &[(&str, &SiteGrade)] = &[
     ("stray-warn", &MATH_PLACEMENT_STRAY_WARN),
     ("observed-context", &DML_COORDINATE_OBSERVED_CONTEXT),
     ("unmeasured", &DML_COORDINATE_UNMEASURED),
+    ("unmeasured", &PKG_ZIP_VERSION_NEEDED_UNMEASURED),
 ];
 
 // Keeps the complete inventory live without #[cfg(test)] surface widening.
