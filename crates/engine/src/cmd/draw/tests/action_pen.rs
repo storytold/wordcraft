@@ -870,3 +870,21 @@ fn undoing_a_circle_selection_before_the_paste_keeps_the_tracked_move() {
     let names: Vec<Option<String>> = s.doc.revisions.iter().map(|r| r.move_name.clone()).collect();
     assert_eq!(moved, 2, "the cut and the paste are the two halves of move1: {names:?}");
 }
+
+/// Undoing a tracked cut ends the pending link; Redoing the cut does not revive it, so the
+/// paste after Redo is an ordinary insertion, as it was before a selection-only step existed.
+#[test]
+fn redoing_a_tracked_cut_does_not_revive_the_pending_move() {
+    let mut s = Session::new(Document::new());
+    s.run("document.setText", &json!({"text": "First one.\nSecond one.\nThird one."})).unwrap();
+    s.run("file.setAuthor", &json!({"name": "Ana"})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 2, "off": 0}})).unwrap();
+    s.run("edit.cut", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    s.run("edit.redo", &json!({})).unwrap();
+    s.run("caret.set", &json!({"pos": {"block": 0, "off": 0}})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    let names: Vec<Option<String>> = s.doc.revisions.iter().map(|r| r.move_name.clone()).collect();
+    assert!(names.iter().all(|n| n.is_none()), "the undo ended the link; the paste after Redo is not a move: {names:?}");
+}

@@ -257,6 +257,9 @@ impl Session {
         // selection keeps the cut's pending link, a step that restored content ends it.
         let move_before = self.pending_move.clone();
         let undo_or_redo = matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo");
+        // Undo, Undo Actions and Redo are pure commands with no `before_doc` snapshot, so keep
+        // the pre-command document for the pending-cut check below.
+        let undo_baseline = self.undo_baseline(undo_or_redo);
         if spec.mutates && !undo_or_redo && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial") {
             self.pending_move = None;
         }
@@ -367,7 +370,7 @@ impl Session {
                 if preserve_pending_move {
                     self.pending_move = move_before;
                 }
-                self.settle_tracked_move_after_undo(undo_or_redo, &before_doc);
+                self.settle_tracked_move_after_undo(undo_baseline.as_ref());
             }
             Err(e) => {
                 self.selection_only_edit = false;
@@ -450,13 +453,29 @@ impl Session {
         (crate::cmd::connectors::reroute(self), touched)
     }
 
+    /// The pre-command document a history command (Undo, Undo Actions, Redo) restores from, for
+    /// the pending-cut check; `None` when there is no pending link to keep or end.
+    /// Prune unreferenced text boxes and keep the document nonempty after a mutating command.
+    /// A selection-only gesture changed no content and takes no cleanup, so pruning an
+    /// unreferenced text box or adding the empty paragraph never writes protected content the
+    /// region check has already passed.
+    fn cleanup_document(&mut self, selection_only: bool) {
+        if !selection_only {
+            self.doc.ensure_nonempty();
+            self.doc.prune_text_boxes();
+        }
+    }
+
+    fn undo_baseline(&self, undo_or_redo: bool) -> Option<Document> {
+        if undo_or_redo && self.pending_move.is_some() { Some(self.doc.clone()) } else { None }
+    }
+
     /// Undo/Redo that restores content ends the pending link from a tracked cut to its paste;
     /// one that only restored the selection (an Action Pen step) leaves the link for the next paste.
-    fn settle_tracked_move_after_undo(&mut self, undo_or_redo: bool, before_doc: &Option<RunSnapshot>) {
-        if !undo_or_redo || self.pending_move.is_none() {
-            return;
-        }
-        if before_doc.as_ref().is_some_and(|(doc, ..)| !self.doc.same_content(doc)) {
+    fn settle_tracked_move_after_undo(&mut self, baseline: Option<&Document>) {
+        if let Some(before) = baseline
+            && !self.doc.same_content(before)
+        {
             self.pending_move = None;
         }
     }
@@ -574,8 +593,7 @@ impl Session {
             if let Some((before, ..)) = before_doc {
                 crate::cmd::fmt_revisions::record(self, id, before);
             }
-            self.doc.ensure_nonempty();
-            self.doc.prune_text_boxes();
+            self.cleanup_document(selection_only);
             // Cleanup (pruning unreferenced text boxes, adding the nonempty paragraph) is a
             // content change even when the gesture itself only moved the selection.
             content_changed = before_doc.as_ref().is_some_and(|(doc, ..)| !self.doc.same_content(doc));

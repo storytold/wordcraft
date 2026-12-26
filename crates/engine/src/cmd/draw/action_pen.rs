@@ -206,6 +206,9 @@ pub struct PageText {
     pub w: f32,
     pub h: f32,
     pub rows: Vec<RowBox>,
+    /// The body paragraphs and their text length in bytes, in document order: a paragraph the
+    /// map leaves out (a turned line, a capped row) is still visible to a selection check.
+    pub paragraphs: Vec<(Path, usize)>,
 }
 
 impl PageText {
@@ -283,19 +286,6 @@ impl PageText {
         }
         Pos { off, ..pos.clone() }
     }
-
-    /// Whether the map may be missing characters: a row reached the per-row cap or the page
-    /// reached its whole-page cap, so the characters after it are not in the map.
-    fn capped(&self) -> bool {
-        let mut total = 0usize;
-        for row in &self.rows {
-            if row.cells.len() >= MAX_ROW_CELLS {
-                return true;
-            }
-            total += row.cells.len();
-        }
-        total >= MAX_CELLS
-    }
 }
 
 fn band_distance(y: f32, row: &RowBox) -> f32 {
@@ -342,14 +332,11 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     if a >= b {
         return None;
     }
-    // The map must cover the range without gaps, as `crossed` requires for a deletion: a
-    // per-row cap, a page-wide cell cap or a missing paragraph must not let the selection span
-    // text the map omits. Inside one paragraph the covered cells run from `a` to `b`; a range
-    // that spans paragraphs needs every paragraph in it covered from its start, and a map cut
-    // short by its caps cannot vouch for a range that leaves its first paragraph.
-    if text.capped() && (a.story != b.story || a.path != b.path) {
-        return None;
-    }
+    // The map must cover the range without gaps, as `crossed` requires for a deletion: every
+    // paragraph the range spans must be mapped over its whole selected part — the first
+    // paragraph's tail, each intermediate paragraph and the last paragraph's prefix. A
+    // paragraph the map leaves out (a turned line, a capped row, an omitted band) rejects the
+    // loop instead of being swept into the selection; inside one paragraph this is `a` to `b`.
     let mut covered: Vec<(Pos, usize)> = Vec::new();
     for row in &text.rows {
         for c in &row.cells {
@@ -364,24 +351,27 @@ fn enclosed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
             covered.push((start, c.end));
         }
     }
-    covered.sort_by(|x, y| x.0.cmp(&y.0));
-    let mut at = a.clone();
-    for (start, end) in covered {
-        if start.story != at.story || start.path != at.path {
-            // A later paragraph of the range begins at its own start: everything before it is
-            // inside the selection.
-            if start.off != 0 {
+    for (path, len) in &text.paragraphs {
+        if *path < a.path || *path > b.path {
+            continue;
+        }
+        let from = if *path == a.path { a.off } else { 0 };
+        let to = if *path == b.path { b.off } else { *len };
+        if to <= from {
+            continue;
+        }
+        let mut cells: Vec<(usize, usize)> = covered.iter().filter(|(p, _)| p.path == *path).map(|(p, e)| (p.off, *e)).collect();
+        cells.sort_unstable();
+        let mut cursor = from;
+        for (s, e) in cells {
+            if s > cursor {
                 return None;
             }
-            at = Pos { off: 0, ..start };
+            cursor = cursor.max(e);
         }
-        if start.off > at.off {
+        if cursor < to {
             return None;
         }
-        at.off = at.off.max(end);
-    }
-    if at != b {
-        return None;
     }
     // One logical selection: every mapped non-whitespace character between the first and the
     // last enclosed ones must itself be enclosed; spaces between adjacent words may be skipped.
@@ -615,7 +605,9 @@ pub fn page_text_near(s: &Session, layout: &DocLayout, page: usize, y0: f32, y1:
 
 fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32, f32)>) -> PageText {
     let pg = layout.pages.get(page);
-    let mut text = PageText { page, w: pg.map_or(1.0, |p| p.w.max(1.0)), h: pg.map_or(1.0, |p| p.h.clamp(1.0, 1.0e5)), rows: Vec::new() };
+    let paragraphs: Vec<(Path, usize)> =
+        s.doc.para_paths(StoryRef::Body).into_iter().filter_map(|path| s.doc.para(StoryRef::Body, &path).map(|p| (path, p.text.len()))).collect();
+    let mut text = PageText { page, w: pg.map_or(1.0, |p| p.w.max(1.0)), h: pg.map_or(1.0, |p| p.h.clamp(1.0, 1.0e5)), rows: Vec::new(), paragraphs };
     let Some(pg) = pg else { return text };
     let mut cells = 0usize;
     for line in wordcraft_layout::hit::page_lines(pg, StoryRef::Body) {
@@ -873,7 +865,7 @@ mod tests {
             }
             rows.push(RowBox { story: StoryRef::Body, path: path.clone(), top, bottom: top + 12.0, cells });
         }
-        PageText { page: 0, w: 600.0, h: 800.0, rows }
+        PageText { page: 0, w: 600.0, h: 800.0, rows, paragraphs: vec![(Path::top(0), lines.iter().map(|l| l.len()).sum())] }
     }
 
     /// A vertical stroke at page x from y0 to y1, sampled.
@@ -1155,7 +1147,13 @@ mod tests {
             }
             RowBox { story: StoryRef::Body, path, top, bottom: top + 12.0, cells }
         }
-        PageText { page: 0, w: 6200.0, h: 800.0, rows: vec![row(0, 100.0, first), row(1, 120.0, second)] }
+        PageText {
+            page: 0,
+            w: 6200.0,
+            h: 800.0,
+            rows: vec![row(0, 100.0, first), row(1, 120.0, second)],
+            paragraphs: vec![(Path::top(0), first.len()), (Path::top(1), second.len())],
+        }
     }
 
     /// A closed rectangular loop around both rows' text.
@@ -1167,15 +1165,29 @@ mod tests {
     fn a_loop_spanning_paragraphs_is_rejected_when_a_row_hit_the_cell_cap() {
         // A row cut short at MAX_ROW_CELLS leaves characters the map does not hold inside a
         // selection that spans paragraphs: the loop is not taken as a selection.
-        let long: String = "x".repeat(MAX_ROW_CELLS);
-        let capped = two_paragraphs(&long, "second");
-        assert!(capped.capped(), "the row hit the per-row cap");
+        let long: String = "x".repeat(MAX_ROW_CELLS + 100);
+        let mut capped = two_paragraphs(&long, "second");
+        capped.rows[0].cells.truncate(MAX_ROW_CELLS);
         assert!(enclosed(&around_both(), &capped).is_none(), "a capped cross-paragraph loop is not a selection");
         // The same loop across two fully mapped paragraphs still selects.
         let full = two_paragraphs("alpha", "second");
-        assert!(!full.capped());
         let (a, b) = enclosed(&around_both(), &full).expect("both words are enclosed");
         assert_eq!((a.path.clone(), a.off), (Path::top(0), 0));
         assert_eq!((b.path.clone(), b.off), (Path::top(1), 6));
+    }
+
+    #[test]
+    fn a_loop_spanning_an_unmapped_paragraph_is_rejected() {
+        // Three paragraphs; the middle one has no row in the map (a turned line, an omitted
+        // band). A loop around the first and the last must not sweep the unseen one in.
+        let mut text = two_paragraphs("alpha", "gamma");
+        text.rows[1].path = Path::top(2);
+        for c in &mut text.rows[1].cells {
+            c.pos.path = Path::top(2);
+        }
+        text.paragraphs = vec![(Path::top(0), 5), (Path::top(1), 5), (Path::top(2), 5)];
+        assert!(enclosed(&around_both(), &text).is_none(), "the paragraph the map leaves out rejects the selection");
+        // Two adjacent mapped paragraphs still select.
+        assert!(enclosed(&around_both(), &two_paragraphs("alpha", "gamma")).is_some(), "the mapped paragraphs select");
     }
 }
