@@ -105,7 +105,7 @@ fn test_env<'a>(doc: &'a Document, fields: &'a FieldCtx) -> ParaEnv<'a> {
         eq_number: 0,
         read_line_spacing: None,
         grid: Grid::default(),
-        fit_objects: false,
+        fit_objects: crate::para::FitObjects::No,
         fitted: &[],
         joined: false,
     }

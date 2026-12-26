@@ -1620,6 +1620,25 @@ fn inline_chart_is_a_figure_with_its_text_inside_it() {
     let raw = |tagged| String::from_utf8_lossy(&export(&d, &PdfOptions { tagged, compress: false, ..Default::default() }).unwrap()).into_owned();
     assert!(raw(true).contains("/Figure"), "tagged chart is a figure");
     assert!(!raw(false).contains("/Figure"));
+    // So is one too big for its text box, which is cut off there.
+    let mut boxed = Document::from_text("");
+    let story = boxed.add_part(wordcraft_doc::PartKind::TextBox, std::mem::take(&mut d.body));
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 144.0,
+        h: 72.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    boxed.insert_object(&wordcraft_doc::Pos::body(0, 0), shape, &Default::default()).unwrap();
+    let raw = export(&boxed, &PdfOptions { compress: false, ..Default::default() }).unwrap();
+    assert!(String::from_utf8_lossy(&raw).contains("/Figure"), "a cut off chart is a figure");
 }
 
 #[test]

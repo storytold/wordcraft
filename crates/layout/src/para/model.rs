@@ -391,6 +391,18 @@ pub struct CellText {
     pub chr: CharProps,
 }
 
+/// Which inline drawings wider than their line are shrunk to fit it. The others keep their size, and
+/// the page's edge or their text box cuts them off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FitObjects {
+    No,
+    /// Those that hold text, in a text box: it cuts off its own lines and pictures only, not the
+    /// text of a box in it.
+    Text,
+    /// All, in reading columns.
+    All,
+}
+
 /// Inputs that change a paragraph's layout beyond its own content.
 pub struct ParaEnv<'a> {
     pub doc: &'a Document,
@@ -427,9 +439,8 @@ pub struct ParaEnv<'a> {
     pub read_line_spacing: Option<f32>,
     /// The section's document grid (`Grid::default()`: none).
     pub grid: Grid,
-    /// Shrink inline drawings wider than the line to fit it in text boxes or reading columns.
-    /// Elsewhere such a drawing keeps its size and the page edge clips it.
-    pub fit_objects: bool,
+    /// Which inline drawings wider than the line to shrink to fit it.
+    pub fit_objects: FitObjects,
     /// Heights of the paragraph's inline text boxes that resize to fit their text, by object
     /// index: they take these instead of their saved heights.
     pub fitted: &'a [(usize, f32)],

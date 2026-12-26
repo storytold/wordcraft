@@ -52,7 +52,8 @@ pub struct ItemDisplay<'a> {
     /// order: their text is drawn bent, with their first line, as the page draws it, though their
     /// frame is another item. Found once for the page, so each item looks its box up.
     warps: HashMap<u32, WarpedBox<'a>>,
-    /// The page's text boxes (see [`text_frames`]): a turned one's lines are drawn turned.
+    /// The page's text boxes (see [`text_frames`]): a turned one's lines are drawn turned, and an
+    /// inline picture is cut off at its box's margins.
     turned: Vec<(u32, Rect, Spin)>,
 }
 
@@ -95,12 +96,12 @@ impl<'a> ItemDisplay<'a> {
                 warped_text(text, &mut out);
             } else if !on_page {
                 // Not one of the page's own items: drawn on its own, as before.
-                stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
+                stories_display(self.doc, &[items], Some((&self.clips, &self.turned)), opts, &self.authors, ba, &mut out);
             }
             body_change_bars(self.doc, self.page, items, opts, ba, &mut out);
             return out;
         }
-        stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
+        stories_display(self.doc, &[items], Some((&self.clips, &self.turned)), opts, &self.authors, ba, &mut out);
         // A line of a turned text box turns with it (as `stories_display` turns them on a page).
         if let Some((_, rect, spin)) = turned_frame(&self.turned, it).and_then(|k| self.turned.get(k)) {
             let mut turned = Vec::new();
@@ -138,11 +139,11 @@ fn body_change_bars(doc: &Document, page: &Page, items: &[Placed], opts: &Displa
 }
 
 /// Draw items for the placed items of `stories`, faded by `a`.
-/// `shared` gives the page's clipped cells when the caller worked them out already.
+/// `shared` gives the page's clipped cells and text boxes when the caller worked them out already.
 fn stories_display(
     doc: &Document,
     stories: &[&[Placed]],
-    shared: Option<&Clips>,
+    shared: Option<(&Clips, &[(u32, Rect, Spin)])>,
     opts: &DisplayOptions,
     authors: &Authors,
     a: f32,
@@ -154,13 +155,14 @@ fn stories_display(
         let frames = text_frames(items);
         let mut spun_frames: Vec<usize> = Vec::new();
         let own;
-        let clips = match shared {
-            Some(c) => c,
+        let (clips, boxes) = match shared {
+            Some(shared) => shared,
             None => {
                 own = clipped_cells(items);
-                &own
+                (&own, &frames[..])
             }
         };
+        let item = |it: &Placed, out: &mut Vec<Draw>| boxed_item(doc, boxes, it, opts, authors, a, out);
         let mut done: Vec<u32> = Vec::new();
         for it in items.iter() {
             // The object being dragged is drawn by its preview instead: leave it out here.
@@ -174,7 +176,7 @@ fn stories_display(
                 && turned_frame(&frames, it).is_none()
             {
                 let mut inner = Vec::new();
-                item(doc, it, opts, authors, a, &mut inner);
+                item(it, &mut inner);
                 out.push(Draw::Clip { rect, items: inner });
                 continue;
             }
@@ -207,16 +209,16 @@ fn stories_display(
                                     && let Some(rect) = cell_clip(clips, *story, &path.0)
                                 {
                                     let mut clipped = Vec::new();
-                                    item(doc, line, opts, authors, a, &mut clipped);
+                                    item(line, &mut clipped);
                                     inner.push(Draw::Clip { rect, items: clipped });
                                 } else {
-                                    item(doc, line, opts, authors, a, &mut inner);
+                                    item(line, &mut inner);
                                 }
                             }
                             super::objects::spun(*spin, *rect, inner, out);
                         }
                     }
-                    None => item(doc, it, opts, authors, a, out),
+                    None => item(it, out),
                 },
             }
         }
@@ -227,28 +229,93 @@ fn stories_display(
 /// turns with it (not at all for most). As in Word, the text turns with the box but isn't
 /// mirrored: a box flipped across turns its text upside down, one flipped side to side leaves it
 /// readable. Linked boxes all show the first box's story, so a story can have several frames.
-fn text_frames(items: &[Placed]) -> Vec<(u32, Rect, Spin)> {
-    items
-        .iter()
-        .filter_map(|it| {
-            let Placed::Object { rect, spin, text_box: Some(id), .. } = it else { return None };
-            let text = Spin::new(spin.deg + if spin.flip_v { 180.0 } else { 0.0 }, false, false);
-            Some((*id, *rect, text))
-        })
-        .collect()
+/// A group's text boxes are upright, wherever its turn puts them.
+pub(crate) fn text_frames(items: &[Placed]) -> Vec<(u32, Rect, Spin)> {
+    let mut out = Vec::new();
+    for it in items {
+        let Placed::Object { rect, spin, text_box, group_boxes, .. } = it else { continue };
+        let text = Spin::new(spin.deg + if spin.flip_v { 180.0 } else { 0.0 }, false, false);
+        out.extend(text_box.map(|id| (id, *rect, text)));
+        out.extend(group_boxes.iter().map(|(r, id)| (*id, Rect::new(rect.x + r.x, rect.y + r.y, r.w, r.h), Spin::default())));
+    }
+    out
 }
 
-/// Which of `frames` the text box line `it` was laid out in, if that frame is turned: of the
-/// frames showing its story, the one it is in (or nearest, for a line on an edge).
+/// [`item`], and in a text box line with a picture or shape too big for the box, what sticks out cut
+/// off as in Word: the drawings at the box's internal margins, the text beside them above and below
+/// at the margins and at the sides at the box's edges.
+fn boxed_item(doc: &Document, boxes: &[(u32, Rect, Spin)], it: &Placed, opts: &DisplayOptions, authors: &Authors, a: f32, out: &mut Vec<Draw>) {
+    let Some((text, room)) = box_cut(doc, boxes, it) else { return item(doc, it, opts, authors, a, out) };
+    let mut items = Vec::new();
+    item(doc, it, opts, authors, a, &mut items);
+    cut_drawings(&mut items, room);
+    out.push(Draw::Clip { rect: text, items });
+}
+
+/// Where text box line `it` is cut off, its text and its drawings, if one of these is too big for
+/// the box.
+fn box_cut(doc: &Document, boxes: &[(u32, Rect, Spin)], it: &Placed) -> Option<(Rect, Rect)> {
+    let Placed::Lines { story: StoryRef::Part(id), para, l0, l1, x, y, turn, .. } = it else { return None };
+    let lines = para.lines.get(*l0..*l1)?;
+    let top = lines.first()?.top;
+    let mut drawings = lines.iter().flat_map(|l| para.drawings(l)).peekable();
+    drawings.peek()?;
+    let (_, frame, _) = boxes.get(box_of(boxes, *id, *x, *y)?)?;
+    let [l, t, r, b] = doc.parts.get(id)?.body.insets_pt();
+    let room = frame.inset(l, t, r, b);
+    let inside = room.expand(0.01);
+    let fits = |d: Rect| {
+        let d = crate::turn_rect(*turn, *x, *y, Rect::new(d.x, d.y - top, d.w, d.h));
+        [(d.x, d.y), (d.right(), d.bottom())].iter().all(|&(x, y)| inside.contains(wordcraft_geom::Point::new(x, y)))
+    };
+    if drawings.all(fits) {
+        return None;
+    }
+    let text = if turn.is_turned() { Rect::new(room.x, frame.y, room.w, frame.h) } else { Rect::new(frame.x, room.y, frame.w, room.h) };
+    Some((text, room))
+}
+
+/// Clip the drawings among a line's `draws` to `room`.
+fn cut_drawings(draws: &mut [Draw], room: Rect) {
+    for d in draws {
+        match d {
+            Draw::Turned { x, y, turn, items } => {
+                let (ax, ay) = crate::unturn_point(*turn, *x, *y, room.x, room.y);
+                let (bx, by) = crate::unturn_point(*turn, *x, *y, room.right(), room.bottom());
+                cut_drawings(items, Rect::new(ax.min(bx), ay.min(by), (bx - ax).abs(), (by - ay).abs()));
+            }
+            Draw::Image { .. }
+            | Draw::Shape { .. }
+            | Draw::Path { .. }
+            | Draw::Ink { .. }
+            | Draw::Figure { .. }
+            | Draw::Rotated { .. }
+            | Draw::Clip { .. } => {
+                let whole = std::mem::replace(d, Draw::Clip { rect: room, items: Vec::new() });
+                if let Draw::Clip { items, .. } = d {
+                    items.push(whole);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Which of `frames` the text box line `it` was laid out in, if that frame is turned.
 fn turned_frame(frames: &[(u32, Rect, Spin)], it: &Placed) -> Option<usize> {
     let Placed::Lines { story: StoryRef::Part(id), x, y, .. } = it else { return None };
+    box_of(frames, *id, *x, *y).filter(|&k| frames.get(k).is_some_and(|(.., spin)| !spin.is_identity()))
+}
+
+/// Which of `frames` something of story `id` at (`x`, `y`) was laid out in: of the frames showing
+/// the story, the one it is in (or nearest, for a line on an edge).
+pub(crate) fn box_of(frames: &[(u32, Rect, Spin)], id: u32, x: f32, y: f32) -> Option<usize> {
     let away = |r: &Rect| {
         let dx = (r.x - x).max(x - r.right()).max(0.0);
         let dy = (r.y - y).max(y - r.bottom()).max(0.0);
         dx * dx + dy * dy
     };
-    let (k, _) = frames.iter().enumerate().filter(|(_, (s, ..))| s == id).min_by(|(_, (_, a, _)), (_, (_, b, _))| away(a).total_cmp(&away(b)))?;
-    frames.get(k).is_some_and(|(.., spin)| !spin.is_identity()).then_some(k)
+    frames.iter().enumerate().filter(|(_, (s, ..))| *s == id).min_by(|(_, (_, a, _)), (_, (_, b, _))| away(a).total_cmp(&away(b))).map(|(k, _)| k)
 }
 
 /// One object drawn alone, as its page draws it: the picture, shape or group `o` in `rect` (its
@@ -265,7 +332,10 @@ pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect,
             Some((_, rect, warp)) if !lines.is_empty() => {
                 warped_text(WarpedText { doc, lines: &lines, rect, warp: &warp, opts, authors: &authors, alpha: 1.0 }, &mut out)
             }
-            _ => lines.into_iter().for_each(|it| item(doc, it, opts, &authors, 1.0, &mut out)),
+            _ => {
+                let boxes = text_frames(items);
+                lines.into_iter().for_each(|it| boxed_item(doc, &boxes, it, opts, &authors, 1.0, &mut out))
+            }
         }
     }
     out

@@ -43,7 +43,9 @@ pub use grid::{Exclusion, Grid, is_east_asian};
 #[cfg(test)]
 use lines::break_lines;
 pub(crate) use lines::{block_spans, takes_room};
-pub use model::{CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, VisCl};
+pub use model::{
+    CellText, ClKind, Cluster, Enclosed, FitObjects, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, VisCl,
+};
 #[cfg(test)]
 pub(crate) use paragraph::glue_objects;
 pub use paragraph::layout_para;
@@ -101,6 +103,8 @@ pub struct ParaLayout {
     /// Inline objects that hold text (text boxes and shapes with a story): a line of them is not
     /// a line of only pictures, and keeps its font's descent (#2454).
     pub text_objects: Vec<usize>,
+    /// Inline pictures, shapes, groups and charts that hold no text: what a text box cuts off.
+    pub(crate) pictures: Vec<usize>,
     /// Ruby (Phonetic Guide) text over base-text clusters, in cluster order.
     pub rubies: Vec<RubyLayout>,
     /// Display equations (on lines of their own): cluster index and justification.
@@ -230,6 +234,16 @@ impl ParaLayout {
             })
             .collect()
     }
+    /// The room `line`'s inline pictures, shapes and charts without text take, in the paragraph's frame.
+    pub(crate) fn drawings<'a>(&'a self, line: &'a Line) -> impl Iterator<Item = wordcraft_geom::Rect> + 'a {
+        (line.c0..line.c1).filter_map(|k| {
+            let c = self.clusters.get(k)?;
+            let ClKind::Object(o) = c.kind else { return None };
+            let rect = || wordcraft_geom::Rect::new(line.cl_left(k).unwrap_or(0.0), line.baseline - c.obj_h, c.adv, c.obj_h + c.obj_d);
+            self.pictures.contains(&o).then(rect)
+        })
+    }
+
     /// The farthest right a caret goes on left-to-right line `li`: spaces at the end of a line
     /// hang past its right edge, but the caret after them stays at the edge, as in Word (#2146);
     /// text that overflows the line still carries it. Markers and breaks after the spaces hang
@@ -389,7 +403,7 @@ mod label_spacing_tests {
             eq_number: 0,
             numeral: crate::NumeralMode::default(),
             read_line_spacing: None,
-            fit_objects: false,
+            fit_objects: FitObjects::No,
             fitted: &[],
             joined: false,
         };
@@ -607,7 +621,7 @@ mod tests {
             eq_number: 0,
             numeral: Default::default(),
             read_line_spacing: None,
-            fit_objects: false,
+            fit_objects: FitObjects::No,
             fitted: &[],
             joined: false,
         };
