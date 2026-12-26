@@ -248,6 +248,11 @@ impl Ctx {
         for (atom, mut gap) in atoms.into_iter().zip(gaps) {
             for piece in split_source_atom(atom, avail) {
                 if row.w > 0.0 && row.w + gap + piece.w > avail {
+                    // A boundary offset has no line affinity in the editor. Give it
+                    // to the continuation so clicking its start restores that caret.
+                    if let Some(first) = piece.slots.iter().find(|slot| slot.path == self.path) {
+                        row.slots.retain(|slot| slot.path != first.path || slot.off != first.off);
+                    }
                     finalize(&mut row, &self.path, em);
                     placed.push((std::mem::take(&mut row), 0.0));
                     gap = 0.0;

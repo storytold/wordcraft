@@ -20804,6 +20804,27 @@ fn partial_margins_inherit() {
     assert!((height(6.0, 8.0) - 25.0).abs() < 0.01);
 }
 
+#[test]
+fn wrapped_inline_source_keeps_the_following_text_below_it_with_exact_spacing() {
+    let text = "xy".repeat(90);
+    let mut p = wordcraft_doc::Paragraph::new();
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(12.0));
+    let run = wordcraft_doc::math::MRun { lit: true, text: text.clone(), ..Default::default() };
+    let math = wordcraft_doc::math::Math { linear: true, nodes: vec![wordcraft_doc::math::MNode::Run(run)], ..Default::default() };
+    p.insert_object(0, InlineObject::Equation { linear: text, display: false, math }, &Default::default()).unwrap();
+    p.insert_text(p.len(), "\nAfter", &Default::default()).unwrap();
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let layout = lay(&d);
+    let para = layout.pages[0].items.iter().find_map(|item| match item {
+        Placed::Lines { para, .. } => Some(para),
+        _ => None,
+    }).unwrap();
+    let math = &para.maths[0].1;
+    assert!(math.slots.iter().any(|slot| slot.y < 0.0));
+    assert!(para.lines[0].baseline + math.descent <= para.lines[1].top + 0.01);
+}
+
 /// Exact line pitch keeps the text baseline even when an equation has a deep denominator.
 #[test]
 fn exact_math_keeps_run_baseline() {

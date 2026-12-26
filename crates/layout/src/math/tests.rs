@@ -85,6 +85,11 @@ fn inline_linear_source_wraps_with_all_its_caret_positions() {
         // Literal spaces take room but have no glyphs.
         assert_eq!(actual, text.replace(' ', ""));
         let mut last_y = f32::INFINITY;
+        for start in wrapped.slots.iter().filter(|s| s.x == 0.0 && s.y < 0.0) {
+            let hit = wrapped.hit(start.x, start.y).unwrap();
+            let caret = wrapped.slot(&hit.path, hit.off).unwrap();
+            assert_eq!((caret.x, caret.y), (start.x, start.y));
+        }
         for off in 0..=text.chars().count() {
             let slot = wrapped.slot(&[], off).unwrap();
             assert_eq!(slot.off, off);
