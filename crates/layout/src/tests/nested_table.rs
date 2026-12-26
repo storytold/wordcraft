@@ -124,23 +124,37 @@ fn a_floating_nested_table_keeps_its_edge_at_its_offset() {
     assert!((inset - MARGIN).abs() < 0.01, "inner text {inset}pt in");
 }
 
-/// The reading view fits a floating nested table to its cell the same way: with a 20 pt indent it
-/// gives up 20 pt of a 300 pt cell, whatever its margin.
-#[test]
-fn the_reading_view_fits_a_floating_nested_table_by_its_indent() {
+/// The cell widths the reading view gives a 300 pt floating table with a 20 pt indent, nested in a
+/// 300 pt cell of a mode 14 document.
+fn read_widths(rtl: bool) -> Vec<f32> {
     let mut d = Document::new();
     d.settings.compat_mode = Some(14);
     let mut inner = table(300.0, MARGIN, vec![para_block(Paragraph::with_text("Inner", Default::default()))]);
     inner.props.indent = Some(20.0);
+    inner.props.bidi_visual = rtl;
     inner.props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() });
     let blocks = vec![Arc::new(Block::Table(inner)), para_block(Paragraph::with_text("", Default::default()))];
     d.body = vec![Arc::new(Block::Table(table(300.0, 0.0, blocks))), para_block(Paragraph::with_text("Body", Default::default()))];
     let opts = LayoutOptions { view: crate::ViewMode::Read, web_width: 360.0, read_height: 600.0, ..Default::default() };
     let l = layout(&d, &mut LayoutCache::new(), &opts);
-    let widths: Vec<f32> =
-        l.pages.iter().flat_map(|p| &p.items).filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(rect.w) } else { None }).collect();
+    l.pages.iter().flat_map(|p| &p.items).filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(rect.w) } else { None }).collect()
+}
+
+/// The reading view fits a floating nested table to its cell the same way: with a 20 pt indent it
+/// gives up 20 pt of a 300 pt cell, whatever its margin.
+#[test]
+fn the_reading_view_fits_a_floating_nested_table_by_its_indent() {
+    let widths = read_widths(false);
     let nested = widths.iter().copied().fold(f32::MAX, f32::min);
     assert!(widths.len() >= 2 && (nested - (300.0 - 20.0)).abs() < 0.01, "cell widths {widths:?}");
+}
+
+/// Before mode 15 the indent doesn't move a floating right-to-left table, so it takes no width
+/// from it in the reading view either.
+#[test]
+fn the_reading_view_keeps_the_width_of_a_floating_right_to_left_table() {
+    let widths = read_widths(true);
+    assert!(widths.len() >= 2 && widths.iter().all(|w| (w - 300.0).abs() < 0.01), "cell widths {widths:?}");
 }
 
 /// Right-aligned in its cell, a floating table from Word 2013 layout ends the same room short of the
@@ -280,8 +294,10 @@ fn a_floating_nested_table_stays_inside_its_cells_edges() {
         assert!(right.abs() < 0.01, "mode {mode}: {right}pt from the cell's right edge");
         let (left, _) = edges(450.0, 0.0);
         assert!(left.abs() < 0.01, "mode {mode}: a wider table {left}pt from the cell's left edge");
+        let (at_start, _) = edges(100.0, 0.0);
         let (left, right) = edges(100.0, 50.0);
-        assert!(left > 0.0 && right > 0.0, "mode {mode}: an offset that fits is kept, {left} and {right}pt in");
+        assert!(at_start > 0.0 && right > 0.0, "mode {mode}: {at_start}pt from the left edge at no offset, {right}pt from the right at 50");
+        assert!((left - at_start - 50.0).abs() < 0.01, "mode {mode}: an offset that fits is kept, {at_start}pt in at none and {left}pt at 50");
     }
 }
 
@@ -298,7 +314,14 @@ fn a_floating_nested_table_moved_below_another_stays_inside_its_cells_edges() {
     inner.props.float = Some(float);
     *blocks = vec![Arc::new(Block::Table(inner.clone())), Arc::new(Block::Table(inner)), para_block(Paragraph::with_text("", Default::default()))];
     let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
-    let cells: Vec<_> = l.pages[0].items.iter().filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(*rect) } else { None }).collect();
-    let right = cells.iter().map(|r| r.right()).fold(0.0, f32::max);
-    assert!(cells.len() == 3 && cells.iter().all(|r| (r.right() - right).abs() < 0.01), "{cells:?}");
+    let cell = |path: &[u32]| {
+        let rect = |i: &Placed| match i {
+            Placed::Cell { table, rect, .. } if table.0 == path => Some(*rect),
+            _ => None,
+        };
+        l.pages[0].items.iter().find_map(rect).expect("a cell of the table")
+    };
+    let (outer, first, second) = (cell(&[0]), cell(&[0, 0, 0, 0]), cell(&[0, 0, 0, 1]));
+    assert!(second.y >= first.bottom() - 0.01, "{second:?} below {first:?}");
+    assert!([first, second].iter().all(|r| (r.right() - outer.right()).abs() < 0.01), "{first:?} and {second:?} in {outer:?}");
 }

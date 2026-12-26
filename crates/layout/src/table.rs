@@ -484,10 +484,8 @@ fn float_overhang(ctx: &Ctx, t: &Table) -> f32 {
     if t.props.bidi_visual {
         return 0.0;
     }
-    let row = t.rows.first();
-    let own = row.and_then(|r| r.cells.last()).and_then(|c| c.props.borders.and_then(|b| b.right));
-    let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(|b| b.right);
-    let width = visible_width(own.or(exception).or(table_borders(t, table_style(ctx, t).as_ref()).right));
+    let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+    let width = visible_width(cell_borders(ctx.doc, t, 0, last).right);
     if width > 0.0 { width / 2.0 } else { FLOAT_BARE_SIDE }
 }
 
@@ -819,7 +817,11 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // keeps its edge at the cell's text, so its own margin insets its text (Word's PDFs of
     // documents in mode 12), floating or not ([`float_offset_shift`]). Before mode 15 a table
     // outside cells moves out by its margin.
-    let start_offset = if ctx.doc.settings.effective_compat_mode() >= 15 || in_cell {
+    let modern = ctx.doc.settings.effective_compat_mode() >= 15;
+    let start_offset = if rtl && !modern && t.props.float.is_some() {
+        // Nothing moves a floating right-to-left table before mode 15 ([`float_offset_shift`]).
+        0.0
+    } else if modern || in_cell {
         // The border is centred on the edge, so half of it sits outside: Word moves the table in
         // by that half. Word moves a right-to-left table in by half its first row's last cell's
         // `w:left` border too, drawn between that cell and the one before it (#8949, measured in
@@ -831,8 +833,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     } else {
         // A right-to-left table too, though its first cell's left margin is on the cell's far
         // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
-        // right margin, as in Word (#8517, measured in Word for Windows). A floating one isn't
-        // moved ([`float_offset_shift`]).
+        // right margin, as in Word (#8517, measured in Word for Windows).
         indent - legacy_outdent(t, style, margins_def)
     };
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).

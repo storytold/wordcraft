@@ -4,7 +4,8 @@
 use crate::{Arc, Block, Document, LayoutCache, LayoutOptions, Placed, StoryRef, layout};
 use wordcraft_doc::para::{Anchor, Float, FloatAlign, InlineObject, ShapeKind, Wrap};
 use wordcraft_doc::props::{Border, Borders, HeightRule, LineSpacing, ParaProps, TableFloat};
-use wordcraft_doc::{CharProps, Paragraph, Pos, Table};
+use wordcraft_doc::styles::TableStyleParts;
+use wordcraft_doc::{CharProps, Paragraph, Pos, Style, StyleKind, Table};
 use wordcraft_geom::Rect;
 
 const LINE: f32 = 82.875;
@@ -103,6 +104,29 @@ fn text_beside_a_floating_table_starts_past_the_tables_distance() {
         });
         assert!(bordered > shape + 0.1 && bordered < table, "mode {mode}: beside a bordered table at {bordered}, a bare one at {table}");
     }
+}
+
+/// The right border can come from a part of the table's style (here the header row's): the text
+/// keeps off the border that is drawn.
+#[test]
+fn text_beside_a_floating_table_clears_the_border_its_styles_header_row_draws() {
+    let start = |border: Option<Border>| {
+        let mut d = document(15);
+        add_table(&mut d, 72.0, 200.0);
+        let borders = Borders { right: border, ..Default::default() };
+        Arc::make_mut(&mut d.styles).upsert(Style {
+            id: "Header".into(),
+            name: "Header".into(),
+            kind: StyleKind::Table,
+            table: Some(TableStyleParts { header_borders: Some(borders), ..Default::default() }),
+            ..Default::default()
+        });
+        let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) else { panic!("table") };
+        t.props.style = Some("Header".into());
+        line_positions(&d)[0].0
+    };
+    let (bare, bordered) = (start(None), start(Some(Border::single(6.0))));
+    assert!((bordered - (272.0 + 3.0)).abs() < 0.01 && bare < bordered, "bordered {bordered}, bare {bare}");
 }
 
 /// The one-cell floating tables' places on the page.
