@@ -1740,6 +1740,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 > 2026-10-23 · cu20we review follow-up: Only paragraph-relative box floats use the pre-spacing origin. Line-relative floats and page/margin fallbacks in cells and text boxes keep the text-top origin. Synthetic controls compare zero and 24 pt space-before across all four box contexts. New cap conversion helpers and regression tests document their contracts; readiness estimates unchanged.
 | 2026-11-12 | minor | Progress log: layout.fitOnePage condenses a multi-page document by one page while preserving typography hierarchy (#6433) |
+| 2026-11-15 | trivial | Progress log: Outline view: Expand opens headings level by level and shows body text last, Collapse hides body text first, as Word's does, #6200 |
 | 2026-11-17 | trivial | Progress log: tables in a file with no default table style have no cell margins unless they or their style set some |
 | 2026-11-03 | trivial | Progress log: a line breaks after a hyphen before a slash (#3408) |
 | 2026-11-03 | trivial | Progress log: a start-aligned, non-floating table nested in a cell of an older-mode document keeps its edge at its cell's text, offset by its indent and half its left border, as in mode 15 (measured in Word for Windows; floating case unverified) |
