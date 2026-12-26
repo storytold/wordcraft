@@ -4,6 +4,7 @@ use super::{
     p, sel_result, split_para, type_text_effect,
 };
 use crate::cmd::InsertEffect;
+use crate::cmd::references::in_merged_cell;
 use std::sync::Arc;
 use wordcraft_doc::cluster::{cluster_starts, is_cluster_boundary, next_cluster, prev_cluster};
 
@@ -216,8 +217,9 @@ fn autocorrect_finished_word(s: &mut Session, text: &str) -> Result<(), CmdError
 }
 
 /// After leaving a nested item, a typed marker can name an enclosing level (#7043).
-/// Only consider the list immediately above, in the same story or table cell. Use its
-/// counter rules so a marker that would display differently stays literal.
+/// Only consider the list immediately above, in the same story or table cell. Count its
+/// items from the start of the story, as the layout does, so a marker that would display
+/// differently stays literal.
 fn enclosing_list_marker(s: &Session, f: &Pos, prefix: &str) -> Option<NumRef> {
     use wordcraft_doc::numbering::{Counters, NumberingIndex};
     let label = prefix.strip_suffix(' ')?;
@@ -226,23 +228,27 @@ fn enclosing_list_marker(s: &Session, f: &Pos, prefix: &str) -> Option<NumRef> {
         return None;
     }
     let before = s.doc.container(f.story, &f.path)?.get(..f.path.last())?;
-    let last = before.last()?.as_para()?.props.numbering?;
-    if last.num == 0 || !(1..=8).contains(&last.level) {
+    // The list a paragraph is in, its own or its style's; its own `num` 0 takes it out.
+    let listed = |p: &wordcraft_doc::Paragraph| p.props.numbering.or_else(|| s.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
+    let last = listed(before.last()?.as_para()?)?;
+    if !(1..=8).contains(&last.level) {
         return None;
     }
     let numbering = NumberingIndex::new(&s.doc.numbering);
     let list = numbering.abstract_of(last.num)?;
     let mut counters = Counters::default();
-    // Different numbering instances can share the same counters.
-    for p in before.iter().filter_map(|block| block.as_para()) {
-        if let Some(n) = p.props.numbering
-            && n.num != 0
+    // Table cells count too; path order is document order.
+    for path in s.doc.para_paths(f.story).into_iter().take_while(|path| *path < f.path) {
+        let p = s.doc.para(f.story, &path)?;
+        // Different numbering instances can share the same counters.
+        if !in_merged_cell(&s.doc, f.story, &path)
+            && let Some(n) = listed(p)
             && numbering.num(n.num).is_some_and(|num| num.abstract_id == list.id)
         {
             counters.next_label_indexed(&numbering, n.num, n.level)?;
         }
-        if p.section.is_some() && list.restart_after_section_break {
-            counters = Counters::default();
+        if p.section.is_some() {
+            counters.section_break(&s.doc.numbering);
         }
     }
     let started = counters.started(&s.doc.numbering, last.num)?;

@@ -17,17 +17,17 @@ pub(super) struct ParaNumber {
     shows: Vec<Vec<usize>>,
 }
 
-/// Whether the body paragraph at `path` sits in a table cell merged into the one above
+/// Whether the paragraph at `path` of `story` sits in a table cell merged into the one above
 /// (`w:vMerge` continue), at any nesting depth. The layout shows nothing of such a cell, so its
 /// paragraphs take no list number.
-fn in_merged_cell(doc: &wordcraft_doc::Document, path: &Path) -> bool {
+pub(crate) fn in_merged_cell(doc: &wordcraft_doc::Document, story: StoryRef, path: &Path) -> bool {
     let p = &path.0;
     let mut j = 0usize;
     // [table, row, cell, block, row, cell, block, …]: a table at p[..=j], its row and cell next.
     while j.saturating_add(3) < p.len() {
         let (Some(tp), Some(&r), Some(&c)) = (p.get(..=j), p.get(j + 1), p.get(j + 2)) else { return false };
         let merged = doc
-            .table(StoryRef::Body, &Path(tp.to_vec()))
+            .table(story, &Path(tp.to_vec()))
             .and_then(|t| t.rows.get(r as usize))
             .and_then(|row| row.cells.get(c as usize))
             .is_some_and(|cell| cell.props.vmerge == wordcraft_doc::props::VMerge::Continue);
@@ -52,7 +52,7 @@ pub(super) fn para_numbers(doc: &wordcraft_doc::Document) -> std::collections::H
         }
         let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
         section_ended = p.section.is_some();
-        if in_merged_cell(doc, &path) {
+        if in_merged_cell(doc, StoryRef::Body, &path) {
             continue;
         }
         let Some(n) = p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0) else { continue };

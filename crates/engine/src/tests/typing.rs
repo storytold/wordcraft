@@ -493,6 +493,54 @@ fn typing_the_next_marker_after_exiting_a_nested_item() {
     assert_eq!(paras(&s).last(), Some(&para("b. next", None)));
 }
 
+/// #7043: the level resumes at the number the layout shows, counting items numbered by their
+/// style, items in table cells and lists that started over after a section break.
+#[test]
+fn resuming_an_outer_level_counts_as_the_layout_does() {
+    let start = || typed("1. One\nTwo\n\tSub\n\u{8}\u{8}");
+    let resumes = |mut s: Session, marker: &str| {
+        typ(&mut s, &format!("{marker} "));
+        assert!(s.doc.para_at(&s.sel.focus).unwrap().is_empty(), "{marker}");
+        let label = s.layout().pages.iter().flat_map(|p| &p.items).rev().find_map(|i| match i {
+            wordcraft_layout::Placed::Lines { para, .. } => para.label.as_ref().map(|l| l.text.clone()),
+            _ => None,
+        });
+        assert_eq!(label.as_deref(), Some(marker));
+    };
+
+    // "Two" (counted) or "Sub" (the list above) takes its number from its style.
+    for i in [1, 2] {
+        let mut s = start();
+        let path = Pos::body(i, 0).path;
+        let numbering = s.doc.para(StoryRef::Body, &path).unwrap().props.numbering;
+        let styles = Arc::make_mut(&mut s.doc.styles);
+        let mut style = styles.get("ListParagraph").unwrap().clone();
+        (style.id, style.name, style.para.numbering) = ("Listed".into(), "Listed".into(), numbering);
+        styles.styles.push(style);
+        let p = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+        (p.props.style, p.props.numbering) = (Some("Listed".into()), None);
+        resumes(s, "3.");
+    }
+
+    // An item in a table cell above the nested one.
+    let mut s = start();
+    let mut table = wordcraft_doc::table::Table::new(1, 1, 400.0);
+    table.rows[0].cells[0].blocks = vec![s.doc.body[1].clone()];
+    s.doc.insert_block(StoryRef::Body, &Pos::body(2, 0).path, wordcraft_doc::Block::Table(table)).unwrap();
+    run(&mut s, "caret.docEnd", json!({}));
+    resumes(s, "4.");
+
+    // A start override already used before a section break is not applied again after it.
+    let mut s = start();
+    let numbering = Arc::make_mut(&mut s.doc.numbering);
+    let used = s.doc.body[0].as_para().unwrap().props.numbering.unwrap().num;
+    let num = numbering.nums.iter_mut().find(|n| n.id == used).unwrap();
+    num.start_overrides = vec![(0, 5)];
+    numbering.abstracts.iter_mut().find(|a| a.id == num.abstract_id).unwrap().restart_after_section_break = true;
+    s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap().section = Some(Default::default());
+    resumes(s, "2.");
+}
+
 #[test]
 fn list_autoformat_triggers() {
     let s = typed("- Item\nNext");
