@@ -18,7 +18,32 @@ use wordcraft_engine::{file_access, io};
 
 type Stamps = HashMap<PathBuf, SystemTime>;
 type OpenedFile = ((u64, u64), io::FileStamp);
-type MoveCheck = (String, String, OpenedFile);
+struct MoveCheck {
+    old: String,
+    new: String,
+    file: OpenedFile,
+    result: Option<mpsc::Receiver<bool>>,
+}
+
+impl MoveCheck {
+    fn start(&mut self, ctx: Option<&egui::Context>) {
+        let Some(claim) = Claim::new(Path::new(&self.old)) else { return };
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.cloned();
+        let worker = std::thread::Builder::new().name("wordcraft-recent-move".into()).spawn(move || {
+            let missing = claim.0.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            drop(claim);
+            if send.send(missing).is_ok()
+                && let Some(ctx) = ctx
+            {
+                ctx.request_repaint();
+            }
+        });
+        if worker.is_ok() {
+            self.result = Some(receive);
+        }
+    }
+}
 
 /// Skip relative paths, UNC shares and non-regular entries. On Windows also skip reparse points and offline placeholders.
 fn local_metadata(path: &Path) -> Option<std::fs::Metadata> {
@@ -106,7 +131,7 @@ pub(crate) struct Details {
     stamps: Stamps,
     /// Only files successfully opened or saved in this session. Never written to preferences.
     opened: HashMap<String, OpenedFile>,
-    moves: Vec<mpsc::Receiver<MoveCheck>>,
+    moves: Vec<MoveCheck>,
     feed: Option<Feed>,
     next: f64,
     /// The viewports of every window. The dates are shared, so a result wakes all of them.
@@ -129,6 +154,8 @@ impl Details {
     pub(crate) fn opened(&mut self, path: &Path, stamp: io::FileStamp, recent: &[String], ctx: Option<&egui::Context>) {
         self.opened.retain(|name, _| recent.contains(name));
         let Some(name) = path.to_str() else { return };
+        // A fresh open supersedes a pending missing result even if the stamp is identical.
+        self.moves.retain(|check| check.old != name && check.new != name);
         let Some(file) = opened_file(path, stamp) else {
             self.opened.remove(name);
             return;
@@ -138,41 +165,39 @@ impl Details {
             if old == name || *seen != file || Path::new(old).file_name() != path.file_name() {
                 continue;
             }
-            let Some(claim) = Claim::new(Path::new(old)) else { continue };
-            let (send, receive) = mpsc::channel();
-            let check = (old.clone(), name.to_owned(), file);
-            let ctx = ctx.cloned();
-            let worker = std::thread::Builder::new().name("wordcraft-recent-move".into()).spawn(move || {
-                let missing = Path::new(&check.0).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-                drop(claim);
-                if missing
-                    && send.send(check).is_ok()
-                    && let Some(ctx) = ctx
-                {
-                    ctx.request_repaint();
-                }
-            });
-            if worker.is_ok() {
-                self.moves.push(receive);
-            }
+            let mut check = MoveCheck { old: old.clone(), new: name.to_owned(), file, result: None };
+            check.start(ctx);
+            self.moves.push(check);
         }
     }
 
-    pub(crate) fn settle_moves(&mut self, recent: &mut Vec<String>, confined: bool) {
+    pub(crate) fn settle_moves(&mut self, recent: &mut Vec<String>, confined: bool, ctx: &egui::Context) {
         if confined || file_access::current().is_some() || recent.is_empty() {
             self.opened.clear();
             self.moves.clear();
             return;
         }
-        self.moves.retain(|rx| match rx.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(mpsc::TryRecvError::Disconnected) => false,
-            Ok((old, new, file)) => {
-                if recent.contains(&new) && self.opened.get(&old) == Some(&file) && self.opened.get(&new) == Some(&file) {
-                    recent.retain(|name| name != &old);
-                    self.opened.remove(&old);
+        self.moves.retain_mut(|check| {
+            if !recent.contains(&check.new) || self.opened.get(&check.old) != Some(&check.file) || self.opened.get(&check.new) != Some(&check.file) {
+                return false;
+            }
+            // A date scan may already be reading this path. Retry without blocking the UI
+            // or starting another worker on a stalled mount.
+            if check.result.is_none() {
+                check.start(Some(ctx));
+            }
+            let Some(rx) = &check.result else {
+                ctx.request_repaint_after(Duration::from_secs(1));
+                return true;
+            };
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => true,
+                Ok(true) => {
+                    recent.retain(|name| name != &check.old);
+                    self.opened.remove(&check.old);
+                    false
                 }
-                false
+                Ok(false) | Err(mpsc::TryRecvError::Disconnected) => false,
             }
         });
     }

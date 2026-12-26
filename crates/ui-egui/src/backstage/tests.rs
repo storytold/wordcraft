@@ -677,7 +677,7 @@ fn browse_replaces_the_moved_recent_file_but_keeps_other_locations() {
     std::fs::remove_file(&other).unwrap();
     std::fs::rename(&old, &new).unwrap();
     let mut h = file_page(app, "open");
-    h.get_by_label("Browse in WordCraft…").click();
+    h.get_by_label("Browse…").click();
     h.run_steps(4);
     assert!(files.answer(Picked::Paths(vec![new.clone()])).is_some());
     let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);

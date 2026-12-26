@@ -847,11 +847,18 @@ impl WordApp {
     pub(crate) fn autosave_tick(&mut self, now: f64) {
         if self.autosaves() && self.session.dirty && now - self.last_autosave > 2500.0 && self.canvas.glide.since_restart_ms(now) > 1500.0 {
             self.last_autosave = now;
-            if let Err(e) = self.session.run("file.save", &json!({"ifUnchanged": true})) {
-                log::warn!("AutoSave failed: {e}");
-                self.autosave_path = None;
-                self.autosave_choice = None;
-                self.status(i18n::fmt(tl!("AutoSave failed: {error}. Save the document to turn AutoSave back on."), &[("error", &e.to_string())]));
+            let params = json!({"ifUnchanged": true});
+            match self.session.run("file.save", &params) {
+                Ok(result) => self.note_file_on_disk("file.save", &params, &result),
+                Err(e) => {
+                    log::warn!("AutoSave failed: {e}");
+                    self.autosave_path = None;
+                    self.autosave_choice = None;
+                    self.status(i18n::fmt(
+                        tl!("AutoSave failed: {error}. Save the document to turn AutoSave back on."),
+                        &[("error", &e.to_string())],
+                    ));
+                }
             }
         }
     }
