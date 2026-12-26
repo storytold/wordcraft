@@ -22,3 +22,9 @@ unicode-bidi = { workspace = true }
 unicode-script = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]
+quick-xml = { workspace = true }
+
+[dev-dependencies]
+quick-xml = { workspace = true }

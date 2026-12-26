@@ -156,13 +156,13 @@ pub struct MissingFont {
 /// The family text set in `font` is drawn in when `font` isn't installed (None when it is), as
 /// layout picks it for `doc`.
 pub fn shown_as(doc: &Document, font: &str) -> Option<String> {
-    wordcraft_layout::para::substitute_face(doc, font).map(|f| f.get().family.clone())
+    wordcraft_layout::para::substitute_face(doc, font).map(|f| f.get().legacy_family.clone())
 }
 
 /// The family Chinese, Japanese and Korean text is drawn in when its East Asian font `font_ea`
 /// isn't installed (None when it is), the run's font being `font`, as layout picks it for `doc`.
 pub fn east_asian_shown_as(doc: &Document, font_ea: &str, font: &str) -> Option<String> {
-    wordcraft_layout::para::east_asian_substitute_face(doc, font_ea, font).map(|f| f.get().family.clone())
+    wordcraft_layout::para::east_asian_substitute_face(doc, font_ea, font).map(|f| f.get().legacy_family.clone())
 }
 
 /// Whether text in `font` drawn in `substitute` is worth a warning: the substitute measures
@@ -181,7 +181,7 @@ pub fn missing_fonts(doc: &Document, layout: &DocLayout) -> Vec<MissingFont> {
     // By key: in name order, case variants merged.
     let mut out: std::collections::BTreeMap<String, MissingFont> = std::collections::BTreeMap::new();
     for (recorded, face) in layout.substituted_fonts() {
-        let family = face.get().family.clone();
+        let family = face.get().legacy_family.clone();
         let font = shown_name(&recorded);
         let m = out.entry(font_key(font)).or_insert_with(|| MissingFont {
             font: font.to_string(),

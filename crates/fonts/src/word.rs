@@ -87,6 +87,18 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
     }
     const APTOS: &[&str] = &["Inter", "Carlito", "Helvetica Neue", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Source Sans 3"];
     const ARIAL: &[&str] = &["Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
+    const ARIAL_NARROW: &[&str] = &[
+        "Arial Narrow",
+        "Liberation Sans Narrow",
+        "Nimbus Sans Narrow",
+        "Helvetica Narrow",
+        "Arial",
+        "Liberation Sans",
+        "Arimo",
+        "Helvetica",
+        "Helvetica Neue",
+        "Source Sans 3",
+    ];
     const ARIAL_UNICODE: &[&str] = &["Arial", "Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
     const TIMES: &[&str] = &["Liberation Serif", "Tinos", "Times", "Source Serif 4"];
     // Persian / Arabic document fonts. Naskh (book) faces such as B Nazanin, B Lotus, B Zar and
@@ -174,7 +186,21 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
         "aptos" => (APTOS, true),
         _ if f.starts_with("aptos ") && !f.contains("serif") && !f.contains("mono") => (APTOS, true),
         "palatino linotype" | "book antiqua" | "palatino" => (PALATINO, true),
-        "arial" | "helvetica" | "arial nova" => (ARIAL, true),
+        "arial" | "helvetica" | "arial nova" | "arial nova light" => (ARIAL, true),
+        "arial narrow"
+        | "arial condensed"
+        | "arial nova cond"
+        | "arial nova cond light"
+        | "arial nova condensed"
+        | "helvetica narrow"
+        | "helvetica condensed"
+        | "liberation sans narrow"
+        | "nimbus sans narrow"
+        | "franklin gothic medium cond"
+        | "franklin gothic demi cond"
+        | "bahnschrift condensed"
+        | "bahnschrift light condensed"
+        | "bahnschrift semibold condensed" => (ARIAL_NARROW, true),
         "arial unicode ms" => (ARIAL_UNICODE, true),
         "times new roman" | "times" => (TIMES, true),
         "courier new" | "courier" | "consolas" | "lucida console" | "cascadia code" | "cascadia mono" => (MONO, true),
@@ -340,6 +366,7 @@ pub fn has_installed_substitute_in(db: &FontDb, family: &str) -> bool {
 /// New's.
 const METRIC_TWINS: &[&[&str]] = &[
     &["Arial", "Liberation Sans", "Helvetica", "Arimo"],
+    &["Arial Narrow", "Liberation Sans Narrow"],
     &["Times New Roman", "Liberation Serif", "Tinos"],
     &["Courier New", "Liberation Mono", "Cousine"],
     &["Calibri", "Carlito"],
@@ -367,6 +394,17 @@ pub fn metric_compatible(family: &str, substitute: &str) -> bool {
         let base = charset_base_family(f);
         base.eq_ignore_ascii_case(s) || metric_twins(base).any(|t| t.eq_ignore_ascii_case(s))
     })
+}
+
+/// Whether `face` was made to measure like `family` ([`metric_compatible`]). Uses `legacy_family`
+/// when it differs from `family` (e.g. Windows' `Arial Narrow` has typographic family `Arial` and
+/// legacy family `Arial Narrow`), so a narrow face matches its narrow twin and not full-width
+/// `Arial`.
+pub fn metric_compatible_face(family: &str, face: &crate::FontFace) -> bool {
+    if !face.legacy_family.eq_ignore_ascii_case(&face.family) {
+        return metric_compatible(family, &face.legacy_family);
+    }
+    metric_compatible(family, &face.family)
 }
 
 /// Naskh-style Persian/Arabic document fonts (the "B …" family names come from the common
@@ -570,15 +608,33 @@ fn is_hebrew(f: &str) -> bool {
     NAMES.contains(&f) || f.contains("hebrew")
 }
 
-/// The first installed substitute for a missing `family`. For a Thai font, the first with Latin
-/// letters and digits as well as Thai ones (a Thai face without Latin would leave a mixed run in
-/// two fonts, #1549), else the first with Thai letters, else the first installed.
-fn substitute(db: &FontDb, family: &str) -> Option<&'static str> {
-    // A twin draws the text as the font would: Carlito for Calibri, Helvetica for Arial on a Mac.
-    if let Some(twin) = metric_twins(family).find(|t| db.has_family(t)) {
-        return Some(twin);
+fn fontconfig_substitute(db: &FontDb, family: &str, user_only: bool) -> Option<String> {
+    let direct = if user_only { db.fontconfig_user_alias(family) } else { db.fontconfig_system_alias(family) };
+    if direct.is_some() {
+        return direct;
     }
-    let mut installed = substitutes(family).iter().copied().filter(|s| db.has_family(s));
+    db.fontconfig_targets(family, user_only).into_iter().find_map(|target| metric_twins(&target).find(|t| db.has_family(t)).map(str::to_string))
+}
+
+/// Whether the platform's font configuration (fontconfig on Linux/BSD) explicitly maps a missing
+/// `family` (or any candidate in a semicolon-separated list) to an installed face.
+pub fn has_system_substitute(family: &str) -> bool {
+    has_system_substitute_in(FontDb::global(), family)
+}
+
+pub(crate) fn has_system_substitute_in(db: &FontDb, family: &str) -> bool {
+    let check = |name: &str| {
+        let base = charset_base_family(name);
+        fontconfig_substitute(db, base, true).is_some() || fontconfig_substitute(db, base, false).is_some()
+    };
+    if family.contains(';') {
+        return family.split(';').map(str::trim).filter(|f| !f.is_empty()).any(check);
+    }
+    check(family)
+}
+
+fn pick_from_list(db: &FontDb, family: &str, subs: &'static [&'static str]) -> Option<&'static str> {
+    let mut installed = subs.iter().copied().filter(|s| db.has_family(s));
     if !is_thai_family(family) {
         return installed.next();
     }
@@ -593,6 +649,33 @@ fn substitute(db: &FontDb, family: &str) -> Option<&'static str> {
         .find(|s| covers(s, &['\u{0E19}', 'A', 'z', '0', '9']))
         .or_else(|| installed.iter().copied().find(|s| covers(s, &['\u{0E19}'])))
         .or_else(|| installed.first().copied())
+}
+
+/// The first installed substitute for a missing `family`. For a Thai font, the first with Latin
+/// letters and digits as well as Thai ones (a Thai face without Latin would leave a mixed run in
+/// two fonts, #1549), else the first with Thai letters, else the first installed.
+fn substitute(db: &FontDb, family: &str) -> Option<std::borrow::Cow<'static, str>> {
+    // A twin draws the text as the font would: Carlito for Calibri, Helvetica for Arial on a Mac,
+    // Liberation Sans Narrow for Arial Narrow on Linux.
+    if let Some(twin) = metric_twins(family).find(|t| db.has_family(t)) {
+        return Some(std::borrow::Cow::Borrowed(twin));
+    }
+    // Explicit user fontconfig aliases on Linux/BSD (~/.config/fontconfig, ~/.fonts.conf*).
+    if let Some(alias) = fontconfig_substitute(db, family, true) {
+        return Some(std::borrow::Cow::Owned(alias));
+    }
+    let (subs, named) = substitutes_by_name(family);
+    // A named family with none of its substitutes installed still takes a system alias before the generic fallback.
+    if named {
+        return pick_from_list(db, family, subs)
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(|| fontconfig_substitute(db, family, false).map(std::borrow::Cow::Owned));
+    }
+    // System fontconfig aliases (/etc/fonts/conf.d) for families not covered by our built-in table.
+    if let Some(alias) = fontconfig_substitute(db, family, false) {
+        return Some(std::borrow::Cow::Owned(alias));
+    }
+    pick_from_list(db, family, subs).map(std::borrow::Cow::Borrowed)
 }
 
 /// Core Word families covered by the conversion notice.
@@ -730,7 +813,7 @@ fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
         } else if base != family && db.has_family(base) {
             (base.to_string(), false, None)
         } else {
-            (substitute(db, base).unwrap_or(crate::FALLBACK_FAMILY).to_string(), true, core_metric_font(base))
+            (substitute(db, base).map_or_else(|| crate::FALLBACK_FAMILY.to_string(), std::borrow::Cow::into_owned), true, core_metric_font(base))
         };
     }
 
@@ -779,7 +862,7 @@ fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &m
         if is_thai_family(base)
             && let Some(sub) = substitute(db, base)
         {
-            return (sub.to_string(), true, core_metric_font(base));
+            return (sub.into_owned(), true, core_metric_font(base));
         }
         let mut twin_probes = MAX_DIRECT_CANDIDATE_PROBES;
         if let Some(twin) = metric_twins(base).find(|t| has_family(t, &mut twin_probes)) {
@@ -787,14 +870,15 @@ fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &m
         }
     }
 
-    // Try candidates with named or category substitutes (Thai, Hebrew, Khmer, Persian, serif, mono):
+    // Try candidates with named or category substitutes (Thai, Hebrew, Khmer, Persian, serif, mono)
+    // or a platform fontconfig alias:
     for &cand in &candidates {
         let base = if cand.eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(cand) };
         let (subs, named) = substitutes_by_name(base);
-        if (named || is_thai_family(base) || subs != SANS)
+        if (named || is_thai_family(base) || subs != SANS || has_system_substitute_in(db, base))
             && let Some(sub) = substitute(db, base)
         {
-            return (sub.to_string(), true, core_metric_font(base));
+            return (sub.into_owned(), true, core_metric_font(base));
         }
     }
 
@@ -802,7 +886,7 @@ fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &m
     if let Some(&first) = candidates.first() {
         let base = if first.eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(first) };
         if let Some(sub) = substitute(db, base) {
-            return (sub.to_string(), true, core_metric_font(base));
+            return (sub.into_owned(), true, core_metric_font(base));
         }
     }
 
@@ -1031,7 +1115,7 @@ mod tests {
         for family in METRIC_TWINS.iter().flat_map(|g| g.iter()) {
             let r = resolve(family, false, false);
             if r.substituted && metric_twins(family).any(|t| db.has_family(t)) {
-                assert!(metric_compatible(family, &r.face.family), "{family} → {}", r.face.family);
+                assert!(metric_compatible_face(family, &r.face), "{family} → {} ({})", r.face.family, r.face.legacy_family);
             }
         }
     }
@@ -1601,12 +1685,156 @@ mod tests {
             "monotypecondensed",
             "Barcode",
             "barcodepl",
-            "Arial Condensed",
             "Gill Sans Heavy",
             "helveticaneuecondensed",
             "paperclipcodenl",
         ] {
             assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
         }
+        assert_ne!(substitutes(charset_base_family("Arial Condensed")), MONO, "Arial Condensed should not use MONO");
+    }
+
+    #[test]
+    fn missing_narrow_sans_prefers_liberation_sans_narrow_over_full_width() {
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+
+        // Both full-width Liberation Sans and Liberation Sans Narrow are installed:
+        // Arial Narrow and Arial Nova Cond must pick Liberation Sans Narrow, while Arial Nova picks Liberation Sans.
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        db.add_document_fonts(vec![
+            (SANS.to_vec(), "Liberation Sans".to_owned()),
+            (SANS.to_vec(), "Liberation Sans Narrow".to_owned()),
+            (SANS.to_vec(), "Nimbus Sans Narrow".to_owned()),
+        ]);
+
+        let narrow = resolve_with_db(&db, "Arial Narrow", false, false);
+        assert!(narrow.substituted);
+        assert_eq!(narrow.face.family, "Liberation Sans Narrow");
+        assert!(metric_compatible("Arial Narrow", &narrow.face.family));
+        assert!(!metric_compatible("Arial Narrow", "Liberation Sans"));
+
+        for condensed in ["Arial Nova Cond", "Arial Nova Cond Light", "Helvetica Narrow", "Franklin Gothic Medium Cond"] {
+            let r = resolve_with_db(&db, condensed, false, false);
+            assert!(r.substituted, "{condensed}");
+            assert_eq!(r.face.family, "Liberation Sans Narrow", "{condensed}");
+            assert!(has_named_substitutes(condensed), "{condensed}");
+        }
+
+        let nova = resolve_with_db(&db, "Arial Nova", false, false);
+        assert!(nova.substituted);
+        assert_eq!(nova.face.family, "Liberation Sans");
+
+        // Without Liberation Sans Narrow, fall back to Nimbus Sans Narrow before full-width Liberation Sans.
+        db.remove_document_fonts(&["Liberation Sans Narrow"]);
+        let nimbus = resolve_with_db(&db, "Arial Narrow", false, false);
+        assert!(nimbus.substituted);
+        assert_eq!(nimbus.face.family, "Nimbus Sans Narrow");
+        assert!(!metric_compatible("Arial Narrow", &nimbus.face.family));
+
+        // Without any narrow face installed, fall back gracefully to full-width Liberation Sans.
+        db.remove_document_fonts(&["Nimbus Sans Narrow"]);
+        let wide = resolve_with_db(&db, "Arial Narrow", false, false);
+        assert!(wide.substituted);
+        assert_eq!(wide.face.family, "Liberation Sans");
+        assert!(!metric_compatible("Arial Narrow", &wide.face.family));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fontconfig_aliases_substitute_missing_fonts_with_user_priority() {
+        use crate::fontconfig::FontconfigAliases;
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        db.add_document_fonts(vec![
+            (SANS.to_vec(), "Liberation Sans".to_owned()),
+            (SANS.to_vec(), "Liberation Sans Narrow".to_owned()),
+            (SANS.to_vec(), "Custom Narrow".to_owned()),
+            (SANS.to_vec(), "Nimbus Sans".to_owned()),
+            (SANS.to_vec(), "Comic Neue".to_owned()),
+        ]);
+
+        // System config aliases Comic Sans MS -> Comic Neue and Helvetica -> Nimbus Sans.
+        // User config aliases Corp Cond -> Liberation Sans Narrow, Arial Nova Cond -> Custom Narrow,
+        // Chained Cond -> Arial Narrow (which chains via metric twin to Liberation Sans Narrow),
+        // and Dead Alias -> Not Installed Anywhere.
+        let fc = FontconfigAliases::from_xml(
+            r#"<fontconfig>
+              <alias><family>Comic Sans MS</family><accept><family>Comic Neue</family></accept></alias>
+              <alias><family>Helvetica</family><accept><family>Nimbus Sans</family></accept></alias>
+            </fontconfig>"#,
+            false,
+        );
+        let user = FontconfigAliases::from_xml(
+            r#"<fontconfig>
+              <alias binding="same">
+                <family>Corp Cond</family>
+                <accept><family>Liberation Sans Narrow</family></accept>
+              </alias>
+              <alias binding="same">
+                <family>Arial Nova Cond</family>
+                <accept><family>Custom Narrow</family></accept>
+              </alias>
+              <alias>
+                <family>Chained Cond</family>
+                <accept><family>Arial Narrow</family></accept>
+              </alias>
+              <alias>
+                <family>Dead Alias</family>
+                <accept><family>Not Installed Anywhere</family></accept>
+              </alias>
+            </fontconfig>"#,
+            true,
+        );
+        // Merge user aliases into `fc` by loading both via `load_with_env`? Even simpler, test both via `set_fontconfig_aliases`.
+        db.set_fontconfig_aliases(fc);
+
+        // System alias works for fonts not in our built-in table.
+        assert!(has_system_substitute_in(&db, "Comic Sans MS"));
+        assert_eq!(resolve_with_db(&db, "Comic Sans MS", false, false).face.family, "Comic Neue");
+        // System alias must NOT override built-in metric twins (Helvetica stays Liberation Sans).
+        assert_eq!(resolve_with_db(&db, "Helvetica", false, false).face.family, "Liberation Sans");
+
+        // User aliases resolve unlisted fonts, override non-twin built-ins, chain through metric twins,
+        // and ignore targets that are not installed.
+        db.set_fontconfig_aliases(user);
+        assert!(has_system_substitute_in(&db, "Corp Cond"));
+        assert_eq!(resolve_with_db(&db, "Corp Cond", false, false).face.family, "Liberation Sans Narrow");
+        assert_eq!(resolve_with_db(&db, "Arial Nova Cond", false, false).face.family, "Custom Narrow");
+        assert!(has_system_substitute_in(&db, "Chained Cond"));
+        assert_eq!(resolve_with_db(&db, "Chained Cond", false, false).face.family, "Liberation Sans Narrow");
+        assert!(!has_system_substitute_in(&db, "Dead Alias"));
+        assert!(!has_system_substitute_in(&db, "Unaliased Missing Font"));
+
+        // Semicolon-separated list with an aliased candidate resolves to its alias.
+        let list = resolve_with_db(&db, "Corp Cond;Unaliased Missing Font", false, false);
+        assert!(list.substituted);
+        assert_eq!(list.face.family, "Liberation Sans Narrow");
+    }
+
+    /// A named family with none of its built-in substitutes installed still takes the system
+    /// fontconfig alias before the generic fallback.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn system_fontconfig_alias_resolves_named_family_without_installed_substitute() {
+        use crate::fontconfig::FontconfigAliases;
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        db.add_document_fonts(vec![(SANS.to_vec(), "House Khmer".to_owned())]);
+        db.set_fontconfig_aliases(FontconfigAliases::from_xml(
+            r#"<fontconfig>
+              <alias><family>Khmer OS</family><accept><family>House Khmer</family></accept></alias>
+            </fontconfig>"#,
+            false,
+        ));
+
+        // None of the Khmer list's faces is installed; the system alias comes before the generic fallback.
+        let khmer = resolve_with_db(&db, "Khmer OS", false, false);
+        assert!(khmer.substituted);
+        assert_eq!(khmer.face.family, "House Khmer");
     }
 }
