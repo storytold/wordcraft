@@ -1534,6 +1534,7 @@ fn wrap_spans(
     (column_left, column_right): (f32, f32),
     layout_2013: Option<bool>,
 ) -> Result<VecDeque<(f32, f32)>, f32> {
+    crate::work::steps(1);
     // Measure the whole gap even when an indent removes part of it from the usable text
     // span. Also include negative indents: they extend the usable text past the column,
     // but that extra room cannot satisfy a minimum measured from the column edge.

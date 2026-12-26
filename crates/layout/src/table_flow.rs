@@ -932,9 +932,20 @@ fn fit_inline_fragment(
         }
         let mut boundaries: Vec<f32> =
             all.iter().filter(|(r, ..)| reaches_column(r) && r.y > y && r.y - y >= min_height && r.y - y < height).map(|(r, ..)| r.y).collect();
-        boundaries.sort_by(|a, b| b.total_cmp(a));
+        boundaries.sort_by(f32::total_cmp);
         boundaries.dedup();
-        let rectangular_prefix = boundaries.into_iter().find_map(|boundary| fit(boundary - y).map(|x| (x, boundary)));
+        let mut rectangular_prefix = None;
+        let (mut lo, mut hi) = (0, boundaries.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let boundary = boundaries[mid];
+            if let Some(x) = fit(boundary - y) {
+                rectangular_prefix = Some((x, boundary));
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
         // Unlike a rectangle, an outline can start blocking usable width partway down.
         // Test its geometric edge with the same span and side rules. Leave the row-fit
         // tolerance between the cut and the inclusive contour edge.
@@ -1134,5 +1145,92 @@ mod tests {
             assert!(starts_at, "{words} words: the row can't start in the room a kept paragraph leaves it, {need}");
             assert!(!starts_below, "{words} words: the row starts in less room than its need, {need}");
         }
+    }
+
+    #[test]
+    fn fit_inline_fragment_caps_rectangular_boundary_probes() {
+        crate::test_fonts();
+        let t = make_long_table(4, 0, true);
+        let mut doc = Document::new();
+        doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Anchor", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
+        let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
+
+        let probe_steps = |count: usize| {
+            let mut steps = 0;
+            crate::pass::with_flow_page(&doc, |ctx, pb| {
+                let tl = table::layout_table(ctx, StoryRef::Body, t, &[1], 468.0, 1, false);
+                pb.y = 72.0;
+                let first = tl.rows[0].height;
+                let remaining: f32 = tl.rows.iter().map(|r| r.height).sum();
+                // One drawing near the top blocks every prefix above the staggered drawings,
+                // while all `count` staggered drawings have distinct tops >= `first`.
+                pb.excl.push((Rect::new(pb.col_x(), pb.y + 5.0, 40.0, pb.bottom - pb.y + 50.0), false, None, WrapText::BothSides, AreaKind::Object));
+                for i in 0..count {
+                    let x = pb.col_x() + (i % 10) as f32 * 45.0;
+                    let y = pb.y + first + 5.0 + i as f32 * 0.5;
+                    pb.excl.push((Rect::new(x, y, 40.0, pb.bottom - y + 50.0), false, None, WrapText::BothSides, AreaKind::Object));
+                }
+                steps = work::count(|| {
+                    let start = fit_inline_fragment(ctx, pb, (&tl, 1), remaining, (first, 0.0), (pb.y, None), true);
+                    assert!(start.is_none_or(|s| s.top >= pb.bottom), "full-width table cannot fit beside the staggered drawings above page bottom");
+                });
+            });
+            steps
+        };
+        let small = probe_steps(25);
+        let big = probe_steps(200);
+        assert!(small > 0, "expected wrap_spans steps to be counted");
+        assert!(big < small * 4, "rectangular boundary probes grew too fast: 25 -> {small}, 200 -> {big}");
+    }
+
+    #[test]
+    fn fit_inline_fragment_keeps_small_prefix_above_many_drawings() {
+        crate::test_fonts();
+        let t = make_long_table(4, 0, true);
+        let mut doc = Document::new();
+        doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Anchor", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
+        let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
+
+        crate::pass::with_flow_page(&doc, |ctx, pb| {
+            let tl = table::layout_table(ctx, StoryRef::Body, t, &[1], 468.0, 1, false);
+            pb.y = 72.0;
+            let first = tl.rows[0].height;
+            let prefix_end = pb.y + first + 20.0;
+            pb.excl.push((Rect::new(pb.col_x(), prefix_end, 40.0, 10.0), false, None, WrapText::BothSides, AreaKind::Object));
+            for i in 0..20 {
+                let y = prefix_end + 20.0 + i as f32;
+                pb.excl.push((Rect::new(pb.col_x(), y, 40.0, 10.0), false, None, WrapText::BothSides, AreaKind::Object));
+            }
+            let remaining: f32 = tl.rows.iter().map(|r| r.height).sum();
+            let start =
+                fit_inline_fragment(ctx, pb, (&tl, 1), remaining, (first, 0.0), (pb.y, None), true).expect("expected prefix above the first drawing");
+            assert!((start.bottom - prefix_end).abs() < 0.01, "expected bottom {prefix_end}, got {}", start.bottom);
+        });
+    }
+
+    #[test]
+    fn fit_inline_fragment_keeps_clear_prefix_before_staggered_tables() {
+        crate::test_fonts();
+        let t = make_long_table(4, 0, true);
+        let mut doc = Document::new();
+        doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Anchor", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
+        let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
+
+        crate::pass::with_flow_page(&doc, |ctx, pb| {
+            let tl = table::layout_table(ctx, StoryRef::Body, t, &[1], 468.0, 1, false);
+            pb.y = 72.0;
+            let first = tl.rows[0].height;
+            let prefix_end = pb.y + first + 20.0;
+            for i in 0..20 {
+                let y = prefix_end + i as f32 * 2.0;
+                pb.excl.push((Rect::new(pb.col_x(), y, 40.0, 20.0), false, None, WrapText::BothSides, AreaKind::Table));
+            }
+            pb.excl.push((Rect::new(pb.col_x(), prefix_end + 50.0, 40.0, 10.0), false, None, WrapText::BothSides, AreaKind::Object));
+            let remaining: f32 = tl.rows.iter().map(|r| r.height).sum();
+            let start = fit_inline_fragment(ctx, pb, (&tl, 1), remaining, (first, 0.0), (pb.y, None), true)
+                .expect("expected prefix above the first floating table");
+            assert!(start.top <= prefix_end, "expected start at or above {prefix_end}, got {}", start.top);
+            assert!((start.bottom - prefix_end).abs() < 0.01, "expected bottom {prefix_end}, got {}", start.bottom);
+        });
     }
 }
