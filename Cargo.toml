@@ -77,6 +77,7 @@ unicode-segmentation = "1"
 # desktop tree through webbrowser.
 url = "2.5"
 unicode-linebreak = "0.1"
+icu_segmenter = { version = "=2.3.0", default-features = false, features = ["compiled_data"] }
 unicode-script = "0.5"
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "unicode"] }
