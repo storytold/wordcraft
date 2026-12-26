@@ -169,8 +169,13 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
             if id == "tools.macros" {
                 continue;
             }
-            s.run(id, params)
-                .map_err(|error| CmdError::Failed(format!("Macro `{n}` stopped at step {} ({completed} completed): {error}", index + 1)))?;
+            s.run(id, params).map_err(|error| {
+                // A failed step has already dropped its own queue: what is left is the earlier
+                // steps' Normal template changes, which a failed macro never writes.
+                let unsaved =
+                    if s.pending_template.is_empty() { "" } else { " (the default formatting changes of the completed steps were not saved)" };
+                CmdError::Failed(format!("Macro `{n}` stopped at step {} ({completed} completed): {error}{unsaved}", index + 1))
+            })?;
             completed += 1;
         }
         return Ok(json!({"ran": n, "steps": steps.len()}));
