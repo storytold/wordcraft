@@ -13957,6 +13957,58 @@ fn next_footnote_skips_endnotes() {
     assert_eq!(s.sel.focus.off, 9);
 }
 
+/// Deleting a note's reference removes it from `references.notes`, even though its part stays
+/// in the document for undo; a pending tracked deletion keeps it listed until accepted.
+#[test]
+fn notes_lists_only_referenced_notes() {
+    let mut s = s();
+    let notes = |s: &mut Session| -> Vec<(u32, String)> {
+        run(s, "references.notes", json!({}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["id"].as_u64().unwrap() as u32, n["kind"].as_str().unwrap().to_string()))
+            .collect()
+    };
+    run(&mut s, "text.insert", json!({"text": "A"}));
+    let first = run(&mut s, "references.footnote", json!({"text": "First"}))["id"].as_u64().unwrap() as u32;
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "text.insert", json!({"text": "B"}));
+    let end = run(&mut s, "references.endnote", json!({"text": "End"}))["id"].as_u64().unwrap() as u32;
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "text.insert", json!({"text": "C"}));
+    let second = run(&mut s, "references.footnote", json!({"text": "Second"}))["id"].as_u64().unwrap() as u32;
+    assert_eq!(notes(&mut s), vec![(first, "footnote".into()), (end, "endnote".into()), (second, "footnote".into())]);
+
+    // Delete the first footnote's reference (body: A, reference, B, reference, C, reference;
+    // offsets are bytes and each reference marker is the 3-byte U+FFFC, so it ends at 4).
+    s.sel = crate::Selection::caret(Pos::body(0, 4));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(notes(&mut s), vec![(end, "endnote".into()), (second, "footnote".into())], "the orphan is not listed");
+    assert!(s.doc.parts.contains_key(&first), "the part itself stays for undo");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(
+        notes(&mut s),
+        vec![(first, "footnote".into()), (end, "endnote".into()), (second, "footnote".into())],
+        "undo brings the reference and the listing back"
+    );
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(notes(&mut s), vec![(end, "endnote".into()), (second, "footnote".into())]);
+
+    // A tracked deletion of the second footnote's reference: pending keeps it listed,
+    // rejecting keeps it, accepting removes it.
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(notes(&mut s), vec![(end, "endnote".into()), (second, "footnote".into())], "a pending tracked deletion still lists the note");
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(notes(&mut s), vec![(end, "endnote".into()), (second, "footnote".into())], "rejecting restores the listing");
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "text.backspace", json!({}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(notes(&mut s), vec![(end, "endnote".into())], "accepting the deletion unlists the note");
+}
+
 /// Tests that read or mutate process-wide proofing dictionaries take turns through `DICT_TEST_LOCK`.
 fn dictionaries_turn() -> std::sync::MutexGuard<'static, ()> {
     crate::custom_dict::dict_test_lock()

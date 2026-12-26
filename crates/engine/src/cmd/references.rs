@@ -82,10 +82,18 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .key(super::non_mac("Alt+Shift+> / Alt+Shift+."))
         .pure(),
+        // Only notes a shown story references: deleting a reference leaves its part in the
+        // document (undo, rejecting a tracked deletion and the clipboard can bring it back),
+        // but the note is no longer in the document a reader sees, so it is not listed. A
+        // reference in a pending tracked deletion still counts until the deletion is
+        // accepted, because the object is still there; `shown_stories` follows it either way.
+        // The note's own reference mark inside its story does not make an orphan reachable:
+        // reachability starts from the body and the headers and footers in use.
         CommandSpec::new("references.notes", "Show Notes", "References › Footnotes", |s, _| {
+            let shown: std::collections::BTreeSet<StoryRef> = s.doc.shown_stories().into_iter().collect();
             let mut out = Vec::new();
             for (id, part) in &s.doc.parts {
-                if matches!(part.kind, PartKind::Footnote | PartKind::Endnote) {
+                if matches!(part.kind, PartKind::Footnote | PartKind::Endnote) && shown.contains(&StoryRef::Part(*id)) {
                     out.push(json!({"id": id, "kind": part.kind, "text": s.doc.plain_text(StoryRef::Part(*id))}));
                 }
             }
