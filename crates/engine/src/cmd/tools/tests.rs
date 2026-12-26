@@ -4319,6 +4319,46 @@ fn compare_maps_revision_ranges_across_greek_final_sigma() {
     assert_eq!(keep_run.1.ins, None);
 }
 
+/// #12100: a matched word can carry a different separator on the revised
+/// side. Resolving a nearby word edit must still recover both documents.
+#[test]
+fn compare_ignored_separator_change_survives_accept_and_reject() {
+    let tmp = TempTestDir::new("wc-compare-separators");
+    let path = tmp.path("revised.docx");
+    for (before, after) in [
+        ("start old same end", "start new same\t end"),
+        ("start old same\t end", "start new same end"),
+        ("start old same\tend", "start new same\t end"),
+        ("start old same\t end", "start new same\tend"),
+        ("start old same\u{a0} end", "start new same\t end"),
+    ] {
+        let mut original = Document::from_text(before);
+        let Block::Para(para) = Arc::make_mut(&mut original.body[0]) else { panic!("expected a paragraph") };
+        para.format(0, para.len(), &|c| c.bold = Some(true)).unwrap();
+        let mut revised = Document::from_text(after);
+        let Block::Para(para) = Arc::make_mut(&mut revised.body[0]) else { panic!("expected a paragraph") };
+        let at = after.find("same").unwrap();
+        para.format(at, at + "same".len(), &|c| c.italic = Some(true)).unwrap();
+        crate::io::save_path(&path, &revised).unwrap();
+        for (command, expected, bold) in [("review.rejectAll", before, true), ("review.acceptAll", after, false)] {
+            let mut s = Session::new(original.clone());
+            s.run("review.compare", &json!({"path": path.to_string_lossy(), "level": "word", "whiteSpace": false, "formatting": true})).unwrap();
+            // Without the space after a tab, the word tokenizer keeps "same\tend"
+            // together. Only check the matched word when both sides split here.
+            if before.ends_with(" end") && after.ends_with(" end") {
+                let p = s.doc.body[0].as_para().unwrap();
+                let word = p.run_ranges().find(|(range, _)| p.text[range.clone()].contains("same")).unwrap().1;
+                assert!(word.ins.is_none() && word.del.is_none(), "{before:?} → {after:?}");
+            }
+            s.run(command, &json!({})).unwrap();
+            let p = s.doc.body[0].as_para().unwrap();
+            assert_eq!(p.plain_text(), expected, "{command}: {before:?} → {after:?}");
+            assert!(p.run_ranges().all(|(_, props)| props.bold.unwrap_or(false) == bold), "{command}: {before:?} → {after:?}");
+            assert_eq!(p.run_ranges().find(|(range, _)| p.text[range.clone()].contains("same")).unwrap().1.italic.unwrap_or(false), !bold);
+        }
+    }
+}
+
 /// #5861: Leading whitespace keeps its formatting when `whiteSpace: false` normalizes runs.
 #[test]
 fn compare_preserves_leading_whitespace_formatting_when_whitespace_ignored() {
