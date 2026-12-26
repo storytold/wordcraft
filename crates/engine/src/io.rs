@@ -33,6 +33,7 @@ pub const OPEN_EXTS: &[&str] = &[
     "tex",
     "latex",
     "ltx",
+    "epub",
     "xml",
     "wcraft.json",
     "json",
