@@ -1037,11 +1037,16 @@ pub(crate) enum DoctypeForm {
     Other,
 }
 
-/// The bytes `quick_xml::Reader` counts against: it strips one leading U+FEFF without advancing
+/// The text `quick_xml::Reader` counts against: it strips one leading U+FEFF without advancing
 /// `buffer_position`, so raw-text offsets and byte-derived budgets would otherwise shift when
 /// `xml_encoding` leaves a second BOM in the decoded text.
+pub(crate) fn reader_counted_str(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// The bytes `quick_xml::Reader` counts against (see [`reader_counted_str`]).
 pub(crate) fn reader_counted_bytes(text: &str) -> &[u8] {
-    text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes()
+    reader_counted_str(text).as_bytes()
 }
 
 /// Look for a declaration at its XML prolog position and identify its form for grading.
@@ -5409,6 +5414,7 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
         package_loss: "independent";
     }
 
+    let counted = reader_counted_str(text);
     let mut reader = quick_xml::Reader::from_reader(text.as_bytes());
     let mut buf = Vec::new();
     let (entities, start, end) = loop {
@@ -5422,15 +5428,19 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
                 break (entities, at, usize::try_from(reader.buffer_position()).ok()?);
             }
             Event::Eof | Event::Start(_) | Event::Empty(_) => return None,
+            Event::Text(e) if !is_whitespace(&e) => return None,
             _ => {}
         }
         buf.clear();
     };
-    let mut out = String::from(text.get(..start)?);
+    let mut out = String::from(counted.get(..start)?);
     // Work bound: total bytes walked including intermediates, not just output size.
     let work_limit = text.len().saturating_mul(2).saturating_add(8192);
     let mut work_done = out.len();
-    expand_into(text.get(end..)?, &entities, 0, work_limit, &mut work_done, &mut out)?;
+    expand_into(counted.get(end..)?, &entities, 0, work_limit, &mut work_done, &mut out)?;
+    if out.starts_with('\u{feff}') {
+        return None;
+    }
     Some(out)
 }
 
@@ -7688,6 +7698,37 @@ mod tests {
                 assert!(expand_content_entities(&xml(external)).is_none(), "{root}{external}");
             }
         }
+    }
+
+    #[test]
+    fn expand_content_entities_slices_from_counted_view_with_leading_bom() {
+        let rel = r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>"#;
+        let doctype = format!(r#"<!DOCTYPE Relationships [<!ENTITY r '{rel}'>]>"#);
+        let body = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">&r;</Relationships>"#;
+        let expected_body = format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rel}</Relationships>"#);
+
+        // Prolog shapes before DOCTYPE: none, XML declaration, comment + LF, and a PI whose
+        // multi-byte UTF-8 character (`…`, 3 bytes) sits 2 bytes before `start` so raw-text
+        // slicing against `buffer_position()` lands mid-codepoint on a 2-BOM part.
+        for (label, prolog) in [
+            ("bare doctype", ""),
+            ("xml decl", r#"<?xml version="1.0" encoding="UTF-8"?>"#),
+            ("comment and lf", "\n<!-- prolog -->"),
+            ("multibyte pi", "<?pi \u{2026}?>"),
+        ] {
+            let plain = format!("{prolog}{doctype}{body}");
+            let expected = format!("{prolog}{expected_body}");
+            assert_eq!(expand_content_entities(&plain).as_deref(), Some(expected.as_str()), "{label} plain");
+            let with_bom = format!("\u{feff}{plain}");
+            assert_eq!(expand_content_entities(&with_bom).as_deref(), Some(expected.as_str()), "{label} leading U+FEFF");
+            // Two leading U+FEFF chars (3 raw BOMs) leave a non-whitespace U+FEFF before DOCTYPE;
+            // returning None keeps parse_rels from silently stripping the remaining U+FEFF.
+            let with_two_boms = format!("\u{feff}\u{feff}{plain}");
+            assert_eq!(expand_content_entities(&with_two_boms), None, "{label} double leading U+FEFF");
+        }
+        // A literal U+FEFF immediately after a bare DOCTYPE also must not be handed back as a
+        // leading U+FEFF that parse_rels would silently strip as a BOM.
+        assert_eq!(expand_content_entities(&format!("{doctype}\u{feff}{body}")), None);
     }
 
     #[test]
