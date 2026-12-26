@@ -1560,9 +1560,10 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
 /// the part left on the page when all its text fits there, and starts at the top of the cell
 /// otherwise. Each cell's text goes on at the top of the continuation, and the
 /// continuation is as tall as the cell needing the most room, and at least the rest of the row
-/// (a minimum height holds over the pages).
-pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
-    split_row_with(row, cut, false)
+/// (a minimum height holds over the pages). `keeps`: the height of a whole page, for the cells'
+/// paragraphs to hold together where they ask to ([`keep_paras`]), as from Word 2013's layout.
+pub fn split_row(row: &RowLayout, cut: f32, keeps: Option<f32>) -> Option<(RowLayout, RowLayout)> {
+    split_row_with(row, cut, false, keeps)
 }
 
 /// [`split_row`] for the first part of a row on a page that already holds something: `None`
@@ -1571,11 +1572,94 @@ pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
 /// cell holding only a picture taller than the room keeps nothing there; rather than leave the
 /// other cells' text beside an empty cell, the row moves on whole (see `docs/layout-parity.md`,
 /// Tables). Content of a cell aligned below the cut doesn't count.
-pub fn split_row_keeping_cells(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
-    split_row_with(row, cut, true)
+pub fn split_row_keeping_cells(row: &RowLayout, cut: f32, keeps: Option<f32>) -> Option<(RowLayout, RowLayout)> {
+    split_row_with(row, cut, true, keeps)
 }
 
-fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
+/// Keep lines together and keep with next in a cell (`items`) of a row split across pages: a
+/// paragraph that does not fit whole goes on whole, and so does one kept with a paragraph that
+/// goes on whole. As in the body, what needs more room than a whole `page` gives the cell breaks
+/// where the page ends. Returns whether the cell is left with nothing, for the row to move on (as
+/// Word does, measured in compatibility mode 15). With `stays` the row has nowhere to move to: the
+/// cell's lines then split where they fall, so that something of it always stays.
+fn keep_paras(items: &[Placed], splits: &mut [usize], depth: usize, page: f32, stays: bool) -> bool {
+    struct Own<'a> {
+        n: u32,
+        para: &'a ParaLayout,
+        lines: (usize, usize),
+        y: f32,
+        split: &'a mut usize,
+    }
+    let before = splits.to_vec();
+    let mut paras = Vec::new();
+    for (it, split) in items.iter().zip(splits.iter_mut()) {
+        if let Placed::Lines { path, .. } = it
+            && path.0.len() == depth
+            && let (Some(&n), Some((para, l0, l1, y))) = (path.0.last(), text_lines(it))
+        {
+            paras.push(Own { n, para, lines: (l0, l1), y, split });
+        }
+    }
+    let fits = |top: f32, bottom: Option<f32>| bottom.is_some_and(|b| b - top <= page + 0.01);
+    for chain in paras.chunk_by_mut(|a, b| a.para.rp.keep_next && b.n == a.n + 1) {
+        for p in chain.iter_mut() {
+            let (l0, l1) = p.lines;
+            if p.para.rp.keep_lines && l0 == 0 && *p.split < l1 && fits(p.y, crate::item_bottom(p.y, p.para, l0, l1)) {
+                *p.split = 0;
+            }
+        }
+        // The chain takes its last paragraph's first line along, or all of it.
+        let end = chain.last().and_then(|p| {
+            let (l0, l1) = p.lines;
+            crate::item_bottom(p.y, p.para, l0, if p.para.rp.keep_lines { l1 } else { l0 + 1 })
+        });
+        if !chain.first().is_some_and(|p| fits(p.y, end)) {
+            continue;
+        }
+        let mut moved = false;
+        for p in chain.iter_mut().rev() {
+            if moved && p.lines.0 == 0 {
+                *p.split = 0;
+            }
+            moved = *p.split == 0;
+        }
+    }
+    let first = items.iter().zip(splits.iter()).find_map(|(it, &split)| text_lines(it).map(|(_, l0, ..)| split == l0));
+    let emptied = first == Some(true) && splits != before;
+    if emptied && stays {
+        splits.copy_from_slice(&before);
+    }
+    emptied && !stays
+}
+
+/// [`keep_paras`] for every cell of a row (`keeps`: the page's height and how deep the row's table's
+/// path is, `None` where nothing is kept together): whether one is left with nothing.
+fn keep_empties_a_cell(row: &RowLayout, cells: &CellItems<'_>, splits: &mut [Vec<usize>], keeps: Option<(f32, usize)>, stays: bool) -> bool {
+    keeps.is_some_and(|(page, depth)| {
+        let mut cells = cells.iter().zip(splits).zip(&row.cells);
+        cells.any(|((items, splits), c)| keep_paras(items, splits, depth + 3, page - c.top - row.bottom, stays))
+    })
+}
+
+/// A cell that widow/orphan control leaves with nothing on this page, though its first line
+/// would fit there, takes the whole row on with it: Word doesn't leave the other cells behind
+/// beside an empty one (observed with synthetic documents). Trailing space alone can move
+/// the last paragraph without deferring the whole row.
+fn widows_empty_a_cell(cells: &CellItems<'_>, splits: &[Vec<usize>], limit: f32) -> bool {
+    let fits = |bottom: f32| bottom <= limit + 0.01;
+    cells.iter().zip(splits).any(|(items, splits)| {
+        let first = items.iter().zip(splits).find_map(|(it, &split)| text_lines(it).map(|t| (t, split)));
+        first.is_some_and(|((para, l0, l1, y), split)| {
+            split == l0
+                && para.rp.widow_control
+                && l1.saturating_sub(l0) > 1
+                && crate::item_bottom(y, para, l0, l1).is_some_and(|bottom| !fits(bottom))
+                && para.lines.get(l0).is_some_and(|l| fits(y + l.height))
+        })
+    })
+}
+
+fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, keeps: Option<f32>) -> Option<(RowLayout, RowLayout)> {
     // Also rejects a NaN cut.
     if !(cut > 0.0 && cut < row.height) {
         return None;
@@ -1605,7 +1689,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         }
         it.turned_bounds().map(|r| r.y)
     };
-    let splits: Vec<Vec<usize>> = cells
+    let mut splits: Vec<Vec<usize>> = cells
         .iter()
         .zip(&ends)
         .map(|(items, end)| {
@@ -1628,21 +1712,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 .collect()
         })
         .collect();
-    // A cell that widow/orphan control leaves with nothing on this page, though its first line
-    // would fit there, takes the whole row on with it: Word doesn't leave the other cells behind
-    // beside an empty one (observed with synthetic documents). Trailing space alone can move
-    // the last paragraph without deferring the whole row.
-    for (items, splits) in cells.iter().zip(&splits) {
-        let first = items.iter().zip(splits).find_map(|(it, &split)| text_lines(it).map(|t| (t, split)));
-        if let Some(((para, l0, l1, y), split)) = first
-            && split == l0
-            && para.rp.widow_control
-            && l1.saturating_sub(l0) > 1
-            && crate::item_bottom(y, para, l0, l1).is_some_and(|bottom| !fits(bottom))
-            && para.lines.get(l0).is_some_and(|l| fits(y + l.top - para.lines.get(l0).map_or(0.0, |f| f.top) + l.height))
-        {
-            return None;
-        }
+    if keep_empties_a_cell(row, &cells, &mut splits, keeps.zip(own_depth), !whole_cells) || widows_empty_a_cell(&cells, &splits, limit) {
+        return None;
     }
     align_in_part(row, &mut cells, &splits, &realign, &mut ends, cut);
     // The top of the first thing that moves on in each cell.

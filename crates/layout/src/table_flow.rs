@@ -219,9 +219,20 @@ fn nested_keep_cut(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: 
     cut
 }
 
+/// The page height paragraphs in a cell are kept together within where a row splits: none before
+/// Word 2013 layout (compatibility mode 15), where such a row divides its cells' text at any line.
+fn keeps_in_cells(doc: &wordcraft_doc::Document, page_height: f32) -> Option<f32> {
+    (doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT).then_some(page_height)
+}
+
 /// [`table::split_row_keeping_cells`] that doesn't split a nested "can't split" row either.
-fn split_keeping_nested(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: f32) -> Option<(table::RowLayout, table::RowLayout)> {
-    table::split_row_keeping_cells(row, nested_keep_cut(doc, row, room))
+fn split_keeping_nested(
+    doc: &wordcraft_doc::Document,
+    row: &table::RowLayout,
+    room: f32,
+    page_height: f32,
+) -> Option<(table::RowLayout, table::RowLayout)> {
+    table::split_row_keeping_cells(row, nested_keep_cut(doc, row, room), keeps_in_cells(doc, page_height))
 }
 
 /// The extent of content that paints with the restart row, including ink outside the row box.
@@ -294,7 +305,7 @@ fn row_can_start(
     if row.props.height_rule == HeightRule::AtLeast && row.props.height.is_some_and(|h| h > room + 0.01 && h <= page_height + 0.01) {
         return false;
     }
-    split_keeping_nested(doc, laid, room).is_some()
+    split_keeping_nested(doc, laid, room, page_height).is_some()
 }
 
 pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc::Table, block: usize, body_top: f32) {
@@ -366,6 +377,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let (a, b) = merged_content_span(row, false);
             (y + row.height, top.min(y + a), bottom.max(y + b))
         });
+    // The room under the repeated headers where a row that moves on starts: this page's own bottom can
+    // be higher, above its notes or for balanced columns.
+    let next_room = |pb: &PageBuilder| pb.next_room(body_top) - repeated_height;
     let doc = ctx.doc;
     let kept_next_cannot_start = |ri: usize, room: f32, page_height: f32, fit_merge_content: bool| {
         if ri.checked_sub(1).and_then(|prev| kept.get(prev)).is_some_and(|&(end, _)| end >= ri) {
@@ -529,16 +543,16 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let aligned = align_merge(ctx, first, room);
             merged_content_bottom(aligned.as_ref().unwrap_or(row), false) > room + 0.01
         };
-        let row_cannot_start =
-            row.height + row.edge > room + 0.01 && (short_of_min(first, room) || !(splittable && split_keeping_nested(ctx.doc, row, room).is_some()));
-        let kept_rows_move_on = !pb.web
-            && row.height + row.edge <= room + 0.01
-            && kept_next_cannot_start(first, room, pb.bottom - body_top - repeated_height, fragment_bottom < pb.bottom);
+        let page_height = next_room(pb);
+        let row_cannot_start = row.height + row.edge > room + 0.01
+            && (short_of_min(first, room) || !(splittable && split_keeping_nested(ctx.doc, row, room, page_height).is_some()));
+        let kept_rows_move_on =
+            !pb.web && row.height + row.edge <= room + 0.01 && kept_next_cannot_start(first, room, next_room(pb), fragment_bottom < pb.bottom);
         if merge_overflows || row_cannot_start || kept_rows_move_on {
             let height = bound(remaining) - repeated_height;
             let resumed = resume_here(ctx, pb, (fragment_bottom, x), (first, row), height, repeated_height).filter(|start| {
                 let room = pb.bottom.min(start.bottom) - start.top - repeated_height;
-                !kept_next_cannot_start(first, room, pb.bottom - body_top - repeated_height, true)
+                !kept_next_cannot_start(first, room, next_room(pb), true)
             });
             if let Some(start) = resumed {
                 pb.y = start.top;
@@ -597,7 +611,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let bottom = pb.bottom.min(fragment_bottom);
             let obstructed = bottom < pb.bottom;
             if rest.is_none() && has_merge {
-                let room = merge_room(ctx.doc, ri, (bottom - pb.y).max(0.0), pb.bottom - body_top - repeated_height, (pb.web, obstructed));
+                let room = merge_room(ctx.doc, ri, (bottom - pb.y).max(0.0), next_room(pb), (pb.web, obstructed));
                 aligned = align_merge(ctx, ri, room);
             }
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
@@ -610,7 +624,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 && !pb.web
                 && (obstructed || (!pb.at_top() && !fresh))
                 && rest.is_none()
-                && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed);
+                && kept_next_cannot_start(ri, bottom - pb.y, next_room(pb), obstructed);
             // A row another row follows needs room for the border below it too (measured in Word).
             if pb.y + cur.height + cur.edge <= bottom + 0.01 && !(defer_kept || defer_merge) {
                 break;
@@ -624,11 +638,15 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let moves_on = first_part && short_of_min(ri, room);
             // A row that fits the room but for the border below it is still placed whole.
             let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
+            let page_height = next_room(pb);
             let split = match ((splittable || too_tall_to_keep) && !(moves_on || defer_kept || defer_merge), first_part) {
                 (false, _) => None,
-                (true, true) => split_keeping_nested(ctx.doc, cur, room),
+                (true, true) => split_keeping_nested(ctx.doc, cur, room, page_height),
                 // On a fresh page, a nested row taller than the room splits rather than overflowing.
-                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room)).or_else(|| table::split_row(cur, room)),
+                (true, false) => {
+                    let keeps = keeps_in_cells(ctx.doc, page_height);
+                    table::split_row(cur, nested_keep_cut(ctx.doc, cur, room), keeps).or_else(|| table::split_row(cur, room, keeps))
+                }
             };
             match split {
                 Some((a, b)) => {
@@ -647,8 +665,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             // Keep the table's x in this column. Close and reopen merges around the gap without
             // repeating the header unless the table actually moves to another region.
             if let Some(start) = resume_here(ctx, pb, (fragment_bottom, x), (ri, next), height, 0.0)
-                && (rest.is_some()
-                    || !kept_next_cannot_start(ri, pb.bottom.min(start.bottom) - start.top, pb.bottom - body_top - repeated_height, true))
+                && (rest.is_some() || !kept_next_cannot_start(ri, pb.bottom.min(start.bottom) - start.top, next_room(pb), true))
             {
                 close_merges(pb);
                 pb.y = start.top;
