@@ -155,6 +155,16 @@ pub(super) fn shown_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
     app.canvas.shown_preview().map_or(live, |(_, _, layout)| layout.clone())
 }
 
+/// The layout for the pages currently shown, including Insert › Table's preview copy.
+pub(crate) fn visible_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
+    app.canvas.shown_preview().map_or_else(|| app.session.layout(), |(_, _, layout)| layout.clone())
+}
+
+/// Whether the current pages show a temporary command preview.
+pub(crate) fn layout_preview_active(app: &WordApp) -> bool {
+    app.canvas.shown_preview().is_some()
+}
+
 /// The document the pages of [`shown_layout`] are drawn from: the previewed copy while the page
 /// shows Insert › Table's preview, whose paragraph paths are the layout's (#3931).
 pub(crate) fn page_doc(app: &WordApp) -> &wordcraft_doc::Document {
