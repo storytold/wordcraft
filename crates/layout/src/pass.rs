@@ -138,8 +138,9 @@ fn section_marks(doc: &Document, opts: &LayoutOptions, sections: &[(usize, &Sect
         .map(|w| w[0].0)
         .filter(|end| doc.body.get(*end).and_then(|b| b.as_para()).is_some_and(|p| p.text.is_empty()))
         .partition(|end| {
-            // Only a leading run mark is quiet; later marks stack at the page bottom (Word, #3907).
-            end.checked_sub(1).and_then(|i| doc.body.get(i)).and_then(|b| b.as_para()).is_some_and(|p| p.section.is_some() && p.text.is_empty())
+            // Only a mark after its section's text is quiet; one alone in its section keeps its line,
+            // and a run of them stacks at the page bottom (Word, #3907, docxide-pdf `case94`).
+            end.checked_sub(1).and_then(|i| doc.body.get(i)).and_then(|b| b.as_para()).is_some_and(|p| p.section.is_some())
         });
     if !opts.show_hidden {
         quiet.extend(doc.body.iter().enumerate().filter_map(|(i, b)| {

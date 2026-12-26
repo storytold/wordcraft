@@ -276,7 +276,6 @@ fn frame_float_areas(ctx: &mut Ctx, p: &Paragraph, page: PageFrame, rect: wordcr
 /// section starting a new page retains its paragraph line.
 fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) {
     if !pb.web && ctx.quiet_marks.binary_search(&block).is_ok() {
-        let follows_section = block.checked_sub(1).and_then(|i| ctx.doc.body.get(i)).and_then(|b| b.as_para()).is_some_and(|p| p.section.is_some());
         let section = pb.sect_idx;
         let own_page = pb.page().is_some_and(|page| page.section == section);
         // Word keeps the line when a new page's section contains only this mark.
@@ -284,7 +283,7 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             && p.objects.is_empty()
             && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden)
             && !ctx.has_label(p)
-            && (block == 0 || follows_section)
+            && block == 0
             && pb.at_top()
             && own_page
         {
@@ -355,6 +354,13 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             {
                 strip_mark(page, drawn, false);
             }
+        } else if pb.pages.len() == at.0
+            && block.checked_sub(1).and_then(|i| ctx.doc.body.get(i)).and_then(|b| b.as_para()).is_some_and(|p| !p.text.is_empty())
+            && let Some(page) = pb.page()
+        {
+            // Alone in its section under text closing the one before, it keeps its line but shows
+            // no bullet or number (Word, #3907 review).
+            strip_mark(page, drawn, true);
         }
         return;
     }

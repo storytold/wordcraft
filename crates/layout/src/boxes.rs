@@ -8,8 +8,8 @@ use super::page::{PageFrame, margin_y};
 use super::placed::Placed;
 use super::table_flow::below;
 use super::{
-    Anchor, Arc, Block, Blocks, Border, Document, Float, FloatAlign, HashMap, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat, TextDirection,
-    Wrap, WrapText, display, para, table,
+    Anchor, Arc, Block, Blocks, Border, Document, Float, FloatAlign, HashMap, InlineObject, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat,
+    TextDirection, Wrap, WrapText, display, para, table,
 };
 
 /// Cell identity is independent of optional table-style formatting.
@@ -20,6 +20,7 @@ pub(crate) enum BoxContext<'a> {
         text: Option<&'a para::CellText>,
         left: f32,
         right: f32,
+        top: f32,
         /// False for a turned text frame: its x axis becomes page y after rotation.
         clamp: bool,
     },
@@ -41,7 +42,8 @@ impl<'a> BoxInput<'a> {
     }
 
     pub(crate) fn cell(story: StoryRef, blocks: &'a Blocks, prefix: &'a [u32], width: f32, cell: Option<&'a para::CellText>, depth: usize) -> Self {
-        Self { story, blocks, prefix, width, context: BoxContext::Cell { text: cell, left: 0.0, right: width, clamp: false }, depth, frame: None }
+        let context = BoxContext::Cell { text: cell, left: 0.0, right: width, top: 0.0, clamp: false };
+        Self { story, blocks, prefix, width, context, depth, frame: None }
     }
 }
 
@@ -69,6 +71,8 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     width: f32,
     frame: Option<PageFrame<'state>>,
     in_cell: bool,
+    /// The outer cell's left, right and top edges, when its floats are kept inside them.
+    cell_edges: Option<(f32, f32, f32)>,
     depth: usize,
     y: &'state mut f32,
     items: &'state mut Vec<Placed>,
@@ -137,6 +141,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         width,
         frame,
         in_cell,
+        cell_edges,
         depth,
         y,
         items,
@@ -160,14 +165,17 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
     }
     let layout = table::layout_table(ctx, story, t, path, width, depth + 1, in_cell);
     let (tx, ty) = match t.props.float {
-        Some(float) => {
-            let place = FloatPlace { shift: table::float_offset_shift(ctx, t), modern: ctx.doc.settings.effective_compat_mode() >= 15 };
+        Some(mut float) => {
+            // In a cell Word keeps floating tables apart whatever `w:tblOverlap` says (docxide-pdf
+            // `case139` and `case144`, which differ only in it).
+            float.overlap &= !in_cell;
+            let place = table::FloatPlace { cell_edges, ..table::FloatPlace::of(ctx, t, in_cell) };
             let (rect, area) = box_float_table_rect(frame, width, *y, &layout, &float, place, float_tables);
-            exclusions.push((area, false, None, WrapText::BothSides, AreaKind::Table));
+            exclusions.push((area, false, None, WrapText::BothSides, AreaKind::Table { overhang: place.overhang }));
             float_tables.push(area);
             table_areas.push(area);
             if float.v_rel == Anchor::Page {
-                page_table_wraps.push((area, false, None, WrapText::BothSides, AreaKind::Table));
+                page_table_wraps.push((area, false, None, WrapText::BothSides, AreaKind::Table { overhang: place.overhang }));
             }
             (rect.x, rect.y)
         }
@@ -263,7 +271,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let empty_cell = para::CellText::default();
     let (in_cell, table, cell_edges) = match context {
         BoxContext::Other => (false, None, None),
-        BoxContext::Cell { text, left, right, clamp } => (true, Some(text.unwrap_or(&empty_cell)), clamp.then_some((left, right))),
+        BoxContext::Cell { text, left, right, top, clamp } => (true, Some(text.unwrap_or(&empty_cell)), clamp.then_some((left, right, top))),
     };
     // Word 16.113.3: the override applies in modes 11/12/14, but not mode 15.
     let allow_same_style_space =
@@ -303,6 +311,10 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let mut prev_style: Option<(String, bool)> = None;
     let mut last_top = 0.0f32;
     let mut mark_top = None;
+    // In a cell, the plain paragraph right before a floating table, and, when that table was raised
+    // over it, whether it went below the table (see `Above`).
+    let mut last_para: Option<Above> = None;
+    let mut raised = None;
     // Word has no frames in a text box: a framed paragraph there (its style's frame, usually)
     // runs with the box's text (#2357).
     let frames = !matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
@@ -316,6 +328,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     for (i, b) in blocks.iter().enumerate() {
         last_top = y;
         mark_top = None;
+        let over = last_para.take();
         let mut path = prefix.to_vec();
         path.push(i as u32);
         match &**b {
@@ -396,7 +409,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     let mut r = float_rect(frame, (0.0, width), float_y, w, h, float);
                     // Only move an offset-positioned float when its box crosses the outer
                     // cell edge. Cell text margins and wrap distances do not move the object.
-                    if let Some((left, right)) = cell_edges
+                    if let Some((left, right, _)) = cell_edges
                         && !float.outside_cell
                         && float.h_align.is_none()
                         && float.wrap != Wrap::InFrontOfText
@@ -485,9 +498,11 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 let last = i + 1 == blocks.len();
                 let normal = || pl.rp.style == "Normal" || ctx.doc.styles.get(&pl.rp.style).is_none();
                 let after = if last && (pl.rp.after_auto || (in_cell && ctxl && normal())) { 0.0 } else { pl.rp.space_after };
+                let y_text = y;
                 y += edges.top + pl.height + edges.bottom;
                 // One going on from the line of the paragraph before ends below that line (#3986).
                 y = TakenUp::end(taken.as_ref(), ctx, (y, after), outer_joined);
+                last_para = Above::new(blocks, i + 1, &pl, pushed, (y_text, applied)).filter(|_| in_cell && taken.is_none() && joint.is_none());
                 prev_after = after;
                 prev_after_auto = pl.rp.after_auto;
                 prev_listed = listed;
@@ -502,6 +517,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     width,
                     frame,
                     in_cell,
+                    cell_edges,
                     depth,
                     y: &mut y,
                     items: &mut items,
@@ -514,6 +530,9 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }) {
                     continue;
                 }
+                let over =
+                    over.filter(|_| t.props.float.zip(table_areas.last()).is_some_and(|(f, area)| area.y + f.dist_from_text()[1] < last_top - 0.01));
+                raised = over.map(|over| over.keep_clear(ctx, &mut items, &excl, (width, table), &mut y));
             }
         }
     }
@@ -521,7 +540,57 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, raised, table_areas, page_table_wraps }
+}
+
+/// A paragraph of a cell right before a floating table. Word keeps its lines clear of the table
+/// when that is raised over them, as it does in the body (`EarlyFloats`); the table stays where
+/// it was placed. Multiple spacing's extra room below a line is no part of it (docxide-pdf
+/// `nested-adjacent-*`, `nested-negative-*`).
+/// shortcut: only the paragraph right before the table, without a number, shading, border,
+/// drawing, footnote reference, simple field or equation; a table raised over more needs the cell
+/// laid out again, as the body is.
+struct Above<'a> {
+    para: &'a Paragraph,
+    /// Its lines among the box's items.
+    item: usize,
+    top: f32,
+    before: f32,
+    height: f32,
+}
+
+impl<'a> Above<'a> {
+    /// The paragraph before block `next`, laid out as `pl` with its lines at `item`, the first at
+    /// `top` below its space before.
+    fn new(blocks: &'a Blocks, next: usize, pl: &ParaLayout, item: usize, (top, before): (f32, f32)) -> Option<Self> {
+        let floats = matches!(blocks.get(next).map(|b| &**b), Some(Block::Table(t)) if t.props.float.is_some());
+        let para = next.checked_sub(1).and_then(|i| blocks.get(i))?.as_para().filter(|_| floats)?;
+        let plain = pl.label.is_none() && pl.rp.shading.is_none() && pl.rp.borders.is_none() && para.objects.iter().all(InlineObject::is_marker);
+        plain.then_some(Self { para, item, top, before, height: pl.height })
+    }
+
+    /// Lays the paragraph out around the areas `excl` if its text reaches into the last one, of a
+    /// table anchored at `y`, which moves with what the paragraph gains. Says whether its first line
+    /// went below that table.
+    fn keep_clear(
+        &self,
+        ctx: &mut Ctx,
+        items: &mut [Placed],
+        excl: &[WrapArea],
+        (width, table): (f32, Option<&para::CellText>),
+        y: &mut f32,
+    ) -> bool {
+        let (Some(Placed::Lines { para, l1, y: line_y, .. }), Some((area, ..))) = (items.get_mut(self.item), excl.last()) else { return false };
+        if para.lines.last().is_none_or(|l| self.top + l.top + l.height - l.leading <= area.y) {
+            return false;
+        }
+        let around = ctx.para_labelled(self.para, width, table, &rel_exclusions(excl, 0.0, self.top, self.before), self.before, None);
+        *line_y = self.top + around.lines.first().map_or(0.0, |l| l.top.max(0.0));
+        *l1 = around.lines.len();
+        *y += around.height - self.height;
+        *para = around;
+        *line_y >= area.bottom() - 0.01
+    }
 }
 
 /// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
@@ -631,15 +700,9 @@ pub(crate) struct BoxLayout {
     /// Where the last paragraph's last line starts when that line holds only the paragraph mark,
     /// after a closing line break (`text<w:br/>¶`).
     pub(crate) mark_top: Option<f32>,
-}
-
-/// How a floating table placed by an offset stands from it.
-#[derive(Clone, Copy)]
-struct FloatPlace {
-    /// How far left of the offset its edge stands ([`table::float_offset_shift`]).
-    shift: f32,
-    /// Word 2013 layout (compatibility mode 15).
-    modern: bool,
+    /// When the last floating table was raised over the paragraph before it and that paragraph
+    /// laid out around it ([`Above`]): whether the paragraph went below the table.
+    pub(crate) raised: Option<bool>,
 }
 
 /// Where floating table `tl` goes in a box `width` wide whose next paragraph starts at `y`, and
@@ -651,7 +714,7 @@ fn box_float_table_rect(
     y: f32,
     tl: &table::TableLayout,
     f: &TableFloat,
-    place: FloatPlace,
+    place: table::FloatPlace,
     float_tables: &[Rect],
 ) -> (Rect, Rect) {
     let h = tl.rows.iter().map(|r| r.height).sum::<f32>().clamp(0.0, 100_000.0);
@@ -683,8 +746,17 @@ fn box_float_table_rect(
     };
     // Nor is there an area to align in: the table starts where the text is.
     let v_align = if frame.is_none() && matches!(f.v_rel, Anchor::Page | Anchor::Margin) { None } else { f.v_align };
-    let x = align_in(h_area, f.x, w, PageFrame::h_align(frame.as_ref(), f.h_align)) - if f.h_align.is_none() { place.shift } else { 0.0 };
-    let r = clear_of_float_tables(Rect::new(x, align_in(v_area, y_off, h, v_align), w, h), f, place.modern, h_area.0 - place.shift, float_tables);
+    let x = place.x(h_area, f.x, w, PageFrame::h_align(frame.as_ref(), f.h_align));
+    let mut r = Rect::new(x, align_in(v_area, y_off, h, v_align), w, h);
+    // Word doesn't raise a table above the top of the cell it is nested in. Its PDFs show that in
+    // cells without a top margin; that one may reach into the margin, as sideways, isn't checked.
+    if let Some((_, _, top)) = place.cell_edges {
+        r.y = r.y.max(top);
+    }
+    r = clear_of_float_tables(r, f, place.modern, h_area.0 - place.shift, float_tables);
+    if let (None, Some((left, right, _))) = (f.h_align, place.cell_edges) {
+        r.x = keep_in_cell(r.x, w, left, right);
+    }
     let [dl, dt, dr, db] = f.dist_from_text();
     (r, r.inset(-dl, -dt, -dr, -db))
 }
@@ -1009,8 +1081,8 @@ impl TakenUp {
 /// In a cell (`cell_edges`), shading that reaches the text column's edge runs on over the cell
 /// margin to the cell's edge, so the cell's own fill doesn't show beside it (Word). A side with a
 /// border keeps its shading inside the border (Word). Other fills are left alone.
-fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_edges: Option<(f32, f32)>) {
-    let (Some((left, right)), Some(shade)) = (cell_edges, pl.rp.shading) else { return };
+fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_edges: Option<(f32, f32, f32)>) {
+    let (Some((left, right, _)), Some(shade)) = (cell_edges, pl.rp.shading) else { return };
     let b = pl.rp.borders.unwrap_or_default();
     let left = b.left.is_none_or(|l| !l.is_visible()).then_some(left);
     let right = b.right.is_none_or(|r| !r.is_visible()).then_some(right);

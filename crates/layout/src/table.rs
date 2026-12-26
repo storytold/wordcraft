@@ -8,9 +8,10 @@ use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
 use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
 
-use crate::boxes::BoxContext;
+use crate::boxes::{BoxContext, keep_in_cell};
+use crate::floats::align_in;
 use crate::para::{CellText, ClKind, ParaLayout};
-use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
+use crate::{BoxInput, BoxLayout, Ctx, FloatAlign, Placed, ViewMode, layout_box};
 
 /// Largest preferred table width, as a share of the text column, that a file can ask for.
 const MAX_WIDTH_SHARE: f32 = 10.0;
@@ -437,6 +438,59 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
     cols.iter().map(|c| c.0 + (c.1 - c.0) * k).collect()
 }
 
+/// How a floating table stands across in its area.
+#[derive(Clone, Copy)]
+pub(crate) struct FloatPlace {
+    /// How far left of an offset its edge stands ([`float_offset_shift`]).
+    pub(crate) shift: f32,
+    /// How far it reaches past its last column: text after it starts that much further right than
+    /// its distance from text ([`float_overhang`]).
+    pub(crate) overhang: f32,
+    /// Word 2013 layout (compatibility mode 15).
+    pub(crate) modern: bool,
+    /// How far in from the area's left and right a centred or right-aligned one is fitted.
+    pub(crate) insets: (f32, f32),
+    /// The outer left, right and top edges of the cell it is nested in: an offset doesn't move it past them.
+    pub(crate) cell_edges: Option<(f32, f32, f32)>,
+}
+
+impl FloatPlace {
+    /// `in_cell`: the table is nested in a table cell.
+    pub(crate) fn of(ctx: &Ctx, t: &Table, in_cell: bool) -> Self {
+        let (shift, overhang) = (float_offset_shift(ctx, t, in_cell), float_overhang(ctx, t));
+        let modern = ctx.doc.settings.effective_compat_mode() >= 15;
+        Self { shift, overhang, modern, insets: if modern && !t.props.bidi_visual { (-shift, overhang) } else { (0.0, 0.0) }, cell_edges: None }
+    }
+
+    /// The left edge of a table `w` wide placed in `area` (its start and extent) by `offset` or `align`.
+    pub(crate) fn x(&self, (start, extent): (f32, f32), offset: f32, w: f32, align: Option<FloatAlign>) -> f32 {
+        let (left, right) = match align {
+            None => {
+                let x = align_in((start, extent), offset, w, None) - self.shift;
+                return self.cell_edges.map_or(x, |(left, right, _)| keep_in_cell(x, w, left, right));
+            }
+            Some(FloatAlign::Start | FloatAlign::Inside) => (0.0, 0.0),
+            Some(_) => self.insets,
+        };
+        align_in((start + left, extent - left - right), offset, w, align)
+    }
+}
+
+/// How far a floating left-to-right table reaches past its last column in Word: half the right
+/// border of its first row's last cell, or 0.72 pt without one, whatever the cell margins and in
+/// every compatibility mode (docxide-pdf's fixtures: text beside tables with and without
+/// borders). A right-to-left one isn't measured and doesn't.
+fn float_overhang(ctx: &Ctx, t: &Table) -> f32 {
+    if t.props.bidi_visual {
+        return 0.0;
+    }
+    let row = t.rows.first();
+    let own = row.and_then(|r| r.cells.last()).and_then(|c| c.props.borders.and_then(|b| b.right));
+    let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(|b| b.right);
+    let width = visible_width(own.or(exception).or(table_borders(t, table_style(ctx, t).as_ref()).right));
+    if width > 0.0 { width / 2.0 } else { FLOAT_BARE_SIDE }
+}
+
 /// How far left of its offset (`w:tblpX`) a floating table placed by one has its edge. Before
 /// Word 2013 layout the first cell's text is at the offset, moved by the table's indent; from it
 /// the edge is, moved in by half its left border, the indent ignored (measured in Word for
@@ -444,8 +498,11 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 /// 2013 layout: Word moves it by neither a cell margin nor the indent nor a border (#8517). From
 /// it Word moves it by the `w:left` borders of its first row's first and last cells, as XML names
 /// them (the first cell's is drawn on the table's right). It moves it out by half the last cell's,
-/// and in by 0.72 pt when the first cell has none (#8949).
-pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
+/// and in by 0.72 pt when the first cell has none (#8949). Nested in a cell, a left-to-right one
+/// has its edge at the offset in every mode, as a nested table in the text has it at the cell's
+/// text (docxide-pdf's `wide-nested-float-edge-*` fixtures); before Word 2013 layout its indent
+/// still adds, not checked in Word.
+fn float_offset_shift(ctx: &Ctx, t: &Table, in_cell: bool) -> f32 {
     let style = table_style(ctx, t);
     if t.props.bidi_visual {
         if ctx.doc.settings.effective_compat_mode() < 15 {
@@ -453,19 +510,27 @@ pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
         }
         let borders = table_borders(t, style.as_ref());
         let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
-        let start = if first_row_left_border(t, &borders, 0) > 0.0 { 0.0 } else { RTL_FLOAT_BARE_START };
+        let start = if first_row_left_border(t, &borders, 0) > 0.0 { 0.0 } else { FLOAT_BARE_SIDE };
         return first_row_left_border(t, &borders, last) / 2.0 - start;
     }
-    if ctx.doc.settings.effective_compat_mode() < 15 {
-        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - t.props.indent.unwrap_or(0.0)
+    let indent = if ctx.doc.settings.effective_compat_mode() < 15 { t.props.indent.unwrap_or(0.0) } else { 0.0 };
+    if ctx.doc.settings.effective_compat_mode() < 15 && !in_cell {
+        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - indent
     } else {
-        -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0
+        -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0 - indent
     }
 }
 
-/// How far in Word (from mode 15) moves a floating right-to-left table whose first cell has no
-/// `w:left` border, in points (measured in Word for Windows, #8949).
-const RTL_FLOAT_BARE_START: f32 = 0.72;
+/// The room Word gives a floating table's right side without a border there, in points: from mode
+/// 15 it moves a right-to-left table whose first cell has no `w:left` border in by this (measured
+/// in Word for Windows, #8949), and a left-to-right one keeps text after it this far off
+/// ([`float_overhang`]).
+const FLOAT_BARE_SIDE: f32 = 0.72;
+
+/// The width of a visible border, 0 without one.
+fn visible_width(b: Option<Border>) -> f32 {
+    b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
+}
 
 /// The width of the `w:left` border of cell `cell` in a table's first row: the cell's own border,
 /// else its row's `w:tblPrEx`, else the table's (`borders`, with its style's). The table's is its
@@ -476,7 +541,7 @@ fn first_row_left_border(t: &Table, borders: &Borders, cell: usize) -> f32 {
     let table_side = |b: Borders| if cell == 0 { b.left } else { b.inside_v };
     let own = row.and_then(|r| r.cells.get(cell)).and_then(|c| c.props.borders.and_then(|b| b.left));
     let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(table_side);
-    own.or(exception).or(table_side(*borders)).filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
+    visible_width(own.or(exception).or(table_side(*borders)))
 }
 
 fn first_cell_left_margin_in(t: &Table, def: [f32; 4]) -> f32 {
@@ -752,9 +817,9 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // How far in from the start margin the table's edge sits when it is start-aligned.
     // Mode 15 puts every table's edge at the margin, and in every mode a table nested in a cell
     // keeps its edge at the cell's text, so its own margin insets its text (Word's PDFs of
-    // documents in mode 12). Before mode 15 a table outside cells, or floating in one, moves out by
-    // its margin.
-    let start_offset = if ctx.doc.settings.effective_compat_mode() >= 15 || (in_cell && t.props.float.is_none()) {
+    // documents in mode 12), floating or not ([`float_offset_shift`]). Before mode 15 a table
+    // outside cells moves out by its margin.
+    let start_offset = if ctx.doc.settings.effective_compat_mode() >= 15 || in_cell {
         // The border is centred on the edge, so half of it sits outside: Word moves the table in
         // by that half. Word moves a right-to-left table in by half its first row's last cell's
         // `w:left` border too, drawn between that cell and the one before it (#8949, measured in
@@ -1117,10 +1182,10 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
                 (items, len)
             } else {
-                let BoxLayout { mut items, mut height, floats_bottom, last_top, mark_top, table_areas, .. } = layout_box(
+                let BoxLayout { mut items, mut height, floats_bottom, last_top, mark_top, raised, table_areas, .. } = layout_box(
                     ctx,
                     BoxInput {
-                        context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], clamp: true },
+                        context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], top: -margins[0], clamp: true },
                         ..BoxInput::cell(story, &cell.blocks, &cpath, cw, text, depth)
                     },
                 );
@@ -1134,8 +1199,11 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     // after (Word: "text<w:br/>¶" rows are as tall as their text, 0 or 12pt after).
                     if let Some(top) = mark_top.filter(|_| cell.props.hide_mark) {
                         height = top;
-                    } else if hide_end_mark_below_float(&cell.blocks, &mut items, EndMark { depth: cpath.len(), last_top, areas: &table_areas }) {
-                        height = last_top;
+                    } else {
+                        let mark = EndMark { depth: cpath.len(), last_top, raised, areas: &table_areas };
+                        if hide_end_mark_below_float(&cell.blocks, &mut items, mark) {
+                            height = last_top;
+                        }
                     }
                 }
                 for it in &mut items {
@@ -1202,6 +1270,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
 struct EndMark<'a> {
     depth: usize,
     last_top: f32,
+    raised: Option<bool>,
     areas: &'a [Rect],
 }
 
@@ -1211,39 +1280,42 @@ struct EndMark<'a> {
 /// inside the cell (the caret and the end-of-cell marker stay off the next row), and says
 /// whether the cell drops it. A mark that shows something (a number, shading, a border) keeps
 /// its line.
-/// A table raised above text before it in the cell keeps the line in Word. One first in its
-/// cell counts as not raised: Word keeps it at the cell's top (WordCraft still draws it a
-/// little above).
+/// A table raised over text that WordCraft doesn't lay out around it (see `Above`) leaves the
+/// mark its line. One first in its cell counts as not raised, also in the cell's top margin.
 fn hide_end_mark_below_float(blocks: &Blocks, items: &mut [Placed], at: EndMark<'_>) -> bool {
-    let EndMark { depth, last_top, areas } = at;
+    let EndMark { depth, last_top, raised, areas } = at;
     let n = blocks.len();
     if !blocks.last().and_then(|b| b.as_para()).is_some_and(|p| crate::flow::only_markers(p, 0..p.text.len())) {
         return false;
     }
     let Some(Block::Table(t)) = n.checked_sub(2).and_then(|i| blocks.get(i)).map(|b| &**b) else { return false };
     let (Some(f), Some(area)) = (t.props.float, areas.last()) else { return false };
-    // The table as placed (its area less its distance from the text) starts at the mark's top.
-    if (area.y + f.dist_from_text()[1]).max(0.0) < last_top - 0.01 {
+    // The table as placed (its area less its distance from the text) starts at the mark's top,
+    // or the text it was raised over keeps clear of it.
+    if raised.is_none() && (area.y + f.dist_from_text()[1]).max(0.0) < last_top - 0.01 {
         return false;
     }
     let last = u32::try_from(n.saturating_sub(1)).unwrap_or(u32::MAX);
-    // Pushed below the floats: a line moved past an exclusion starts below its paragraph's top.
-    let Some(y) = items.iter_mut().find_map(|it| match it {
+    // Pushed below the floats: a line moved past an exclusion starts below its paragraph's top,
+    // or the paragraph comes after text pushed there.
+    let text_pushed = raised == Some(true);
+    let Some((y, line)) = items.iter_mut().find_map(|it| match it {
         Placed::Lines { path, para, y, .. }
             if path.0.len() == depth + 1
                 && path.0.last() == Some(&last)
-                && para.lines.first().is_some_and(|l| l.top > 0.01)
+                && (text_pushed || para.lines.first().is_some_and(|l| l.top > 0.01))
                 && para.label.is_none()
                 && para.rp.shading.is_none()
                 && !para.rp.borders.is_some_and(|b| b.any_visible()) =>
         {
-            Some(y)
+            Some((y, para.lines.first().map_or(0.0, |l| l.height)))
         }
         _ => None,
     }) else {
         return false;
     };
-    *y = last_top;
+    // After text pushed below the table: on that text's last line, not above it over the table.
+    *y = if text_pushed { last_top - line } else { last_top };
     true
 }
 
