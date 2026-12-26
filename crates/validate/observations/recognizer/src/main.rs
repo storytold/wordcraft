@@ -1706,11 +1706,7 @@ fn fn_spans_for(source: &str, target: Option<&str>) -> Check<Value> {
         }
     }
     scan_span_file(&mut state, &file)?;
-    if target_conditional && let Some(target) = target {
-        let total = fns.iter().filter(|span| span[0].as_str() == Some(target)).count()
-            + state.macro_fns.iter().filter(|name| name.as_str() == target).count();
-        state.incomplete |= total == 1;
-    }
+    state.incomplete |= target_conditional;
     Ok(json!({"fns": fns, "macro_fns": state.macro_fns, "incomplete": state.incomplete}))
 }
 
