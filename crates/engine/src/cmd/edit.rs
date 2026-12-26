@@ -1013,13 +1013,16 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     // Formatting that waits at the caret is for typing there: the replacements go in without it.
     let waiting = (s.pending.take(), s.pending_at.take());
     let orig_story = saved_sel.focus.story;
+    // The header or footer has its own selection. The one Close Header and Footer will restore
+    // needs to follow the body matches, too (#11938).
+    let keep_return = s.in_header_footer() && s.hf_return.is_some();
     let mut orig_story_sel = None;
     // The main text comes last, so under Track Changes keep the selection from the caret's own
     // story (or restore the saved selection if that story had no match, #9063 / #9186).
     for results in found.into_iter().rev() {
-        let is_orig = results[0].a.story == orig_story;
-        replace_found(s, results)?;
-        if s.doc.settings.track_changes && is_orig {
+        let story = results[0].a.story;
+        replace_found(s, results, keep_return && story == StoryRef::Body)?;
+        if s.doc.settings.track_changes && story == orig_story {
             orig_story_sel = Some(s.sel.clone());
         }
     }
@@ -1046,13 +1049,25 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
 }
 
 /// Replace the matches of one story, last first.
-fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
+fn replace_found(s: &mut Session, results: Vec<Found>, keep_return: bool) -> Result<(), CmdError> {
     for Found { a, b, rep, .. } in results.into_iter().rev() {
         let with = rep.unwrap_or_default();
         if s.doc.settings.track_changes {
             // Same path as a single replace, so the change is a reviewable revision.
+            let before = keep_return.then(|| {
+                let len = s.doc.para_at(&b).map_or(0, |p| p.len());
+                let blocks = s.doc.container(b.story, &b.path).map_or(0, Vec::len);
+                (a.clone(), b.clone(), len, blocks)
+            });
             s.sel = Selection { anchor: a, focus: b };
             super::paste_text(s, &with)?;
+            if let (Some((start, end, len, blocks)), Some(back)) = (before, &mut s.hf_return) {
+                // A tracked deletion can leave paragraph marks in place, or join paragraphs
+                // this author inserted. Find the surviving suffix by the blocks after it.
+                let now = s.doc.container(end.story, &end.path).map_or(0, Vec::len);
+                let tail = end.path.with_last((end.path.last() + now).saturating_sub(blocks));
+                keep_place(&s.doc, back, &start, &end, len, &s.sel.focus, &tail);
+            }
             continue;
         }
         // Replacing a symbol gives the new text the symbol's formatting, not its own font.
@@ -1067,7 +1082,8 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
                 at = s.doc.insert_text(&at, part, &props)?;
             }
         }
-        keep_place(s, &a, &b, len, &at);
+        let sel = if keep_return { s.hf_return.as_mut().unwrap_or(&mut s.sel) } else { &mut s.sel };
+        keep_place(&s.doc, sel, &a, &b, len, &at, &at.path);
     }
     Ok(())
 }
@@ -1076,22 +1092,23 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
 /// `b` has given way to new text that ends at `at`. An end that was inside it goes behind the new text.
 /// One that was behind it stays as far from the end of its paragraph, which was `len` long: counted from
 /// `at`, it would miss the marks of a content control that can remain there.
-fn keep_place(s: &mut Session, a: &Pos, b: &Pos, len: usize, at: &Pos) {
-    let new_len = s.doc.para_at(at).map_or(0, |p| p.len());
+fn keep_place(doc: &wordcraft_doc::Document, sel: &mut Selection, a: &Pos, b: &Pos, len: usize, at: &Pos, tail: &Path) {
+    let new_len = doc.para(b.story, tail).map_or(0, |p| p.len());
     let container = b.path.parent();
-    for end in [&mut s.sel.anchor, &mut s.sel.focus] {
+    for end in [&mut sel.anchor, &mut sel.focus] {
         if end.story != a.story || *end <= *a {
             continue;
         }
         if *end < *b {
             *end = at.clone();
         } else if end.path == b.path {
-            *end = Pos { off: (end.off + new_len).saturating_sub(len), ..at.clone() };
+            end.path = tail.clone();
+            end.off = (end.off + new_len).saturating_sub(len);
         } else if end.path.0.starts_with(container)
             && let Some(block) = end.path.0.get_mut(container.len())
         {
             // In a later block: the new text can have more or fewer paragraphs than the old.
-            *block = (*block as usize + at.path.last()).saturating_sub(b.path.last()) as u32;
+            *block = (*block as usize + tail.last()).saturating_sub(b.path.last()) as u32;
         }
     }
 }

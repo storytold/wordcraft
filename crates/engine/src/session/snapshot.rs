@@ -55,7 +55,7 @@ impl Session {
     /// A snapshot to put back with [`Session::restore`], for a caller that runs a command and
     /// may want to take it back without a trace (cheap: the document's blocks are shared).
     ///
-    /// Covered: `doc`, `sel`, `pending` with `pending_at`, the undo stack (its length, and its oldest steps when it is near
+    /// Covered: `doc`, `sel` and `hf_return`, `pending` with `pending_at`, the undo stack (its length, and its oldest steps when it is near
     /// the limit), `redo`, the open typing group, the pending `join_next_undo`,
     /// `join_next_equation_edit` and body replacement promises, whether the typing group has a
     /// step of its own, and `dirty`. `rev`,
@@ -110,7 +110,7 @@ impl Session {
             status: _,
             // Headers just created to edit: closing checks they still exist and are empty.
             new_header_parts: _,
-            hf_return: _,
+            hf_return,
             hf_section: _,
             // Which navigated style change Accept/Reject acts on: it checks the selection itself.
             review_target: _,
@@ -203,6 +203,7 @@ impl Session {
         EditSnapshot {
             doc: doc.clone(),
             sel: sel.clone(),
+            hf_return: hf_return.clone(),
             pending: pending.clone(),
             pending_at: pending_at.clone(),
             history_len: history.len(),
@@ -228,6 +229,7 @@ impl Session {
         let EditSnapshot {
             doc,
             sel,
+            hf_return,
             pending,
             pending_at,
             history_len,
@@ -253,6 +255,7 @@ impl Session {
         self.autocap = None;
         self.doc = doc;
         self.sel = sel;
+        self.hf_return = hf_return;
         self.pending = pending;
         self.pending_at = pending_at;
         self.also_selected.clear();
