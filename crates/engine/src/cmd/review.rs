@@ -11,6 +11,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 mod changes;
 mod comments;
+pub(super) mod joins;
 mod proofing;
 pub use proofing::thesaurus_word;
 
