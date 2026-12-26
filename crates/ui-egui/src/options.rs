@@ -701,6 +701,9 @@ impl PreferencesModel for OptionsModel<'_> {
             ("proofing.markGrammar", Bool(v)) => self.options(json!({"markGrammar": v})),
             ("save.autosave", Bool(v)) => {
                 if self.app.autosave_block() != Some(crate::AutoSaveBlock::Browser) {
+                    if !v {
+                        self.app.autosave_off_revision = self.app.autosave_off_revision.wrapping_add(1);
+                    }
                     self.app.autosave = v;
                     self.app.session.autosave = v;
                     // The Options row clears a document opt-out so ticking it re-enables saved

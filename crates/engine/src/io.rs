@@ -2,6 +2,8 @@
 
 use wordcraft_doc::Document;
 
+#[cfg(target_os = "linux")]
+pub mod confirmed_output;
 #[cfg(not(target_arch = "wasm32"))]
 mod safe_save;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -131,6 +133,38 @@ pub fn is_empty_file(path: &std::path::Path) -> bool {
 #[cfg(target_arch = "wasm32")]
 pub fn is_empty_file(_path: &std::path::Path) -> bool {
     false
+}
+
+/// Check the export destination under the same access rules as the eventual write.
+pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::Path) -> Result<bool, String> {
+    crate::file_access::check_write(&output.to_string_lossy())?;
+    if source == output {
+        return Ok(true);
+    }
+    // A document saved by automation may live in a write-only output root.
+    let path = source.to_string_lossy();
+    if !crate::file_access::source_identity_available(&path)? {
+        return Ok(false);
+    }
+    // Canonical names alone miss independent hard links on Windows.
+    #[cfg(any(unix, windows))]
+    {
+        let identity = |path: &std::path::Path| match crate::file_access::file_identity(path) {
+            Ok(id) => Ok(Some(id)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+        if let (Some(a), Some(b)) = (identity(source)?, identity(output)?) {
+            return Ok(a == b);
+        }
+    }
+    // Both paths were authorized above. canonical() would require read authority again.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(std::fs::canonicalize(source).is_ok_and(|resolved| std::fs::canonicalize(output).ok().as_ref() == Some(&resolved)))
+    }
+    #[cfg(target_arch = "wasm32")]
+    Ok(false)
 }
 
 /// The canonical form of `path` (symbolic links and `.`/`..` resolved), for telling whether two

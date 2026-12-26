@@ -465,7 +465,7 @@ fn a_failed_autosave_switch_save_as_says_so_and_leaves_autosave_off() {
     typed(&mut a);
     assert!(matches!(a.autosave_block(), Some(crate::AutoSaveBlock::Unsaved)), "a new document blocks AutoSave until saved");
     assert!(!a.autosaves(), "blocked: AutoSave isn't covering the document yet");
-    a.save_as(AfterSave::AutoSave);
+    a.save_as(AfterSave::AutoSave(a.autosave_off_revision));
     answer(&files, Some(&bogus.to_string_lossy()));
     let r = a.poll_file_dialog().unwrap().unwrap();
     assert_eq!(r["saved"], false, "the write failed");
@@ -1694,4 +1694,254 @@ fn in_the_browser_an_embedded_download_never_holds_up_closing_the_document() {
     a.settle_saves();
     assert!(a.closing.is_none(), "the Close ran once the document's save finished");
     assert!(!a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Unsaved words."));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn save_as_format_loss_requires_current_consent_and_destination() {
+    for action in ["cancel", "replace", "edit", "password", "continue"] {
+        let dir = scratch(&format!("save-as-loss-{action}"));
+        let path = dir.join("converted.odt");
+        std::fs::write(&path, b"Existing destination").unwrap();
+        let (mut app, files) = async_app();
+        typed(&mut app);
+        app.save_as_dialog();
+        answer(&files, path.to_str());
+        assert_eq!(app.poll_file_dialog().unwrap().unwrap()["pending"], "saveFormatLoss");
+        assert_eq!(std::fs::read(&path).unwrap(), b"Existing destination");
+        let id = app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("saveFormatLoss")).unwrap().id;
+        let context = egui::Context::default();
+        if action == "cancel" {
+            app.dialog_host.cancel_by_id(&context, id);
+        } else {
+            if action == "replace" {
+                std::fs::write(&path, b"Changed destination").unwrap();
+            } else if action == "edit" {
+                app.run("text.insert", json!({"text": " After consent was requested"})).unwrap();
+            } else if action == "password" {
+                app.session.run("file.encrypt", &json!({"password": "fixture-password"})).unwrap();
+                app.session.run("file.encrypt", &json!({"password": null})).unwrap();
+            }
+            app.dialog_host.confirm_by_id(&context, id);
+        }
+        crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        if action == "continue" {
+            assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
+            assert!(saved_text(&path).contains(UNSAVED));
+            assert!(!app.session.dirty);
+        } else {
+            assert!(app.session.path.is_none());
+            assert!(app.session.dirty);
+            let current: &[u8] = if action == "replace" { b"Changed destination" } else { b"Existing destination" };
+            assert_eq!(std::fs::read(&path).unwrap(), current);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn save_as_format_loss_checks_pending_markdown_and_password_consent() {
+    for action in ["markdown", "password-cancel", "password-continue", "password-conflict", "password-copy"] {
+        let dir = scratch(&format!("save-consent-{action}"));
+        let path = dir.join(if action == "password-copy" { "copy.txt" } else { "converted.rtf" });
+        let (mut app, files) = async_app();
+        typed(&mut app);
+        if action == "markdown" {
+            app.session.path = Some(dir.join("source.md"));
+            app.session.run("view.markdownSource", &json!({})).unwrap();
+        } else {
+            app.session.run("file.encrypt", &json!({"password": "fixture-password"})).unwrap();
+            assert!(app.session.run("file.save", &json!({"path": path})).is_err());
+            assert!(!path.exists());
+        }
+        app.save_as_dialog();
+        answer(&files, path.to_str());
+        assert_eq!(app.poll_file_dialog().unwrap().unwrap()["pending"], "saveFormatLoss");
+        let id = app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("saveFormatLoss")).unwrap().id;
+        let context = egui::Context::default();
+        if action == "markdown" {
+            let rev = app.session.rev();
+            // The source pane binds directly to this buffer, outside command dispatch.
+            app.session.md_source.as_mut().unwrap().text = "Pending Markdown".into();
+            app.session.dirty = true;
+            assert_eq!(app.session.rev(), rev);
+        }
+        if action == "password-conflict" {
+            std::fs::write(&path, b"competing save").unwrap();
+        }
+        if action == "password-cancel" {
+            app.dialog_host.cancel_by_id(&context, id);
+        } else {
+            app.dialog_host.confirm_by_id(&context, id);
+        }
+        crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        assert!(app.session.confirmed_output.is_none());
+        assert_eq!(app.session.dirty, action != "password-continue");
+        assert_eq!(app.session.password.is_some(), !matches!(action, "markdown" | "password-continue"));
+        match action {
+            "password-continue" => {
+                assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
+                assert!(saved_text(&path).contains(UNSAVED));
+            }
+            "password-copy" => assert!(std::fs::read_to_string(&path).unwrap().contains(UNSAVED)),
+            "password-conflict" => assert_eq!(std::fs::read(&path).unwrap(), b"competing save"),
+            _ => assert!(!path.exists()),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn format_prompt_only_controls_its_own_close() {
+    for action in ["standalone", "replaced", "own"] {
+        let dir = scratch(&format!("format-close-{action}"));
+        let path = dir.join("converted.odt");
+        let (mut app, _) = async_app();
+        typed(&mut app);
+        if action != "standalone" {
+            app.run("file.close", json!({})).unwrap();
+        }
+        let after = if action == "standalone" { AfterSave::Nothing } else { AfterSave::Closing };
+        let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+        let id = crate::dialogs::prompts::open_save_format_loss(&mut app, after, output, false);
+        if action != "own" {
+            app.closing = None;
+            app.run("file.close", json!({})).unwrap();
+        }
+        assert!(app.closing.is_some());
+        let context = egui::Context::default();
+        if action == "replaced" {
+            app.dialog_host.confirm_by_id(&context, id);
+        } else {
+            app.dialog_host.cancel_by_id(&context, id);
+        }
+        crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        assert_eq!(app.closing.is_none(), action == "own");
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replacement_format_prompt_ignores_the_previous_openings_cancel() {
+    let dir = scratch("format-reopened");
+    let path = dir.join("converted.odt");
+    let (mut app, _) = async_app();
+    typed(&mut app);
+    app.run("file.close", json!({})).unwrap();
+    let open = |app: &mut crate::WordApp| {
+        let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+        crate::dialogs::prompts::open_save_format_loss(app, AfterSave::Closing, output, false)
+    };
+    let id = open(&mut app);
+    let first = app.dialog_host.open_serial(id).unwrap();
+    assert_eq!(open(&mut app), id);
+    assert_ne!(app.dialog_host.open_serial(id), Some(first));
+    let context = egui::Context::default();
+    crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+    assert!(app.closing.is_some());
+    app.dialog_host.cancel_by_id(&context, id);
+    crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+    assert!(app.closing.is_none());
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_format_prompt_replacing_close_keeps_its_own_answer() {
+    let dir = scratch("format-standalone-replacement");
+    let path = dir.join("converted.odt");
+    let (mut app, _) = async_app();
+    typed(&mut app);
+    app.run("file.close", json!({})).unwrap();
+    let output = || wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+    let id = crate::dialogs::prompts::open_save_format_loss(&mut app, AfterSave::Closing, output(), false);
+    assert_eq!(crate::dialogs::prompts::open_save_format_loss(&mut app, AfterSave::Nothing, output(), false), id);
+    let context = egui::Context::default();
+    let settle = crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+    assert!(app.closing.is_none());
+    assert!(matches!(settle, crate::dialogs::host::Settle::Keep));
+    app.dialog_host.confirm_by_id(&context, id);
+    crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+    assert!(path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_autosave_off_while_picker_is_open_wins() {
+    for name in ["direct.docx", "converted.odt"] {
+        let dir = scratch(name);
+        let path = dir.join(name);
+        let (mut app, files) = async_app();
+        typed(&mut app);
+        app.save_as(AfterSave::AutoSave(app.autosave_off_revision));
+        app.run("file.autosave", json!({"value": false})).unwrap();
+        answer(&files, path.to_str());
+        let result = app.poll_file_dialog().unwrap().unwrap();
+        if name.ends_with(".odt") {
+            assert_eq!(result["pending"], "saveFormatLoss");
+            let id = app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("saveFormatLoss")).unwrap().id;
+            let context = egui::Context::default();
+            app.dialog_host.confirm_by_id(&context, id);
+            crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        }
+        assert!(path.exists());
+        assert!(!app.autosave && !app.session.autosave);
+        assert_eq!(app.autosave_choice, Some(false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_autosave_off_while_format_warning_is_open_wins() {
+    let dir = scratch("format-autosave-off");
+    let path = dir.join("converted.odt");
+    let (mut app, _) = async_app();
+    typed(&mut app);
+    let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+    let after = AfterSave::AutoSave(app.autosave_off_revision);
+    let id = crate::dialogs::prompts::open_save_format_loss(&mut app, after, output, false);
+    app.run("file.autosave", json!({"value": false})).unwrap();
+    let context = egui::Context::default();
+    app.dialog_host.confirm_by_id(&context, id);
+    crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+    assert!(path.exists());
+    assert!(!app.autosave && !app.session.autosave);
+    assert_eq!(app.autosave_choice, Some(false));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_format_prompt_cannot_consume_another_windows_close_marker() {
+    for confirm in [true, false] {
+        let dir = scratch(&format!("format-owner-{confirm}"));
+        let path = dir.join("converted.odt");
+        let (mut app, _) = async_app();
+        typed(&mut app);
+        let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+        let id = crate::dialogs::prompts::open_save_format_loss(&mut app, AfterSave::Nothing, output, false);
+        app.run("file.close", json!({})).unwrap();
+        // Reproduce a parked window's host assigning the same local ID.
+        let close = app.closing.as_mut().unwrap();
+        close.window = close.window.wrapping_add(1);
+        let marker = (id, app.dialog_host.open_serial(id).unwrap());
+        close.format_prompt = Some(marker);
+        let context = egui::Context::default();
+        if confirm {
+            app.dialog_host.confirm_by_id(&context, id);
+        } else {
+            app.dialog_host.cancel_by_id(&context, id);
+        }
+        crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        assert_eq!(app.closing.as_ref().and_then(|c| c.format_prompt), Some(marker));
+        assert_eq!(path.exists(), confirm);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

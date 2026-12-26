@@ -196,6 +196,7 @@ impl WordApp {
             quit_requested: _,
             quit_recheck: _,
             autosave: _,
+            autosave_off_revision: _, // Explicit Off applies across all windows.
             zotero: _,
             ctx: _,
             read_aloud_error: _,

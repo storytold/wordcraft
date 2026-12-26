@@ -18774,6 +18774,66 @@ fn nested_group_text_box_survives_mutating_session_commands() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct ExportTestDir(std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ExportTestDir {
+    fn new(label: &str) -> Self {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("wordcraft-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ExportTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn inline_document_name_becomes_protected_only_after_an_adopting_save() {
+    let temp = ExportTestDir::new("inline");
+    let path = temp.0.join("draft.txt");
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "file.open", json!({"path": path, "data": "aGk="}));
+    run(&mut s, "text.insert", json!({"text": "edited"}));
+    run(&mut s, "file.saveAs", json!({"path": path, "copy": true}));
+    assert!(std::fs::read_to_string(&path).unwrap().contains("edited"));
+    assert!(s.dirty && s.disk_stamp.is_none());
+    run(&mut s, "file.save", json!({"path": path}));
+    assert!(s.disk_stamp.is_some());
+    assert!(s.run("file.saveAs", &json!({"path": path, "copy": true})).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_copy_cannot_replace_the_working_document_or_an_alias() {
+    let temp = ExportTestDir::new("export-source");
+    let dir = &temp.0;
+    let original = dir.join("draft.docx");
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "text.insert", json!({"text": "original"}));
+    run(&mut s, "file.save", json!({"path": original}));
+    let saved = std::fs::read(&original).unwrap();
+    run(&mut s, "text.insert", json!({"text": " revised"}));
+
+    let pdf = dir.join("alias.pdf");
+    let png = dir.join("alias.png");
+    std::fs::hard_link(&original, &pdf).unwrap();
+    std::os::unix::fs::symlink(&original, &png).unwrap();
+    for (command, path) in [("file.saveAs", &original), ("file.exportPdf", &pdf), ("file.exportPng", &png)] {
+        let error = s.run(command, &json!({"path": path, "copy": true})).unwrap_err();
+        assert!(error.to_string().contains("working document"), "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+    }
+    assert!(s.dirty);
+}
+
 #[test]
 fn copy_refuses_to_fill_clipboard_by_halves_when_export_fails() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("first second"));
@@ -18975,10 +19035,17 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     assert_ne!(std::fs::read(&path).unwrap(), theirs);
     s.run("text.insert", &json!({"text": "on "})).unwrap();
     s.run("file.save", &json!({"ifUnchanged": true})).expect("saved here last");
-    // A copy written over the file is the file now: AutoSave goes on from it.
-    s.run("file.save", &json!({"path": p, "copy": true})).unwrap();
+    // Export copies cannot replace the working document: the refusal keeps its bytes
+    // and stamp, so AutoSave still works against the file that was last saved here.
+    let before_copy = std::fs::read(&path).unwrap();
+    let stamp_before_copy = s.disk_stamp;
     s.run("text.insert", &json!({"text": "copied "})).unwrap();
-    s.run("file.save", &json!({"ifUnchanged": true})).expect("the copy is the file now");
+    let err = s.run("file.save", &json!({"path": p, "copy": true})).unwrap_err().to_string();
+    assert!(err.contains("working document"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before_copy);
+    assert_eq!(s.disk_stamp, stamp_before_copy);
+    assert!(s.dirty);
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the refused copy left the file as we saved it");
     // Without a record of how the file looked, no conditional write; the user's own save writes.
     s.disk_stamp = None;
     s.run("text.insert", &json!({"text": "unknown "})).unwrap();

@@ -148,6 +148,7 @@ impl WordApp {
             read_aloud_error: None,
             autosave_path: None,
             autosave_choice: None,
+            autosave_off_revision: 0,
             read_from: None,
             saves_in_flight: Vec::new(),
             file_panel_queue: None,

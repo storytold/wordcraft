@@ -210,6 +210,114 @@ fn settle_discard(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Sett
     Settle::Done
 }
 
+#[cfg(target_os = "linux")]
+struct SaveFormatLoss {
+    after: crate::file_dialogs::AfterSave,
+    document: u64,
+    revision: u64,
+    password: Option<wordcraft_engine::Password>,
+    password_revision: u64,
+    markdown: Option<String>,
+    loses_password: bool,
+    roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
+    output: wordcraft_engine::io::confirmed_output::CapturedOutput,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_save_format_loss(
+    app: &mut WordApp,
+    after: crate::file_dialogs::AfterSave,
+    output: wordcraft_engine::io::confirmed_output::CapturedOutput,
+    loses_password: bool,
+) -> DialogId {
+    let mut prompt = StandardPrompt::custom(tl!("Some formatting or document features may be lost in this format."))
+        .title(tl!("Confirm save format"))
+        .button(PromptChoice::Proceed, tl!("Continue"))
+        .button(PromptChoice::Cancel, tl!("Cancel"));
+    if loses_password {
+        prompt = prompt.paragraph(tl!("The saved file will not be password protected."));
+    }
+    let closing = matches!(after, crate::file_dialogs::AfterSave::Closing);
+    let prompt = prompt.tag(SaveFormatLoss {
+        after,
+        document: app.session.document_id(),
+        revision: app.session.rev(),
+        password: app.session.password.clone(),
+        password_revision: app.session.password_rev(),
+        markdown: app.session.md_source.as_ref().map(|src| src.text.clone()),
+        loses_password,
+        roots: wordcraft_engine::file_access::current(),
+        output,
+    });
+    let id = open_with(app, None, Keyed::new("saveFormatLoss", prompt), DialogHooks { prepare: None, settle: settle_save_format_loss });
+    if let Some(close) = &mut app.closing
+        && close.window == app.windows.shown()
+    {
+        if closing {
+            close.format_prompt = app.dialog_host.open_serial(id).map(|serial| (id, serial));
+        } else if let Some((previous, serial)) = close.format_prompt
+            && previous == id
+        {
+            // The standalone prompt owns the new hook. Consume the old
+            // opening's cancellation now so it cannot settle the replacement.
+            let _ = app.dialog_host.take_by_open_serial::<Keyed<StandardPrompt>>(serial);
+            let _ = app.continue_after_save(None, false);
+        }
+    }
+    id
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    // A replacement reuses its window-local ID and queues a cancellation
+    // for the old opening. Only settle the opening that owns this close.
+    let opening = app
+        .closing
+        .as_ref()
+        .filter(|close| close.window == app.windows.shown())
+        .and_then(|close| close.format_prompt)
+        .filter(|(prompt, _)| *prompt == id);
+    let result = match opening {
+        Some((_, serial)) => app.dialog_host.take_by_open_serial::<Keyed<StandardPrompt>>(serial),
+        None => app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id),
+    };
+    let Some(result) = result else {
+        return Settle::Keep;
+    };
+    let owns_close = opening.is_some();
+    if let DialogResult::Ok(mut answer) = result
+        && let Some(pending) = answer.take_tag::<SaveFormatLoss>()
+    {
+        if matches!(pending.after, crate::file_dialogs::AfterSave::Closing) {
+            if !owns_close {
+                return Settle::Done;
+            }
+            if let Some(close) = &mut app.closing {
+                close.format_prompt = None;
+            }
+        }
+        let write = matches!(answer.choice, PromptChoice::Proceed)
+            && pending.document == app.session.document_id()
+            && pending.revision == app.session.rev()
+            && pending.password == app.session.password
+            && pending.password_revision == app.session.password_rev()
+            && pending.markdown.as_deref() == app.session.md_source.as_ref().map(|src| src.text.as_str());
+        let result = if write {
+            let path = pending.output.path().to_string_lossy().into_owned();
+            app.session.confirmed_output = Some(if pending.loses_password { pending.output.confirm_password_loss() } else { pending.output });
+            let result = wordcraft_engine::file_access::confine(pending.roots.as_ref(), || app.run("file.save", json!({"path": path})));
+            app.session.confirmed_output = None;
+            Some(result)
+        } else {
+            None
+        };
+        let _ = app.finish_save_as(pending.after, result);
+    } else if owns_close {
+        let _ = app.continue_after_save(None, false);
+    }
+    Settle::Done
+}
+
 /// Asks whether to delete the `count` previous versions that saves keep beside their documents.
 pub(crate) fn open_reclaim_backups(app: &mut WordApp, count: u64) -> DialogId {
     let prompt = StandardPrompt::custom(tl!("Reclaim temporary save backups?"))

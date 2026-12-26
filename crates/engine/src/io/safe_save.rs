@@ -197,7 +197,7 @@ fn check_writable_destination(windows: bool, permissions: Option<&fs::Permission
     Ok(())
 }
 
-fn preserve_permissions(file: &File, permissions: fs::Permissions) -> io::Result<()> {
+pub(super) fn preserve_permissions(file: &File, permissions: fs::Permissions) -> io::Result<()> {
     // macOS SMB can reject even a no-op chmod when the server lets the user write and
     // rename files but bars ACL changes (#10086). Skip it if the modes already match.
     #[cfg(unix)]
@@ -520,7 +520,7 @@ fn open_private_file_rw(path: &Path, exclusive: bool) -> io::Result<File> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileFingerprint {
+pub(super) struct FileFingerprint {
     len: u64,
     modified: Option<std::time::SystemTime>,
     h1: u64,
@@ -575,6 +575,10 @@ fn read_full_or_eof(file: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 fn fingerprint_open_file(file: &mut File) -> io::Result<FileFingerprint> {
     let meta = file.metadata()?;
     file.seek(io::SeekFrom::Start(0))?;
+    fingerprint_reader(file, &meta)
+}
+
+fn fingerprint_reader(file: &mut impl Read, meta: &fs::Metadata) -> io::Result<FileFingerprint> {
     let mut h1: u64 = 0xcbf29ce484222325;
     let mut h2: u64 = 0x9e3779b97f4a7c15;
     let mut total: u64 = 0;
@@ -593,6 +597,26 @@ fn fingerprint_open_file(file: &mut File) -> io::Result<FileFingerprint> {
         }
     }
     Ok(FileFingerprint { len: total, modified: meta.modified().ok(), h1, h2 })
+}
+
+// Capture the retention marker before the exchange. Never treat a late write
+// through a previously opened descriptor as a disposable, unchanged backup.
+#[cfg(target_os = "linux")]
+pub(super) fn confirmed_backup_marker(file: impl Read, meta: &fs::Metadata) -> io::Result<FileFingerprint> {
+    let fp = fingerprint_reader(&mut file.take(meta.len() + 1), meta)?;
+    if fp.len != meta.len() {
+        return Err(io::Error::other("The confirmed output file changed"));
+    }
+    Ok(fp)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn retain_confirmed_backup(root: Option<&Path>, destination: &Path, file: &Path, sibling: &Path, marker: FileFingerprint) {
+    // Register the same private sibling backup used by the Unix fallback.
+    let Some(dir) = file.parent() else { return };
+    let holder = BackupHolder { dir: dir.to_owned(), file: file.to_owned() };
+    record_move_aside_backup(root, destination, &holder, Some(marker));
+    prune_retained_backup_dirs(destination, Some(sibling), &RealOps);
 }
 
 fn fingerprint_file(path: &Path) -> io::Result<FileFingerprint> {
@@ -1492,6 +1516,11 @@ fn retain_move_aside_backup(
     verified_fp: Option<FileFingerprint>,
     ops: &impl SaveOps,
 ) {
+    record_move_aside_backup(recovery_root, destination, holder, verified_fp);
+    prune_retained_backup_dirs(destination, Some(&holder.dir), ops);
+}
+
+fn record_move_aside_backup(recovery_root: Option<&Path>, destination: &Path, holder: &BackupHolder, verified_fp: Option<FileFingerprint>) {
     let routine_retention = verified_fp.is_some();
     let encoded_fp = verified_fp.map(|fp| fp.encode());
     if let Some(fp_str) = &encoded_fp
@@ -1500,7 +1529,6 @@ fn retain_move_aside_backup(
         let _ = marker.write_all(fp_str.as_bytes());
     }
     register_retained_move_aside_backup(recovery_root, destination, holder.path(), routine_retention, encoded_fp, RETAINED_BACKUP_MAX_AGE);
-    prune_retained_backup_dirs(destination, Some(&holder.dir), ops);
 }
 
 enum WriteNewError {

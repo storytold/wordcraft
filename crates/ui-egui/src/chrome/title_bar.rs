@@ -126,7 +126,7 @@ fn autosave(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
             }
             // AutoSave comes on once Save As has saved (maybe on a later frame, #94).
             Some(b) if b.save_as_helps() => {
-                let _ = app.save_as(crate::file_dialogs::AfterSave::AutoSave);
+                let _ = app.save_as(crate::file_dialogs::AfterSave::AutoSave(app.autosave_off_revision));
             }
             Some(b) => app.status(b.reason()),
         }

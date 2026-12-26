@@ -206,6 +206,28 @@ pub fn check_write(path: &str) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path, Access::Write))
 }
 
+/// An already-open document can live in either root. A dangling link inside
+/// one of them has no file identity left to compare. Never grant access to
+/// the link's target or relax the separate destination check here.
+pub(crate) fn source_identity_available(path: &str) -> Result<bool, String> {
+    let Some(roots) = current() else { return Ok(true) };
+    match roots.check(path, Access::Read).or_else(|_| roots.check(path, Access::Write)) {
+        Ok(()) => Ok(true),
+        Err(denied) => {
+            // A broken directory link prevents resolving even the source's parent.
+            // Stop at the first resolvable entry so a denial cannot be skipped.
+            if let Some(entry) = Path::new(path).ancestors().find_map(|p| resolve_entry(p.to_str()?).ok())
+                && roots.read.iter().chain(&roots.write).any(|root| inside(&entry, &root.resolved))
+                && std::fs::symlink_metadata(&entry).is_ok_and(|m| m.is_symlink())
+                && std::fs::canonicalize(&entry).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(false);
+            }
+            Err(denied)
+        }
+    }
+}
+
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
 /// existing folder's links followed and the rest appended.
 fn resolve(path: &str) -> Result<PathBuf, String> {
@@ -391,6 +413,64 @@ mod tests {
 
     fn s(p: PathBuf) -> String {
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn copy_identity_uses_write_authority_for_a_saved_document() {
+        let (base, roots) = folders("copy-alias");
+        let source = base.join("out/draft.docx");
+        std::fs::create_dir(base.join("out/sub")).unwrap();
+        std::fs::write(&source, "saved").unwrap();
+        let alias = base.join("out/alias.pdf");
+        std::fs::hard_link(&source, &alias).unwrap();
+        confine(Some(&roots), || {
+            assert!(check_read(&s(source.clone())).is_err());
+            assert_eq!(crate::io::copy_aliases_source(&source, &alias), Ok(true));
+            assert_eq!(crate::io::copy_aliases_source(&source, &base.join("out/sub/../draft.docx")), Ok(true));
+            assert!(crate::io::copy_aliases_source(&base.join("outside/secret.docx"), &source).is_err());
+        });
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn losing_a_source_directory_link_target_allows_only_authorized_copies() {
+        let (base, roots) = folders("copy-directory-link");
+        let alias = base.join("in/alias");
+        let real = base.join("in/sub");
+        let source = alias.join("draft.docx");
+        let copy = base.join("out/copy.docx");
+        std::fs::write(real.join("draft.docx"), "saved").unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        confine(Some(&roots), || {
+            assert_eq!(crate::io::copy_aliases_source(&source, &copy), Ok(false));
+            std::fs::rename(&real, base.join("in/moved")).unwrap();
+            assert_eq!(crate::io::copy_aliases_source(&source, &copy), Ok(false));
+            assert!(crate::io::copy_aliases_source(&source, &base.join("outside/new.docx")).is_err());
+            std::os::unix::fs::symlink(base.join("outside"), &real).unwrap();
+            assert!(crate::io::copy_aliases_source(&source, &copy).is_err());
+        });
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn losing_a_source_link_target_does_not_block_unrelated_copies() {
+        let (base, roots) = folders("copy-link");
+        let source = base.join("in/link.docx");
+        let target = base.join("in/a.docx");
+        let copy = base.join("out/copy.docx");
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+        confine(Some(&roots), || {
+            assert_eq!(crate::io::copy_aliases_source(&source, &copy), Ok(false));
+            std::fs::remove_file(&target).unwrap();
+            assert_eq!(crate::io::copy_aliases_source(&source, &copy), Ok(false));
+            assert!(crate::io::copy_aliases_source(&source, &source).is_err());
+            assert!(crate::io::copy_aliases_source(&source, &base.join("outside/new.docx")).is_err());
+            std::os::unix::fs::symlink(base.join("outside/secret.docx"), &target).unwrap();
+            assert!(crate::io::copy_aliases_source(&source, &copy).is_err());
+        });
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
