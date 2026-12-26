@@ -51,11 +51,7 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     let focus = app.nav_search_focus;
     let picked = focus.then(|| app.session.selected_text()).filter(|t| !t.is_empty() && !t.contains(['\n', '\r']) && t.chars().count() <= 255);
     let shown = picked.clone().unwrap_or_else(|| stored.clone());
-    let mut text_field = TextField::search(tl!("Search document").to_owned(), Bind::given(shown.clone())).id(field);
-    if focus {
-        text_field = text_field.select_on_focus();
-    }
-    let out = text_field.show(ui);
+    let out = TextField::search(tl!("Search document").to_owned(), Bind::given(shown.clone())).id(field).select_all(focus).show(ui);
     if focus && focus::request(ctx, FocusTarget::Id(field)) {
         app.nav_search_focus = false;
     }
@@ -69,11 +65,16 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     if picked.is_some() || q != stored {
         app.ui.nav_tab = "results".into();
+        app.nav_query = q.clone();
         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
         if !q.is_empty() {
+            let before = app.session.sel.clone();
             let _ = app.session.run("edit.find", &json!({"text": q}));
+            crate::mini_toolbar::put_away_if_moved(app, &before);
+            app.nav_results_gen = Some(app.session.find.results_gen);
         } else {
-            app.session.find.results.clear();
+            app.session.find.clear_results();
+            app.nav_results_gen = None;
         }
     }
 }
@@ -86,7 +87,12 @@ fn tabs(app: &mut WordApp, ui: &mut Ui) {
         .shown(shown)
         .show_items(ui, &places(&labels), &mut |key, _| Tab::new(labels.get(*key).map(|label| label.1.clone()).unwrap_or_default()));
 
-    if let Some((key, _)) = out.picked.and_then(|k| TABS.get(k)) {
+    // A click or the keyboard arrives as a selection event; `out.picked` is only the overflow menu's pick.
+    let clicked = out.response.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
+        _ => None,
+    });
+    if let Some((key, _)) = out.picked.or(clicked).and_then(|k| TABS.get(k)) {
         app.ui.nav_tab = (*key).into();
     }
 }
@@ -94,7 +100,7 @@ fn tabs(app: &mut WordApp, ui: &mut Ui) {
 /// The key a selection event picked, if it picked one row.
 fn picked_row(event: &CollectionEvent<usize, RowEvent>) -> Option<usize> {
     match event {
-        CollectionEvent::Selection(SelectionChange::Set(keys)) => keys.first().copied(),
+        CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.first().copied(),
         CollectionEvent::Activate(key) => Some(*key),
         _ => None,
     }
@@ -125,8 +131,13 @@ struct Hit {
     spans: Vec<Span<'static>>,
 }
 
+/// Whether `app.session.find.results` comes from the Navigation pane's current search (#9684, #9698).
+pub(crate) fn results_match(app: &WordApp) -> bool {
+    !app.nav_query.is_empty() && app.nav_query == app.session.find.query && app.nav_results_gen == Some(app.session.find.results_gen)
+}
+
 fn results(app: &mut WordApp, ui: &mut Ui) {
-    let results = app.session.find.results.clone();
+    let results = if results_match(app) { app.session.find_results().to_vec() } else { Vec::new() };
     Text::new(format!("{} results", results.len())).show(ui);
     // Each hit with its surrounding text, the hit itself marked.
     let mut hits: Vec<Hit> = Vec::new();
@@ -152,10 +163,17 @@ fn results(app: &mut WordApp, ui: &mut Ui) {
             None => ListRow::new(String::new()),
         },
     );
-    for at in out.events.iter().filter_map(picked_row) {
-        if let Some((a, b)) = results.get(at) {
-            let _ = app.run("select.range", json!({"anchor": a, "focus": b}));
-        }
+    // A click or Space on the selected row reports Picked without changing the list selection.
+    // The document selection may have moved since the last pick. Follow only the last event if
+    // the same gesture also activated the row.
+    let picked = out.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::Picked { key, .. } => Some(*key),
+        _ => picked_row(event),
+    });
+    if let Some((a, b)) = picked.and_then(|at| results.get(at))
+        && app.run("select.range", json!({"anchor": a, "focus": b})).is_ok()
+    {
+        crate::mini_toolbar::put_away(app);
     }
 }
 
@@ -271,8 +289,14 @@ pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
     // Every numbered paragraph advances the list counters, headings or not.
     let mut counters = Counters::default();
     let mut items = Vec::new();
+    // The paragraph before ended a section: the lists that start over there do (#7382).
+    let mut section_ended = false;
     for path in doc.para_paths(StoryRef::Body) {
+        if std::mem::take(&mut section_ended) {
+            counters.section_break(&doc.numbering);
+        }
         let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+        section_ended = p.section.is_some();
         let rp = doc.styles.resolve_para(&p.props);
         let number = p
             .props

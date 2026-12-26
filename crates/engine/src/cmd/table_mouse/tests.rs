@@ -136,6 +136,30 @@ fn a_selected_column_is_edited_cell_by_cell() {
     assert_eq!(s.cell_range().map(|r| r.cols), Some((1, 1)), "undo brings the column selection back");
 }
 
+/// Toggling a format on a selected table column follows the first character in document order (#8589).
+#[test]
+fn toggle_on_a_selected_table_column_follows_first_character() {
+    let toggled = |bold_row: usize| -> Vec<bool> {
+        let mut s = table_session(3, 3);
+        fill(&mut s);
+        let p = cell_pos(&s, bold_row, 1);
+        s.sel = Selection { anchor: p.clone(), focus: Pos { off: 4, ..p } };
+        s.run("format.bold", &json!({"value": true})).unwrap();
+        // Start from the bottom row so the caret is not on row 0.
+        s.sel = Selection::caret(cell_pos(&s, 2, 1));
+        s.run("table.selectColumn", &json!({})).unwrap();
+        s.run("format.bold", &json!({})).unwrap();
+        for r in 0..3 {
+            assert!(!bold(&s, r, 0) && !bold(&s, r, 2), "row {r}'s other cells stay plain");
+        }
+        (0..3).map(|r| bold(&s, r, 1)).collect()
+    };
+    // First row bold, later rows plain: Bold turns off across the column.
+    assert_eq!(toggled(0), vec![false, false, false]);
+    // First row plain, middle row bold: Bold turns on across the column.
+    assert_eq!(toggled(1), vec![true, true, true]);
+}
+
 /// Numbering a column numbers its cells as one list, like Word.
 #[test]
 fn numbering_a_column_makes_one_list() {
@@ -510,6 +534,84 @@ fn a_nested_tables_column_fits_within_its_cell() {
     assert_eq!((host1.x, host1.w), (host.x, host.w), "the table around it keeps its columns");
 }
 
+/// #8441: a right-to-left table keeps its cells' right margins on their right (#6941), so a
+/// nested table in such a cell fits up to that cell's right margin, not its left one, when the
+/// two differ.
+#[test]
+fn a_nested_tables_column_fits_within_a_right_to_left_cell() {
+    let mut s = rtl_table_session(1, 2);
+    s.sel = Selection::caret(cell_pos(&s, 0, 0));
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    let (inner, _, _) = s.sel.focus.path.cell().unwrap();
+    let outer = table_path(&s);
+    // A left margin of 20 pt and a right one of 2 pt; the nested table itself left to right.
+    s.doc.table_mut(StoryRef::Body, &outer).unwrap().rows[0].cells[0].props.margins = Some([0.0, 20.0, 0.0, 2.0]);
+    s.doc.table_mut(StoryRef::Body, &inner).unwrap().props.bidi_visual = false;
+    s.touch();
+    let rect = |s: &mut Session, table: &Path, cell: usize| {
+        s.layout().pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, table: t, row: 0, cell: c, .. } if t == table && *c == cell => Some(*rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for col in [1, 0] {
+        let r = rect(&mut s, &inner, col);
+        s.run("table.fitColumn", &json!({"page": 0, "x": r.right(), "y": mid_y(r)})).unwrap();
+    }
+    s.run("text.insert", &json!({"text": "word ".repeat(40)})).unwrap();
+    let host = rect(&mut s, &outer, 0);
+    let (a, b) = (rect(&mut s, &inner, 0), rect(&mut s, &inner, 1));
+    assert!(b.right() < host.right() - 40.0, "{b:?} in {host:?}");
+    s.run("table.fitColumn", &json!({"page": 0, "x": a.right(), "y": mid_y(a)})).unwrap();
+    let b1 = rect(&mut s, &inner, 1);
+    let text_right = host.right() - 2.0;
+    assert!((b1.right() - text_right).abs() < 0.5, "the table fills its cell's text up to its right margin: {b1:?}, {text_right}");
+    let host1 = rect(&mut s, &outer, 0);
+    assert_eq!((host1.x, host1.w), (host.x, host.w), "the table around it keeps its columns");
+}
+
+/// A right-to-left table's resize handle sits past its bottom-left corner, by the insert button
+/// below its last row: the button keeps its height there, and the handle the rest of its square.
+#[test]
+fn a_right_to_left_tables_handle_leaves_the_last_rows_insert_button() {
+    let mut s = rtl_table_session(2, 3);
+    let g = table_resize::tables_on(&s.layout(), &s.doc, 0)[0].clone();
+    let (x, y) = (g.left() - BUTTON_OUT, g.bottom());
+    assert_eq!(spot_at(&mut s, x, y), Some(Spot::InsertRow(2)));
+    s.run("table.insertAt", &json!({"page": 0, "x": x, "y": y})).unwrap();
+    assert_eq!(first_table(&s).rows.len(), 3, "a row is added");
+    let g = table_resize::tables_on(&s.layout(), &s.doc, 0)[0].clone();
+    let h = g.handle();
+    let hit = table_resize::resize_target(&s.layout(), &s.doc, 0, h.x + h.w / 2.0, h.bottom() - 1.0, REACH);
+    assert_eq!(hit.map(|t| t.edge), Some(Edge::Corner), "the handle still resizes");
+}
+
+/// A right-to-left table floating at an offset keeps its right edge, where it starts, when a
+/// column fits to its text, though the offset places its left edge: the columns after it move
+/// along, as with a border drag.
+#[test]
+fn fitting_a_floating_right_to_left_tables_column_keeps_its_right_edge() {
+    let mut s = rtl_table_session(1, 3);
+    let tp = table_path(&s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().props.float = Some(wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Paragraph,
+        x: 20.0,
+        ..Default::default()
+    });
+    s.touch();
+    let (a, c) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 0, 2));
+    s.run("table.fitColumn", &json!({"page": 0, "x": a.x, "y": mid_y(a)})).unwrap();
+    let (a1, c1) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 0, 2));
+    assert!(a1.w < a.w - 30.0, "the empty column narrows: {a:?} → {a1:?}");
+    assert!((a1.right() - a.right()).abs() < 0.5, "its right edge stays: {a:?} → {a1:?}");
+    assert!((c1.x - (c.x + a.w - a1.w)).abs() < 0.5 && (c1.w - c.w).abs() < 0.5, "the columns after it move along: {c:?} → {c1:?}");
+}
+
 /// Pasting formatting onto a selected column leaves its text (it used to clear it).
 #[test]
 fn the_format_painter_keeps_a_selected_columns_text() {
@@ -642,6 +744,44 @@ fn a_selection_into_a_table_shades_its_rows_whole_cells() {
     // Both ends in the table (here a whole row of it): its text.
     let (start, end) = table::row_ends(&s.doc, StoryRef::Body, &table_path(&s), 2).unwrap();
     assert_eq!(selection_rects(&l, &s.doc, &start, &end, 0), l.selection_rects(&s.doc, &start, &end, 0));
+}
+
+/// #11797: a selection in one cell can still take whole rows of a nested table.
+#[test]
+fn a_selection_between_paragraphs_in_a_cell_shades_the_nested_table() {
+    let mut s = table_session(1, 1);
+    let start = cell_pos(&s, 0, 0);
+    let mut nested = Table::new(1, 2, 200.0);
+    nested.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("inside", Default::default()))];
+    let table = table_path(&s);
+    s.doc.table_mut(StoryRef::Body, &table).unwrap().rows[0].cells[0].blocks = vec![
+        wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("before", Default::default())),
+        std::sync::Arc::new(wordcraft_doc::Block::Table(nested)),
+        wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("after", Default::default())),
+    ];
+    let end = Pos::new(StoryRef::Body, start.path.with_last(2), 3);
+    let layout = s.layout();
+    let inner = start.path.with_last(1);
+    let shaded = selection_rects(&layout, &s.doc, &start, &end, 0);
+    // Both tables have a cell at row 0, column 0. Match the table path as well.
+    let cells = |path: &Path| {
+        layout.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Placed::Cell { table, rect, .. } if table == path => Some(*rect),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let inside = cells(&inner);
+    let outside = cells(&table);
+    assert_eq!(inside.len(), 2);
+    assert_eq!(outside.len(), 1);
+    assert!(inside.iter().all(|rect| shaded.contains(&(0, *rect))), "both inner cells, including the empty one");
+    assert!(!shaded.contains(&(0, outside[0])), "the outer cell is only partly selected");
+    let local = Pos { off: 4, ..start.clone() };
+    assert_eq!(selection_rects(&layout, &s.doc, &start, &local, 0), layout.selection_rects(&s.doc, &start, &local, 0));
 }
 
 /// Clicks away from the areas, and hostile numbers: an error and no change, never a panic.

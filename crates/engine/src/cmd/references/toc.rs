@@ -79,15 +79,13 @@ pub fn toc_instr(v: &Value) -> String {
     s
 }
 
-/// A TOC entry: the paragraph it points at, its level (0-based), its text, the leading page
-/// breaks of that paragraph (its page is where the text after them lands), and, for a number
-/// followed by a tab, how far the heading's text starts after where its number starts.
+/// A TOC entry: the paragraph it points at, its level (0-based), its text, and the leading page
+/// breaks of that paragraph (its page is where the text after them lands).
 struct TocEntry {
     path: Path,
     level: u8,
     text: String,
     lead: usize,
-    number_gap: Option<f32>,
 }
 
 /// The headings of the body, in document order, as (body block, level 1–9, text, leading page
@@ -117,12 +115,61 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
         .unwrap_or_default();
     let tc = f.has('f').then(|| f.arg('f').unwrap_or("").to_ascii_uppercase());
     let tc_levels = f.arg('l').and_then(level_range).unwrap_or((1, 9));
-    let mut v = Vec::new();
+    let mut v: Vec<TocEntry> = Vec::new();
     // Every numbered paragraph advances the list counters, so an entry carries the number its
     // heading shows (`1.1`), followed by the level's separator, as Word writes it.
     let mut counters = Counters::default();
+    // The paragraph before ended a section: the lists that start over there do (#7382).
+    let mut section_ended = false;
+    // Entries are taken as the body reads with its tracked changes accepted (#4535). Accepting a
+    // deleted paragraph mark removes a paragraph left with nothing at all, so the next one keeps
+    // its own properties; anything else left (text, a picture, a bookmark) takes the next paragraph
+    // in, and the result keeps its properties. Before a table nothing can join.
+    // The entry the paragraphs being joined add their text to: its index in `v`, number and text.
+    let mut joined: Option<(usize, Option<String>, String)> = None;
+    let mut joining = false;
     for path in s.doc.para_paths(StoryRef::Body) {
+        if std::mem::take(&mut section_ended) {
+            counters.section_break(&s.doc.numbering);
+        }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        // The TOC's own paragraphs are replaced on update, so they take nothing in.
+        let toc_own = p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC")) || toc_field(p).is_some();
+        let joins = p.mark.del.is_some() && !toc_own && crate::cmd::has_next_para(s, StoryRef::Body, &path);
+        // The section of the last paragraph joined is the one the result keeps.
+        section_ended = p.section.is_some() && !joins;
+        if std::mem::replace(&mut joining, joins) {
+            // Joined into the paragraph before: no number, style or entry of its own.
+            if let Some((_, _, text)) = joined.as_mut() {
+                text.push_str(&p.final_text());
+            }
+            if !joins && let Some((at, number, text)) = joined.take() {
+                match entry_text(number, &text) {
+                    Some(text) => {
+                        if let Some(e) = v.get_mut(at) {
+                            e.text = text;
+                        }
+                    }
+                    None if at < v.len() => {
+                        v.remove(at);
+                    }
+                    None => {}
+                }
+            }
+            tc_entries(p, &path, tc.as_deref(), tc_levels, &mut v);
+            continue;
+        }
+        // The last paragraph of its container, with no section break, in a container that keeps
+        // another paragraph: accepting its deleted mark removes it whole (`remove_trailing_para`).
+        let trailing = p.mark.del.is_some()
+            && p.section.is_none()
+            && s.doc.block(StoryRef::Body, &path.with_last(path.last().saturating_add(1))).is_none()
+            && s.doc.container(StoryRef::Body, &path).is_some_and(|c| c.iter().filter(|b| b.as_para().is_some()).count() > 1);
+        if (joins || trailing) && p.runs.iter().all(|r| r.props.del.is_some()) && !is_left_alone_in_its_container(s, &path) {
+            // Removed whole once accepted: it takes no number, so the headings after it keep theirs.
+            joining = false;
+            continue;
+        }
         let number = p
             .props
             .numbering
@@ -131,13 +178,9 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             .and_then(|n| counters.next_label(&s.doc.numbering, n.num, n.level))
             .filter(|(label, def)| !label.is_empty() && !matches!(def.format, NumFormat::Bullet | NumFormat::None))
             .map(|(label, def)| match def.suffix {
-                LevelSuffix::Tab => {
-                    let start = def.indent - def.hanging;
-                    let gap = def.tab.filter(|t| *t > start).unwrap_or(def.indent) - start;
-                    (format!("{label}\t"), Some(gap).filter(|g| g.is_finite() && *g > 0.0))
-                }
-                LevelSuffix::Space => (format!("{label} "), None),
-                LevelSuffix::Nothing => (label, None),
+                LevelSuffix::Tab => format!("{label}\t"),
+                LevelSuffix::Space => format!("{label} "),
+                LevelSuffix::Nothing => label,
             });
         let style = p.props.style.as_deref().unwrap_or("Normal");
         if style.starts_with("TOC") {
@@ -160,30 +203,71 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             (a..=b).contains(&l).then_some(l)
         });
         if let Some(l) = by_style.or(by_outline).or(if hidden { None } else { by_heading }) {
-            let t = p.plain_text().replace(['\u{000C}', '\n', '\t'], " ").trim().to_string();
-            if !t.is_empty() {
-                let text = number.as_ref().map_or_else(|| t.clone(), |(n, _)| format!("{n}{t}"));
-                let number_gap = number.as_ref().and_then(|(_, g)| *g);
-                v.push(TocEntry { path: path.clone(), level: l - 1, text, lead, number_gap });
+            // The heading without its tracked-deleted text (#4535).
+            if joins {
+                // Its text is known once the paragraphs it takes in are; it keeps this place.
+                joined = Some((v.len(), number, p.final_text()));
+                v.push(TocEntry { path: path.clone(), level: l - 1, text: String::new(), lead });
+            } else if let Some(text) = entry_text(number, &p.final_text()) {
+                v.push(TocEntry { path: path.clone(), level: l - 1, text, lead });
             }
         }
-        if let Some(id) = &tc {
-            for off in p.object_offsets() {
-                let Some(InlineObject::Field { instr, .. }) = p.object_at(off) else { continue };
-                let c = FieldCode::parse(instr);
-                if c.name != "TC" {
-                    continue;
-                }
-                let kind = c.arg('f').unwrap_or("C").to_ascii_uppercase();
-                let l = c.arg('l').and_then(|l| l.trim().parse::<u8>().ok()).unwrap_or(1).clamp(1, 9);
-                let text = c.args.first().map(|t| t.trim().to_string()).unwrap_or_default();
-                if (id.is_empty() || *id == kind) && (tc_levels.0..=tc_levels.1).contains(&l) && !text.is_empty() {
-                    v.push(TocEntry { path: path.clone(), level: l - 1, text, lead: off, number_gap: None });
-                }
-            }
-        }
+        tc_entries(p, &path, tc.as_deref(), tc_levels, &mut v);
     }
     v
+}
+
+/// Whether the paragraph at `path`, whose text and mark are tracked-deleted, is the one paragraph
+/// Accept All leaves in its container: it is the first paragraph there, and every block after it
+/// is a paragraph deleted as a whole too, the last without a section break. Accept All goes from
+/// the end, removing each of those but never the container's last paragraph, so the first one
+/// stays, emptied, and keeps its number.
+fn is_left_alone_in_its_container(s: &Session, path: &Path) -> bool {
+    let Some(container) = s.doc.container(StoryRef::Body, path) else { return false };
+    let at = path.last();
+    if container.iter().take(at).any(|b| b.as_para().is_some()) {
+        return false;
+    }
+    let mut after = container.iter().skip(at.saturating_add(1)).peekable();
+    if after.peek().is_none() {
+        return false;
+    }
+    while let Some(b) = after.next() {
+        let Some(q) = b.as_para() else { return false };
+        if q.mark.del.is_none() || !q.runs.iter().all(|r| r.props.del.is_some()) || (after.peek().is_none() && q.section.is_some()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// An entry's text: the heading's text on one line after its number, or `None` when it has none.
+fn entry_text(number: Option<String>, text: &str) -> Option<String> {
+    let t = text.replace(['\u{000C}', '\n', '\t'], " ").trim().to_string();
+    (!t.is_empty()).then(|| number.map_or_else(|| t.clone(), |n| format!("{n}{t}")))
+}
+
+/// The entries of the TC fields in `p` that the TOC's `\f` (`id`) and `\l` (`levels`) take.
+fn tc_entries(p: &Paragraph, path: &Path, id: Option<&str>, levels: (u8, u8), v: &mut Vec<TocEntry>) {
+    let Some(id) = id else { return };
+    // A TC field in tracked-deleted text is gone once accepted, like the text (#4535).
+    let deleted = p.deleted_ranges();
+    for off in p.object_offsets() {
+        if deleted.iter().any(|r| r.contains(&off)) {
+            continue;
+        }
+        let Some(InlineObject::Field { instr, .. }) = p.object_at(off) else { continue };
+        let c = FieldCode::parse(instr);
+        if c.name != "TC" {
+            continue;
+        }
+        let kind = c.arg('f').unwrap_or("C").to_ascii_uppercase();
+        let l = c.arg('l').and_then(|l| l.trim().parse::<u8>().ok()).unwrap_or(1).clamp(1, 9);
+        let text = c.args.first().map(|t| t.trim().to_string()).unwrap_or_default();
+        if (id.is_empty() || id == kind) && (levels.0..=levels.1).contains(&l) && !text.is_empty() {
+            v.push(TocEntry { path: path.clone(), level: l - 1, text, lead: off });
+        }
+    }
 }
 
 /// The TOC block range in the body: the paragraph holding the TOC field and the TOC entries after
@@ -412,6 +496,7 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
         // its paragraph ending the title's section, and the new entries follow in their columns.
         Some((start, _)) if title_above_break(s, start).is_some() => {
             replace_toc_above_break(s, v, start, &tabs)?;
+            caret_after_toc(s)?;
             return sel_result(s);
         }
         Some((start, end)) => {
@@ -427,6 +512,7 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Failed("a table of contents goes in the main text".into()));
     }
     // Title paragraph carrying the TOC field marker.
+    crate::cmd::para::ensure_builtin_style(s, "TOCHeading");
     let mut head = Paragraph::with_text(&title, CharProps::default()).styled("TOCHeading");
     head.insert_object(
         head.len(),
@@ -438,14 +524,52 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
             s.doc.remove_block(StoryRef::Body, &at.path)?;
         }
         at.path.last()
+    } else if at.off == 0 {
+        at.path.last()
     } else {
         s.doc.split_paragraph(&at)?.path.last()
     };
     s.doc.insert_block(StoryRef::Body, &Path::top(i), Block::Para(head))?;
     let leader = leader(p::str(v, "tabLeader").unwrap_or("dot"));
     regenerate_toc(s, Some(leader), &tabs)?;
-    s.clamp_selection();
+    caret_after_toc(s)?;
     sel_result(s)
+}
+
+/// Like Word, the caret lands in the paragraph right after the table, ready to keep typing — not
+/// inside the table's own title or entries, where typing (or Enter) would corrupt them. When a
+/// table (or nothing) follows, or another generated list's title/field paragraph starts there, a
+/// paragraph is added first, and the entries are rebuilt so their page numbers count it.
+fn caret_after_toc(s: &mut Session) -> Result<(), CmdError> {
+    if let Some((_, end)) = toc_range(s) {
+        let after = end + 1;
+        let next = s.doc.body.get(after);
+        let starts_list = next.and_then(|b| b.as_para()).is_some_and(crate::cmd::citations::starts_generated_list)
+            || crate::cmd::citations::wrapped_list(s, after).is_some();
+        if starts_list || !next.is_some_and(|b| b.as_para().is_some()) {
+            s.doc.insert_block(StoryRef::Body, &Path::top(after), Block::Para(Paragraph::new()))?;
+            // Rebuilt as they now are (their leader and tabs), only the page numbers can change.
+            let tabs = cached_toc_tabs(s);
+            regenerate_toc(s, None, &tabs)?;
+        }
+        if let Some((_, end)) = toc_range(s) {
+            // Past the markers the paragraph starts with (a heading's `_Toc` bookmark, which its
+            // entry links to): Delete there takes the first character, not the bookmark.
+            let off = s.doc.body.get(end + 1).and_then(|b| b.as_para()).map_or(0, |p| {
+                let mut off = 0;
+                for (at, o) in p.objects_with_offsets() {
+                    if at != off || !o.is_marker() {
+                        break;
+                    }
+                    off += OBJ.len_utf8();
+                }
+                off
+            });
+            s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(end + 1), off });
+        }
+    }
+    s.clamp_selection();
+    Ok(())
 }
 
 /// Replaces a TOC whose title sits above the section break its field's paragraph ends
@@ -542,13 +666,12 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
         p.touch();
     }
     let f = FieldCode::parse(&instr);
+    // The page numbers' leader, from the first entry with a right stop: a level without page
+    // numbers (`\n`) ends with its number's left stop instead.
     let leader = leader.unwrap_or_else(|| {
-        s.doc
-            .body
-            .get(start + 1)
-            .filter(|_| end > start)
-            .and_then(|b| b.as_para())
-            .and_then(|p| p.props.tabs.as_ref()?.last().map(|t| t.leader))
+        (start + 1..=end)
+            .filter_map(|i| s.doc.body.get(i)?.as_para())
+            .find_map(|p| p.props.tabs.as_ref()?.iter().rev().find(|t| matches!(t.align, TabAlign::Right)).map(|t| t.leader))
             .unwrap_or(TabLeader::Dot)
     });
     for i in (start + 1..=end).rev() {
@@ -562,6 +685,9 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     let column = |x: &wordcraft_doc::SectionProps| x.column_boxes().first().map_or(x.text_width(), |(_, w)| *w);
     let width = s.doc.sections().get(section).map_or_else(|| column(&crate::cmd::page::sect(s)), |(_, x)| column(x));
     let entries = toc_entries(s, &f);
+    for level in entries.iter().map(|e| e.level + 1).collect::<std::collections::BTreeSet<_>>() {
+        crate::cmd::para::ensure_builtin_style(s, &format!("TOC{level}"));
+    }
     let links: Vec<Option<String>> = if f.has('h') {
         let mut v = Vec::new();
         for e in &entries {
@@ -580,7 +706,7 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
         // Pass 1 lays out with the entries in place, so headings below the TOC sit `entries.len()`
         // blocks further down and their pages account for the TOC's own length.
         s.touch();
-        let l = s.layout();
+        let l = s.page_layout();
         if pass == 1 {
             // Replace the page numbers now that the entries exist.
             for _ in 0..entries.len() {
@@ -615,17 +741,8 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             }
             para.mark = CharProps::default();
             if e.text.contains('\t') {
-                para.props.tabs = tabs.iter().find(|(style, _)| Some(style) == para.props.style.as_ref()).map(|(_, tabs)| tabs.clone());
-                // Without a stop for the number (LibreOffice's Contents styles have only the page
-                // number's right stop), its tab would run to the page number: the entry gets a
-                // left stop as far after its indent as the heading's text is after its number.
-                let style = s.doc.styles.resolve_para(&para.props);
-                let has_stop =
-                    style.tabs.iter().any(|t| t.pos < width - 1.0 && matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal));
-                if let (None, false, Some(gap)) = (&para.props.tabs, has_stop, e.number_gap) {
-                    let pos = style.indent_left.max(0.0) + gap;
-                    para.props.tabs = (pos < width - 1.0).then(|| vec![TabStop { pos, align: TabAlign::Left, leader: TabLeader::None }]);
-                }
+                let cached = tabs.iter().find(|(style, _)| Some(style) == para.props.style.as_ref()).map(|(_, tabs)| tabs.clone());
+                para.props.tabs = number_tab(s, &para.props, cached.as_deref().unwrap_or_default(), &e.text, width - 0.5).or(cached);
             }
             if show_page && sep.contains('\t') {
                 let right = TabStop { pos: width - 0.5, align: TabAlign::Right, leader };
@@ -636,6 +753,41 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     }
     s.touch();
     Ok(())
+}
+
+/// The tab stops of a numbered entry (`1.1<tab>Title`) whose number's tab has no stop to go to
+/// before the page-number stop at `limit`, neither in `direct` (the cached entry's stops) nor in
+/// its style, nor a hanging indent past the number: `direct` and a left stop 11 pt past the
+/// number. Without one the title goes to the page-number stop and the page number wraps
+/// (#4185). The 11 pt is
+/// measured from a Word-written TOC (a bench fixture): its 50 numbered level-2 entries have a
+/// left stop at indent + number width + 220 twips, one per number width ("4.1" and "4.10" each
+/// get their own), with the number in 10 pt Arial, so the gap is not an em of the number's font.
+fn number_tab(s: &Session, props: &wordcraft_doc::ParaProps, direct: &[TabStop], text: &str, limit: f32) -> Option<Vec<TabStop>> {
+    // Resolved with `direct`, as layout resolves the entry: a direct stop (a Clear too) replaces
+    // the style's stop at its place, and Clear stops are gone.
+    let para = wordcraft_doc::ParaProps { style: props.style.clone(), tabs: Some(direct.to_vec()), ..Default::default() };
+    let style = s.doc.styles.resolve_para(&para);
+    let number = text.split('\t').next()?;
+    let c = s.doc.styles.resolve_char(props.style.as_deref(), &CharProps::default());
+    let face = wordcraft_fonts::word::resolve(&c.font, c.bold, c.italic).face;
+    // As layout measures it: kerned only when the run's kerning covers its size, advances at the
+    // character scale, plus the character spacing after every character.
+    let kern_off = [wordcraft_fonts::feature_value(b"kern", 0)];
+    let features = if c.kerned() { &[][..] } else { &kern_off[..] };
+    let k = c.size / face.upem.max(1.0) as f32 * c.scale / 100.0;
+    let advances: f32 = wordcraft_fonts::shape(&face, number, features, |c| c).iter().map(|g| g.x_advance as f32 * k).sum();
+    let spacing = c.spacing * wordcraft_doc::cluster::cluster_starts(number).len() as f32;
+    let end = style.indent_left + style.indent_first + advances + spacing;
+    let usable = |t: &TabStop| matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal) && t.pos > end && t.pos < limit;
+    // A hanging indent's implicit stop serves while the number ends before it.
+    let hanging = (style.indent_first < 0.0).then_some(TabStop { pos: style.indent_left, align: TabAlign::Left, leader: TabLeader::None });
+    if style.tabs.iter().chain(&hanging).any(usable) {
+        return None;
+    }
+    let mut tabs = direct.to_vec();
+    tabs.push(TabStop { pos: end + 11.0, align: TabAlign::Left, leader: TabLeader::None });
+    Some(tabs)
 }
 
 /// The tab stops of a TOC entry: the right-aligned stop for its page number, and, when the

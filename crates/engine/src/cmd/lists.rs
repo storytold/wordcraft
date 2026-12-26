@@ -19,13 +19,13 @@ pub const LEVELS: usize = 9;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("list.define", "Define New Multilevel List", "Home › Paragraph › Multilevel List", define).params(
-            r#"{"levels": [{"format"?: "decimal|lowerLetter|upperLetter|lowerRoman|upperRoman|decimalZero|ordinal|bullet|none", "text"?: "%1.%2." (%n = level n's number; the bullet character for bullet), "start"?: n, "restartAfter"?: 0-8 (0 = never; omit = the level above), "style"?: paragraph style linked to the level | null, "align"?: "left|center|right", "alignedAt"?: pt, "indentAt"?: pt, "follow"?: "tab|space|nothing", "tabAt"?: pt | null, "font"?: string | null, "bold"?: bool, "italic"?: bool, "color"?: "RRGGBB" | null, "legal"?: bool}, …] (index = level, up to 9; fields left out keep the base list's), "num"?: list id to change in place (default: a new list), "apply"?: bool (default true: number the selected paragraphs), "name"?: string}"#,
+            r#"{"levels": [{"format"?: "decimal|lowerLetter|upperLetter|lowerRoman|upperRoman|decimalZero|ordinal|bullet|none", "text"?: "%1.%2." (%n = level n's number; the bullet character for bullet), "start"?: n, "restartAfter"?: 0-8 (0 = never; omit = the level above), "style"?: paragraph style linked to the level | null, "align"?: "left|center|right", "alignedAt"?: pt, "indentAt"?: pt, "follow"?: "tab|space|nothing", "tabAt"?: pt | null, "font"?: string | null, "bold"?: bool, "italic"?: bool, "color"?: "RRGGBB" | null, "legal"?: bool}, …] (index = level, up to 9; fields left out keep the base list's), "num"?: non-negative 32-bit JSON integer list id to change in place (default: a new list), "apply"?: bool (default true: number the selected paragraphs), "name"?: string}"#,
         ),
         CommandSpec::new("list.get", "List Definition", "Home › Paragraph › Multilevel List", get)
-            .params(r#"{"num"?: list id (default: the caret's list)} → {"num", "levels": [as list.define]}"#)
+            .params(r#"{"num"?: non-negative 32-bit JSON integer list id (default: the caret's list)} → {"num", "levels": [as list.define]}"#)
             .pure(),
         CommandSpec::new("list.multilevelPreset", "Multilevel List Library", "Home › Paragraph › Multilevel List", preset).params(
-            r#"{"preset": "headings" (1 / 1.1 / 1.1.1) | "article" (Article I. / Section 1.01 / (a)) | "outlineHeadings" (I. / A. / 1.) | "chapter" (Chapter 1, lower levels unnumbered)} — a new list whose nine levels are linked to Heading 1–9: every paragraph in those styles is numbered, selected paragraphs already in a Heading style keep it, and any other selected paragraph becomes Heading 1 (the first level)"#,
+            r#"{"preset": "headings" (1 / 1.1 / 1.1.1) | "paddedHeadings" (1 / 1.01 / 1.01.01) | "statute" (1 / 1(a) / 1(a)(1) / 1(a)(1)A / 1(a)(1)A(i)) | "article" (Article I. / Section 1.01 / (a)) | "outlineHeadings" (I. / A. / 1.) | "chapter" (Chapter 1, lower levels unnumbered)} — a new list whose nine levels are linked to Heading 1–9: every paragraph in those styles is numbered, selected paragraphs already in a Heading style keep it, and any other selected paragraph becomes Heading 1 (the first level)"#,
         ),
     ]
 }
@@ -157,6 +157,15 @@ fn default_level(i: usize) -> Level {
     levels_for(ListKind::Numbered).into_iter().nth(i).unwrap_or_default()
 }
 
+/// Only an omitted ID uses the command's default; numeric settings may coerce floats, IDs may not.
+fn list_id(v: &Value) -> Result<Option<u32>, CmdError> {
+    v.get("num")
+        .map(|id| {
+            id.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| CmdError::Params("`num` must be a non-negative 32-bit JSON integer".into()))
+        })
+        .transpose()
+}
+
 /// Define New Bullet (#2786): the selected paragraphs go into a list of their own whose bullet is
 /// `char`, drawn in `font` (with `size`, `bold`, `italic` and `color` when given) and aligned by
 /// `align` at every level they use. A list of its own, so
@@ -216,9 +225,9 @@ pub fn define_bullet(s: &mut Session, v: &Value) -> CmdResult {
     // paragraphs at level 2 without any of their own).
     let styles = s.doc.styles.clone();
     let level_of = |pp: &wordcraft_doc::props::ParaProps| styles.resolve_para(pp).numbering.filter(|n| n.num != 0).map_or(0, |n| n.level);
-    let story = s.sel.focus.story;
-    let used: std::collections::BTreeSet<u8> =
-        super::selected_paths(s).iter().filter_map(|p| s.doc.para(story, p)).map(|x| level_of(&x.props)).collect();
+    let story = s.sel.ordered().0.story;
+    let (list_paths, blank_paths) = super::para::list_target_paths(s);
+    let used: std::collections::BTreeSet<u8> = list_paths.iter().filter_map(|p| s.doc.para(story, p)).map(|x| level_of(&x.props)).collect();
     let mut levels = levels_for(ListKind::BulletChar(ch));
     for l in used {
         if let Some(lv) = levels.get_mut(usize::from(l)) {
@@ -242,7 +251,7 @@ pub fn define_bullet(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     let num = Arc::make_mut(&mut s.doc.numbering).try_add_levels(None, levels)?;
-    super::para::fmt(s, &|pp| {
+    super::para::apply_to_list_targets(s, &list_paths, &blank_paths, &|pp| {
         let level = level_of(pp);
         pp.numbering = Some(NumRef { num, level });
         pp.indent_left = None;
@@ -256,15 +265,14 @@ pub fn define_bullet(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn get(s: &mut Session, v: &Value) -> CmdResult {
-    let num =
-        p::u64(v, "num").map(|n| n.min(u32::MAX as u64) as u32).or_else(|| caret_list(s)).ok_or_else(|| CmdError::Failed("not in a list".into()))?;
+    let num = list_id(v)?.or_else(|| caret_list(s)).ok_or_else(|| CmdError::Failed("not in a list".into()))?;
     let levels = levels_of(s, num).ok_or_else(|| CmdError::Params("no such list".into()))?;
     Ok(json!({"num": num, "levels": levels.iter().map(level_json).collect::<Vec<_>>()}))
 }
 
 fn define(s: &mut Session, v: &Value) -> CmdResult {
     let given = v.get("levels").and_then(Value::as_array).ok_or_else(|| CmdError::Params("`levels` (array) is required".into()))?;
-    let target = p::u64(v, "num").map(|n| n.min(u32::MAX as u64) as u32);
+    let target = list_id(v)?;
     let base = match target {
         Some(n) => levels_of(s, n).ok_or_else(|| CmdError::Params("no such list".into()))?,
         None => (0..LEVELS).map(default_level).collect(),
@@ -297,20 +305,49 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
         }
         None => Arc::make_mut(&mut s.doc.numbering).try_add_levels(name, levels.clone())?,
     };
+    // Skipped blank paragraphs that were in a list before this command: only those have numbering to
+    // clear. Worked out before the styles are linked below, so a blank paragraph that is numbered
+    // only by a style linked in this call is left alone (a direct "no list" would override the link).
+    // Once the styles are linked, those the linked styles number in this list are dropped as well.
+    let apply = p::bool(v, "apply").unwrap_or(true);
+    let (list_paths, blank_paths) = if apply { super::para::list_target_paths(s) } else { Default::default() };
+    let blank_paths: Vec<_> = {
+        let story = s.sel.ordered().0.story;
+        blank_paths
+            .into_iter()
+            .filter(|path| s.doc.para(story, path).is_some_and(|x| s.doc.styles.resolve_para(&x.props).numbering.is_some_and(|n| n.num != 0)))
+            .collect()
+    };
     // Levels linked to a paragraph style number every paragraph in that style.
     let mut linked = Vec::new();
     for (i, l) in levels.iter().enumerate() {
         let Some(id) = l.style.as_deref().map(|st| s.doc.styles.find(st).map(|x| x.id.clone()).unwrap_or_else(|| st.to_string())) else { continue };
         if let Some(st) = Arc::make_mut(&mut s.doc.styles).get_mut(&id) {
             st.para.numbering = Some(NumRef { num, level: i as u8 });
+            st.numbering_from_base = false;
             linked.push(id);
         }
     }
     if !linked.is_empty() {
+        let mut inherited = super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles));
+        linked.append(&mut inherited);
         touch_styles(s, &linked)?;
     }
-    if p::bool(v, "apply").unwrap_or(true) {
-        super::para::fmt(s, &|pp| {
+    // A blank paragraph with no numbering of its own that a linked style numbers in this list now
+    // follows that style, whether the link is new or was already there: leave it alone.
+    let blank_paths: Vec<_> = {
+        let story = s.sel.ordered().0.story;
+        blank_paths
+            .into_iter()
+            .filter(|path| {
+                s.doc.para(story, path).is_none_or(|x| {
+                    x.props.numbering.is_some_and(|n| n.num != 0) || s.doc.styles.resolve_para(&x.props).numbering.is_none_or(|n| n.num != num)
+                })
+            })
+            .collect()
+    };
+    if apply {
+        super::para::apply_to_list_targets(s, &list_paths, &blank_paths, &|pp| {
             // Paragraphs already in a list keep their level.
             let level = pp.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
             pp.numbering = Some(NumRef { num, level });
@@ -338,7 +375,28 @@ fn preset_levels(preset: &str) -> Option<Vec<Level>> {
             // Numbers start at the margin; each level's text a little further in.
             let at = |indent: f32| Level { indent, hanging: indent, style: Some(format!("Heading{n}")), ..Level::default() };
             let (format, text, indent) = match preset {
-                "headings" => (F::Decimal, (1..=n).map(|k| format!("%{k}")).collect::<Vec<_>>().join("."), 21.6 + 7.2 * i as f32),
+                "headings" | "paddedHeadings" => {
+                    let format = if preset == "paddedHeadings" && i > 0 { F::DecimalZero } else { F::Decimal };
+                    let indent = if preset == "paddedHeadings" { 21.6 + 14.4 * i as f32 } else { 21.6 + 7.2 * i as f32 };
+                    (format, (1..=n).map(|k| format!("%{k}")).collect::<Vec<_>>().join("."), indent)
+                }
+                "statute" => {
+                    // Keep the entire reference on each heading. After the fifth level,
+                    // repeat the four sublevels for the rest of the outline.
+                    let (format, text) = [
+                        (F::Decimal, "%1"),
+                        (F::LowerLetter, "%1(%2)"),
+                        (F::Decimal, "%1(%2)(%3)"),
+                        (F::UpperLetter, "%1(%2)(%3)%4"),
+                        (F::LowerRoman, "%1(%2)(%3)%4(%5)"),
+                        (F::LowerLetter, "%1(%2)(%3)%4(%5)(%6)"),
+                        (F::Decimal, "%1(%2)(%3)%4(%5)(%6)(%7)"),
+                        (F::UpperLetter, "%1(%2)(%3)%4(%5)(%6)(%7)%8"),
+                        (F::LowerRoman, "%1(%2)(%3)%4(%5)(%6)(%7)%8(%9)"),
+                    ]
+                    .get(i)?;
+                    (*format, text.to_string(), 21.6 + 18.0 * i as f32)
+                }
                 "article" => match i {
                     0 => (F::UpperRoman, "Article %1.".to_string(), 0.0),
                     1 => (F::DecimalZero, "Section %1.%2".to_string(), 0.0),
@@ -390,16 +448,20 @@ fn preset_levels(preset: &str) -> Option<Vec<Level>> {
 /// Quote, Title…) becomes Heading 1, as in Word.
 fn preset(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::req_str(v, "preset")?;
-    let levels = preset_levels(id).ok_or_else(|| CmdError::Params("`preset` must be headings, article, outlineHeadings or chapter".into()))?;
+    let levels = preset_levels(id)
+        .ok_or_else(|| CmdError::Params("`preset` must be headings, paddedHeadings, statute, article, outlineHeadings or chapter".into()))?;
     let num = Arc::make_mut(&mut s.doc.numbering).try_add_levels(None, levels)?;
     let mut linked = Vec::new();
     for n in 1..=LEVELS as u8 {
         let id = super::para::ensure_heading_style(s, n);
         if let Some(st) = Arc::make_mut(&mut s.doc.styles).get_mut(&id) {
             st.para.numbering = Some(NumRef { num, level: n - 1 });
+            st.numbering_from_base = false;
             linked.push(id);
         }
     }
+    let mut inherited = super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles));
+    linked.append(&mut inherited);
     touch_styles(s, &linked)?;
     super::para::fmt(s, &|pp| {
         // A heading keeps its style and level; any other paragraph (Normal, Quote, Title…)
@@ -448,6 +510,61 @@ mod tests {
     use wordcraft_layout::Placed;
 
     use crate::Session;
+
+    /// Explicit list IDs are identifiers, not numeric settings: malformed values must neither
+    /// select the caret's list nor create and apply a replacement list.
+    #[test]
+    fn malformed_explicit_list_ids_do_not_create_or_change_lists() {
+        let mut s = Session::new(Document::from_text("Keep this list"));
+        let num = s.run("list.define", &json!({"levels": [{"text": "Keep %1."}]})).unwrap()["num"].clone();
+        let before = serde_json::to_value(&s.doc).unwrap();
+        let selection = s.sel.clone();
+        let dirty = s.dirty;
+        for bad in [json!(-1), json!(1.5), json!(1.0), json!("1"), serde_json::Value::Null, json!(true), json!([]), json!({})] {
+            for command in ["list.get", "list.define"] {
+                let error = s.run(command, &json!({"num": bad, "levels": [{"text": "Changed %1."}]}));
+                assert!(matches!(error, Err(crate::CmdError::Params(_))), "{command} accepted {bad}: {error:?}");
+                assert_eq!(serde_json::to_value(&s.doc).unwrap(), before, "{command} changed the document for {bad}");
+                assert_eq!(s.sel, selection);
+                assert_eq!(s.dirty, dirty);
+            }
+        }
+        assert_eq!(s.run("list.get", &json!({})).unwrap()["num"], num, "omitting num still uses the caret");
+        assert_eq!(s.run("list.get", &json!({"num": num})).unwrap()["levels"][0]["text"], "Keep %1.");
+        let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        let mut back = Session::new(back);
+        assert_eq!(back.run("list.get", &json!({})).unwrap()["levels"][0]["text"], "Keep %1.");
+        // Refused edits did not add an undo step before the original definition.
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.numbering.nums.is_empty());
+    }
+
+    /// An ID above u32 must not be clamped onto the valid maximum-ID list imported in a file.
+    #[test]
+    fn oversized_list_ids_do_not_alias_the_maximum_list() {
+        let mut s = Session::new(Document::from_text("Keep this list"));
+        let num = s.run("list.define", &json!({"levels": [{"text": "Keep %1."}]})).unwrap()["num"].as_u64().unwrap() as u32;
+        std::sync::Arc::make_mut(&mut s.doc.numbering).nums.iter_mut().find(|n| n.id == num).unwrap().id = u32::MAX;
+        let p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.numbering.as_mut().unwrap().num = u32::MAX;
+        p.touch();
+        s.relayout();
+        let before = serde_json::to_value(&s.doc).unwrap();
+        assert_eq!(s.run("list.get", &json!({"num": u32::MAX})).unwrap()["levels"][0]["text"], "Keep %1.");
+        for bad in [u64::from(u32::MAX) + 1, u64::MAX] {
+            for command in ["list.get", "list.define"] {
+                let error = s.run(command, &json!({"num": bad, "levels": [{"text": "Changed %1."}]}));
+                assert!(matches!(error, Err(crate::CmdError::Params(_))), "{command} accepted {bad}: {error:?}");
+                assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+            }
+        }
+        s.run("list.define", &json!({"num": u32::MAX, "levels": [{"text": "Valid %1."}]})).unwrap();
+        assert_eq!(s.run("list.get", &json!({"num": u32::MAX})).unwrap()["levels"][0]["text"], "Valid %1.");
+        // The maximum ID remains usable in a native document too.
+        let back: Document = serde_json::from_value(serde_json::to_value(&s.doc).unwrap()).unwrap();
+        let mut back = Session::new(back);
+        assert_eq!(back.run("list.get", &json!({"num": u32::MAX})).unwrap()["levels"][0]["text"], "Valid %1.");
+    }
 
     fn labels(s: &mut Session) -> Vec<String> {
         let l = s.layout();
@@ -578,6 +695,31 @@ mod tests {
         s.run("select.all", &json!({})).unwrap();
         s.run("list.define", &json!({"levels": [{"format": "thaiNumbers", "text": "(%1)", "start": 2}]})).unwrap();
         assert_eq!(numbered(&mut s)[0].0.as_deref(), Some("(๒)"));
+    }
+
+    /// #7015: the library's examples are live counters, including when a parent changes
+    /// and after saving the heading links and level formats in a DOCX.
+    #[test]
+    fn padded_and_statute_headings_renumber_and_survive_docx() {
+        let show = |preset: &str, levels: &[u8]| {
+            let mut s = Session::new(Document::new());
+            for (i, level) in levels.iter().enumerate() {
+                if i > 0 {
+                    s.run("text.newParagraph", &json!({})).unwrap();
+                }
+                s.run("text.insert", &json!({"text": "Clause"})).unwrap();
+                s.run("para.style", &json!({"style": format!("Heading{level}")})).unwrap();
+            }
+            s.run("list.multilevelPreset", &json!({"preset": preset})).unwrap();
+            let before = labels(&mut s);
+            let doc = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+            assert_eq!(labels(&mut Session::new(doc)), before, "{preset}");
+            before
+        };
+        let padded = show("paddedHeadings", &[1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3]);
+        assert!(padded.ends_with(&["1.04.09".into(), "1.04.10".into(), "1.05".into(), "1.05.01".into()]));
+        let statute = show("statute", &[1, 2, 3, 4, 5, 5, 5, 5, 3, 4, 5]);
+        assert!(statute.ends_with(&["1(a)(1)A(iv)".into(), "1(a)(2)".into(), "1(a)(2)A".into(), "1(a)(2)A(i)".into()]));
     }
 
     /// #1793: the other heading presets of Word's List Library, level by level.

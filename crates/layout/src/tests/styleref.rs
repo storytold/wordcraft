@@ -1,8 +1,10 @@
 //! STYLEREF fields in headers and footers (#775): each page shows its own result.
 
 use crate::*;
+use wordcraft_doc::numbering::Level;
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::{CharProps, NumRef};
+use wordcraft_doc::section::NumFormat;
 use wordcraft_doc::{ListKind, PartKind, Pos, para_block};
 
 fn field(instr: &str) -> InlineObject {
@@ -100,6 +102,38 @@ fn character_styles_and_paragraph_numbers() {
     let h = headers(&d);
     assert_eq!(h[1], ["two", "2", "3.a", "2"]);
     assert_eq!(h[3], ["two", "3", "3.a", "3"]);
+}
+
+#[test]
+fn styleref_preserves_a_counted_zero_in_plain_and_full_numbering() {
+    crate::test_fonts();
+    let codes = [r#"STYLEREF "Heading 1" \n \t"#, r#"STYLEREF "Heading 2" \n \t"#, r#"STYLEREF "Heading 2" \w"#, r#"STYLEREF "Heading 2" \r"#];
+    let mut d = doc(&[("Heading1", "Chapter", false), ("Heading2", "Section", false)], &codes);
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let num = numbering.add_list(ListKind::Numbered);
+    let instance = &mut numbering.nums[0];
+    instance.start_overrides = vec![(0, 0)];
+    instance.level_overrides = vec![
+        (0, Level { text: "Chapter%1.".into(), ..Default::default() }),
+        (1, Level { format: NumFormat::DecimalZero, text: "%2.".into(), ..Default::default() }),
+    ];
+    for level in 0..=1u8 {
+        d.para_mut(StoryRef::Body, &Path::top(usize::from(level))).unwrap().props.numbering = Some(NumRef { num, level });
+    }
+
+    let mut cache = LayoutCache::new();
+    let laid_out = layout(&d, &mut cache, &LayoutOptions::default());
+    let page = &laid_out.pages[0];
+    let labels: Vec<&str> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Lines { para, .. } => para.label.as_ref().map(|label| label.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["Chapter0.", "01."]);
+    assert_eq!(shown(&page.header), ["0", "01", "0.01", "0.01"]);
 }
 
 /// #4985: a heading on a "none" list level (its label is its text, `Note`) shows its parent's
@@ -204,6 +238,21 @@ fn heading_level_matches_a_localized_style_id() {
     let h = headers(&d);
     assert_eq!(h[0], ["Beginnings"]);
     assert_eq!(h[3], ["Endings"]);
+}
+
+/// A field naming the built-in heading by its localized display name finds it: Spanish Word
+/// writes `STYLEREF "Título 1"` for the style it stores as `heading 1` with id `Ttulo1` (#7020).
+#[test]
+fn style_name_matches_a_localized_display_name() {
+    crate::test_fonts();
+    let paras: Vec<(&str, &str, bool)> = CHAPTERS.iter().map(|(s, t, b)| (if *s == "Heading1" { "Ttulo1" } else { *s }, *t, *b)).collect();
+    let mut d = doc(&paras, &[r#"STYLEREF "Título 1""#, r#"STYLEREF "Heading 1""#]);
+    let st = Arc::make_mut(&mut d.styles).styles.iter_mut().find(|s| s.id == "Heading1").unwrap();
+    st.id = "Ttulo1".into();
+    st.name = "heading 1".into();
+    let h = headers(&d);
+    assert_eq!(h[0], ["Beginnings", "Beginnings"]);
+    assert_eq!(h[3], ["Endings", "Endings"]);
 }
 
 /// Typing in body text that no STYLEREF shows keeps every header paragraph cached (#1286); an
