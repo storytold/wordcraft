@@ -530,6 +530,38 @@ fn toc_numbers_past_a_deleted_heading_that_ends_a_section() {
     assert!(entries[1].starts_with("2.\tNext\t"), "{entries:?}");
 }
 
+/// #4535: a numbered heading deleted as a whole that is the last paragraph of a table cell holding
+/// another paragraph is removed by Accept All, so it takes no number: the next heading's entry
+/// carries the number it has once accepted. Alone in its cell it stays (emptied), and counts.
+#[test]
+fn toc_numbers_past_a_deleted_heading_at_the_end_of_a_cell() {
+    for others in [1, 0] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("One\nNext\nEnd"));
+        let num = numbered_headings(&mut s, &["One", "Next"]);
+        let mut gone = wordcraft_doc::Paragraph::with_text("Gone", wordcraft_doc::CharProps { del: Some(0), ..Default::default() });
+        gone.mark.del = Some(0);
+        gone.props.style = Some("Heading1".into());
+        gone.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        let mut blocks: Vec<wordcraft_doc::Block> = (0..others).map(|_| wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::new())).collect();
+        blocks.push(wordcraft_doc::Block::Para(gone));
+        cell.blocks = blocks.into_iter().map(std::sync::Arc::new).collect();
+        let table = wordcraft_doc::table::Table {
+            grid: vec![200.0],
+            rows: vec![wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }],
+            ..Default::default()
+        };
+        s.doc.body.insert(1, std::sync::Arc::new(wordcraft_doc::Block::Table(table)));
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.toc", &json!({})).unwrap();
+        s.run("references.updateToc", &json!({})).unwrap();
+        let entries = toc1(&s);
+        let want = if others == 1 { "2.\tNext\t" } else { "3.\tNext\t" };
+        assert_eq!(entries.len(), 2, "others {others}: {entries:?}");
+        assert!(entries.last().is_some_and(|e| e.starts_with(want)), "others {others}: {entries:?}");
+    }
+}
+
 /// #4535: a TC field in tracked-deleted text adds no entry (`\f`), whether its heading is deleted
 /// as a whole or only the field's run is.
 #[test]

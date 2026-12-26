@@ -159,7 +159,13 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             tc_entries(p, &path, tc.as_deref(), tc_levels, &mut v);
             continue;
         }
-        if joins && p.runs.iter().all(|r| r.props.del.is_some()) {
+        // The last paragraph of its container, with no section break, in a container that keeps
+        // another paragraph: accepting its deleted mark removes it whole (`remove_trailing_para`).
+        let trailing = p.mark.del.is_some()
+            && p.section.is_none()
+            && s.doc.block(StoryRef::Body, &path.with_last(path.last().saturating_add(1))).is_none()
+            && s.doc.container(StoryRef::Body, &path).is_some_and(|c| c.iter().filter(|b| b.as_para().is_some()).count() > 1);
+        if (joins || trailing) && p.runs.iter().all(|r| r.props.del.is_some()) {
             // Removed whole once accepted: it takes no number, so the headings after it keep theirs.
             joining = false;
             continue;
