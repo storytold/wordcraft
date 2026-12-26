@@ -183,7 +183,7 @@ fn an_undecodable_page_background_picture_is_refused_for_pdf_and_png() {
     let mut s = Session::new(doc);
     let r = s.run("file.strictReport", &json!({})).unwrap();
     assert_eq!(r["strict"], "failed");
-    assert_eq!(r["missing_pictures"][0], json!({"part": "bg.bin", "source_part": "background", "reason": "unsupported_format"}));
+    assert_eq!(r["missing_pictures"][0], json!({"part": "bg.bin", "source_part": "background", "reason": "corrupt", "bytes": 21}));
     let msg = refused(s.run("file.exportPdf", &json!({"path": d.join("a.pdf"), "strict": true})));
     assert!(msg.contains("bg.bin (background)"), "{msg}");
     refused(s.run("file.exportPng", &json!({"path": d.join("a.png"), "strict": true})));
@@ -285,12 +285,14 @@ fn a_truncated_report_carries_totals_past_the_cap() {
             part: format!("word/media/gone{n}.png"),
             story: "word/document.xml".into(),
             reason: wordcraft_doc::MissingPictureReason::MissingPart,
+            bytes: None,
         });
         // The same record again is one picture.
         doc.missing_pictures.push(wordcraft_doc::MissingPicture {
             part: format!("word/media/gone{n}.png"),
             story: "word/document.xml".into(),
             reason: wordcraft_doc::MissingPictureReason::MissingPart,
+            bytes: None,
         });
     }
     let mut s = Session::new(doc);

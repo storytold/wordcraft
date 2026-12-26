@@ -40,8 +40,11 @@ impl StrictOutput {
 /// decodes within the decode budget. The same decision `wordcraft-pdf` and `wordcraft-render`
 /// take, so a picture that fails here is drawn as a grey box (or not at all) by that output.
 pub fn media_check(bytes: &[u8], output: StrictOutput) -> Result<(), DrawFailure> {
-    if craft_metafile::is_metafile(bytes) && craft_metafile::parse(bytes).is_ok_and(|p| p.has_size()) {
-        return Ok(());
+    if craft_metafile::is_metafile(bytes) {
+        if craft_metafile::parse(bytes).is_ok_and(|p| p.has_size()) {
+            return Ok(());
+        }
+        return Err(DrawFailure::Undecodable);
     }
     wordcraft_geom::picture::check_for_drawing(bytes, output.max_picture_side())
 }
@@ -94,9 +97,11 @@ pub fn undecodable_pictures(
                     let reason = match failure {
                         DrawFailure::Undecodable => MissingPictureReason::Undecodable,
                         DrawFailure::UnsupportedFormat => MissingPictureReason::UnsupportedFormat,
+                        DrawFailure::Corrupt => MissingPictureReason::Corrupt,
                     };
+                    let bytes = (reason == MissingPictureReason::Corrupt).then(|| doc.media.get(&key).map(|b| b.len() as u64)).flatten();
                     let part = doc.missing_pictures.media_parts.get(&key).cloned().unwrap_or(key);
-                    let item = MissingPicture { part, story: story_name(doc, region, it), reason };
+                    let item = MissingPicture { part, story: story_name(doc, region, it), reason, bytes };
                     if listed.contains(&item) {
                         continue;
                     }
@@ -130,9 +135,11 @@ pub fn undecodable_pictures(
             let reason = match failure {
                 DrawFailure::Undecodable => MissingPictureReason::Undecodable,
                 DrawFailure::UnsupportedFormat => MissingPictureReason::UnsupportedFormat,
+                DrawFailure::Corrupt => MissingPictureReason::Corrupt,
             };
+            let bytes = (reason == MissingPictureReason::Corrupt).then(|| doc.media.get(&pic.media).map(|b| b.len() as u64)).flatten();
             let part = doc.missing_pictures.media_parts.get(&pic.media).cloned().unwrap_or_else(|| pic.media.clone());
-            let item = MissingPicture { part, story: "background".into(), reason };
+            let item = MissingPicture { part, story: "background".into(), reason, bytes };
             if !listed.contains(&item) {
                 if out.len() >= MAX_MISSING_PICTURES {
                     truncated = true;
