@@ -215,7 +215,15 @@ The `-->` replacement produces `→` when completed with a space (#2223), includ
 at paragraph start without creating a list. It respects AutoCorrect preferences, user
 entries and undo. The existing `-> ` paragraph-start arrow bullet is unchanged.
 
-Applied when a word is finished by a space, punctuation **or Enter** (`enter_finishes_a_word_for_autocorrect`).
+A custom entry can also expand on the last keystroke or input method commit (#6349).
+Check **Replace immediately** when adding or replacing the entry, or supply
+`"immediate": true` in `tools.autocorrect`'s `add` object. The command reports these
+keys in `immediate`. The trigger must be a single token starting at the beginning of
+the paragraph or after whitespace. For example, an opted-in `..` becomes `:` as soon
+as the second period is typed. Leave the box clear for ambiguous abbreviations.
+Raw input and scripted bulk insertion stay literal. Undo restores the typed token.
+
+By default, AutoCorrect runs when a word is finished by a space, punctuation **or Enter** (`enter_finishes_a_word_for_autocorrect`).
 Undo right after reverts only the change: the word comes back as typed and the space or the paragraph break stays
 (`undo_right_after_enter_undoes_only_the_autocorrect`, #11179).
 The word starts after the last white-space character before it, also when that is a no-break space, a narrow

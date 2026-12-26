@@ -6343,3 +6343,49 @@ fn undo_right_after_enter_undoes_only_the_autocorrect() {
     assert_eq!(exact(&s), ["hello", ""]);
     assert_eq!(s.sel.focus, Pos::body(1, 0));
 }
+
+#[test]
+fn immediate_autocorrect_replaces_only_the_opted_in_token_and_undo_restores_it() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "..", "to": ":", "immediate": true}}));
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "Rs.", "to": "₹"}}));
+    typ(&mut s, "Rs.");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Rs.");
+    typ(&mut s, " ..");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "₹ :");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "₹ ..");
+    assert_eq!(s.sel.focus.off, "₹ ..".len());
+    run(&mut s, "tools.autocorrect", json!({"delete":".."}));
+    run(&mut s, "tools.autocorrect", json!({"add":{"from":"..","to":"new"}}));
+    typ(&mut s, " ..");
+    assert!(s.doc.plain_text(StoryRef::Body).ends_with(" .."));
+}
+
+#[test]
+fn immediate_autocorrect_obeys_word_starts_ime_and_literal_input() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from":"az", "to":"→", "immediate":true}}));
+    typ(&mut s, "Jazz raz ");
+    run(&mut s, "text.insert", json!({"text":"az"}));
+    run(&mut s, "text.insert", json!({"text":" a"}));
+    run(&mut s, "text.insert", json!({"text":"z","raw":true}));
+    run(&mut s, "text.insert", json!({"text":"\u{a0}","raw":true}));
+    s.run_ime("text.insert", &json!({"text":"az"})).unwrap();
+    assert!(s.ime_edit_outcome().transformed);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Jazz raz az az\u{a0}→");
+    run(&mut s, "tools.autocorrect", json!({"replaceText":false}));
+    typ(&mut s, " az");
+    assert!(s.doc.plain_text(StoryRef::Body).ends_with(" az"));
+}
+
+#[test]
+fn rejecting_an_immediate_autocorrection_restores_the_original_prefix() {
+    let mut s = typed("x");
+    run(&mut s, "tools.autocorrect", json!({"add": {"from":"xy", "to":"→", "immediate":true}}));
+    s.doc.settings.track_changes = true;
+    typ(&mut s, "y");
+    assert!(s.doc.plain_text(StoryRef::Body).contains('→'));
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "x");
+}

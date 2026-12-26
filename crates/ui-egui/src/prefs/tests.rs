@@ -335,6 +335,7 @@ fn add_entries(a: &mut WordApp, tag: &str, command: &str) {
     a.ui.caption_labels.push(format!("Label {tag}"));
     let ac = &mut a.session.prefs.autocorrect;
     ac.entries.push((format!("{tag}{tag}"), tag.to_string()));
+    ac.immediate.insert(format!("{tag}{tag}"));
     for list in [&mut ac.removed, &mut ac.exceptions, &mut ac.exceptions_removed, &mut ac.initial_caps_exceptions] {
         list.push(format!("{tag}x"));
     }
@@ -354,6 +355,7 @@ fn entry_lists(p: &Prefs) -> Vec<(&'static str, Vec<String>)> {
         ("fontPicker.favorites", p.font_picker.favorites.clone()),
         ("captionLabels", p.caption_labels.clone()),
         ("autocorrect.entries", ac.entries.iter().map(|(from, _)| from.clone()).collect()),
+        ("autocorrect.immediate", ac.immediate.iter().cloned().collect()),
         ("autocorrect.removed", ac.removed.clone()),
         ("autocorrect.exceptions", ac.exceptions.clone()),
         ("autocorrect.exceptionsRemoved", ac.exceptions_removed.clone()),
