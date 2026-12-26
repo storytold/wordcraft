@@ -27,6 +27,9 @@ built in; every other language is a pack.
 > split Thai text, which has no spaces, into words). Basque,
 > Ukrainian and Uyghur aren't packs: their data's licence doesn't allow it, or isn't clear.
 
+- **File › Options › Proofing › Your languages** shows the language data included in this build,
+  including the English variants, and offers the same pack controls as **Options › Language**.
+  Opening the page does not turn on downloads.
 - **File › Options › Language › Your languages** lists English, the languages of the open
   document and every installed pack, each with where its proofing comes from (*Built in*,
   *Installed*, *Your own dictionary*, *System dictionary*, *Grammar built in*, *Not available yet*).
