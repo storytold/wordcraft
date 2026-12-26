@@ -1009,16 +1009,15 @@ pub(crate) fn decode_strict(bytes: &[u8]) -> Result<String, DecodeError> {
     }
 }
 
-/// Determine the wire and declared encoding of `bytes`.
+/// Determine the wire encoding of `bytes` before reading the declaration.
 ///
 /// Recognized BOM signatures (`EF BB BF` UTF-8, `FF FE` UTF-16LE, `FE FF` UTF-16BE) run first and
 /// are never preempted by inference. For a BOM-less part (bytes not already carrying a recognized
 /// BOM signature), UTF-16 is claimed only when markup begins at byte 0 in an aligned UTF-16 view
 /// (`3C 00` for UTF-16LE or `00 3C` for UTF-16BE); every other BOM-less part takes the UTF-8
-/// fallback by construction. Declaration-anchored encoding handling runs after at-most-one
-/// residual BOM strip.
-fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
-    let (wire, rest) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+/// fallback by construction.
+fn wire_encoding(bytes: &[u8]) -> (WireEncoding, &[u8]) {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         (WireEncoding::Utf8, rest)
     } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         (WireEncoding::Utf16Le, rest)
@@ -1030,7 +1029,23 @@ fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
         (WireEncoding::Utf16Be, bytes)
     } else {
         (WireEncoding::Utf8, bytes)
-    };
+    }
+}
+
+/// A supported declaration can still contradict the bytes. Use the same BOM accounting
+/// and bounded declaration reader as decoding, without treating the disagreement as a
+/// decode failure or skipping the other checks.
+pub(crate) fn utf8_declares_utf16(bytes: &[u8]) -> bool {
+    let (wire, rest) = wire_encoding(bytes);
+    if !matches!(wire, WireEncoding::Utf8) {
+        return false;
+    }
+    let Declared::Encoding(enc) = declared_encoding(wire, strip_residual_bom(wire, rest)) else { return false };
+    matches!(enc.trim().to_ascii_lowercase().as_str(), "utf-16" | "utf-16le" | "utf-16be")
+}
+
+fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
+    let (wire, rest) = wire_encoding(bytes);
     let counted = strip_residual_bom(wire, rest);
     let encoding = match declared_encoding(wire, counted) {
         Declared::Unterminated => return Err(DecodeError::IncompleteDeclaration),

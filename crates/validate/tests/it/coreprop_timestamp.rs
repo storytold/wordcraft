@@ -3907,16 +3907,23 @@ fn coreprop_real_xml_decl_encoding_agrees_across_bom_multiplicity() {
         }
     }
 
-    // Supported declaration (`encoding="UTF-16"`) also agrees across all 9 encoding x BOM variants.
+    // A conflicting declaration adds a coverage note only to UTF-8. The timestamp is still
+    // checked in all nine variants and the report agrees within each encoding family.
     let utf16_decl = format!(r#"<?xml version="1.0" encoding="UTF-16"?>{}"#, coreprop_bare_body("garbage"));
     let plain_utf16_decl = coreprop_validate_raw_core(utf16_decl.as_bytes().to_vec());
     assert_eq!(plain_utf16_decl.verdict, Verdict::Fail, "utf16-decl plain: {plain_utf16_decl:?}");
     assert!(has(&plain_utf16_decl, "COREPROP-TIMESTAMP"), "utf16-decl plain: {plain_utf16_decl:?}");
+    assert_eq!(plain_utf16_decl.coverage_notes.len(), 1, "{plain_utf16_decl:?}");
+    assert!(plain_utf16_decl.coverage_notes[0].contains("docProps/core.xml") && plain_utf16_decl.coverage_notes[0].contains("UTF-16"));
+    let utf16_baseline = coreprop_validate_raw_core(coreprop_encode_variants(&utf16_decl, 0)[1].1.clone());
+    assert!(utf16_baseline.coverage_notes.is_empty(), "{utf16_baseline:?}");
+    assert_eq!(plain_utf16_decl.findings, utf16_baseline.findings);
     for bom_count in 0..=2 {
         for (enc, bytes) in coreprop_encode_variants(&utf16_decl, bom_count) {
             let rep = coreprop_validate_raw_core(bytes);
             let tag = format!("utf16-decl ({enc}, bom={bom_count})");
-            assert_reports_grade_identically(&tag, &rep, &plain_utf16_decl);
+            let expected = if enc == "utf8" { &plain_utf16_decl } else { &utf16_baseline };
+            assert_reports_grade_identically(&tag, &rep, expected);
             assert_eq!(rep.checks_run, plain_utf16_decl.checks_run, "{tag} checks_run mismatch");
         }
     }
@@ -4757,6 +4764,13 @@ fn coreprop_full_nine_variant_matrix_sweep_under_scope_cut() {
         } else {
             coreprop_validate_raw_core(xml.as_bytes().to_vec())
         };
+        let utf16_baseline = (label == "prolog empty+xml-decl-utf16").then(|| {
+            let report = coreprop_validate_raw_core(coreprop_encode_variants(xml, 0)[1].1.clone());
+            assert!(report.coverage_notes.is_empty(), "{report:?}");
+            assert_eq!(report.findings, baseline.findings);
+            assert_eq!(report.checks_run, baseline.checks_run);
+            report
+        });
         for bom_count in 0..=2 {
             for (enc, bytes) in coreprop_encode_variants(xml, bom_count) {
                 let rep = coreprop_validate_raw_core(bytes.clone());
@@ -4775,7 +4789,8 @@ fn coreprop_full_nine_variant_matrix_sweep_under_scope_cut() {
                 } else if bom_count == 0 && enc != "utf8" && !starts_at_zero {
                     assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, &coreprop_validate_raw_core);
                 } else {
-                    assert_reports_grade_identically(&tag, &rep, &baseline);
+                    let expected = if enc == "utf8" { &baseline } else { utf16_baseline.as_ref().unwrap_or(&baseline) };
+                    assert_reports_grade_identically(&tag, &rep, expected);
                     assert_eq!(rep.checks_run, baseline.checks_run, "{tag} checks_run mismatch");
                 }
             }

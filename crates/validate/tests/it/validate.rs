@@ -1404,6 +1404,27 @@ fn utf16_document_part_is_valid() {
 }
 
 #[test]
+fn utf8_bytes_declaring_utf16_make_the_report_incomplete() {
+    for encoding in ["UTF-16", "utf-16le", "Utf-16BE"] {
+        let xml = format!(r#"<?xml version="1.0" encoding="{encoding}"?><w:document xmlns:w="{W_NS}"><w:body><w:p/></w:body></w:document>"#);
+        let mut baseline = None;
+        for count in 0..=2 {
+            let mut d = Doc::minimal();
+            let mut bytes = [0xef, 0xbb, 0xbf].repeat(count);
+            bytes.extend_from_slice(xml.as_bytes());
+            d.set("word/document.xml", bytes);
+            let report = validate(&d);
+            assert_eq!(report.verdict, Verdict::Incomplete, "{encoding}, {count} BOMs: {report:?}");
+            assert!(report.findings.is_empty(), "{report:?}");
+            assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
+            let note = &report.coverage_notes[0];
+            assert!(note.contains("word/document.xml") && note.contains("UTF-8") && note.contains("UTF-16"), "{note}");
+            assert_eq!(&report.coverage_notes, baseline.get_or_insert_with(|| report.coverage_notes.clone()));
+        }
+    }
+}
+
+#[test]
 fn cdata_with_character_reference_is_not_flagged() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:r><w:t><![CDATA[&#x0;]]></w:t></w:r></w:p>"#);
