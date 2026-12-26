@@ -9,7 +9,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 
 /// Cargo's messages as JSON on stdout, the diagnostics still as text on stderr.
@@ -38,26 +38,28 @@ pub fn run(args: &[&str], what: &str) -> Result<(), String> {
         cmd.args(args);
         return crate::run(cmd, what);
     };
+    let recording = |e: std::io::Error| format!("{what}: recording the build units in {}: {e}", file.display());
+    // Opened first: a record that cannot be written stops the step before the build, not after it.
+    let mut record = OpenOptions::new().create(true).append(true).open(&file).map_err(recording)?;
     eprintln!("$ {what} (recording its build units)");
     let mut child = cmd.args(with_format(args)).stdout(Stdio::piped()).spawn().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
     let routed = match child.stdout.take() {
-        Some(stdout) => append(BufReader::new(stdout), &file),
+        Some(stdout) => route(BufReader::new(stdout), &mut record, &mut std::io::stdout().lock()),
         None => Err(std::io::Error::other("no stdout pipe")),
     };
     let status = child.wait().map_err(|e| format!("{what}: {e}"))?;
-    routed.map_err(|e| format!("{what}: recording the build units in {}: {e}", file.display()))?;
-    if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
+    match routed {
+        routed if status.success() => routed.map_err(recording),
+        Ok(()) => Err(format!("{what}: exited with {status}")),
+        // The build may have failed only because nobody read its output any more: name both.
+        Err(e) => Err(format!("{what}: exited with {status}, and {}", recording(e))),
+    }
 }
 
 /// Records xtask's own units: `cargo xtask` builds it before xtask can record anything. The build is
 /// fresh by now, so this only prints the messages.
 pub fn record_xtask() -> Result<(), String> {
     if file().is_none() { Ok(()) } else { run(&["build", "--package", "xtask"], "cargo build --package xtask") }
-}
-
-fn append(input: impl BufRead, file: &Path) -> std::io::Result<()> {
-    let mut record = OpenOptions::new().create(true).append(true).open(file)?;
-    route(input, &mut record, &mut std::io::stdout().lock())
 }
 
 /// Lines that are Cargo's JSON messages go to `record`, every other line (test output) to `out`.

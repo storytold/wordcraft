@@ -586,8 +586,8 @@ fn untranslated_interface_text() {
     assert!(found.is_empty(), "{} interface texts skip translation (wrap them in tl!):\n{report}", found.len());
 }
 
-/// The missing-translation report (craft-i18n's S3; `cargo xtask i18n-report`, part of `cargo xtask
-/// ci`): the embedded catalogs' problems (the crate's `check_all`), and per language the interface
+/// The missing-translation report (craft-i18n's S3; `cargo xtask i18n-report` prints it alone, `cargo
+/// xtask ci` with the other tests): the embedded catalogs' problems (the crate's `check_all`), and per language the interface
 /// strings with no translation (the missing bucket, which translators fill in craft-i18n) and those
 /// whose translation is the English itself (kept English, not counted as translated). A missing
 /// translation falls back to English, so the report never fails; without embedded catalogs
