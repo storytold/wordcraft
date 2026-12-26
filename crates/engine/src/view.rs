@@ -100,10 +100,100 @@ pub struct ViewState {
     /// Developer › Design Mode: every content control shows its frame and title.
     #[serde(default)]
     pub design_mode: bool,
+    /// Draft/Outline Notes pane (References › Show Notes).
+    #[serde(default)]
+    pub notes_pane: bool,
+    /// Which note story or separator the Draft/Outline Notes pane is showing.
+    #[serde(default)]
+    pub notes_pane_view: NotesPaneView,
     /// View › Window › Full Screen (F11): the window fills the screen (#980). The front end
     /// carries it to the window.
     #[serde(default)]
     pub full_screen: bool,
+}
+
+/// Slot inside [`wordcraft_doc::NoteSeparators`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteSeparatorSlot {
+    Separator,
+    ContinuationSeparator,
+    ContinuationNotice,
+}
+
+impl NoteSeparatorSlot {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "separator" => Some(Self::Separator),
+            "continuationSeparator" => Some(Self::ContinuationSeparator),
+            "continuationNotice" => Some(Self::ContinuationNotice),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Separator => "separator",
+            Self::ContinuationSeparator => "continuationSeparator",
+            Self::ContinuationNotice => "continuationNotice",
+        }
+    }
+}
+
+/// Which note story or separator the Draft/Outline Notes pane is showing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotesPaneView {
+    #[default]
+    AllFootnotes,
+    FootnoteSeparator,
+    FootnoteContinuationSeparator,
+    FootnoteContinuationNotice,
+    AllEndnotes,
+    EndnoteSeparator,
+    EndnoteContinuationSeparator,
+    EndnoteContinuationNotice,
+}
+
+impl NotesPaneView {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "allFootnotes" => Some(Self::AllFootnotes),
+            "footnoteSeparator" => Some(Self::FootnoteSeparator),
+            "footnoteContinuationSeparator" => Some(Self::FootnoteContinuationSeparator),
+            "footnoteContinuationNotice" => Some(Self::FootnoteContinuationNotice),
+            "allEndnotes" => Some(Self::AllEndnotes),
+            "endnoteSeparator" => Some(Self::EndnoteSeparator),
+            "endnoteContinuationSeparator" => Some(Self::EndnoteContinuationSeparator),
+            "endnoteContinuationNotice" => Some(Self::EndnoteContinuationNotice),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AllFootnotes => "allFootnotes",
+            Self::FootnoteSeparator => "footnoteSeparator",
+            Self::FootnoteContinuationSeparator => "footnoteContinuationSeparator",
+            Self::FootnoteContinuationNotice => "footnoteContinuationNotice",
+            Self::AllEndnotes => "allEndnotes",
+            Self::EndnoteSeparator => "endnoteSeparator",
+            Self::EndnoteContinuationSeparator => "endnoteContinuationSeparator",
+            Self::EndnoteContinuationNotice => "endnoteContinuationNotice",
+        }
+    }
+
+    /// `(is_endnote, slot)` when showing a separator or continuation notice.
+    pub fn separator_slot(self) -> Option<(bool, NoteSeparatorSlot)> {
+        match self {
+            Self::FootnoteSeparator => Some((false, NoteSeparatorSlot::Separator)),
+            Self::FootnoteContinuationSeparator => Some((false, NoteSeparatorSlot::ContinuationSeparator)),
+            Self::FootnoteContinuationNotice => Some((false, NoteSeparatorSlot::ContinuationNotice)),
+            Self::EndnoteSeparator => Some((true, NoteSeparatorSlot::Separator)),
+            Self::EndnoteContinuationSeparator => Some((true, NoteSeparatorSlot::ContinuationSeparator)),
+            Self::EndnoteContinuationNotice => Some((true, NoteSeparatorSlot::ContinuationNotice)),
+            Self::AllFootnotes | Self::AllEndnotes => None,
+        }
+    }
 }
 
 /// Where the Styles pane sits (`view.stylesPaneDock`, #1756).
@@ -215,6 +305,8 @@ impl Default for ViewState {
             hide_white_space: false,
             outline: Default::default(),
             design_mode: false,
+            notes_pane: false,
+            notes_pane_view: NotesPaneView::default(),
             full_screen: false,
         }
     }
