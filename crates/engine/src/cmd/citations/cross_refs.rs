@@ -22,7 +22,12 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
                 "below".into()
             }
         }
-        _ if to == "bookmark" => crate::cmd::references::bookmark_text(&s.doc, &text).unwrap_or_default(),
+        _ if to == "bookmark" => {
+            if crate::cmd::references::bookmark_holds_equation(&s.doc, &text, &pos) {
+                return Err(CmdError::Disabled(format!("a cross-reference can't show the text of bookmark `{text}` because it holds an equation")));
+            }
+            crate::cmd::references::bookmark_text(&s.doc, &text).unwrap_or_default()
+        }
         _ => text.clone(),
     };
     let props = s.typing_props();
