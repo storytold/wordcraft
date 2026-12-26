@@ -648,6 +648,32 @@ struct TableFrame {
     x: f32,
 }
 
+/// The widths the cells ask for when they come to more than the table's own width `tw`: each
+/// column's is the widest of the cells it holds alone. `None` when the grid says enough: a column
+/// without such a cell, a merged cell that needs more than its columns, or percentages.
+fn wider_cells(t: &Table, ncols: usize, tw: f32) -> Option<Vec<f32>> {
+    let mut cols = vec![0.0f32; ncols];
+    let mut merged = Vec::new();
+    for row in &t.rows {
+        let mut g = row.first_grid();
+        for cell in &row.cells {
+            if cell.props.width_pct.is_some() {
+                return None;
+            }
+            let w = cell.props.width.filter(|w| w.is_finite()).unwrap_or(0.0).clamp(0.0, UNBOUNDED);
+            if cell.span() == 1 {
+                let col = cols.get_mut(g)?;
+                *col = col.max(w);
+            } else {
+                merged.push((g, cell.span(), w));
+            }
+            g = g.saturating_add(cell.span());
+        }
+    }
+    let fits = |&(g, span, w): &(usize, usize, f32)| cols.get(g..g.saturating_add(span)).is_some_and(|c| w <= c.iter().sum::<f32>() + 0.5);
+    (cols.iter().all(|w| *w > 0.0) && cols.iter().sum::<f32>() > tw + 0.5 && merged.iter().all(fits)).then_some(cols)
+}
+
 /// The table's column widths before autofit: its grid, or equal shares of `avail` without one,
 /// then the cells' absolute and percentage widths. Nested measurement needs the same preferred
 /// weights as layout before sharing span minima.
@@ -695,6 +721,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
         (_, Some(w)) if w > 0.0 => Some(w),
         _ => None,
     };
+    let asked = target.filter(|_| !t.props.fixed).and_then(|tw| wider_cells(t, ncols, tw));
     if let Some(tw) = target {
         if total > 0.0 && total < 1.0 {
             // Divide first: a tiny positive total can overflow the scale factor.
@@ -723,7 +750,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
         let content = column_content(ctx, t, style, depth, &grid);
         ctx.eq_count = eq_count;
         if let Some(content) = content {
-            autofit(&mut grid, &content, t, avail);
+            autofit(&mut grid, &content, t, avail, asked.as_deref());
             // Never wider than the room it had, however long an unbreakable word.
             let fitted: f32 = grid.iter().sum();
             let cap = avail.max(total);
@@ -2558,8 +2585,9 @@ const FIXED_PCT_MIN_COLUMN: f32 = 2.0;
 ///   between narrowest and widest in proportion to how much each can give.
 /// - Otherwise the grid stands, but no column is narrower than its longest word: the others give up
 ///   the difference, each in proportion to its room above its own longest word, or in equal widths
-///   when the cells give percentages.
-fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32) {
+///   when the cells give percentages. Where the cells ask for more than the table's own width
+///   (`asked`), every column gives up its part of that in proportion too.
+fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32, asked: Option<&[f32]>) {
     if grid.len() != content.len() || !avail.is_finite() {
         return;
     }
@@ -2577,11 +2605,13 @@ fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32) {
         }
         return;
     }
+    let total: f32 = grid.iter().sum();
     let short: f32 = grid.iter().zip(content).map(|(w, c)| (c.0 - *w).max(0.0)).sum();
-    if short < 0.01 {
+    if let Some(asked) = asked.filter(|a| a.len() == grid.len()) {
+        grid.copy_from_slice(asked);
+    } else if short < 0.01 {
         return;
-    }
-    if t.rows.iter().any(|r| r.cells.iter().any(|c| c.props.width_pct.is_some())) {
+    } else if t.rows.iter().any(|r| r.cells.iter().any(|c| c.props.width_pct.is_some())) {
         // Columns sized by percentages give equal widths until they reach their own content minimum.
         let mut rooms: Vec<_> = grid.iter().zip(content).map(|(w, c)| *w - c.0).filter(|room| *room > 0.0).collect();
         rooms.sort_by(f32::total_cmp);
@@ -2601,7 +2631,7 @@ fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32) {
     }
     // What is left beside every column's longest word is shared in proportion to how much wider
     // than that word each column asks to be.
-    let room = grid.iter().sum::<f32>() - content.iter().map(|c| c.0).sum::<f32>();
+    let room = total - content.iter().map(|c| c.0).sum::<f32>();
     let more: f32 = grid.iter().zip(content).map(|(w, c)| (*w - c.0).max(0.0)).sum();
     let k = if more > 0.0 { (room / more).clamp(0.0, 1.0) } else { 0.0 };
     for (w, c) in grid.iter_mut().zip(content) {
@@ -2674,7 +2704,7 @@ mod width_tests {
         table.rows[0].cells.iter_mut().for_each(|c| c.props.width_pct = Some(25.0));
         let mut grid = [30.0, 120.0, 20.0, 90.0];
         let content = [(28.0, 28.0), (40.0, 120.0), (40.0, 40.0), (30.0, 90.0)];
-        autofit(&mut grid, &content, &table, 260.0);
+        autofit(&mut grid, &content, &table, 260.0, None);
         assert_eq!(grid, [28.0, 111.0, 40.0, 81.0]);
     }
 
@@ -2701,7 +2731,7 @@ mod width_tests {
         crate::test_fonts();
         let table = Table::new(1, 2, 50.0);
         let mut grid = [30.0, 20.0];
-        autofit(&mut grid, &[(25.0, 25.0), (40.0, 40.0)], &table, 50.0);
+        autofit(&mut grid, &[(25.0, 25.0), (40.0, 40.0)], &table, 50.0, None);
         assert_eq!(grid, [25.0, 40.0]);
     }
 
@@ -2816,7 +2846,7 @@ mod width_tests {
         crate::test_fonts();
         let table = Table::new(1, 3, 120.0);
         let mut grid = [30.0, 40.0, 50.0];
-        autofit(&mut grid, &[(10.0, 10.0), (20.0, 20.0), (30.0, 30.0)], &table, 120.0);
+        autofit(&mut grid, &[(10.0, 10.0), (20.0, 20.0), (30.0, 30.0)], &table, 120.0, None);
         assert_eq!(grid, [30.0, 40.0, 50.0]);
     }
 }

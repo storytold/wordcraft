@@ -1,5 +1,5 @@
 //! How a table's columns share its width when the saved grid doesn't fit its cells, checked against
-//! Word's PDFs of the docxide-pdf `autofit-saved-grid-*` fixtures.
+//! Word's PDFs of the docxide-pdf `autofit-saved-grid-*` and `case61` fixtures.
 
 use crate::{Arc, Block, Document, LayoutCache, LayoutOptions, Placed, layout};
 use wordcraft_doc::{Paragraph, Table, para_block};
@@ -48,4 +48,17 @@ fn columns_make_room_for_a_long_word_in_proportion_to_their_own_room() {
     }
     let (got, _) = columns(shares);
     assert!((asked[0] - got[0] - (asked[1] - got[1])).abs() < 0.1, "percentages: {got:?}");
+}
+
+#[test]
+fn cells_asking_for_more_than_the_tables_width_shrink_towards_their_longest_words() {
+    crate::test_fonts();
+    // Each column asks for its widest cell's width, whichever row that is in.
+    let mut t = table(&WORDS, &[&[100.0, 90.0, 140.0], &[220.0, 60.0, 20.0]]);
+    t.props.width = Some(300.0);
+    let asked = [220.0, 90.0, 140.0];
+    let (got, words) = columns(t);
+    let kept = |i: usize| (got[i] - words[i]) / (asked[i] - words[i]);
+    assert!(kept(0) < 0.9 && (kept(0) - kept(1)).abs() < 0.01 && (kept(0) - kept(2)).abs() < 0.01, "{got:?} for words of {words:?}");
+    assert!((got.iter().sum::<f32>() - 300.0).abs() < 0.1, "{got:?}");
 }
