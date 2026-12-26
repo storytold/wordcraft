@@ -88,6 +88,17 @@ fn inspect_remove_headers_ignores_the_caret_and_drops_the_parts() {
     }
 }
 
+/// A slot whose part is already gone is cleared and counts as a change; nothing to clear is none.
+#[test]
+fn removing_all_headers_counts_a_dangling_slot() {
+    let mut doc = Document::from_text("Body");
+    assert!(!crate::cmd::insert::remove_all_headers_footers(&mut doc));
+    doc.last_section.footers.first = Some(9999);
+    assert!(crate::cmd::insert::remove_all_headers_footers(&mut doc));
+    assert_eq!(doc.last_section.footers.first, None);
+    assert!(!crate::cmd::insert::remove_all_headers_footers(&mut doc));
+}
+
 /// Top-level body blocks that are empty paragraphs.
 fn empty_paras(s: &Session) -> usize {
     s.doc.body.iter().filter(|b| matches!(b.as_para(), Some(p) if p.is_empty())).count()
