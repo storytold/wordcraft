@@ -2677,3 +2677,19 @@ fn new_comment_at_a_caret_keeps_the_formatting_there() {
     let x = para.text.find('x').unwrap();
     assert_eq!(para.props_of_char(x).bold, Some(true), "x typed after New Comment is bold");
 }
+
+/// At the start of a link, the start anchor drops the link's Hyperlink style with its target, so
+/// text typed after New Comment is outside the link, as it would be without the comment.
+#[test]
+fn new_comment_at_the_start_of_a_link_types_unlinked_text() {
+    let mut s = Session::new(Document::from_text("beta gamma"));
+    let at = |off: usize| json!({"block": 0, "off": off});
+    s.run("select.range", &json!({"anchor": at(0), "focus": at(4)})).unwrap();
+    s.run("insert.link", &json!({"url": "https://example.com"})).unwrap();
+    s.run("caret.set", &json!({"pos": at(0)})).unwrap();
+    s.run("review.newComment", &json!({"text": "Check this"})).unwrap();
+    s.run("text.insert", &json!({"text": "x"})).unwrap();
+    let para = s.doc.para_at(&s.sel.focus).unwrap();
+    let x = para.props_of_char(para.text.find('x').unwrap());
+    assert!(x.link.is_none() && x.style.as_deref() != Some("Hyperlink"), "x is not link-styled: {x:?}");
+}
