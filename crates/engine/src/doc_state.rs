@@ -222,6 +222,8 @@ pub(super) struct Undo {
     pub(super) label: String,
     pub(super) doc: Document,
     pub(super) sel: Selection,
+    /// The body selection saved while editing a header or footer can move during Replace All.
+    pub(super) hf_return: Option<Selection>,
     /// Formatting waiting at the caret (Bold with nothing selected), so Undo takes it back too.
     pub(super) pending: Option<CharProps>,
     /// Where that formatting applies, if Backspace carried it over (`Session::pending_at`).

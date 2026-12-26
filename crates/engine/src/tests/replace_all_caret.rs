@@ -94,3 +94,82 @@ fn carried_formatting_goes_along_with_the_caret() {
     let p = s.doc.body[0].as_para().unwrap();
     assert_eq!((p.text.as_str(), p.props_of_char(5).bold), ("1 twoy three", Some(true)));
 }
+
+/// #11938: while the header or footer is open the original selection is out of sight, but Replace
+/// All still edits the body. Typing on return must not land inside a different word.
+#[test]
+fn closing_the_header_returns_to_the_replaced_body_text() {
+    for tracked in [false, true] {
+        let mut s = doc("one two| three");
+        run(&mut s, "insert.editHeader", json!({}));
+        run(&mut s, "text.insert", json!({"text": "one", "raw": true}));
+        run(&mut s, "review.trackChanges", json!({"value": tracked}));
+        let replaced = run(&mut s, "edit.replaceAll", json!({"text": "one", "with": "1"}));
+        assert_eq!(replaced["replaced"], 2);
+        assert!(s.in_header_footer());
+        run(&mut s, "insert.closeHeader", json!({}));
+        run(&mut s, "text.insert", json!({"text": "X", "raw": true}));
+        if tracked {
+            run(&mut s, "review.acceptAll", json!({}));
+        }
+        assert_eq!(s.doc.body[0].as_para().unwrap().text, "1 twoX three");
+    }
+}
+
+#[test]
+fn closing_the_footer_restores_both_ends_across_paragraph_edits() {
+    for (tracked, before, find, with, after) in [
+        (false, "one ]two[ three", "one ", "first^p", "first\n]two[ three"),
+        (true, "one ]two[ three", "one ", "first^p", "first\none ]two[ three"),
+        // A tracked paragraph mark stays until accepted. The text after the match is still
+        // in the second paragraph, even though the replacement ends in the first.
+        (true, "x\none ]two[ three", "x^pone", "first", "firstx\none ]two[ three"),
+    ] {
+        let mut s = doc(before);
+        run(&mut s, "insert.editFooter", json!({}));
+        run(&mut s, "review.trackChanges", json!({"value": tracked}));
+        run(&mut s, "edit.replaceAll", json!({"text": find, "with": with}));
+        run(&mut s, "insert.closeHeader", json!({}));
+        assert_eq!(written(&s), after);
+    }
+}
+
+#[test]
+fn undo_and_redo_restore_the_header_return_position() {
+    for redo in [false, true] {
+        let mut s = doc("one two| three");
+        run(&mut s, "insert.editHeader", json!({}));
+        run(&mut s, "text.insert", json!({"text": "heading"}));
+        run(&mut s, "edit.replaceAll", json!({"text": "one", "with": "1"}));
+        run(&mut s, "insert.closeHeader", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        if redo {
+            run(&mut s, "edit.redo", json!({}));
+        } else {
+            run(&mut s, "insert.closeHeader", json!({}));
+        }
+        assert_eq!(written(&s), if redo { "1 two| three" } else { "one two| three" });
+    }
+}
+
+#[test]
+fn a_reverted_replace_all_restores_the_body_selection() {
+    let mut s = doc("one [two] three");
+    run(&mut s, "insert.editHeader", json!({}));
+    let snapshot = s.edit_snapshot();
+    run(&mut s, "edit.replaceAll", json!({"text": "one", "with": "longer"}));
+    s.restore(snapshot);
+    run(&mut s, "insert.closeHeader", json!({}));
+    assert_eq!(written(&s), "one [two] three");
+}
+
+#[test]
+fn a_tracked_replacement_can_remove_the_authors_own_text() {
+    let mut s = doc("| next");
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "text.insert", json!({"text": "café", "raw": true}));
+    run(&mut s, "insert.editFooter", json!({}));
+    run(&mut s, "edit.replaceAll", json!({"text": "café", "with": "茶"}));
+    run(&mut s, "insert.closeHeader", json!({}));
+    assert_eq!(written(&s), "茶| next");
+}
