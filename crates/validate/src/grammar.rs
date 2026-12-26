@@ -40,6 +40,7 @@
 //! message, leaving the shared [`crate::Finding`] struct and every pre-existing
 //! rule's output untouched.
 
+use std::borrow::{Borrow, Cow};
 use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
@@ -213,42 +214,92 @@ struct InternedUri {
     prefix_hasher: ChunkHasher,
 }
 
-/// Per-part namespace URI interner. Stores each distinct non-modelled URI's
-/// lossy UTF-8 text once (shared via `Arc<str>` between the lookup map and the
-/// indexed table) so retained memory never scales with `(child names * URI length)`
-/// or `(element depth * URI length)`.
+/// Lookup key for raw namespace URI bytes in [`NsInterner::by_uri`]. Valid
+/// UTF-8 URIs share the canonical [`Arc<str>`] stored in [`NsInterner::uris`]
+/// (zero duplicate storage); distinct invalid-UTF-8 raw byte sequences are
+/// stored once in `Box<[u8]>` so repeated lookups hit on raw bytes before any
+/// UTF-8 scan while preserving lossy UTF-8 equivalence.
+enum RawUriKey {
+    Utf8(Arc<str>),
+    Invalid(Box<[u8]>),
+}
+
+impl RawUriKey {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            RawUriKey::Utf8(s) => s.as_bytes(),
+            RawUriKey::Invalid(b) => b,
+        }
+    }
+}
+
+impl Borrow<[u8]> for RawUriKey {
+    fn borrow(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl PartialEq for RawUriKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for RawUriKey {}
+
+impl std::hash::Hash for RawUriKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self.as_bytes(), state);
+    }
+}
+
+/// Per-part namespace URI interner. Looks up raw URI bytes first so cache hits
+/// avoid any UTF-8 validation pass, prepares lossy UTF-8 text only on a miss,
+/// and shares each distinct canonical UTF-8 URI via one `Arc<str>` between the
+/// lookup map and the indexed table so retained memory never scales with
+/// `(child names * URI length)` or `(element depth * URI length)`.
 #[derive(Default)]
 struct NsInterner {
     hash_state: RandomState,
-    by_uri: HashMap<Arc<str>, usize>,
+    by_uri: HashMap<RawUriKey, usize>,
     uris: Vec<InternedUri>,
 }
 
 impl NsInterner {
-    /// Intern `uri`, storing its lossy UTF-8 text once per part walk and
-    /// returning its stable id.
+    /// Intern `uri`, looking up raw bytes before any UTF-8 pass and preparing
+    /// lossy UTF-8 text only on a miss while preserving lossy equivalence for
+    /// invalid byte sequences.
     fn intern(&mut self, uri: &[u8]) -> usize {
         observation_contract! {
             rules: "-";
-            collections: "field.by_uri*2,field.uris*2";
+            collections: "field.by_uri*4,field.uris*2";
             scope: "per-part namespace URI intern table mapping each distinct non-modelled URI to one stable id";
-            loss: "none within one XML part; distinct URIs are bounded by the part's decoded input bytes";
-            fallback: "stores each distinct URI's lossy UTF-8 text once in Arc<str> and reuses its id across all frames and elements in the part";
+            loss: "none within one XML part; distinct raw and canonical URIs are bounded by the part's decoded input bytes";
+            fallback: "looks up raw bytes first without UTF-8 scanning, stores each distinct valid UTF-8 URI once in Arc<str> (and each distinct invalid-UTF-8 raw sequence once in Box<[u8]> aliased to its canonical lossy Arc<str> id), and reuses its id across all frames and elements in the part";
             package_loss: "independent";
         }
 
-        let text = String::from_utf8_lossy(uri);
-        if let Some(&id) = self.by_uri.get(text.as_ref()) {
+        if let Some(&id) = self.by_uri.get(uri) {
             return id;
         }
-        let id = self.uris.len();
-        let shared: Arc<str> = Arc::from(text.as_ref());
-        let mut prefix_hasher = ChunkHasher::new(&self.hash_state);
-        prefix_hasher.write_bytes(b"{");
-        prefix_hasher.write_bytes(shared.as_bytes());
-        prefix_hasher.write_bytes(b"}");
-        self.uris.push(InternedUri { text: Arc::clone(&shared), prefix_hasher });
-        self.by_uri.insert(shared, id);
+        let lossy = String::from_utf8_lossy(uri);
+        let is_invalid = matches!(lossy, Cow::Owned(_));
+        let id = if is_invalid && let Some(&existing) = self.by_uri.get(lossy.as_bytes()) {
+            existing
+        } else {
+            let id = self.uris.len();
+            let shared: Arc<str> = Arc::from(lossy.as_ref());
+            let mut prefix_hasher = ChunkHasher::new(&self.hash_state);
+            prefix_hasher.write_bytes(b"{");
+            prefix_hasher.write_bytes(shared.as_bytes());
+            prefix_hasher.write_bytes(b"}");
+            self.uris.push(InternedUri { text: Arc::clone(&shared), prefix_hasher });
+            self.by_uri.insert(RawUriKey::Utf8(shared), id);
+            id
+        };
+        if is_invalid {
+            self.by_uri.insert(RawUriKey::Invalid(Box::from(uri)), id);
+        }
         id
     }
 
@@ -3139,5 +3190,51 @@ mod tests {
         let colliding_hash = interner.hash_rendered(NsId::Interned(brace_a), "k00");
         assert!(cap_frame.observe(NsId::Interned(brace_b), "k00", colliding_hash, &interner));
         assert!(cap_frame.capped());
+    }
+
+    #[test]
+    fn interner_raw_lookup_preserves_lossy_equivalence_and_bounds_storage() {
+        // Order 1: invalid sequences first, then valid UTF-8 replacement text, then repeats.
+        let mut a = NsInterner::default();
+        let id_ff = a.intern(b"urn:\xff");
+        let id_fe = a.intern(b"urn:\xfe");
+        let id_rep = a.intern("urn:\u{FFFD}".as_bytes());
+        assert_eq!(id_ff, id_fe);
+        assert_eq!(id_ff, id_rep);
+        assert_eq!(a.get(id_ff), "urn:\u{FFFD}");
+        assert_eq!(a.intern(b"urn:\xff"), id_ff);
+        assert_eq!(a.intern(b"urn:\xfe"), id_ff);
+        assert_eq!(a.intern("urn:\u{FFFD}".as_bytes()), id_ff);
+        assert_eq!(a.uris.len(), 1);
+        assert_eq!(a.by_uri.len(), 3);
+        assert_eq!(Arc::strong_count(&a.uris[0].text), 2);
+
+        // Distinct lossy renderings stay distinct.
+        let id_two = a.intern(b"urn:\xff\xff");
+        assert_ne!(id_two, id_ff);
+        assert_eq!(a.get(id_two), "urn:\u{FFFD}\u{FFFD}");
+
+        // Order 2: valid UTF-8 replacement text first, then distinct invalid raw sequences.
+        let mut b = NsInterner::default();
+        let b_rep = b.intern("urn:\u{FFFD}".as_bytes());
+        let b_ff = b.intern(b"urn:\xff");
+        let b_fe = b.intern(b"urn:\xfe");
+        assert_eq!(b_rep, b_ff);
+        assert_eq!(b_rep, b_fe);
+        assert_eq!(b.intern(b"urn:\xff"), b_rep);
+        assert_eq!(b.intern("urn:\u{FFFD}".as_bytes()), b_rep);
+        assert_eq!(b.uris.len(), 1);
+        assert_eq!(b.by_uri.len(), 3);
+        assert_eq!(Arc::strong_count(&b.uris[0].text), 2);
+
+        // Valid UTF-8 URIs store one shared Arc<str> and zero separate raw copies across repeats.
+        let mut c = NsInterner::default();
+        let first = c.intern(b"urn:example:valid");
+        for _ in 0..16 {
+            assert_eq!(c.intern(b"urn:example:valid"), first);
+        }
+        assert_eq!(c.uris.len(), 1);
+        assert_eq!(c.by_uri.len(), 1);
+        assert_eq!(Arc::strong_count(&c.uris[0].text), 2);
     }
 }
