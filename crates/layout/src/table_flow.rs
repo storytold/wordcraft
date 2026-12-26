@@ -129,14 +129,14 @@ fn start_need_from_layout(
     // Narrowed to well inside the placement checks' 0.01 pt slack, so the need never runs past
     // what placing the row takes (#8449); the cap stops it where f32 can't halve the range further.
     // An at-least row reserves its minimum height, one taller than the page too (`short_of_min`).
-    let reserved = row.props.height.filter(|_| row.props.height_rule == HeightRule::AtLeast).map_or(0.0, |h| (h - 0.01).max(0.0));
-    let (mut lo, mut hi) = (reserved, laid.height + laid.edge);
+    let reserved = row.props.height.filter(|_| row.props.height_rule == HeightRule::AtLeast).unwrap_or(0.0);
+    let (mut lo, mut hi) = (0.0f32, laid.height + laid.edge);
     for _ in 0..40 {
         if hi - lo <= 0.004 {
             break;
         }
         let mid = (lo + hi) / 2.0;
-        if row_can_start(doc, row, laid, mid, page - repeated_height, false) {
+        if reserved <= mid + 0.01 && row_can_start(doc, row, laid, mid, page - repeated_height, false) {
             hi = mid;
         } else {
             lo = mid;
