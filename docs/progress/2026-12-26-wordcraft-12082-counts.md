@@ -1,0 +1,1 @@
+- 2026-12-26 · Count paragraphs without copying paths and reuse list lookups for word counts on file open (#12082).

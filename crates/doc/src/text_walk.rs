@@ -2,6 +2,7 @@ use super::block::{Block, Blocks};
 use super::parts::PartKind;
 use super::position::Path;
 use super::{InlineObject, Numbering, numbering, para, section, styles};
+use std::collections::HashMap;
 
 /// Words in `s`, as Word counts them: tokens separated by whitespace or an em or en dash
 /// (U+2014, U+2013: "stopped—then" and "pages 10–12" are two and three words, #7223) that contain
@@ -64,7 +65,8 @@ pub(crate) fn notes_and_boxes(o: &InlineObject) -> Vec<(u32, &'static [PartKind]
     }
 }
 
-pub(crate) fn walk(bl: &Blocks, prefix: &mut Vec<u32>, out: &mut Vec<Path>, depth: usize) {
+/// Visit each paragraph with its borrowed path, copying it only when the caller needs it.
+pub(crate) fn walk(bl: &Blocks, prefix: &mut Vec<u32>, visit: &mut impl FnMut(&[u32]), depth: usize) {
     if depth > PARA_WALK_DEPTH {
         return;
     }
@@ -72,13 +74,13 @@ pub(crate) fn walk(bl: &Blocks, prefix: &mut Vec<u32>, out: &mut Vec<Path>, dept
         crate::work::steps(1);
         prefix.push(i as u32);
         match &**b {
-            Block::Para(_) => out.push(Path(prefix.clone())),
+            Block::Para(_) => visit(prefix),
             Block::Table(t) => {
                 for (r, row) in t.rows.iter().enumerate() {
                     for (c, cell) in row.cells.iter().enumerate() {
                         prefix.push(r as u32);
                         prefix.push(c as u32);
-                        walk(&cell.blocks, prefix, out, depth + 1);
+                        walk(&cell.blocks, prefix, visit, depth + 1);
                         prefix.pop();
                         prefix.pop();
                     }
@@ -176,40 +178,72 @@ pub(crate) fn text_of(bl: &Blocks, out: &mut String, depth: usize, mode: TextMod
     }
 }
 
-pub(crate) fn story_word_count_of(
-    bl: &Blocks,
-    numbering: &Numbering,
-    styles: &styles::StyleSheet,
-    counters: &mut numbering::Counters,
-    depth: usize,
-) -> usize {
-    if depth > 16 {
-        return 0;
-    }
-    let mut total = 0usize;
-    for b in bl {
-        match &**b {
-            Block::Para(p) => {
-                let n = p.props.numbering.or_else(|| styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
-                if let Some(n) = n
-                    && let Some((label, def)) = counters.next_label(numbering, n.num, n.level)
-                    && !matches!(def.format, section::NumFormat::Bullet | section::NumFormat::None)
-                {
-                    total = total.saturating_add(count_label_words(&label));
+pub(crate) fn story_word_count_of(bl: &Blocks, numbering: &Numbering, styles: &styles::StyleSheet) -> usize {
+    let mut count = WordCount {
+        numbering,
+        index: numbering::NumberingIndex::new(numbering),
+        counters: numbering::Counters::default(),
+        styles,
+        inherited: HashMap::new(),
+    };
+    count.blocks(bl, 0)
+}
+
+/// One story's counters and lookups, shared by its paragraphs and table cells.
+struct WordCount<'a> {
+    numbering: &'a Numbering,
+    index: numbering::NumberingIndex<'a>,
+    counters: numbering::Counters,
+    styles: &'a styles::StyleSheet,
+    inherited: HashMap<&'a str, Option<super::props::NumRef>>,
+}
+
+impl<'a> WordCount<'a> {
+    fn blocks(&mut self, bl: &'a Blocks, depth: usize) -> usize {
+        if depth > PARA_WALK_DEPTH {
+            return 0;
+        }
+        let mut total = 0usize;
+        for b in bl {
+            match &**b {
+                Block::Para(p) => {
+                    total = total.saturating_add(self.label_words(p));
+                    // Only objects need expansion into the text they show.
+                    let words = if p.objects.is_empty() && !p.text.contains(para::OBJ) { count_words(&p.text) } else { count_words(&p.plain_text()) };
+                    total = total.saturating_add(words);
+                    if p.section.is_some() {
+                        self.counters.section_break(self.numbering);
+                    }
                 }
-                total = total.saturating_add(count_words(&p.plain_text()));
-                if p.section.is_some() {
-                    counters.section_break(numbering);
-                }
-            }
-            Block::Table(t) => {
-                for row in &t.rows {
-                    for c in &row.cells {
-                        total = total.saturating_add(story_word_count_of(&c.blocks, numbering, styles, counters, depth + 1));
+                Block::Table(t) => {
+                    for row in &t.rows {
+                        for c in &row.cells {
+                            total = total.saturating_add(self.blocks(&c.blocks, depth + 1));
+                        }
                     }
                 }
             }
         }
+        total
     }
-    total
+
+    fn label_words(&mut self, p: &'a para::Paragraph) -> usize {
+        if self.numbering.nums.is_empty() {
+            return 0;
+        }
+        // Direct numbering (including 0, which suppresses a list) wins. Otherwise
+        // the inherited number depends only on the style, not the paragraph's text.
+        let number = p.props.numbering.or_else(|| {
+            let style = p.props.style.as_deref().unwrap_or("Normal");
+            *self.inherited.entry(style).or_insert_with(|| self.styles.resolve_para(&p.props).numbering)
+        });
+        if let Some(n) = number
+            && n.num != 0
+            && let Some((label, def)) = self.counters.next_label_indexed(&self.index, n.num, n.level)
+            && !matches!(def.format, section::NumFormat::Bullet | section::NumFormat::None)
+        {
+            return count_label_words(&label);
+        }
+        0
+    }
 }
