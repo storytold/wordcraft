@@ -128,6 +128,127 @@ fn the_corner_handle_scales_the_table() {
     assert!(((d1.bottom() - a1.y) - h * 2.0).abs() < 0.5, "{h} → {}", d1.bottom() - a1.y);
 }
 
+#[test]
+fn a_selected_whole_table_scales_rows_on_earlier_pages_too() {
+    let mut s = table_session(10, 3);
+    s.doc.last_section.page_h = 300.0;
+    s.doc.last_section.margin_top = 30.0;
+    s.doc.last_section.margin_bottom = 30.0;
+    let (path, _, _) = s.sel.focus.path.cell().unwrap();
+    let t = s.doc.table_mut(s.sel.focus.story, &path).unwrap();
+    set_widths(t, vec![60.0, 100.0, 150.0]);
+    t.props.cell_margins = Some([0.0, 5.4, 4.0, 5.4]);
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        row.props.height = Some(30.0 + r as f32 * 5.0);
+        row.props.height_rule = HeightRule::Exact;
+    }
+    t.rows[0].props.header = true;
+    s.touch();
+    s.run("table.selectTable", &json!({})).unwrap();
+    let before = s.doc.clone();
+    let undo = s.undo_steps_so_far();
+
+    let l = s.layout();
+    let (page, target) =
+        (0..l.pages.len()).rev().find_map(|p| tables_on(&l, &s.doc, p).into_iter().find(|t| t.table == path && t.ends_here).map(|t| (p, t))).unwrap();
+    assert!(page > 0);
+    assert!(target.rows.iter().any(|r| r.row == 0), "the header repeats on the handle page");
+    assert!(!target.rows.iter().any(|r| r.row == 1), "a body row is absent from the handle page");
+    let row_heights = |l: &DocLayout| {
+        (0..10)
+            .map(|r| {
+                l.pages
+                    .iter()
+                    .flat_map(|p| &p.items)
+                    .find_map(|item| match item {
+                        Placed::Cell { table, row, cell: 0, rect, .. } if *table == path && *row == r => Some(rect.h),
+                        _ => None,
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let initial_heights = row_heights(&l);
+    let widths = target.widths();
+    let scale = 0.75;
+    let handle = target.handle();
+    let (x, y) = (handle.x + HANDLE / 2.0, handle.y + HANDLE / 2.0);
+    let drag = json!({
+        "page": page, "x": x, "y": y,
+        "toX": x + (scale - 1.0) * (target.right() - target.left()),
+        "toY": y + (scale - 1.0) * (target.bottom() - target.top()),
+    });
+    s.run("table.resizeDrag", &drag).unwrap();
+
+    let got = row_heights(&s.layout());
+    for (row, (actual, original)) in got.iter().zip(&initial_heights).enumerate() {
+        assert!((actual - original * scale).abs() < 0.1, "row {row}: {original} → {actual}");
+    }
+    let resized = first_table(&s);
+    assert!(resized.rows.iter().all(|r| r.props.height_rule == HeightRule::Exact));
+    for (actual, original) in resized.grid.iter().zip(&widths) {
+        assert!((actual - original * scale).abs() < 0.1, "column: {original} → {actual}");
+    }
+    assert_eq!(s.undo_steps_so_far(), undo + 1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, before);
+
+    // The same drag with just a caret keeps the existing page-local row sizing behavior.
+    let cell = cell_rect(&mut s, 1, 0);
+    s.run("caret.set", &json!({"page": 0, "x": cell.x + cell.w / 2.0, "y": cell.y + cell.h / 2.0})).unwrap();
+    s.run("table.resizeDrag", &drag).unwrap();
+    assert!((cell_rect(&mut s, 1, 0).h - initial_heights[1]).abs() < 0.1);
+}
+
+#[test]
+fn a_selected_whole_table_scales_the_full_height_of_a_split_row() {
+    let mut s = table_session(2, 1);
+    s.doc.last_section.page_h = 300.0;
+    s.doc.last_section.margin_top = 30.0;
+    s.doc.last_section.margin_bottom = 30.0;
+    let (path, _, _) = s.sel.focus.path.cell().unwrap();
+    let t = s.doc.table_mut(s.sel.focus.story, &path).unwrap();
+    t.rows[0].props.height_rule = HeightRule::AtLeast;
+    t.rows[0].props.height = Some(450.0);
+    let text = "This row continues across the next page. ".repeat(40);
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&text, Default::default()))];
+    s.touch();
+    s.run("table.selectTable", &json!({})).unwrap();
+
+    let fragments = |l: &DocLayout| {
+        l.pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter_map(|item| match item {
+                Placed::Cell { table, row: 0, cell: 0, rect, .. } if *table == path => Some(rect.h),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let l = s.layout();
+    let before = fragments(&l);
+    assert!(before.len() > 1, "the first row is split: {before:?}");
+    let (page, target) =
+        (0..l.pages.len()).rev().find_map(|p| tables_on(&l, &s.doc, p).into_iter().find(|t| t.table == path && t.ends_here).map(|t| (p, t))).unwrap();
+    let scale = 1.25;
+    let handle = target.handle();
+    let (x, y) = (handle.x + HANDLE / 2.0, handle.y + HANDLE / 2.0);
+    s.run(
+        "table.resizeDrag",
+        &json!({
+            "page": page, "x": x, "y": y, "toX": x,
+            "toY": y + (scale - 1.0) * (target.bottom() - target.top()),
+        }),
+    )
+    .unwrap();
+    let after = fragments(&s.layout());
+    let want = before.iter().sum::<f32>() * scale;
+    assert!((after.iter().sum::<f32>() - want).abs() < 0.1, "{before:?} → {after:?}, want {want}");
+    let resized = first_table(&s);
+    assert_eq!(resized.rows[0].props.height_rule, HeightRule::AtLeast);
+    assert_eq!(resized.rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), text);
+}
+
 /// #10305: a right-to-left table's drags are mirrored, its first column drawn at the right. A
 /// border between columns moves the way it's dragged, the column on its left making up the
 /// difference so the table keeps its edges; its right edge, where it starts, moves with its first
