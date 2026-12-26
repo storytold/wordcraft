@@ -9,7 +9,7 @@ use craft::ui::canvas::{CanvasTool, ToolAction, ToolContext, ToolPath, ToolPoint
 use craft::ui::primitives::{Draw, IconMark};
 use craft::ui::style::DataColor;
 
-use super::links::{field_showing_code, follow_link, is_generated_bookmark_link, link_under};
+use super::links::{field_showing_code, follow_link, is_generated_bookmark_link, link_under, note_under};
 use super::revision_tip::revision_under;
 use super::story::{double_click_leaves, enters_header_footer, in_text_box, part_kind, text_box_host};
 use super::{CanvasState, DocLayout, PartKind, Pos, Pos2, StoryRef, WordApp, json};
@@ -202,6 +202,14 @@ impl<'a> PageTextTool<'a> {
         object.or_else(|| layout.hit(page, x, y, story).and_then(|at| link_under(app, layout, page, x, y, &at)))
     }
 
+    fn note_at(&self, pos: Pos2) -> Option<Pos> {
+        let app = &*self.app;
+        let (page, x, y) = page_of(self.body.pages, pos)?;
+        let story = pointer_story(app, &self.layout, page, x, y, app.session.sel.focus.story);
+        let at = self.layout.hit(page, x, y, story)?;
+        note_under(app, &self.layout, page, x, y, &at)
+    }
+
     /// The tip for the link under `pos`: where it goes and how to follow it.
     fn link_tip(&self, pos: Pos2) -> Option<String> {
         let link = self.link_at(pos, true)?;
@@ -262,6 +270,7 @@ fn paint_highlighter_pen(draw: &Draw<'_>, p: Pos2, name: &str) {
 
 impl CanvasTool for PageTextTool<'_> {
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
+        self.app.canvas.note_press = None;
         let layout = self.layout.clone();
         let object = ObjectGesture::press(self.app, &layout, self.body, pointer, cx);
         // A press on a Behind Text object is also a press on the text under it until it becomes a drag.
@@ -293,6 +302,7 @@ impl CanvasTool for PageTextTool<'_> {
     }
 
     fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        self.app.canvas.note_press = None;
         let layout = self.layout.clone();
         if let Some(mut g) = self.app.canvas.object_gesture.take() {
             g.drag(self.app, &layout, self.body, pointer, cx);
@@ -309,6 +319,7 @@ impl CanvasTool for PageTextTool<'_> {
     }
 
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        let note_press = self.app.canvas.note_press.take();
         let layout = self.layout.clone();
         let selected = self.app.canvas.dragging;
         if let Some(g) = self.app.canvas.object_gesture.take() {
@@ -319,6 +330,18 @@ impl CanvasTool for PageTextTool<'_> {
                 self.app.canvas.unit_drag = None;
                 return;
             }
+        }
+        if let Some(at) = note_press
+            && !pointer.mods.shift
+            && !pointer.mods.alt
+            && !pointer.mods.cmd
+            && self.note_at(pointer.pos).as_ref() == Some(&at)
+        {
+            self.app.canvas.dragging = false;
+            self.app.canvas.column_drag = None;
+            self.app.canvas.unit_drag = None;
+            let _ = self.app.run("references.followNote", json!({"pos": at}));
+            return;
         }
         if let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) {
             let story = self.app.session.sel.focus.story;
@@ -340,12 +363,18 @@ impl CanvasTool for PageTextTool<'_> {
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         // PLAN: assumed `ToolContext::tip(&mut self, tip: impl Into<Tooltip>)` (canvas-w1, S-L238).
         // A link's tip comes first: following the link is what a click there can do.
-        if let Some(tip) = self.link_tip(pointer.pos).or_else(|| self.revision_tip(pointer.pos)) {
+        let note = self.app.session.painter.is_none() && self.note_at(pointer.pos).is_some();
+        if let Some(tip) = note
+            .then(|| tl!("Click to follow note reference").to_string())
+            .or_else(|| self.link_tip(pointer.pos))
+            .or_else(|| self.revision_tip(pointer.pos))
+        {
             cx.tip(tip);
         }
     }
 
     fn cancel(&mut self, _reason: CancelReason, _cx: &mut ToolContext<'_>) {
+        self.app.canvas.note_press = None;
         if let Some(g) = self.app.canvas.object_gesture.take() {
             g.cancel(self.app);
         }
@@ -383,6 +412,9 @@ impl CanvasTool for PageTextTool<'_> {
         }
         if self.app.session.painter.is_some() {
             return Cursor::System(CursorIcon::Copy);
+        }
+        if !pointer.mods.shift && !pointer.mods.alt && self.note_at(pointer.pos).is_some() {
+            return Cursor::System(CursorIcon::PointingHand);
         }
         // Word: Ctrl/⌘ held over a link shows the hand, as a click there follows it.
         // A text box's own link only follows when Shift is not held; inner text links follow either way.
@@ -549,6 +581,19 @@ fn handle_primary_press(
         return true;
     }
     let Some(pos) = layout.hit(page, x, y, story) else { return true };
+    if !mods.shift
+        && !mods.alt
+        && app.session.painter.is_none()
+        && let Some(at) = note_under(app, layout, page, x, y, &pos)
+    {
+        if mods.command {
+            let _ = app.run("references.followNote", json!({"pos": at}));
+            return true;
+        }
+        if clicks <= 1 {
+            app.canvas.note_press = Some(at);
+        }
+    }
     // Ctrl/⌘+click follows a hyperlink.
     if mods.command
         && let Some(link) = link_under(app, layout, page, x, y, &pos)
@@ -567,7 +612,11 @@ fn handle_primary_press(
     }
     app.canvas.column_drag = None;
     let previous_story = app.session.sel.focus.story;
-    let _ = app.run("caret.set", json!({"pos": pj, "extend": mods.shift}));
+    if app.canvas.note_press.is_some() {
+        let _ = app.run_keep_view("caret.set", json!({"pos": pj}));
+    } else {
+        let _ = app.run("caret.set", json!({"pos": pj, "extend": mods.shift}));
+    }
     // Open Shape Format on entry when it has a target. Further clicks keep a tab the user chose.
     if !mods.shift
         && !mods.command

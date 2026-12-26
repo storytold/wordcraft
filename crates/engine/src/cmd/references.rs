@@ -25,6 +25,7 @@ pub use fields::{
 };
 pub(crate) use fields::{page_at, page_formats, page_label, page_text, refresh_template_fields};
 pub(super) use notes::note_options;
+pub use notes::note_reference_at_caret;
 use notes::{note, note_refs};
 pub use properties::{bookmark_text, date_picture};
 #[cfg(test)]
@@ -82,6 +83,9 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .key(super::non_mac("Alt+Shift+> / Alt+Shift+."))
         .pure(),
+        CommandSpec::new("references.followNote", "Follow Note Reference", "References › Footnotes", notes::follow_note)
+            .params(r#"{"pos"?: Pos (the reference mark; default: the mark beside the caret or the current note)}"#)
+            .pure(),
         CommandSpec::new("references.notes", "Show Notes", "References › Footnotes", |s, _| {
             let mut out = Vec::new();
             for (id, part) in &s.doc.parts {

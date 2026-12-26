@@ -28,6 +28,79 @@ pub(super) fn note(s: &mut Session, v: &Value, kind: NoteKind) -> CmdResult {
     Ok(json!({"id": id}))
 }
 
+fn reference_at(doc: &wordcraft_doc::Document, pos: &Pos) -> Option<(NoteKind, u32)> {
+    match doc.para_at(pos)?.object_at(pos.off)? {
+        InlineObject::NoteRef { kind, id, .. } => Some((*kind, *id)),
+        _ => None,
+    }
+}
+
+fn reference_at_caret(s: &Session) -> Option<(NoteKind, u32)> {
+    let at = &s.sel.focus;
+    if let StoryRef::Part(id) = at.story
+        && let Some(part) = s.doc.parts.get(&id)
+    {
+        match part.kind {
+            PartKind::Footnote => return Some((NoteKind::Footnote, id)),
+            PartKind::Endnote => return Some((NoteKind::Endnote, id)),
+            _ => {}
+        }
+    }
+    reference_at(&s.doc, at).or_else(|| {
+        let prev = at.off.checked_sub(wordcraft_doc::para::OBJ.len_utf8())?;
+        reference_at(&s.doc, &Pos { off: prev, ..at.clone() })
+    })
+}
+
+/// Whether the context menu can offer Follow Note Reference at the caret.
+pub fn note_reference_at_caret(s: &Session) -> bool {
+    reference_at_caret(s).is_some()
+}
+
+/// Follow the mark in either direction by its part id, even when two notes display the same number
+/// or custom mark. An explicit position must identify the actual object.
+pub(super) fn follow_note(s: &mut Session, v: &Value) -> CmdResult {
+    let (from, reference) = if let Some(value) = v.get("pos") {
+        let pos = crate::cmd::parse_pos(value).ok_or_else(|| CmdError::Params("bad `pos`".into()))?;
+        (pos.story, reference_at(&s.doc, &pos))
+    } else {
+        (s.sel.focus.story, reference_at_caret(s))
+    };
+    let (kind, id) = reference.ok_or_else(|| CmdError::Failed("Place the caret at a footnote or endnote reference".into()))?;
+    let target_kind = match kind {
+        NoteKind::Footnote => PartKind::Footnote,
+        NoteKind::Endnote => PartKind::Endnote,
+    };
+    let note = StoryRef::Part(id);
+    if s.doc.parts.get(&id).is_none_or(|p| p.kind != target_kind) {
+        return Err(CmdError::Failed("The referenced note is missing".into()));
+    }
+    let to = if from == note {
+        // The note contains its own mark. Search the reachable stories for its anchor elsewhere.
+        s.doc
+            .counted_stories()
+            .into_iter()
+            .filter(|story| *story != note)
+            .find_map(|story| {
+                s.doc.para_paths(story).into_iter().find_map(|path| {
+                    let para = s.doc.para(story, &path)?;
+                    let off = para.objects_with_offsets().find_map(|(off, obj)| {
+                        matches!(obj, InlineObject::NoteRef { kind: k, id: n, .. } if *k == kind && *n == id).then_some(off)
+                    })?;
+                    Some(Pos { story, path, off })
+                })
+            })
+            .ok_or_else(|| CmdError::Failed("The note's reference is missing".into()))?
+    } else {
+        let start = s.doc.start_of(note);
+        if s.doc.para_at(&start).is_none() {
+            return Err(CmdError::Failed("The referenced note has no text".into()));
+        }
+        start
+    };
+    s.run("caret.set", &json!({"pos": to}))
+}
+
 /// `references.noteOptions`: footnote or endnote placement, number format, start and restart,
 /// for the whole document (each section then follows it) or the selection's sections.
 pub(in crate::cmd) fn note_options(s: &mut Session, v: &Value) -> CmdResult {

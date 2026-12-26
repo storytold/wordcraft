@@ -1,5 +1,20 @@
 use super::{DocLayout, Pos, WordApp};
 
+/// Like a hyperlink hit, the note mark must be under the pointer, not merely beside the snapped caret.
+pub(super) fn note_under(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32, pos: &Pos) -> Option<Pos> {
+    let doc = &app.session.doc;
+    let para = doc.para_at(pos)?;
+    let at = wordcraft_geom::Point::new(x, y);
+    [Some(pos.off), pos.off.checked_sub(wordcraft_doc::para::OBJ.len_utf8())].into_iter().flatten().find_map(|off| {
+        if !matches!(para.object_at(off), Some(wordcraft_doc::InlineObject::NoteRef { .. })) {
+            return None;
+        }
+        let from = Pos { off, ..pos.clone() };
+        let to = Pos { off: para.next_boundary(off), ..pos.clone() };
+        layout.selection_rects(doc, &from, &to, page).into_iter().any(|(pi, r)| pi == page && r.contains(at)).then_some(from)
+    })
+}
+
 /// The simple field at or just before `pos` when it shows its code (View › Field Codes, or its
 /// own toggle): where it is.
 pub(super) fn field_showing_code(app: &WordApp, pos: &wordcraft_doc::Pos) -> Option<wordcraft_doc::Pos> {
