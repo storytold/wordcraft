@@ -69,6 +69,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         "paragraph" | "asianTypography" => paragraph::open(app, name, params, parent),
         "tabs" | "borders" | "pageBorders" | "shading" => dialogs_para::open(app, name, params, parent),
         "defineList" | "trackChangesOptions" => dialogs_lists::open(app, name, params, parent),
+        "defineListStyle" => dialogs_list_style::open(app, name, params, parent),
         "dateTime" | "columns" | "symbol" | "specialCharacters" | "field" | "insertSmartArt" | "changeChartType" | "insertChart" | "chartData"
         | "dropCap" => dialogs_insert::open(app, name, params, parent),
         "pageSetup" => page_setup::open(app, name, params, parent),
@@ -111,6 +112,7 @@ pub mod dialogs_chart;
 pub mod dialogs_controls;
 pub mod dialogs_insert;
 pub mod dialogs_layout;
+pub mod dialogs_list_style;
 pub mod dialogs_lists;
 pub mod dialogs_notes;
 pub mod dialogs_para;

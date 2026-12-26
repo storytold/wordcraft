@@ -20,7 +20,7 @@ use serde_json::Value;
 use wordcraft_doc::props::Rgb;
 
 use super::dialogs_insert::symbol::{SymbolDialog, SymbolPick, SymbolRequest};
-use super::font::{FontForm, FontRequest};
+use super::font::{FontAnswer, FontForm, FontRequest};
 use crate::WordApp;
 
 /// What a settle hook says about itself after a pass.
@@ -176,8 +176,8 @@ pub(crate) enum Asks {
 pub(crate) enum ChildAnswer {
     /// The character the Symbol dialog picked.
     Symbol(SymbolPick),
-    /// The Font form as it was confirmed.
-    Font(Box<FontForm>),
+    /// The Font form's confirmed answer for a list-label dialog.
+    Font(Box<FontAnswer>),
     /// The colour More Colors confirmed for `field`, as `RRGGBB`.
     Color {
         /// The form's colour field.
@@ -247,6 +247,14 @@ pub(crate) trait WordForm: Clone + Default + PartialEq + Serialize + Deserialize
     fn extra_buttons(&self) -> Vec<FooterButton> {
         Vec::new()
     }
+    /// Whether the form draws extra controls at the start of the footer (before Cancel/OK).
+    fn has_footer_extra(&self) -> bool {
+        false
+    }
+    /// Extra controls placed at the start of the footer (e.g., Word's `Format ▾` menu).
+    fn footer_extra(&self, ui: &mut Ui, asks: &mut Vec<Asks>) {
+        let _ = (ui, asks);
+    }
     /// The extra button at `at` was picked, in the pass it was picked; may change the form and returns the commands to
     /// run, empty for none.
     fn extra(&mut self, at: usize) -> Vec<(String, Value)> {
@@ -256,6 +264,10 @@ pub(crate) trait WordForm: Clone + Default + PartialEq + Serialize + Deserialize
     /// A child dialog answered.
     fn answer(&mut self, answer: ChildAnswer) {
         let _ = answer;
+    }
+    /// The payload mailed to `parent` when OK finishes this form; the default is [`serde_json::to_value`].
+    fn mail(&self) -> Option<Value> {
+        serde_json::to_value(self).ok()
     }
     /// Copies read-only app data (fonts, palette, unit, a preview) into the form's `#[serde(skip)]` fields; runs before
     /// every pass of the dialog.
@@ -363,6 +375,8 @@ impl<F: WordForm> StackDialog for FormHost<F> {
         let buttons_kind = self.form.buttons();
         let buttons = self.form.extra_buttons();
         let collection = self.form.collection_body();
+        let footer_snapshot = self.form.has_footer_extra().then(|| self.form.clone());
+        let footer_asks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let waiting = self.held.is_waiting();
         let FormHost { form, held, parent, accepts, pending, asks, .. } = self;
         let mut dialog = FormDialog::new(title, Bind::bound(&mut *form)).held(held).buttons(buttons_kind).collection_body(collection);
@@ -375,11 +389,18 @@ impl<F: WordForm> StackDialog for FormHost<F> {
         if !buttons.is_empty() {
             dialog = dialog.extra_buttons(buttons);
         }
+        if let Some(snapshot) = footer_snapshot {
+            let footer_asks = std::rc::Rc::clone(&footer_asks);
+            dialog = dialog.footer_extra(move |ui| {
+                snapshot.footer_extra(ui, &mut footer_asks.borrow_mut());
+            });
+        }
         let mut can_accept = false;
         let out = dialog.show(ui, |ui, cx, values| {
             can_accept = values.body(ui, cx, asks);
             can_accept && !waiting
         });
+        asks.extend(footer_asks.borrow_mut().drain(..));
         *accepts = can_accept;
         let extra = out.picked.and_then(|picked| picked.checked_sub(2)).map(|at| Pending { at, commands: form.extra(at) });
         match (out.accepted, out.closed, extra) {
@@ -523,7 +544,7 @@ fn form_settle<F: WordForm>(app: &mut WordApp, ctx: &Context, id: DialogId) -> S
                 done.form.applied(app, Filed::Extra(at), outcome(&ran));
                 ctx.request_repaint();
             } else if let Some(parent) = done.parent
-                && let Ok(value) = serde_json::to_value(&done.form)
+                && let Some(value) = done.form.mail()
             {
                 app.dialog_answers.push((parent, done.form.key().to_owned(), value));
                 ctx.request_repaint();
@@ -620,9 +641,9 @@ fn form_settle<F: WordForm>(app: &mut WordApp, ctx: &Context, id: DialogId) -> S
     let font_key = FontForm::default().key();
     for (_, key, value) in mailed {
         if key == font_key
-            && let Ok(form) = serde_json::from_value::<FontForm>(value.clone())
+            && let Ok(answer) = serde_json::from_value::<FontAnswer>(value.clone())
         {
-            answers.push(ChildAnswer::Font(Box::new(form)));
+            answers.push(ChildAnswer::Font(Box::new(answer)));
         } else {
             answers.push(ChildAnswer::Form { key, value });
         }
