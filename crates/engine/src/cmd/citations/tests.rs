@@ -593,6 +593,31 @@ fn cross_reference_to_a_bookmark_shows_its_text() {
 }
 
 #[test]
+fn cross_reference_to_a_bookmark_holding_an_equation_refuses_text() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Sum \t(1) end\nSee "));
+    let at = |off: usize| Pos { story: StoryRef::Body, path: Path::top(0), off };
+    let eq = InlineObject::Equation { linear: "a/b".into(), display: false, math: Default::default() };
+    s.doc.insert_object(&at(4), eq, &CharProps::default()).unwrap();
+    let len = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    s.sel = Selection { anchor: at(0), focus: at(len - 4) };
+    s.run("insert.bookmark", &json!({"name": "Whole"})).unwrap();
+    s.run("select.text", &json!({"text": "end"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "Beside"})).unwrap();
+    s.run("select.text", &json!({"text": "See"})).unwrap();
+    for v in [json!({"to": "bookmark", "target": "Whole"}), json!({"to": "bookmark", "target": "Whole", "show": "text"})] {
+        let err = s.run("insert.crossReference", &v).unwrap_err();
+        assert!(matches!(err, CmdError::Disabled(_)), "{err:?}");
+    }
+    assert!(fields(&s).is_empty(), "no REF field should be inserted: {:?}", fields(&s));
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().plain_text(), "See ");
+    // Page references to the equation bookmark and text references beside it still work.
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "bookmark", "target": "Whole", "show": "page"})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "bookmark", "target": "Beside"})).unwrap();
+    assert_eq!(fields(&s), vec![("PAGEREF Whole \\h".to_string(), "1".to_string()), ("REF Beside \\h".to_string(), "end".to_string())]);
+}
+
+#[test]
 fn cross_reference_inside_its_own_target_paragraph() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns"));
     s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
