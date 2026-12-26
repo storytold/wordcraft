@@ -1,6 +1,6 @@
 # Layout and pagination parity with Microsoft Word
 
-> **Last updated:** 2026-12-25 · AutoFit keeps a grid within 0.5 pt of the table width. A larger mismatch lets consistent point-width rows take precedence if their total is within 0.5 pt (#9142).
+> **Last updated:** 2026-12-25 · AutoFit replaces a grid with the cell boundaries when every row declares the same consistent point-width boundaries (as `apply_cell_widths` checks). Otherwise a complete point-width row replaces it only when the grid total differs from the table width by more than 0.5 pt and the row total matches the table width within 0.5 pt (#9142).
 
 > **Drop caps** · 2026-12-17 · Text in the following paragraphs now wraps beside a dropped initial that extends below its own paragraph (#7934).
 

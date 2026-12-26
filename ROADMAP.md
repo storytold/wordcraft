@@ -154,7 +154,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
-- 2026-12-25 · AutoFit keeps a grid within 0.5 pt of the table width. A larger mismatch lets consistent point-width rows take precedence if their total is within 0.5 pt (#9142).
+- 2026-12-25 · AutoFit replaces a grid with the cell boundaries when every row declares the same consistent point-width boundaries (as `apply_cell_widths` checks). Otherwise a complete point-width row replaces it only when the grid total differs from the table width by more than 0.5 pt and the row total matches the table width within 0.5 pt (#9142).
 - 2026-12-21: Layout: text in Apple's Helvetica takes 1.2 em lines, as in Word for Mac, instead of its own one em: a form whose empty paragraphs are set in Helvetica no longer starts its pages higher than Word does (#9320).
 - 2026-11-22: On desktop, Ctrl/⌘+click on a hyperlink opens only web links with a host and email links that parse as URLs, and hands the parsed URL to the system, with any `|` percent-encoded. A link such as `https://example.com:99999/` used to pass the scheme check, and the desktop opener then read it as a local file path. The web build checks only the scheme; the browser's `window.open` never opens a local file. (#3732)
 - 2026-12-20: AutoFit tables no longer squeeze neighbouring text columns because of paragraph indents in empty unnumbered cells (part of #11535).
