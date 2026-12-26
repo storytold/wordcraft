@@ -200,6 +200,9 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .pure(),
         CommandSpec::new("document.layout", "Layout Summary", "Agents", layout_summary).pure(),
+        CommandSpec::new("document.blockRects", "Block Rectangles", "Agents", block_rects)
+            .params(r#"{"from": n, "to"?: n} → {"rects": [{"block": n, "page": n, "rect": {"x": pt, "y": pt, "w": pt, "h": pt}}]} — inclusive body block range (default one block), zero-based blocks and pages, from the page’s top left. One entry per laid-out block per page."#)
+            .pure(),
         CommandSpec::new("document.setText", "Replace Document Text", "Agents", |s, v| {
             let text = p::req_str(v, "text")?;
             let d = Document::from_text(text);
@@ -1043,6 +1046,49 @@ fn paragraph(s: &mut Session, v: &Value) -> CmdResult {
     Ok(result)
 }
 
+/// Page-local bounds of top-level body blocks. Use the same line bands as hit testing,
+/// but a table's outer cells include the padding and blank space its text leaves out.
+fn block_rects(s: &mut Session, v: &Value) -> CmdResult {
+    use wordcraft_geom::Rect;
+    use wordcraft_layout::{Placed, hit::page_lines};
+
+    let index = |key: &str| {
+        v.get(key)
+            .and_then(Value::as_f64)
+            .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < s.doc.body.len() as f64)
+            .map(|n| n as usize)
+            .ok_or_else(|| CmdError::Params(format!("`{key}` must index a body block")))
+    };
+    let from = index("from")?;
+    let to = if v.get("to").is_some() { index("to")? } else { from };
+    if to < from {
+        return Err(CmdError::Params("`to` precedes `from`".into()));
+    }
+    let mut rects = Vec::new();
+    for (page, p) in s.layout().pages.iter().enumerate() {
+        let mut bounds = std::collections::BTreeMap::new();
+        let mut include = |path: &wordcraft_doc::Path, rect: Rect| {
+            if let [block] = path.0.as_slice()
+                && (from..=to).contains(&(*block as usize))
+            {
+                bounds.entry(*block).and_modify(|r: &mut Rect| *r = r.union(&rect)).or_insert(rect);
+            }
+        };
+        for l in page_lines(p, StoryRef::Body) {
+            include(l.path, Rect::new(l.left, l.top, l.right - l.left, l.bottom - l.top));
+        }
+        for item in &p.items {
+            if let Placed::Cell { story: StoryRef::Body, table, rect, .. } = item {
+                include(table, *rect);
+            }
+        }
+        for (block, rect) in bounds {
+            rects.push(json!({"block": block, "page": page, "rect": rect}));
+        }
+    }
+    Ok(json!({"rects": rects}))
+}
+
 fn layout_summary(s: &mut Session, _: &Value) -> CmdResult {
     let l = s.layout();
     let pages: Vec<Value> = l
@@ -1060,6 +1106,54 @@ fn layout_summary(s: &mut Session, _: &Value) -> CmdResult {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_rects_follow_a_paragraph_onto_later_pages_without_moving_the_selection() {
+        let mut s = Session::new(Document::from_text(&format!("First\n{}", "wrap here ".repeat(1100))));
+        s.sel.focus.off = 3;
+        let selection = s.sel.clone();
+        let layout = s.layout();
+        assert!(layout.pages.len() > 1);
+        let result = s.run("document.blockRects", &json!({"from": 1})).unwrap();
+        let rects = result["rects"].as_array().unwrap();
+        assert_eq!(rects.len(), layout.pages.len());
+        for (page, entry) in rects.iter().enumerate() {
+            assert_eq!(entry["block"], 1);
+            assert_eq!(entry["page"], page);
+            let r: wordcraft_geom::Rect = serde_json::from_value(entry["rect"].clone()).unwrap();
+            assert!(r.x > 0.0 && r.y > 0.0 && r.w > 0.0 && r.h > 0.0);
+            let lines = wordcraft_layout::hit::page_lines(&layout.pages[page], StoryRef::Body);
+            for line in lines.iter().filter(|l| *l.path == wordcraft_doc::Path::top(1)) {
+                assert!(r.y <= line.top && r.bottom() + 0.01 >= line.bottom);
+            }
+        }
+        assert_eq!(s.sel, selection);
+        assert!(!s.dirty);
+    }
+
+    #[test]
+    fn block_rects_cover_a_tables_cells_and_refuse_invalid_ranges() {
+        let mut d = Document::from_text("First");
+        d.body.push(std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(2, 2, 200.0))));
+        let mut s = Session::new(d);
+        let result = s.run("document.blockRects", &json!({"from": 0, "to": 1})).unwrap();
+        let rects = result["rects"].as_array().unwrap();
+        assert_eq!(rects.len(), 2);
+        let table: wordcraft_geom::Rect = serde_json::from_value(rects[1]["rect"].clone()).unwrap();
+        let cells = s.layout().pages[0]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                wordcraft_layout::Placed::Cell { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        assert_eq!(table, cells);
+        for bad in [json!({}), json!({"from": -1}), json!({"from": 0.5}), json!({"from": 1, "to": 0}), json!({"from": 0, "to": 2})] {
+            assert!(matches!(s.run("document.blockRects", &bad), Err(CmdError::Params(_))));
+        }
+    }
 
     #[test]
     fn headless_saves_without_recovery_never_enable_in_place_profile_backups() {
