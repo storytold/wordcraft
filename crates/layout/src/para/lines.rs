@@ -343,12 +343,21 @@ impl<'e> Breaker<'e> {
             // Before Word 2013 layout the indents close no gap to an empty paragraph (without a list
             // label, which is drawn at the indent and needs the room there).
             let alone = self.n == 0 && pl.label.is_none() && !self.layout_2013 && !self.tight_indent;
-            let bounds = if alone { (lo.min(0.0), self.base_right.max(self.width)) } else { (lo, self.base_right) };
+            let bounds = if alone { (lo.min(column_left), self.base_right.max(self.width)) } else { (lo, self.base_right) };
             match row_spans(self.exclusions, row, bounds, (column_left, self.width), self.tight_indent, self.layout_2013)
                 .map(|mut spans| (spans.pop_front(), spans))
             {
-                Ok((Some((a, b)), rest)) => {
-                    let (a, b) = if alone { (a.max(lo), b.min(self.base_right)) } else { (a, b) };
+                Ok((Some(gap), rest)) => {
+                    // The gap the indents leave some of, else the first one whole: held to indents
+                    // past it, the mark would be over the object or off the page.
+                    let within = |(a, b): (f32, f32)| (a.max(lo), b.min(self.base_right));
+                    let (a, b) = if !alone {
+                        gap
+                    } else if gap == bounds {
+                        within(gap)
+                    } else {
+                        std::iter::once(gap).chain(rest.iter().copied()).map(within).find(|(a, b)| a < b).unwrap_or(gap)
+                    };
                     // Under Word 2003's indent rules a row can start left of the indent too.
                     let moved = if self.tight_indent { (a - lo).abs() > 0.01 } else { a > lo };
                     let narrowed = !rest.is_empty() || moved || b < self.base_right;

@@ -3,10 +3,10 @@
 //! `line-anchor-follows-push` are the evidence.
 
 use super::{lay, rect_shape, shapes};
-use crate::{Arc, Placed, StoryRef};
+use crate::{Arc, DocLayout, Placed, StoryRef};
 use wordcraft_doc::para::{Anchor, Float, Wrap};
 use wordcraft_doc::props::{HeightRule, NumRef, TableFloat};
-use wordcraft_doc::{Block, Document, ListKind, Paragraph, Table, para_block};
+use wordcraft_doc::{Block, Document, ListKind, Paragraph, Pos, Table, para_block};
 
 const TABLE_BOTTOM: f32 = 172.0;
 
@@ -16,10 +16,21 @@ fn tops(width: f32, p: Paragraph) -> (f32, Vec<f32>) {
     tops_in(None, width, p)
 }
 
-fn tops_in(compat_mode: Option<u32>, width: f32, mut p: Paragraph) -> (f32, Vec<f32>) {
+fn tops_in(compat_mode: Option<u32>, width: f32, p: Paragraph) -> (f32, Vec<f32>) {
+    let l = beside(compat_mode, (72.0, width), p);
+    let items = &l.pages[0].items;
+    let line = items.iter().find_map(|i| match i {
+        Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [1] => Some(*y),
+        _ => None,
+    });
+    (line.unwrap(), shapes(items).iter().map(|r| r.y).collect())
+}
+
+/// `p` after the floating table, `width` wide from `x` on the page.
+fn beside(compat_mode: Option<u32>, (x, width): (f32, f32), mut p: Paragraph) -> DocLayout {
     crate::test_fonts();
     let mut t = Table::new(1, 1, width);
-    t.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 72.0, ..Default::default() });
+    t.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x, y: 72.0, ..Default::default() });
     t.rows[0].props.height = Some(TABLE_BOTTOM - 72.0);
     t.rows[0].props.height_rule = HeightRule::Exact;
     let mut d = Document::new();
@@ -27,13 +38,7 @@ fn tops_in(compat_mode: Option<u32>, width: f32, mut p: Paragraph) -> (f32, Vec<
     let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
     p.props.numbering = p.props.numbering.map(|n| NumRef { num, ..n });
     d.body = vec![Arc::new(Block::Table(t)), para_block(p)];
-    let l = lay(&d);
-    let items = &l.pages[0].items;
-    let line = items.iter().find_map(|i| match i {
-        Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [1] => Some(*y),
-        _ => None,
-    });
-    (line.unwrap(), shapes(items).iter().map(|r| r.y).collect())
+    lay(&d)
 }
 
 fn para(text: &str, before: f32) -> Paragraph {
@@ -146,4 +151,28 @@ fn indents_move_an_empty_paragraph_below_a_float_only_from_word_2013_layout() {
         let listed = top_of(14, indents, true);
         assert!(listed >= TABLE_BOTTOM, "{indents:?}: an empty list item at {listed}");
     }
+}
+
+/// Before Word 2013 layout. Where in the gap Word puts it is not visible in its PDFs.
+#[test]
+fn an_empty_paragraph_beside_a_float_is_in_a_gap() {
+    let mark_x = |mode, table, (left, right)| {
+        let mut p = para("", 0.0);
+        p.props.indent_left = Some(left);
+        p.props.indent_right = Some(right);
+        beside(Some(mode), table, p).caret(&Pos::body(1, 0)).unwrap().x
+    };
+    // (The table's text lines up with the column: its left edge is a cell margin further left.)
+    // The only gap, right of the table: the indent is past it, off the page.
+    let x = mark_x(14, (72.0, 300.0), (850.0, 425.0));
+    assert!((360.0..540.0).contains(&x), "past the gap: {x}");
+    // The only gap, left of the table: the indent is over the table.
+    let x = mark_x(14, (172.0, 368.0), (300.0, 0.0));
+    assert!((72.0..160.0).contains(&x), "over the table: {x}");
+    // Gaps on both sides: the one the indent is in.
+    let x = mark_x(14, (200.0, 100.0), (300.0, 0.0));
+    assert!((x - 372.0).abs() < 0.1, "in the second gap: {x}");
+    // No table in the way: the indents alone say where, crossed or not.
+    let [current, legacy] = [15, 14].map(|mode| mark_x(mode, (700.0, 50.0), (300.0, 300.0)));
+    assert!((current - legacy).abs() < 0.1, "{legacy}, from Word 2013 layout {current}");
 }
