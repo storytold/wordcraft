@@ -40,7 +40,9 @@
 //! message, leaving the shared [`crate::Finding`] struct and every pre-existing
 //! rule's output untouched.
 
+use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use crate::grades::{GRAMMAR_CHILD_NOT_ALLOWED, GRAMMAR_CHILD_TOO_MANY, GRAMMAR_NUMFMT_VALUE, GRAMMAR_ORDER, GRAMMAR_REQUIRED_CHILD};
@@ -155,14 +157,71 @@ pub(crate) enum NsId {
     Interned(usize),
 }
 
+/// Fixed-chunk streaming hasher backed by [`RandomState`]'s [`DefaultHasher`].
+/// Feeds bytes in fixed 64-byte blocks followed by the total byte length so
+/// any two slice partitionings of the same logical byte stream issue the exact
+/// same sequence of [`Hasher::write`] calls and produce the exact same hash.
+#[derive(Clone)]
+struct ChunkHasher {
+    hasher: DefaultHasher,
+    buf: [u8; 64],
+    fill: usize,
+    total_len: u64,
+}
+
+impl ChunkHasher {
+    fn new(state: &RandomState) -> Self {
+        Self { hasher: state.build_hasher(), buf: [0u8; 64], fill: 0, total_len: 0 }
+    }
+
+    fn write_bytes(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.fill > 0 {
+            let take = (self.buf.len() - self.fill).min(data.len());
+            self.buf[self.fill..self.fill + take].copy_from_slice(&data[..take]);
+            self.fill += take;
+            data = &data[take..];
+            if self.fill == self.buf.len() {
+                self.hasher.write(&self.buf);
+                self.fill = 0;
+            }
+        }
+        while data.len() >= self.buf.len() {
+            let (chunk, rest) = data.split_at(self.buf.len());
+            self.hasher.write(chunk);
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.fill = data.len();
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        if self.fill > 0 {
+            self.hasher.write(&self.buf[..self.fill]);
+        }
+        self.hasher.write_u64(self.total_len);
+        self.hasher.finish()
+    }
+}
+
+/// One interned non-modelled namespace URI plus its pre-fed `"{" + text + "}"`
+/// hash prefix so per-element rendered-key hashing touches only the local name.
+struct InternedUri {
+    text: Arc<str>,
+    prefix_hasher: ChunkHasher,
+}
+
 /// Per-part namespace URI interner. Stores each distinct non-modelled URI's
 /// lossy UTF-8 text once (shared via `Arc<str>` between the lookup map and the
 /// indexed table) so retained memory never scales with `(child names * URI length)`
 /// or `(element depth * URI length)`.
 #[derive(Default)]
 struct NsInterner {
+    hash_state: RandomState,
     by_uri: HashMap<Arc<str>, usize>,
-    uris: Vec<Arc<str>>,
+    uris: Vec<InternedUri>,
 }
 
 impl NsInterner {
@@ -184,7 +243,11 @@ impl NsInterner {
         }
         let id = self.uris.len();
         let shared: Arc<str> = Arc::from(text.as_ref());
-        self.uris.push(Arc::clone(&shared));
+        let mut prefix_hasher = ChunkHasher::new(&self.hash_state);
+        prefix_hasher.write_bytes(b"{");
+        prefix_hasher.write_bytes(shared.as_bytes());
+        prefix_hasher.write_bytes(b"}");
+        self.uris.push(InternedUri { text: Arc::clone(&shared), prefix_hasher });
         self.by_uri.insert(shared, id);
         id
     }
@@ -200,7 +263,46 @@ impl NsInterner {
             package_loss: "independent";
         }
 
-        self.uris.get(id).map_or("", AsRef::as_ref)
+        self.uris.get(id).map_or("", |u| u.text.as_ref())
+    }
+
+    /// Hash the legacy rendered `display_name` byte stream for `(ns, local)`
+    /// without materializing rendered `{uri}local` text or rescanning interned
+    /// URI bytes.
+    fn hash_rendered(&self, ns: NsId, local: &str) -> u64 {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uris*1";
+            scope: "hash of one element's legacy rendered display_name using precomputed interned URI prefix state";
+            loss: "none for valid ids issued by this interner";
+            fallback: "falls back to empty URI prefix on out-of-range id instead of panicking";
+            package_loss: "independent";
+        }
+
+        let mut h = match ns {
+            NsId::None => ChunkHasher::new(&self.hash_state),
+            NsId::Unknown => {
+                let mut h = ChunkHasher::new(&self.hash_state);
+                h.write_bytes(b"{?}");
+                h
+            }
+            NsId::Modelled(prefix) => {
+                let mut h = ChunkHasher::new(&self.hash_state);
+                h.write_bytes(prefix.as_bytes());
+                h.write_bytes(b":");
+                h
+            }
+            NsId::Interned(id) => self.uris.get(id).map_or_else(
+                || {
+                    let mut h = ChunkHasher::new(&self.hash_state);
+                    h.write_bytes(b"{}");
+                    h
+                },
+                |u| u.prefix_hasher.clone(),
+            ),
+        };
+        h.write_bytes(local.as_bytes());
+        h.finish()
     }
 }
 
@@ -1265,13 +1367,68 @@ enum FormulaRefStep {
     Sqref(SqrefCandidate),
 }
 
+/// One hash bucket in `WalkFrame::child_counts`: stores the common single
+/// entry inline without an extra heap allocation, spilling to `Vec` only on
+/// a 64-bit hash collision.
+enum CountBucket {
+    One(ChildKey, Option<u32>),
+    Many(Vec<(ChildKey, Option<u32>)>),
+}
+
+impl CountBucket {
+    fn find_mut(&mut self, ns: NsId, local: &str, interner: &NsInterner) -> Option<&mut Option<u32>> {
+        match self {
+            CountBucket::One(k, count) => rendered_eq(k.ns, &k.local, ns, local, interner).then_some(count),
+            CountBucket::Many(entries) => entries.iter_mut().find(|(k, _)| rendered_eq(k.ns, &k.local, ns, local, interner)).map(|(_, count)| count),
+        }
+    }
+
+    fn push(&mut self, key: ChildKey, count: Option<u32>) {
+        match self {
+            CountBucket::One(existing_key, existing_count) => {
+                let prev_key = std::mem::replace(existing_key, ChildKey { ns: NsId::None, local: String::new() });
+                let prev_count = *existing_count;
+                *self = CountBucket::Many(vec![(prev_key, prev_count), (key, count)]);
+            }
+            CountBucket::Many(entries) => entries.push((key, count)),
+        }
+    }
+
+    #[cfg(test)]
+    fn get(&self, ns: NsId, local: &str, interner: &NsInterner) -> Option<Option<u32>> {
+        match self {
+            CountBucket::One(k, count) => rendered_eq(k.ns, &k.local, ns, local, interner).then_some(*count),
+            CountBucket::Many(entries) => entries.iter().find(|(k, _)| rendered_eq(k.ns, &k.local, ns, local, interner)).map(|(_, count)| *count),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            CountBucket::One(_, _) => 1,
+            CountBucket::Many(entries) => entries.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn all_locals_shorter_than(&self, limit: usize) -> bool {
+        match self {
+            CountBucket::One(k, _) => k.local.len() < limit,
+            CountBucket::Many(entries) => entries.iter().all(|(k, _)| k.local.len() < limit),
+        }
+    }
+}
+
 /// One open XML element tracked by [`GrammarWalk`].
 struct WalkFrame {
     /// This element's own structured segment in the occurrence path; rendered
     /// lazily from the open frame stack only when a finding or coverage note
     /// is emitted.
     segment: PathSegment,
-    child_counts: HashMap<ChildKey, Option<u32>>,
+    /// Sibling occurrence counts keyed by the hash of the legacy rendered
+    /// `display_name` string, with bucket entries verified by exact
+    /// [`rendered_eq`] against `GrammarWalk::ns_interner`.
+    child_counts: HashMap<u64, CountBucket>,
     unmodelled_path_names: usize,
     all_ordinals_lower_bound: bool,
     uncertain_locals: HashSet<String>,
@@ -1495,13 +1652,15 @@ impl GrammarWalk {
 
         let key = ChildKey::new(ns, local);
         let dtd_tainted = self.is_dtd_tainted();
+        let hash = self.ns_interner.hash_rendered(ns, local);
+        let interner = &self.ns_interner;
         let ordinal = match self.frames.last_mut() {
             None => SegmentOrdinal::Root,
             Some(parent) => {
                 if ns_unknown {
                     SegmentOrdinal::Unknown
                 } else {
-                    let count = if let Some(slot) = parent.child_counts.get_mut(&key) {
+                    let count = if let Some(slot) = parent.child_counts.get_mut(&hash).and_then(|b| b.find_mut(ns, local, interner)) {
                         *slot = slot.and_then(|c| c.checked_add(1));
                         *slot
                     } else {
@@ -1510,14 +1669,24 @@ impl GrammarWalk {
                                 let prefixed = format!("{prefix}:{local}");
                                 is_modelled(&prefixed) || parent.grammar.as_ref().is_some_and(|g| g.is_known_child(&prefixed))
                             }
-                            NsId::None | NsId::Unknown | NsId::Interned(_) => false,
+                            NsId::None => parent.grammar.as_ref().is_some_and(|g| g.is_known_child(local)),
+                            NsId::Unknown | NsId::Interned(_) => false,
                         };
-                        if modelled {
-                            parent.child_counts.insert(key.clone(), Some(1));
-                            Some(1)
+                        let insert = if modelled {
+                            true
                         } else if parent.unmodelled_path_names < PATH_ORDINAL_CAP {
                             parent.unmodelled_path_names += 1;
-                            parent.child_counts.insert(key.clone(), Some(1));
+                            true
+                        } else {
+                            false
+                        };
+                        if insert {
+                            match parent.child_counts.get_mut(&hash) {
+                                Some(bucket) => bucket.push(key.clone(), Some(1)),
+                                None => {
+                                    parent.child_counts.insert(hash, CountBucket::One(key.clone(), Some(1)));
+                                }
+                            }
                             Some(1)
                         } else {
                             None
@@ -2659,11 +2828,16 @@ mod tests {
         // `NsId::Unknown` and literal URI `"?"` into one `{?}foo` equivalence class (matching
         // legacy rendered-key counting) while keeping all other namespace classes distinct.
         let body = walk.frames.last().expect("body frame");
-        assert_eq!(body.child_counts.len(), 4);
-        assert_eq!(body.child_counts.get(&ChildKey::new(NsId::None, "foo")), Some(&Some(1)));
-        assert_eq!(body.child_counts.get(&ChildKey::new(NsId::Modelled("w"), "foo")), Some(&Some(1)));
-        assert_eq!(body.child_counts.get(&ChildKey::new(NsId::Interned(0), "foo")), Some(&Some(1)));
-        assert_eq!(body.child_counts.get(&ChildKey::new(NsId::Interned(1), "foo")), Some(&Some(1)));
+        let body_count_entries: usize = body.child_counts.values().map(CountBucket::len).sum();
+        let lookup_count = |ns: NsId, local: &str| {
+            let h = walk.ns_interner.hash_rendered(ns, local);
+            body.child_counts.get(&h).and_then(|b| b.get(ns, local, &walk.ns_interner))
+        };
+        assert_eq!(body_count_entries, 4);
+        assert_eq!(lookup_count(NsId::None, "foo"), Some(Some(1)));
+        assert_eq!(lookup_count(NsId::Modelled("w"), "foo"), Some(Some(1)));
+        assert_eq!(lookup_count(NsId::Interned(0), "foo"), Some(Some(1)));
+        assert_eq!(lookup_count(NsId::Interned(1), "foo"), Some(Some(1)));
 
         let body_g = body.grammar.as_ref().expect("body grammar");
         assert_eq!(body_g.counts.len(), 4);
@@ -2748,15 +2922,16 @@ mod tests {
                 // Structural assertion: the 1 MiB URI is stored exactly once in the intern table.
                 assert_eq!(walk.ns_interner.uris.len(), 1);
                 assert_eq!(walk.ns_interner.by_uri.len(), 1);
-                assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0]), 2);
-                assert_eq!(walk.ns_interner.uris[0].as_ref(), uri);
+                assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0].text), 2);
+                assert_eq!(walk.ns_interner.uris[0].text.as_ref(), uri);
 
                 // Frame child_counts and GFrame counts store only compact (NsId, short local name)
                 // keys, never rendered {uri}local strings.
                 let p_frame = walk.frames.last().expect("w:p frame");
                 assert_eq!(p_frame.unmodelled_path_names, PATH_ORDINAL_CAP);
-                assert_eq!(p_frame.child_counts.len(), PATH_ORDINAL_CAP + 1);
-                assert!(p_frame.child_counts.keys().all(|k| k.local.len() < 32));
+                let entry_count: usize = p_frame.child_counts.values().map(CountBucket::len).sum();
+                assert_eq!(entry_count, PATH_ORDINAL_CAP + 1);
+                assert!(p_frame.child_counts.values().all(|b| b.all_locals_shorter_than(32)));
                 let p_grammar = p_frame.grammar.as_ref().expect("w:p grammar");
                 assert!(p_grammar.capped());
                 assert_eq!(p_grammar.unknown, UNKNOWN_CAP);
@@ -2780,7 +2955,7 @@ mod tests {
             walk.open(&plain_ev(Some(NS_W.as_bytes()), "tbl", false), part, &mut acc);
             if check_structure {
                 assert_eq!(walk.ns_interner.uris.len(), 1);
-                assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0]), 2);
+                assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0].text), 2);
                 assert!(walk.frames.iter().all(|f| f.segment.key.local.len() < 32));
             }
             walk.empty(&plain_ev(Some(NS_W.as_bytes()), "tblPr", false), part, &mut acc);
@@ -2840,5 +3015,86 @@ mod tests {
                 && short_tbl_too_many.message.contains("has at least 2 w:tblPr elements"),
             "{short_tbl_too_many:?}"
         );
+    }
+
+    #[test]
+    fn rendered_hash_and_eq_match_across_chunk_boundaries_braces_invalid_utf8_and_bucket_spill() {
+        let mut interner = NsInterner::default();
+        let q_id = interner.intern(b"?");
+        let abc_id = interner.intern(b"abc");
+        let foo_id = interner.intern(b"foo");
+        let foo_bar_id = interner.intern(b"foo}bar");
+        let empty_id = interner.intern(b"");
+
+        // All pairs that render identically must agree on both rendered_eq and hash_rendered.
+        let groups: &[&[(NsId, &str)]] = &[
+            &[(NsId::Unknown, "f"), (NsId::Interned(q_id), "f"), (NsId::None, "{?}f")],
+            &[(NsId::Interned(abc_id), "f"), (NsId::None, "{abc}f")],
+            &[(NsId::Interned(foo_id), "bar}baz"), (NsId::Interned(foo_bar_id), "baz"), (NsId::None, "{foo}bar}baz")],
+            &[(NsId::Interned(empty_id), "x"), (NsId::None, "{}x")],
+            &[(NsId::Modelled("w"), "p"), (NsId::None, "w:p")],
+        ];
+        for group in groups {
+            let expected_hash = interner.hash_rendered(group[0].0, group[0].1);
+            for &(ns_a, local_a) in *group {
+                assert_eq!(interner.hash_rendered(ns_a, local_a), expected_hash);
+                for &(ns_b, local_b) in *group {
+                    assert!(rendered_eq(ns_a, local_a, ns_b, local_b, &interner));
+                }
+            }
+        }
+        assert!(!rendered_eq(NsId::Interned(abc_id), "f", NsId::Interned(abc_id), "g", &interner));
+        assert!(!rendered_eq(NsId::Interned(abc_id), "f", NsId::None, "f", &interner));
+
+        // Different invalid UTF-8 byte sequences with the same lossy UTF-8 string share one interned id.
+        let bad_a = interner.intern(b"urn:\xff");
+        let bad_b = interner.intern(b"urn:\xfe");
+        let rep = interner.intern("urn:\u{FFFD}".as_bytes());
+        assert_eq!(bad_a, bad_b);
+        assert_eq!(bad_a, rep);
+
+        // Sweep URI lengths across ChunkHasher's 64-byte block boundaries (0..130 bytes)
+        // comparing interned `{uri}local` against bare `"{uri}local"`.
+        for uri_len in 0..=130 {
+            let uri = "u".repeat(uri_len);
+            let id = interner.intern(uri.as_bytes());
+            for local in ["", "x", "local_name_spanning_tail"] {
+                let bare = format!("{{{uri}}}{local}");
+                assert!(rendered_eq(NsId::Interned(id), local, NsId::None, &bare, &interner));
+                assert_eq!(
+                    interner.hash_rendered(NsId::Interned(id), local),
+                    interner.hash_rendered(NsId::None, &bare),
+                    "hash mismatch at uri_len={uri_len} local={local:?}"
+                );
+            }
+        }
+
+        // CountBucket collision promotion: One -> Many preserves independent entries and merges equivalents.
+        let mut bucket = CountBucket::One(ChildKey::new(NsId::Interned(abc_id), "f"), Some(1));
+        assert_eq!(bucket.find_mut(NsId::None, "{abc}f", &interner).copied(), Some(Some(1)));
+        bucket.push(ChildKey::new(NsId::None, "other"), Some(5));
+        assert_eq!(bucket.len(), 2);
+        assert_eq!(bucket.find_mut(NsId::None, "{abc}f", &interner).copied(), Some(Some(1)));
+        assert_eq!(bucket.find_mut(NsId::Interned(abc_id), "f", &interner).copied(), Some(Some(1)));
+        assert_eq!(bucket.find_mut(NsId::None, "other", &interner).copied(), Some(Some(5)));
+        assert_eq!(bucket.find_mut(NsId::None, "missing", &interner), None);
+
+        // Long URI containing `}` still interns once without copying URI bytes into sibling keys.
+        let brace_long = format!("a}}{}", "b".repeat(1 << 20));
+        let mut walk = GrammarWalk::new(GrammarScope::Wml);
+        let mut acc = Acc::default();
+        let part = "word/document.xml";
+        walk.open(&plain_ev(Some(NS_W.as_bytes()), "document", false), part, &mut acc);
+        walk.open(&plain_ev(Some(NS_W.as_bytes()), "body", false), part, &mut acc);
+        for i in 0..1040 {
+            let local = format!("e{i}");
+            walk.empty(&plain_ev(Some(brace_long.as_bytes()), &local, false), part, &mut acc);
+        }
+        assert_eq!(walk.ns_interner.uris.len(), 1);
+        assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0].text), 2);
+        let body = walk.frames.last().expect("body frame");
+        assert!(body.child_counts.values().all(|b| b.all_locals_shorter_than(32)));
+        walk.close(part, &mut acc);
+        walk.close(part, &mut acc);
     }
 }

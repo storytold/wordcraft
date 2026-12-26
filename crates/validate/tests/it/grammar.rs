@@ -2394,3 +2394,105 @@ fn grammar_cap_accounting_merges_unknown_namespace_and_literal_question_uri_at_b
     assert_eq!(r_ent_over.verdict, Verdict::Fail, "{r_ent_over:?}");
     assert!(r_ent_over.coverage_notes.iter().any(|n| n == cap_note), "{:?}", r_ent_over.coverage_notes);
 }
+
+#[test]
+fn grammar_ordinal_retention_merges_bare_and_rendered_malformed_foreign_names() {
+    // Reviewer construction 1 (Fix B):
+    // `xmlns:x="abc"` with `<x:f/><{abc}f/><x:f><w:numFmt w:val="oops"/></x:f>` in `w:body`.
+    // Both `<x:f/>` and malformed bare `<{abc}f/>` share one ordinal slot (`{abc}f`), so the
+    // third occurrence reports `{abc}f[3]`, never `{abc}f[2]`.
+    for (label, body_inner) in [
+        ("namespaced first", r#"<x:f/><{abc}f/><x:f><w:numFmt w:val="oops"/></x:f>"#),
+        ("bare malformed first", r#"<{abc}f/><x:f/><x:f><w:numFmt w:val="oops"/></x:f>"#),
+        ("warning inside bare third", r#"<x:f/><{abc}f/><{abc}f><w:numFmt w:val="oops"/></{abc}f>"#),
+    ] {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="abc"><w:body>{body_inner}</w:body></w:document>"#),
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        let hits = rule_findings(&report, "GRAMMAR-NUMFMT-VALUE");
+        assert_eq!(hits.len(), 1, "{label}: {hits:?}");
+        assert_eq!(
+            hits[0].message,
+            r#"numFmt format "oops" at w:document/w:body[1]/{abc}f[3]/w:numFmt[1] in word/document.xml is not an ST_NumberFormat value"#,
+            "{label}"
+        );
+    }
+
+    // Reviewer construction 2 (Fix B):
+    // 1,022 distinct unqualified siblings before `<x:f/><{abc}f/>` use only 1,023 of the 1,024
+    // ordinal slots, leaving slot 1,024 available for `<x:z>` so its warning path is `{abc}z[1]`,
+    // never `{abc}z[?]`.
+    let siblings_1022: String = (0..1022).map(|i| format!("<e{i}/>")).collect();
+    for (label, pair) in [("namespaced then bare", "<x:f/><{abc}f/>"), ("bare then namespaced", "<{abc}f/><x:f/>")] {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="abc"><w:body>{siblings_1022}{pair}<x:z><w:numFmt w:val="oops"/></x:z></w:body></w:document>"#
+            ),
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        let hits = rule_findings(&report, "GRAMMAR-NUMFMT-VALUE");
+        assert_eq!(hits.len(), 1, "{label}: {hits:?}");
+        assert_eq!(
+            hits[0].message,
+            r#"numFmt format "oops" at w:document/w:body[1]/{abc}z[1]/w:numFmt[1] in word/document.xml is not an ST_NumberFormat value"#,
+            "{label}"
+        );
+    }
+
+    // Boundary control: 1,023 distinct unqualified siblings before `<x:f/><{abc}f/>` fills all
+    // 1,024 slots, so `<x:z>` genuinely overflows to `{abc}z[?]`.
+    let siblings_1023: String = (0..1023).map(|i| format!("<e{i}/>")).collect();
+    let mut d_over = Doc::minimal();
+    d_over.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="abc"><w:body>{siblings_1023}<x:f/><{{abc}}f/><x:z><w:numFmt w:val="oops"/></x:z></w:body></w:document>"#
+        ),
+    );
+    let r_over = validate(&d_over);
+    assert_eq!(r_over.verdict, Verdict::Pass, "{r_over:?}");
+    let hits_over = rule_findings(&r_over, "GRAMMAR-NUMFMT-VALUE");
+    assert_eq!(hits_over.len(), 1, "{hits_over:?}");
+    assert_eq!(
+        hits_over[0].message,
+        r#"numFmt format "oops" at w:document/w:body[1]/{abc}z[?]/w:numFmt[1] in word/document.xml is not an ST_NumberFormat value"#
+    );
+
+    // Cap accounting also merges `<x:f/>` and `<{abc}f/>` at the 32-key GFrame::observe boundary.
+    let thirty_one: String = (0..31).map(|i| format!("<e{i}/>")).collect();
+    let mut d_cap = Doc::minimal();
+    d_cap.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="abc"><w:body><w:p>{thirty_one}<x:f/><{{abc}}f/></w:p></w:body></w:document>"#
+        ),
+    );
+    let r_cap = validate(&d_cap);
+    assert_eq!(r_cap.verdict, Verdict::Pass, "{r_cap:?}");
+    assert!(r_cap.coverage_notes.is_empty(), "{:?}", r_cap.coverage_notes);
+
+    // Brace-in-URI equivalence: `xmlns:a="foo"` `<a:bar}baz/>` and `xmlns:b="foo}bar"` `<b:baz/>`
+    // both render `{foo}bar}baz` and share one ordinal slot.
+    let mut d_brace = Doc::minimal();
+    d_brace.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:a="foo" xmlns:b="foo}}bar"><w:body><a:bar}}baz/><b:baz/><a:bar}}baz><w:numFmt w:val="oops"/></a:bar}}baz></w:body></w:document>"#
+        ),
+    );
+    let r_brace = validate(&d_brace);
+    assert_eq!(r_brace.verdict, Verdict::Pass, "{r_brace:?}");
+    let hits_brace = rule_findings(&r_brace, "GRAMMAR-NUMFMT-VALUE");
+    assert_eq!(hits_brace.len(), 1, "{hits_brace:?}");
+    assert_eq!(
+        hits_brace[0].message,
+        r#"numFmt format "oops" at w:document/w:body[1]/{foo}bar}baz[3]/w:numFmt[1] in word/document.xml is not an ST_NumberFormat value"#
+    );
+}
