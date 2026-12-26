@@ -1,6 +1,7 @@
 //! The line height of an East Asian font that isn't installed.
 
 use crate::{Document, LayoutCache, LayoutOptions, Path, Placed, StoryRef, layout};
+use wordcraft_doc::props::LineSpacing;
 
 /// The height of the first line of `text`, 20 pt, in `font` and with the East Asian font `ea`.
 fn line_height(text: &str, font: &str, ea: Option<&str>) -> f32 {
@@ -17,7 +18,7 @@ fn line_heights(text: &str, font: &str, ea: Option<&str>, alternates: &[(&str, &
     for props in p.runs.iter_mut().map(|r| &mut r.props).chain([&mut p.mark]) {
         (props.font, props.font_ea, props.size) = (Some(font.into()), ea.map(Into::into), Some(20.0));
     }
-    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
+    p.props.line_spacing = Some(LineSpacing::Multiple(1.0));
     let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
     let line = |i: &Placed| if let Placed::Lines { para, .. } = i { Some(para.lines.iter().map(|l| l.height).collect()) } else { None };
     l.pages[0].items.iter().find_map(line).unwrap()
@@ -96,4 +97,21 @@ fn only_east_asian_text_takes_the_line_of_the_east_asian_font() {
     let (yahei, simsun) = (lines("Microsoft YaHei"), lines("SimSun"));
     assert!(yahei[0] > simsun[0] * 1.2, "{yahei:?} and {simsun:?}");
     assert_eq!(yahei[1], simsun[1]);
+}
+
+#[test]
+fn a_missing_east_asian_font_moves_no_text_in_a_line_of_exact_height() {
+    // Meiryo's line reaches much further below the baseline than SimSun's; one face draws both.
+    crate::test_fonts();
+    let db = wordcraft_fonts::FontDb::test_fonts();
+    let baseline = |font: &str, spacing| {
+        let chr = wordcraft_doc::CharProps { font: Some(font.into()), size: Some(8.0), ..Default::default() };
+        let mut p = wordcraft_doc::Paragraph::with_text("Text", chr);
+        p.props.line_spacing = Some(spacing);
+        let (doc, fields) = (Document::new(), crate::fields::FieldCtx::default());
+        crate::para::layout_para_in(&p, &super::times_twin_fallback::test_env(&doc, &fields), &db).lines[0].baseline
+    };
+    let (single, exact) = (LineSpacing::Multiple(1.0), LineSpacing::Exactly(10.0));
+    assert!(baseline("Meiryo", single) > baseline("SimSun", single) + 1.0);
+    assert_eq!(baseline("Meiryo", exact), baseline("SimSun", exact));
 }

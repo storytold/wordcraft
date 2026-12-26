@@ -320,7 +320,8 @@ impl<'a> Builder<'a> {
             let other_font = face != r.face && face.is_east_asian();
             word::check_box_font_line(&rc.font, &r).filter(|_| !self.exact_lines && !other_font)
         };
-        // So does an East Asian font.
+        // So does an East Asian font, and not at exact spacing either: there Word's text in Meiryo
+        // stands where the drawing face's own line puts it, not 3 to 4 pt higher.
         let east_asian_line = || {
             let (font, family) = ea_font.map_or((rc.font.as_str(), family), |f| (f, lookup_script_family_in(self.db, self.env.doc, f)));
             // The font table alternate drawing the text gives it its own line; Calibri or Cambria
@@ -329,7 +330,7 @@ impl<'a> Builder<'a> {
             // Text goes to a fallback face where the alternate lacks its characters.
             let draws = || resolve(family).face.id() == face.id();
             let alternate = self.env.doc.settings.font_alt_names.iter().any(|(f, alt)| f.eq_ignore_ascii_case(font) && alt.trim() == family);
-            resolve(if alternate && draws() { family } else { font }).east_asian_line
+            resolve(if alternate && draws() { family } else { font }).east_asian_line.filter(|_| !self.exact_lines)
         };
         let (a, d) = match word::symbol_line(&rc.font, &r).or_else(check_box_line).or_else(east_asian_line) {
             Some((a, d)) => (a * face.upem, d * face.upem),
