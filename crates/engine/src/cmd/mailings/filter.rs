@@ -198,7 +198,8 @@ pub(super) fn apply_filter(s: &mut Session) {
     let headers = &m.headers;
     m.filter.retain(|r| headers.iter().any(|h| h.eq_ignore_ascii_case(r.field.trim())));
     m.sort.retain(|k| headers.iter().any(|h| h.eq_ignore_ascii_case(k.field.trim())));
-    m.rows = select_records(&m.headers, &m.source, &m.filter, &m.sort).into_iter().filter_map(|i| m.source.get(i).cloned()).collect();
+    (m.order, m.rows) =
+        select_records(&m.headers, &m.source, &m.filter, &m.sort).into_iter().filter_map(|i| Some((i, m.source.get(i)?.clone()))).unzip();
     m.record = 0;
     if m.rows.is_empty() {
         m.preview = false;

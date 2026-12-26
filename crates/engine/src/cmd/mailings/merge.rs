@@ -78,6 +78,13 @@ fn value(s: &Session, row: usize, field: &str) -> String {
     s.merge.rows.get(row).and_then(|r| r.get(i)).cloned().unwrap_or_default()
 }
 
+/// The number `field` of `row` stores ([`super::MergeState::numbers`]), the same in any
+/// document language.
+fn stored_number(s: &Session, row: usize, field: &str) -> Option<f64> {
+    let i = field_column(&s.merge.headers, field)?;
+    s.merge.order.get(row).and_then(|&k| s.merge.numbers.get(k)).and_then(|r| r.get(i)).copied().flatten()
+}
+
 pub(super) fn address_block(s: &Session, row: usize) -> String {
     let m = address_map(&s.merge.headers);
     let g = |k: &str| m.get(k).and_then(Value::as_str).map(|f| value(s, row, f)).unwrap_or_default();
@@ -118,8 +125,15 @@ fn rule_field(t: &str) -> Option<String> {
 fn merge_field_text(s: &Session, instr: &str, name: &str, row: usize) -> (String, bool) {
     let raw = value(s, row, name);
     let picture = crate::cmd::table_formula::merge_field_picture(instr);
-    // Currency signs and digit grouping are read; a `%` value stays as it is, not losing its sign.
-    let number = picture.as_ref().filter(|_| !raw.contains('%')).and_then(|_| crate::cmd::table_formula::parse_number(&raw, None));
+    // Currency signs and digit grouping are read, in the document's language (`1,234` is 1.234
+    // in a German letter); a `%` value stays as it is, not losing its sign. A number the list
+    // stores is the same amount in any language, whatever its text shows.
+    let lang = crate::cmd::default_lang(s);
+    let stored = stored_number(s, row, name);
+    let number = picture
+        .as_ref()
+        .filter(|_| !raw.contains('%'))
+        .and_then(|_| stored.or_else(|| crate::cmd::table_formula::parse_number(&raw, lang.as_deref())));
     let (text, formatted) = match (&picture, number) {
         (Some((picture, _)), Some(number)) => (crate::cmd::table_formula::format_picture(number, picture), true),
         _ => (raw, false),
@@ -148,9 +162,16 @@ fn condition(s: &Session, t: &str, row: usize) -> (bool, Vec<String>) {
     let tested = t.split_once('{').and_then(|(_, r)| r.split('}').next()).unwrap_or("");
     let (v, formatted) = merge_field_text(s, tested, &field, row);
     // Numbers compare as numbers (Word: "7" = "7.0"), everything else as text. A numeric picture
-    // may add currency signs, grouping or `%`, which don't make its result text.
-    let number = |x: &str| if formatted { crate::cmd::table_formula::parse_number(x, None) } else { x.trim().parse::<f64>().ok() };
-    let ord = match (number(&v), number(&cmp)) {
+    // may add currency signs, grouping or `%`, which don't make its result text. The picture
+    // writes English numbers; a number the list stores has a point decimal; the typed value and
+    // the list's text are in the document's language (a plain number where it writes a point).
+    let lang = crate::cmd::default_lang(s);
+    let comma = wordcraft_doc::locale_number::decimal_separator(lang.as_deref()) == ',';
+    let typed = |x: &str| {
+        if formatted || comma { crate::cmd::table_formula::parse_number(x, lang.as_deref()) } else { x.trim().parse::<f64>().ok() }
+    };
+    let shown = if formatted { crate::cmd::table_formula::parse_number(&v, None) } else { stored_number(s, row, &field).or_else(|| typed(&v)) };
+    let ord = match (shown, typed(&cmp)) {
         (Some(a), Some(b)) => a.partial_cmp(&b),
         _ => Some(v.as_str().cmp(cmp.as_str())),
     };
