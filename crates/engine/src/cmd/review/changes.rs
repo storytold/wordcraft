@@ -767,7 +767,7 @@ fn collect_table(table: &wordcraft_doc::table::Table, f: &mut impl FnMut(u32) ->
     }
 }
 
-fn collect_block(block: &wordcraft_doc::Block, f: &mut impl FnMut(u32) -> bool) {
+pub(crate) fn collect_block(block: &wordcraft_doc::Block, f: &mut impl FnMut(u32) -> bool) {
     match block {
         wordcraft_doc::Block::Para(p) => collect_para(p, f),
         wordcraft_doc::Block::Table(t) => collect_table(t, f),
@@ -792,40 +792,56 @@ fn block_needs_rewrite(block: &wordcraft_doc::Block, remap: &[Option<u32>]) -> b
     needs
 }
 
+/// Remap the revision indices `block` and the blocks nested in its cells hold (an index `remap`
+/// has no entry for is dropped), as [`remap_blocks`] does for a document's blocks.
+pub(crate) fn remap_block(block: &mut wordcraft_doc::Block, remap: &[Option<u32>]) {
+    let mut stack = Vec::new();
+    remap_one(block, remap, &mut stack);
+    remap_stack(stack, remap);
+}
+
 fn remap_blocks(blocks: &mut wordcraft_doc::Blocks, remap: &[Option<u32>]) {
-    let mut stack: Vec<&mut std::sync::Arc<wordcraft_doc::Block>> = blocks.iter_mut().collect();
+    remap_stack(blocks.iter_mut().collect(), remap);
+}
+
+fn remap_stack(mut stack: Vec<&mut std::sync::Arc<wordcraft_doc::Block>>, remap: &[Option<u32>]) {
     while let Some(arc_b) = stack.pop() {
         if !block_needs_rewrite(arc_b, remap) {
             continue;
         }
-        match std::sync::Arc::make_mut(arc_b) {
-            wordcraft_doc::Block::Para(p) => {
-                let mut changed = remap_para_props(&mut p.props, remap);
-                for r in &mut p.runs {
-                    changed |= remap_char(&mut r.props, remap);
-                }
-                changed |= remap_char(&mut p.mark, remap);
-                if let Some(sec) = p.section.as_deref_mut() {
-                    changed |= remap_section(sec, remap);
-                }
-                for obj in &mut p.objects {
-                    changed |= remap_object(obj, remap);
-                }
-                if changed {
-                    p.touch();
-                }
+        remap_one(std::sync::Arc::make_mut(arc_b), remap, &mut stack);
+    }
+}
+
+/// Remap the indices of one block itself; the blocks of its cells go on `stack`.
+fn remap_one<'a>(block: &'a mut wordcraft_doc::Block, remap: &[Option<u32>], stack: &mut Vec<&'a mut std::sync::Arc<wordcraft_doc::Block>>) {
+    match block {
+        wordcraft_doc::Block::Para(p) => {
+            let mut changed = remap_para_props(&mut p.props, remap);
+            for r in &mut p.runs {
+                changed |= remap_char(&mut r.props, remap);
             }
-            wordcraft_doc::Block::Table(t) => {
-                remap_table_props(&mut t.props, remap);
-                remap_controls(&mut t.controls, remap);
-                for row in &mut t.rows {
-                    remap_row_props(&mut row.props, remap);
-                    remap_controls(&mut row.controls, remap);
-                    for cell in &mut row.cells {
-                        remap_cell_props(&mut cell.props, remap);
-                        remap_controls(&mut cell.controls, remap);
-                        stack.extend(cell.blocks.iter_mut());
-                    }
+            changed |= remap_char(&mut p.mark, remap);
+            if let Some(sec) = p.section.as_deref_mut() {
+                changed |= remap_section(sec, remap);
+            }
+            for obj in &mut p.objects {
+                changed |= remap_object(obj, remap);
+            }
+            if changed {
+                p.touch();
+            }
+        }
+        wordcraft_doc::Block::Table(t) => {
+            remap_table_props(&mut t.props, remap);
+            remap_controls(&mut t.controls, remap);
+            for row in &mut t.rows {
+                remap_row_props(&mut row.props, remap);
+                remap_controls(&mut row.controls, remap);
+                for cell in &mut row.cells {
+                    remap_cell_props(&mut cell.props, remap);
+                    remap_controls(&mut cell.controls, remap);
+                    stack.extend(cell.blocks.iter_mut());
                 }
             }
         }

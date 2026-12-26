@@ -19767,3 +19767,203 @@ fn docx_radio_export_refuses_before_writing_and_warns_only_on_flattened_copy() {
     assert!(checkbox_only.is_file());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// #10999: pasting from `s.clipboard` or `s.clip_history` into another open document remaps
+/// tracked revisions (including cell merges and move names) instead of pointing into the
+/// destination document's own revision table.
+#[test]
+fn paste_from_session_clipboard_across_documents_remaps_revisions() {
+    use wordcraft_doc::props::{CellMergeChange, MergeMark, PropChange};
+    use wordcraft_doc::{Block, Cell, CharProps, Document, Revision, RevisionKind, Table};
+
+    let mut doc = Document::new();
+    doc.revisions = vec![
+        Revision::new(RevisionKind::Delete, "Unused", ""),
+        Revision { kind: RevisionKind::Delete, move_name: Some("move1".into()), ..Revision::new(RevisionKind::Delete, "Alice", "2026-01-01") },
+        Revision::new(RevisionKind::Format, "Alice", "2026-01-02"),
+    ];
+    let mut t = Table::new(2, 1, 200.0);
+    t.rows[0].cells[0].props.merge_change = Some(CellMergeChange { rev: 1, v_merge: Some(MergeMark::Restart), v_merge_orig: None });
+    t.rows[1].cells[0].props.merge_change = Some(CellMergeChange { rev: 1, v_merge: Some(MergeMark::Continue), v_merge_orig: None });
+    t.rows[0].cells[0].blocks = Cell::with_text("Cell").blocks;
+    if let Block::Para(p) = Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) {
+        p.runs[0].props.del = Some(1);
+        p.runs[0].props.fmt_change = PropChange::boxed(2, CharProps::default());
+        p.touch();
+    }
+    doc.body.insert(0, Arc::new(Block::Table(t)));
+
+    let mut s = Session::new(doc);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+
+    run(&mut s, "file.new", json!({}));
+    // Unrelated destination revisions first, so no imported revision keeps its source index.
+    s.doc.revisions.push(Revision::new(RevisionKind::Insert, "Other", ""));
+    s.doc.revisions.push(Revision::new(RevisionKind::Insert, "Other", ""));
+    s.doc.revisions.push(Revision { kind: RevisionKind::Insert, move_name: Some("move1".into()), ..Revision::new(RevisionKind::Insert, "Dest", "") });
+
+    for (cmd, args) in [
+        ("edit.paste", json!({})),
+        ("edit.pasteSpecial", json!({"as": "formatted"})),
+        ("edit.pasteClipboardItem", json!({"index": 0})),
+        ("edit.pasteAllClipboard", json!({})),
+    ] {
+        run(&mut s, cmd, args);
+        let pasted = s.doc.body.iter().find_map(|b| b.as_table()).unwrap_or_else(|| panic!("{cmd}: expected pasted table"));
+        let merge_rev = pasted.rows[0].cells[0].props.merge_change.unwrap().rev as usize;
+        assert_eq!(s.doc.revisions[merge_rev].author, "Alice", "{cmd}: cell merge author");
+        assert_eq!(s.doc.revisions[merge_rev].move_name.as_deref(), Some("move2"), "{cmd}: fresh move name");
+        let p = pasted.rows[0].cells[0].blocks[0].as_para().unwrap();
+        assert_eq!(p.runs[0].props.del, Some(merge_rev as u32), "{cmd}: run del");
+        let fmt_rev = p.runs[0].props.fmt_change.as_ref().unwrap().rev as usize;
+        assert_eq!(s.doc.revisions[fmt_rev].author, "Alice", "{cmd}: run fmt author");
+        assert_eq!(s.doc.revisions[fmt_rev].kind, RevisionKind::Format, "{cmd}: run fmt kind");
+        assert_eq!(s.doc.revisions[fmt_rev].date, "2026-01-02", "{cmd}: run fmt date");
+        assert!(merge_rev >= 3 && fmt_rev >= 3, "{cmd}: imported revisions get fresh indices");
+        assert_eq!(s.doc.revisions.len(), 5, "{cmd}: unreferenced source revision is not imported");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// #10999: a Ruby guide's formatting revision is a revision reference too: pasting into another
+/// open document imports its record.
+#[test]
+fn paste_across_documents_remaps_ruby_props_revisions() {
+    use wordcraft_doc::para::RubyAlign;
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::{CharProps, Document, InlineObject, Paragraph, Revision, RevisionKind};
+
+    let mut doc = Document::new();
+    doc.revisions = vec![Revision::new(RevisionKind::Format, "Alice", "2026-01-02"), Revision::new(RevisionKind::Insert, "Bob", "2026-01-03")];
+    let mut para = Paragraph::new();
+    let ruby = InlineObject::Ruby {
+        base: "漢字".into(),
+        ruby: "かんじ".into(),
+        align: RubyAlign::Center,
+        size: 6.0,
+        raise: 10.0,
+        base_size: 12.0,
+        lang: "ja-JP".into(),
+        props: Box::new(CharProps { bold: Some(true), fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() }),
+    };
+    para.insert_object(0, ruby, &CharProps::default()).unwrap();
+    para.insert_text(para.len(), "x", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    doc.body = vec![wordcraft_doc::para_block(para)];
+
+    let mut s = Session::new(doc);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+
+    let p = s.doc.body.iter().find_map(|b| b.as_para().filter(|p| !p.objects.is_empty())).expect("pasted paragraph");
+    let InlineObject::Ruby { props, .. } = &p.objects[0] else { panic!("expected Ruby") };
+    let rev = &s.doc.revisions[props.fmt_change.as_ref().expect("Ruby fmt_change kept").rev as usize];
+    assert_eq!((rev.kind, rev.author.as_str()), (RevisionKind::Format, "Alice"));
+    assert_eq!(s.doc.revisions.len(), 2);
+}
+
+/// A document whose one paragraph holds "ab" inserted by Bob with a formatting change by Alice,
+/// and "cd" deleted by Carol, after a revision nothing uses.
+fn doc_with_tracked_runs() -> wordcraft_doc::Document {
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::{CharProps, Document, Paragraph, Revision, RevisionKind};
+
+    let mut doc = Document::new();
+    doc.revisions = vec![
+        Revision::new(RevisionKind::Insert, "Unused", ""),
+        Revision::new(RevisionKind::Insert, "Bob", "2026-01-03"),
+        Revision::new(RevisionKind::Format, "Alice", "2026-01-02"),
+        Revision::new(RevisionKind::Delete, "Carol", "2026-01-04"),
+    ];
+    let mut para = Paragraph::new();
+    para.insert_text(0, "ab", &CharProps { ins: Some(1), fmt_change: PropChange::boxed(2, CharProps::default()), ..Default::default() }).unwrap();
+    para.insert_text(2, "cd", &CharProps { del: Some(3), ..Default::default() }).unwrap();
+    doc.body = vec![wordcraft_doc::para_block(para)];
+    doc
+}
+
+/// #10999: a tracked paste makes the text its own insertion, so the source's insertion and
+/// formatting-change revisions are not imported; the source's deletion is.
+#[test]
+fn tracked_paste_across_documents_imports_only_the_revisions_it_keeps() {
+    use wordcraft_doc::RevisionKind;
+
+    let mut s = Session::new(doc_with_tracked_runs());
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "file.new", json!({}));
+    s.doc.settings.track_changes = true;
+    run(&mut s, "edit.paste", json!({}));
+
+    let kinds: Vec<(RevisionKind, &str)> = s.doc.revisions.iter().map(|r| (r.kind, r.author.as_str())).collect();
+    assert_eq!(kinds.len(), 2, "{kinds:?}");
+    assert!(kinds.contains(&(RevisionKind::Delete, "Carol")), "{kinds:?}");
+    assert!(kinds.iter().any(|(k, a)| *k == RevisionKind::Insert && *a != "Bob"), "{kinds:?}");
+    for p in s.doc.body.iter().filter_map(|b| b.as_para()) {
+        for r in &p.runs {
+            assert!(r.props.fmt_change.is_none());
+            let ins = r.props.ins.expect("the paste's insertion");
+            assert_eq!(s.doc.revisions[ins as usize].kind, RevisionKind::Insert);
+            assert_ne!(s.doc.revisions[ins as usize].author, "Bob");
+            if let Some(del) = r.props.del {
+                assert_eq!(s.doc.revisions[del as usize].author, "Carol");
+            }
+        }
+    }
+}
+
+/// #10999: Merge Formatting leaves out the source's formatting changes, so their revisions are not
+/// imported either; the source's insertion and deletion are kept.
+#[test]
+fn merge_formatting_paste_across_documents_skips_dropped_formatting_revisions() {
+    use wordcraft_doc::RevisionKind;
+
+    let mut s = Session::new(doc_with_tracked_runs());
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "edit.pasteMerge", json!({}));
+
+    let authors: Vec<(RevisionKind, &str)> = s.doc.revisions.iter().map(|r| (r.kind, r.author.as_str())).collect();
+    assert_eq!(authors.len(), 2, "{authors:?}");
+    assert!(authors.contains(&(RevisionKind::Insert, "Bob")), "{authors:?}");
+    assert!(authors.contains(&(RevisionKind::Delete, "Carol")), "{authors:?}");
+}
+
+/// #10999: Paste All with several items remaps each item's revisions as its own.
+#[test]
+fn paste_all_across_documents_remaps_each_item_revisions() {
+    use wordcraft_doc::{Block, RevisionKind};
+
+    let mut s = Session::new(doc_with_tracked_runs());
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    // A second, different copy: the same text with its first run pointing at Carol's revision
+    // (a deletion record, so it is checked by author only).
+    if let Some(Block::Para(p)) = s.doc.body.get_mut(0).map(Arc::make_mut) {
+        p.runs[0].props.ins = Some(3);
+        p.runs[0].props.fmt_change = None;
+        p.touch();
+    }
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clip_history.len(), 2);
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "edit.pasteAllClipboard", json!({}));
+
+    let mut ins_authors: Vec<String> = Vec::new();
+    for p in s.doc.body.iter().filter_map(|b| b.as_para()) {
+        for r in &p.runs {
+            if let Some(i) = r.props.ins {
+                ins_authors.push(s.doc.revisions[i as usize].author.clone());
+            }
+        }
+    }
+    ins_authors.sort();
+    ins_authors.dedup();
+    assert_eq!(ins_authors, ["Bob", "Carol"]);
+    // The first item's formatting change by Alice came along with it.
+    assert!(s.doc.revisions.iter().any(|r| r.kind == RevisionKind::Format && r.author == "Alice"));
+}
