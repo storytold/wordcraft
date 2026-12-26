@@ -13,8 +13,9 @@ pub(super) struct Builder<'a> {
     pub(super) env: &'a ParaEnv<'a>,
     pub(super) db: &'a wordcraft_fonts::FontDb,
     pub(super) styles: Vec<StyleRun>,
-    /// Hash of a style's format → (index in `styles`, small caps, twin fallback height), see `style`.
-    pub(super) style_index: std::collections::HashMap<u64, Vec<(u32, bool, bool)>>,
+    /// Hash of a style's format → (index in `styles`, small caps, twin fallback height, line of the East
+    /// Asian font), see `style`.
+    pub(super) style_index: std::collections::HashMap<u64, Vec<(u32, bool, bool, bool)>>,
     pub(super) glyphs: Vec<Glyph>,
     pub(super) clusters: Vec<Cluster>,
     /// Bidi level per byte of the paragraph text (empty: all left to right).
@@ -272,12 +273,14 @@ impl<'a> Builder<'a> {
     }
 
     /// Style index for a resolved char in `face` (caps-scaled `size` override for small caps,
-    /// `twin_height` when a fallback char keeps a Times New Roman twin's line height).
-    pub(super) fn style(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool, twin_height: bool) -> u32 {
+    /// `twin_height` when a fallback char keeps a Times New Roman twin's line height). East Asian
+    /// text (`east_asian`) takes the line of the run's East Asian font (`w:eastAsia`).
+    pub(super) fn style(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool, twin_height: bool, east_asian: bool) -> u32 {
         let family = lookup_family_in(self.db, self.env.doc, &rc.font);
         let r = wordcraft_fonts::word::resolve_in(self.db, family, rc.bold, rc.italic);
         let face = face_override.unwrap_or(r.face);
         let twin_height = twin_height && face_override.is_some() && is_times_twin(&r.face.family) && !face.is_east_asian();
+        let ea_font = if east_asian { east_asian_font(self.env.doc, rc) } else { None };
         // The display list reads every run's format (link target, strike kind, underline colour,
         // baseline shift…) from its StyleRun, so runs share one only when their formats are equal.
         // Keyed by a hash of the commonly varying fields (no allocation: this runs for every shaped
@@ -286,15 +289,16 @@ impl<'a> Builder<'a> {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (face.id(), small, twin_height, &rc.font, rc.size.to_bits(), rc.bold, rc.italic, rc.color, rc.highlight, rc.shading).hash(&mut h);
-            (rc.underline_color, rc.strike, rc.double_strike, &rc.link, rc.ins, rc.del, rc.hidden).hash(&mut h);
+            (rc.underline_color, rc.strike, rc.double_strike, &rc.link, rc.ins, rc.del, rc.hidden, ea_font.is_some()).hash(&mut h);
             h.finish()
         };
         let bucket = self.style_index.entry(key).or_default();
         // Formats that never compare equal (a NaN from a hostile file) get their own styles; a capped
         // scan keeps such a bucket from turning quadratic.
-        for &(i, s, th) in bucket.iter().rev().take(64) {
+        for &(i, s, th, ea) in bucket.iter().rev().take(64) {
             if s == small
                 && th == twin_height
+                && ea == ea_font.is_some()
                 && let Some(st) = self.styles.get(i as usize)
                 && st.face.id() == face.id()
                 && (Arc::ptr_eq(&st.rc, rc) || *st.rc == **rc)
@@ -307,8 +311,7 @@ impl<'a> Builder<'a> {
         let size = if small { (rc.draw_size() * 0.8 * 2.0).round() / 2.0 } else { rc.draw_size() };
         // A symbol font that isn't installed, or is installed one em tall (Apple's Symbol), takes
         // the height Word gives it.
-        // So does an East Asian one: East Asian text takes the line of its own font (`w:eastAsia`).
-        let ea_font = face_override.filter(|f| f.is_east_asian()).and_then(|_| east_asian_font(self.env.doc, rc));
+        // So does an East Asian one.
         let east_asian_line = || {
             let (font, family) = ea_font.map_or((rc.font.as_str(), family), |f| (f, lookup_script_family_in(self.db, self.env.doc, f)));
             // The font table alternate drawing the text gives it its own line; Calibri or Cambria
@@ -354,7 +357,7 @@ impl<'a> Builder<'a> {
         // hold in memory, so every format keeps its own style.
         let i = u32::try_from(self.styles.len()).unwrap_or(u32::MAX);
         self.styles.push(st);
-        self.style_index.entry(key).or_default().push((i, small, twin_height));
+        self.style_index.entry(key).or_default().push((i, small, twin_height, ea_font.is_some()));
         i
     }
 
@@ -564,7 +567,7 @@ impl<'a> Builder<'a> {
             // looked up as a script font ([`lookup_script_family`]): `style` would look its font
             // up as a run font, in Calibri or a core font, which have no Arabic or Hebrew.
             let face = key.face.or(primary_cs.filter(|_| key.complex));
-            let si = self.style(rc, face, small, key.twin_height);
+            let si = self.style(rc, face, small, key.twin_height, key.face.is_some() && sub.chars().any(east_asian));
             let Some(st) = self.styles.get(si as usize).cloned() else { continue };
             let upper = rc.caps || small;
             // All Caps and Small Caps draw a letter's full capital, which can be several
@@ -769,7 +772,7 @@ impl<'a> Builder<'a> {
         self.shape_with(text, start, rc, None, if lv.is_empty() { Dir::Guess } else { Dir::Own(&lv) });
         let added: Vec<Cluster> = self.clusters.drain(before..).collect();
         let Some(first) = added.first() else {
-            let si = self.style(rc, None, false, false);
+            let si = self.style(rc, None, false, false, false);
             let g = self.glyphs.len() as u32;
             self.clusters.push(Cluster {
                 start,
@@ -905,7 +908,7 @@ impl<'a> Builder<'a> {
         let (g0, g1) = if g0 <= g1 { (g0, g1) } else { (g, g) };
         let style = match added.iter().find(|c| c.kind == ClKind::Text) {
             Some(c) => c.style,
-            None => self.style(rc, None, false, false),
+            None => self.style(rc, None, false, false, false),
         };
         let font_notice = self.merge_font_notices(added.iter().map(|cluster| cluster.font_notice));
         let k = self.clusters.len();

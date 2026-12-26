@@ -81,3 +81,15 @@ fn text_in_a_font_table_alternate_takes_its_line() {
     let ea = |ea, alternates| line_heights("\u{3FF32}", "Arial", Some(ea), alternates);
     assert_eq!(ea("SimSun", &alternates), ea("LineProbeAlternate", &[]));
 }
+
+#[test]
+fn only_east_asian_text_takes_the_line_of_the_east_asian_font() {
+    // An East Asian character and one that isn't, both missing in Arial and drawn in the same East
+    // Asian face, on a line each.
+    let _face = add_face(&["LineProbeEdge"], 0x3FFFF, 0x40000);
+    let text = ["\u{3FFFF}", "\u{40000}"].join(&wordcraft_doc::para::LINE_BREAK.to_string());
+    let lines = |ea| line_heights(&text, "Arial", Some(ea), &[]);
+    let (yahei, simsun) = (lines("Microsoft YaHei"), lines("SimSun"));
+    assert!(yahei[0] > simsun[0] * 1.2, "{yahei:?} and {simsun:?}");
+    assert_eq!(yahei[1], simsun[1]);
+}
