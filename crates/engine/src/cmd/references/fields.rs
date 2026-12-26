@@ -201,6 +201,14 @@ pub fn update_seq(s: &mut Session) -> Result<(), CmdError> {
     update_seq_in(&mut s.doc)
 }
 
+/// Renumber as [`update_seq`] does, and give the body's cross-references the new numbers, as output
+/// shows them: one to a missing bookmark keeps what it shows.
+pub(crate) fn renumber(s: &mut Session) -> Result<(), CmdError> {
+    update_seq(s)?;
+    let refs = changed(&s.doc, ref_results(&s.doc, &s.doc, None));
+    apply_results(&mut s.doc, refs)
+}
+
 fn update_seq_in(doc: &mut wordcraft_doc::Document) -> Result<(), CmdError> {
     // Numbers first: a STYLEREF to a heading that holds a SEQ field shows its new number.
     let numbers = seq_results(doc);
@@ -324,8 +332,8 @@ pub const REFERENCE_NOT_FOUND: &str = "Error! Reference source not found.";
 /// own fields not yet refreshed, as Word's output does (measured in Word for Windows). The
 /// document's bookmarks are looked up once, and each bookmark's text read once, however many
 /// fields refer to it. `error` is what a REF to a missing bookmark shows ([`REFERENCE_NOT_FOUND`]
-/// in English).
-fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, error: &str) -> Vec<FieldResult> {
+/// in English), `None` to leave such a field out.
+fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, error: Option<&str>) -> Vec<FieldResult> {
     let mut out = Vec::new();
     let mut starts: std::collections::HashMap<String, Pos> = std::collections::HashMap::new();
     for (name, start) in doc.bookmarks().into_iter().chain(part_bookmarks(doc)) {
@@ -346,7 +354,7 @@ fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, 
             let f = FieldCode::parse(instr);
             let target = f.args.first().map(|s| s.split('\\').next().unwrap_or("").trim_matches('"')).unwrap_or("");
             let Some(start) = starts.get(target) else {
-                out.push((StoryRef::Body, path.clone(), k, error.to_string()));
+                out.extend(error.map(|e| (StoryRef::Body, path.clone(), k, e.to_string())));
                 continue;
             };
             let text = texts.entry(target.to_string()).or_insert_with(|| {
@@ -444,7 +452,7 @@ pub(crate) fn output_fields_with(doc: &wordcraft_doc::Document, ref_error: &str)
     if !styles.is_empty() {
         apply_results(out.get_or_insert_with(|| doc.clone()), styles).ok()?;
     }
-    let refs = changed(out.as_ref().unwrap_or(doc), ref_results(out.as_ref().unwrap_or(doc), doc, ref_error));
+    let refs = changed(out.as_ref().unwrap_or(doc), ref_results(out.as_ref().unwrap_or(doc), doc, Some(ref_error)));
     if !refs.is_empty() {
         apply_results(out.get_or_insert_with(|| doc.clone()), refs).ok()?;
     }

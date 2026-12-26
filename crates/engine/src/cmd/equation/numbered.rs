@@ -14,7 +14,7 @@ use super::{
     nodes_from, nodes_of, p, parse_linear, without_number,
 };
 use crate::cmd::insert::{insert_block_at_caret, table_width_at_caret};
-use crate::cmd::references::{SeqNumber, update_seq};
+use crate::cmd::references::{SeqNumber, renumber};
 
 /// The `SEQ` identifier of equation numbers, Word's own label for them.
 const SEQUENCE: &str = "Equation";
@@ -48,6 +48,16 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.delete_range(at, &Pos { off: at.off.saturating_add(OBJ.len_utf8()), ..at.clone() })?;
         s.sel = Selection::caret(Pos { off: 0, ..at.clone() });
         s.touch();
+    } else if is_numbered(s, &s.sel.focus)
+        && let Some((table, ..)) = s.sel.focus.path.cell()
+    {
+        // Beside an equation numbered already, the new one goes on a line of its own below it.
+        let below = table.with_last(table.last().saturating_add(1));
+        if !matches!(s.doc.block(s.sel.focus.story, &below), Some(Block::Para(_))) {
+            s.doc.insert_block(s.sel.focus.story, &below, Block::Para(Paragraph::new()))?;
+        }
+        s.sel = Selection::caret(Pos { story: s.sel.focus.story, path: below, off: 0 });
+        s.touch();
     }
     let table = insert_table(s, number)?;
     let story = s.sel.focus.story;
@@ -57,7 +67,7 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     s.sel = Selection::caret(Pos { story, path: cell(&table, 1), off: 0 });
     let edit = p::bool(v, "edit").unwrap_or(true);
     let result = insert_nodes_as_equation(s, nodes, &json!({"display": true, "edit": edit}))?;
-    update_seq(s)?;
+    renumber(s)?;
     Ok(result)
 }
 
@@ -86,7 +96,7 @@ fn alone_in_paragraph(s: &Session, at: &Pos) -> bool {
     })
 }
 
-/// Is the equation at `at` in a table row with an equation number?
+/// Is `at` in a table row with an equation number?
 fn is_numbered(s: &Session, at: &Pos) -> bool {
     let Some((table, row, _)) = at.path.cell() else { return false };
     let Some(row) = s.doc.table(at.story, &table).and_then(|t| t.rows.get(row)) else { return false };

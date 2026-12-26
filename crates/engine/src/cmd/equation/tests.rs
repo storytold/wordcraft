@@ -1,6 +1,6 @@
 use super::*;
 use crate::Session;
-use wordcraft_doc::Document;
+use wordcraft_doc::{Document, StoryRef};
 
 fn session() -> Session {
     let mut s = Session::new(Document::new());
@@ -1378,7 +1378,8 @@ fn a_numbered_equation_survives_docx() {
 }
 
 /// #6889: a cross-reference lists the numbered equations, shows the number alone, and follows it
-/// when an equation before it takes its number: on Update Field, and in output without one.
+/// when an equation inserted before it takes its number. After other edits output shows the new
+/// number, and Update Field stores it. A reference to a missing bookmark is left as it is.
 #[test]
 fn a_cross_reference_follows_its_equation() {
     let mut s = session();
@@ -1395,15 +1396,24 @@ fn a_cross_reference_follows_its_equation() {
     assert_eq!(s.doc.bookmarks().len(), 1);
     let last = |lines: Vec<String>| lines.last().cloned().unwrap();
     assert_eq!(last(body_lines(&s)), "See Eq. (2)(2)");
+    // With the caret in the first equation's row, the new one goes below it, not inside.
     s.run("caret.docStart", &json!({})).unwrap();
     numbered(&mut s, json!({"linear": "new", "edit": false})).unwrap();
-    let out = Session::new(crate::cmd::references::output_fields(&s.doc).expect("the references change"));
-    assert_eq!(last(body_lines(&out)), "See Eq. (3)(3)");
-    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(body_lines(&s).get(..5).unwrap(), ["|a=b|(1)", "", "|new|(2)", "", "|c=d|(3)"]);
     assert_eq!(last(body_lines(&s)), "See Eq. (3)(3)");
+    // The first equation taken out.
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.field", &json!({"instr": "REF Gone", "result": "kept"})).unwrap();
+    s.doc.remove_block(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    s.touch();
+    let out = Session::new(crate::cmd::references::output_fields(&s.doc).expect("the references change"));
+    assert!(last(body_lines(&out)).starts_with("See Eq. (2)(2)"), "{:?}", body_lines(&out));
+    s.run("caret.docStart", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "again", "edit": false})).unwrap();
+    assert_eq!(last(body_lines(&s)), "See Eq. (3)(3)kept");
     // And from the file: Word and WordCraft find the number by the bookmark.
     let back = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
-    assert_eq!(last(body_lines(&back)), "See Eq. (3)(3)");
+    assert_eq!(last(body_lines(&back)), "See Eq. (3)(3)kept");
     assert_eq!(back.doc.bookmarks().len(), 1);
 }
 
