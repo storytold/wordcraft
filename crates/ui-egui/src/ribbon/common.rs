@@ -32,17 +32,20 @@ pub(crate) fn menu_button(
     name: impl Into<Label>,
     about: Option<&str>,
     body: impl FnMut(&mut Ui, &mut BodyCx<'_>),
-) -> MenuOutput {
+) -> Option<MenuOutput> {
     let resolved = about.filter(|id| !id.is_empty()).map(|id| craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new(id)));
     let enabled = resolved.as_ref().is_none_or(|cmd| cmd.enabled);
     if !enabled && let Some(hint) = resolved.as_ref().and_then(|cmd| cmd.hint.clone()) {
         face = face.tooltip(TooltipSpec::new(hint.clone()).disabled_text(hint));
     }
     let opener = face.trailing_icon(IconSpec::glyph(&MENU_ARROW)).enabled(enabled).show(ui);
-    if !ui.is_sizing_pass() {
-        crate::keytips::note_menu_button(ui.ctx(), opener.response.id, about.filter(|id| !id.is_empty()));
+    // Measuring a ribbon group only needs the opener. Running the popup here replaces the
+    // visible rows with measuring rows before the menu can follow the pointer.
+    if ui.is_sizing_pass() {
+        return None;
     }
-    Menu::new(name).opened_by(&opener.response, Trigger::Click).show(ui, body).output
+    crate::keytips::note_menu_button(ui.ctx(), opener.response.id, about.filter(|id| !id.is_empty()));
+    Some(Menu::new(name).opened_by(&opener.response, Trigger::Click).show(ui, body).output)
 }
 
 /// Shows `add` with its inline buttons as icons alone (the compact group level): buttons the old
