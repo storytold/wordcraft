@@ -95,9 +95,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("file.save", "Save", "File", save)
             .key("Mod+S / Shift+F12 / Alt+Shift+F2")
-            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "flattenRadioControls"?: bool (a Word package copy only: a document with radio groups, which Word and RTF files cannot keep editable, is refused unless this and `copy` are both set; the copy then holds locked labels. An .xml or .rtf file is always refused), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
+            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "confirmDamaged"?: bool (when true: allow overwriting the originally damaged DOCX source; otherwise a save to that source returns confirmationRequired: damagedDocx), "flattenRadioControls"?: bool (a Word package copy only: a document with radio groups, which Word and RTF files cannot keep editable, is refused unless this and `copy` are both set; the copy then holds locked labels. An .xml or .rtf file is always refused), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
             .pure(),
-        CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save), "flattenRadioControls"?: bool (as file.save: needed with `copy` to save radio groups to a Word package as locked labels)}"#).pure(),
+        CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save), "confirmDamaged"?: bool (as file.save: allow overwriting the originally damaged DOCX source; otherwise a save to that source returns confirmationRequired: damagedDocx), "flattenRadioControls"?: bool (as file.save: needed with `copy` to save radio groups as locked labels)}"#).pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
         // to undo; it marks the document as changed itself.
         CommandSpec::new("file.encrypt", "Encrypt with Password", "File › Info › Protect Document", encrypt)
@@ -246,8 +246,13 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         && let Some(id) = s.find_open(std::path::Path::new(path))
     {
         s.activate(id)?;
+        let skipped_parts = s
+            .damaged_source
+            .as_ref()
+            .filter(|(source, _)| crate::io::same_file_path(source, std::path::Path::new(path)))
+            .map_or_else(Vec::new, |(_, parts)| parts.clone());
         return Ok(
-            json!({"path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": s.password.is_some(), "alreadyOpen": true, "id": id}),
+            json!({"path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": s.password.is_some(), "alreadyOpen": true, "id": id, "skippedParts": skipped_parts}),
         );
     }
     let password = p::str(v, "password");
@@ -256,12 +261,17 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     let disk_stamp = if p::str(v, "data").is_none() { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
     // An empty file opens as a new blank document that saves back to it (#1384).
     let (doc, encrypted) = read_document(s, path, v)?;
+    let skipped_parts = doc.skipped_parts.clone();
     match s.used_because() {
         None => s.set_document(doc),
         Some(why) => {
             log::info!("file.open: opened beside document {}, not in its place: {why}", s.document_id());
             s.add_opened_document(doc);
         }
+    }
+    if !skipped_parts.is_empty() {
+        s.damaged_source = Some((path.into(), skipped_parts.clone()));
+        s.status = skipped_parts_warning(&skipped_parts);
     }
     if let Some(z) = s.doc.settings.zoom {
         super::view::restore_zoom(s, z);
@@ -281,7 +291,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         s.password = password.map(crate::io::Password::new);
     }
     Ok(
-        json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
+        json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id(), "skippedParts": skipped_parts}),
     )
 }
 
@@ -350,6 +360,7 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bo
 pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     let path = p::req_str(v, "path")?;
     let (mut doc, _) = read_document(s, path, v)?;
+    let skipped_parts = doc.skipped_parts.clone();
     doc.settings.attached_template = Some(path.to_string());
     // A new document: not created when the template was. Saving stamps its creation date.
     doc.core.created.clear();
@@ -358,8 +369,29 @@ pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         s.add_document(doc);
     }
+    if !skipped_parts.is_empty() {
+        s.damaged_source = Some((path.into(), skipped_parts.clone()));
+        s.status = skipped_parts_warning(&skipped_parts);
+    }
     s.dirty = true;
     sel_result(s)
+}
+
+/// A short warning shared by the status bar and headless CLI. Part names come from the input
+/// package, so keep control characters and unbounded names out of user-facing status text.
+pub fn skipped_parts_warning(parts: &[String]) -> String {
+    let names = parts
+        .iter()
+        .take(3)
+        .map(|name| {
+            let name: String = name.chars().filter(|c| !c.is_control()).take(120).collect();
+            format!("{name:?}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = parts.len().saturating_sub(3);
+    let suffix = if more == 0 { String::new() } else { format!(" and {more} more") };
+    format!("Part of this file is damaged and was left out: {names}{suffix}. Check the document before you save it.")
 }
 
 /// Close a document with no window to ask about it (agents, headless sessions).
@@ -421,6 +453,28 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(json!({"saved": false}));
         }
     };
+    let confirm_damaged = match v.get("confirmDamaged") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(confirmed)) => *confirmed,
+        _ => return Err(CmdError::Params("`confirmDamaged` must be a boolean".into())),
+    };
+    let confirmation_parts = s.damaged_source.as_ref().and_then(|(source, parts)| crate::io::same_file_path(source, &path).then(|| parts.clone()));
+    if let Some(skipped_parts) = confirmation_parts.filter(|_| !confirm_damaged) {
+        // A password is kept out of the request's copy of the parameters.
+        let mut params = v.clone();
+        if let Some(object) = params.as_object_mut() {
+            object.remove("password");
+        }
+        s.push_ui_request(json!({
+            "open": "confirmDamagedSave",
+            "path": path.to_string_lossy(),
+            "skippedParts": skipped_parts.iter().take(3).collect::<Vec<_>>(),
+            "skippedPartsMore": skipped_parts.len().saturating_sub(3),
+            "document": s.document_id(),
+            "params": params,
+        }));
+        return Ok(json!({"saved": false, "confirmationRequired": "damagedDocx", "skippedParts": skipped_parts}));
+    }
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
     let radio_warning = radio_export_warning(&s.doc, &path.to_string_lossy(), v).map_err(CmdError::Params)?;
     if radio_warning.is_some() {
@@ -562,6 +616,12 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
         s.dirty = false;
+        if s.damaged_source.as_ref().is_some_and(|(source, _)| crate::io::same_file_path(source, &path)) {
+            s.damaged_source = None;
+            s.doc.skipped_parts.clear();
+        } else if s.damaged_source.is_none() {
+            s.doc.skipped_parts.clear();
+        }
         s.relayout();
         // What the file holds now.
         s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));

@@ -135,6 +135,9 @@ impl XmlFormat {
 
 #[derive(Args, Debug)]
 pub(crate) struct ConvertArgs {
+    /// Permit replacing the damaged source file
+    #[arg(long)]
+    pub(crate) confirm_damaged: bool,
     /// The document to read
     pub(crate) input: PathBuf,
     /// The file to write; its extension names the format

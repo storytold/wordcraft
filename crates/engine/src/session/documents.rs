@@ -45,6 +45,8 @@ pub struct DocState {
     pub(super) pending: Option<CharProps>,
     pub(super) pending_at: Option<Pos>,
     pub(super) path: Option<PathBuf>,
+    /// Source file for unreadable parts, retained until that source is safely overwritten.
+    pub(super) damaged_source: Option<(PathBuf, Vec<String>)>,
     pub(super) disk_stamp: Option<crate::io::FileStamp>,
     pub(super) file_name: Option<String>,
     pub(super) dirty: bool,
@@ -106,6 +108,7 @@ impl DocState {
             pending: None,
             pending_at: None,
             path: None,
+            damaged_source: None,
             disk_stamp: None,
             file_name: None,
             dirty: false,
@@ -214,6 +217,7 @@ impl Session {
             pending: _,
             pending_at: _,
             path: _,
+            damaged_source: _,
             disk_stamp: _,
             file_name: _,
             dirty: _,
@@ -328,6 +332,7 @@ impl Session {
             pending,
             pending_at,
             path,
+            damaged_source,
             disk_stamp,
             file_name,
             dirty,
@@ -382,6 +387,7 @@ impl Session {
         swap(&mut self.pending, pending);
         swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
+        swap(&mut self.damaged_source, damaged_source);
         swap(&mut self.disk_stamp, disk_stamp);
         swap(&mut self.file_name, file_name);
         swap(&mut self.dirty, dirty);
