@@ -165,7 +165,9 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(n) = p::str(v, "run") {
         let steps = s.macros.get(n).cloned().ok_or_else(|| CmdError::Params(format!("no macro `{n}`")))?;
         let mut completed = 0;
-        let open_before: Vec<u64> = s.documents().iter().map(|d| d.id).collect();
+        let open_at_start = s.documents();
+        let start = open_at_start.iter().find(|d| d.active).map(|d| d.id);
+        let open_before: Vec<u64> = open_at_start.iter().map(|d| d.id).collect();
         for (index, (id, params)) in steps.iter().take(10_000).enumerate() {
             if id == "tools.macros" {
                 continue;
@@ -177,7 +179,9 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
                     if s.pending_template.is_empty() { "" } else { " (the default formatting changes of the completed steps were not saved)" };
                 // The failed macro closes the documents its earlier steps opened, with their
                 // unsaved edits and undo history; the document it started in keeps its edits.
-                let closed = if s.documents().iter().any(|d| !open_before.contains(&d.id)) {
+                // That cleanup runs only while the starting document is still open (a step that
+                // closed or replaced it leaves the new documents open), so say it only then.
+                let closed = if start.is_some_and(|id| s.is_open(id)) && s.documents().iter().any(|d| !open_before.contains(&d.id)) {
                     " (the documents the completed steps opened are closed again, with their unsaved edits)"
                 } else {
                     ""

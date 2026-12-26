@@ -163,7 +163,7 @@ Right-click and Shift+F10 keep the compact suggestions menu. The pane is shared 
 
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
-View › Macros and the tools.macros command report the failing step by its position in the saved sequence, the number of commands that ran successfully and the original error (#11777). Skipped recursive calls do not count as completed. Earlier edits to the document the macro started in remain available to undo; documents the completed steps opened are closed again with their unsaved edits, and the error says so. When completed steps had queued Set As Default or Reset Default Formatting changes, the error says they were not saved: a failed macro never writes them.
+View › Macros and the tools.macros command report the failing step by its position in the saved sequence, the number of commands that ran successfully and the original error (#11777). Skipped recursive calls do not count as completed. Earlier edits to the document the macro started in remain available to undo; documents the completed steps opened are closed again with their unsaved edits, and the error says so, unless a step closed or replaced the starting document: then nothing is closed and those documents stay open. When completed steps had queued Set As Default or Reset Default Formatting changes, the error says they were not saved: a failed macro never writes them.
 
 ## Revision history
 
