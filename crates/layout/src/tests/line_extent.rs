@@ -62,5 +62,8 @@ fn lowered_text_makes_a_top_aligned_line_taller() {
             assert!((height(-3.0, other) - plain).abs() < 0.01, "{text:?} {other:?}");
         }
         assert!((height(3.0, Some(TextAlignment::Top)) - height(3.0, None)).abs() < 0.01, "{text:?}: raised text");
+        // Lowered past its own height, the line still grows by the drop alone.
+        let [low, lower] = [-14.0, -24.0].map(|p| height(p, Some(TextAlignment::Top)));
+        assert!((lower - low - 10.0).abs() < 0.01, "{text:?}: {low} to {lower} for 10 pt more");
     }
 }

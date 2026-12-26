@@ -1,7 +1,7 @@
 use super::bidi::{even_row, reorder_line};
 use super::grid::{Exclusion, Grid};
 use super::justify::{HYPHENATION_ZONE, hyphen_glyph, shrink_line_spaces, space_room};
-use super::model::{ClKind, Cluster, Line, LineEnd, ParaEnv, StyleRun};
+use super::model::{ClKind, Cluster, Line, LineEnd, ParaEnv};
 use super::paragraph::word_widths;
 use super::tabs::{next_tab, pl_text_at, ptab_stop, resolve_tab};
 use super::{Align, Arc, Level, LevelSuffix, LineSpacing, MathJc, ParaLayout, TabAlign, TabLeader, TabStop, VecDeque, WrapText};
@@ -622,7 +622,7 @@ impl<'e> Breaker<'e> {
                 // Word sizes a line by a legacy check box as by text of the box's size (measured
                 // with Arial at 10 and 20 pt: a 20 pt box's line is 23 pt, times the spacing).
                 // The box is drawn on the unshifted baseline, so the line still holds all of it.
-                let (a, d) = st.line_extent();
+                let (a, d) = st.line_extent(false);
                 let k = if st.ascent > 0.0 { c.obj_h / st.ascent } else { 1.0 };
                 let (ca, cd) = ((a * k).max(c.obj_h), (d * k).max(c.obj_d));
                 (ca, cd, ca + cd)
@@ -645,8 +645,8 @@ impl<'e> Breaker<'e> {
                 // clusters whose components vary in height, which the line grows to fit; `run_h`
                 // keeps the tallest individual component height so multiple spacing does not sum
                 // independently maximised ascent and descent extents.
-                let (a, d) = st.line_extent();
-                let a = a.max(c.obj_h + st.shift) + if top { st.top_aligned_growth() } else { 0.0 };
+                let (a, d) = st.line_extent(top);
+                let a = a.max(c.obj_h + st.shift + if top { st.top_aligned_growth() } else { 0.0 });
                 let d = d.max(c.obj_d);
                 let h = if c.run_h > 0.0 { c.run_h } else { a + d };
                 (a, d, h)
@@ -662,7 +662,7 @@ impl<'e> Breaker<'e> {
         }
         if !any && c1 < self.n {
             let blanks = pl.clusters.get(c0..c1).into_iter().flatten().filter(|c| matches!(c.kind, ClKind::Space | ClKind::Tab));
-            for (a, d) in blanks.filter_map(|c| pl.styles.get(c.style as usize)).map(StyleRun::line_extent) {
+            for (a, d) in blanks.filter_map(|c| pl.styles.get(c.style as usize)).map(|s| s.line_extent(false)) {
                 (ex.asc, ex.desc) = (ex.asc.max(a), ex.desc.max(d));
             }
         }
@@ -679,9 +679,7 @@ impl<'e> Breaker<'e> {
     /// mark moves its line's box like raised text.
     fn mark_extent(&self, pl: &ParaLayout) -> Option<(f32, f32)> {
         let st = pl.styles.get(self.mark_style as usize)?;
-        let (asc, desc) = st.shifted(st.ascent, st.descent);
-        let top = self.rp.text_alignment == Some(wordcraft_doc::props::TextAlignment::Top);
-        Some((asc + if top { st.top_aligned_growth() } else { 0.0 }, desc))
+        Some(st.shifted(st.ascent, st.descent, self.rp.text_alignment == Some(wordcraft_doc::props::TextAlignment::Top)))
     }
 
     /// The line's height, baseline and text extent.

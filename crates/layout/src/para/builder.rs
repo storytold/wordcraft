@@ -815,14 +815,14 @@ impl<'a> Builder<'a> {
         let bears_height = |c: &&Cluster| !matches!(c.kind, ClKind::Marker | ClKind::Space | ClKind::Tab);
         let style = added.iter().find(bears_height).unwrap_or(first).style;
         let (first_a, first_d, shift) = self.styles.get(style as usize).map_or((0.0, 0.0, 0.0), |s| {
-            let (a, d) = s.line_extent();
+            let (a, d) = s.line_extent(false);
             (a, d, s.shift)
         });
         let (max_a, max_d, max_h) = added
             .iter()
             .filter(bears_height)
             .map(|c| {
-                let (a, d) = self.styles.get(c.style as usize).map_or((0.0, 0.0), StyleRun::line_extent);
+                let (a, d) = self.styles.get(c.style as usize).map_or((0.0, 0.0), |s| s.line_extent(false));
                 let ca = a.max(c.obj_h + shift);
                 let cd = d.max(c.obj_d);
                 let ch = if c.run_h > 0.0 { c.run_h } else { ca + cd };
