@@ -86,6 +86,24 @@ fn rounded_runs_do_not_add_up() {
     }
 }
 
+/// A Words underline runs from where each word's first letter is drawn to where the space after it
+/// is, as in Word's PDFs, also in the middle of a run.
+#[test]
+fn a_words_underline_goes_from_letter_to_letter() {
+    crate::test_fonts();
+    let look = CharProps { size: Some(12.0), underline: Some(wordcraft_doc::props::Underline::Words), ..Default::default() };
+    let mut d = Document::new();
+    d.body = vec![para_block(Paragraph::with_text(&"nnn ".repeat(15), look))];
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let draws = page_display(&d, &l.pages[0], &DisplayOptions { print_grid: true, ..Default::default() });
+    let glyphs = draws.iter().find_map(|d| if let Draw::Glyphs { glyphs, .. } = d { Some(glyphs) } else { None }).unwrap();
+    let lines: Vec<_> = draws.iter().filter_map(|d| if let Draw::Line { x0, x1, .. } = d { Some((*x0, *x1)) } else { None }).collect();
+    assert_eq!(lines.len(), 15);
+    for (word, (x0, x1)) in glyphs.chunks(4).zip(lines) {
+        assert!((word[0].1 - x0).abs() < 0.01 && (word[3].1 - x1).abs() < 0.01, "{word:?} underlined from {x0} to {x1}");
+    }
+}
+
 /// The dots of a tab leader stand equally far apart along its whole length, as in Word's PDFs:
 /// their distance is rounded once, unlike that of dots typed as text, and never made up for.
 #[test]

@@ -50,8 +50,8 @@ fn floor(v: f32) -> f32 {
 }
 
 /// A line of text: its baseline in the layout and as drawn, and the same for the places along it
-/// already settled (its start, where its runs start and end), in order along the line: a line can
-/// hold any number of runs, and each draw looks its place up.
+/// already settled (its start, its letters, where its runs end), in order along the line: a line
+/// can hold any number of runs, and each draw looks its place up.
 struct Row {
     base: f32,
     drawn: f32,
@@ -222,6 +222,8 @@ fn run(glyphs: &mut [(u32, f32, f32)], advance: impl Fn(u32) -> f32, size: f32, 
         // An accent, which has no width, is part of the letter it is on.
         if own > 0.0 {
             row.letters.insert(Row::key(g.1), at - g.1);
+            // Of the text and a reading above it, drawn later, the text's counts.
+            row.places.entry(Row::key(g.1)).or_insert((g.1, at));
         }
         *g = (g.0, at, round(g.2 + row.drawn - row.base));
         // Past a gap wider than the letters (a tab) the text starts afresh.
