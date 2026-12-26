@@ -54,6 +54,18 @@ impl Row {
     pub fn grid_after(&self) -> usize {
         (self.props.grid_after as usize).min(MAX_COLS)
     }
+
+    /// Grid column `g`, which no cell of the row covers, became two: the gap it is in, before the
+    /// first cell or after the last one, skips both. Its width stays the same.
+    fn widen_gap(&mut self, g: usize) {
+        let first = self.first_grid();
+        let end = first + self.cells.iter().map(Cell::span).sum::<usize>();
+        if g < first {
+            self.props.grid_before = first as u32 + 1;
+        } else if g >= end && g < end + self.grid_after() {
+            self.props.grid_after = self.grid_after() as u32 + 1;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -524,10 +536,12 @@ impl Table {
                     }
                     self.grid.insert(j + 1, right);
                     for rr in 0..self.rows.len() {
-                        if let Some(ci) = self.cell_at_grid(rr, j)
-                            && let Some(cell) = self.rows.get_mut(rr).and_then(|row| row.cells.get_mut(ci))
-                        {
+                        let ci = self.cell_at_grid(rr, j);
+                        let Some(row) = self.rows.get_mut(rr) else { continue };
+                        if let Some(cell) = ci.and_then(|ci| row.cells.get_mut(ci)) {
                             cell.props.span = cell.props.span.max(1).saturating_add(1);
+                        } else {
+                            row.widen_gap(j);
                         }
                     }
                     end += 1;
@@ -876,6 +890,28 @@ mod tests {
         assert_eq!(t.rows.len(), 2);
         t.delete_row(99);
         t.delete_col(99);
+    }
+
+    /// A split that adds a grid column inside the columns another row skips, before its cells or
+    /// after them, leaves that row's cells and the table's edge where they were.
+    #[test]
+    fn a_split_beside_skipped_columns_moves_no_cell() {
+        let mut t = Table::new(3, 3, 300.0);
+        t.rows[1].cells.remove(0);
+        t.rows[1].props.grid_before = 1;
+        t.rows[2].cells.pop();
+        t.rows[2].props.grid_after = 1;
+        let starts =
+            |t: &Table, r: usize| (0..t.rows[r].cells.len()).map(|c| t.grid.iter().take(t.grid_col(r, c)).sum::<f32>().round()).collect::<Vec<_>>();
+        let before = [starts(&t, 1), starts(&t, 2)];
+        // The last cell first: the split of the first one moves the grid columns after it.
+        t.split_cell(0, 2, 2);
+        t.split_cell(0, 0, 2);
+        assert_eq!([starts(&t, 1), starts(&t, 2)], before);
+        for row in &t.rows {
+            let covered = row.first_grid() + row.cells.iter().map(Cell::span).sum::<usize>() + row.grid_after();
+            assert_eq!(covered, t.grid.len());
+        }
     }
 
     /// #6326: a new row's empty cells type in the font formatting of the cells it was copied
