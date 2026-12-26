@@ -2,11 +2,20 @@ use super::*;
 
 #[test]
 fn rejecting_tracked_inline_fields_restores_the_original_text_after_reopening() {
-    for (command, params) in
-        [("insert.field", json!({"instr":"PAGE"})), ("insert.pageNumber", json!({"position":"current"})), ("insert.dateTime", json!({"update":true}))]
-    {
+    for (command, params) in [
+        ("insert.field", json!({"instr":"PAGE"})),
+        ("insert.pageNumber", json!({"position":"current"})),
+        ("insert.dateTime", json!({"update":true})),
+        ("mailings.insertField", json!({"field":"FirstName"})),
+        ("mailings.addressBlock", json!({})),
+        ("mailings.greetingLine", json!({})),
+        ("mailings.rules", json!({"rule":"NEXT"})),
+        ("insert.docProperty", json!({"name":"Title"})),
+        ("references.citation", json!({"source":{"author":"Rivera, Alex","title":"Shared Spaces","year":"2021"}})),
+    ] {
         for protected in [false, true] {
             let mut s = Session::new(wordcraft_doc::Document::from_text("Before text after"));
+            s.doc.core.title = "My title".into();
             if protected {
                 s.run("review.restrict", &json!({"mode":"trackedChanges"})).unwrap();
             } else {
@@ -25,6 +34,20 @@ fn rejecting_tracked_inline_fields_restores_the_original_text_after_reopening() 
             );
             let bytes = wordcraft_docx::write(&s.doc).unwrap();
             let mut reopened = Session::new(wordcraft_docx::read(&bytes).unwrap());
+            let (off, _) = reopened
+                .doc
+                .para_at(&Pos::body(0, 0))
+                .unwrap()
+                .objects_with_offsets()
+                .find(|(_, obj)| matches!(obj, InlineObject::Field { .. }))
+                .unwrap_or_else(|| panic!("{command}: the field is lost on reopening"));
+            let changes = reopened.run("review.changes", &json!({})).unwrap();
+            assert!(
+                changes.as_array().unwrap().iter().any(|change| {
+                    change["kind"] == "insert" && change["start"]["off"] == off && change["end"]["off"] == off + wordcraft_doc::para::OBJ.len_utf8()
+                }),
+                "{command}: {changes}"
+            );
             if protected {
                 reopened.run("review.restrict", &json!({"stop":true})).unwrap();
             }
