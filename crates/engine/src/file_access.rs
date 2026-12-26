@@ -421,8 +421,11 @@ mod tests {
         let source = base.join("out/draft.docx");
         std::fs::create_dir(base.join("out/sub")).unwrap();
         std::fs::write(&source, "saved").unwrap();
+        let alias = base.join("out/alias.pdf");
+        std::fs::hard_link(&source, &alias).unwrap();
         confine(Some(&roots), || {
             assert!(check_read(&s(source.clone())).is_err());
+            assert_eq!(crate::io::copy_aliases_source(&source, &alias), Ok(true));
             assert_eq!(crate::io::copy_aliases_source(&source, &base.join("out/sub/../draft.docx")), Ok(true));
             assert!(crate::io::copy_aliases_source(&base.join("outside/secret.docx"), &source).is_err());
         });
