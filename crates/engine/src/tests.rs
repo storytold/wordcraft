@@ -34,6 +34,8 @@ mod paste_line_breaks;
 mod paste_table_in_cell;
 mod replace_all_caret;
 mod revision_checks;
+#[cfg(not(target_arch = "wasm32"))]
+mod saved_dirty_state;
 mod similar;
 mod table_sort;
 mod typing;

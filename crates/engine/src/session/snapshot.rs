@@ -21,6 +21,7 @@ impl Session {
         self.file_name = None;
         // The file the old document was read from or saved to is not this one's (file.open stamps its own).
         self.disk_stamp = None;
+        self.saved = None;
         // The old document's equation is gone: its editing session cannot carry over.
         self.math = None;
         self.sel = Selection::caret(self.doc.start_of(StoryRef::Body));
@@ -79,8 +80,9 @@ impl Session {
             pending_at,
             last_highlight: _,
             path: _,
-            // How the file looked when read or saved: like the file path, not an edit.
+            // How the file looked when read or saved, and what it holds: like the file path, not an edit.
             disk_stamp: _,
+            saved: _,
             file_name: _,
             // The custom dictionary file, like the file path: host wiring, not an edit.
             user_dict_path: _,

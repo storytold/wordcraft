@@ -465,6 +465,7 @@ impl WordApp {
             }
             // A download the browser accepted is a finished save too: the page holds no file of it.
             if matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {
+                self.session.save_written(ticket.0);
                 log::info!("saved {} through the save picker", save.name);
                 // The text is in a file now: a later save of the same text that fails leaves it saved.
                 if save.marked_saved {

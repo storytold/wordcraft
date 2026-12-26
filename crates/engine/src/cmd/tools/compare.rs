@@ -187,8 +187,10 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     s.note_body_replaced();
     s.math = None;
     if show_in != "original" || p::str(v, "original").is_some() {
-        // The result is a new, untitled document: saving it never overwrites either file.
+        // The result is a new, untitled document: saving it never overwrites either file, and it
+        // stays unsaved after Undo.
         s.path = None;
+        s.saved = None;
         s.file_name = None;
         // Version snapshots belong to the document they were taken from, including when
         // Compare creates an untitled result from the current document.

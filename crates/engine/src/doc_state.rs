@@ -217,6 +217,15 @@ pub struct StashedResults {
     from: Option<SearchKey>,
 }
 
+/// What a document's file holds, as this session read or wrote it ([`crate::Session::mark_saved`]).
+/// The blocks are shared with the document and its undo steps.
+pub(crate) struct SavedFile {
+    pub(super) doc: Document,
+    pub(super) password: Option<crate::io::Password>,
+    /// The browser save that is writing it, until it says that the file is written.
+    pub(super) unconfirmed: Option<u64>,
+}
+
 #[derive(Clone)]
 pub(super) struct Undo {
     pub(super) label: String,

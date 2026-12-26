@@ -141,6 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             // (#9865), as for a copy saved there.
             if s.path.as_deref() == Some(written) {
                 s.disk_stamp = Some(stamp);
+                s.saved = None;
             }
             Ok(json!({"path": path}))
         })

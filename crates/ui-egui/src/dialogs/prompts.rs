@@ -120,8 +120,12 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
                 o.insert("password".into(), json!(secret.expose()));
             }
             // `execute`, not `run`: Save Changes was asked when the open began. The command that
-            // asked runs again, so a protected template still starts a new document (#3433).
-            match app.execute(&then, p) {
+            // asked runs again, so a protected template still starts a new document (#3433). It is
+            // still the user's command.
+            let origin = std::mem::replace(&mut app.user_origin, true);
+            let opened = app.execute(&then, p);
+            app.user_origin = origin;
+            match opened {
                 Ok(_) => app.ui.backstage = false,
                 Err(e) => {
                     let error = if wordcraft_engine::io::wrong_password(&e) {

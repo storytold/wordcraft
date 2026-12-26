@@ -31,7 +31,7 @@ use crate::snapshot as snapshot_types;
 use crate::view;
 pub(crate) use doc_state::Widened;
 pub use doc_state::{CellRange, ColumnBlock, FindState, MathEdit, Selection, UNDO_LIST_MAX, next_math_session};
-use doc_state::{TypedWord, Undo, doc_bib_style};
+use doc_state::{SavedFile, TypedWord, Undo, doc_bib_style};
 use ime_state::ImeCaretState;
 pub use locale::set_system_locale;
 pub use locale::system_locale;
@@ -62,6 +62,10 @@ pub struct Session {
     /// last saved to it: AutoSave writes it only while it still looks so (#7069). `None` when the
     /// document didn't come from that file here.
     pub disk_stamp: Option<crate::io::FileStamp>,
+    /// What the document's file holds: Undo and Redo back to it leave nothing to save (#10653).
+    /// `None` when that isn't known: a document never read from a file or saved here, or one whose
+    /// file something other than its own save has written.
+    pub(crate) saved: Option<SavedFile>,
     /// Name given to a document not saved yet (File › Info › Rename): what Save suggests. A file
     /// name, not document metadata, so it is not part of the document or its undo history.
     pub file_name: Option<String>,

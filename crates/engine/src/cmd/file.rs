@@ -72,6 +72,11 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
             // Renamed, the file is the same one, with the same size and modified time: the stamp
             // taken when it was read or saved still says whether another program changed it.
             s.path = Some(destination);
+            // Without a stamp (in the browser) only the document has the new name: what was opened
+            // or saved keeps the old one, so Undo back to it stays unsaved.
+            if s.disk_stamp.is_none() {
+                s.saved = None;
+            }
             s.relayout();
         }
     } else {
@@ -279,6 +284,11 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     // Like Word, a document opened with a password is saved with it again.
     if encrypted {
         s.password = password.map(crate::io::Password::new);
+    }
+    // Bytes passed in are in no file that is known here, so Undo back to them stays unsaved. In the
+    // browser the user's files come as bytes too, and the app marks those saved.
+    if disk_stamp.is_some() {
+        s.mark_saved(None);
     }
     Ok(
         json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
@@ -549,9 +559,11 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         result["metricFontNotices"] = json!(notices);
     }
     if as_copy {
-        // A copy over the document's own file is the file now: what AutoSave checks against.
+        // A copy over the document's own file is the file now: what AutoSave checks against. What
+        // was saved there is gone, so an Undo back to it is unsaved.
         if s.path.as_deref() == Some(path.as_path()) {
             s.disk_stamp = Some(stamp);
+            s.saved = None;
         }
         result["copy"] = json!(true);
         return Ok(result);
@@ -560,7 +572,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         s.path = Some(path.clone());
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
-        s.dirty = false;
+        s.mark_saved(copy);
         s.relayout();
         // What the file holds now.
         s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));

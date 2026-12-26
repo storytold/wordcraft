@@ -108,6 +108,12 @@ fn exact_text(s: &Session) -> Option<String> {
     res
 }
 
+/// Whether the kept text that stands for the document is the file's own, with no edits waiting in
+/// the view: the document can be as it was saved while its text (a code block's language) is not.
+pub(crate) fn text_is_saved(s: &Session) -> bool {
+    !s.md_source.as_ref().is_some_and(MdSource::is_pending) && exact_text(s) == s.md_file.saved
+}
+
 /// What Save writes to the Markdown file `path`, in place of the document written out again: the
 /// file's own text, while it stands for the document. Not for a Print Markup copy, which adds
 /// the comments.

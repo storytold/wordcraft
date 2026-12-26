@@ -401,6 +401,9 @@ impl WordApp {
             // PLAN: assumed `self.host.files()` is the app's `craft::host::Files`.
             let request = PickRequest::save("document").file_name(name.clone()).save_as(marked_saved && new_file);
             let ticket = self.host.files().save(request, bytes);
+            // With another file still being written, either can end last: what they hold isn't known.
+            let alone = self.saves_in_flight.is_empty();
+            self.session.save_handed_over((marked_saved && alone).then_some(ticket.0));
             if marked_saved {
                 self.session.dirty = false;
                 // PLAN(shell-w8): `settle_saves` sets `session.path` when the answer's `records_file()` is true (S-L159).
@@ -611,6 +614,13 @@ impl WordApp {
         // ignored (the file is read from disk).
         if id == "file.open" && params.get("path").and_then(Value::as_str).is_some() && v.get("alreadyOpen").and_then(Value::as_bool) == Some(false) {
             self.read_from = if params.get("data").and_then(Value::as_str).is_some() { None } else { self.session.path.clone() };
+            // `file.open` doesn't count bytes as saved. In the browser a file that the user picks or
+            // drops, or that the hosting page sends, comes as bytes too, so the app counts that
+            // one. Not a script's: no file may hold it. And not while the browser is writing: it
+            // may be over the file just read.
+            if self.user_origin && self.browser_saves() && self.saves_in_flight.is_empty() {
+                self.session.mark_saved(None);
+            }
         }
     }
 
