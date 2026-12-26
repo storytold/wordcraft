@@ -363,6 +363,11 @@ fn rendered_eq(ns_a: NsId, local_a: &str, ns_b: NsId, local_b: &str, interner: &
     if ns_a == ns_b {
         return local_a == local_b;
     }
+    if let (NsId::Interned(a), NsId::Interned(b)) = (ns_a, ns_b)
+        && interner.get(a).len() == interner.get(b).len()
+    {
+        return false;
+    }
     if rendered_len(ns_a, local_a, interner) != rendered_len(ns_b, local_b, interner) {
         return false;
     }
@@ -617,9 +622,10 @@ pub(crate) struct GFrame {
     model: Option<&'static TypeModel>,
     /// Fallback mode: cardinality clauses are not judged for this element.
     fallback: bool,
-    /// Observed direct-child counts by `(NsId, local)` key (modelled names
-    /// plus up to [`UNKNOWN_CAP`] distinct unmodelled ones).
-    counts: Vec<(ChildKey, u32)>,
+    /// Observed direct-child counts by `(NsId, local)` key paired with its
+    /// precomputed rendered-name hash (modelled names plus up to [`UNKNOWN_CAP`]
+    /// distinct unmodelled ones).
+    counts: Vec<(ChildKey, u64, u32)>,
     /// Total direct children observed, of any name.
     total: u32,
     /// Distinct unmodelled child names recorded so far.
@@ -691,9 +697,11 @@ impl GFrame {
 
     /// Record one direct child, merging keys whose legacy rendered `display_name`
     /// strings coincide (so e.g. `NsId::Unknown` and literal URI `"?"` share one
-    /// cap-accounting equivalence class). Returns `true` the first time this
-    /// frame trips the unmodelled-name retention cap.
-    fn observe(&mut self, ns: NsId, local: &str, interner: &NsInterner) -> bool {
+    /// cap-accounting equivalence class). `rendered_hash` must be
+    /// `interner.hash_rendered(ns, local)` and filters candidates before exact
+    /// [`rendered_eq`] comparison. Returns `true` the first time this frame trips
+    /// the unmodelled-name retention cap.
+    fn observe(&mut self, ns: NsId, local: &str, rendered_hash: u64, interner: &NsInterner) -> bool {
         observation_contract! {
             rules: "-";
             collections: "field.counts*2";
@@ -704,7 +712,7 @@ impl GFrame {
         }
 
         self.total = self.total.saturating_add(1);
-        if let Some((_, n)) = self.counts.iter_mut().find(|(k, _)| rendered_eq(k.ns, &k.local, ns, local, interner)) {
+        if let Some((_, _, n)) = self.counts.iter_mut().find(|(k, h, _)| *h == rendered_hash && rendered_eq(k.ns, &k.local, ns, local, interner)) {
             *n = n.saturating_add(1);
             return false;
         }
@@ -717,7 +725,7 @@ impl GFrame {
             }
             self.unknown += 1;
         }
-        self.counts.push((ChildKey::new(ns, local), 1));
+        self.counts.push((ChildKey::new(ns, local), rendered_hash, 1));
         false
     }
 
@@ -732,7 +740,7 @@ impl GFrame {
             package_loss: "independent";
         }
 
-        self.counts.iter().find(|(k, _)| k.matches_prefixed(name)).map_or(0, |(_, n)| *n)
+        self.counts.iter().find(|(k, _, _)| k.matches_prefixed(name)).map_or(0, |(_, _, n)| *n)
     }
 }
 
@@ -1640,7 +1648,7 @@ impl GrammarWalk {
     /// in a DTD-tainted part or after parent loss they render lower-bound
     /// `[>=n]`; unmodelled names past [`PATH_ORDINAL_CAP`] or overflowing `u32`
     /// render `[?]`.
-    fn next_segment(&mut self, ns: NsId, local: &str, ns_unknown: bool) -> PathSegment {
+    fn next_segment(&mut self, ns: NsId, local: &str, ns_unknown: bool) -> (PathSegment, u64) {
         observation_contract! {
             rules: "-";
             collections: "field.child_counts*3,field.frames*1";
@@ -1701,7 +1709,7 @@ impl GrammarWalk {
                 }
             }
         };
-        PathSegment { key, ordinal }
+        (PathSegment { key, ordinal }, hash)
     }
 
     /// Classify an active, unsuppressed element event along the measured chart
@@ -1864,7 +1872,7 @@ impl GrammarWalk {
         }
         let ns = self.resolve_ns(ev.ns, ev.ns_unknown, prefix);
         let formula_ref_step = self.formula_ref_step(ev);
-        let segment = self.next_segment(ns, ev.local, ev.ns_unknown);
+        let (segment, rendered_hash) = self.next_segment(ns, ev.local, ev.ns_unknown);
         if self.scope == GrammarScope::Wml && ev.ns == Some(NS_W.as_bytes()) && ev.local == "numFmt" {
             match judge_num_fmt(ev.numfmt_val, part, || render_path(&self.ns_interner, &self.frames, &segment), acc) {
                 Some(NumFmtSkip::ValueUnreadable) if !self.unreadable_attr_noted => {
@@ -1896,7 +1904,7 @@ impl GrammarWalk {
                 if ev.is_alt || ev.unresolved {
                     pg.child_set_incomplete = true;
                 }
-                if pg.observe(ns, ev.local, &self.ns_interner) && !self.cap_noted {
+                if pg.observe(ns, ev.local, rendered_hash, &self.ns_interner) && !self.cap_noted {
                     self.cap_noted = true;
                     acc.note_grammar(format!(
                         "{part} has an element with more than {UNKNOWN_CAP} distinct unmodelled child names; further unmodelled names were not tracked for grammar"
@@ -2114,9 +2122,11 @@ mod tests {
 
     /// Observe a synthetic or modelled `"prefix:local"` child in unit tests.
     fn observe_prefixed(frame: &mut GFrame, name: &'static str) -> bool {
+        static TEST_INTERNER: std::sync::OnceLock<NsInterner> = std::sync::OnceLock::new();
+        let interner = TEST_INTERNER.get_or_init(NsInterner::default);
         let (prefix, local) = name.split_once(':').unwrap();
-        let interner = NsInterner::default();
-        frame.observe(NsId::Modelled(prefix), local, &interner)
+        let ns = NsId::Modelled(prefix);
+        frame.observe(ns, local, interner.hash_rendered(ns, local), interner)
     }
 
     #[test]
@@ -2336,10 +2346,11 @@ mod tests {
         let mut interner = NsInterner::default();
         let ext_ns = NsId::Interned(interner.intern(b"urn:example:x"));
         for i in 0..32 {
-            assert!(!f.observe(ext_ns, &format!("e{i}"), &interner), "no trip at {i}");
+            let local = format!("e{i}");
+            assert!(!f.observe(ext_ns, &local, interner.hash_rendered(ext_ns, &local), &interner), "no trip at {i}");
         }
-        assert!(f.observe(ext_ns, "e32", &interner), "the 33rd distinct name trips");
-        assert!(!f.observe(ext_ns, "e33", &interner), "the trip is reported once");
+        assert!(f.observe(ext_ns, "e32", interner.hash_rendered(ext_ns, "e32"), &interner), "the 33rd distinct name trips");
+        assert!(!f.observe(ext_ns, "e33", interner.hash_rendered(ext_ns, "e33"), &interner), "the trip is reported once");
         assert!(f.capped());
         // Modelled children arriving after the unmodelled cap are still tracked accurately.
         assert!(!observe_prefixed(&mut f, "w:tblPr"));
@@ -2842,10 +2853,10 @@ mod tests {
         let body_g = body.grammar.as_ref().expect("body grammar");
         assert_eq!(body_g.counts.len(), 4);
         assert_eq!(body_g.unknown, 4);
-        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::None, "foo") && *n == 1));
-        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Unknown, "foo") && *n == 2));
-        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Modelled("w"), "foo") && *n == 1));
-        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Interned(1), "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, _, n)| k.matches(NsId::None, "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, _, n)| k.matches(NsId::Unknown, "foo") && *n == 2));
+        assert!(body_g.counts.iter().any(|(k, _, n)| k.matches(NsId::Modelled("w"), "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, _, n)| k.matches(NsId::Interned(1), "foo") && *n == 1));
 
         // Rendered segment strings preserve exact formatting for every namespace class.
         let seg_none = PathSegment { key: ChildKey::new(NsId::None, "foo"), ordinal: SegmentOrdinal::Exact(1) };
@@ -2935,7 +2946,7 @@ mod tests {
                 let p_grammar = p_frame.grammar.as_ref().expect("w:p grammar");
                 assert!(p_grammar.capped());
                 assert_eq!(p_grammar.unknown, UNKNOWN_CAP);
-                assert!(p_grammar.counts.iter().all(|(k, _)| k.local.len() < 32));
+                assert!(p_grammar.counts.iter().all(|(k, _, _)| k.local.len() < 32));
             }
             walk.close(part, &mut acc);
 
@@ -3096,5 +3107,37 @@ mod tests {
         assert!(body.child_counts.values().all(|b| b.all_locals_shorter_than(32)));
         walk.close(part, &mut acc);
         walk.close(part, &mut acc);
+    }
+
+    #[test]
+    fn cap_accounting_hash_filter_rejects_equal_len_ids_and_preserves_brace_splits() {
+        let mut interner = NsInterner::default();
+        let brace_a = interner.intern(b"a}b");
+        let brace_b = interner.intern(b"a}c");
+        let foo_id = interner.intern(b"foo");
+        let foo_bar_id = interner.intern(b"foo}bar");
+
+        // Distinct interned URIs of equal length can never render equal, even with embedded braces.
+        assert!(!rendered_eq(NsId::Interned(brace_a), "x", NsId::Interned(brace_b), "x", &interner));
+
+        // Fill 31 cap slots with `brace_a`, then add an ambiguous brace split (`{foo}bar}baz`) in
+        // slot 32 and verify its different-length equivalent (`{foo}bar` + `baz`) merges without
+        // tripping the cap.
+        let mut cap_frame = select("w:p", Some("w:CT_Body"), GrammarScope::Wml).frame.unwrap();
+        for i in 0..31 {
+            let local = format!("k{i:02}");
+            let h = interner.hash_rendered(NsId::Interned(brace_a), &local);
+            assert!(!cap_frame.observe(NsId::Interned(brace_a), &local, h, &interner));
+        }
+        let brace_split_hash = interner.hash_rendered(NsId::Interned(foo_id), "bar}baz");
+        assert!(!cap_frame.observe(NsId::Interned(foo_id), "bar}baz", brace_split_hash, &interner));
+        assert!(!cap_frame.observe(NsId::Interned(foo_bar_id), "baz", brace_split_hash, &interner));
+        assert!(!cap_frame.capped());
+
+        // Simulated 64-bit hash collision against slot 0 for a distinct equal-length interned URI
+        // still rejects via exact rendered_eq and trips the 32-key cap as the 33rd distinct name.
+        let colliding_hash = interner.hash_rendered(NsId::Interned(brace_a), "k00");
+        assert!(cap_frame.observe(NsId::Interned(brace_b), "k00", colliding_hash, &interner));
+        assert!(cap_frame.capped());
     }
 }
