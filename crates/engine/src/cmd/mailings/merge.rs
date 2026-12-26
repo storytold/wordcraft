@@ -112,6 +112,27 @@ fn rule_field(t: &str) -> Option<String> {
     mergefield_name(t.split_once('{').and_then(|(_, r)| r.split('}').next())?)
 }
 
+/// The table parser accepts short currency words without checking their identity. In recipient
+/// text those words can be units or labels. Leave them intact while still letting the parser
+/// validate grouping, currency signs and exponents.
+fn recipient_number(text: &str) -> Option<f64> {
+    let numeric = text.split_whitespace().all(|word| {
+        // The balboa sign is a known symbol spelled with a letter and punctuation.
+        if word.trim_matches(|c: char| !c.is_alphanumeric() && c != '.') == "B/." {
+            return true;
+        }
+        let bytes = word.as_bytes();
+        word.char_indices().all(|(i, c)| {
+            !c.is_alphabetic()
+                || (matches!(c, 'e' | 'E')
+                    && i != 0
+                    && matches!(bytes[i - 1], b'0'..=b'9' | b'.')
+                    && matches!(bytes.get(i + 1).copied(), Some(b'0'..=b'9' | b'+' | b'-')))
+        })
+    });
+    if numeric { crate::cmd::table_formula::parse_number(text, None) } else { None }
+}
+
 /// The text merge field `instr`, named `name`, shows for `row`: the record's value under the
 /// field's numeric picture when the value is a number, then its capitalization switches. Also
 /// says whether the picture was applied.
@@ -119,7 +140,7 @@ fn merge_field_text(s: &Session, instr: &str, name: &str, row: usize) -> (String
     let raw = value(s, row, name);
     let picture = crate::cmd::table_formula::merge_field_picture(instr);
     // Currency signs and digit grouping are read; a `%` value stays as it is, not losing its sign.
-    let number = picture.as_ref().filter(|_| !raw.contains('%')).and_then(|_| crate::cmd::table_formula::parse_number(&raw, None));
+    let number = picture.as_ref().filter(|_| !raw.contains('%')).and_then(|_| recipient_number(&raw));
     let (text, formatted) = match (&picture, number) {
         (Some((picture, _)), Some(number)) => (crate::cmd::table_formula::format_picture(number, picture), true),
         _ => (raw, false),
@@ -148,9 +169,14 @@ fn condition(s: &Session, t: &str, row: usize) -> (bool, Vec<String>) {
     let tested = t.split_once('{').and_then(|(_, r)| r.split('}').next()).unwrap_or("");
     let (v, formatted) = merge_field_text(s, tested, &field, row);
     // Numbers compare as numbers (Word: "7" = "7.0"), everything else as text. A numeric picture
-    // may add currency signs, grouping or `%`, which don't make its result text.
-    let number = |x: &str| if formatted { crate::cmd::table_formula::parse_number(x, None) } else { x.trim().parse::<f64>().ok() };
-    let ord = match (number(&v), number(&cmp)) {
+    // may add currency signs, grouping or `%`. Parse that generated result as before, but keep
+    // labels and units in the user-entered operand as text.
+    let (number, operand) = if formatted {
+        (crate::cmd::table_formula::parse_number(&v, None), recipient_number(&cmp))
+    } else {
+        (v.trim().parse::<f64>().ok(), cmp.trim().parse::<f64>().ok())
+    };
+    let ord = match (number, operand) {
         (Some(a), Some(b)) => a.partial_cmp(&b),
         _ => Some(v.as_str().cmp(cmp.as_str())),
     };
