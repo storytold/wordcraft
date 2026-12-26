@@ -14,6 +14,15 @@ WordCraft, results read back paragraph by paragraph) and pinned by tests in
 tests together. Line breaking and pagination are in [`layout-parity.md`](layout-parity.md); the
 overall picture is in [`target-app-parity.md`](target-app-parity.md).
 
+## Headings from # marks (#7158)
+
+This WordCraft shortcut is off by default. Turn it on in AutoCorrect › AutoFormat As You Type
+or set `hashHeadings` in `tools.autocorrect`. At the start of a body paragraph, type one to six
+`#` marks and press Space to apply the matching heading level. Undo restores the prefix and
+space. Existing headings, lists, fields and content controls keep the literal marks. Track Changes
+records the style and treats the marks like an ordinary deletion. The shortcut is independent
+of Built-in Heading styles, the two-Enter option.
+
 ## Equation nesting (#3618)
 
 Equation structure insertion, typing and caret-triggered build-up share a conservative nesting budget derived from the existing math-reader limit. Empty and hidden arguments reserve room for later text. Matrices and lists of arguments use extra budget for their native-format arrays, and enclosing table cells reduce the available budget. A request that would grow beyond the limit returns an error before committing its candidate tree. Refusal preserves content, the math caret, document revision and undo/redo history, including build-up during otherwise pure navigation. Existing deeper equations may be made shallower; property-only edits remain available. Parser grammar and import limits are unchanged. These are engine safety bounds, with no new native Word comparison.

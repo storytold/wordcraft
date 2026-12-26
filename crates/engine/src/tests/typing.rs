@@ -1413,6 +1413,85 @@ fn styled(s: &Session) -> Vec<(String, Option<String>)> {
     s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| (p.text.clone(), p.props.style.clone())).collect()
 }
 
+/// #7158 is an opt-in WordCraft typing shortcut, independent of the two-Enter rule.
+#[test]
+fn hash_headings_choose_the_level_and_undo_restores_the_typed_prefix() {
+    assert_eq!(styled(&typed("## ")), [("## ".into(), None)]);
+    for level in 1..=6 {
+        let mut s = s();
+        let style = format!("Heading{level}");
+        Arc::make_mut(&mut s.doc.styles).remove(&style);
+        run(&mut s, "tools.autocorrect", json!({"hashHeadings": true}));
+        let prefix = format!("{} ", "#".repeat(level));
+        typ(&mut s, &prefix);
+        assert_eq!(styled(&s), [(String::new(), Some(style.clone()))]);
+        assert!(s.doc.styles.get(&style).is_some());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(styled(&s), [(prefix.clone(), None)]);
+        assert_eq!(s.sel.focus, Pos::body(0, prefix.len()));
+        assert!(s.doc.styles.get(&style).is_none());
+    }
+}
+
+#[test]
+fn hash_headings_leave_literal_text_and_existing_styles_alone() {
+    for keys in ["####### ", "Intro # ", " ## ", "* # "] {
+        let mut with = s();
+        run(&mut with, "tools.autocorrect", json!({"hashHeadings": true}));
+        typ(&mut with, keys);
+        assert_eq!(styled(&with), styled(&typed(keys)));
+    }
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"hashHeadings": true}));
+    run(&mut s, "para.style", json!({"style": "Heading2"}));
+    typ(&mut s, "# ");
+    assert_eq!(styled(&s), [("# ".into(), Some("Heading2".into()))]);
+}
+
+#[test]
+fn hash_headings_track_the_existing_marks_and_the_style() {
+    let mut s = typed("##");
+    run(&mut s, "tools.autocorrect", json!({"hashHeadings": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    typ(&mut s, " ");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.props.style.as_deref(), Some("Heading2"));
+    assert!(p.props.fmt_change.is_some());
+    assert!(p.run_ranges().any(|(r, c)| r.start == 0 && c.del.is_some()));
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(styled(&s), [("##".into(), None)]);
+}
+
+#[test]
+fn hash_headings_leave_multi_paragraph_fields_and_controls_alone() {
+    use wordcraft_doc::InlineObject;
+    for (open, close) in [
+        (InlineObject::FieldStart { instr: "REF name".into(), locked: false, dirty: false }, InlineObject::FieldEnd),
+        (InlineObject::ControlStart { control: Box::default() }, InlineObject::ControlEnd),
+    ] {
+        let mut d = wordcraft_doc::Document::from_text("First\n##\nLast");
+        d.insert_object(&Pos::body(0, 0), open, &Default::default()).unwrap();
+        d.insert_object(&Pos::body(2, 0), close, &Default::default()).unwrap();
+        let mut s = Session::new(d);
+        run(&mut s, "tools.autocorrect", json!({"hashHeadings": true}));
+        run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 2}}));
+        typ(&mut s, " ");
+        assert_eq!(styled(&s)[1], ("## ".into(), None));
+    }
+}
+
+#[test]
+fn hash_headings_track_the_style_when_the_author_just_typed_the_marks() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"hashHeadings": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    typ(&mut s, "### ");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(p.is_empty() && p.props.fmt_change.is_some());
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(styled(&s), [(String::new(), None)]);
+}
+
 fn with_heading_styles(keys: &str) -> Session {
     let mut s = s();
     run(&mut s, "tools.autocorrect", json!({"headingStyles": true}));
