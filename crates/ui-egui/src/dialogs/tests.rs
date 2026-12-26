@@ -3751,6 +3751,18 @@ fn design_set_as_default_asks_first() {
 /// Modify Style's "New documents based on this template" saves the style; Options › Advanced › Reset asks first.
 #[test]
 fn modify_style_for_new_documents_and_reset() {
+    // The Linux display server group can push Reset below the viewport. Reveal it before
+    // each pointer click, including after Cancel returns focus to the page.
+    fn press_reset(h: &mut egui_kittest::Harness<'_, WordApp>) {
+        let role = egui::accesskit::Role::Button;
+        h.get_by_role_and_label(role, "Reset…").scroll_to_me();
+        h.run_steps(3);
+        let button = h.get_by_role_and_label(role, "Reset…").rect();
+        let viewport = h.ctx.content_rect();
+        assert!(button.is_positive() && viewport.contains(button.center()), "Reset must be clickable: {button:?} in {viewport:?}");
+        press(h, "Reset…");
+    }
+
     let (app, store) = app_with_template();
     let mut h = app_harness(app);
     open_named(&mut h, "modifyStyle", json!({"style": "Normal"}));
@@ -3762,11 +3774,11 @@ fn modify_style_for_new_documents_and_reset() {
     h.state_mut().run("ui.backstage", json!({"value": true, "page": "options"})).unwrap();
     h.state_mut().ui.options_pane = "advanced".into();
     h.run_steps(3);
-    press(&mut h, "Reset…");
+    press_reset(&mut h);
     assert!(is_open(h.state(), "resetDefaults"), "Reset asks first");
     press(&mut h, "Cancel");
     assert!(store.get().is_some(), "Cancel keeps it");
-    press(&mut h, "Reset…");
+    press_reset(&mut h);
     press(&mut h, "Reset");
     assert!(store.get().is_none(), "Reset deletes it");
 }
