@@ -8071,6 +8071,7 @@ mod tests {
             long_ws.as_str(),
             "a",
             "\0",
+            "\u{4141}",
             "\u{00A0}",
             "\u{2003}",
             "\u{EFBB}\u{BFA0}",

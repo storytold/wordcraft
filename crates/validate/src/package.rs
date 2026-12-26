@@ -3231,6 +3231,7 @@ mod tests {
             long_ws.as_str(),
             "a",
             "\0",
+            "\u{4141}",
             "\u{00A0}",
             "\u{2003}",
             "\u{EFBB}\u{BFA0}",
@@ -3296,21 +3297,25 @@ mod tests {
             }
         }
 
-        // Non-at-0 U+0100-prefixed relationships body (delta-7 Finding 5 / m5): UTF-8 (0/1/2) and
-        // BOM-bearing UTF-16 (1/2) agree at 7 ticks and 6,608 namespace limit, while BOM-less
-        // UTF-16 (0) takes the UTF-8 fallback (12 LE / 11 BE ticks and 13,184 namespace limit),
-        // matching prepending a UTF-8 BOM to those raw bytes.
-        let f2_rels = format!("\u{0100}<!DOCTYPE Relationships>{rels_two}");
-        let f2_base = measure_raw(f2_rels.as_bytes());
-        assert_eq!(f2_base, (7, 6_608, false));
-        for bom_count in 0..=2 {
-            for (enc, raw) in encode_variants(&f2_rels, bom_count) {
-                if bom_count == 0 && enc != "utf8" {
-                    let expected_ticks = if enc == "utf16le" { 12 } else { 11 };
-                    assert_eq!(measure_raw(&raw), (expected_ticks, 13_184, false), "m5 U+0100 fallback ({enc}, bom=0)");
-                    assert_eq!(measure_raw(&raw), measure_raw(&[UTF8_BOM, &raw].concat()), "non-at-0 U+0100 fallback ({enc}, bom=0)");
-                } else {
-                    assert_eq!(measure_raw(&raw), f2_base, "U+0100 ({enc}, bom={bom_count})");
+        // Non-at-0 post-0 markup prefixes (delta-7 m5 & delta-8 Finding 5): the 411-byte ASCII
+        // DOCTYPE + two-relationship body gives prefix-dependent counted lengths (412 for ASCII `x`,
+        // 413 for U+0100, 414 for U+2000), so `opc_namespace_work_limit` (`counted.len() * 16`)
+        // yields 6,592 / 6,608 / 6,624 across the 7 explicit/UTF-8 forms (all 7 ticks), whereas
+        // unmarked UTF-16LE/BE fall back to 824 raw UTF-8 bytes (13,184 namespace limit; 12 LE / 11 BE
+        // ticks), matching prepending a UTF-8 BOM to those raw bytes.
+        for (prefix_label, prefix, expected_ns) in [("ASCII x", "x", 6_592usize), ("U+0100", "\u{0100}", 6_608), ("U+2000", "\u{2000}", 6_624)] {
+            let f2_rels = format!("{prefix}<!DOCTYPE Relationships>{rels_two}");
+            let f2_base = measure_raw(f2_rels.as_bytes());
+            assert_eq!(f2_base, (7, expected_ns, false), "post-0 {prefix_label} baseline");
+            for bom_count in 0..=2 {
+                for (enc, raw) in encode_variants(&f2_rels, bom_count) {
+                    if bom_count == 0 && enc != "utf8" {
+                        let expected_ticks = if enc == "utf16le" { 12 } else { 11 };
+                        assert_eq!(measure_raw(&raw), (expected_ticks, 13_184, false), "m5 {prefix_label} fallback ({enc}, bom=0)");
+                        assert_eq!(measure_raw(&raw), measure_raw(&[UTF8_BOM, &raw].concat()), "non-at-0 {prefix_label} fallback ({enc}, bom=0)");
+                    } else {
+                        assert_eq!(measure_raw(&raw), f2_base, "{prefix_label} ({enc}, bom={bom_count})");
+                    }
                 }
             }
         }
@@ -3444,6 +3449,82 @@ mod tests {
                     assert_eq!(measure_raw(&raw), expected, "F5 {count}x&x; ({enc}, bom={bom_count})");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn core_properties_role_classification_vs_extension_decoding() {
+        // Delta-8 Finding 7: distinguish loader extension decoding (`text_entry`, which already
+        // decodes readable `.xml`/`.rels` entries) from XML classification (`classified_xml_parts`).
+        // With an `application/octet-stream` override and only a part-level core-properties
+        // relationship, `docProps/core.xml` is decoded=true, classified=false, while
+        // `docProps/core.bin` is decoded=false, classified=false. A package-level internal
+        // core-properties relationship makes both true for both names.
+        use std::io::{Cursor, Write as _};
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        const REL_CORE: &str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+        const REL_DOC: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        let build_pkg = |target: &str, package_level: bool| -> Package {
+            let ct = format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                    r#"<Override PartName="/{target}" ContentType="application/octet-stream"/>"#,
+                    r#"</Types>"#,
+                ),
+                target = target,
+            );
+            let pkg_rels = if package_level {
+                format!(
+                    r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL_DOC}" Target="word/document.xml"/><Relationship Id="rId2" Type="{REL_CORE}" Target="{target}"/></Relationships>"#
+                )
+            } else {
+                format!(
+                    r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL_DOC}" Target="word/document.xml"/></Relationships>"#
+                )
+            };
+            let doc_rels = if package_level {
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_string()
+            } else {
+                format!(
+                    r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rCore" Type="{REL_CORE}" Target="/{target}"/></Relationships>"#
+                )
+            };
+            let doc_xml = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#;
+            let core_body = r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#;
+
+            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (name, data) in [
+                ("[Content_Types].xml", ct.as_bytes()),
+                ("_rels/.rels", pkg_rels.as_bytes()),
+                ("word/document.xml", doc_xml.as_bytes()),
+                ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+                (target, core_body.as_bytes()),
+            ] {
+                w.start_file(name, opts).expect("start file");
+                w.write_all(data).expect("write file");
+            }
+            let bytes = w.finish().expect("finish zip").into_inner();
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            load(&bytes, &mut acc).expect("package loads")
+        };
+
+        for (target, part_level_decoded) in [("docProps/core.xml", true), ("docProps/core.bin", false)] {
+            let part_pkg = build_pkg(target, false);
+            let entry = part_pkg.entries.iter().find(|e| e.name == target).expect("target present");
+            assert_eq!(entry.decoded.is_some(), part_level_decoded, "part-level decoded for {target}");
+            assert!(!is_xml_part(&part_pkg, target), "part-level classified for {target}");
+
+            let root_pkg = build_pkg(target, true);
+            let entry = root_pkg.entries.iter().find(|e| e.name == target).expect("target present");
+            assert!(entry.decoded.is_some(), "package-level decoded for {target}");
+            assert!(is_xml_part(&root_pkg, target), "package-level classified for {target}");
         }
     }
 }

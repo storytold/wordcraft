@@ -3109,8 +3109,10 @@ fn coreprop_bomless_utf16_leading_whitespace_matches_bom_forms_at_budget_boundar
                 let tag = format!("{label} ({enc}, bom={bom_count})");
                 if bom_count == 0 && enc != "utf8" {
                     // Accepted limitation under the scope cut: genuine BOM-less UTF-16 with
-                    // leading XML whitespace is missed and takes the UTF-8 fallback (safe-direction
-                    // failure matching 1/2-BOM UTF-8 on those raw bytes).
+                    // leading XML whitespace is missed and takes the UTF-8 fallback (in this
+                    // supported Transitional package context where `check_xml` is reached on the
+                    // selected core part within byte limits: safe-direction failure matching
+                    // 1/2-BOM UTF-8 on those raw bytes).
                     assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, &make_report);
                 } else {
                     assert_reports_grade_identically(&tag, &rep, &plain);
@@ -3991,16 +3993,19 @@ fn assert_no_markup_fallback_details(tag: &str, part_name: &str, text: &str, enc
 /// Under the scope cut, BOM-less UTF-16 inference fires only when markup begins at byte 0 in an
 /// aligned UTF-16 view (`3C 00` LE / `00 3C` BE); every other BOM-less part (whose bytes do not
 /// already carry a recognized BOM signature `EF BB BF`, `FF FE`, or `FE FF`) takes the UTF-8
-/// fallback by construction. This named exception covers parts with an absence of both XML
-/// delimiters (`<` and `&`) in **both views** — the decoded logical text AND the raw UTF-16 byte
-/// view — and no leading recognized BOM signature (whitespace-only such as `"\n"`, plain ASCII
-/// text such as `"a"`, literal NUL `"\0"`, or non-ASCII text such as lone `U+00A0` / `U+2003`).
-/// Parts whose raw UTF-16 bytes introduce `<` or `&` (such as lone `U+413C` giving raw `<A` / `A<`
-/// with 1/2 OPC ticks and namespace limit 32, or lone `U+2600` giving raw `\0&` / `&\0` with 2/1
-/// OPC ticks) belong to F5's class, NOT this exception.
+/// fallback by construction. This named exception's zero-work condition covers parts with an
+/// absence of both XML delimiters (`<` and `&`) in **both views** — the decoded logical text AND
+/// the raw UTF-16 byte view — and no leading recognized BOM signature (whitespace-only such as
+/// `"\n"`, plain ASCII text such as `"a"`, literal NUL `"\0"`, BMP text such as lone `U+4141`, or
+/// non-ASCII text such as lone `U+00A0` / `U+2003`). Parts whose raw UTF-16 bytes introduce `<` or
+/// `&` (such as lone `U+413C` giving raw `<A` / `A<` with 1/2 OPC ticks and namespace limit 32, or
+/// lone `U+2600` giving raw `\0&` / `&\0` with 2/1 OPC ticks) belong to F5's class, NOT this
+/// exception.
 ///
-/// Consequently, across the 9-variant encoding x BOM matrix for a two-view no-markup part not
-/// carrying a recognized BOM signature:
+/// Consequently, across the 9-variant encoding x BOM matrix (and 3-BOM controls) for a two-view
+/// no-markup part not carrying a recognized BOM signature, **when placed in the selected
+/// `docProps/core.xml` or package-level `_rels/.rels` in a supported Transitional package context
+/// where `check_xml` is reached and all variants fit outer byte limits**:
 /// - **BOM-less UTF-16LE and UTF-16BE (`bom=0`)** take the UTF-8 fallback and match prepending 1
 ///   or 2 UTF-8 BOMs to those raw fallback bytes identically (findings, coverage notes, full
 ///   `checks_run`, verdict). The exact raw-fallback diagnostic depends on the raw bytes (for
@@ -4011,15 +4016,18 @@ fn assert_no_markup_fallback_details(tag: &str, part_name: &str, text: &str, enc
 ///   (`"the part has no document element"` for whitespace-only, `"text before the document
 ///   element"` for non-whitespace), plus `XML-INVALID-CHAR` when the decoded text itself contains
 ///   an illegal XML 1.0 character such as literal `U+0000`.
-/// - **Invariants held across ALL forms (all 9 variants and 3-BOM controls):** `verdict == Fail`,
-///   `COREPROP-TIMESTAMP` is withheld from `checks_run`, and all five derived counters (`scan_part`
-///   events, `parse_opc_children` guard ticks, `opc_namespace_work_limit`,
-///   `expand_content_entities`, and `parse_coreprops_timestamps`) are reconciled by construction
-///   to 0 (pinned in `scan` and `package` unit tests).
+/// - **Scoped verdict/withholding vs universal zero-work:** `verdict == Fail` and withholding
+///   `COREPROP-TIMESTAMP` hold for the selected core and package-level `_rels/.rels` when
+///   `check_xml` is reached in the supported package context (see `coreprop_r10_m1_*` for Strict
+///   profile preemption and `coreprop_r10_m2_*` for unreferenced `extra.xml` / `document.xml.rels`
+///   scoping). All five derived counters (`scan_part` events, `parse_opc_children` guard ticks,
+///   `opc_namespace_work_limit`, `expand_content_entities`, and `parse_coreprops_timestamps`) stay
+///   reconciled by construction to 0 for any decoded/scanned part satisfying the two-view
+///   condition (pinned in `scan` and `package` unit tests).
 ///
 /// Raw UTF-16 bytes that already carry a recognized BOM signature (such as BE `"\u{EFBB}\u{BFA0}"`,
-/// BE `"\u{EFBB}\u{BF20}"`, or lone `U+FFFE`) are handled by pre-existing signature precedence and
-/// are enumerated separately as named signature-preemption residuals.
+/// BE `"\u{EFBB}\u{BF20}"`, or lone `U+FFFE`) are handled by signature-first selection and are
+/// enumerated separately as illustrative signature-preemption residuals.
 #[test]
 fn coreprop_no_markup_part_named_residual_exception_across_bom_multiplicity() {
     let make_rels_report = |raw_rels: Vec<u8>| {
@@ -4589,8 +4597,10 @@ fn coreprop_full_nine_variant_matrix_sweep_under_scope_cut() {
     //   agrees across the 7 explicit/UTF-8 forms (`utf8` 0/1/2 + `utf16` 1/2), while `bom=0`
     //   UTF-16LE/BE takes the UTF-8 fallback by construction (Fail, `COREPROP-TIMESTAMP` withheld,
     //   matching 1/2-BOM UTF-8 on those raw bytes).
-    // - Two-view no-markup shapes (no `<` or `&` in either view, no leading BOM signature) satisfy
-    //   the named exception (Fail, check withheld, fallback equality on raw bytes, 0 counters).
+    // - Two-view no-markup shapes (no `<` or `&` in either view, no leading BOM signature) on the
+    //   selected core or `_rels/.rels` in this supported Transitional context within byte limits
+    //   satisfy the named exception (Fail, check withheld, fallback equality on raw bytes, 0
+    //   counters).
     let body_bad = coreprop_bare_body("garbage");
     let body_ok = coreprop_bare_body("2026-12-02T15:04:05Z");
     let make_rels_report = |raw_rels: Vec<u8>| {
@@ -4878,10 +4888,11 @@ fn coreprop_full_nine_variant_matrix_sweep_under_scope_cut() {
     }
 
     // 6. Named residual exception (two-view no-markup parts: no `<` or `&` in either the decoded
-    //    text or the raw UTF-16 byte view, and no leading recognized BOM signature): `bom=0`
-    //    UTF-16LE/BE takes the UTF-8 fallback, matching 1/2-BOM UTF-8 on the raw fallback bytes in
-    //    findings, notes, and full `checks_run`, while keeping `Verdict::Fail` and
-    //    `COREPROP-TIMESTAMP` withheld across all 9 variants.
+    //    text or the raw UTF-16 byte view, and no leading recognized BOM signature), tested on the
+    //    selected core and package-level `_rels/.rels` in this supported Transitional context
+    //    within byte limits: `bom=0` UTF-16LE/BE takes the UTF-8 fallback, matching 1/2-BOM UTF-8
+    //    on the raw fallback bytes in findings, notes, and full `checks_run`, while keeping
+    //    `Verdict::Fail` and `COREPROP-TIMESTAMP` withheld across all 9 variants.
     let long_ws = " \r".repeat(37);
     let no_markup_shapes: &[(&str, &str, bool, bool)] = &[
         ("LF", "\n", true, true),
@@ -5918,6 +5929,527 @@ fn coreprop_r9_m3_decl_preempts_odd_length_truncation() {
                 let ctrl = run([UTF8_BOM.repeat(extra), raw.clone()].concat());
                 assert_eq!(ctrl.verdict, Verdict::Fail, "m3 decl-preempt ctrl {part_label} {enc_label} +{extra}");
             }
+        }
+    }
+}
+
+fn coreprop_strict_two_rels_xml() -> String {
+    const REL_STRICT_OFFICE_DOC: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
+    format!(
+        concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="{REL_STRICT}" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#,
+            r#"</Relationships>"#,
+        ),
+        REL_STRICT = REL_STRICT_OFFICE_DOC,
+        REL_CORE_PROPS = REL_CORE_PROPS,
+    )
+}
+
+#[test]
+fn coreprop_r10_m1_strict_profile_preempts_leading_whitespace_and_no_markup() {
+    // Delta round 8 Finding 1 (M1): the profile gate in `check_document` runs before `check_xml`,
+    // so leading XML whitespace and two-view no-markup parts do NOT guarantee Fail or XML
+    // findings when a Strict-profile context preempts XML checks.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let strict_rels = coreprop_strict_two_rels_xml();
+    assert_eq!(strict_rels.len(), 375);
+
+    let validate_strict_pkg_core = |raw_core: Vec<u8>| {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, raw_core);
+        d.set("_rels/.rels", strict_rels.as_bytes().to_vec());
+        validate(&d)
+    };
+    let assert_strict_incomplete = |tag: &str, rep: &Report| {
+        assert_eq!(rep.verdict, Verdict::Incomplete, "{tag}: {rep:?}");
+        assert_eq!(rep.checks_run.len(), 6, "{tag} checks: {:?}", rep.checks_run);
+        assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}: {:?}", rep.checks_run);
+        assert!(rep.findings.is_empty(), "{tag}: {:?}", rep.findings);
+        assert_eq!(rep.coverage_notes.len(), 1, "{tag} notes: {:?}", rep.coverage_notes);
+        assert!(rep.coverage_notes[0].contains("Strict OOXML profile is unsupported"), "{tag} note: {:?}", rep.coverage_notes);
+    };
+
+    // 1. Strict-profile package context + leading-space clean core (and plain `a` two-view
+    //    no-markup core): unmarked LE/BE (and all other variants) return Incomplete, 6 checks,
+    //    no findings, 1 Strict-profile note, with COREPROP-TIMESTAMP withheld.
+    let spaced_core = format!(" {}", coreprop_bare_body("2026-12-02T15:04:05Z"));
+    for (label, payload) in [("leading-space core", spaced_core.as_str()), ("plain 'a' core", "a")] {
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(payload, bom_count) {
+                let rep = validate_strict_pkg_core(bytes);
+                assert_strict_incomplete(&format!("M1 {label} ({enc}, bom={bom_count})"), &rep);
+            }
+        }
+    }
+
+    // 2. Varying ONLY `_rels/.rels` (clean core untouched): prefixing the 375-byte ASCII Strict
+    //    two-relationship body with `20 00` (LE) or `00 20` (BE) plus one trailing ASCII space
+    //    gives 378 bytes whose first UTF-16 unit in that order is `U+0020`. In the matching
+    //    unmarked UTF-16 order (and both raw 1/2-BOM UTF-8 controls), `parse_opc_children` still
+    //    delivers the Strict officeDocument declaration despite literal NUL, returning Incomplete
+    //    (6 checks, 0 findings, 1 Strict-profile note, timestamp withheld), whereas all 7
+    //    explicit/UTF-8 forms Fail with 56 checks.
+    let make_rels_clean = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "2026-12-02T15:04:05Z");
+    for (target_enc, is_le, prefix) in [("utf16le", true, [0x20u8, 0x00]), ("utf16be", false, [0x00u8, 0x20])] {
+        let mut raw = Vec::with_capacity(strict_rels.len() + 3);
+        raw.extend_from_slice(&prefix);
+        raw.extend_from_slice(strict_rels.as_bytes());
+        raw.push(b' ');
+        assert_eq!(raw.len(), 378);
+        let logical = coreprop_bytes_as_utf16_logical(&raw, is_le);
+        assert!(logical.starts_with(' '), "first logical unit must be U+0020");
+
+        let plain = make_rels_clean(logical.as_bytes().to_vec());
+        assert_eq!((plain.verdict, plain.checks_run.len()), (Verdict::Fail, 56));
+        assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
+        assert_finding(&plain, "PKG-NO-MAIN", None);
+        assert_finding(&plain, "XML-MALFORMED", Some("_rels/.rels"));
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(&logical, bom_count) {
+                let rep = make_rels_clean(bytes.clone());
+                let tag = format!("M1 strict-rels-only {target_enc} ({enc}, bom={bom_count})");
+                if bom_count == 0 && enc == target_enc {
+                    assert_strict_incomplete(&tag, &rep);
+                    for extra in 1..=2 {
+                        let ctrl = make_rels_clean([UTF8_BOM.repeat(extra), bytes.clone()].concat());
+                        assert_reports_grade_identically(&format!("{tag} vs raw utf8+{extra}"), &rep, &ctrl);
+                        assert_eq!(rep.checks_run, ctrl.checks_run);
+                    }
+                } else if bom_count == 0 && enc != "utf8" {
+                    assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, &make_rels_clean);
+                } else {
+                    assert_reports_grade_identically(&tag, &rep, &plain);
+                    assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_r10_m2_two_view_no_markup_part_scoping() {
+    // Delta round 8 Finding 2 (M2): the two-view zero-work condition bounds derived counters to 0,
+    // but Verdict::Fail and withholding COREPROP-TIMESTAMP depend on part scope. Keeping a clean
+    // selected core and valid two-relationship `_rels/.rels`, lone U+4141 (raw LE/BE `41 41`, no
+    // `<` or `&` in either view) in an unreferenced `extra.xml` Passes all 9 variants with 59
+    // checks including COREPROP-TIMESTAMP, 1 XML-MALFORMED Warning and 0 notes; in
+    // `word/_rels/document.xml.rels`, all 9 variants return Incomplete with 59 checks including
+    // COREPROP-TIMESTAMP.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let payload = "\u{4141}";
+    let base_doc = || {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml_with_modified("2026-12-02T15:04:05Z"));
+        d.set("_rels/.rels", coreprop_two_rels_xml().into_bytes());
+        d
+    };
+
+    // Placement A: unreferenced `extra.xml`.
+    let run_extra = |raw: Vec<u8>| {
+        let mut d = base_doc();
+        d.set("extra.xml", raw);
+        validate(&d)
+    };
+    let extra_plain = run_extra(payload.as_bytes().to_vec());
+    assert_eq!(extra_plain.verdict, Verdict::Pass, "M2 extra plain: {extra_plain:?}");
+    assert_eq!(extra_plain.checks_run.len(), 59, "M2 extra checks: {:?}", extra_plain.checks_run);
+    assert!(extra_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert_eq!(extra_plain.findings.len(), 1, "M2 extra findings: {:?}", extra_plain.findings);
+    let extra_f = assert_finding(&extra_plain, "XML-MALFORMED", Some("extra.xml"));
+    assert_eq!((extra_f.severity, extra_f.evidence), (Severity::Warning, Evidence::Observed));
+    assert!(extra_plain.coverage_notes.is_empty(), "M2 extra notes: {:?}", extra_plain.coverage_notes);
+    for bom_count in 0..=3 {
+        for (enc, bytes) in coreprop_encode_variants(payload, bom_count) {
+            let rep = run_extra(bytes.clone());
+            let tag = format!("M2 extra.xml ({enc}, bom={bom_count})");
+            assert_reports_grade_identically(&tag, &rep, &extra_plain);
+            assert_eq!(rep.checks_run, extra_plain.checks_run, "{tag} checks_run");
+            if bom_count == 0 && enc != "utf8" {
+                for extra in 1..=2 {
+                    let ctrl = run_extra([UTF8_BOM.repeat(extra), bytes.clone()].concat());
+                    assert_reports_grade_identically(&format!("{tag} vs raw+{extra}"), &rep, &ctrl);
+                    assert_eq!(rep.checks_run, ctrl.checks_run);
+                }
+            }
+        }
+    }
+
+    // Placement B: `word/_rels/document.xml.rels`.
+    let run_doc_rels = |raw: Vec<u8>| {
+        let mut d = base_doc();
+        d.set("word/_rels/document.xml.rels", raw);
+        validate(&d)
+    };
+    let rels_plain = run_doc_rels(payload.as_bytes().to_vec());
+    assert_eq!(rels_plain.verdict, Verdict::Incomplete, "M2 doc.rels plain: {rels_plain:?}");
+    assert_eq!(rels_plain.checks_run.len(), 59, "M2 doc.rels checks: {:?}", rels_plain.checks_run);
+    assert!(rels_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert_eq!(rels_plain.findings.len(), 1, "M2 doc.rels findings: {:?}", rels_plain.findings);
+    let rels_f = assert_finding(&rels_plain, "XML-MALFORMED", Some("word/_rels/document.xml.rels"));
+    assert_eq!(rels_f.severity, Severity::Warning);
+    assert!(!rels_plain.coverage_notes.is_empty(), "M2 doc.rels notes: {:?}", rels_plain.coverage_notes);
+    assert_eq!(rels_plain.coverage_notes.len(), 1, "M2 doc.rels note count: {:?}", rels_plain.coverage_notes);
+    assert!(
+        rels_plain.coverage_notes[0].contains("reachability of word/_rels/document.xml.rels is not established"),
+        "{:?}",
+        rels_plain.coverage_notes
+    );
+    for bom_count in 0..=3 {
+        for (enc, bytes) in coreprop_encode_variants(payload, bom_count) {
+            let rep = run_doc_rels(bytes.clone());
+            let tag = format!("M2 doc.rels ({enc}, bom={bom_count})");
+            assert_reports_grade_identically(&tag, &rep, &rels_plain);
+            assert_eq!(rep.checks_run, rels_plain.checks_run, "{tag} checks_run");
+            if bom_count == 0 && enc != "utf8" {
+                for extra in 1..=2 {
+                    let ctrl = run_doc_rels([UTF8_BOM.repeat(extra), bytes.clone()].concat());
+                    assert_reports_grade_identically(&format!("{tag} vs raw+{extra}"), &rep, &ctrl);
+                    assert_eq!(rep.checks_run, ctrl.checks_run);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_r10_m3_per_part_byte_limit_splits_utf16_boms() {
+    // Delta round 8 Finding 3 (M3): the archive loader charges uncompressed wire bytes against
+    // `Limits::default().part_bytes` (256 MiB = 268,435,456 bytes) before the reader discounts any
+    // BOM. At exactly 134,217,728 characters (128 MiB UTF-8) of an aligned-at-0 clean ASCII core
+    // padded with XML spaces, unmarked UTF-16LE is 268,435,456 bytes and Passes (59 checks,
+    // COREPROP-TIMESTAMP run), while 1-BOM (268,435,458 bytes) and 2-BOM (268,435,460 bytes)
+    // UTF-16LE exceed the per-part limit and return Incomplete (58 checks, COREPROP-TIMESTAMP
+    // withheld, 2 coverage notes).
+    const TARGET_CHARS: usize = 128 << 20; // 134,217,728 characters -> 268,435,456 UTF-16 bytes
+    let core_ascii = coreprop_bare_body("2026-12-02T15:04:05Z");
+    assert_eq!(core_ascii.len(), 301);
+    let pad_chars = TARGET_CHARS - core_ascii.len();
+    let base = {
+        let mut d = Doc::minimal();
+        d.add_with_override("docProps/core.xml", CT_CORE_PROPS, Vec::new());
+        d.set("_rels/.rels", coreprop_two_rels_xml().into_bytes());
+        d
+    };
+    let space_chunk_le: Vec<u8> = std::iter::repeat_n([b' ', 0x00u8], 32_768).flatten().collect();
+    let space_chunk_be: Vec<u8> = std::iter::repeat_n([0x00u8, b' '], 32_768).flatten().collect();
+
+    let build_sized_zip = |is_le: bool, bom_count: usize| -> (Vec<u8>, u64) {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let bom = if is_le { [0xFFu8, 0xFE] } else { [0xFEu8, 0xFF] };
+        let space_chunk = if is_le { space_chunk_le.as_slice() } else { space_chunk_be.as_slice() };
+        let mut written_core_bytes = 0u64;
+        for (name, bytes) in &base.entries {
+            w.start_file(name.as_str(), opts).expect("start file");
+            if name == "docProps/core.xml" {
+                for _ in 0..bom_count {
+                    w.write_all(&bom).expect("write bom");
+                    written_core_bytes += 2;
+                }
+                for b in core_ascii.bytes() {
+                    let pair = if is_le { [b, 0x00] } else { [0x00, b] };
+                    w.write_all(&pair).expect("write core unit");
+                    written_core_bytes += 2;
+                }
+                let mut remaining = pad_chars;
+                while remaining > 0 {
+                    let batch = remaining.min(32_768);
+                    w.write_all(&space_chunk[..batch * 2]).expect("write spaces");
+                    written_core_bytes += (batch * 2) as u64;
+                    remaining -= batch;
+                }
+            } else {
+                w.write_all(bytes).expect("write part");
+            }
+        }
+        (w.finish().expect("finish zip").into_inner(), written_core_bytes)
+    };
+
+    for (enc_label, is_le) in [("utf16le", true), ("utf16be", false)] {
+        for (bom_count, expected_bytes, expected_verdict, expected_checks, expected_ts, expected_notes) in [
+            (0usize, 268_435_456u64, Verdict::Pass, 59usize, true, 0usize),
+            (1, 268_435_458, Verdict::Incomplete, 58, false, 2),
+            (2, 268_435_460, Verdict::Incomplete, 58, false, 2),
+        ] {
+            let (zip_bytes, uncompressed_len) = build_sized_zip(is_le, bom_count);
+            assert_eq!(uncompressed_len, expected_bytes, "M3 {enc_label} bom={bom_count} uncompressed bytes");
+            let rep = validate_bytes(&zip_bytes);
+            assert_eq!(rep.verdict, expected_verdict, "M3 {enc_label} bom={bom_count}: {rep:?}");
+            assert_eq!(rep.checks_run.len(), expected_checks, "M3 {enc_label} bom={bom_count} checks: {:?}", rep.checks_run);
+            assert_eq!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), expected_ts, "M3 {enc_label} bom={bom_count}");
+            assert!(rep.findings.is_empty(), "M3 {enc_label} bom={bom_count} findings: {:?}", rep.findings);
+            assert_eq!(rep.coverage_notes.len(), expected_notes, "M3 {enc_label} bom={bom_count} notes: {:?}", rep.coverage_notes);
+            if bom_count > 0 {
+                assert!(
+                    rep.coverage_notes.iter().any(|n| n.contains("268435456-byte per-part limit")),
+                    "M3 {enc_label} bom={bom_count}: {:?}",
+                    rep.coverage_notes
+                );
+                assert!(
+                    rep.coverage_notes.iter().any(|n| n.contains("docProps/core.xml") && n.contains("could not be decoded")),
+                    "M3 {enc_label} bom={bom_count}: {:?}",
+                    rep.coverage_notes
+                );
+            }
+        }
+    }
+}
+
+fn sorted_finding_rules(rep: &Report) -> Vec<&'static str> {
+    let mut r: Vec<_> = rep.findings.iter().map(|f| f.rule).collect();
+    r.sort_unstable();
+    r
+}
+
+fn assert_at_zero_pair(
+    label: &str,
+    payload: &[u8],
+    bom0_core: &[&str],
+    bom0_rels: &[&str],
+    marked_core: &[&str],
+    marked_rels: &[&str],
+    marked_rels_meta: (usize, usize, bool),
+) {
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let make_rels = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
+    assert_eq!(sorted_finding_rules(&coreprop_validate_raw_core(payload.to_vec())), bom0_core, "{label} core bom=0");
+    let r0 = make_rels(payload.to_vec());
+    assert_eq!(sorted_finding_rules(&r0), bom0_rels, "{label} rels bom=0");
+    assert_eq!((r0.checks_run.len(), r0.coverage_notes.len()), (56, 3), "{label} rels bom=0");
+    for bom_count in 1..=2 {
+        let prefix = UTF8_BOM.repeat(bom_count);
+        assert_eq!(
+            sorted_finding_rules(&coreprop_validate_raw_core([prefix.as_slice(), payload].concat())),
+            marked_core,
+            "{label} core bom={bom_count}"
+        );
+        let r = make_rels([prefix.as_slice(), payload].concat());
+        assert_eq!(sorted_finding_rules(&r), marked_rels, "{label} rels bom={bom_count}");
+        assert_eq!((r.checks_run.len(), r.coverage_notes.len()), (marked_rels_meta.0, marked_rels_meta.1), "{label} rels meta bom={bom_count}");
+        assert_eq!(
+            r.checks_run.contains(&"ID-COMMENT-REF") && r.checks_run.contains(&"REF-NOTE"),
+            marked_rels_meta.2,
+            "{label} rels joins bom={bom_count}"
+        );
+    }
+}
+
+#[test]
+fn coreprop_r10_f4_at_zero_exact_finding_sets() {
+    // Delta round 8 Finding 4: pin exact 0-BOM and 1/2-UTF-8-BOM finding sets, check counts,
+    // and note counts for the at-0 table examples.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let make_rels_bad = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
+
+    assert_at_zero_pair(
+        "<0",
+        b"<\0",
+        &["XML-MALFORMED"],
+        &["XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        (56, 3, false),
+    );
+    assert_at_zero_pair(
+        "0<",
+        b"\0<",
+        &["XML-MALFORMED"],
+        &["XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        (56, 3, false),
+    );
+    assert_at_zero_pair(
+        "<0r/>",
+        b"<\0r/>",
+        &["XML-MALFORMED"],
+        &["XML-MALFORMED"],
+        &["XML-INVALID-CHAR"],
+        &["PKG-NO-MAIN", "XML-INVALID-CHAR"],
+        (58, 1, true),
+    );
+    assert_at_zero_pair(
+        "0<1/>",
+        b"\0<1/>",
+        &["XML-MALFORMED"],
+        &["XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        &["PKG-NO-MAIN", "XML-INVALID-CHAR", "XML-MALFORMED"],
+        (56, 1, false),
+    );
+    assert_at_zero_pair(
+        "0<0a0<r/>",
+        b"\0<\0a\0<r/>",
+        &["XML-MALFORMED"],
+        &["XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        &["PKG-NO-MAIN", "XML-INVALID-CHAR", "XML-MALFORMED"],
+        (56, 1, false),
+    );
+    assert_at_zero_pair(
+        "<0a/>x",
+        b"<\0a/>x",
+        &["XML-MALFORMED"],
+        &["XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        &["PKG-NO-MAIN", "XML-INVALID-CHAR", "XML-MALFORMED"],
+        (56, 1, false),
+    );
+    assert_at_zero_pair(
+        "<0p:x/> ",
+        b"<\0p:x/> ",
+        &["XML-MALFORMED"],
+        &["XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-UNDECLARED-PREFIX"],
+        &["XML-INVALID-CHAR", "XML-UNDECLARED-PREFIX"],
+        (56, 3, false),
+    );
+    assert_at_zero_pair(
+        "<000",
+        b"<\0\0\0",
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        &["XML-INVALID-CHAR", "XML-MALFORMED"],
+        (56, 3, false),
+    );
+
+    let nul_dt_rels = format!("\0<!DOCTYPE Relationships>{}", coreprop_two_rels_xml()).into_bytes();
+    assert_eq!(nul_dt_rels.len(), 412);
+    let dt_rels_0 = make_rels_bad(nul_dt_rels.clone());
+    assert_eq!(sorted_finding_rules(&dt_rels_0), vec!["XML-MALFORMED"]);
+    assert_eq!((dt_rels_0.checks_run.len(), dt_rels_0.coverage_notes.len()), (56, 3));
+
+    let clean_core = coreprop_bare_body("2026-12-02T15:04:05Z");
+    let lt_nul_dt_core = format!("<\0!DOCTYPE cp:coreProperties>{clean_core}").into_bytes();
+    let nul_dt_core = format!("\0<!DOCTYPE cp:coreProperties>{clean_core}").into_bytes();
+    assert_eq!(sorted_finding_rules(&coreprop_validate_raw_core(lt_nul_dt_core.clone())), vec!["XML-MALFORMED"]);
+    assert_eq!(sorted_finding_rules(&coreprop_validate_raw_core(nul_dt_core.clone())), vec!["XML-MALFORMED"]);
+
+    let unsup = r#"<?xml version="1.0" encoding="windows-1252"?><r/>"#;
+    let mut unsup_le: Vec<u8> = unsup.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    unsup_le.push(0x78);
+    let mut unsup_be: Vec<u8> = unsup.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    unsup_be.push(0x78);
+
+    for bom_count in 1..=2 {
+        let prefix = UTF8_BOM.repeat(bom_count);
+        let dt_rels_m = make_rels_bad([prefix.as_slice(), &nul_dt_rels].concat());
+        assert_eq!(sorted_finding_rules(&dt_rels_m), vec!["XML-DOCTYPE", "XML-INVALID-CHAR", "XML-MALFORMED"]);
+        assert_eq!((dt_rels_m.checks_run.len(), dt_rels_m.coverage_notes.len()), (58, 1));
+        assert_eq!(
+            sorted_finding_rules(&coreprop_validate_raw_core([prefix.as_slice(), &lt_nul_dt_core].concat())),
+            vec!["XML-INVALID-CHAR", "XML-MALFORMED"]
+        );
+        assert_eq!(
+            sorted_finding_rules(&coreprop_validate_raw_core([prefix.as_slice(), &nul_dt_core].concat())),
+            vec!["XML-DOCTYPE", "XML-INVALID-CHAR", "XML-MALFORMED"]
+        );
+        for raw in [&unsup_le, &unsup_be] {
+            assert_eq!(
+                sorted_finding_rules(&coreprop_validate_raw_core([prefix.as_slice(), raw].concat())),
+                vec!["XML-INVALID-CHAR", "XML-MALFORMED"]
+            );
+            assert_eq!(sorted_finding_rules(&make_rels_bad([prefix.as_slice(), raw].concat())), vec!["XML-INVALID-CHAR", "XML-MALFORMED"]);
+        }
+    }
+}
+
+#[test]
+fn coreprop_r10_f4_swapped_rels_and_sig_incomplete() {
+    // Delta round 8 Finding 4 (swapped valid 387-byte relationships gives 56 checks and
+    // PKG-NO-MAIN in the 7 explicit/UTF-8 forms, while both unmarked UTF-16 orders Pass with
+    // 59 checks on a clean core) + illustrative signature-preemption Incomplete outcome.
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let make_rels_clean = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "2026-12-02T15:04:05Z");
+
+    let rels_two = coreprop_two_rels_xml();
+    assert_eq!(rels_two.len(), 387);
+    let swapped_units: Vec<u16> = rels_two.encode_utf16().map(u16::swap_bytes).collect();
+    let swapped_rels = String::from_utf16(&swapped_units).expect("swapped ASCII units");
+    let swapped_plain = make_rels_clean(swapped_rels.as_bytes().to_vec());
+    assert_eq!((swapped_plain.verdict, swapped_plain.checks_run.len()), (Verdict::Fail, 56));
+    assert!(!swapped_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert_finding(&swapped_plain, "PKG-NO-MAIN", None);
+    assert_finding(&swapped_plain, "XML-MALFORMED", Some("_rels/.rels"));
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants(&swapped_rels, bom_count) {
+            let rep = make_rels_clean(bytes);
+            let tag = format!("F4 swapped-rels ({enc}, bom={bom_count})");
+            if bom_count == 0 && enc != "utf8" {
+                assert_eq!((rep.verdict, rep.checks_run.len()), (Verdict::Pass, 59), "{tag}: {rep:?}");
+                assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"));
+                assert!(rep.findings.is_empty() && rep.coverage_notes.is_empty());
+            } else {
+                assert_reports_grade_identically(&tag, &rep, &swapped_plain);
+                assert_eq!(rep.checks_run, swapped_plain.checks_run, "{tag} checks_run");
+            }
+        }
+    }
+
+    let sig_unsup_raw = [UTF8_BOM, br#"<?xml version="1.0" encoding="windows-1252"?><r/>"#].concat();
+    assert_eq!(sig_unsup_raw.len(), 52);
+    for (part_label, run) in
+        [("core", &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report), ("rels", &make_rels_clean as &dyn Fn(Vec<u8>) -> Report)]
+    {
+        for (target_enc, is_le) in [("utf16le", true), ("utf16be", false)] {
+            let logical = coreprop_bytes_as_utf16_logical(&sig_unsup_raw, is_le);
+            let plain = run(logical.as_bytes().to_vec());
+            assert_eq!(plain.verdict, Verdict::Fail, "sig-unsup {part_label} {target_enc} plain");
+            for bom_count in 0..=2 {
+                for (enc, bytes) in coreprop_encode_variants(&logical, bom_count).into_iter().filter(|(e, _)| *e == target_enc || *e == "utf8") {
+                    let rep = run(bytes);
+                    let tag = format!("sig-unsup {part_label} {target_enc} ({enc}, bom={bom_count})");
+                    if bom_count == 0 && enc == target_enc {
+                        assert_eq!(rep.verdict, Verdict::Incomplete, "{tag}: {rep:?}");
+                        assert!(rep.findings.is_empty(), "{tag}: {:?}", rep.findings);
+                        assert!(rep.coverage_notes.iter().any(|n| n.contains("windows-1252")));
+                    } else {
+                        assert_reports_grade_identically(&tag, &rep, &plain);
+                        assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coreprop_r10_f6_note_splits_and_identical_shapes() {
+    // Delta round 8 Finding 6: F5 note-count split (`&foo;` has 3 notes throughout and never
+    // PKG-NO-MAIN; `&amp;`, `" &amp;"`, `"&amp;&amp;"`, `U+2600`, `U+413C` go 1 -> 3 and drop
+    // PKG-NO-MAIN) and additional 9-way identical shapes (`"\0&x;"` on both parts,
+    // `"\u{4141}\u{2626}"` on core).
+    let make_rels_bad = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
+
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants("&foo;", bom_count) {
+            let rep = make_rels_bad(bytes);
+            assert!(!has(&rep, "PKG-NO-MAIN"), "F6 &foo; ({enc}, bom={bom_count}) must never emit PKG-NO-MAIN");
+            assert_eq!(rep.coverage_notes.len(), 3, "F6 &foo; ({enc}, bom={bom_count}) notes: {:?}", rep.coverage_notes);
+        }
+    }
+    for (label, sample) in [("&amp;", "&amp;"), (" &amp;", " &amp;"), ("&amp;&amp;", "&amp;&amp;"), ("U+2600", "\u{2600}"), ("U+413C", "\u{413C}")] {
+        for bom_count in 0..=2 {
+            for (enc, bytes) in coreprop_encode_variants(sample, bom_count) {
+                let rep = make_rels_bad(bytes);
+                let unmarked_utf16 = bom_count == 0 && enc != "utf8";
+                assert_eq!(has(&rep, "PKG-NO-MAIN"), !unmarked_utf16, "F6 {label} ({enc}, bom={bom_count}) PKG-NO-MAIN");
+                assert_eq!(rep.coverage_notes.len(), if unmarked_utf16 { 3 } else { 1 }, "F6 {label} ({enc}, bom={bom_count}) notes");
+            }
+        }
+    }
+    assert_f5_nine_variant_shape("rels", "0&x;", "\0&x;", 1, false, &make_rels_bad);
+    assert_f5_nine_variant_shape("core", "0&x;", "\0&x;", 1, false, &coreprop_validate_raw_core);
+    let aa_amp_plain = coreprop_validate_raw_core("\u{4141}\u{2626}".as_bytes().to_vec());
+    for bom_count in 0..=2 {
+        for (enc, bytes) in coreprop_encode_variants("\u{4141}\u{2626}", bom_count) {
+            let rep = coreprop_validate_raw_core(bytes);
+            assert_reports_grade_identically(&format!("F6 U+4141 U+2626 core ({enc}, bom={bom_count})"), &rep, &aa_amp_plain);
+            assert_eq!(rep.checks_run, aa_amp_plain.checks_run);
         }
     }
 }
