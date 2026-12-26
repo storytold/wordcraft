@@ -217,6 +217,7 @@ pub(crate) struct SelectionDelete {
 /// Under Track Changes an all-already-deleted range is a real no-op: no revision record is
 /// created and the effect says so.
 pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete, CmdError> {
+    controls::take_whole_check_box(s);
     let (a, b) = s.sel.ordered();
     if a == b {
         return Ok(SelectionDelete { at: a, content_changed: false, state_changed: false });
@@ -246,6 +247,14 @@ pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete
 /// linked, uses [`delete_selection_effect`].
 pub fn delete_selection(s: &mut Session) -> Result<Pos, CmdError> {
     text::delete_text_selection_effect(s).map(|e| e.at)
+}
+
+/// A new inline run takes the surrounding formatting, but never its revision
+/// history. Track the insertion itself, as for typed text (#11824).
+fn mark_inline_insertion(s: &mut Session, props: &mut CharProps) {
+    props.del = None;
+    props.fmt_change = None;
+    props.ins = s.doc.settings.track_changes.then(|| new_revision(s, RevisionKind::Insert));
 }
 
 /// A revision record for the current author.
