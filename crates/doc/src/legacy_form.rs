@@ -47,6 +47,27 @@ impl LegacyForm {
         None
     }
 
+    /// `ff_data` with its check box ticked (`checked`) or cleared; `None` when it holds no check
+    /// box. `w:checkBox` is rewritten with its children in schema order (`w:size` or
+    /// `w:sizeAuto`, then `w:default`, then `w:checked`; ECMA-376 Part 1 §17.16.7); the rest of
+    /// `ff_data` is kept byte for byte.
+    pub fn with_check_box_state(ff_data: &str, checked: bool) -> Option<String> {
+        let cb = element(ff_data, "w:checkBox")?;
+        let open = tag(cb, "w:checkBox")?;
+        let start = ff_data.find(open)?;
+        let end = start + cb.len();
+        // Children are empty elements; one written with an end tag is closed in place.
+        let empty = |t: &str| if t.ends_with("/>") { t.to_string() } else { format!("{}/>", t.trim_end_matches('>').trim_end()) };
+        let inner = if open.ends_with("/>") { "" } else { cb.get(open.len()..)?.trim_end_matches("</w:checkBox>") };
+        // The size is a choice of one; without it the box follows the text, as `w:sizeAuto` says.
+        let size =
+            tags(inner, "w:size").chain(tags(inner, "w:sizeAuto")).min_by_key(|t| inner.find(*t)).map_or_else(|| "<w:sizeAuto/>".to_string(), empty);
+        let default = tag(inner, "w:default").map(empty).unwrap_or_default();
+        let open = if open.ends_with("/>") { format!("{}>", open.trim_end_matches("/>").trim_end()) } else { open.to_string() };
+        let state = if checked { "1" } else { "0" };
+        Some(format!("{}{open}{size}{default}<w:checked w:val=\"{state}\"/></w:checkBox>{}", ff_data.get(..start)?, ff_data.get(end..)?))
+    }
+
     /// The text a drop-down shows (its selected entry); `None` for other kinds or an empty list.
     pub fn shown_text(&self) -> Option<&str> {
         match self {
@@ -202,5 +223,34 @@ mod tests {
         assert_eq!(LegacyForm::parse(tx), Some(LegacyForm::Text { name: "Name1".into(), max_len: Some(40) }));
         assert_eq!(LegacyForm::parse(""), None);
         assert_eq!(LegacyForm::parse("<w:ffData><w:name w:val=\"x\"/></w:ffData>"), None);
+    }
+
+    #[test]
+    fn a_check_box_state_is_written_last_in_schema_order() {
+        let head = r#"<w:ffData><w:name w:val="Check1" /><w:enabled w:val="true" /><w:calcOnExit w:val="false" />"#;
+        let cases = [
+            // As a form generator writes it: the default before the size.
+            (
+                r#"<w:checkBox><w:default w:val="false" /><w:sizeAuto w:val="true" /></w:checkBox>"#,
+                r#"<w:sizeAuto w:val="true" /><w:default w:val="false" />"#,
+            ),
+            // A state already there is replaced, wherever it stood.
+            (
+                r#"<w:checkBox><w:checked w:val="1"/><w:size w:val="20"/><w:default w:val="0"/></w:checkBox>"#,
+                r#"<w:size w:val="20"/><w:default w:val="0"/>"#,
+            ),
+            (r#"<w:checkBox><w:default w:val="1"></w:default></w:checkBox>"#, r#"<w:sizeAuto/><w:default w:val="1"/>"#),
+            (r#"<w:checkBox/>"#, r#"<w:sizeAuto/>"#),
+        ];
+        for (cb, kept) in cases {
+            let xml = format!("{head}{cb}</w:ffData>");
+            for on in [true, false] {
+                let out = LegacyForm::with_check_box_state(&xml, on).unwrap();
+                let state = if on { "1" } else { "0" };
+                assert_eq!(out, format!(r#"{head}<w:checkBox>{kept}<w:checked w:val="{state}"/></w:checkBox></w:ffData>"#), "{cb}");
+                assert!(matches!(LegacyForm::parse(&out), Some(LegacyForm::CheckBox { checked, .. }) if checked == on), "{out}");
+            }
+        }
+        assert_eq!(LegacyForm::with_check_box_state(r#"<w:ffData><w:textInput/></w:ffData>"#, true), None);
     }
 }

@@ -9,6 +9,7 @@
 use serde_json::{Value, json};
 use std::sync::Arc;
 use wordcraft_doc::control::{ContentControl, ControlKind, ControlLock, ControlRange, ListItem, MAX_CONTROL_TEXT, MAX_LIST_ITEMS};
+use wordcraft_doc::legacy_form::LegacyForm;
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::props::{CharProps, Rgb, TextColor};
 use wordcraft_doc::styles::{Style, StyleKind};
@@ -401,14 +402,65 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
 /// refuse when it touches the content of a control that can't be edited. Unlike a deletion,
 /// the control itself stays, so a control locked only against deletion takes the edit.
 pub fn check_edit(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
-    if a.story != b.story {
-        return Ok(());
+    if locked_over(s, a, b) { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+}
+
+/// Whether a control locked against edits overlaps `a..b` (see [`check_edit`]).
+fn locked_over(s: &Session, a: &Pos, b: &Pos) -> bool {
+    a.story == b.story && overlaps_lock(&edit_locks(s, a.story), a, b)
+}
+
+/// The content of every control in `story` locked against edits.
+fn edit_locks(s: &Session, story: StoryRef) -> Vec<(Pos, Pos)> {
+    s.doc.control_ranges(story).into_iter().filter(|r| !r.control.lock.can_edit()).map(|r| (r.content_start(), r.end)).collect()
+}
+
+fn overlaps_lock(locks: &[(Pos, Pos)], a: &Pos, b: &Pos) -> bool {
+    locks.iter().any(|(cs, end)| (&a.path, a.off) < (&end.path, end.off) && (&b.path, b.off) > (&cs.path, cs.off))
+}
+
+/// Whether changes are tracked for the next command: on, or enforced by Restrict Editing (which
+/// turns tracking on before a command runs).
+fn tracks_changes(s: &Session) -> bool {
+    s.doc.settings.track_changes || s.doc.settings.protection.as_deref() == Some("trackedChanges")
+}
+
+/// What `developer.toggleCheckBox` refuses in one story, gathered once so the page can ask about
+/// every check box it shows ([`CheckBoxEdits::allows`]). The page reports it in the access tree;
+/// the command itself still decides.
+pub struct CheckBoxEdits {
+    refused: bool,
+    tracked: bool,
+    editable: Option<Vec<(Pos, Pos)>>,
+    locks: Vec<(Pos, Pos)>,
+}
+
+impl CheckBoxEdits {
+    pub fn of(s: &Session, story: StoryRef) -> CheckBoxEdits {
+        CheckBoxEdits {
+            refused: s.why_disabled("developer.toggleCheckBox").is_some(),
+            tracked: tracks_changes(s),
+            editable: super::protect::editable_ranges(s),
+            locks: edit_locks(s, story),
+        }
     }
-    let refused = s.doc.control_ranges(a.story).into_iter().any(|r| {
-        let cs = r.content_start();
-        !r.control.lock.can_edit() && (&a.path, a.off) < (&r.end.path, r.end.off) && (&b.path, b.off) > (&cs.path, cs.off)
-    });
-    if refused { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+
+    /// Whether the check box spanning `a..b` may change: Restrict Editing (outside the ranges it
+    /// leaves this author), a control locked against edits over it and, for a legacy check box
+    /// (`legacy`), changes being tracked.
+    pub fn allows(&self, a: &Pos, b: &Pos, legacy: bool) -> bool {
+        if self.refused || (legacy && self.tracked) {
+            return false;
+        }
+        if let Some(ranges) = &self.editable {
+            let within =
+                |p: &Pos, lo: &Pos, hi: &Pos| p.story == lo.story && (&lo.path, lo.off) <= (&p.path, p.off) && (&p.path, p.off) <= (&hi.path, hi.off);
+            if !ranges.iter().any(|(lo, hi)| within(a, lo, hi) && within(b, lo, hi)) {
+                return false;
+            }
+        }
+        !overlaps_lock(&self.locks, a, b)
+    }
 }
 
 /// After the user deleted something: a control left empty shows its placeholder again.
@@ -671,7 +723,64 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
     }
 }
 
+/// The legacy form check box (a `FORMCHECKBOX` field) at byte `off` of `at`'s paragraph: its
+/// position and whether it is ticked.
+fn legacy_check_box_at(s: &Session, at: &Pos, off: usize) -> Option<(Pos, bool)> {
+    match s.doc.para_at(at)?.object_at(off)? {
+        InlineObject::Field { form, .. } => match LegacyForm::parse(form)? {
+            LegacyForm::CheckBox { checked, .. } => Some((Pos { off, ..at.clone() }, checked)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The legacy check box `developer.toggleCheckBox` acts on at `at`, if any: the one at `at` (where
+/// a click names it), even inside a control that isn't a check box; else, when no check box
+/// control is at or beside `at`, the one just before it, as the caret stands after a box.
+fn legacy_check_box_target(s: &Session, at: &Pos) -> Option<(Pos, bool)> {
+    let is_box = |r: &ControlRange| matches!(r.control.kind, ControlKind::CheckBox { .. });
+    if !s.doc.control_at(at).is_some_and(|r| is_box(&r))
+        && let Some(found) = legacy_check_box_at(s, at, at.off)
+    {
+        return Some(found);
+    }
+    if control_near(s, at).is_some_and(|r| is_box(&r)) {
+        return None;
+    }
+    legacy_check_box_at(s, at, at.off.checked_sub(OBJ.len_utf8())?)
+}
+
+/// What a legacy check box says while changes are tracked: its state is in the field's form data,
+/// which a tracked change doesn't record, so it isn't changed rather than changed out of review.
+const TRACKED_LEGACY: &str = "A legacy form check box can't be changed while changes are tracked.";
+
+/// Tick or clear the legacy check box at `at`: only its `w:ffData` changes (see
+/// [`LegacyForm::with_check_box_state`]); the field's code, result and bookmark stay.
+fn set_legacy_check_box(s: &mut Session, at: &Pos, now: bool) -> CmdResult {
+    let para = s.doc.para_mut(at.story, &at.path)?;
+    let Some(InlineObject::Field { form, .. }) = para.object_at_mut(at.off) else {
+        return Err(CmdError::Disabled("the selection isn't in a check box".into()));
+    };
+    *form = LegacyForm::with_check_box_state(form, now).ok_or_else(|| CmdError::Disabled("the selection isn't in a check box".into()))?;
+    // A new revision, so the paragraph is laid out (and the box drawn) again.
+    para.touch();
+    Ok(json!({"checked": now}))
+}
+
 fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
+    if p::str(v, "control").is_none() {
+        let at = v.get("at").and_then(super::parse_pos).unwrap_or_else(|| s.sel.focus.clone());
+        if let Some((pos, checked)) = legacy_check_box_target(s, &at) {
+            if tracks_changes(s) {
+                return Err(locked(s, TRACKED_LEGACY));
+            }
+            // A control around it that can't be edited keeps the box as it is. The field's whole
+            // span is checked, so a box first in a locked control is inside it too.
+            check_edit(s, &pos, &Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() })?;
+            return set_legacy_check_box(s, &pos, p::bool(v, "value").unwrap_or(!checked));
+        }
+    }
     let r = target(s, v)?;
     let ControlKind::CheckBox { checked, .. } = r.control.kind else {
         return Err(CmdError::Disabled("the selection isn't in a check box".into()));
@@ -720,6 +829,8 @@ fn set_checkbox_state(s: &mut Session, r: &ControlRange, now: bool) -> Result<()
     if !r.control.lock.can_edit() {
         return Err(locked(s, CANT_EDIT));
     }
+    // A control around it locked against edits keeps it as it is too.
+    check_edit(s, &r.content_start(), &r.end)?;
     let (ch, font) = if now { (*checked_char, checked_font) } else { (*unchecked_char, unchecked_font) };
     let mut props = replacement_props(s, r);
     if !font.is_empty() {
@@ -871,6 +982,173 @@ mod editing_tests {
     }
     fn info(s: &mut Session) -> serde_json::Value {
         run(s, "developer.control", json!({}))
+    }
+
+    /// A paragraph "Agree" with a legacy check box before it, and where the box is.
+    fn with_legacy_box() -> (Session, wordcraft_doc::Pos) {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Agree"));
+        let form = r#"<w:ffData><w:name w:val="Box1"/><w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox></w:ffData>"#.to_string();
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: " FORMCHECKBOX ".into(),
+            result: String::new(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form,
+        };
+        s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(0, field, &Default::default()).unwrap();
+        (s, wordcraft_doc::Pos::body(0, 0))
+    }
+
+    /// Whether the legacy check box in paragraph 0 is ticked.
+    fn legacy_ticked(s: &Session) -> bool {
+        use wordcraft_doc::legacy_form::LegacyForm;
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.objects_with_offsets().any(|(_, o)| match o {
+            wordcraft_doc::InlineObject::Field { form, .. } => matches!(LegacyForm::parse(form), Some(LegacyForm::CheckBox { checked: true, .. })),
+            _ => false,
+        })
+    }
+
+    /// Which box `developer.toggleCheckBox` takes when a legacy check box stands beside or
+    /// inside a content control: a check box control named by its start still ticks itself, not
+    /// the legacy box before it; a legacy box inside a rich text control ticks itself rather than
+    /// being refused as "not a check box", unless the control is locked against edits; and with
+    /// changes tracked, a legacy box is refused and
+    /// left as it was, since the change would not be recorded for review.
+    #[test]
+    fn a_legacy_check_box_beside_or_inside_a_control_toggles_the_right_box() {
+        let w = wordcraft_doc::para::OBJ.len_utf8();
+        let (mut s, _) = with_legacy_box();
+        run(&mut s, "caret.set", json!({"pos": wordcraft_doc::Pos::body(0, w)}));
+        run(&mut s, "developer.checkBox", json!({"tag": "cc"}));
+        let start = s.doc.control_ranges(StoryRef::Body)[0].start.clone();
+        assert_eq!(run(&mut s, "developer.toggleCheckBox", json!({"at": start}))["checked"], true);
+        assert!(matches!(s.doc.control_ranges(StoryRef::Body)[0].control.kind, ControlKind::CheckBox { checked: true, .. }));
+        assert!(!legacy_ticked(&s), "the legacy box before the control is left alone");
+
+        let (mut s, at) = with_legacy_box();
+        s.sel = crate::Selection { anchor: at.clone(), focus: wordcraft_doc::Pos::body(0, w) };
+        run(&mut s, "developer.richText", json!({"tag": "rt"}));
+        let field = s
+            .doc
+            .para(StoryRef::Body, &wordcraft_doc::Path::top(0))
+            .unwrap()
+            .objects_with_offsets()
+            .find(|(_, o)| matches!(o, wordcraft_doc::InlineObject::Field { .. }))
+            .map(|(off, _)| wordcraft_doc::Pos::body(0, off))
+            .unwrap();
+        assert!(s.doc.control_at(&field).is_some(), "the box is inside the rich text control");
+        assert_eq!(run(&mut s, "developer.toggleCheckBox", json!({"at": field}))["checked"], true);
+        assert!(legacy_ticked(&s));
+
+        // The same box in a rich text control locked against edits is refused and kept.
+        run(&mut s, "developer.properties", json!({"control": "rt", "lockEdit": true}));
+        assert!(s.run("developer.toggleCheckBox", &json!({"at": field})).is_err());
+        assert!(legacy_ticked(&s), "the locked control keeps the box as it was");
+
+        let (mut s, at) = with_legacy_box();
+        s.doc.settings.track_changes = true;
+        assert!(s.run("developer.toggleCheckBox", &json!({"at": at})).is_err());
+        assert!(!legacy_ticked(&s));
+        assert!(!s.status.is_empty(), "the refusal is told");
+    }
+
+    /// A check box control inside a rich text control locked against edits stays as it is, as a
+    /// legacy box there does, and [`CheckBoxEdits`] says so; a legacy box in a document that
+    /// enforces tracked changes is refused, and reported so too. Both were let through.
+    #[test]
+    fn a_check_box_under_a_lock_or_enforced_tracking_is_refused_and_reported() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Agree"));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "developer.richText", json!({"tag": "outer"}));
+        let inside = s.doc.control_ranges(StoryRef::Body)[0].content_start();
+        run(&mut s, "caret.set", json!({"pos": inside}));
+        run(&mut s, "developer.checkBox", json!({"tag": "inner"}));
+        let inner = || s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "inner").unwrap();
+        let (a, b) = (inner().content_start(), inner().end);
+        assert!(super::CheckBoxEdits::of(&s, StoryRef::Body).allows(&a, &b, false));
+        run(&mut s, "developer.properties", json!({"control": "outer", "lockEdit": true}));
+        assert!(!super::CheckBoxEdits::of(&s, StoryRef::Body).allows(&a, &b, false));
+        assert!(s.run("developer.toggleCheckBox", &json!({"control": "inner"})).is_err());
+        let inner = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "inner").unwrap();
+        assert!(matches!(inner.control.kind, ControlKind::CheckBox { checked: false, .. }), "the locked control keeps it as it was");
+
+        let (mut s, at) = with_legacy_box();
+        let end = wordcraft_doc::Pos { off: at.off + wordcraft_doc::para::OBJ.len_utf8(), ..at.clone() };
+        run(&mut s, "review.restrict", json!({"mode": "trackedChanges"}));
+        // As a document opened with that protection but tracking off: tracking comes on when a
+        // command runs.
+        s.doc.settings.track_changes = false;
+        assert!(!super::CheckBoxEdits::of(&s, StoryRef::Body).allows(&at, &end, true));
+        assert!(s.run("developer.toggleCheckBox", &json!({"at": at})).is_err());
+        assert!(!legacy_ticked(&s));
+    }
+
+    /// A legacy form check box (`FORMCHECKBOX`) in a table cell, as a form generator writes
+    /// it (`w:default` before `w:sizeAuto`), ticks and clears through `developer.toggleCheckBox`
+    /// by its position or with the caret just after it. Saved, only `w:checkBox` changes, its
+    /// state last in schema order; the field's runs and bookmark are as they were. It did nothing.
+    #[test]
+    fn a_legacy_form_check_box_toggles_and_saves_its_state() {
+        use wordcraft_doc::InlineObject;
+        use wordcraft_doc::legacy_form::LegacyForm;
+        const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        const RELS: &str = r#"xmlns="http://schemas.openxmlformats.org/package/2006/relationships""#;
+        const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        let ff = r#"<w:ffData><w:name w:val="Check1"/><w:enabled w:val="true"/><w:calcOnExit w:val="false"/><w:checkBox><w:default w:val="false"/><w:sizeAuto w:val="true"/></w:checkBox></w:ffData>"#;
+        let field = format!(
+            r#"<w:r><w:fldChar w:fldCharType="begin">{ff}</w:fldChar></w:r><w:bookmarkStart w:id="0" w:name="Check1"/><w:r><w:instrText xml:space="preserve"> FORMCHECKBOX </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:bookmarkEnd w:id="0"/>"#
+        );
+        let body = format!(r#"<w:tbl><w:tr><w:tc><w:p>{field}<w:r><w:t xml:space="preserve"> Agree</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#);
+        let mut zip = craft_zip::Writer::new();
+        for (name, value) in [
+            ("word/document.xml", format!(r#"<w:document {W}><w:body>{body}</w:body></w:document>"#)),
+            ("_rels/.rels", format!(r#"<Relationships {RELS}><Relationship Id="main" Type="{OFFICE}" Target="word/document.xml"/></Relationships>"#)),
+        ] {
+            zip.add(name, value.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+        }
+        let mut s = Session::new(wordcraft_docx::read(&zip.finish().unwrap()).unwrap());
+        let mut at = None;
+        for path in s.doc.para_paths(StoryRef::Body) {
+            let para = s.doc.para(StoryRef::Body, &path).unwrap();
+            if let Some((off, _)) = para.objects_with_offsets().find(|(_, o)| matches!(o, InlineObject::Field { .. })) {
+                at = Some(wordcraft_doc::Pos::new(StoryRef::Body, path.clone(), off));
+            }
+        }
+        let at = at.expect("the check box is read");
+        let ticked = |s: &Session| match s.doc.para_at(&at).and_then(|p| p.object_at(at.off)) {
+            Some(InlineObject::Field { form, .. }) => matches!(LegacyForm::parse(form), Some(LegacyForm::CheckBox { checked: true, .. })),
+            _ => panic!("the field is gone"),
+        };
+        let saved = |s: &Session| {
+            let bytes = wordcraft_docx::write(&s.doc).unwrap();
+            let mut z = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 100, max_total_bytes: 16 << 20 }).unwrap();
+            String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap()
+        };
+        let before = saved(&s);
+        let rev = |s: &Session| s.doc.para_at(&at).map(|p| p.rev);
+        let rev_before = rev(&s);
+        assert_eq!(run(&mut s, "developer.toggleCheckBox", json!({"at": at}))["checked"], true);
+        assert!(ticked(&s));
+        assert_ne!(rev(&s), rev_before, "the paragraph is laid out again, so the box is drawn ticked");
+        let xml = saved(&s);
+        let checkbox = |xml: &str| xml.split("<w:checkBox>").nth(1).and_then(|r| r.split("</w:checkBox>").next()).map(str::to_string);
+        assert_eq!(checkbox(&xml).as_deref(), Some(r#"<w:sizeAuto w:val="true"/><w:default w:val="false"/><w:checked w:val="1"/>"#), "{xml}");
+        // Everything outside `w:checkBox` is saved as it was.
+        let outside = |xml: &str| xml.split("<w:checkBox>").next().unwrap().to_string() + xml.split("</w:checkBox>").nth(1).unwrap();
+        assert_eq!(outside(&xml), outside(&before));
+        for kept in ["FORMCHECKBOX", r#"w:fldCharType="separate""#, r#"w:fldCharType="end""#, r#"w:name="Check1""#, "<w:bookmarkEnd"] {
+            assert!(xml.contains(kept), "{kept}: {xml}");
+        }
+        // With the caret just after the box (where a click leaves it), it clears again; undo ticks it.
+        let after = wordcraft_doc::Pos { off: at.off + wordcraft_doc::para::OBJ.len_utf8(), ..at.clone() };
+        s.sel = crate::Selection { anchor: after.clone(), focus: after };
+        assert_eq!(run(&mut s, "developer.toggleCheckBox", json!({}))["checked"], false);
+        assert!(!ticked(&s));
+        assert!(checkbox(&saved(&s)).is_some_and(|c| c.ends_with(r#"<w:checked w:val="0"/>"#)));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(ticked(&s));
     }
 
     /// A form from German Word names its placeholder style `Platzhaltertext` ("Placeholder Text"),
