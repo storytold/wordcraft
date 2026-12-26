@@ -372,6 +372,12 @@ impl PreferencesModel for OptionsModel<'_> {
                     ))],
                 ),
                 GroupSpec::new(
+                    Some(tl!("New documents")),
+                    vec![RowSpec::new("general.defaultFont", "", RowKind::CustomRows)
+                        .keywords(tl!("Default font name and size"))
+                        .enabled(app.session.normal_store.is_some())],
+                ),
+                GroupSpec::new(
                     Some(tl!("Personalize")),
                     vec![
                         RowSpec::new("general.userName", tl!("User name:"), RowKind::Text(&app.session.author)).enabled(!protected),
@@ -750,6 +756,13 @@ impl PreferencesModel for OptionsModel<'_> {
         match key {
             "general.interfaceSize" => self.interface_size_row(ui),
             "general.defaultApp" => default_app_row(self.app, ui),
+            "general.defaultFont" => {
+                let clicked = Button::new(tl!("Default font name and size…")).enabled(self.app.session.normal_store.is_some()).show(ui).clicked();
+                if clicked {
+                    crate::dialogs::open(self.app, "defaultFont", &json!({}));
+                }
+                clicked
+            }
             "proofing.autoCorrect" => self.command_button(ui, tl!("AutoCorrect Options"), "tools.autocorrect"),
             "proofing.customDictionaryFile" => self.custom_dictionary_file(ui),
             "save.defaultFileLocation" => self.default_file_location(ui),

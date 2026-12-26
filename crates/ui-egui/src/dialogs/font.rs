@@ -441,6 +441,113 @@ fn font_row(
     }
 }
 
+/// File › Options › General: the two character properties new blank documents start with.
+/// The form is initialized from the Normal template once. OK sends only the changed fields,
+/// so another window's changes to the other default properties are kept.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct DefaultFontForm {
+    pub name: String,
+    pub size: Option<f64>,
+    #[serde(skip)]
+    start: Option<(String, f64)>,
+    #[serde(skip)]
+    catalog: CatalogRef,
+    #[serde(skip)]
+    settings: FontPickerSettings,
+    #[serde(skip)]
+    names: Vec<(String, String)>,
+    #[serde(skip)]
+    font_gen: Option<u64>,
+    #[serde(skip)]
+    notes_for: Option<(String, u64)>,
+    #[serde(skip)]
+    shown_as: Option<String>,
+}
+
+impl DefaultFontForm {
+    fn current(app: &mut WordApp) -> Option<(String, f64)> {
+        let value = match app.session.run("defaults.font", &json!({})) {
+            Ok(value) => value,
+            Err(error) => {
+                app.status(error.to_string());
+                return None;
+            }
+        };
+        let name = app.previews.font_shown(value.get("name")?.as_str()?);
+        Some((name, value.get("size")?.as_f64()?))
+    }
+
+    fn read(app: &mut WordApp) -> Option<Self> {
+        let (name, size) = Self::current(app)?;
+        Some(Self { name: name.clone(), size: Some(size), start: Some((name, size)), ..Default::default() })
+    }
+}
+
+impl WordForm for DefaultFontForm {
+    fn key(&self) -> &'static str {
+        "defaultFont"
+    }
+
+    fn title(&self) -> Label {
+        Label::from(tl!("Default Font for New Documents"))
+    }
+
+    fn prepare_mut(&mut self, app: &mut WordApp) {
+        // A JSON field edit through the dialog host rebuilds the serde fields.
+        if self.start.is_none() {
+            self.start = Self::current(app);
+        }
+        self.catalog = CatalogRef(Some(app.font_catalog()));
+        self.settings = app.font_picker_settings();
+        let font_gen = wordcraft_fonts::FontDb::global().generation();
+        if self.font_gen != Some(font_gen) {
+            self.names = FontForm::read_names(app).1;
+            self.font_gen = Some(font_gen);
+        }
+        if self.notes_for.as_ref().is_none_or(|(name, old_gen)| name != &self.name || *old_gen != font_gen) {
+            self.shown_as = app.font_dialog_warning(&self.name);
+            self.notes_for = Some((self.name.clone(), font_gen));
+        }
+    }
+
+    fn write_back(&self, app: &mut WordApp) {
+        app.set_font_picker_settings(self.settings.clone());
+    }
+
+    fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, asks: &mut Vec<Asks>) -> bool {
+        Grid::new(&FONT_COLUMNS).fill_width().show(ui, |ui, _| {
+            font_row(ui, Label::from(tl!("Default font name:")), &mut self.name, &self.catalog, &mut self.settings, self.shown_as.as_deref(), asks);
+            let label = Label::from(tl!("Default paragraph font size:"));
+            Text::new(label.clone()).show(ui);
+            NumberField::new(label, Bind::bound(&mut self.size)).unit_kind(UnitKind::Points).range(1.0..=1638.0).step(0.5).show(ui);
+        });
+        !self.name.trim().is_empty() && self.size.is_some_and(|size| (1.0..=1638.0).contains(&size))
+    }
+
+    fn commands(&self) -> Vec<(String, Value)> {
+        let name = self.name.trim();
+        let mut fields = serde_json::Map::new();
+        if self.start.as_ref().is_none_or(|(was, _)| was != name) {
+            let stored = self.names.iter().find(|(shown, _)| shown == name).map_or(name, |(_, stored)| stored.as_str());
+            fields.insert("name".into(), json!(stored));
+        }
+        if self.start.as_ref().is_none_or(|(_, was)| self.size != Some(*was)) {
+            fields.insert("size".into(), json!(self.size));
+        }
+        if fields.is_empty() { Vec::new() } else { vec![("defaults.font".into(), Value::Object(fields))] }
+    }
+}
+
+pub(crate) fn open_default_font(app: &mut WordApp, parent: Option<DialogId>) -> Option<DialogId> {
+    if app.session.normal_store.is_none() {
+        app.status(tl!("This session has no Normal template store for new documents"));
+        return None;
+    }
+    let form = DefaultFontForm::read(app)?;
+    Some(open_form(app, parent, form))
+}
+
 /// A check box over `value`; true when this pass ticked or cleared it.
 fn tick(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
     match Checkbox::new(Bind::given(*value)).label(Label::from(label.to_owned())).show(ui).value().cloned() {

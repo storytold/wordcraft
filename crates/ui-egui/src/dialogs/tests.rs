@@ -3648,6 +3648,50 @@ fn normal_font(doc: &wordcraft_doc::Document) -> (String, f32) {
     (r.font, r.size)
 }
 
+#[test]
+fn general_options_edit_the_default_font_for_new_documents() {
+    use egui::accesskit::Role;
+
+    let (mut app, store) = app_with_template();
+    app.font_catalog = Some(crate::test_harness::fixed_catalog());
+    app.run("format.setDefault", json!({"props": {"font": "Inter", "size": 14.0}})).unwrap();
+    app.run("format.setDefault", json!({"props": {"font": "Garamond", "size": 11.0}, "scope": "document"})).unwrap();
+    let before = app.session.doc.clone();
+    app.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 1440.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Default font name and size…").click();
+    h.run_steps(3);
+    assert_eq!(fields_of(h.state(), "defaultFont")["name"], "Inter");
+    assert_eq!(fields_of(h.state(), "defaultFont")["size"], 14.0);
+    let type_value = |h: &mut egui_kittest::Harness<'_, WordApp>, role, label, value: &str| {
+        h.get_by_role_and_label(role, label).click();
+        h.step();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.event(egui::Event::Text(value.into()));
+        h.step();
+        h.key_press(egui::Key::Tab);
+        h.run_steps(3);
+    };
+    type_value(&mut h, Role::ComboBox, "Default font name:", "JetBrains Mono");
+    type_value(&mut h, Role::SpinButton, "Default paragraph font size:", "17.5");
+    assert_eq!(fields_of(h.state(), "defaultFont")["name"], "JetBrains Mono");
+    assert_eq!(fields_of(h.state(), "defaultFont")["size"], 17.5);
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "defaultFont"));
+    assert_eq!(h.state().session.doc, before);
+    assert_eq!(normal_font(&restarted(&store)), ("JetBrains Mono".into(), 17.5));
+    h.state_mut().run("file.new", json!({})).unwrap();
+    assert_eq!(normal_font(&h.state().session.doc), ("JetBrains Mono".into(), 17.5));
+}
+
 /// Opens Font with Georgia 15 typed in and presses its Set As Default, so the question is open over it.
 fn ask_from_font(h: &mut egui_kittest::Harness<'_, WordApp>) {
     let id = open_named(h, "font", json!({}));
