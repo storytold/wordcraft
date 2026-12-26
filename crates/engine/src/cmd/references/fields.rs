@@ -464,6 +464,25 @@ fn bookmark_page_pos(doc: &wordcraft_doc::Document, name: &str, pos: Pos) -> Pos
     pos
 }
 
+/// Count body text without the cached results of live statistics. These results change during
+/// the update or at layout time, and counting NUMCHARS itself makes repeated updates unstable.
+fn num_chars(doc: &wordcraft_doc::Document) -> usize {
+    let mut total = 0;
+    for path in doc.para_paths(StoryRef::Body) {
+        let Some(para) = doc.para(StoryRef::Body, &path) else { continue };
+        total += para.text.chars().filter(|&ch| ch != wordcraft_doc::para::OBJ && !ch.is_whitespace()).count();
+        for object in &para.objects {
+            if let InlineObject::Field { instr, locked: false, .. } = object
+                && matches!(wordcraft_layout::fields::field_name(instr).as_str(), "NUMPAGES" | "NUMWORDS" | "NUMCHARS")
+            {
+                continue;
+            }
+            total += wordcraft_doc::count_chars_no_spaces(object.plain_text());
+        }
+    }
+    total
+}
+
 /// [`update_fields`], or with `all` the whole document: the body (with SEQ, citations and TOC) and
 /// every part story, wherever the caret is (what printing needs).
 pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
@@ -492,6 +511,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     // Build each body lookup once, only when a supported numeric REF needs it.
     let mut numbers = None;
     let mut bookmark_paths = None;
+    let mut character_count = None;
     let formula_bookmarks = FormulaBookmarks::default();
     let paths: Vec<(StoryRef, Path)> = stories.into_iter().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |p| (st, p))).collect();
     // SET <name> "<text>" (ECMA-376 §17.16.5.58): the values it gives, which REF <name> shows; a
@@ -602,7 +622,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                 }
                 "NUMWORDS" => updates.push((k, count_text(instr, s.doc.word_count()))),
                 "NUMCHARS" => {
-                    let chars = s.doc.plain_text(StoryRef::Body).chars().filter(|c| !c.is_whitespace()).count();
+                    let chars = *character_count.get_or_insert_with(|| num_chars(&s.doc));
                     updates.push((k, count_text(instr, chars)));
                 }
                 "REVNUM" => updates.push((k, count_text(instr, core.revision as usize))),

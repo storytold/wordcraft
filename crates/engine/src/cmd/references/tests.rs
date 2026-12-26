@@ -590,6 +590,37 @@ fn header_fields_session(doc: wordcraft_doc::Document, instrs: &[&str]) -> (Sess
     (s, hdr)
 }
 
+#[test]
+fn odt_character_count_ignores_cached_statistics() {
+    let update = |cache: &str| {
+        let content = format!(
+            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+                xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0">
+                <office:body><office:text>
+                <text:p>One two <text:page-count>{cache}</text:page-count>
+                <text:page-count style:num-format="I">{cache}</text:page-count></text:p>
+                <text:p><text:word-count>{cache}</text:word-count> café
+                <text:character-count>{cache}</text:character-count></text:p>
+                </office:text></office:body></office:document-content>"#
+        );
+        let mut zip = craft_zip::Writer::new();
+        zip.add("mimetype", b"application/vnd.oasis.opendocument.text", craft_zip::Compression::Stored).unwrap();
+        zip.add("content.xml", content.as_bytes(), craft_zip::Compression::Stored).unwrap();
+        let mut s = Session::new(crate::io::open_bytes("counts.odt", &zip.finish().unwrap()).unwrap());
+        let count = |s: &Session| fields(s).into_iter().find(|(code, _)| code == "NUMCHARS").unwrap().1;
+        assert_eq!(count(&s), cache);
+        s.run("references.updateFields", &json!({})).unwrap();
+        let first = count(&s);
+        s.run("references.updateFields", &json!({})).unwrap();
+        assert_eq!(count(&s), first);
+        first
+    };
+    let count = update("777");
+    assert_eq!(count, update("7"));
+    assert_eq!(count, "10", "One two café without spaces");
+}
+
 /// SUBJECT, KEYWORDS, COMMENTS, LASTSAVEDBY and REVNUM show the document properties, and
 /// NUMCHARS counts the body's characters without spaces; the counts take a `\*` format.
 #[test]
