@@ -1,0 +1,1 @@
+- 2026-12-26 · Text in Calibri Light drawn in Carlito takes Calibri Light's width, 1.2% less than Carlito's, so its lines and pages break as in Word (`fonts::word::width_factor`).

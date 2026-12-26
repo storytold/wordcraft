@@ -32,6 +32,7 @@ mod numeral;
 mod pages;
 mod picture_glue;
 mod picture_glue_touching;
+mod stand_in_width;
 mod styleref;
 mod table_contact;
 mod table_first_line;
