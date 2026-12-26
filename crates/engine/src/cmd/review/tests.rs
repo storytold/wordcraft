@@ -2661,3 +2661,19 @@ fn new_comment_at_a_caret_keeps_formatting_backspace_carried() {
     s.run("review.newComment", &json!({"text": "Check this"})).unwrap();
     assert_eq!(s.waiting().and_then(|p| p.bold), Some(true), "New Comment kept the carried bold");
 }
+
+/// Text typed at a caret New Comment moved past the start anchor takes the formatting there,
+/// not the anchor's: a caret at the start of a bold word still types bold.
+#[test]
+fn new_comment_at_a_caret_keeps_the_formatting_there() {
+    let mut s = Session::new(Document::from_text("ab cd"));
+    let at = |off: usize| json!({"block": 0, "off": off});
+    s.run("select.range", &json!({"anchor": at(0), "focus": at(5)})).unwrap();
+    s.run("format.bold", &json!({"value": true})).unwrap();
+    s.run("caret.set", &json!({"pos": at(3)})).unwrap();
+    s.run("review.newComment", &json!({"text": "Check this"})).unwrap();
+    s.run("text.insert", &json!({"text": "x"})).unwrap();
+    let para = s.doc.para_at(&s.sel.focus).unwrap();
+    let x = para.text.find('x').unwrap();
+    assert_eq!(para.props_of_char(x).bold, Some(true), "x typed after New Comment is bold");
+}
