@@ -2167,6 +2167,100 @@ fn modal_dialogs_block_accesskit_clicks_behind_them() {
     assert!(h.state().ui.backstage, "AccessKit click on File opens Backstage beside modeless Find");
 }
 
+/// #4269: with a hidden root window and a child document viewport (Windows, macOS, Wayland),
+/// `ModalAccessKitGuard` still blocks AccessKit actions behind the child's modal layer, allows
+/// actions inside the modal, and unblocks controls once the modal closes.
+#[test]
+fn modal_accesskit_guard_blocks_actions_in_child_viewport() {
+    use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    thread_local! {
+        static CHILD_INPUT: RefCell<Option<egui::RawInput>> = const { RefCell::new(None) };
+    }
+
+    let child_id = egui::ViewportId::from_hash_of("modal_accesskit_guard_child");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    ctx.set_embed_viewports(false);
+    super::chrome::install_modal_accesskit_guard(&ctx);
+
+    egui::Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let input = CHILD_INPUT.with(|slot| slot.borrow_mut().take()).unwrap_or_else(|| egui::RawInput {
+            viewport_id: viewport.ids.this,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0))),
+            ..Default::default()
+        });
+        let mut callback = viewport.viewport_ui_cb;
+        let _ = ctx.run_ui(input, |ui| callback(ui));
+    });
+
+    let behind_clicks = Rc::new(Cell::new(0usize));
+    let inside_clicks = Rc::new(Cell::new(0usize));
+    let behind_node = Rc::new(Cell::new(None::<NodeId>));
+    let inside_node = Rc::new(Cell::new(None::<NodeId>));
+
+    let run_frame = |child_events: Vec<egui::Event>, modal_open: bool| {
+        let mut root_input = egui::RawInput {
+            viewport_id: egui::ViewportId::ROOT,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0))),
+            ..Default::default()
+        };
+        root_input.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo::default());
+        root_input.viewports.insert(child_id, egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), focused: Some(true), ..Default::default() });
+        let child_input = egui::RawInput {
+            viewport_id: child_id,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0))),
+            viewports: root_input.viewports.clone(),
+            events: child_events,
+            ..Default::default()
+        };
+        CHILD_INPUT.with(|slot| *slot.borrow_mut() = Some(child_input));
+        let _ = ctx.run_ui(root_input, |ui| {
+            let ctx = ui.ctx().clone();
+            ctx.show_viewport_immediate(child_id, egui::ViewportBuilder::default(), |ui, _| {
+                let behind = ui.button("Behind");
+                behind_node.set(Some(behind.id.accesskit_id()));
+                if behind.clicked() {
+                    behind_clicks.set(behind_clicks.get() + 1);
+                }
+                if modal_open {
+                    egui::Modal::new(egui::Id::unique("child_modal")).show(ui.ctx(), |ui| {
+                        let inside = ui.button("Inside");
+                        inside_node.set(Some(inside.id.accesskit_id()));
+                        if inside.clicked() {
+                            inside_clicks.set(inside_clicks.get() + 1);
+                        }
+                    });
+                }
+            });
+        });
+    };
+
+    // Two frames so the child modal layer and its blocked AccessKit node set settle.
+    run_frame(Vec::new(), true);
+    run_frame(Vec::new(), true);
+
+    let click_event = |node: NodeId| {
+        egui::Event::AccessKitActionRequest(ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: node, data: None })
+    };
+
+    let behind = behind_node.get().expect("behind node id");
+    let inside = inside_node.get().expect("inside node id");
+
+    run_frame(vec![click_event(behind)], true);
+    assert_eq!(behind_clicks.get(), 0, "AccessKit click behind modal in child viewport is blocked");
+
+    run_frame(vec![click_event(inside)], true);
+    assert_eq!(inside_clicks.get(), 1, "AccessKit click inside modal in child viewport still works");
+
+    run_frame(Vec::new(), false);
+    run_frame(Vec::new(), false);
+    run_frame(vec![click_event(behind)], false);
+    assert_eq!(behind_clicks.get(), 1, "AccessKit click works again after child modal closes");
+}
+
 /// Dismissing a dialog opened from a non-canvas command or control returns keyboard focus to the page (#7458).
 #[test]
 fn dismissing_a_dialog_from_non_canvas_control_returns_keyboard_focus_to_page() {

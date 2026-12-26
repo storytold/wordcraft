@@ -1,6 +1,6 @@
 //! Modal dialog chrome: modal nudge/shake animations and decorations (#3859, #4076, #7321).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft::ui::runtime::env::Env;
@@ -168,32 +168,21 @@ pub(crate) fn apply_modal_nudge(app: &mut WordApp, ui: &mut Ui) {
     }
 }
 
-struct AccessKitNodeMap {
-    /// Maps each AccessKit `NodeId` to its `egui::Id`.
-    by_node: HashMap<egui::accesskit::NodeId, Id>,
-    /// Maps each child `egui::Id` to its AccessKit parent `egui::Id` so member/part nodes
-    /// (which have no `WidgetRect` of their own, such as `Collection` items like ribbon tabs)
-    /// can be resolved to their owning widget's layer.
-    parents: HashMap<Id, Id>,
-}
-
-impl AccessKitNodeMap {
-    /// Resolves `id` to the layer of the nearest ancestor (starting at `id` itself) that
-    /// registered a `WidgetRect` in the last finished pass.
-    fn widget_layer_last_pass(&self, ctx: &Context, id: Id) -> Option<LayerId> {
-        let mut current = id;
-        let mut hops = 0;
-        loop {
-            if let Some(widget) = ctx.widget_rect_last_pass(current) {
-                return Some(widget.layer_id);
-            }
-            let &parent = self.parents.get(&current)?;
-            if parent == current || hops >= self.parents.len() {
-                return None;
-            }
-            current = parent;
-            hops += 1;
+/// Resolves `id` to the layer of the nearest ancestor (starting at `id` itself) that
+/// registered a `WidgetRect` in the current viewport's pass.
+fn widget_layer(ctx: &Context, parents: &HashMap<Id, Id>, id: Id) -> Option<LayerId> {
+    let mut current = id;
+    let mut hops = 0;
+    loop {
+        if let Some(response) = ctx.read_response(current) {
+            return Some(response.layer_id);
         }
+        let &parent = parents.get(&current)?;
+        if parent == current || hops >= parents.len() {
+            return None;
+        }
+        current = parent;
+        hops += 1;
     }
 }
 
@@ -209,7 +198,7 @@ impl egui::Plugin for ModalAccessKitGuard {
     }
 
     fn on_end_pass(&mut self, ui: &mut Ui) {
-        record_accesskit_nodes(ui.ctx());
+        record_blocked_accesskit_nodes(ui.ctx());
     }
 }
 
@@ -222,58 +211,65 @@ pub fn install_modal_accesskit_guard(ctx: &Context) {
     ctx.add_plugin(ModalAccessKitGuard);
 }
 
-fn accesskit_node_map_key(ctx: &Context) -> Id {
-    Id::NULL.with("accesskit_node_ids").with(ctx.viewport_id())
+fn blocked_accesskit_nodes_key(viewport_id: egui::ViewportId) -> Id {
+    Id::NULL.with("blocked_accesskit_nodes").with(viewport_id)
 }
 
-/// Records this pass's `AccessKit NodeId -> egui::Id` and parent mappings so the next pass can
-/// resolve incoming AccessKit action targets (including member/part sub-nodes) back to their
-/// owning widget's layer (#4269).
-fn record_accesskit_nodes(ctx: &Context) {
-    let Some(map) = ctx.with_accesskit_parents(|parents| {
-        let mut by_node = HashMap::with_capacity(parents.len());
-        let mut parent_map = HashMap::with_capacity(parents.len());
-        for (&child, &parent) in parents {
-            by_node.insert(child.accesskit_id(), child);
-            by_node.entry(parent.accesskit_id()).or_insert(parent);
-            parent_map.insert(child, parent);
-        }
-        AccessKitNodeMap { by_node, parents: parent_map }
-    }) else {
+/// Records the AccessKit `NodeId`s in the current viewport that sit behind its active modal layer
+/// so `input_hook` can drop actions aimed at them before `craft-ui` routes them (#4269).
+///
+/// Runs in `on_end_pass`, where `ctx.viewport_id()`, `Memory::top_modal_layer()`,
+/// `Memory::is_above_modal_layer()`, and widget layers all belong to the running window — unlike
+/// `Plugin::input_hook`, which egui calls before pushing a child viewport onto its stack.
+fn record_blocked_accesskit_nodes(ctx: &Context) {
+    let key = blocked_accesskit_nodes_key(ctx.viewport_id());
+    if ctx.memory(|m| m.top_modal_layer().is_none()) {
+        ctx.data_mut(|d| {
+            d.remove::<Arc<HashSet<egui::accesskit::NodeId>>>(key);
+        });
+        return;
+    }
+    let Some(parents) = ctx.with_accesskit_parents(|parents| parents.iter().map(|(&child, &parent)| (child, parent)).collect::<HashMap<Id, Id>>())
+    else {
+        ctx.data_mut(|d| {
+            d.remove::<Arc<HashSet<egui::accesskit::NodeId>>>(key);
+        });
         return;
     };
-    let key = accesskit_node_map_key(ctx);
+    let mut candidates = HashSet::with_capacity(parents.len());
+    for (&child, &parent) in &parents {
+        candidates.insert(child);
+        candidates.insert(parent);
+    }
+    let resolved: Vec<(Id, LayerId)> = candidates.into_iter().filter_map(|id| widget_layer(ctx, &parents, id).map(|layer| (id, layer))).collect();
+    let blocked: HashSet<egui::accesskit::NodeId> =
+        ctx.memory(|m| resolved.into_iter().filter_map(|(id, layer)| (!m.is_above_modal_layer(layer)).then_some(id.accesskit_id())).collect());
     ctx.data_mut(|d| {
-        d.insert_temp(key, Arc::new(map));
+        if blocked.is_empty() {
+            d.remove::<Arc<HashSet<egui::accesskit::NodeId>>>(key);
+        } else {
+            d.insert_temp(key, Arc::new(blocked));
+        }
     });
 }
 
 /// Drops AccessKit action requests aimed at widgets behind the active modal layer (#4269).
 ///
-/// Runs before `craft-ui`'s input hook and egui's widget handling, neither of which checks
-/// `Memory::is_above_modal_layer` for AccessKit actions. `Collection` member nodes (such as
-/// ribbon tabs) register no `WidgetRect` of their own, so resolve each target `NodeId` through
-/// the previous pass's node and parent maps to `Context::widget_rect_last_pass`, and drop
-/// requests whose owning widget sits behind `Memory::top_modal_layer`.
+/// Uses `input.viewport_id` rather than `ctx.viewport_id()` because egui calls
+/// `Plugin::input_hook` before pushing a child viewport onto its stack, so reading per-window
+/// state from `ctx` would consult the hidden root window instead of the document window.
 fn block_accesskit_behind_modal(ctx: &Context, input: &mut egui::RawInput) {
-    if ctx.memory(|m| m.top_modal_layer().is_none()) {
-        return;
-    }
     let has_action =
         input.events.iter().any(|e| matches!(e, egui::Event::AccessKitActionRequest(req) if req.target_tree == egui::accesskit::TreeId::ROOT));
     if !has_action {
         return;
     }
-    let key = accesskit_node_map_key(ctx);
-    let Some(nodes) = ctx.data(|d| d.get_temp::<Arc<AccessKitNodeMap>>(key)) else {
+    let key = blocked_accesskit_nodes_key(input.viewport_id);
+    let Some(blocked) = ctx.data(|d| d.get_temp::<Arc<HashSet<egui::accesskit::NodeId>>>(key)) else {
         return;
     };
     input.events.retain(|e| match e {
-        egui::Event::AccessKitActionRequest(req) if req.target_tree == egui::accesskit::TreeId::ROOT => !nodes
-            .by_node
-            .get(&req.target_node)
-            .and_then(|&id| nodes.widget_layer_last_pass(ctx, id))
-            .is_some_and(|layer_id| !ctx.memory(|m| m.is_above_modal_layer(layer_id))),
+        egui::Event::AccessKitActionRequest(req) if req.target_tree == egui::accesskit::TreeId::ROOT => !blocked.contains(&req.target_node),
         _ => true,
     });
 }
