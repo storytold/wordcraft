@@ -260,7 +260,7 @@ fn eocd64_decoy(recs: &[Rec], decoy: &[usize]) -> Vec<u8> {
 fn assert_clean(r: &Report) {
     crate::assert_header_withheld_pass_clean(r);
     assert!(r.findings.is_empty());
-    assert!(!r.checks_run.contains(&"PKG-DUP-ENTRY"));
+    assert!(r.checks_run.contains(&"PKG-DUP-ENTRY"));
 }
 fn rules(r: &Report) -> Vec<String> {
     r.findings.iter().map(|f| format!("{}@{}", f.rule, f.part.as_deref().unwrap_or("-"))).collect()
@@ -421,11 +421,9 @@ fn same_name_nested_decoy() {
 #[test]
 fn same_name_no_decoy_control() {
     let r = run("N-1 no-decoy control", &plain(&same_name_recs()));
-    assert_eq!(r.verdict, Verdict::Incomplete);
-    assert_eq!(count(&r, "PKG-DUP-ENTRY"), 0);
-    assert!(r.findings.is_empty());
-    assert!(r.header_withholdings.iter().any(|w| w.rule == "PKG-DUP-ENTRY"));
-    assert!(r.coverage_notes.iter().any(|n| n.contains("duplicate records for word/footnotes.xml")));
+    assert_eq!(r.verdict, Verdict::Fail);
+    assert_eq!(count(&r, "PKG-DUP-ENTRY"), 1);
+    assert_eq!(r.findings.len(), 1);
 }
 
 #[test]
@@ -738,11 +736,10 @@ fn capped_extent_retains_prefix_duplicate_policy() {
     let size = z.len() as u32 - start;
     write_eocd(&mut z, indices.len() as u16, size + 1, start);
     let r = run("extent entry cap prefix", &z);
-    assert_eq!(r.verdict, Verdict::Incomplete);
-    assert!(r.findings.is_empty());
-    assert!(!r.checks_run.contains(&"PKG-DUP-ENTRY"));
-    assert!(r.header_withholdings.iter().any(|w| w.rule == "PKG-DUP-ENTRY"));
-    assert!(r.coverage_notes.iter().any(|n| n.contains("duplicate records for word/footnotes.xml")));
+    assert_eq!(r.verdict, Verdict::Fail);
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!(count(&r, "PKG-DUP-ENTRY"), 1);
+    assert!(r.checks_run.contains(&"PKG-DUP-ENTRY"));
     assert!(r.coverage_notes.iter().any(|n| n.contains("20001 records, more than the 20000 examined")));
 }
 

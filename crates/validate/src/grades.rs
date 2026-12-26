@@ -201,6 +201,11 @@ pub(crate) const XML_DOCTYPE_ID: &str = "XML-DOCTYPE";
 
 /// `PKG-NOT-ZIP`: the input is not a readable zip archive.
 pub(crate) const PKG_NOT_ZIP: RuleSpec = RuleSpec { id: "PKG-NOT-ZIP", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
+/// `PKG-DUP-ENTRY`: the same entry name appears twice. Observed: Word web shows the view-only
+/// corruption banner.
+pub(crate) const PKG_DUP_ENTRY: RuleSpec = RuleSpec { id: "PKG-DUP-ENTRY", severity: Severity::Error, evidence: Evidence::ByConstruction };
+/// `PKG-CASE-COLLISION`: two part names differ only by ASCII case. Observed: view-only banner.
+pub(crate) const PKG_CASE_COLLISION: RuleSpec = RuleSpec { id: "PKG-CASE-COLLISION", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `PKG-ZIP-VERSION-NEEDED`: exact-byte Sol B closed-table rule for `#8233`. Only a row that
 /// passes offline Step 0 certification emits this finding; every other input is withheld.
 pub(crate) const PKG_ZIP_VERSION_NEEDED: RuleSpec =
@@ -410,10 +415,12 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 58 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 60 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
+    &PKG_DUP_ENTRY,
+    &PKG_CASE_COLLISION,
     &PKG_ZIP_VERSION_NEEDED,
     &PKG_NO_CONTENT_TYPES,
     &PKG_NO_MAIN,

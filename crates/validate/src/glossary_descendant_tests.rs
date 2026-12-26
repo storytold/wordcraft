@@ -72,7 +72,7 @@ fn assert_pass(d: &Doc) {
     assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
     assert!(report.findings.is_empty(), "{report:?}");
     assert!(report.coverage_notes.iter().all(|n| crate::is_header_withholding_note(n)), "{report:?}");
-    assert_eq!(report.header_withholdings.len(), 3, "{report:?}");
+    assert_eq!(report.header_withholdings.len(), 1, "{report:?}");
 }
 
 #[test]

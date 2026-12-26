@@ -139,7 +139,9 @@ impl Default for Limits {
 /// The overall outcome of a validation run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Verdict {
-    /// No Corrupt or Error finding, and every required input was examined.
+    /// No Corrupt or Error finding, and no executed check hit a coverage gap. Any withheld rule
+    /// (such as an uncertified or out-of-scope `PKG-ZIP-VERSION-NEEDED` rule) is disclosed
+    /// separately in [`Report::header_withholdings`] and [`Report::coverage_notes`].
     Pass,
     /// At least one Corrupt or Error finding.
     Fail,
@@ -194,16 +196,16 @@ pub(crate) use grades::{
     DML_COORDINATE_OBSERVED_CONTEXT, DML_COORDINATE_UNMEASURED, DOCTYPE_CELLS, DoctypeCell, DoctypeDisposition, DoctypeFormKey, DoctypeRole,
     FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT, ID_BOOKMARK_DUP, ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP,
     MATH_PLACEMENT, MATH_PLACEMENT_PROHIBITED_PARENT, MATH_PLACEMENT_STRAY_WARN, MEDIA_MAGIC, MEDIA_MAGIC_WARN, MOVE_RANGE_COUNT, NOTE_DUP,
-    NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_NO_CONTENT_TYPES, PKG_NO_MAIN, PKG_NOT_ZIP,
-    PKG_ZIP_VERSION_NEEDED, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID, REL_REF_MISSING,
-    REL_TYPED, RuleSpec, STRUCT_DELTEXT, STRUCT_END_P, STRUCT_MOVE_UNPAIRED, STRUCT_TC_NO_P, STYLE_COUNT, STYLE_DUP_ID, STYLE_DUP_NAME,
-    STYLE_ID_LENGTH, STYLE_RESERVED_ID, STYLE_RESERVED_NAME, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED, XML_MALFORMED_REACHABLE,
-    XML_MALFORMED_UNUSED, XML_UNDECLARED_PREFIX,
+    NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_CASE_COLLISION, PKG_DUP_ENTRY, PKG_NO_CONTENT_TYPES,
+    PKG_NO_MAIN, PKG_NOT_ZIP, PKG_ZIP_VERSION_NEEDED, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID,
+    REL_REF_MISSING, REL_TYPED, RuleSpec, STRUCT_DELTEXT, STRUCT_END_P, STRUCT_MOVE_UNPAIRED, STRUCT_TC_NO_P, STYLE_COUNT, STYLE_DUP_ID,
+    STYLE_DUP_NAME, STYLE_ID_LENGTH, STYLE_RESERVED_ID, STYLE_RESERVED_NAME, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED,
+    XML_MALFORMED_REACHABLE, XML_MALFORMED_UNUSED, XML_UNDECLARED_PREFIX,
 };
 pub use grades::{Findings, Report};
 pub use sol_b::{
-    HeaderWithholding, INPUT_EXCEEDS_LIMIT_REASON, OUTSIDE_MEASURED_SCOPE_REASON, OUTSIDE_VERSION_ONLY_SCOPE_REASON, RowId, RowStatus, SOL_B_TABLE,
-    SolBRow, VersionOutcome, format_header_withholding, is_header_withholding_note, sol_b_table,
+    HeaderWithholding, INPUT_EXCEEDS_LIMIT_REASON, OUTSIDE_MEASURED_SCOPE_REASON, RowId, RowStatus, SOL_B_TABLE, SolBRow, VersionOutcome,
+    format_header_withholding, is_header_withholding_note, sol_b_table,
 };
 
 /// Validate a document held in memory. Never fails: every problem becomes a finding.
@@ -9910,20 +9912,18 @@ mod budget_tests {
         assert_ne!(capped.verdict, Verdict::Pass, "a truncated duplicate scan must not pass silently: {:?}", capped.findings);
         assert_eq!(capped.verdict, Verdict::Incomplete, "findings: {:?}", capped.findings);
         assert!(
-            capped.coverage_notes.iter().any(|n| n.contains("duplicate-entry tracking")),
-            "the coverage note must name duplicate-entry tracking as the incomplete check: {:?}",
+            capped.coverage_notes.iter().any(|n| n.contains("duplicate entry checking")),
+            "the coverage note must name duplicate checking as the incomplete check: {:?}",
             capped.coverage_notes
         );
 
-        // Under Sol B, PKG-DUP-ENTRY is withheld, while D5 duplicate-record tracking still records the collapsed `_rels/.rels`.
+        // Regression control: under a generous budget the duplicate is reported exactly as before.
         let full = validate_bytes_limited(&zip, Limits::default());
-        assert_eq!(full.verdict, Verdict::Incomplete, "{full:?}");
-        assert!(!full.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{full:?}");
-        assert!(full.header_withholdings.iter().any(|w| w.rule == "PKG-DUP-ENTRY"), "{full:?}");
+        assert_eq!(full.verdict, Verdict::Fail, "{full:?}");
         assert!(
-            full.coverage_notes.iter().any(|n| n.contains("duplicate records for _rels/.rels")),
-            "D5 duplicate-record bookkeeping must still run under a generous budget: {:?}",
-            full.coverage_notes
+            full.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"),
+            "the duplicate must still be reported under a generous budget: {:?}",
+            full.findings
         );
     }
 
@@ -9998,7 +9998,7 @@ mod budget_tests {
         );
         let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 7, ..Limits::default() });
         assert!(
-            capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate-entry tracking stopped early")),
+            capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
             "expected central-directory truncation note: {:?}",
             capped_dir.coverage_notes
         );
@@ -10029,7 +10029,7 @@ mod budget_tests {
         );
         let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 6, ..Limits::default() });
         assert!(
-            capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate-entry tracking stopped early")),
+            capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
             "expected central-directory truncation note: {:?}",
             capped_hidden.coverage_notes
         );
@@ -10067,7 +10067,7 @@ mod budget_tests {
             assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
             assert!(!report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "swap={swap}: {report:?}");
             assert!(
-                report.coverage_notes.iter().any(|n| n.contains("duplicate-entry tracking stopped early")),
+                report.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
                 "swap={swap}: {:?}",
                 report.coverage_notes
             );
@@ -13071,7 +13071,7 @@ mod round8_fallback_contributor_tests {
             assert_ne!(spec.id(), grades::XML_DOCTYPE_ID, "XML-DOCTYPE must not have a RuleSpec in RULES");
             assert!(rule_ids.insert(spec.id()), "duplicate rule id in RULES: {}", spec.id());
         }
-        assert_eq!(rule_ids.len(), 58);
+        assert_eq!(rule_ids.len(), 60);
         assert!(rule_ids.insert(grades::XML_DOCTYPE_ID));
         let mut site_keys = HashSet::new();
         for &(variant, grade) in grades::SITE_GRADES {
@@ -13291,43 +13291,35 @@ mod sol_b_tests {
     }
 
     #[test]
-    fn certified_row_hits_yield_only_their_single_version_result_and_withhold_other_headers() {
+    fn certified_row_hits_yield_only_their_single_version_result_and_clear_version_withholding() {
         let table = synthetic_certified_table();
         let limits = Limits::default();
 
-        // R4 (V1): certified Refused -> PKG-ZIP-VERSION-NEEDED Error + Verdict::Fail, other headers still withheld.
+        // R4 (V1): certified Refused -> PKG-ZIP-VERSION-NEEDED Error + Verdict::Fail, no header withholding.
         let r4 = validate_bytes_inner(&v1_bytes(), limits, &table);
         assert_eq!(r4.verdict, Verdict::Fail, "{r4:?}");
         assert!(r4.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"), "{r4:?}");
+        assert!(r4.checks_run.contains(&"PKG-DUP-ENTRY"), "{r4:?}");
+        assert!(r4.checks_run.contains(&"PKG-CASE-COLLISION"), "{r4:?}");
         assert_eq!(r4.findings.len(), 1, "{r4:?}");
         assert_eq!((r4.findings[0].rule, r4.findings[0].severity, r4.findings[0].part.as_deref()), ("PKG-ZIP-VERSION-NEEDED", Severity::Error, None));
         assert!(r4.findings[0].message.contains("Sol B row R4"), "{r4:?}");
-        assert_eq!(r4.header_withholdings.len(), 2, "only non-version header rules withhold on certified hit: {r4:?}");
-        assert_eq!(r4.header_withholdings[0].rule, "PKG-DUP-ENTRY");
-        assert_eq!(r4.header_withholdings[1].rule, "PKG-CASE-COLLISION");
-        for w in &r4.header_withholdings {
-            assert_eq!(w.row, Some("R4"));
-            assert_eq!(w.reason, OUTSIDE_VERSION_ONLY_SCOPE_REASON);
-        }
+        assert!(r4.header_withholdings.is_empty(), "certified version hit should leave no header withholdings: {r4:?}");
 
         // R5 (V4) and R6 (V5): certified Clean -> zero version findings, version rule in checks_run,
-        // non-version header rules still withheld rule-scoped -> Verdict::Pass on remaining structural checks.
+        // no header withholdings, Verdict::Pass.
         for (row_label, bytes) in [("R5", v4_bytes()), ("R6", v5_bytes())] {
             let report = validate_bytes_inner(&bytes, limits, &table);
             assert_eq!(report.verdict, Verdict::Pass, "{row_label}: {report:?}");
             assert!(report.findings.is_empty(), "{row_label}: {report:?}");
             assert!(report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"), "{row_label}: {report:?}");
-            assert_eq!(report.header_withholdings.len(), 2, "{row_label}: {report:?}");
-            assert_eq!(report.header_withholdings[0].rule, "PKG-DUP-ENTRY");
-            assert_eq!(report.header_withholdings[1].rule, "PKG-CASE-COLLISION");
-            for w in &report.header_withholdings {
-                assert_eq!(w.row, Some(row_label));
-                assert_eq!(w.reason, OUTSIDE_VERSION_ONLY_SCOPE_REASON);
-            }
+            assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"), "{row_label}: {report:?}");
+            assert!(report.checks_run.contains(&"PKG-CASE-COLLISION"), "{row_label}: {report:?}");
+            assert!(report.header_withholdings.is_empty(), "{row_label}: {report:?}");
         }
 
         // Near-miss (valid ZIP with 1-byte comment appended to V1) misses even the certified table ->
-        // withheld as outside scope, zero findings, no PKG-ZIP-VERSION-NEEDED credit, remaining checks Pass.
+        // PKG-ZIP-VERSION-NEEDED withheld as outside scope, zero findings, no version credit, remaining checks Pass.
         let mut near_miss = v1_bytes();
         let eocd = near_miss.len() - 22;
         near_miss[eocd + 20..eocd + 22].copy_from_slice(&1u16.to_le_bytes());
@@ -13336,8 +13328,12 @@ mod sol_b_tests {
         assert_eq!(miss.verdict, Verdict::Pass, "{miss:?}");
         assert!(miss.findings.is_empty(), "{miss:?}");
         assert!(!miss.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"), "{miss:?}");
-        assert_eq!(miss.header_withholdings.len(), 3, "{miss:?}");
-        assert!(miss.header_withholdings.iter().all(|w| w.row.is_none() && w.reason == OUTSIDE_MEASURED_SCOPE_REASON));
+        assert!(miss.checks_run.contains(&"PKG-DUP-ENTRY"), "{miss:?}");
+        assert!(miss.checks_run.contains(&"PKG-CASE-COLLISION"), "{miss:?}");
+        assert_eq!(miss.header_withholdings.len(), 1, "{miss:?}");
+        assert_eq!(miss.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED");
+        assert_eq!(miss.header_withholdings[0].row, None);
+        assert_eq!(miss.header_withholdings[0].reason, OUTSIDE_MEASURED_SCOPE_REASON);
     }
 
     #[test]
@@ -13351,35 +13347,42 @@ mod sol_b_tests {
             assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
             assert!(report.checks_run.is_empty(), "{label}: {report:?}");
             assert!(report.findings.is_empty(), "{label}: {report:?}");
-            assert_eq!(report.header_withholdings.len(), 3, "{label}: {report:?}");
+            assert_eq!(report.header_withholdings.len(), 1, "{label}: {report:?}");
+            assert_eq!(report.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED", "{label}: {report:?}");
             assert_eq!(report.header_withholdings[0].row, expected_row, "{label}: {report:?}");
         }
 
         // Once at least one check actually executes with no real gap or error, rule-scoped
-        // withholdings allow Pass; a real Error still wins as Fail even with zero executed checks.
+        // withholding allows Pass; a real Error still wins as Fail even with zero executed checks.
         let mut with_check = Acc::with_limits(Limits::default());
         sol_b::evaluate_header_rules(&v4_bytes(), &SOL_B_TABLE, &mut with_check);
         with_check.ran("PKG-NOT-ZIP");
         let passed = with_check.finish();
         assert_eq!(passed.verdict, Verdict::Pass, "{passed:?}");
-        assert_eq!(passed.header_withholdings.len(), 3, "{passed:?}");
+        assert_eq!(passed.header_withholdings.len(), 1, "{passed:?}");
 
         let mut with_error = Acc::with_limits(Limits::default());
         sol_b::evaluate_header_rules(&v4_bytes(), &SOL_B_TABLE, &mut with_error);
         with_error.add(&PKG_NOT_ZIP, None, "synthetic corrupt error".into());
         let failed = with_error.finish();
         assert_eq!(failed.verdict, Verdict::Fail, "{failed:?}");
-        assert_eq!(failed.header_withholdings.len(), 3, "{failed:?}");
+        assert_eq!(failed.header_withholdings.len(), 1, "{failed:?}");
     }
 
     #[test]
     fn real_error_plus_coverage_gap_and_note_cap_stays_fail() {
         // Verdict precedence: Fail > Incomplete (real gaps / note cap / withheld-only) > Pass.
         let table = synthetic_certified_table();
-        let report = validate_bytes_inner(&v1_bytes(), Limits { notes: 1, ..Limits::default() }, &table);
+        let report = validate_bytes_inner(&v1_bytes(), Limits { notes: 0, ..Limits::default() }, &table);
         assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
         assert!(report.findings.iter().any(|f| f.rule == "PKG-ZIP-VERSION-NEEDED" && f.severity == Severity::Error), "{report:?}");
-        assert_eq!(report.header_withholdings.len(), 2, "{report:?}");
+        assert!(report.header_withholdings.is_empty(), "{report:?}");
+
+        let unmeasured_fail = validate_bytes_limited(b"not a zip", Limits { notes: 0, ..Limits::default() });
+        assert_eq!(unmeasured_fail.verdict, Verdict::Fail, "{unmeasured_fail:?}");
+        assert!(unmeasured_fail.findings.iter().any(|f| f.rule == "PKG-NOT-ZIP"), "{unmeasured_fail:?}");
+        assert_eq!(unmeasured_fail.header_withholdings.len(), 1, "{unmeasured_fail:?}");
+        assert_eq!(unmeasured_fail.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED");
     }
 
     #[test]
@@ -13404,14 +13407,12 @@ mod sol_b_tests {
 
     #[test]
     fn full_coverage_note_buffer_still_preserves_named_header_withholdings_and_incomplete() {
-        for note_cap in [0usize, 1, 2] {
+        for note_cap in [0usize, 1] {
             let report = validate_bytes_limited(&v1_bytes(), Limits { notes: note_cap, ..Limits::default() });
             assert_eq!(report.verdict, Verdict::Incomplete, "notes={note_cap}: {report:?}");
-            assert_eq!(report.header_withholdings.len(), 3, "notes={note_cap}: {report:?}");
+            assert_eq!(report.header_withholdings.len(), 1, "notes={note_cap}: {report:?}");
             assert_eq!(report.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED");
             assert_eq!(report.header_withholdings[0].row, Some("R4"));
-            assert_eq!(report.header_withholdings[1].rule, "PKG-DUP-ENTRY");
-            assert_eq!(report.header_withholdings[2].rule, "PKG-CASE-COLLISION");
         }
     }
 
@@ -13431,6 +13432,11 @@ mod sol_b_tests {
         let non_header: Vec<&str> = report.coverage_notes.iter().map(String::as_str).filter(|n| !is_header_withholding_note(n)).collect();
         assert_eq!(non_header, ["the main part word/document.xml has no relationships part; typed targets were not checked"], "{report:?}");
         assert!(!report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"));
-        assert!(report.header_withholdings.iter().all(|w| w.row.is_none() && w.reason == OUTSIDE_MEASURED_SCOPE_REASON));
+        assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"));
+        assert!(report.checks_run.contains(&"PKG-CASE-COLLISION"));
+        assert_eq!(report.header_withholdings.len(), 1, "{report:?}");
+        assert_eq!(report.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED");
+        assert_eq!(report.header_withholdings[0].row, None);
+        assert_eq!(report.header_withholdings[0].reason, OUTSIDE_MEASURED_SCOPE_REASON);
     }
 }

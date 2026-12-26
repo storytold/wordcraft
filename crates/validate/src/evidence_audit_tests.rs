@@ -3405,6 +3405,12 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         variant: "default",
         basis: Basis::Construction { kind: ConstructionKind::UnreadableContainer, why: "input bytes cannot be opened as a ZIP container" },
     },
+    ProvenanceEntry { rule: "PKG-DUP-ENTRY", variant: "default", basis: pending_attestation(&["02-dup-entry"], Isolation::OneFactor, None) },
+    ProvenanceEntry {
+        rule: "PKG-CASE-COLLISION",
+        variant: "default",
+        basis: pending_attestation(&["03-case-collision"], Isolation::OneFactor, None),
+    },
     ProvenanceEntry { rule: "PKG-ZIP-VERSION-NEEDED", variant: "default", basis: pending_attestation(&[], Isolation::OneFactor, None) },
     ProvenanceEntry {
         rule: "PKG-NO-CONTENT-TYPES",

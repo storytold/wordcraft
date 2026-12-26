@@ -939,8 +939,8 @@ fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
     Ok(())
 }
 
-/// `validate`: 0 for PASS, 1 for any other verdict or a file that can't be read (RFC-0018 rule 1.2 has no other code;
-/// the verdict is in the report).
+/// Map a validation verdict to its RFC-0018 rule 1.2 exit code: 0 for PASS, 1 for FAIL or
+/// INCOMPLETE (read/write errors are handled by [`validate`]).
 fn validate_exit_code(verdict: wordcraft_validate::Verdict) -> u8 {
     match verdict {
         wordcraft_validate::Verdict::Pass => 0,

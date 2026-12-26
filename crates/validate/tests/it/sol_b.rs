@@ -5,8 +5,8 @@ use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
 use wordcraft_validate::{
-    INPUT_EXCEEDS_LIMIT_REASON, OUTSIDE_MEASURED_SCOPE_REASON, OUTSIDE_VERSION_ONLY_SCOPE_REASON, RowId, RowStatus, Verdict,
-    format_header_withholding, sol_b_table, validate_bytes, validate_path,
+    INPUT_EXCEEDS_LIMIT_REASON, OUTSIDE_MEASURED_SCOPE_REASON, RowId, RowStatus, Severity, Verdict, format_header_withholding, sol_b_table,
+    validate_bytes, validate_path,
 };
 
 use crate::common::Doc;
@@ -17,9 +17,10 @@ const PLAIN: u16 = 20;
 const RAW_0314: u16 = 0x0314;
 const UNIFORM_45: u16 = 0x002D;
 
-/// Exact compressed payloads of the five synthetic minimal XML parts from the WordCraft
-/// `measurements/8233-zip-version-needed/generate_fixtures.py` anchor package (all five fixtures
-/// `V1`–`V5` share these exact compressed bytes and differ only in their `version_needed` fields).
+/// Exact compressed payloads of the five synthetic minimal XML parts from the external
+/// `word-oracles` measurements archive (`measurements/8233-zip-version-needed/generate_fixtures.py`,
+/// not in this repository); all five fixtures `V1`–`V5` share these exact compressed bytes and
+/// differ only in their `version_needed` fields.
 const ANCHOR_PARTS: &[(&str, u32, u32, &[u8])] = &[
     (
         "[Content_Types].xml",
@@ -228,22 +229,19 @@ fn production_withheld_rows_r4_r5_r6_withhold_rule_scoped_without_grading_or_ver
         assert_eq!(bytes.len(), 1667);
         let report = validate_bytes(&bytes);
         // Rule-scoped withholding: remaining structural checks complete -> Verdict::Pass,
-        // while all three header rules stay withheld with zero findings and zero checks_run credit.
+        // while PKG-ZIP-VERSION-NEEDED stays withheld with zero findings and zero checks_run credit
+        // and the restored PKG-DUP-ENTRY / PKG-CASE-COLLISION rules run normally.
         assert_eq!(report.verdict, Verdict::Pass, "{row_label}: {report:?}");
         assert!(report.findings.is_empty(), "{row_label}: withheld row must emit no version finding: {report:?}");
         assert_eq!(crate::non_header_notes(&report), [ANCHOR_NO_RELS_NOTE], "{row_label}: unexpected non-header notes: {report:?}");
         assert!(!report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"), "{row_label}: {report:?}");
-        assert!(!report.checks_run.contains(&"PKG-DUP-ENTRY"), "{row_label}: {report:?}");
-        assert!(!report.checks_run.contains(&"PKG-CASE-COLLISION"), "{row_label}: {report:?}");
+        assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"), "{row_label}: {report:?}");
+        assert!(report.checks_run.contains(&"PKG-CASE-COLLISION"), "{row_label}: {report:?}");
         let rules: Vec<&str> = report.header_withholdings.iter().map(|w| w.rule).collect();
-        assert_eq!(rules, ["PKG-ZIP-VERSION-NEEDED", "PKG-DUP-ENTRY", "PKG-CASE-COLLISION"], "{row_label}: {report:?}");
+        assert_eq!(rules, ["PKG-ZIP-VERSION-NEEDED"], "{row_label}: {report:?}");
         let ver = &report.header_withholdings[0];
         assert_eq!(ver.row, Some(row_label));
         assert!(ver.reason.contains("Step 0 offline certification incomplete"), "{row_label}: {}", ver.reason);
-        for other in &report.header_withholdings[1..] {
-            assert_eq!(other.row, Some(row_label));
-            assert_eq!(other.reason, OUTSIDE_VERSION_ONLY_SCOPE_REASON);
-        }
         for w in &report.header_withholdings {
             let formatted = format_header_withholding(w);
             assert!(report.coverage_notes.contains(&formatted), "{row_label}: missing note {formatted:?}");
@@ -252,7 +250,7 @@ fn production_withheld_rows_r4_r5_r6_withhold_rule_scoped_without_grading_or_ver
         let json = serde_json::to_value(&report).unwrap_or_default();
         assert_eq!(json["verdict"], "Pass");
         assert_eq!(json["header_withholdings"][0]["row"], row_label);
-        assert_eq!(json["header_withholdings"].as_array().map(Vec::len), Some(3));
+        assert_eq!(json["header_withholdings"].as_array().map(Vec::len), Some(1));
     }
 }
 
@@ -291,7 +289,7 @@ fn near_miss_one_byte_mutations_of_r4_r5_r6_miss_closed_table_and_withhold() {
             assert!(!report.findings.iter().any(|f| f.rule == "PKG-ZIP-VERSION-NEEDED"), "{name}/{kind}: {report:?}");
             assert!(!report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"), "{name}/{kind}: {report:?}");
             let rules: Vec<&str> = report.header_withholdings.iter().map(|w| w.rule).collect();
-            assert_eq!(rules, ["PKG-ZIP-VERSION-NEEDED", "PKG-DUP-ENTRY", "PKG-CASE-COLLISION"], "{name}/{kind}: {report:?}");
+            assert_eq!(rules, ["PKG-ZIP-VERSION-NEEDED"], "{name}/{kind}: {report:?}");
             for w in &report.header_withholdings {
                 assert_eq!(w.row, None, "{name}/{kind} must not match any table row: {w:?}");
                 assert_eq!(w.reason, OUTSIDE_MEASURED_SCOPE_REASON);
@@ -331,8 +329,8 @@ fn ordinary_unmeasured_controls_pass_with_rule_scoped_header_withholdings() {
 }
 
 #[test]
-fn isolated_duplicate_entry_loss_is_incomplete_in_both_orders() {
-    // 1. Doc::minimal() with duplicate word/dupA.xml in both payload orders.
+fn isolated_duplicate_entry_fails_with_pkg_dup_entry_in_both_orders() {
+    // 1. Doc::minimal() whose sole defect is duplicate word/dupA.xml in both payload orders.
     let make_minimal_dup = |bodies: [&[u8]; 2]| {
         let mut d = Doc::minimal();
         d.set("word/dupA.xml", bodies[0].to_vec());
@@ -342,8 +340,15 @@ fn isolated_duplicate_entry_loss_is_incomplete_in_both_orders() {
     let min_fwd = validate_bytes(&make_minimal_dup([b"<a/>", b"<b/>"]));
     let min_rev = validate_bytes(&make_minimal_dup([b"<b/>", b"<a/>"]));
     for (order, report) in [("min-fwd", &min_fwd), ("min-rev", &min_rev)] {
-        crate::assert_header_withheld_incomplete(report);
-        assert!(report.findings.is_empty(), "{order}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Fail, "{order}: {report:?}");
+        crate::assert_unmeasured_header_withholdings(report);
+        assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"), "{order}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "{order}: {report:?}");
+        assert_eq!(
+            (report.findings[0].rule, report.findings[0].severity, report.findings[0].part.as_deref(), report.findings[0].message.as_str()),
+            ("PKG-DUP-ENTRY", Severity::Error, None, "the entry word/dupA.xml appears more than once in the archive"),
+            "{order}: {report:?}"
+        );
         assert_eq!(
             crate::non_header_notes(report),
             ["duplicate records for word/dupA.xml: the other record's content was not examined; dependent absence checks were skipped"],
@@ -352,7 +357,7 @@ fn isolated_duplicate_entry_loss_is_incomplete_in_both_orders() {
     }
     assert_eq!(min_fwd, min_rev);
 
-    // 2. V4 with two identical XML entries (word/extra.xml) in both payload orders.
+    // 2. V4 with two identical XML entries (word/ext1.xml) in both payload orders.
     let v4 = v4_r5_bytes();
     let v4_fwd_zip = crate::common::replace_all(
         &zip_with_extra_entries(&v4, &[("word/ext1.xml", b"<a/>"), ("word/ext2.xml", b"<b/>")]),
@@ -367,8 +372,15 @@ fn isolated_duplicate_entry_loss_is_incomplete_in_both_orders() {
     let v4_fwd = validate_bytes(&v4_fwd_zip);
     let v4_rev = validate_bytes(&v4_rev_zip);
     for (order, report) in [("v4-fwd", &v4_fwd), ("v4-rev", &v4_rev)] {
-        crate::assert_header_withheld_incomplete(report);
-        assert!(report.findings.is_empty(), "{order}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Fail, "{order}: {report:?}");
+        crate::assert_unmeasured_header_withholdings(report);
+        assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"), "{order}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "{order}: {report:?}");
+        assert_eq!(
+            (report.findings[0].rule, report.findings[0].severity, report.findings[0].part.as_deref(), report.findings[0].message.as_str()),
+            ("PKG-DUP-ENTRY", Severity::Error, None, "the entry word/ext1.xml appears more than once in the archive"),
+            "{order}: {report:?}"
+        );
         assert_eq!(
             crate::non_header_notes(report),
             [
@@ -382,7 +394,7 @@ fn isolated_duplicate_entry_loss_is_incomplete_in_both_orders() {
 }
 
 #[test]
-fn isolated_case_variant_identity_loss_is_incomplete_in_both_orders() {
+fn isolated_case_variant_fails_with_pkg_case_collision_in_both_orders() {
     // 1. Doc::minimal() with ASCII case-variant XML entries in both orders.
     let make_minimal_case = |entries: [(&str, &[u8]); 2]| {
         let mut d = Doc::minimal();
@@ -393,13 +405,16 @@ fn isolated_case_variant_identity_loss_is_incomplete_in_both_orders() {
     let min_fwd = validate_bytes(&make_minimal_case([("word/Case.xml", b"<a/>"), ("word/case.xml", b"<b/>")]));
     let min_rev = validate_bytes(&make_minimal_case([("word/case.xml", b"<b/>"), ("word/Case.xml", b"<a/>")]));
     for (order, report) in [("min-fwd", &min_fwd), ("min-rev", &min_rev)] {
-        crate::assert_header_withheld_incomplete(report);
-        assert!(report.findings.is_empty(), "{order}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Fail, "{order}: {report:?}");
+        crate::assert_unmeasured_header_withholdings(report);
+        assert!(report.checks_run.contains(&"PKG-CASE-COLLISION"), "{order}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "{order}: {report:?}");
         assert_eq!(
-            crate::non_header_notes(report),
-            ["multiple archive entries match word/case.xml case-insensitively; case-insensitive part identity is unresolved"],
+            (report.findings[0].rule, report.findings[0].severity, report.findings[0].part.as_deref(), report.findings[0].message.as_str()),
+            ("PKG-CASE-COLLISION", Severity::Error, None, "part names differ only by ASCII case: word/Case.xml, word/case.xml"),
             "{order}: {report:?}"
         );
+        assert!(crate::non_header_notes(report).is_empty(), "{order}: {report:?}");
     }
     assert_eq!(min_fwd, min_rev);
 
@@ -408,44 +423,49 @@ fn isolated_case_variant_identity_loss_is_incomplete_in_both_orders() {
     let v4_fwd = validate_bytes(&zip_with_extra_entries(&v4, &[("word/Extra.xml", b"<a/>"), ("word/extra.xml", b"<b/>")]));
     let v4_rev = validate_bytes(&zip_with_extra_entries(&v4, &[("word/extra.xml", b"<b/>"), ("word/Extra.xml", b"<a/>")]));
     for (order, report) in [("v4-fwd", &v4_fwd), ("v4-rev", &v4_rev)] {
-        crate::assert_header_withheld_incomplete(report);
-        assert!(report.findings.is_empty(), "{order}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Fail, "{order}: {report:?}");
+        crate::assert_unmeasured_header_withholdings(report);
+        assert!(report.checks_run.contains(&"PKG-CASE-COLLISION"), "{order}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "{order}: {report:?}");
         assert_eq!(
-            crate::non_header_notes(report),
-            ["multiple archive entries match word/extra.xml case-insensitively; case-insensitive part identity is unresolved", ANCHOR_NO_RELS_NOTE,],
+            (report.findings[0].rule, report.findings[0].severity, report.findings[0].part.as_deref(), report.findings[0].message.as_str()),
+            ("PKG-CASE-COLLISION", Severity::Error, None, "part names differ only by ASCII case: word/Extra.xml, word/extra.xml"),
             "{order}: {report:?}"
         );
+        assert_eq!(crate::non_header_notes(report), [ANCHOR_NO_RELS_NOTE], "{order}: {report:?}");
     }
     assert_eq!(v4_fwd, v4_rev);
 }
 
 #[test]
-fn calibration_header_fixtures_fail_on_remaining_errors_and_preserve_reader_notes() {
+fn calibration_header_fixtures_match_base_findings_plus_version_withholding() {
     let cal_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/calibration");
 
-    // 02-dup-entry: loses unmeasured PKG-DUP-ENTRY, keeps 2 NOTE-PR-LISTING Errors -> Fail,
-    // preserves the existing skipped-body note with no extra identity note.
+    // 02-dup-entry: matches base verdict, findings (PKG-DUP-ENTRY + 2 NOTE-PR-LISTING),
+    // checks_run, and skipped-body note, plus the single PKG-ZIP-VERSION-NEEDED withholding.
     let r02 = validate_bytes(&std::fs::read(cal_dir.join("02-dup-entry.docx")).expect("02-dup-entry.docx"));
     assert_eq!(r02.verdict, Verdict::Fail, "{r02:?}");
     crate::assert_unmeasured_header_withholdings(&r02);
-    assert_eq!(r02.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), ["NOTE-PR-LISTING", "NOTE-PR-LISTING"]);
+    assert!(r02.checks_run.contains(&"PKG-DUP-ENTRY"), "{r02:?}");
+    assert!(r02.checks_run.contains(&"PKG-CASE-COLLISION"), "{r02:?}");
+    assert_eq!(r02.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), ["PKG-DUP-ENTRY", "NOTE-PR-LISTING", "NOTE-PR-LISTING"]);
+    assert_eq!(r02.findings[0].message, "the entry word/document.xml appears more than once in the archive");
     assert_eq!(
         crate::non_header_notes(&r02),
         ["duplicate records for word/document.xml: the other record's content was not examined; dependent absence checks were skipped"],
         "{r02:?}"
     );
 
-    // 03-case-collision: loses unmeasured PKG-CASE-COLLISION, keeps 2 NOTE-PR-LISTING Errors -> Fail,
-    // adds the single package-identity coverage note for word/document.xml.
+    // 03-case-collision: matches base verdict, findings (PKG-CASE-COLLISION naming both spellings
+    // + 2 NOTE-PR-LISTING), checks_run, and zero non-header notes, plus PKG-ZIP-VERSION-NEEDED withholding.
     let r03 = validate_bytes(&std::fs::read(cal_dir.join("03-case-collision.docx")).expect("03-case-collision.docx"));
     assert_eq!(r03.verdict, Verdict::Fail, "{r03:?}");
     crate::assert_unmeasured_header_withholdings(&r03);
-    assert_eq!(r03.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), ["NOTE-PR-LISTING", "NOTE-PR-LISTING"]);
-    assert_eq!(
-        crate::non_header_notes(&r03),
-        ["multiple archive entries match word/document.xml case-insensitively; case-insensitive part identity is unresolved"],
-        "{r03:?}"
-    );
+    assert!(r03.checks_run.contains(&"PKG-DUP-ENTRY"), "{r03:?}");
+    assert!(r03.checks_run.contains(&"PKG-CASE-COLLISION"), "{r03:?}");
+    assert_eq!(r03.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), ["PKG-CASE-COLLISION", "NOTE-PR-LISTING", "NOTE-PR-LISTING"]);
+    assert_eq!(r03.findings[0].message, "part names differ only by ASCII case: word/Document.xml, word/document.xml");
+    assert!(crate::non_header_notes(&r03).is_empty(), "{r03:?}");
 }
 
 #[test]
@@ -459,9 +479,8 @@ fn real_failure_with_coverage_gaps_and_withholdings_stays_fail_and_preserves_rea
         crate::assert_unmeasured_header_withholdings(&report);
     }
 
-    // Real Error (CT-UNDECLARED) combined with BOTH collapsed duplicate records AND unresolved
-    // case-insensitive part identity -> Fail wins over Incomplete, while both gap notes and all
-    // three header withholdings survive.
+    // Real Errors (CT-UNDECLARED, PKG-DUP-ENTRY, PKG-CASE-COLLISION) combined with skipped-body
+    // note and PKG-ZIP-VERSION-NEEDED withholding -> Fail wins and every note/withholding survives.
     let mut d = Doc::minimal();
     d.set("word/dupA.xml", b"<a/>".to_vec());
     d.set("word/dupB.xml", b"<b/>".to_vec());
@@ -473,9 +492,10 @@ fn real_failure_with_coverage_gaps_and_withholdings_stays_fail_and_preserves_rea
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
     crate::assert_unmeasured_header_withholdings(&report);
     assert!(report.findings.iter().any(|f| f.rule == "CT-UNDECLARED"), "{report:?}");
+    assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{report:?}");
+    assert!(report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{report:?}");
     let notes = crate::non_header_notes(&report);
     assert!(notes.iter().any(|n| n.contains("duplicate records for word/dupA.xml")), "{notes:?}");
-    assert!(notes.iter().any(|n| n.contains("multiple archive entries match word/case.xml case-insensitively")), "{notes:?}");
 }
 
 #[test]
@@ -492,7 +512,7 @@ fn oversized_file_preserves_named_header_withholdings_and_incomplete_verdict() {
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     assert!(report.checks_run.is_empty(), "{report:?}");
     let rules: Vec<&str> = report.header_withholdings.iter().map(|w| w.rule).collect();
-    assert_eq!(rules, ["PKG-ZIP-VERSION-NEEDED", "PKG-DUP-ENTRY", "PKG-CASE-COLLISION"]);
+    assert_eq!(rules, ["PKG-ZIP-VERSION-NEEDED"]);
     for w in &report.header_withholdings {
         assert_eq!(w.row, None);
         assert_eq!(w.reason, INPUT_EXCEEDS_LIMIT_REASON);

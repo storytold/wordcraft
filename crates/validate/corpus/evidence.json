@@ -18,6 +18,38 @@
       "harness_version": null
     },
     {
+      "id": "02-dup-entry",
+      "status": "anchored",
+      "shape_key": "PKG-DUP-ENTRY::default",
+      "combined_shapes": [],
+      "consumer": "WordWeb",
+      "build": null,
+      "date": "2026-11-06",
+      "outcome": "RefusedOpen",
+      "control": "Clean",
+      "fixture_path": "corpus/calibration/02-dup-entry.docx",
+      "fixture_sha256": "f98cc84fa2ae83128d4656bd8b5b13ed750aeca3602ffc1149c59b8962075df9",
+      "source_filename_sha256": null,
+      "run_id": "calibration-2026-11-06",
+      "harness_version": null
+    },
+    {
+      "id": "03-case-collision",
+      "status": "anchored",
+      "shape_key": "PKG-CASE-COLLISION::default",
+      "combined_shapes": [],
+      "consumer": "WordWeb",
+      "build": null,
+      "date": "2026-11-06",
+      "outcome": "RefusedOpen",
+      "control": "Clean",
+      "fixture_path": "corpus/calibration/03-case-collision.docx",
+      "fixture_sha256": "c9da07108ba06206e27918d50efefef895fda566784bbd5c176655ea8e30e212",
+      "source_filename_sha256": null,
+      "run_id": "calibration-2026-11-06",
+      "harness_version": null
+    },
+    {
       "id": "04-no-content-types",
       "status": "anchored",
       "shape_key": "PKG-NO-CONTENT-TYPES::default",

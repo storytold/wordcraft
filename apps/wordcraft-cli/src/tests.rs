@@ -288,20 +288,19 @@ fn validate_exits_0_for_pass_1_for_anything_else_and_2_for_usage() {
     let good = dir.join("good.docx");
     run(&args(&["run", "--template", "sample", "--save", &good.to_string_lossy()])).unwrap();
     let good = good.to_string_lossy().into_owned();
-    // 0: clean unmeasured document passes remaining structural checks while disclosing header withholdings.
+    // 0: clean unmeasured document passes remaining structural checks while disclosing version withholding.
     let (code, out, err) = exec(&["validate", &good]);
     assert_eq!((code, out.lines().next(), err.as_str()), (0, Some("PASS"), ""), "{out}");
     assert!(out.contains("PKG-ZIP-VERSION-NEEDED withheld"), "{out}");
-    assert!(out.contains("PKG-DUP-ENTRY withheld"), "{out}");
-    assert!(out.contains("PKG-CASE-COLLISION withheld"), "{out}");
+    assert!(!out.contains("PKG-DUP-ENTRY withheld"), "{out}");
+    assert!(!out.contains("PKG-CASE-COLLISION withheld"), "{out}");
     let (code, out, err) = exec(&["validate", "--json", &good]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
     let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(parsed["verdict"], "Pass");
-    assert_eq!(parsed["header_withholdings"].as_array().map(Vec::len), Some(3));
+    assert_eq!(parsed["header_withholdings"].as_array().map(Vec::len), Some(1));
 
-    // 1: Incomplete (real coverage gap — unresolved case-insensitive part identity) -> INCOMPLETE, exit 1.
-    // Declare xml extension via Default so only the case-identity coverage gap triggers Incomplete.
+    // 1: Incomplete (real coverage gap — unsupported Strict OOXML profile) -> INCOMPLETE, exit 1.
     let incomplete_zip = {
         let mut w = craft_zip::Writer::new();
         w.add(
@@ -312,25 +311,23 @@ fn validate_exits_0_for_pass_1_for_anything_else_and_2_for_usage() {
         .unwrap();
         w.add(
             "_rels/.rels",
-            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
             craft_zip::Compression::Stored,
         )
         .unwrap();
         w.add(
             "word/document.xml",
-            br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#,
+            br#"<?xml version="1.0"?><w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"><w:body/></w:document>"#,
             craft_zip::Compression::Stored,
         )
         .unwrap();
-        w.add("word/Extra.xml", br#"<?xml version="1.0"?><a/>"#, craft_zip::Compression::Stored).unwrap();
-        w.add("word/extra.xml", br#"<?xml version="1.0"?><b/>"#, craft_zip::Compression::Stored).unwrap();
         w.finish().unwrap()
     };
     let incomplete_file = dir.join("incomplete.docx");
     std::fs::write(&incomplete_file, incomplete_zip).unwrap();
     let (code, out, err) = exec(&["validate".to_string(), incomplete_file.to_string_lossy().into_owned()]);
     assert_eq!((code, out.lines().next(), err.as_str()), (1, Some("INCOMPLETE"), ""), "{out}");
-    assert!(out.contains("case-insensitive part identity is unresolved"), "{out}");
+    assert!(out.contains("Strict OOXML profile is unsupported"), "{out}");
     assert!(out.contains("PKG-ZIP-VERSION-NEEDED withheld"), "{out}");
     let (code, out, err) = exec(&["validate".to_string(), "--json".to_string(), incomplete_file.to_string_lossy().into_owned()]);
     assert_eq!((code, err.as_str()), (1, ""), "{out}");
@@ -343,14 +340,14 @@ fn validate_exits_0_for_pass_1_for_anything_else_and_2_for_usage() {
     let (code, out, _) = exec(&["validate".to_string(), broken.to_string_lossy().into_owned()]);
     assert_eq!((code, out.lines().next()), (1, Some("FAIL")), "{out}");
 
-    // 1: real D5 failure alongside coverage gap and header withholdings -> FAIL wins, exit 1.
+    // 1: real D5 failure alongside restored PKG-CASE-COLLISION and version withholding -> FAIL wins, exit 1.
     let bad_zip = validate_fixture_zip(&[("word/undeclared.bin", b"x"), ("word/Undeclared.bin", b"y")]);
     let bad_file = dir.join("d5-fail.docx");
     std::fs::write(&bad_file, bad_zip).unwrap();
     let (code, out, _) = exec(&["validate".to_string(), bad_file.to_string_lossy().into_owned()]);
     assert_eq!((code, out.lines().next()), (1, Some("FAIL")), "{out}");
     assert!(out.contains("CT-UNDECLARED"), "{out}");
-    assert!(out.contains("case-insensitive part identity is unresolved"), "{out}");
+    assert!(out.contains("PKG-CASE-COLLISION"), "{out}");
     assert!(out.contains("PKG-ZIP-VERSION-NEEDED withheld"), "{out}");
 
     // 1: I/O read failure (missing file).
@@ -1051,7 +1048,7 @@ fn validate_human_report_preserves_header_withholdings_when_coverage_notes_trunc
     let zip = validate_fixture_zip(&[]);
     let mut report = wordcraft_validate::validate_bytes(&zip);
     assert_eq!(report.verdict, wordcraft_validate::Verdict::Pass);
-    assert_eq!(report.header_withholdings.len(), 3);
+    assert_eq!(report.header_withholdings.len(), 1);
     // Simulate a filled coverage-note buffer that retained only the truncation marker (which sets Incomplete).
     report.verdict = wordcraft_validate::Verdict::Incomplete;
     report.coverage_notes = vec!["coverage-note budget exhausted; additional explanations omitted".to_string()];
@@ -1059,8 +1056,6 @@ fn validate_human_report_preserves_header_withholdings_when_coverage_notes_trunc
     assert!(human.starts_with("INCOMPLETE\n"), "{human}");
     assert!(human.contains("note: coverage-note budget exhausted; additional explanations omitted\n"), "{human}");
     assert!(human.contains("note: PKG-ZIP-VERSION-NEEDED withheld: outside measured #8233 scope, directory unestablished\n"), "{human}");
-    assert!(human.contains("note: PKG-DUP-ENTRY withheld: outside measured #8233 scope, directory unestablished\n"), "{human}");
-    assert!(human.contains("note: PKG-CASE-COLLISION withheld: outside measured #8233 scope, directory unestablished\n"), "{human}");
 }
 
 #[test]
