@@ -177,9 +177,17 @@ impl Session {
     /// cleanly.
     pub fn finish_recovery(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
+        self.finish_recovery_with(|e| log::warn!("recovery: {e}"));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_recovery_with(&mut self, mut report: impl FnMut(&str)) {
         if let Some(mut r) = self.recovery.take() {
             if let Some(e) = r.receive(true) {
                 self.apply_recovery(&mut r, e);
+            }
+            // Applying the next worker result clears the previous operation's error.
+            if let Some(error) = r.error.as_deref() {
+                report(error);
             }
             let mut discards: Vec<(String, Option<u64>)> = r.take_closed().into_iter().map(|id| (id, None)).collect();
             discards.extend(self.recovery_docs().filter(|d| !d.wants_copy).filter_map(|d| d.slot.id.clone().map(|id| (id, Some(d.id)))));
@@ -188,10 +196,13 @@ impl Session {
                     Ok(e) => self.apply_recovery(&mut r, e),
                     Err(e) => r.error = Some(e),
                 }
+                if let Some(error) = r.error.as_deref() {
+                    report(error);
+                }
             }
             self.publish_recovery_status(&mut r);
-            if let Some(e) = r.warning() {
-                log::warn!("recovery: {e}");
+            for error in r.failed_writes.values() {
+                report(error);
             }
             self.recovery = Some(r);
         }

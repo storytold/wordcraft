@@ -583,6 +583,30 @@ fn password_barrier_clears_in_flight_plaintext_and_blocks_new_copies() {
 }
 
 #[test]
+fn shutdown_reports_cleanup_failure_alongside_another_drafts_write_warning() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.run("text.insert", &json!({"text": "Saved work"})).unwrap();
+    save_now(&mut s);
+    let dir = t.0.join(records(&t.0).remove(0));
+    fs::write(dir.join("unexpected"), b"unexpected").unwrap();
+    let first = s.document_id();
+    s.run("file.new", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Other draft"})).unwrap();
+    s.doc.last_section.page_w = f32::NAN;
+    save_now(&mut s);
+    let warning = s.recovery_error().unwrap().to_owned();
+    s.with_document(first, |s| s.dirty = false).unwrap();
+    let mut messages = Vec::new();
+    s.finish_recovery_with(|error| messages.push(error.to_owned()));
+    let cleanup = s.recovery.as_ref().unwrap().error.as_ref().expect("unexpected file blocks cleanup");
+    assert_ne!(cleanup, &warning);
+    assert!(messages.contains(cleanup), "the shutdown log needs the discard error");
+    assert!(messages.contains(&warning));
+    assert_eq!(s.recovery_error(), Some(warning.as_str()));
+}
+
+#[test]
 fn failed_password_cleanup_rejects_protection_and_preserves_snapshot() {
     let t = Temp::new();
     let mut s = session(&t.0);
