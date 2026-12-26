@@ -719,7 +719,7 @@ impl Session {
             s.redo = redo;
             s.typing_open = typing_open;
             s.undo_evicted = evicted;
-            s.column = column;
+            (s.column, s.column_mode) = column;
         });
     }
 }
