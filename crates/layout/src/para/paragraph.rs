@@ -719,20 +719,40 @@ fn shown_text(cx: &Cx) -> Option<String> {
     Some(shown)
 }
 
-/// Each run's end byte and the installed East Asian font (`w:eastAsiaTheme` over `w:eastAsia`)
-/// it resolves to, `None` when none is resolved or it isn't installed. Empty when `wanted` is
-/// false or the text is ASCII, which has no East Asian characters to look the fonts up for.
-fn installed_east_asian_fonts(cx: &Cx, db: &wordcraft_fonts::FontDb, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
-    if !wanted || cx.p.text.is_ascii() {
-        return Vec::new();
-    }
-    cx.p.run_ranges()
-        .map(|(range, props)| {
-            let rc = cx.res.char(props);
+#[cfg(test)]
+thread_local! {
+    /// Font resolutions done for automatic spacing on this test thread (separate from shaping).
+    static AUTO_SPACE_FONT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct EastAsianRun<'a> {
+    end: usize,
+    props: &'a CharProps,
+    /// Outer `None` means not looked up yet; `Some(None)` remembers an absent or uninstalled font.
+    installed: Option<Option<wordcraft_fonts::FaceRef>>,
+}
+
+/// Determine whether the Asian side of an automatic-spacing boundary lacks a glyph in its
+/// installed East Asian font. Build the run index on the first boundary, then resolve only the
+/// run containing that character. Repeated boundaries in the run reuse its resolution.
+fn auto_space_font_lacks<'a>(cx: &'a Cx<'_>, db: &'a wordcraft_fonts::FontDb) -> impl FnMut(usize, char) -> bool + 'a {
+    let mut runs = None;
+    move |at, c| {
+        let runs = runs.get_or_insert_with(|| {
+            cx.p.run_ranges().map(|(range, props)| EastAsianRun { end: range.end, props, installed: None }).collect::<Vec<_>>()
+        });
+        // Runs come in byte order, including the formatting of inline objects' shown text.
+        let index = runs.partition_point(|run| run.end <= at);
+        let Some(run) = runs.get_mut(index) else { return false };
+        let face = run.installed.get_or_insert_with(|| {
+            #[cfg(test)]
+            AUTO_SPACE_FONT_LOOKUPS.with(|count| count.set(count.get() + 1));
+            let rc = cx.res.char(run.props);
             let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve_in(db, f, rc.bold, rc.italic));
-            (range.end, face.filter(|r| !r.substituted).map(|r| r.face))
-        })
-        .collect()
+            face.filter(|r| !r.substituted).map(|r| r.face)
+        });
+        face.is_some_and(|face| !face.covers(c))
+    }
 }
 
 /// Lay out one paragraph.
@@ -777,12 +797,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     let auto_space = if rp.snap_to_grid && env.grid.snap_all && env.grid.chars.is_some() {
         Vec::new()
     } else {
-        let ea = installed_east_asian_fonts(&cx, db, rp.auto_space_de || rp.auto_space_dn);
-        // Runs come in order, so their ends rise: the run holding `at` is a binary search away.
-        let ea_lacks = |at: usize, c: char| {
-            ea.get(ea.partition_point(|(end, _)| *end <= at)).and_then(|(_, face)| *face).is_some_and(|f: wordcraft_fonts::FaceRef| !f.covers(c))
-        };
-        auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn, ea_lacks)
+        auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn, auto_space_font_lacks(&cx, db))
     };
     let mut skip = sh.left.clone();
     skip.extend(sh.bare.iter().cloned());
@@ -1076,5 +1091,87 @@ mod padding_tests {
         // Shown on the page: the left padding still on the left.
         assert_eq!(rp.visual_indents(), (right + 10.0, left + 3.0));
         assert_eq!((rp.space_before, rp.space_after), (ltr.space_before, ltr.space_after));
+    }
+}
+
+#[cfg(test)]
+mod auto_space_lookup_tests {
+    use super::*;
+    use crate::{LayoutCache, LayoutOptions, Placed, layout};
+    use wordcraft_doc::props::ThemeFont;
+    use wordcraft_doc::{Path, StoryRef};
+
+    /// Count only the additional font resolutions made by automatic spacing in a real layout.
+    fn layout_and_lookups(doc: &Document) -> (Arc<ParaLayout>, usize) {
+        crate::test_fonts();
+        let before = AUTO_SPACE_FONT_LOOKUPS.with(std::cell::Cell::get);
+        let result = layout(doc, &mut LayoutCache::new(), &LayoutOptions::default());
+        let after = AUTO_SPACE_FONT_LOOKUPS.with(std::cell::Cell::get);
+        let paragraph = result.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { para, .. } => Some(para.clone()),
+                _ => None,
+            })
+            .unwrap();
+        (paragraph, after - before)
+    }
+
+    fn themed(text: &str) -> Document {
+        let mut doc = Document::from_text(text);
+        Arc::make_mut(&mut doc.styles).default_chr.font_ea_theme = Some(ThemeFont::MinorEastAsia);
+        doc.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(b"minor\tface\tea\t\nminor\tscript\tJpan\tMissing Theme Face\n".to_vec()));
+        doc
+    }
+
+    #[test]
+    fn auto_space_skips_font_lookups_without_a_boundary() {
+        for text in ["école française", "漢字漢字", "école 漢字"] {
+            let mut doc = themed(text);
+            let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            let end = text.chars().next().unwrap().len_utf8();
+            p.format(0, end, &|c: &mut CharProps| c.bold = Some(true)).unwrap();
+            let (para, lookups) = layout_and_lookups(&doc);
+            assert!(para.auto_space.is_empty(), "{text}");
+            assert_eq!(lookups, 0, "{text} has no automatic-spacing boundary");
+        }
+    }
+
+    #[test]
+    fn auto_space_resolves_each_boundary_run_only_once() {
+        let prefix = "é ";
+        let middle = "A漢B漢C";
+        let mut doc = themed(&format!("{prefix}{middle} é"));
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.format(0, prefix.len(), &|c: &mut CharProps| c.bold = Some(true)).unwrap();
+        p.format(prefix.len() + middle.len(), p.text.len(), &|c: &mut CharProps| c.italic = Some(true)).unwrap();
+        let (para, lookups) = layout_and_lookups(&doc);
+        assert_eq!(para.auto_space.len(), 4, "each side of both ideographs gets space");
+        assert_eq!(lookups, 1, "all four boundaries use the same Asian run");
+    }
+
+    #[test]
+    fn auto_space_resolves_an_asian_field_result_in_its_own_run() {
+        let mut doc = themed("AB");
+        let props = CharProps { font_ea_theme: Some(ThemeFont::MinorEastAsia), ..Default::default() };
+        let field = InlineObject::Field {
+            instr: "MERGEFIELD name".into(),
+            result: "漢".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(1, field, &props).unwrap();
+        let (para, lookups) = layout_and_lookups(&doc);
+        assert_eq!(para.auto_space.len(), 2, "the shown ideograph has a boundary on each side");
+        assert_eq!(lookups, 1);
+        // An installed face without ideographs suppresses both gaps, even though a different
+        // face actually draws the field result.
+        doc.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(b"minor\tface\tea\tSource Serif 4\n".to_vec()));
+        let (para, lookups) = layout_and_lookups(&doc);
+        assert!(para.auto_space.is_empty());
+        assert_eq!(lookups, 1);
     }
 }
