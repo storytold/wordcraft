@@ -54,6 +54,14 @@ mod resolution_tests;
 use resolution::Resolution;
 mod media_boundary;
 mod media_workspace;
+// Shared MCE projector (#8848) lands before existing checks migrate (#8869, #8984).
+// Gated to tests until the first live check consumes the module.
+#[cfg(test)]
+mod mce;
+#[cfg(test)]
+mod mce_payload;
+#[cfg(test)]
+mod mce_tests;
 mod scan;
 mod tiff_admission;
 mod xml;
