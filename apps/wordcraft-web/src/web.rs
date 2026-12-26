@@ -52,6 +52,8 @@ pub fn start() {
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
         }
+        // This hides only community links; the runtime view rule does not change stored preferences.
+        let hide_web_embedded_community = query_flag("embedded");
         let result = eframe::WebRunner::new()
             .start(
                 canvas,
@@ -130,6 +132,9 @@ pub fn start() {
                     let requests = crate::api::install(ctx.clone());
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
+                    if hide_web_embedded_community {
+                        app.hide_web_embedded_community();
+                    }
                     app.autosave = false;
                     app.tell_about_font_downloads();
                     // The first blank document, like every other: the Normal template's formatting
@@ -179,6 +184,16 @@ fn query() -> String {
 
 fn query_param(key: &str) -> Option<String> {
     web_sys::UrlSearchParams::new_with_str(&query()).ok()?.get(key)
+}
+
+/// Reads a Web URL flag using URLSearchParams' presence and first-value behavior.
+fn query_flag(key: &str) -> bool {
+    query_flag_in(&query(), key)
+}
+
+fn query_flag_in(search: &str, key: &str) -> bool {
+    web_sys::UrlSearchParams::new_with_str(search)
+        .is_ok_and(|params| params.has(key) && crate::query_flag::first_value_enables(params.get(key).as_deref()))
 }
 
 /// A wake that asks `ctx` for a frame; callable from any task.
