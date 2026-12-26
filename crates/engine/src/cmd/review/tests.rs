@@ -2578,3 +2578,70 @@ fn rejecting_a_section_format_change_keeps_the_compare_title_page() {
     crate::cmd::fmt_revisions::resolve_section(&mut s, false);
     assert_eq!(s.compare_title_page.0, Some(true));
 }
+
+/// Selects `anchor`..`focus` (block, offset), adds a comment, and returns the selected text
+/// before and after, without the comment's anchors.
+fn comment_on(s: &mut Session, anchor: (usize, usize), focus: (usize, usize)) -> (String, String) {
+    let at = |(block, off): (usize, usize)| json!({"block": block, "off": off});
+    s.run("select.range", &json!({"anchor": at(anchor), "focus": at(focus)})).unwrap();
+    let shown = |s: &Session| s.selected_text().replace(wordcraft_doc::para::OBJ, "");
+    let before = shown(s);
+    s.run("review.newComment", &json!({"text": "Check this"})).unwrap();
+    (before, shown(s))
+}
+
+/// New Comment leaves the selection on the commented text, in the same direction, so the next
+/// edit replaces that text and keeps the comment's anchors.
+#[test]
+fn new_comment_keeps_the_selection_on_the_same_text() {
+    let mut s = Session::new(Document::from_text("Alpha beta gamma"));
+    let (before, after) = comment_on(&mut s, (0, 6), (0, 10));
+    assert_eq!(after, before);
+    assert!(s.sel.anchor < s.sel.focus, "still forwards");
+    s.run("text.insert", &json!({"text": "delta"})).unwrap();
+    let body = s.doc.para_at(&s.sel.focus).unwrap().text.clone();
+    assert_eq!(body.replace(wordcraft_doc::para::OBJ, ""), "Alpha delta gamma");
+    assert_eq!(body.matches(wordcraft_doc::para::OBJ).count(), 2, "both anchors kept: {body:?}");
+}
+
+#[test]
+fn new_comment_keeps_a_backwards_selection() {
+    let mut s = Session::new(Document::from_text("Alpha beta gamma"));
+    let (before, after) = comment_on(&mut s, (0, 10), (0, 6));
+    assert_eq!(after, before, "backwards");
+    assert!(s.sel.anchor > s.sel.focus, "still backwards");
+}
+
+#[test]
+fn new_comment_keeps_a_selection_across_two_paragraphs() {
+    let mut s = Session::new(Document::from_text("Alpha beta\ngamma delta"));
+    let (before, after) = comment_on(&mut s, (0, 6), (1, 5));
+    assert_eq!(after, before, "across two paragraphs");
+    s.run("text.insert", &json!({"text": "X"})).unwrap();
+    let body = s.doc.para_at(&s.sel.focus).unwrap().text.clone();
+    assert_eq!(body.replace(wordcraft_doc::para::OBJ, ""), "Alpha X delta");
+    assert_eq!(body.matches(wordcraft_doc::para::OBJ).count(), 2, "both anchors kept: {body:?}");
+}
+
+/// With only a caret, New Comment comments on the word there and leaves the caret between the
+/// same two letters.
+#[test]
+fn new_comment_at_a_caret_keeps_it_between_the_same_letters() {
+    let mut s = Session::new(Document::from_text("Alpha beta gamma"));
+    comment_on(&mut s, (0, 8), (0, 8));
+    assert!(s.sel.is_collapsed());
+    let text = &s.doc.para_at(&s.sel.focus).unwrap().text;
+    let left = text.get(..s.sel.focus.off).unwrap().replace(wordcraft_doc::para::OBJ, "");
+    assert_eq!(left, "Alpha be");
+}
+
+/// Undoing New Comment brings back the document and the selection on the same text.
+#[test]
+fn undoing_new_comment_restores_the_selection() {
+    let mut s = Session::new(Document::from_text("Alpha beta gamma"));
+    let before = s.doc.clone();
+    comment_on(&mut s, (0, 6), (0, 10));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc == before, "the comment is gone");
+    assert_eq!(s.selected_text(), "beta");
+}

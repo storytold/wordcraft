@@ -102,6 +102,18 @@ pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
     let props = Default::default();
     s.doc.insert_object(&b, InlineObject::CommentEnd { id }, &props)?;
     s.doc.insert_object(&a, InlineObject::CommentStart { id }, &props)?;
+    // Keep the selection on the same text: past the start anchor, before the end anchor.
+    let shift = |p: &mut Pos| {
+        let n = wordcraft_doc::para::OBJ.len_utf8();
+        if p.story == b.story && p.path == b.path && p.off > b.off {
+            p.off += n;
+        }
+        if p.story == a.story && p.path == a.path && p.off >= a.off {
+            p.off += n;
+        }
+    };
+    shift(&mut s.sel.anchor);
+    shift(&mut s.sel.focus);
     if !s.balloons_shown() || !s.prefs.markup.comments {
         s.view.comments_pane = true;
     }
