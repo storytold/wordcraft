@@ -9,6 +9,14 @@ use wordcraft_doc::{Document, StoryRef};
 
 /// Longest quoted anchor text (characters).
 const MAX_QUOTE: usize = 200;
+
+/// Appends `c` to a comment's quote unless it already holds more than [`MAX_QUOTE`] characters
+/// (the quote is cut to that later), so a long range of paragraphs keeps no more than that.
+fn push_quote(q: &mut String, c: char) {
+    if q.chars().nth(MAX_QUOTE).is_none() {
+        q.push(c);
+    }
+}
 const MAX_COMMENTS: usize = 5_000;
 const MAX_REPLIES: usize = 200;
 const MAX_PARENT_CHAIN: usize = 64;
@@ -75,14 +83,11 @@ pub fn notes(doc: &Document) -> Vec<Note> {
                 continue;
             }
             for id in &open {
-                let q = quotes.entry(*id).or_default();
-                if q.chars().count() <= MAX_QUOTE {
-                    q.push(c);
-                }
+                push_quote(quotes.entry(*id).or_default(), c);
             }
         }
         for id in &open {
-            quotes.entry(*id).or_default().push(' ');
+            push_quote(quotes.entry(*id).or_default(), ' ');
         }
     }
     for id in doc.comments.keys() {

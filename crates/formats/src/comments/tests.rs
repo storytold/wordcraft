@@ -79,3 +79,17 @@ fn comment_export_discovery_scales_with_unrelated_markers() {
     assert!(s > 0, "no steps counted, so the walk this test watches no longer counts them (wordcraft_doc::work)");
     assert!(ratio <= 12.0, "8x the markers cost {ratio:.1}x the steps ({s} -> {b})");
 }
+
+#[test]
+fn a_quote_stops_growing_at_its_limit_whatever_follows() {
+    let mut quote = String::new();
+    for _ in 0..(MAX_QUOTE * 3) {
+        push_quote(&mut quote, ' ');
+    }
+    assert_eq!(quote.chars().count(), MAX_QUOTE + 1, "one past the limit is kept for the cut");
+    let mut wide = String::new();
+    for _ in 0..(MAX_QUOTE * 3) {
+        push_quote(&mut wide, 'é');
+    }
+    assert_eq!(wide.chars().count(), MAX_QUOTE + 1);
+}
