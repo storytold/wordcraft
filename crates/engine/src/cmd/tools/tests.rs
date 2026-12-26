@@ -4713,6 +4713,174 @@ fn compare_explicit_word_level_is_honoured_for_cjk_paragraphs() {
     assert!(!unmarked.contains("会议"), "word level leaves no character-matched fragment unmarked, got {unmarked:?}");
 }
 
+/// #5837: a section break taken from the revised document names that document's header and footer
+/// stories. In the result those ids are other stories, so a footer added to the first section made
+/// the second one show the third one's header.
+#[test]
+fn compare_section_breaks_keep_showing_the_originals_headers() {
+    use wordcraft_doc::PartKind::{Footer, Header};
+    // One section per paragraph, each with its own header; `footer` gives the first one a footer.
+    let build = |text: &str, footer: bool| {
+        let mut d = Document::from_text(text);
+        let last = d.body.len() - 1;
+        for i in 0..=last {
+            let mut story = |kind, name: &str| d.add_part(kind, vec![para_block(Paragraph::with_text(name, CharProps::default()))]);
+            let header = story(Header, &format!("Header {i}"));
+            let footer = (footer && i == 0).then(|| story(Footer, "Footer"));
+            if i < last {
+                d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap().section = Some(Box::default());
+            }
+            let sect = d.section_mut(i);
+            (sect.headers.default, sect.footers.default) = (Some(header), footer);
+        }
+        d
+    };
+    let shown = |s: &Session| -> Vec<(Option<String>, bool)> {
+        let text = |id: u32| s.doc.parts.contains_key(&id).then(|| s.doc.plain_text(StoryRef::Part(id)));
+        s.doc.sections().iter().map(|(_, sect)| (sect.headers.default.and_then(text), sect.footers.default.is_some())).collect()
+    };
+    let headers = |names: &[&str]| names.iter().map(|n| (Some(n.to_string()), false)).collect::<Vec<_>>();
+    let original = ["Header 0", "Header 1", "Header 2"];
+    // The new section splits the second one, so it shows that one's header.
+    let split = ["Header 0", "Header 1", "Header 1", "Header 2"];
+
+    let tmp = TempTestDir::new("wc-compare-section-headers");
+    let path = tmp.path("revised.docx");
+    for (revised, accepted) in [("A\nB\nC", &original[..]), ("A\nNew\nB\nC", &split[..])] {
+        crate::io::save_path(&path, &build(revised, true)).unwrap();
+        for (resolve, expected) in [("review.acceptAll", accepted), ("review.rejectAll", &original[..])] {
+            let mut s = Session::new(build("A\nB\nC", false));
+            s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+            assert_eq!(shown(&s), headers(accepted), "{revised:?} compared");
+            s.run(resolve, &json!({})).unwrap();
+            assert_eq!(shown(&s), headers(expected), "{revised:?} {resolve}");
+        }
+    }
+}
+
+/// #5837: a section that leaves its footer out inherits it, and keeps inheriting it after Compare
+/// where the section that defines it still stands (a new break inside it, too), so the footer is
+/// still sized by the defining section; and it names it where the defining break is gone (the revised
+/// document dropped it from an edited paragraph), so it does not show an earlier section's footer or none.
+#[test]
+fn compare_section_breaks_keep_inheriting_the_originals_headers() {
+    use wordcraft_doc::PartKind::Footer;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    // The first section defines the footer, the others leave it out; `breaks` end sections.
+    let build = |lines: &[&str], breaks: &[usize], footer: bool| {
+        let mut d = Document::from_text(&lines.join("\n"));
+        for &b in breaks {
+            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(b)).unwrap().section = Some(Box::default());
+        }
+        if footer {
+            let id = d.add_part(Footer, vec![para_block(Paragraph::with_text("Footer", CharProps::default()))]);
+            d.section_mut(0).footers.default = Some(id);
+        }
+        d
+    };
+    // Each section's footer after inheriting, and whether it names it.
+    let footers = |s: &Session| -> Vec<(Option<String>, bool)> {
+        let mut before = SectionProps::default();
+        s.doc
+            .sections()
+            .iter()
+            .map(|(_, sect)| {
+                let mut shown = SectionProps { footers: sect.footers, ..Default::default() };
+                shown.absorb(&before);
+                before = shown.clone();
+                let id = shown.footers.default.filter(|id| s.doc.parts.contains_key(id));
+                (id.map(|id| s.doc.plain_text(StoryRef::Part(id))), sect.footers != HeaderSet::default())
+            })
+            .collect()
+    };
+    let footer = |named: bool| (Some("Footer".to_string()), named);
+    let tmp = TempTestDir::new("wc-compare-section-inherit");
+    let path = tmp.path("revised.docx");
+
+    // A section break inside the second section, which inherits the footer.
+    crate::io::save_path(&path, &build(&["A", "B1", "B2", "C"], &[0, 1, 2], false)).unwrap();
+    let mut s = Session::new(build(&["A", "B1", "B2", "C"], &[0, 2], true));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    // Only the first section names the footer, the new break among them leaves it out.
+    assert_eq!(footers(&s), vec![footer(true), footer(false), footer(false), footer(false)], "inserted break");
+
+    // The paragraph that ends the defining section is edited and loses its break, in the result too.
+    crate::io::save_path(&path, &build(&["A edited", "B", "C"], &[1], false)).unwrap();
+    let mut s = Session::new(build(&["A", "B", "C"], &[0, 1], true));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(footers(&s), vec![footer(true), footer(false)], "defining break dropped");
+
+    // The same, with no break after it: the final section inherits the footer from the dropped one.
+    crate::io::save_path(&path, &build(&["A edited", "B"], &[], false)).unwrap();
+    let mut s = Session::new(build(&["A", "B"], &[0], true));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(footers(&s), vec![footer(true)], "defining break dropped, final section");
+
+    // The break that inherits the footer is edited and stays; the one that defines it is edited away.
+    crate::io::save_path(&path, &build(&["A edited", "B edited", "C"], &[1], false)).unwrap();
+    for formatting in [true, false] {
+        let mut s = Session::new(build(&["A", "B", "C"], &[0, 1], true));
+        s.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": formatting})).unwrap();
+        assert_eq!(footers(&s), vec![footer(true), footer(false)], "inheriting break edited, formatting={formatting}");
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(footers(&s), vec![footer(true), footer(false)], "inheriting break edited, rejected, formatting={formatting}");
+    }
+
+    // The break that inherits the footer is deleted, and the one that defines it is edited away.
+    crate::io::save_path(&path, &build(&["A edited", "C"], &[], false)).unwrap();
+    let mut s = Session::new(build(&["A", "B", "C"], &[0, 1], true));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(footers(&s), vec![footer(true), footer(false)], "inheriting break deleted");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    // The edited paragraph's own break is not restored (#10404), the deleted one is, with the footer.
+    assert_eq!(footers(&s), vec![footer(true), footer(false)], "inheriting break deleted, rejected");
+}
+
+/// #5837: adding a paragraph at the end of a section (or splitting its last paragraph) moves that
+/// section's break onto the second paragraph, so it must still keep that section's header rather
+/// than taking the next section's.
+#[test]
+fn compare_section_breaks_keep_headers_when_moved_at_section_end() {
+    use wordcraft_doc::PartKind::{Footer, Header};
+    let build = |text: &str, break_at: usize, footer: bool| {
+        let mut d = Document::from_text(text);
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(break_at)).unwrap().section = Some(Box::default());
+        let last = d.body.len() - 1;
+        for (i, &block) in [break_at, last].iter().enumerate() {
+            let h = d.add_part(Header, vec![para_block(Paragraph::with_text(&format!("Header {i}"), CharProps::default()))]);
+            if footer && i == 0 {
+                let f = d.add_part(Footer, vec![para_block(Paragraph::with_text("Footer", CharProps::default()))]);
+                d.section_mut(block).footers.default = Some(f);
+            }
+            d.section_mut(block).headers.default = Some(h);
+        }
+        d
+    };
+    let headers = |s: &Session| -> Vec<Option<String>> {
+        s.doc
+            .sections()
+            .iter()
+            .map(|(_, sect)| sect.headers.default.filter(|id| s.doc.parts.contains_key(id)).map(|id| s.doc.plain_text(StoryRef::Part(id))))
+            .collect()
+    };
+    let expected: Vec<Option<String>> = ["Header 0", "Header 1"].into_iter().map(|h| Some(h.to_string())).collect();
+    let tmp = TempTestDir::new("wc-compare-moved-section-break");
+    let path = tmp.path("revised.docx");
+
+    for (label, orig_text, orig_break, rev_text, rev_break) in [
+        ("added at section end", "A\nB\nC", 1, "A\nB\nNew\nC", 2),
+        ("split last paragraph", "A\nB first half B second half\nC", 1, "A\nB first half\nB second half\nC", 2),
+        ("moved onto following matched paragraph", "A\nB\nC\nD", 1, "A\nB\nC\nD", 2),
+    ] {
+        crate::io::save_path(&path, &build(rev_text, rev_break, true)).unwrap();
+        let mut s = Session::new(build(orig_text, orig_break, false));
+        s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(headers(&s), expected, "{label}: compared");
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(headers(&s), expected, "{label}: accepted");
+    }
+}
+
 /// #11097: editing the paragraph that ends a section keeps its break, header and page setup.
 #[test]
 fn compare_keeps_the_section_break_of_an_edited_paragraph() {

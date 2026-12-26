@@ -6,6 +6,7 @@ use super::{
     para_block,
 };
 use wordcraft_doc::para::OBJ;
+use wordcraft_doc::section::{HeaderSet, SectionProps};
 
 /// Parameters for `review.compare`.
 pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one; refused under enforced tracked-changes protection), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
@@ -177,6 +178,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
             plain_revised,
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
+        keep_final_section_headers(&mut s.doc.last_section, &old, &out);
         s.doc.body = out;
         if compare_notes {
             diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
@@ -1186,6 +1188,123 @@ fn adopt_revised_blocks(
     doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
 }
 
+/// A section of the original's body: the index of its last block, the headers and footers it names
+/// (`named`; the ones it leaves out are linked to the previous section) and those it shows, the
+/// inherited ones resolved (`shown`).
+struct OriginalSection {
+    end: usize,
+    named: (HeaderSet, HeaderSet),
+    shown: (HeaderSet, HeaderSet),
+}
+
+/// The sections of the original's body, with the headers and footers each names and shows.
+fn original_sections(body: &[Arc<Block>], last: &SectionProps) -> Vec<OriginalSection> {
+    let mut out: Vec<OriginalSection> = Vec::new();
+    let breaks = body.iter().enumerate().filter_map(|(i, b)| Some((i, b.as_para()?.section.as_deref()?)));
+    for (end, s) in breaks.chain([(usize::MAX, last)]) {
+        let mut shown = SectionProps { headers: s.headers, footers: s.footers, ..Default::default() };
+        if let Some(before) = out.last() {
+            shown.absorb(&SectionProps { headers: before.shown.0, footers: before.shown.1, ..Default::default() });
+        }
+        out.push(OriginalSection { end, named: (s.headers, s.footers), shown: (shown.headers, shown.footers) });
+    }
+    out
+}
+
+/// The headers and footers in effect after the section breaks found so far in the result's blocks,
+/// inherited ones resolved. It reads each block once, as the result only grows.
+#[derive(Default)]
+struct ResultHeaders {
+    seen: usize,
+    now: (HeaderSet, HeaderSet),
+}
+
+impl ResultHeaders {
+    fn after(&mut self, out: &[Arc<Block>]) -> (HeaderSet, HeaderSet) {
+        for b in out.get(self.seen..).unwrap_or_default() {
+            if let Some(s) = b.as_para().and_then(|p| p.section.as_deref()) {
+                let mut now = SectionProps { headers: s.headers, footers: s.footers, ..Default::default() };
+                now.absorb(&SectionProps { headers: self.now.0, footers: self.now.1, ..Default::default() });
+                self.now = (now.headers, now.footers);
+            }
+        }
+        self.seen = out.len();
+        self.now
+    }
+}
+
+/// Gives a section break of the result the original's headers and footers. One copied from the
+/// revised document came with ids that name that document's stories, and here they would show
+/// another story or none; one kept from the original may inherit from a break that is gone. The
+/// break takes the references of the original section holding the original's block `at`
+/// (for a break the original also has, its own; for a new one, the section it splits). A header or
+/// footer that section leaves out stays left out, so the break goes on inheriting it from the
+/// section that defines it (which also keeps the sizing of its tables by that section), unless
+/// the result's earlier sections (`before`, what they pass on) no longer give what the original
+/// shows there, as when the break that defined it is gone: then the break names it.
+fn use_original_headers(sect: &mut SectionProps, sections: &[OriginalSection], at: usize, before: (HeaderSet, HeaderSet)) {
+    let Some(s) = sections.get(sections.partition_point(|s| s.end < at)) else {
+        (sect.headers, sect.footers) = Default::default();
+        return;
+    };
+    (sect.headers, sect.footers) = linked_headers(s, before);
+}
+
+/// The headers and footers a section of the result names, given the original section `s` it takes
+/// them from and what the result's earlier sections pass on (`before`): the ones `s` names, and the
+/// ones it leaves out that the earlier sections no longer give as the original shows them.
+fn linked_headers(s: &OriginalSection, before: (HeaderSet, HeaderSet)) -> (HeaderSet, HeaderSet) {
+    let link = |named: HeaderSet, shown: HeaderSet, before: HeaderSet| {
+        let pick = |named: Option<u32>, shown: Option<u32>, before: Option<u32>| named.or(shown.filter(|_| shown != before));
+        HeaderSet {
+            default: pick(named.default, shown.default, before.default),
+            first: pick(named.first, shown.first, before.first),
+            even: pick(named.even, shown.even, before.even),
+        }
+    };
+    (link(s.named.0, s.shown.0, before.0), link(s.named.1, s.shown.1, before.1))
+}
+
+/// Tracks the headers and footers already emitted into `out` and the index of the last original
+/// block whose section break did not reach `out` (so a break that moved down onto an inserted or
+/// following paragraph keeps that original section's headers and footers instead of the next one's).
+struct HeaderRelinker<'a> {
+    sections: &'a [OriginalSection],
+    result: ResultHeaders,
+    dropped_break: Option<usize>,
+}
+
+impl<'a> HeaderRelinker<'a> {
+    fn new(sections: &'a [OriginalSection]) -> Self {
+        Self { sections, result: ResultHeaders::default(), dropped_break: None }
+    }
+
+    fn apply(&mut self, p: &mut Paragraph, from_original: bool, at: usize, out: &[Arc<Block>]) {
+        if let Some(sect) = p.section.as_deref_mut() {
+            let at = if from_original {
+                self.dropped_break = None;
+                at
+            } else {
+                self.dropped_break.take().unwrap_or(at)
+            };
+            use_original_headers(sect, self.sections, at, self.result.after(out));
+        } else if from_original {
+            self.dropped_break = Some(at);
+        }
+    }
+}
+
+/// Keeps the final section, whose properties are `doc.last_section` and are the original's, showing
+/// the original's headers and footers: one it inherits would show an earlier section's or none
+/// when the break that defines it is gone from `out` (the revised document dropped it from an edited paragraph).
+fn keep_final_section_headers(last: &mut SectionProps, original: &[Arc<Block>], out: &[Arc<Block>]) {
+    let Some(s) = original_sections(original, last).pop() else {
+        return;
+    };
+    let before = ResultHeaders::default().after(out);
+    (last.headers, last.footers) = linked_headers(&s, before);
+}
+
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
 fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>, depth: usize) -> Vec<Arc<Block>> {
     let key = |b: &Arc<Block>| match &**b {
@@ -1195,6 +1314,10 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
     };
     let ops = lcs_ops(&old.iter().map(key).collect::<Vec<_>>(), &new.iter().map(key).collect::<Vec<_>>(), ctx.budget);
     let mut out: Vec<Arc<Block>> = Vec::new();
+    let has_break = |b: &Arc<Block>| b.as_para().is_some_and(|p| p.section.is_some());
+    let has_breaks = old.iter().any(has_break) || new.iter().any(has_break);
+    let sections = if has_breaks { original_sections(old, &doc.last_section) } else { Vec::new() };
+    let mut relinker = HeaderRelinker::new(&sections);
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while k < ops.len() {
         match ops.get(k) {
@@ -1205,17 +1328,19 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
-                        let p = word_diff(doc, pa, pb, ctx);
+                        let mut p = word_diff(doc, pa, pb, ctx);
                         // Plain revised text that shows every field unchanged leaves the paragraph as it was.
                         if !(ctx.plain_revised && p == *pa) {
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
+                        relinker.apply(&mut p, pa.section.is_some(), i, &out);
                         out.push(para_block(p));
                     } else {
                         let mut p = pb.clone();
                         // `revised.revisions` is not imported into `doc.revisions`, so source
                         // revision marks must be cleared before formatting comparison or output.
                         strip_para_revisions(&mut p, ctx.preserve_del);
+                        relinker.apply(&mut p, pa.section.is_some(), i, &out);
                         if ctx.preserve_del.is_some() && preserve_base_para_pending_deletions(pa, &mut p, ctx.opts) {
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
@@ -1256,16 +1381,29 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 let dels = ops.get(k..k + run).unwrap_or_default().iter().filter(|o| **o == Op::Del).count();
                 let inss = run - dels;
                 for x in 0..dels.max(inss) {
+                    let at = i + x.min(dels);
                     let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
-                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
+                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => {
+                            let mut p = word_diff(doc, pa, pb, ctx);
+                            // A break it keeps may inherit from a break that is gone, as a deleted one may.
+                            relinker.apply(&mut p, pa.section.is_some(), i + x, &out);
+                            out.push(para_block(p));
+                        }
                         _ => {
-                            if let Some(x) = a {
-                                out.push(Arc::new(mark_block(x, &|c| {
+                            if let Some(deleted) = a {
+                                let mut blk = mark_block(deleted, &|c| {
                                     // An existing deletion is another author's: keep their revision
                                     // stamp instead of re-attributing the paragraph to this compare.
                                     c.del.get_or_insert(ctx.del);
-                                })));
+                                });
+                                // A deleted break is the original's own, but the break that defines
+                                // what it inherits may be gone from the result (its paragraph was
+                                // edited), and Reject All would bring it back showing another header.
+                                if let Block::Para(p) = &mut blk {
+                                    relinker.apply(p, p.section.is_some(), i + x, &out);
+                                }
+                                out.push(Arc::new(blk));
                             }
                             if let Some(x) = b {
                                 let mut blk = (**x).clone();
@@ -1276,6 +1414,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                     }
                                     c.ins = Some(ctx.ins);
                                 });
+                                if let Block::Para(p) = &mut blk {
+                                    relinker.apply(p, false, at, &out);
+                                }
                                 out.push(Arc::new(blk));
                             }
                         }
