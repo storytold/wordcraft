@@ -238,6 +238,8 @@ impl WordApp {
             .mode(self.ui.theme.mode())
             .wheel_speed(WheelSpeed::new(line, point))
             .alt_code_pages(AltCodePages::new(ansi, oem))
+            // A focused value field (Font Size) takes the wheel only under the pointer, so the page still scrolls (#11735).
+            .pointer_scoped_field_wheel(true)
             .set(ComponentSet::Productivity);
         env.motion = self.ui.animations.motion_drawn(self.software_drawing);
         env.sizes = std::sync::Arc::clone(&APP_SIZES);
