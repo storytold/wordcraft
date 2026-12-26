@@ -365,110 +365,50 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
     Ok(pasted)
 }
 
+/// The blocks of `frag` and of its text box stories.
+fn fragment_blocks(frag: &Fragment) -> impl Iterator<Item = &Block> {
+    frag.blocks.iter().chain(frag.parts.values().flat_map(|p| p.blocks.iter().map(|b| &**b)))
+}
+
 /// Collect only the revisions referenced by `frag` from `src` so clipboard history neither
-/// duplicates nor charges unrelated entries from the source document's revision table.
+/// duplicates nor charges unrelated entries from the source document's revision table. It visits
+/// every place a revision is referenced that reviewing visits: runs, paragraph, section, table,
+/// row and cell properties (with the properties they had before a tracked change), inline
+/// objects such as Ruby text and groups, and content-control run properties.
 pub(crate) fn collect_fragment_revisions(frag: &Fragment, src: &[wordcraft_doc::Revision]) -> Arc<BTreeMap<u32, wordcraft_doc::Revision>> {
     if src.is_empty() {
         return Arc::default();
     }
     let mut used = BTreeMap::new();
-    let mut take = |r: Option<u32>| {
-        if let Some((k, rev)) = r.and_then(|k| src.get(k as usize).map(|v| (k, v))) {
-            used.entry(k).or_insert_with(|| rev.clone());
-        }
+    let mut take = |k: u32| -> bool {
+        let Some(rev) = src.get(k as usize) else { return false };
+        used.entry(k).or_insert_with(|| rev.clone());
+        true
     };
-    let mut todo: Vec<&Block> = frag.blocks.iter().chain(frag.parts.values().flat_map(|p| p.blocks.iter().map(|b| &**b))).collect();
-    while let Some(b) = todo.pop() {
-        match b {
-            Block::Para(p) => {
-                for c in p.runs.iter().map(|r| &r.props).chain([&p.mark]) {
-                    for r in [c.ins, c.del, c.fmt_change.as_ref().map(|x| x.rev)] {
-                        take(r);
-                    }
-                }
-                take(p.props.fmt_change.as_ref().map(|x| x.rev));
-                take(p.section.as_deref().and_then(|s| s.fmt_change.as_ref().map(|x| x.rev)));
-                take(p.props.num_change.as_ref().map(|x| x.rev));
-            }
-            Block::Table(t) => {
-                take(t.props.fmt_change.as_ref().map(|x| x.rev));
-                for row in &t.rows {
-                    take(row.props.fmt_change.as_ref().map(|x| x.rev));
-                    for cell in &row.cells {
-                        let mut props = &cell.props;
-                        loop {
-                            take(props.merge_change.map(|m| m.rev));
-                            let Some(ch) = props.fmt_change.as_deref() else { break };
-                            take(Some(ch.rev));
-                            props = &ch.old;
-                        }
-                        todo.extend(cell.blocks.iter().map(|b| &**b));
-                    }
-                }
-            }
-        }
+    for b in fragment_blocks(frag) {
+        super::review::collect_block(b, &mut take);
     }
     Arc::new(used)
 }
 
-fn map_prop_change<T>(c: &mut Option<Box<wordcraft_doc::props::PropChange<T>>>, rev_id: &mut impl FnMut(u32) -> Option<u32>) {
-    match (c.as_ref().and_then(|c| rev_id(c.rev)), c.as_mut()) {
-        (Some(v), Some(x)) => x.rev = v,
-        _ => *c = None,
-    }
-}
-
-fn map_cell_revs(mut props: &mut wordcraft_doc::props::CellProps, rev_id: &mut impl FnMut(u32) -> Option<u32>) {
-    loop {
-        props.merge_change = props.merge_change.and_then(|m| rev_id(m.rev).map(|rev| wordcraft_doc::props::CellMergeChange { rev, ..m }));
-        map_prop_change(&mut props.fmt_change, rev_id);
-        let Some(change) = props.fmt_change.as_deref_mut() else { break };
-        props = &mut change.old;
-    }
-}
-
-fn map_block_revs(b: &mut Block, rev_id: &mut impl FnMut(u32) -> Option<u32>) {
-    let mut todo = vec![b];
-    while let Some(b) = todo.pop() {
-        match b {
-            Block::Para(p) => {
-                for c in p.runs.iter_mut().map(|r| &mut r.props).chain([&mut p.mark]) {
-                    c.ins = c.ins.and_then(&mut *rev_id);
-                    c.del = c.del.and_then(&mut *rev_id);
-                    map_prop_change(&mut c.fmt_change, rev_id);
-                }
-                map_prop_change(&mut p.props.fmt_change, rev_id);
-                if let Some(s) = p.section.as_deref_mut() {
-                    map_prop_change(&mut s.fmt_change, rev_id);
-                }
-                match (p.props.num_change.as_ref().and_then(|c| rev_id(c.rev)), p.props.num_change.as_mut()) {
-                    (Some(v), Some(c)) => c.rev = v,
-                    _ => p.props.num_change = None,
-                }
-                p.touch();
-            }
-            Block::Table(t) => {
-                map_prop_change(&mut t.props.fmt_change, rev_id);
-                for row in &mut t.rows {
-                    map_prop_change(&mut row.props.fmt_change, rev_id);
-                    for cell in &mut row.cells {
-                        map_cell_revs(&mut cell.props, rev_id);
-                        todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn remap_fragment_revisions(doc: &mut Document, frag: &mut Fragment, src_revs: &BTreeMap<u32, wordcraft_doc::Revision>) {
-    let mut map: BTreeMap<u32, u32> = BTreeMap::new();
+    // The source revisions the fragment references, in the order the walk meets them.
+    let mut order: Vec<u32> = Vec::new();
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut note = |k: u32| -> bool {
+        let known = src_revs.contains_key(&k);
+        if known && seen.insert(k) {
+            order.push(k);
+        }
+        known
+    };
+    for b in fragment_blocks(frag) {
+        super::review::collect_block(b, &mut note);
+    }
+    let mut remap: Vec<Option<u32>> = vec![None; src_revs.keys().next_back().map_or(0, |&k| k as usize + 1)];
     let mut move_names: BTreeMap<String, String> = BTreeMap::new();
     let mut used_moves: Option<BTreeSet<String>> = None;
-    let mut rev_id = |r: u32| -> Option<u32> {
-        if let Some(&mapped) = map.get(&r) {
-            return Some(mapped);
-        }
+    let mut import = |r: u32| -> Option<u32> {
         let src_rev = src_revs.get(&r)?;
         let next = u32::try_from(doc.revisions.len()).ok()?;
         let mut imported = src_rev.clone();
@@ -486,15 +426,18 @@ fn remap_fragment_revisions(doc: &mut Document, frag: &mut Fragment, src_revs: &
             imported.move_name = Some(dest_name);
         }
         doc.revisions.push(imported);
-        map.insert(r, next);
         Some(next)
     };
+    for r in order {
+        remap[r as usize] = import(r);
+    }
+    // A reference the source table does not hold, or that could not be imported, is dropped.
     for b in &mut frag.blocks {
-        map_block_revs(b, &mut rev_id);
+        super::review::remap_block(b, &remap);
     }
     for part in frag.parts.values_mut() {
         for b in &mut part.blocks {
-            map_block_revs(Arc::make_mut(b), &mut rev_id);
+            super::review::remap_block(Arc::make_mut(b), &remap);
         }
     }
 }

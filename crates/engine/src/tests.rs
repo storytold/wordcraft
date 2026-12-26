@@ -19798,6 +19798,9 @@ fn paste_from_session_clipboard_across_documents_remaps_revisions() {
     run(&mut s, "edit.copy", json!({}));
 
     run(&mut s, "file.new", json!({}));
+    // Unrelated destination revisions first, so no imported revision keeps its source index.
+    s.doc.revisions.push(Revision::new(RevisionKind::Insert, "Other", ""));
+    s.doc.revisions.push(Revision::new(RevisionKind::Insert, "Other", ""));
     s.doc.revisions.push(Revision { kind: RevisionKind::Insert, move_name: Some("move1".into()), ..Revision::new(RevisionKind::Insert, "Dest", "") });
 
     for (cmd, args) in [
@@ -19815,7 +19818,48 @@ fn paste_from_session_clipboard_across_documents_remaps_revisions() {
         assert_eq!(p.runs[0].props.del, Some(merge_rev as u32), "{cmd}: run del");
         let fmt_rev = p.runs[0].props.fmt_change.as_ref().unwrap().rev as usize;
         assert_eq!(s.doc.revisions[fmt_rev].author, "Alice", "{cmd}: run fmt author");
-        assert_eq!(s.doc.revisions.len(), 3, "{cmd}: unreferenced source revision is not imported");
+        assert_eq!(s.doc.revisions[fmt_rev].kind, RevisionKind::Format, "{cmd}: run fmt kind");
+        assert_eq!(s.doc.revisions[fmt_rev].date, "2026-01-02", "{cmd}: run fmt date");
+        assert!(merge_rev >= 3 && fmt_rev >= 3, "{cmd}: imported revisions get fresh indices");
+        assert_eq!(s.doc.revisions.len(), 5, "{cmd}: unreferenced source revision is not imported");
         run(&mut s, "edit.undo", json!({}));
     }
+}
+
+/// #10999: a Ruby guide's formatting revision is a revision reference too: pasting into another
+/// open document imports its record.
+#[test]
+fn paste_across_documents_remaps_ruby_props_revisions() {
+    use wordcraft_doc::para::RubyAlign;
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::{CharProps, Document, InlineObject, Paragraph, Revision, RevisionKind};
+
+    let mut doc = Document::new();
+    doc.revisions = vec![Revision::new(RevisionKind::Format, "Alice", "2026-01-02"), Revision::new(RevisionKind::Insert, "Bob", "2026-01-03")];
+    let mut para = Paragraph::new();
+    let ruby = InlineObject::Ruby {
+        base: "漢字".into(),
+        ruby: "かんじ".into(),
+        align: RubyAlign::Center,
+        size: 6.0,
+        raise: 10.0,
+        base_size: 12.0,
+        lang: "ja-JP".into(),
+        props: Box::new(CharProps { bold: Some(true), fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() }),
+    };
+    para.insert_object(0, ruby, &CharProps::default()).unwrap();
+    para.insert_text(para.len(), "x", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    doc.body = vec![wordcraft_doc::para_block(para)];
+
+    let mut s = Session::new(doc);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+
+    let p = s.doc.body.iter().find_map(|b| b.as_para().filter(|p| !p.objects.is_empty())).expect("pasted paragraph");
+    let InlineObject::Ruby { props, .. } = &p.objects[0] else { panic!("expected Ruby") };
+    let rev = &s.doc.revisions[props.fmt_change.as_ref().expect("Ruby fmt_change kept").rev as usize];
+    assert_eq!((rev.kind, rev.author.as_str()), (RevisionKind::Format, "Alice"));
+    assert_eq!(s.doc.revisions.len(), 2);
 }
