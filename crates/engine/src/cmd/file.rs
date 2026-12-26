@@ -247,7 +247,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     {
         s.activate(id)?;
         return Ok(
-            json!({"path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": s.password.is_some(), "alreadyOpen": true, "id": id}),
+            json!({"path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(), "encrypted": s.password.is_some(), "alreadyOpen": true, "id": id}),
         );
     }
     let password = p::str(v, "password");
@@ -281,7 +281,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         s.password = password.map(crate::io::Password::new);
     }
     Ok(
-        json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
+        json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
     )
 }
 
@@ -810,7 +810,7 @@ fn info(s: &mut Session, _: &Value) -> CmdResult {
         "path": s.path.as_ref().map(|p| p.to_string_lossy().to_string()),
         "dirty": s.dirty,
         "pages": l.pages.len(),
-        "words": s.doc.word_count(),
+        "words": s.word_count(),
         "paragraphs": s.doc.paragraph_count(),
         "properties": s.doc.core,
         "trackChanges": s.doc.settings.track_changes,
@@ -1007,7 +1007,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         "parts": parts,
         "selection": {"anchor": pos_json(&s.sel.anchor), "focus": pos_json(&s.sel.focus), "text": s.selected_text()},
         "pages": l.pages.len(),
-        "words": s.doc.word_count(),
+        "words": s.word_count(),
         "sections": s.doc.sections().iter().map(|(end, sp)| json!({"endBlock": end, "props": sp})).collect::<Vec<_>>(),
         "comments": s.doc.comments.len(),
         "trackChanges": s.doc.settings.track_changes,

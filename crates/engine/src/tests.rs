@@ -8526,6 +8526,22 @@ fn word_count_includes_text_boxes_by_default() {
     assert_eq!(s.word_count(), 2);
 }
 
+/// File › Info, the status bar and Word Count give one number for one document (#11941).
+#[test]
+fn file_info_counts_the_words_word_count_does() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "one two"}));
+    run(&mut s, "references.footnote", json!({"text": "three four five"}));
+    for (notes, words) in [(true, 5), (false, 2)] {
+        let counted = run(&mut s, "review.wordCount", json!({"includeTextBoxes": notes}))["words"].as_u64();
+        assert_eq!(counted, Some(words));
+        for command in ["file.info", "document.inspect"] {
+            assert_eq!(run(&mut s, command, json!({}))["words"].as_u64(), counted, "{command}, notes counted: {notes}");
+        }
+        assert_eq!(s.word_count() as u64, words);
+    }
+}
+
 #[test]
 fn word_count_includes_numbered_list_labels_in_words_but_not_characters() {
     let mut d = wordcraft_doc::Document::new();
