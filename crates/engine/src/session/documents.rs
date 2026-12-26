@@ -378,7 +378,7 @@ impl Session {
         } = d;
         swap(&mut self.doc, doc);
         swap(&mut self.sel, sel);
-        swap(&mut self.view, view);
+        self.swap_view_state(view);
         swap(&mut self.pending, pending);
         swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
