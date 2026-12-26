@@ -220,21 +220,25 @@ impl Table {
         None
     }
 
-    /// Insert a row copied (formatting, empty text) from row `like` at index `at`.
+    /// Insert a row copied (formatting, empty text) from row `like` at index `at`. A vertical merge
+    /// with rows on both sides of `at` takes the new row in.
     pub fn insert_row(&mut self, at: usize, like: usize) {
-        let Some(src) = self.rows.get(like.min(self.rows.len().saturating_sub(1))) else { return };
+        let like = like.min(self.rows.len().saturating_sub(1));
+        let Some(src) = self.rows.get(like) else { return };
         if self.rows.len() >= MAX_ROWS {
             return;
         }
         let mut row = Row { props: src.props.clone(), cells: Vec::with_capacity(src.cells.len()), controls: ControlWrap::default() };
         row.props.header = false;
-        for c in &src.cells {
+        for (i, c) in src.cells.iter().enumerate() {
             let mut nc = Cell::empty();
             nc.props = c.props.clone();
             // A tracked merge or split is the source cell's own: the new one has none.
             nc.props.merge_change = None;
             if nc.props.vmerge == VMerge::Restart {
-                nc.props.vmerge = VMerge::None;
+                // Without this the merge would end here, and the cells below continue nothing.
+                let inside = self.vertical_extent(like, i).is_some_and(|(top, rows)| top < at && at < top + rows);
+                nc.props.vmerge = if inside { VMerge::Continue } else { VMerge::None };
             }
             row.cells.push(nc);
         }
@@ -876,6 +880,20 @@ mod tests {
         assert_eq!(t.rows.len(), 2);
         t.delete_row(99);
         t.delete_col(99);
+    }
+
+    #[test]
+    fn a_row_inserted_inside_a_vertical_merge_joins_it() {
+        // Column 0 is one cell over rows 1 to 3 of 4.
+        let mut merged = Table::new(4, 2, 100.0);
+        merged.merge(1, 3, 0, 0);
+        // (where the row goes, the row it is copied from, the merge's first row and height after)
+        for (at, like, extent) in [(2, 1, (1, 4)), (2, 2, (1, 4)), (3, 3, (1, 4)), (1, 1, (2, 3)), (1, 0, (2, 3))] {
+            let mut t = merged.clone();
+            t.insert_row(at, like);
+            assert_eq!(t.vertical_extent(extent.0, 0), Some(extent), "at {at} like {like}");
+            assert_eq!(t.vertical_extent(at, 1), Some((at, 1)), "the other column has no merge");
+        }
     }
 
     /// #6326: a new row's empty cells type in the font formatting of the cells it was copied
