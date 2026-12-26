@@ -1562,6 +1562,50 @@ fn create_character_style_checks_the_kind_and_parent_before_editing() {
 }
 
 #[test]
+fn create_character_style_samples_the_first_selected_character() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "AAABBB"}));
+    select(&mut s, (0, 3), (0, 6));
+    run(&mut s, "format.bold", json!({}));
+    // Backward over the bold text: the focus is at the run boundary, beside the plain run.
+    select(&mut s, (0, 6), (0, 3));
+    let id = run(&mut s, "styles.create", json!({"name": "Accent", "kind": "character"}))["id"].as_str().unwrap().to_string();
+    assert_eq!(s.doc.styles.get(&id).unwrap().chr.bold, Some(true));
+    assert_eq!(props_at(&s, 4).style.as_deref(), Some(id.as_str()));
+    assert!(props_at(&s, 1).style.is_none());
+}
+
+#[test]
+fn create_character_style_keeps_the_formatting_of_the_replaced_character_style() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "first second"}));
+    select(&mut s, (0, 0), (0, 5));
+    run(&mut s, "format.charStyle", json!({"style": "Emphasis"}));
+    let resolved = |s: &Session| s.doc.styles.resolve_char(None, &props_at(s, 0)).italic;
+    assert!(resolved(&s));
+    let id = run(&mut s, "styles.create", json!({"name": "Accent", "kind": "character"}))["id"].as_str().unwrap().to_string();
+    assert_eq!(props_at(&s, 0).style.as_deref(), Some(id.as_str()));
+    assert_eq!(s.doc.styles.get(&id).unwrap().chr.italic, Some(true));
+    assert!(resolved(&s));
+}
+
+#[test]
+fn create_character_style_formats_each_piece_of_a_column_selection() {
+    let mut s = column_doc();
+    block(&mut s);
+    run(&mut s, "format.bold", json!({}));
+    let id = run(&mut s, "styles.create", json!({"name": "Accent", "kind": "character"}))["id"].as_str().unwrap().to_string();
+    assert_eq!(s.doc.styles.get(&id).unwrap().chr.bold, Some(true));
+    for row in 0..3 {
+        let p = s.doc.para_at(&Pos::body(row, 0)).unwrap();
+        assert_eq!(p.props_of_char(1).style, None, "row {row}");
+        assert_eq!(p.props_of_char(2).style.as_deref(), Some(id.as_str()), "row {row}");
+        assert_eq!(p.props_of_char(3).style.as_deref(), Some(id.as_str()), "row {row}");
+        assert_eq!(p.props_of_char(4).style, None, "row {row}");
+    }
+}
+
+#[test]
 fn find_replace() {
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "cat dog cat\nCat bird"}));

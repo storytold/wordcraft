@@ -235,7 +235,29 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
             st.para = st.para.formatting();
         }
         // A symbol's own font is the symbol's, not the style's.
-        st.chr = para.props_at(s.sel.focus.off).clone().without_symbol();
+        // A character style samples a selection at its first character, as Update to Match does:
+        // at a run boundary the focus's run lies to the left, outside a backward selection.
+        let (start, _) = s.sel.ordered();
+        let direct = if kind == StyleKind::Paragraph || s.sel.is_collapsed() {
+            para.props_at(s.sel.focus.off)
+        } else {
+            s.doc.para_at(&start).map_or_else(|| para.props_at(s.sel.focus.off), |p| p.props_of_char(start.off))
+        }
+        .clone()
+        .without_symbol();
+        st.chr = if kind == StyleKind::Character {
+            // Applying the style replaces the run's character style, so its formatting moves in.
+            let mut chr = CharProps::default();
+            for inherited in direct.style.as_deref().map(|cs| s.doc.styles.chain(cs)).unwrap_or_default() {
+                if matches!(inherited.kind, StyleKind::Character | StyleKind::Paragraph) {
+                    chr.overlay(&inherited.chr);
+                }
+            }
+            chr.overlay(&direct);
+            chr
+        } else {
+            direct
+        };
         st.chr.style = None;
         st.chr.link = None;
         st.chr.ins = None;
