@@ -2556,8 +2556,9 @@ const FIXED_PCT_MIN_COLUMN: f32 = 2.0;
 /// - With no preferred width anywhere (the table's and every cell's automatic) the columns come
 ///   from their content alone: each its widest line if they all fit in `avail`, else shared out
 ///   between narrowest and widest in proportion to how much each can give.
-/// - Otherwise the grid stands, but no column is narrower than its longest word: the columns with
-///   room to spare give up the difference.
+/// - Otherwise the grid stands, but no column is narrower than its longest word: the others give up
+///   the difference, each in proportion to its room above its own longest word, or in equal widths
+///   when the cells give percentages.
 fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32) {
     if grid.len() != content.len() || !avail.is_finite() {
         return;
@@ -2580,20 +2581,31 @@ fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32) {
     if short < 0.01 {
         return;
     }
-    // Donors give equal widths until they reach their own content minimum.
-    let mut rooms: Vec<_> = grid.iter().zip(content).map(|(w, c)| *w - c.0).filter(|room| *room > 0.0).collect();
-    rooms.sort_by(f32::total_cmp);
-    let mut remaining = short;
-    let mut share = 0.0;
-    for (i, room) in rooms.iter().enumerate() {
-        share = remaining / (rooms.len() - i) as f32;
-        if share <= *room {
-            break;
+    if t.rows.iter().any(|r| r.cells.iter().any(|c| c.props.width_pct.is_some())) {
+        // Columns sized by percentages give equal widths until they reach their own content minimum.
+        let mut rooms: Vec<_> = grid.iter().zip(content).map(|(w, c)| *w - c.0).filter(|room| *room > 0.0).collect();
+        rooms.sort_by(f32::total_cmp);
+        let mut remaining = short;
+        let mut share = 0.0;
+        for (i, room) in rooms.iter().enumerate() {
+            share = remaining / (rooms.len() - i) as f32;
+            if share <= *room {
+                break;
+            }
+            remaining -= room;
         }
-        remaining -= room;
+        for (w, c) in grid.iter_mut().zip(content) {
+            *w = if *w < c.0 { c.0 } else { *w - (*w - c.0).min(share) };
+        }
+        return;
     }
+    // What is left beside every column's longest word is shared in proportion to how much wider
+    // than that word each column asks to be.
+    let room = grid.iter().sum::<f32>() - content.iter().map(|c| c.0).sum::<f32>();
+    let more: f32 = grid.iter().zip(content).map(|(w, c)| (*w - c.0).max(0.0)).sum();
+    let k = if more > 0.0 { (room / more).clamp(0.0, 1.0) } else { 0.0 };
     for (w, c) in grid.iter_mut().zip(content) {
-        *w = if *w < c.0 { c.0 } else { *w - (*w - c.0).min(share) };
+        *w = c.0 + (*w - c.0).max(0.0) * k;
     }
 }
 
@@ -2658,7 +2670,8 @@ mod width_tests {
     #[test]
     fn autofit_shares_donor_loss() {
         crate::test_fonts();
-        let table = Table::new(1, 4, 260.0);
+        let mut table = Table::new(1, 4, 260.0);
+        table.rows[0].cells.iter_mut().for_each(|c| c.props.width_pct = Some(25.0));
         let mut grid = [30.0, 120.0, 20.0, 90.0];
         let content = [(28.0, 28.0), (40.0, 120.0), (40.0, 40.0), (30.0, 90.0)];
         autofit(&mut grid, &content, &table, 260.0);
