@@ -42,12 +42,12 @@ fn page_number_paragraph(style: &str, align: Align, x_of_y: bool) -> Result<Para
     para.props.tabs = Some(vec![TabStop { pos: 0.0, align: TabAlign::Clear, leader: Default::default() }]);
     if x_of_y {
         para.insert_text(0, "Page  of ", &CharProps::default())?;
-        para.insert_object(5, field, &CharProps { bold: Some(true), ..Default::default() })?;
+        para.insert_object(5, field, &CharProps::default())?;
         let end = para.len();
         para.insert_object(
             end,
             InlineObject::Field { instr: "NUMPAGES".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() },
-            &CharProps { bold: Some(true), ..Default::default() },
+            &CharProps::default(),
         )?;
     } else {
         para.insert_object(0, field, &CharProps::default())?;

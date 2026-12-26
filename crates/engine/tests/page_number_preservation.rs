@@ -21,6 +21,22 @@ fn field(instr: &str) -> InlineObject {
 }
 
 #[test]
+fn page_and_total_follow_the_header_or_footer_weight_after_reopening() {
+    for (position, style) in [("top", "Header"), ("bottom", "Footer")] {
+        let mut s = Session::new(Document::from_text("Body"));
+        s.run("insert.pageNumber", &json!({"position": position, "format": "x of y"})).unwrap();
+        let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        let id = if position == "top" { back.last_section.headers.default } else { back.last_section.footers.default }.unwrap();
+        let story = StoryRef::Part(id);
+        assert_eq!(fields(&back, story, "PAGE"), 1);
+        assert_eq!(fields(&back, story, "NUMPAGES"), 1);
+        let p = back.para(story, &Path::top(0)).unwrap();
+        assert_eq!(p.props.style.as_deref(), Some(style));
+        assert!(p.runs.iter().all(|r| r.props.bold.is_none()), "the label and both fields should inherit {style}'s weight");
+    }
+}
+
+#[test]
 fn numbering_preserves_content_formatting_selection_and_undo_redo() {
     for (command, position) in [("insert.header", "top"), ("insert.footer", "bottom")] {
         for format in ["plain", "x of y"] {
@@ -311,6 +327,21 @@ fn reopened_empty_header_footer_mark_is_reused_without_a_blank_line() {
         s.run("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc, before);
     }
+}
+
+#[test]
+fn changing_the_gallery_does_not_replace_directly_bolded_page_fields() {
+    let mut s = Session::new(Document::from_text("Body"));
+    let id = s.run("insert.pageNumber", &json!({"format": "x of y"})).unwrap()["story"].as_u64().unwrap() as u32;
+    let story = StoryRef::Part(id);
+    let p = s.doc.para_mut(story, &Path::top(0)).unwrap();
+    let offsets: Vec<_> = p.objects_with_offsets().map(|(off, _)| off).collect();
+    for off in offsets {
+        p.format(off, off + wordcraft_doc::para::OBJ.len_utf8(), &|c| c.bold = Some(true)).unwrap();
+    }
+    let before = s.doc.clone();
+    s.run("insert.pageNumber", &json!({"align": "right"})).unwrap();
+    assert_eq!(s.doc, before);
 }
 
 #[test]
