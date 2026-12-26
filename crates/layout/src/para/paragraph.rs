@@ -891,12 +891,18 @@ fn keep_graphemes_whole(pl: &mut ParaLayout) {
 pub(crate) fn word_widths(clusters: &[Cluster], hyph_after: &[u32]) -> Vec<f32> {
     let n = clusters.len();
     let mut width = vec![0.0f32; n + 1];
+    // Whether the word goes on after `k` with more than spaces.
+    let mut inside = false;
     for k in (0..n).rev() {
         let c = &clusters[k];
-        let adv = if c.kind == ClKind::Space { 0.0 } else { c.adv };
         // The word ends at a break opportunity. A hyphenation point isn't one: the break there
         // is optional, so the word runs on to the next.
-        width[k] = if c.break_after && hyph_after.binary_search(&(k as u32)).is_err() { adv } else { adv + width[k + 1] };
+        let ends = c.break_after && hyph_after.binary_search(&(k as u32)).is_err();
+        inside &= !ends;
+        // Spaces at the word's end hang; one held inside it (by a no-break space) counts.
+        let adv = if c.kind == ClKind::Space && !inside { 0.0 } else { c.adv };
+        inside |= matches!(c.kind, ClKind::Text | ClKind::Object(_));
+        width[k] = if ends { adv } else { adv + width[k + 1] };
     }
     width
 }

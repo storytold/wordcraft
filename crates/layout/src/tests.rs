@@ -1888,18 +1888,20 @@ fn a_word_whose_advances_alternate_is_measured_by_its_sum() {
 #[test]
 fn a_word_is_measured_by_the_sum_of_its_advances() {
     // The measurement as the scan this replaces took it: the clusters up to the first break
-    // opportunity that isn't a hyphenation point, their advance, spaces aside.
+    // opportunity that isn't a hyphenation point, their advance, the spaces at its end aside.
     let scan = |clusters: &[para::Cluster], hyph: &[u32], c0: usize| -> f32 {
         let mut done = false;
-        let mut word = 0.0f32;
+        let (mut word, mut spaces) = (0.0f32, 0.0f32);
         for (k, c) in (c0..clusters.len()).map(|k| (k, &clusters[k])) {
             let end = c.break_after && hyph.binary_search(&(k as u32)).is_err();
             if done {
                 break;
             }
             done = end;
+            spaces += c.adv;
             if c.kind != para::ClKind::Space {
-                word += c.adv;
+                word += spaces;
+                spaces = 0.0;
             }
         }
         word
@@ -7065,15 +7067,18 @@ fn a_tab_before_a_word_longer_than_a_line_stays() {
 #[test]
 fn a_tab_whose_word_would_not_fit_after_the_next_stop_stays() {
     use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
-    let mut d = Document::from_text("Head\tWonderful");
-    let l = lay(&d);
-    let w = l.caret(&Pos::body(0, 14)).unwrap().x - l.caret(&Pos::body(0, 5)).unwrap().x;
-    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
-        p.indent_right = Some(468.0 - (100.0 + w - 5.0));
-        p.tabs = Some(vec![TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None }]);
-    })
-    .unwrap();
-    assert_eq!(tab_lines(&d).iter().map(|l| l.0).collect::<Vec<_>>(), vec![0, 5]);
+    // A no-break space keeps the space before it inside the word, which is as wide as both.
+    for (word, short) in [("Wonderful", 5.0), ("Won \u{a0}derful", 1.0)] {
+        let mut d = Document::from_text(&format!("Head\t{word}"));
+        let l = lay(&d);
+        let w = l.caret(&Pos::body(0, 5 + word.len())).unwrap().x - l.caret(&Pos::body(0, 5)).unwrap().x;
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+            p.indent_right = Some(468.0 - (100.0 + w - short));
+            p.tabs = Some(vec![TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None }]);
+        })
+        .unwrap();
+        assert_eq!(tab_lines(&d).iter().map(|l| l.0).collect::<Vec<_>>(), vec![0, 5], "{word:?}");
+    }
 }
 
 /// A centre positional tab whose word doesn't fit goes to the next line with it: the room there
@@ -14340,15 +14345,20 @@ fn autofit_sizes_columns_by_their_content() {
     let l = lay(&d);
     let (&[(sx, _, _)], &[(lx, _, _)]) = (&para_at(&l, &[0, 0, 0, 0])[..], &para_at(&l, &[0, 0, 1, 0])[..]) else { panic!("lines missing") };
     assert!(lx - sx < 80.0, "the short column is {}pt wide", lx - sx);
-    // A grid column narrower than its longest word grows; the others give up the difference.
-    let mut t = Table::new(1, 3, 468.0);
-    t.grid = vec![400.0, 20.0, 48.0];
-    t.rows[0].cells[1].blocks = vec![text("Unbreakable")];
-    let mut d = Document::from_text("After");
-    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
-    let l = lay(&d);
-    let [(_, _, n)] = para_at(&l, &[0, 0, 1, 0])[..] else { panic!("line missing") };
-    assert_eq!(n, 1, "the word is broken over {n} lines");
+    // A grid column narrower than its longest word grows; the others give up the difference. A
+    // no-break space keeps the space before it inside the word.
+    for word in ["Unbreakable", "on \u{a0}21.10.2026"] {
+        let mut t = Table::new(1, 3, 468.0);
+        t.grid = vec![400.0, 20.0, 48.0];
+        t.rows[0].cells[1].blocks = vec![text(word)];
+        let mut d = Document::from_text("After");
+        let (min, max) = crate::measure_table_columns(&d, &t)[1];
+        assert!((max - min).abs() < 0.01, "{word:?} is one word, {min} of {max} wide");
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let [(_, _, n)] = para_at(&l, &[0, 0, 1, 0])[..] else { panic!("line missing") };
+        assert_eq!(n, 1, "{word:?} is broken over {n} lines");
+    }
 }
 
 /// #11535: empty unnumbered paragraphs contribute margins, but their indents alone
