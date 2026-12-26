@@ -209,6 +209,29 @@ impl<'a> PageTextTool<'a> {
         Some(format!("{target}\n{}", crate::i18n::fmt(tl!("{key}+Click to follow link"), &[("key", self.link_key)])))
     }
 
+    /// Name the pagination settings represented by the margin mark (#6648).
+    fn pagination_tip(&self, pos: Pos2) -> Option<String> {
+        let session = &self.app.session;
+        if !session.prefs.marks.shown(session.view.marks).paragraphs {
+            return None;
+        }
+        let (page, x, y) = page_of(self.body.pages, pos)?;
+        let point = wordcraft_geom::Point::new(x, y);
+        self.layout.pages.get(page)?.items.iter().find_map(|item| {
+            let wordcraft_layout::Placed::Lines { story: StoryRef::Body, path, para, l0: 0, x, y, .. } = item else { return None };
+            if path.0.len() != 1 || !wordcraft_layout::display::pagination_marker(para, *x, *y)?.contains(point) {
+                return None;
+            }
+            let rp = &para.rp;
+            let names = [
+                rp.page_break_before.then(|| tl!("Page break before")),
+                rp.keep_next.then(|| tl!("Keep with next")),
+                rp.keep_lines.then(|| tl!("Keep lines together")),
+            ];
+            Some(names.into_iter().flatten().collect::<Vec<_>>().join("\n"))
+        })
+    }
+
     /// The tip for the tracked change under `pos`: its kind, author and time (#7887).
     fn revision_tip(&self, pos: Pos2) -> Option<String> {
         let (page, x, y) = page_of(self.body.pages, pos)?;
@@ -339,8 +362,8 @@ impl CanvasTool for PageTextTool<'_> {
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         // PLAN: assumed `ToolContext::tip(&mut self, tip: impl Into<Tooltip>)` (canvas-w1, S-L238).
-        // A link's tip comes first: following the link is what a click there can do.
-        if let Some(tip) = self.link_tip(pointer.pos).or_else(|| self.revision_tip(pointer.pos)) {
+        // The margin mark has its own hit area. Over text, a link takes precedence over a revision.
+        if let Some(tip) = self.pagination_tip(pointer.pos).or_else(|| self.link_tip(pointer.pos)).or_else(|| self.revision_tip(pointer.pos)) {
             cx.tip(tip);
         }
     }
