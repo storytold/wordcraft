@@ -4847,6 +4847,92 @@ fn an_earlier_merge_stops_at_a_fitting_row_whose_merge_overflows_a_drawing_band(
     }
 }
 
+/// #11478: a turned-text vertical merge reflows to the remaining band height when placed, so
+/// `merge_room` for an earlier merge must measure its reflowed extent rather than its original
+/// un-reflowed extent.
+#[test]
+fn earlier_merge_includes_fitting_row_whose_turned_merge_reflows_into_band() {
+    crate::test_fonts();
+    use wordcraft_doc::para::Wrap;
+    use wordcraft_doc::props::{HeightRule, VAlign, VMerge};
+    let mut d = Document::from_text("before");
+    let f = wordcraft_doc::para::Float { wrap: Wrap::TopAndBottom, ..page_float(72.0, 160.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(468.0, 50.0, f), &Default::default()).unwrap();
+
+    let mut t = Table::new(4, 3, 468.0);
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.props.height = Some(30.0);
+        row.props.height_rule = HeightRule::Exact;
+        row.cells[2].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&format!("r{i}"), Default::default()))];
+    }
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[0].cells[0].props.valign = Some(VAlign::Bottom);
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("EARLIER", Default::default()))];
+    t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+
+    t.rows[1].cells[1].props.vmerge = VMerge::Restart;
+    t.rows[1].cells[1].props.text_direction = TextDirection::Down;
+    t.rows[1].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("alpha beta gamma delta", Default::default()))];
+    t.rows[2].cells[1].props.vmerge = VMerge::Continue;
+    t.rows[3].cells[1].props.vmerge = VMerge::Continue;
+
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let restart_rect = page
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Placed::Cell { rect, row: 0, cell: 0, covered: false, .. } => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    assert!((restart_rect.h - 60.0).abs() < 1.0, "expected row 0 merge fragment height ~60, got {restart_rect:?}");
+    let row1_turned = page
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Placed::Cell { rect, row: 1, cell: 1, covered: false, .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("row 1 should be placed above the drawing");
+    assert!(row1_turned.bottom() <= restart_rect.bottom() + 0.01);
+    let lines = page.items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 0, 0, 0])).unwrap();
+    let (_, bottom) = lines.vertical_span();
+    assert!(
+        bottom > restart_rect.y + 30.0 && bottom <= restart_rect.bottom() + 0.01,
+        "expected Bottom text at bottom of 60pt fragment ({:?}), got bottom {bottom}",
+        restart_rect
+    );
+}
+
+/// A turned merge starting in every row above a drawing: the room of each is found in one pass over the rows below it. Looked
+/// up again for each row above, 40 of them would take some 2^40 steps.
+#[test]
+fn many_turned_merges_above_a_drawing_lay_out() {
+    crate::test_fonts();
+    use wordcraft_doc::para::Wrap;
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    let mut d = Document::from_text("before");
+    let f = wordcraft_doc::para::Float { wrap: Wrap::TopAndBottom, ..page_float(72.0, 600.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(468.0, 50.0, f), &Default::default()).unwrap();
+    // Two-row merges that start in the first column in even rows and in the second in odd ones.
+    let mut t = Table::new(60, 2, 468.0);
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.props.height = Some(12.0);
+        row.props.height_rule = HeightRule::Exact;
+        for (c, cell) in row.cells.iter_mut().enumerate() {
+            cell.props.text_direction = TextDirection::Down;
+            cell.props.vmerge = if i % 2 == c { VMerge::Restart } else { VMerge::Continue };
+        }
+        row.cells[i % 2].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("ab", Default::default()))];
+    }
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let above = l.pages[0].items.iter().filter(|item| matches!(item, Placed::Cell { rect, covered: false, .. } if rect.y < 600.0)).count();
+    assert!(above >= 40, "{above} merges start above the drawing");
+}
+
 /// Lays out a two-column table on a page whose body is 100 pt tall, its second column one
 /// bottom-aligned merge over all `rows` (height, rule, keep with next), and returns the bottom of
 /// the merge's label and of the rows on the first page.

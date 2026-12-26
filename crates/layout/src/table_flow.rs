@@ -554,27 +554,40 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // the last of its rows placed there (#8529), or to the page's bottom where a row splits. The
     // rows placed are those that fit whole and stay with the rows they are kept with, up to a row
     // that can't start in the room left: that row moves on whole.
-    let merge_room = |doc: &wordcraft_doc::Document, ri: usize, room: f32, page_height: f32, (web, obstructed): (bool, bool)| {
+    //
+    // The room left at a row is the same for every merge above it, so one pass up from the last fitting row finds
+    // where a merge starting in each of them would end: `end`, `used` points below the top of row `ri`.
+    let merge_room = |ctx: &mut Ctx, ri: usize, room: f32, page_height: f32, (web, obstructed): (bool, bool)| {
+        let mut tops = Vec::new();
         let mut used = 0.0f32;
+        let mut end = room;
         for (rj, r) in tl.rows.iter().enumerate().skip(ri) {
-            if used + r.height + r.edge <= room + 0.01 {
-                // A fitting row kept with rows that can't start below it moves on with them,
-                // as does one whose own merge's content overflows an obstructed band.
-                let defer_kept = used > 0.0
-                    && !web
-                    && rj.checked_sub(1).and_then(|prev| kept.get(prev)).is_none_or(|&(end, _)| end < rj)
-                    && kept_next_cannot_start(rj, room - used, page_height, obstructed);
-                let defer_merge = used > 0.0 && obstructed && used + merged_content_bottom(r, true) > room + 0.01;
-                if defer_kept || defer_merge {
-                    return used;
+            if used + r.height + r.edge > room + 0.01 {
+                let starts = t.rows.get(rj).is_some_and(|next| row_can_start(ctx.doc, next, r, room - used, page_height, obstructed));
+                if !starts && used > 0.0 {
+                    end = used;
                 }
-                used += r.height;
-                continue;
+                break;
             }
-            let starts = t.rows.get(rj).is_some_and(|next| row_can_start(doc, next, r, room - used, page_height, obstructed));
-            return if !starts && used > 0.0 { used } else { room };
+            tops.push((rj, r, used));
+            used += r.height;
         }
-        room
+        for &(rj, r, used) in tops.iter().rev().take_while(|(_, _, used)| *used > 0.0) {
+            // A fitting row kept with rows that can't start below it moves on with them,
+            // as does one whose own merge's content overflows an obstructed band.
+            let defer_kept = !web
+                && rj.checked_sub(1).and_then(|prev| kept.get(prev)).is_none_or(|&(end, _)| end < rj)
+                && kept_next_cannot_start(rj, room - used, page_height, obstructed);
+            let defer_merge = !defer_kept && obstructed && {
+                // Turned text is laid out again in the room its merge gets (#11478).
+                let turned = if tl.has_turned_merge(rj) { align_merge(ctx, rj, end - used) } else { None };
+                used + merged_content_bottom(turned.as_ref().unwrap_or(r), turned.is_none()) > room + 0.01
+            };
+            if defer_kept || defer_merge {
+                end = used;
+            }
+        }
+        end
     };
     for (ri, row) in tl.rows.iter().enumerate() {
         // Word never splits a row of an exact height: it moves on whole.
@@ -597,7 +610,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let bottom = pb.bottom.min(fragment_bottom);
             let obstructed = bottom < pb.bottom;
             if rest.is_none() && has_merge {
-                let room = merge_room(ctx.doc, ri, (bottom - pb.y).max(0.0), pb.bottom - body_top - repeated_height, (pb.web, obstructed));
+                let room = merge_room(ctx, ri, (bottom - pb.y).max(0.0), pb.bottom - body_top - repeated_height, (pb.web, obstructed));
                 aligned = align_merge(ctx, ri, room);
             }
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
