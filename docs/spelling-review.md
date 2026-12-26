@@ -1,6 +1,6 @@
 # Spelling and grammar task pane
 
-> **Last updated:** 2026-11-01 · **Status:** the feature-specific preview workflow is removed to follow the shared-CI policy. Rust implementation and tests are unchanged from `3abe452`; validation of this documentation/CI-only follow-up SHA is pending. Historical parent `3abe452` passed its exact-head hosted gate, three-platform Printing and proofing preview; those results remain attributed to that parent.
+> **Last updated:** 2026-12-23 · **Status:** the right-click menu has Ignore Once (`review.ignoreOnce`, #11770); Rust code and tests changed for it, the pane did not. Previously, 2026-11-01: the feature-specific preview workflow is removed to follow the shared-CI policy, with the Rust implementation and tests unchanged from `3abe452`; validation of that documentation/CI-only follow-up SHA was pending. Historical parent `3abe452` passed its exact-head hosted gate, three-platform Printing and proofing preview; those results remain attributed to that parent.
 
 ## Word reference
 
@@ -14,7 +14,7 @@ WordCraft uses this arrangement and its shared pane host, icons, typography and 
 
 Review › Spelling & Grammar, Home › Editor and F7 open the task pane. The initial search begins at the next issue from the current selection and wraps to the start of the current story if needed; pane navigation then stops at that story's end (body, header, note or other active text), not all document stories or only a selection. Each correction uses the existing review command and remains undoable. Ignore Once advances without changing the document or dictionaries. Ignore All lasts for the session; Add to Dictionary uses the personal dictionary. Those two actions are offered only for spelling issues. Completion remains visible; Check Again starts a wrapping search. The pane host supplies Close and docking.
 
-If another command changes the document body or selection, a cached suggestion is refused; Check Again obtains a fresh target. Read-only/protected document commands retain their checks. The pane is local to each window, clears on a document switch and does not alter the compact right-click menu. Programmatic review commands return structured results without opening UI.
+If another command changes the document body or selection, a cached suggestion is refused; Check Again obtains a fresh target. Read-only/protected document commands retain their checks. The pane is local to each window, clears on a document switch and does not alter the compact right-click menu. There Ignore Once (`review.ignoreOnce`) takes the mark off the issue whose suggestions the menu shows, until its own text is edited or the document is closed. Like Ignore All it isn't an edit: there is nothing to undo or to save. Undo of an earlier edit brings the mark back, even when that edit was elsewhere, because it restores the text as it was before Ignore Once; Redo takes the mark off again. Pasted text, copied or cut, is checked as new text. Compare and Combine leave the mark off where the original's text still stands in the body or a note, also beside differences that aren't compared. Text that comes from the revised document is checked as new: an insertion, an issue whose own letter case or spacing is different there, and any text box that the revised document has. Programmatic review commands return structured results without opening UI.
 
 This work is independent of French contribution #3185. It consumes language-aware engine results and adds neither dictionaries nor grammar rules. Labels use the external shared translation lookup with English fallback for missing keys. No release date or readiness increase is implied.
 
@@ -57,6 +57,7 @@ The first light/dark artifacts at `20205a5` were inspected: the sentence frame s
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | minor | Ignore Once in the right-click menu (`review.ignoreOnce`, #11770): which issue it is for, how long it lasts, Undo, pasted text and Compare |
 | 2026-11-01 | trivial | Remove the feature-specific preview workflow to follow shared-CI policy; preserve all Rust and tests, document three direct commands and manually attached exact-SHA images; fresh follow-up validation pending |
 | 2026-10-31 | trivial | Synchronize the existing Proofing pane with main `e6a5cd0` after the earlier `eecbb8f` synchronization; preserve explicit-position lookup, implicit selection, navigation, undo and per-window state; parent `7c20316` passed hosted checks, fresh evening-SHA validation pending, readiness unchanged |
 | 2026-10-30 | trivial | Merge the existing pane with main `3b7f7ed`; preserve explicit-position point lookup at the selection focus, implicit/parse-fallback selection priority and correction/undo; new follow-up SHA requires fresh hosted validation |

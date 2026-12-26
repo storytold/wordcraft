@@ -110,6 +110,151 @@ fn compare_does_not_resurrect_preexisting_tracked_deletion_in_revised() {
     assert_eq!(reject_all_text(&compared_edit.doc, StoryRef::Body), "The old timetable was agreed.");
 }
 
+/// A header isn't compared, but its deletions are accepted: the word ignored once in it stays the
+/// unmarked one, not the word that comes to stand in its place. The deletion here also joins its
+/// paragraph to the one before.
+#[test]
+fn an_issue_ignored_once_moves_with_its_text_when_compare_accepts_a_deletion() {
+    let mut s = Session::new(Document::from_text("Same."));
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    s.run("text.insert", &json!({"text": "The page \nthis helo wrld there", "paragraphs": true})).unwrap();
+    let at = |i: usize, off: usize| Pos { path: wordcraft_doc::Path::top(i), off, ..s.sel.focus.clone() };
+    let (end, helo) = (at(0, 9), at(1, 5));
+    s.sel = Selection::caret(helo.clone());
+    s.run("review.ignoreOnce", &json!({})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.sel = Selection { anchor: end.clone(), focus: helo };
+    s.run("text.delete", &json!({})).unwrap();
+    s.run("review.compare", &json!({"text": "Same."})).unwrap();
+    assert_eq!(s.doc.plain_text(end.story), "The page helo wrld there");
+    let mut issue = |off: usize| s.run("review.suggestions", &json!({"pos": Pos { off, ..end.clone() }})).unwrap()["text"].clone();
+    assert_eq!((issue(9), issue(14)), (Value::Null, json!("wrld")));
+}
+
+/// Where the original's text still stands in a comparison, an issue ignored once in it stays
+/// unmarked: in a paragraph left as it was, in one changed between an equation and the word, in a
+/// table where another cell has a new picture, and in a footnote. The same word in inserted text
+/// is marked.
+#[test]
+fn an_issue_ignored_once_stays_unmarked_in_text_that_compare_keeps() {
+    let mut s = session_with_note("This helo and wrld too.\nThe  helo and wrld there.", "A helo and wrld note", false);
+    let note = StoryRef::Part(*s.doc.parts.keys().next().unwrap());
+    s.sel = Selection::caret(Pos::body(1, 4));
+    s.run("insert.equation", &json!({"linear": "y=2x", "edit": false})).unwrap();
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    s.run("text.insert", &json!({"text": "A helo and wrld cell"})).unwrap();
+    let mut rev = Session::new(s.doc.clone());
+    rev.sel = s.sel.clone();
+    rev.run("text.tab", &json!({})).unwrap();
+    rev.run("insert.picture", &json!({"data": crate::cmd::insert::base64_encode(&crate::tests::tiny_png())})).unwrap();
+    let mut rev = rev.doc;
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().insert_text(8, "big ", &CharProps::default()).unwrap();
+    rev.body.insert(0, para_block(Paragraph::with_text("New helo here.", CharProps::default())));
+    for story in [StoryRef::Body, note] {
+        for path in s.doc.para_paths(story) {
+            if let Some(off) = s.doc.para(story, &path).unwrap().text.find("helo") {
+                s.sel = Selection::caret(Pos { story, path, off });
+                s.run("review.ignoreOnce", &json!({})).unwrap();
+            }
+        }
+    }
+    let (mut s, _) = compare_docs(&s.doc, &rev, "ignored-once");
+    let issues = s.run("review.issues", &json!({})).unwrap();
+    assert_eq!(issues.as_array().unwrap().iter().map(|i| &i["text"]).collect::<Vec<_>>(), ["helo", "wrld", "wrld", "wrld"]);
+    s.sel = Selection::caret(s.doc.start_of(note));
+    assert_eq!(s.run("review.spelling", &json!({})).unwrap()["text"], "wrld");
+}
+
+/// Where issues with the text `text` are marked in the body.
+fn marked(s: &mut Session, text: &str) -> Vec<Pos> {
+    let issues = s.run("review.issues", &json!({})).unwrap();
+    let here = issues.as_array().unwrap().iter().filter(|i| i["text"] == text);
+    here.map(|i| serde_json::from_value(i["start"].clone()).unwrap()).collect()
+}
+
+/// Letter case, white space and the paragraphs of a table come from the revised document, unmarked
+/// where they aren't compared. An issue ignored once beside such a difference stays unmarked, and
+/// the same word in another place stays marked.
+#[test]
+fn an_issue_ignored_once_stays_unmarked_beside_differences_that_are_not_compared() {
+    let build = |cell: &str, last: &str| {
+        let mut s = Session::new(Document::new());
+        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        s.run("text.insert", &json!({"text": cell, "paragraphs": true})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": format!("A helo row\nA helo row\n{last}"), "paragraphs": true})).unwrap();
+        s
+    };
+    let mut s = build("Two\nhelo words", "The helo end");
+    let still_marked = Pos::body(2, 2);
+    for pos in marked(&mut s, "helo").into_iter().filter(|pos| *pos != still_marked) {
+        s.sel = Selection::caret(pos);
+        s.run("review.ignoreOnce", &json!({})).unwrap();
+    }
+    let tmp = TempTestDir::new("wc-ignored-once-not-compared");
+    let path = tmp.path("revised.docx");
+    crate::io::save_path(&path, &build("Two helo words", "THE  helo end").doc).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false, "whiteSpace": false})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Two helo words\nA helo row\nA helo row\nTHE  helo end");
+    assert_eq!(marked(&mut s, "helo"), [still_marked]);
+}
+
+/// A run of spaces is one issue. Ignored once, it is marked again where the revised document has
+/// more spaces, also after one of them is deleted. It stays unmarked where Compare only inserts a
+/// space beside it. The space before a comma is an issue of its own, also at the end of a run.
+#[test]
+fn an_ignored_run_of_spaces_stays_unmarked_only_while_it_is_the_whole_run() {
+    let compared = |options: Value| {
+        let mut s = Session::new(Document::from_text("The  cat  , sat."));
+        for i in s.run("review.issues", &json!({})).unwrap().as_array().unwrap() {
+            let pos = |end: &str| serde_json::from_value(i[end].clone()).unwrap();
+            s.sel = Selection { anchor: pos("start"), focus: pos("end") };
+            s.run("review.ignoreOnce", &json!({})).unwrap();
+        }
+        s.run("review.compare", &options).unwrap();
+        s
+    };
+    let mut s = compared(json!({"text": "The   cat  , sat.", "whiteSpace": false}));
+    s.sel = Selection { anchor: Pos::body(0, 3), focus: Pos::body(0, 4) };
+    s.run("text.delete", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "The  cat  , sat.");
+    assert_eq!(marked(&mut s, "  "), [Pos::body(0, 3)]);
+
+    let mut s = compared(json!({"text": "The   cat  , sat.", "level": "character"}));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "The  cat  , sat.");
+    assert_eq!(s.run("review.issues", &json!({})).unwrap(), json!([]));
+}
+
+/// The spaces at the end of a cell and those at the start of the next one have the same letters
+/// before them. Ignoring the first run leaves the second one marked.
+#[test]
+fn an_ignored_run_of_spaces_leaves_the_one_in_the_next_cell_marked() {
+    let mut s = Session::new(Document::new());
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    s.run("text.insert", &json!({"text": "Total  "})).unwrap();
+    s.run("review.ignoreOnce", &json!({})).unwrap();
+    s.run("text.tab", &json!({})).unwrap();
+    let next = s.sel.focus.clone();
+    s.run("text.insert", &json!({"text": "  12"})).unwrap();
+    let (mut s, _) = compare_docs(&s.doc, &s.doc, "ignored-run");
+    assert_eq!(marked(&mut s, "  "), [next]);
+}
+
+/// Combine takes over a deletion that is pending in the revised document alone. Its text isn't
+/// marked as inserted, and an issue ignored once after it stays unmarked.
+#[test]
+fn an_issue_ignored_once_stays_unmarked_beside_a_pending_deletion_that_combine_takes_over() {
+    let mut s = Session::new(Document::from_text("The helo audit timetable was agreed."));
+    s.sel = Selection::caret(Pos::body(0, 5));
+    s.run("review.ignoreOnce", &json!({})).unwrap();
+    let rev = doc_with_deleted_text("The obsolete helo audit timetable was agreed.", "obsolete ");
+    let (mut combined, _) = combine_docs(&s.doc, &rev, "ignored-once");
+    assert_eq!(combined.doc.plain_text(StoryRef::Body), "The obsolete helo audit timetable was agreed.");
+    assert_eq!(combined.run("review.issues", &json!({})).unwrap(), json!([]));
+}
+
 #[test]
 fn combine_preserves_preexisting_pending_deletions_in_base() {
     let mut base = Document::from_text("North\nReview deletion\nSouth");

@@ -749,6 +749,18 @@ mod tests {
         }
     }
 
+    /// Ignore Once is not an edit, so the file's own text is still what Save writes.
+    #[test]
+    fn a_file_saved_after_ignore_once_is_written_back_byte_for_byte() {
+        let text = format!("{OWN}\nOne more lyne.\n");
+        let (mut s, path) = open_file("ignore-once", "own.md", text.as_bytes());
+        s.run("review.spelling", &json!({})).unwrap();
+        s.run("review.ignoreOnce", &json!({})).unwrap();
+        assert_eq!(save(&mut s)["rewritten"], false);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        done(&path);
+    }
+
     /// Verifies BOM-prefixed Markdown files retain original bytes when saved without edits.
     #[test]
     fn a_bom_prefixed_file_saved_without_edits_retains_its_original_bytes() {

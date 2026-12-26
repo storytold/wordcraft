@@ -31,7 +31,7 @@ pub(super) fn lang_at(runs: &[ProofRun], off: usize) -> wordcraft_proof::ProofLa
 
 /// Spelling and grammar issues in a paragraph, in order: each word in its run's language
 /// ([`wordcraft_proof::check_text_with`]: what spelling skips, and grammar only with `grammar`),
-/// and none touching a run left unchecked.
+/// none touching a run left unchecked, and none ignored once ([`Paragraph::ignored_issues`]).
 ///
 /// `list_item` (see [`is_list_item`]) turns off the capital-first-word grammar rule.
 pub fn paragraph_issues(
@@ -47,7 +47,8 @@ pub fn paragraph_issues(
     let text = proof_text(p);
     let spans: Vec<(std::ops::Range<usize>, wordcraft_proof::ProofLang)> = runs.iter().map(|r| (r.range.clone(), r.lang)).collect();
     let skipped = skipped_ranges(runs);
-    let issues = wordcraft_proof::check_text_with(&text, &spans, spelling, grammar, list_item);
+    let mut issues = wordcraft_proof::check_text_with(&text, &spans, spelling, grammar, list_item);
+    issues.retain(|i| !p.ignored_issues.contains(&(i.start, i.end, i.kind == wordcraft_proof::IssueKind::Grammar)));
     if skipped.is_empty() {
         return issues;
     }

@@ -538,6 +538,7 @@ impl Ctx<'_> {
             section_end: p.section.is_some(),
             sref: if self.fields.styleref.is_some() && styleref::has_styleref(p) { self.fields.styleref_key(p) } else { 0 },
             typing: self.opts.typing_word.filter(|t| t.rev == p.rev).map(|t| (t.start, t.end)),
+            ignored: p.ignored_issues.clone(),
             joined: self.joined.filter(|j| j.rev == p.rev).map(Joining::key),
         };
         (key, eq_number)

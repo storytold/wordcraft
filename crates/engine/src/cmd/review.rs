@@ -21,7 +21,7 @@ pub use changes::{
 use changes::{list_changes, nav_change, resolve_all_then, resolve_sel_then, tracking_options};
 pub use comments::{comment_list, comment_range_at_caret, discussion_root, resolve_comment_target};
 use comments::{comments_change, delete_comment, edit_comment, list_comments, nav_comment, new_comment, reply, resolve_comment};
-use proofing::{all_issues, issue_at, next_issue, suggestions, thesaurus, word_count};
+use proofing::{all_issues, ignore_once, issue_at, next_issue, suggestions, thesaurus, word_count};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -108,6 +108,9 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"word"?: string}"#)
         .pure(),
+        CommandSpec::new("review.ignoreOnce", "Ignore Once", "Review › Proofing", ignore_once)
+            .params(r#"{"start"?: Pos, "end"?: Pos}"#)
+            .pure(),
         CommandSpec::new("review.ignoreAll", "Ignore All", "Review › Proofing", |s, v| {
             let w = match p::str(v, "word") {
                 Some(w) => w.to_string(),

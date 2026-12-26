@@ -47,8 +47,19 @@ pub struct Fragment {
 }
 
 impl Fragment {
-    /// A fragment from its blocks and the stories and media they reference.
-    pub fn new(blocks: Vec<Block>, parts: BTreeMap<u32, Part>, media: BTreeMap<String, Arc<Vec<u8>>>) -> Self {
+    /// A fragment from its blocks and the stories and media they reference. It is new text wherever
+    /// it goes, so the issues ignored once in the original are checked again in it.
+    pub fn new(mut blocks: Vec<Block>, mut parts: BTreeMap<u32, Part>, media: BTreeMap<String, Arc<Vec<u8>>>) -> Self {
+        let ignored = |b: &Block| {
+            let mut found = false;
+            each_para(b, 0, &mut |p| found |= !p.ignored_issues.is_empty());
+            found
+        };
+        // Text box stories without any stay shared with the document.
+        let stories = parts.values_mut().flat_map(|part| &mut part.blocks).filter(|b| ignored(b)).map(Arc::make_mut);
+        for b in blocks.iter_mut().filter(|b| ignored(b)).chain(stories) {
+            each_para_mut(b, 0, &mut |p| p.ignored_issues.clear());
+        }
         Self {
             blocks,
             parts,

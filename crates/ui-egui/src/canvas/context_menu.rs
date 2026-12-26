@@ -289,6 +289,7 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
                 refocus_canvas(app, ui);
             }
         }
+        item(app, ui, "Ignore Once", "review.ignoreOnce", json!({"start": issue["start"], "end": issue["end"]}));
         if issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
             // These two can be given the word, so the selection stays. Without one the row shows the
             // command's own shortcut, which is for the word at the caret.
