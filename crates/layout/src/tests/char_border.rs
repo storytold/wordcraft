@@ -194,6 +194,14 @@ fn a_character_border_around_spaces_stays_in_its_line() {
     let small = heights_inside_lines(&d);
     d.format_range(&Pos::body(0, 3), &Pos::body(0, 4), &|c| c.size = Some(40.0)).unwrap();
     assert_eq!(heights_inside_lines(&d), small);
+    // Nor does the border around small text with a space, beside larger text.
+    let height = |border: Option<Border>| {
+        let mut d = bordered("One two BIG", 0..7, Border::single(WIDTH));
+        d.format_range(&Pos::body(0, 0), &Pos::body(0, 7), &|c| c.border = border).unwrap();
+        d.format_range(&Pos::body(0, 8), &Pos::body(0, 11), &|c| c.size = Some(40.0)).unwrap();
+        boxes(&d).0.lines[0].height
+    };
+    assert_eq!(height(Some(border)), height(None));
 }
 
 #[test]

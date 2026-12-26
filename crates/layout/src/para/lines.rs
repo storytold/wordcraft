@@ -596,8 +596,9 @@ impl<'e> Breaker<'e> {
         let rp = &self.rp;
         let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
         let mut any = false;
-        // The tallest font without a character border, and the room for a border around spaces.
-        let (mut font, mut spaces_border) = ((0.0f32, 0.0f32), 0.0f32);
+        // The line's tallest font without a character border, and for bordered spaces their fonts
+        // with the border's room, and that room.
+        let (mut font, mut spaces, mut spaces_border) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32), 0.0f32);
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
             // Spaces and tabs never make a line taller, whatever their size: Word sizes a line by
@@ -611,7 +612,11 @@ impl<'e> Breaker<'e> {
             }
             let Some(st) = pl.styles.get(c.style as usize) else { continue };
             if matches!(c.kind, ClKind::Space | ClKind::Tab) {
-                spaces_border = spaces_border.max(st.border_room());
+                let ((a, d), border) = (st.line_extent(), st.border_room());
+                if border > 0.0 {
+                    spaces = (spaces.0.max(a + border), spaces.1.max(d + border));
+                    spaces_border = spaces_border.max(border);
+                }
                 continue;
             }
             let object = if let ClKind::Object(o) = c.kind { Some(o) } else { None };
@@ -671,7 +676,9 @@ impl<'e> Breaker<'e> {
             font = (ex.asc, ex.desc);
         }
         if spaces_border > 0.0 {
-            (ex.asc, ex.desc) = (ex.asc.max(font.0 + spaces_border), ex.desc.max(font.1 + spaces_border));
+            // Their box is no taller than they are, nor than the line's text with the border's room.
+            ex.asc = ex.asc.max(spaces.0.min(font.0 + spaces_border));
+            ex.desc = ex.desc.max(spaces.1.min(font.1 + spaces_border));
         }
         ex
     }
