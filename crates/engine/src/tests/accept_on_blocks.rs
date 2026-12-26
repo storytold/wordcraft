@@ -173,6 +173,286 @@ fn a_move_with_an_end_in_a_block_is_resolved_at_both_ends() {
     }
 }
 
+fn refused(s: &mut Session, command: &str, tag: &str) {
+    // Review must refuse the same edit as Delete, without resolving the rest of the selection.
+    let field = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == tag).unwrap();
+    let (anchor, focus) = if field.control.lock.can_delete() {
+        (field.content_start(), field.end)
+    } else {
+        (field.start, Pos { off: field.end.off + wordcraft_doc::para::OBJ.len_utf8(), ..field.end })
+    };
+    let mut direct = Session::new(s.doc.clone());
+    run(&mut direct, "select.range", json!({"anchor": anchor, "focus": focus}));
+    let error = direct.run("text.delete", &json!({})).unwrap_err();
+    assert_eq!(direct.doc, s.doc);
+    let (sel, undo, redo) = (s.sel.clone(), s.undo_depth(), s.can_redo());
+    let pieces = s.column_segments().map(<[_]>::to_vec);
+    let before = written(s);
+    assert_eq!(s.run(command, &json!({})), Err(error), "{command}: {before} became {}", written(s));
+    assert_eq!(s.doc, direct.doc);
+    assert_eq!(s.sel, sel);
+    assert_eq!(s.column_segments(), pieces.as_deref());
+    assert_eq!((s.undo_depth(), s.can_redo()), (undo, redo));
+}
+
+/// Wrapping abc gives both markers the revision of a, but bc is untracked. The last
+/// cell has a change that the reverse pass would resolve before reaching the field.
+fn split_field(insertion: bool) -> Session {
+    let mut s = table(&[&["1", "first"], &["2", if insertion { "bc" } else { "abc" }], &["3", "xyz"]]);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    for row in [1, 2] {
+        let start = cell(row, 1);
+        if insertion {
+            run(&mut s, "caret.set", json!({"pos": start}));
+            run(&mut s, "text.insert", json!({"text": "a", "raw": true}));
+        } else {
+            run(&mut s, "select.range", json!({"anchor": start, "focus": Pos { off: 1, ..start.clone() }}));
+            run(&mut s, "text.delete", json!({}));
+        }
+    }
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    run(&mut s, "select.range", json!({"anchor": cell(1, 1), "focus": Pos { off: 3, ..cell(1, 1) }}));
+    run(&mut s, "developer.plainText", json!({"tag": "field"}));
+    run(&mut s, "developer.properties", json!({"control": "field", "lockDelete": true}));
+    run(&mut s, "caret.set", json!({"pos": cell(0, 1)}));
+    run(&mut s, "table.selectColumn", json!({}));
+    s
+}
+
+#[test]
+fn rejecting_disjoint_insertions_cannot_strip_a_delete_locked_field() {
+    let mut s = split_field(true);
+    refused(&mut s, "review.reject", "field");
+    run(&mut s, "review.accept", json!({}));
+    let kept = run(&mut s, "developer.control", json!({"control": "field"}));
+    assert_eq!(kept["text"], "abc");
+    assert_eq!(kept["lockDelete"], true);
+    assert_eq!(run(&mut s, "review.changes", json!({})), json!([]));
+}
+
+#[test]
+fn accepting_disjoint_deletions_cannot_strip_a_delete_locked_field() {
+    let mut s = split_field(false);
+    let before = s.doc.clone();
+    run(&mut s, "review.reject", json!({}));
+    let kept = s.doc.clone();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+    refused(&mut s, "review.accept", "field");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc, kept);
+}
+
+#[test]
+fn a_gap_in_a_removed_field_still_requires_permission_to_edit_its_text() {
+    let mut s = split_field(true);
+    run(&mut s, "developer.properties", json!({"control": "field", "lockDelete": false, "lockEdit": true}));
+    run(&mut s, "table.selectColumn", json!({}));
+    refused(&mut s, "review.reject", "field");
+    run(&mut s, "developer.properties", json!({"control": "field", "lockEdit": false}));
+    run(&mut s, "table.selectColumn", json!({}));
+    run(&mut s, "review.reject", json!({}));
+    assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+    assert_eq!(s.doc.para_at(&cell(1, 1)).unwrap().text, "bc");
+}
+
+#[test]
+fn reviewing_only_the_letter_keeps_the_delete_locked_field() {
+    let mut s = split_field(true);
+    let field = s.doc.control_ranges(StoryRef::Body).pop().unwrap();
+    let a = field.content_start();
+    let b = Pos { off: a.off + 1, ..a.clone() };
+    let mut direct = Session::new(s.doc.clone());
+    run(&mut direct, "select.range", json!({"anchor": a, "focus": b}));
+    run(&mut direct, "text.delete", json!({}));
+    run(&mut s, "select.range", json!({"anchor": a, "focus": b}));
+    let (before, sel) = (s.doc.clone(), s.sel.clone());
+    run(&mut s, "review.reject", json!({}));
+    assert_eq!(s.doc, direct.doc);
+    let kept = s.doc.control_ranges(StoryRef::Body).pop().unwrap();
+    assert_eq!(kept.control, field.control);
+    assert_eq!(s.doc.control_text(&kept), "bc");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+    assert_eq!(s.sel, sel);
+}
+
+#[test]
+fn rejecting_a_move_cannot_strip_its_destination_field_outside_the_column() {
+    let mut s = table(&[&["1", "2"], &["Move me. here", "there"]]);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "Move me."}));
+    run(&mut s, "edit.cut", json!({}));
+    run(&mut s, "caret.set", json!({"pos": cell(1, 1)}));
+    run(&mut s, "edit.paste", json!({}));
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    assert_eq!(s.doc.revisions.iter().filter(|r| r.move_name.is_some()).count(), 2);
+    let text = s.doc.para_at(&cell(1, 1)).unwrap().text.clone();
+    run(&mut s, "select.range", json!({"anchor": cell(1, 1), "focus": Pos { off: text.len(), ..cell(1, 1) }}));
+    run(&mut s, "developer.plainText", json!({"tag": "to"}));
+    run(&mut s, "developer.properties", json!({"control": "to", "lockDelete": true}));
+    run(&mut s, "caret.set", json!({"pos": cell(0, 0)}));
+    run(&mut s, "table.selectColumn", json!({}));
+    refused(&mut s, "review.rejectAndNext", "to");
+    run(&mut s, "review.accept", json!({}));
+    assert_eq!(run(&mut s, "developer.control", json!({"control": "to"}))["text"], text);
+    assert_eq!(run(&mut s, "review.changes", json!({})), json!([]));
+}
+
+#[test]
+fn resolving_at_just_one_marker_cannot_orphan_a_delete_locked_field() {
+    let mut s = split_field(true);
+    let field = s.doc.control_ranges(StoryRef::Body).pop().unwrap();
+    let a = field.content_start();
+    let after = Pos { off: field.end.off + wordcraft_doc::para::OBJ.len_utf8(), ..field.end.clone() };
+    for (anchor, focus) in [(field.start, Pos { off: a.off + 1, ..a }), (field.end, after)] {
+        run(&mut s, "select.range", json!({"anchor": anchor, "focus": focus}));
+        refused(&mut s, "review.reject", "field");
+    }
+}
+
+/// Two changes inside plain text fields. The middle field may be locked against editing;
+/// the last can be filled but not deleted. The locked first field has no change at all.
+fn field_column(insertion: bool, locked: bool) -> Session {
+    let mut s = table(&[&["1", "fixed"], &["2", "abc"], &["3", "xyz"]]);
+    for text in ["fixed", "abc", "xyz"] {
+        run(&mut s, "select.text", json!({"text": text}));
+        run(&mut s, "developer.plainText", json!({"tag": text}));
+    }
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    for letter in ["b", "y"] {
+        run(&mut s, "select.text", json!({"text": letter}));
+        if insertion {
+            run(&mut s, "select.collapse", json!({}));
+            run(&mut s, "text.insert", json!({"text": "+", "raw": true}));
+        } else {
+            run(&mut s, "text.delete", json!({}));
+        }
+    }
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    run(&mut s, "developer.properties", json!({"control": "fixed", "lockEdit": true}));
+    run(&mut s, "developer.properties", json!({"control": "abc", "lockEdit": locked}));
+    run(&mut s, "developer.properties", json!({"control": "xyz", "lockDelete": true}));
+    if !locked {
+        run(&mut s, "review.restrict", json!({"mode": "forms"}));
+    }
+    run(&mut s, "caret.set", json!({"pos": cell(0, 1)}));
+    run(&mut s, "table.selectColumn", json!({}));
+    s
+}
+
+#[test]
+fn rejecting_an_insertion_in_a_locked_field_refuses_the_whole_column() {
+    refused(&mut field_column(true, true), "review.reject", "abc");
+}
+
+#[test]
+fn accepting_a_deletion_in_a_locked_field_refuses_the_whole_column() {
+    refused(&mut field_column(false, true), "review.accept", "abc");
+}
+
+#[test]
+fn a_locked_change_can_still_be_visited_and_kept() {
+    let mut s = field_column(true, true);
+    run(&mut s, "caret.set", json!({"pos": cell(0, 1)}));
+    run(&mut s, "review.nextChange", json!({}));
+    assert_eq!(s.sel.anchor.path, cell(1, 1).path);
+    refused(&mut s, "review.reject", "abc");
+    run(&mut s, "review.acceptAndNext", json!({}));
+    assert_eq!(s.sel.anchor.path, cell(2, 1).path);
+    assert_eq!(s.selected_text(), "+");
+}
+
+#[test]
+fn review_can_keep_locked_text_and_remove_text_in_fillable_fields() {
+    for (insertion, command, locked, expected) in [
+        (true, "review.accept", true, ["fixed", "a+bc", "x+yz"]),
+        (false, "review.reject", true, ["fixed", "abc", "xyz"]),
+        (true, "review.reject", false, ["fixed", "abc", "xyz"]),
+        (false, "review.accept", false, ["fixed", "ac", "xz"]),
+    ] {
+        let mut s = field_column(insertion, locked);
+        let before = s.doc.clone();
+        run(&mut s, command, json!({}));
+        let fields = s.doc.control_ranges(StoryRef::Body);
+        assert_eq!(fields.iter().map(|r| s.doc.control_text(r)).collect::<Vec<_>>(), expected);
+        assert_eq!(run(&mut s, "review.changes", json!({})), json!([]));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+    }
+}
+
+#[test]
+fn rejecting_a_break_cannot_join_paragraphs_inside_a_locked_field() {
+    let mut s = table(&[&["1", "2"], &["3", "alpha beta"]]);
+    run(&mut s, "select.text", json!({"text": "alpha beta"}));
+    run(&mut s, "developer.richText", json!({"tag": "field"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "beta"}));
+    run(&mut s, "select.collapse", json!({}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    run(&mut s, "developer.properties", json!({"control": "field", "lockEdit": true}));
+    run(&mut s, "table.selectColumn", json!({}));
+    refused(&mut s, "review.reject", "field");
+}
+
+#[test]
+fn rejecting_a_whole_inserted_control_checks_its_deletion_lock_across_runs() {
+    for lock_delete in [false, true] {
+        let mut s = table(&[&["1", "2"], &["3", ""]]);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "text.insert", json!({"text": "abc", "raw": true}));
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        // Wrapping the insertion puts its revision on both markers. Bold splits the run.
+        run(&mut s, "select.text", json!({"text": "abc"}));
+        run(&mut s, "developer.plainText", json!({"tag": "field"}));
+        run(&mut s, "select.text", json!({"text": "b"}));
+        run(&mut s, "format.bold", json!({}));
+        run(&mut s, "developer.properties", json!({"control": "field", "lockEdit": !lock_delete, "lockDelete": lock_delete}));
+        run(&mut s, "table.selectColumn", json!({}));
+        if lock_delete {
+            refused(&mut s, "review.reject", "field");
+        } else {
+            let before = s.doc.clone();
+            run(&mut s, "review.reject", json!({}));
+            assert!(s.doc.control_ranges(StoryRef::Body).is_empty());
+            assert!(s.doc.para_at(&cell(1, 1)).unwrap().is_empty());
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, before);
+        }
+    }
+}
+
+#[test]
+fn reviewing_a_move_checks_the_end_removed_outside_the_column() {
+    for (command, column, locked) in [("review.acceptAndNext", 1, "from"), ("review.rejectAndNext", 0, "to")] {
+        let mut s = table(&[&["1", "2"], &["a Move this. b", "x yz"]]);
+        for (text, tag) in [("a Move this. b", "from"), ("x yz", "to")] {
+            run(&mut s, "select.text", json!({"text": text}));
+            run(&mut s, "developer.plainText", json!({"tag": tag}));
+        }
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "select.text", json!({"text": "Move this."}));
+        run(&mut s, "edit.cut", json!({}));
+        run(&mut s, "select.text", json!({"text": "yz"}));
+        run(&mut s, "select.collapse", json!({}));
+        run(&mut s, "edit.paste", json!({}));
+        run(&mut s, "review.trackChanges", json!({"value": false}));
+        assert_eq!(s.doc.revisions.iter().filter(|r| r.move_name.is_some()).count(), 2);
+        run(&mut s, "developer.properties", json!({"control": locked, "lockEdit": true}));
+        run(&mut s, "caret.set", json!({"pos": cell(0, column)}));
+        run(&mut s, "table.selectColumn", json!({}));
+        refused(&mut s, command, locked);
+        // The other decision keeps the locked end. It may remove the selected end.
+        let choice = if column == 1 { "review.reject" } else { "review.accept" };
+        let before = run(&mut s, "developer.control", json!({"control": locked}));
+        run(&mut s, choice, json!({}));
+        assert_eq!(run(&mut s, "developer.control", json!({"control": locked})), before);
+        assert_eq!(run(&mut s, "review.changes", json!({})), json!([]));
+    }
+}
+
 /// The corners of this block are the first and the last letter of the text. It is no selection of the
 /// whole document all the same, so a changed style stays to be reviewed.
 #[test]

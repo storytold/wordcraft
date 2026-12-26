@@ -369,6 +369,21 @@ pub fn check_delete(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
 /// Check a batch before editing, reading the story's control ranges only once. An empty
 /// control list needs no per-match work, including for large Replace All operations.
 pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl IntoIterator<Item = (&'a Pos, &'a Pos)>) -> Result<(), CmdError> {
+    check_ranges(s, story, deletions, true)
+}
+
+/// Unlike `Document::delete_range`, resolving tracked runs deletes the markers in the
+/// runs themselves. Losing even one breaks the control; the other may be in a separate run.
+pub(super) fn check_run_deletions(s: &mut Session, story: StoryRef, runs: &[(Pos, Pos)]) -> Result<(), CmdError> {
+    check_ranges(s, story, runs.iter().map(|(a, b)| (a, b)), false)
+}
+
+fn check_ranges<'a>(
+    s: &mut Session,
+    story: StoryRef,
+    deletions: impl IntoIterator<Item = (&'a Pos, &'a Pos)>,
+    keep_unpaired_markers: bool,
+) -> Result<(), CmdError> {
     let controls = s.doc.control_ranges(story);
     if controls.is_empty() {
         return Ok(());
@@ -382,7 +397,9 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
             let whole = (&a.path, a.off) <= (&r.start.path, r.start.off) && (&r.end.path, r.end.off + w) <= (&b.path, b.off);
             let cs = r.content_start();
             let touches = (&a.path, a.off) < (&r.end.path, r.end.off) && (&b.path, b.off) > (&cs.path, cs.off);
-            if whole && !r.control.lock.can_delete() {
+            let covers = |p: &Pos| a <= p && p < b;
+            let loses_marker = !keep_unpaired_markers && (covers(&r.start) || covers(&r.end));
+            if (whole || loses_marker) && !r.control.lock.can_delete() {
                 return Err(locked(s, CANT_DELETE));
             }
             if !whole && touches && !r.control.lock.can_edit() {
