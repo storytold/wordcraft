@@ -584,6 +584,36 @@ fn tracking_a_cross_reference_keeps_its_bookmark_separate_from_the_field() {
 }
 
 #[test]
+fn tracking_a_cross_reference_in_its_target_paragraph_keeps_the_field_at_the_caret() {
+    for protected in [false, true] {
+        let mut s = Session::new(Document::from_text("Kilns here"));
+        s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+        if protected {
+            s.run("review.restrict", &json!({"mode": "trackedChanges"})).unwrap();
+        } else {
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        }
+        s.run("select.text", &json!({"text": "here"})).unwrap();
+        s.run("insert.crossReference", &json!({"to": "heading", "target": "Kilns"})).unwrap();
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        let field = p.objects_with_offsets().find(|(_, o)| matches!(o, InlineObject::Field { .. })).map(|(off, _)| off).expect("field");
+        // The new bookmark marks shift the caret: the field still sits where the selection began.
+        assert!(p.text[..field].ends_with("Kilns "), "the field is at the caret: {:?}", p.text);
+        let changes = s.run("review.changes", &json!({})).unwrap();
+        assert!(
+            changes.as_array().unwrap().iter().any(|c| c["kind"] == "insert" && c["start"]["off"] == field),
+            "the field is a tracked insertion: {changes}"
+        );
+        if protected {
+            s.run("review.restrict", &json!({"stop": true})).unwrap();
+        }
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Kilns here");
+        assert!(fields(&s).is_empty());
+    }
+}
+
+#[test]
 fn cross_references_point_at_real_bookmarks() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns\nSee here."));
     s.run("caret.docStart", &json!({})).unwrap();

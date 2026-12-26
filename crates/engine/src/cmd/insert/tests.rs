@@ -34,6 +34,20 @@ fn rejecting_tracked_inline_fields_restores_the_original_text_after_reopening() 
             );
             let bytes = wordcraft_docx::write(&s.doc).unwrap();
             let mut reopened = Session::new(wordcraft_docx::read(&bytes).unwrap());
+            let (off, _) = reopened
+                .doc
+                .para_at(&Pos::body(0, 0))
+                .unwrap()
+                .objects_with_offsets()
+                .find(|(_, obj)| matches!(obj, InlineObject::Field { .. }))
+                .unwrap_or_else(|| panic!("{command}: the field is lost on reopening"));
+            let changes = reopened.run("review.changes", &json!({})).unwrap();
+            assert!(
+                changes.as_array().unwrap().iter().any(|change| {
+                    change["kind"] == "insert" && change["start"]["off"] == off && change["end"]["off"] == off + wordcraft_doc::para::OBJ.len_utf8()
+                }),
+                "{command}: {changes}"
+            );
             if protected {
                 reopened.run("review.restrict", &json!({"stop":true})).unwrap();
             }
