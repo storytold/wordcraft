@@ -1150,15 +1150,17 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // The pieces of a block (cells that aren't one run of the text, or a column selection).
     let block = crate::cmd::format::column_rows(s);
     let (a, b) = s.sel.ordered();
+    // A block can run between two occurrences of the same position in a repeated heading.
+    let is_block = block.is_some();
+    let ranged = is_block || a != b;
     // Capture this before text revisions are resolved: accepting a deletion or rejecting an
-    // insertion can change the body's end position. A block can have the same corners.
-    let whole_body = block.is_none() && a != b && a == s.doc.start_of(StoryRef::Body) && b == s.doc.end_of(StoryRef::Body);
+    // insertion can change the body's end position. A block can share the body's corners without covering it.
+    let whole_body = !is_block && ranged && a == s.doc.start_of(StoryRef::Body) && b == s.doc.end_of(StoryRef::Body);
     // A caret right before a tracked paragraph mark (and no tracked text around it): that mark.
     let mut caret_mark = None;
     // A caret in a paragraph whose own formatting changed (and no tracked text around it).
     let mut caret_props = None;
-    let ranged = a != b;
-    let (a, b) = if a == b {
+    let (a, b) = if !ranged {
         // The change at the caret: the run around it, else the paragraph mark right after it,
         // else the paragraph's formatting, else the table cell's.
         let found = s.doc.para_at(&a).and_then(|p| revision_span(p, a.off));
@@ -1211,7 +1213,8 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             let from = if path == a.path { a.off } else { 0 };
             let to = if path == b.path { b.off } else { s.doc.para(a.story, &path).map_or(0, Paragraph::len) };
             let mark = path != b.path || end.as_ref() == Some(&path);
-            let props = (ranged && (mark || to > from)) || caret_props.as_ref() == Some(&path);
+            // A block takes the last empty cell's paragraph formatting, but not its mark.
+            let props = is_block || (ranged && (mark || to > from)) || caret_props.as_ref() == Some(&path);
             collect_removals(s, a.story, &path, (from, to), mark, removes, &mut removed);
             paras.push((a.story, path, (from, to), (mark, props)));
         }

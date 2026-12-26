@@ -146,6 +146,31 @@ fn a_block_of_cells_is_resolved_like_the_same_cells_in_rows() {
     }
 }
 
+#[test]
+fn a_block_takes_the_last_empty_cells_paragraph_formatting_but_not_its_mark() {
+    let mut s = table(&[&["1", ""], &["2", ""]]);
+    let last = cell(1, 1);
+    let original = s.doc.para_at(&last).unwrap().props.align;
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "table.selectColumn", json!({}));
+    run(&mut s, "para.align", json!({"value": "center"}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    let p = s.doc.para_at(&last).unwrap();
+    assert!(p.props.fmt_change.is_some() && p.mark.fmt_change.is_some());
+    for (command, align) in [("review.accept", p.props.align), ("review.reject", original)] {
+        run(&mut s, command, json!({}));
+        let p = s.doc.para_at(&last).unwrap();
+        assert!(p.props.fmt_change.is_none(), "{command} left the last cell's alignment tracked");
+        assert_eq!(p.props.align, align);
+        assert!(p.mark.fmt_change.is_some());
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // Whole rows are a stream ending at the start of the empty paragraph.
+    run(&mut s, "table.selectTable", json!({}));
+    run(&mut s, "review.reject", json!({}));
+    assert!(s.doc.para_at(&last).unwrap().props.fmt_change.is_some());
+}
+
 /// A move goes with whichever of its ends is in the block, also if the other end is in another piece.
 #[test]
 fn a_move_with_an_end_in_a_block_is_resolved_at_both_ends() {
@@ -589,6 +614,43 @@ fn overlapping_pieces_of_a_repeated_heading_row_are_resolved_once() {
     let (pieces, left, text) = rejected(s, StoryRef::Body, &cell(0, 0).path);
     assert!(pieces.iter().any(|p| *p != pieces[0] && p.start < pieces[0].end && pieces[0].start < p.end), "they overlap: {pieces:?}");
     assert_eq!(text, left);
+}
+
+#[test]
+fn a_column_with_equal_corners_resolves_the_text_in_a_repeated_heading() {
+    let mut s = repeated_heading("mirrored");
+    let start = cell(0, 0);
+    run(&mut s, "text.insert", json!({"text": "x", "raw": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "text.insert", json!({"text": "²", "raw": true}));
+    let end = s.sel.focus.clone();
+    run(&mut s, "caret.set", json!({"pos": cell(0, 1)}));
+    run(&mut s, "text.insert", json!({"text": "next", "raw": true}));
+
+    // With no width the block acts like a caret: visit the insertion without rejecting it.
+    run(&mut s, "select.column", json!({"anchor": start, "focus": start}));
+    run(&mut s, "review.reject", json!({}));
+    assert_eq!(s.selected_text(), "²");
+
+    // Alt-drag from the start of the heading to the same place on page two. The second
+    // copy stands further left, so the block covers its text but none of the first copy.
+    let rects = s.layout().selection_rects(&s.doc, &start, &end, 0);
+    let [from, to] = [rects[0], rects[1]].map(|(page, r)| json!({"page": page, "x": r.x, "y": r.y + r.h / 2.0}));
+    run(&mut s, "select.column", json!({"from": from, "to": to}));
+    assert_eq!(s.sel, crate::Selection::caret(start.clone()));
+    assert!(s.selected_text().contains("x²"));
+    run(&mut s, "review.rejectAndNext", json!({}));
+    assert_eq!(s.doc.para_at(&start).unwrap().text, "x");
+    assert_eq!(s.selected_text(), "next");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.selected_text().contains("x²"));
+
+    // The same block includes the cell's formatting as well as the insertion.
+    run(&mut s, "caret.set", json!({"pos": start}));
+    run(&mut s, "table.shading", json!({"color": "FFFF00"}));
+    run(&mut s, "select.column", json!({"from": from, "to": to}));
+    run(&mut s, "review.acceptAndNext", json!({}));
+    assert_eq!(s.selected_text(), "next");
 }
 
 /// With the end of the block on the second page, the lines there come before those of the first page.
