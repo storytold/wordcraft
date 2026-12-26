@@ -597,7 +597,7 @@ fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     save(s, v)
 }
 
-fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
+pub(crate) fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
     if open == output {
         return true;
     }
@@ -608,9 +608,15 @@ fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> 
     false
 }
 
-/// Guard a radio conversion before either the native or browser save mutates session state.
-pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &Value) -> Result<Option<&'static str>, String> {
-    // The writer's reading of the name, so a file named only `.rtf` or `.xml` is refused as it is written.
+fn check_radio_export(
+    doc: &wordcraft_doc::Document,
+    name: &str,
+    allow_flatten: bool,
+    word_advice: &str,
+    unsupported_advice: &str,
+) -> Result<Option<&'static str>, String> {
+    // The writer's reading of the name, so a file named only `.docx`, `.rtf`, or `.xml` is
+    // guarded as it is written.
     let ext = crate::io::ext_of(name);
     let word_package = crate::io::is_word_package(&ext);
     // RTF has no radio groups either, and a save to it adopts the RTF file as the document's own
@@ -618,19 +624,35 @@ pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &
     if !(word_package || matches!(ext.as_str(), "xml" | "rtf")) || !doc.has_radio_controls() {
         return Ok(None);
     }
-    if !word_package || p::bool(params, "copy") != Some(true) || p::bool(params, "flattenRadioControls") != Some(true) {
-        let advice = if word_package {
-            "Save as ODT, or use File › Export to make a Word copy with locked radio choices (automation: set `copy` and `flattenRadioControls`)."
-                .to_string()
-        } else {
-            format!(
-                "Save as ODT, or use File › Export to make a .docx copy with locked radio choices instead (automation: set `copy` and `flattenRadioControls`); an .{ext} file cannot hold them."
-            )
-        };
+    if !word_package || !allow_flatten {
+        let advice = if word_package { word_advice.to_string() } else { format!("{unsupported_advice}; an .{ext} file cannot hold them.") };
         let what = if ext == "rtf" { "RTF files" } else { "Word files" };
         return Err(format!("{what} cannot keep editable radio groups. {advice}"));
     }
     Ok(Some("Radio choices in the Word copy are locked labels. Save as ODT to keep editable groups."))
+}
+
+/// Guard a radio conversion before either the native or browser save mutates session state.
+pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &Value) -> Result<Option<&'static str>, String> {
+    check_radio_export(
+        doc,
+        name,
+        p::bool(params, "copy") == Some(true) && p::bool(params, "flattenRadioControls") == Some(true),
+        "Save as ODT, or use File › Export to make a Word copy with locked radio choices (automation: set `copy` and `flattenRadioControls`).",
+        "Save as ODT, or use File › Export to make a .docx copy with locked radio choices instead (automation: set `copy` and `flattenRadioControls`)",
+    )
+}
+
+/// Guard a radio conversion for a command that always writes a separate copy (such as
+/// `mailings.finish` with `path`), where no `copy` parameter exists.
+pub(crate) fn radio_copy_warning(doc: &wordcraft_doc::Document, name: &str, flatten: bool) -> Result<Option<&'static str>, String> {
+    check_radio_export(
+        doc,
+        name,
+        flatten,
+        "Save as ODT, or pass `flattenRadioControls: true` to write a Word copy with locked radio choices.",
+        "Save as ODT, or write a .docx copy with `flattenRadioControls: true` for locked radio choices",
+    )
 }
 
 /// How a copy is written: Print Markup from the command's `markup`, else the File › Print
