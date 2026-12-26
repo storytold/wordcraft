@@ -4,11 +4,15 @@
 //! Export writes UTF-8 with CRLF line ends; list paragraphs get their label and a tab, table
 //! cells are separated by tabs; footnotes and endnotes follow the text as `[mark] note`.
 
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use wordcraft_doc::numbering::Counters;
 use wordcraft_doc::{Document, Paragraph, para_block};
 
 pub use wordcraft_doc::encoding::cp1252;
 
-use crate::model::{FBlock, FlowOpts, Fmt, Inline, ListCounter, from_doc_with, part_flow};
+use crate::model::{FBlock, FlowOpts, Fmt, Inline, from_doc_with, part_flow};
 
 #[cfg(test)]
 mod legacy_oracle_tests;
@@ -92,20 +96,109 @@ pub fn import_on(bytes: &[u8], page: &wordcraft_doc::SectionProps) -> Document {
     doc
 }
 
+fn para_label(doc: &Document, p: &Paragraph, counters: &mut Counters) -> Option<(u8, String)> {
+    let n = p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
+    let (label, def) = counters.next_label(&doc.numbering, n.num, n.level)?;
+    let font = doc.styles.resolve_char(p.props.style.as_deref(), &p.mark.clone().overlaid(&def.chr)).font;
+    let label = wordcraft_doc::symbol_fonts::map_text(&font, &label);
+    (!label.is_empty()).then_some((n.level.min(8), label))
+}
+
+fn visible_note_ids(p: &Paragraph) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut k = 0usize;
+    for (range, props) in p.run_ranges() {
+        let hidden = props.hidden.unwrap_or(false) || props.del.is_some();
+        for c in p.text[range].chars() {
+            if c == wordcraft_doc::para::OBJ {
+                if !hidden && let Some(wordcraft_doc::InlineObject::NoteRef { id, .. }) = p.objects.get(k) {
+                    ids.push(*id);
+                }
+                k += 1;
+            }
+        }
+    }
+    ids
+}
+
+struct LabelCollector<'a> {
+    doc: &'a Document,
+    shared: &'a craft_wordmodel::Document,
+    opts: FlowOpts,
+    counters: Counters,
+    out: VecDeque<Option<(u8, String)>>,
+    note_ids: VecDeque<u32>,
+}
+
+impl<'a> LabelCollector<'a> {
+    fn collect(
+        &mut self,
+        flow_blocks: &[FBlock],
+        doc_blocks: &[Arc<wordcraft_doc::Block>],
+        shared_blocks: &[Arc<craft_wordmodel::Block>],
+        depth: usize,
+    ) -> usize {
+        let mut fi = 0;
+        for (db, sb) in doc_blocks.iter().zip(shared_blocks) {
+            match (&**db, &**sb) {
+                (wordcraft_doc::Block::Para(dp), craft_wordmodel::Block::Para(_)) => {
+                    let label = para_label(self.doc, dp, &mut self.counters);
+                    if dp.section.is_some() {
+                        self.counters.section_break(&self.doc.numbering);
+                    }
+                    if self.opts.notes {
+                        self.note_ids.extend(visible_note_ids(dp));
+                    }
+                    let pieces = part_flow(self.shared, &vec![sb.clone()], self.opts).len().max(1);
+                    self.out.push_back(label);
+                    for _ in 1..pieces {
+                        self.out.push_back(None);
+                    }
+                    fi += pieces;
+                }
+                (wordcraft_doc::Block::Table(dt), craft_wordmodel::Block::Table(st)) => {
+                    if let Some(FBlock::Table(ft)) = flow_blocks.get(fi) {
+                        if depth <= 8 {
+                            for ((dr, sr), fr) in dt.rows.iter().zip(&st.rows).zip(&ft.rows) {
+                                for ((dc, sc), fc) in dr.cells.iter().zip(&sr.cells).zip(fr.iter().skip(sr.first_grid())) {
+                                    if !fc.covered {
+                                        self.collect(&fc.blocks, &dc.blocks, &sc.blocks, depth + 1);
+                                    }
+                                }
+                            }
+                        }
+                        fi += 1;
+                    } else {
+                        // `craft_flow` flattens tables at `depth >= MAX_DEPTH` into their cells'
+                        // blocks in place instead of emitting an `FBlock::Table`.
+                        for (dr, sr) in dt.rows.iter().zip(&st.rows) {
+                            for (dc, sc) in dr.cells.iter().zip(&sr.cells) {
+                                let rest = flow_blocks.get(fi..).unwrap_or(&[]);
+                                fi += self.collect(rest, &dc.blocks, &sc.blocks, depth);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    fi += 1;
+                }
+            }
+        }
+        fi
+    }
+}
+
 /// `starts` (body level only) says which of `blocks` begin a paragraph of the document rather
 /// than continue one after a page break inside it.
-fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, lists: &mut ListCounter, depth: usize) {
+fn blocks_text(blocks: &[FBlock], starts: &[bool], labels: &mut VecDeque<Option<(u8, String)>>, out: &mut Vec<String>, depth: usize) {
     for (i, b) in blocks.iter().enumerate() {
         match b {
             FBlock::Para(p) => {
                 let mut line = String::new();
-                match p.list {
-                    Some(li) => {
-                        line.push_str(&"\t".repeat(li.level as usize));
-                        line.push_str(&lists.label(li));
-                        line.push('\t');
-                    }
-                    None => lists.reset(),
+                if let Some((level, label)) = labels.pop_front().flatten() {
+                    line.push_str(&"\t".repeat(level as usize));
+                    line.push_str(&label);
+                    line.push('\t');
                 }
                 let text = p.shown_text();
                 if depth == 0 {
@@ -129,7 +222,6 @@ fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, lists:
                 out.push(line);
             }
             FBlock::Table(t) => {
-                lists.reset();
                 let cols = t.cols();
                 for row in &t.rows {
                     let mut cells: Vec<String> = Vec::new();
@@ -138,7 +230,7 @@ fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, lists:
                             cells.push(String::new());
                         } else {
                             let mut parts = Vec::new();
-                            blocks_text(&c.blocks, &[], &mut parts, &mut ListCounter::default(), depth + 1);
+                            blocks_text(&c.blocks, &[], labels, &mut parts, depth + 1);
                             parts.retain(|part| !part.is_empty());
                             // Flatten structural separators while preserving spaces typed in the cell.
                             cells.push(
@@ -161,9 +253,9 @@ fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, lists:
 }
 
 /// A note's text on one line: its paragraphs and cells apart by a space.
-fn note_text(blocks: &[FBlock]) -> String {
+fn note_text(blocks: &[FBlock], labels: &mut VecDeque<Option<(u8, String)>>) -> String {
     let mut lines = Vec::new();
-    blocks_text(blocks, &[], &mut lines, &mut ListCounter::default(), 1);
+    blocks_text(blocks, &[], labels, &mut lines, 1);
     let text = lines.join(" ").replace('\u{000E}', " ");
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -171,19 +263,35 @@ fn note_text(blocks: &[FBlock]) -> String {
 /// Puts the mark of each note reference in the text as `[mark]` and adds its `[mark] note` line to
 /// `notes`. Footnotes and endnotes share one numbering, so no two automatic marks are the same; a
 /// custom mark takes a number too, as in the layout.
-fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>) {
+fn mark_notes(blocks: &mut [FBlock], doc: &Document, shared: &craft_wordmodel::Document, note_ids: &mut VecDeque<u32>, notes: &mut Vec<String>) {
     for b in blocks {
         match b {
             FBlock::Para(p) => {
                 for i in &mut p.inlines {
                     if let Inline::Note { custom, blocks, .. } = i {
+                        let note_id = note_ids.pop_front();
                         // A reference whose note isn't in the document (a copied fragment has only
                         // the body) has no text to show: it leaves no mark and no note.
                         let mark = if blocks.is_empty() {
                             String::new()
                         } else {
                             let mark = if custom.is_empty() { format!("[{}]", notes.len() + 1) } else { format!("[{custom}]") };
-                            notes.push(format!("{mark} {}", note_text(blocks)));
+                            let mut labels = VecDeque::new();
+                            if let Some(id) = note_id
+                                && let (Some(dp), Some(sp)) = (doc.parts.get(&id), shared.parts.get(&id))
+                            {
+                                let mut collector = LabelCollector {
+                                    doc,
+                                    shared,
+                                    opts: FlowOpts::default(),
+                                    counters: Counters::default(),
+                                    out: VecDeque::new(),
+                                    note_ids: VecDeque::new(),
+                                };
+                                collector.collect(blocks, &dp.blocks, &sp.blocks, 1);
+                                labels = collector.out;
+                            }
+                            notes.push(format!("{mark} {}", note_text(blocks, &mut labels)));
                             mark
                         };
                         *i = Inline::Text(mark, Fmt::default());
@@ -192,7 +300,7 @@ fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>) {
             }
             FBlock::Table(t) => {
                 for c in t.rows.iter_mut().flatten().filter(|c| !c.covered) {
-                    mark_notes(&mut c.blocks, notes);
+                    mark_notes(&mut c.blocks, doc, shared, note_ids, notes);
                 }
             }
         }
@@ -221,10 +329,12 @@ pub fn export(doc: &Document) -> Vec<u8> {
         })
         .collect();
     let starts = if starts.len() == flow.blocks.len() { starts } else { Vec::new() };
+    let mut collector = LabelCollector { doc, shared: &shared, opts, counters: Counters::default(), out: VecDeque::new(), note_ids: VecDeque::new() };
+    collector.collect(&flow.blocks, &doc.body, &shared.body, 0);
     let mut notes = Vec::new();
-    mark_notes(&mut flow.blocks, &mut notes);
+    mark_notes(&mut flow.blocks, doc, &shared, &mut collector.note_ids, &mut notes);
     let mut lines = Vec::new();
-    blocks_text(&flow.blocks, &starts, &mut lines, &mut ListCounter::default(), 0);
+    blocks_text(&flow.blocks, &starts, &mut collector.out, &mut lines, 0);
     if !notes.is_empty() {
         lines.push(String::new());
         lines.extend(notes);
@@ -379,12 +489,164 @@ mod tests {
 
         let mut out = Vec::new();
         let blocks = vec![FBlock::Table(t)];
-        blocks_text(&blocks, &[], &mut out, &mut ListCounter::default(), 0);
+        blocks_text(&blocks, &[], &mut VecDeque::new(), &mut out, 0);
 
         assert_eq!(out.len(), 2);
         // The second field pads the two-column span of the first cell.
         assert_eq!(out[0], "Merged Header Item With Breaks\t\tCol 3");
         // Row 2: Covered cell is empty -> "\tRow 2 Col 2\tRow 2 Col 3"
         assert_eq!(out[1], "\tRow 2 Col 2\tRow 2 Col 3");
+    }
+
+    /// #11625: plain-text export uses document numbering so formats, restarts and custom bullets
+    /// match what the document displays.
+    #[test]
+    fn txt_export_preserves_list_format_restarts_and_custom_bullets() {
+        use wordcraft_doc::ListKind;
+        use wordcraft_doc::props::NumRef;
+
+        let mut doc = Document::new();
+        let roman = Arc::make_mut(&mut doc.numbering).add_list(ListKind::LowerRoman);
+        let restarted = Arc::make_mut(&mut doc.numbering).restart(roman).unwrap();
+        let star = Arc::make_mut(&mut doc.numbering).add_list(ListKind::BulletChar('★'));
+
+        let item = |text, num, level| {
+            let mut p = Paragraph::with_text(text, CharProps::default());
+            p.props.numbering = Some(NumRef { num, level });
+            para_block(p)
+        };
+        doc.body = vec![
+            item("one", roman, 0),
+            item("two", roman, 0),
+            item("three", roman, 0),
+            item("four", restarted, 0),
+            item("five", restarted, 0),
+            item("six", star, 0),
+        ];
+
+        assert_eq!(String::from_utf8(export(&doc)).unwrap(), "i.\tone\r\nii.\ttwo\r\niii.\tthree\r\ni.\tfour\r\nii.\tfive\r\n★\tsix");
+    }
+
+    #[test]
+    fn txt_export_keeps_nested_list_levels_and_continues_past_empty_paragraphs() {
+        use wordcraft_doc::ListKind;
+        use wordcraft_doc::props::NumRef;
+
+        let mut doc = Document::new();
+        let num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Numbered);
+
+        let item = |text, level| {
+            let mut p = Paragraph::with_text(text, CharProps::default());
+            p.props.numbering = Some(NumRef { num, level });
+            para_block(p)
+        };
+        doc.body = vec![item("first", 0), item("sub", 1), para_block(Paragraph::with_text("", CharProps::default())), item("second", 0)];
+
+        assert_eq!(String::from_utf8(export(&doc)).unwrap(), "1.\tfirst\r\n\ta.\tsub\r\n\r\n2.\tsecond");
+    }
+
+    #[test]
+    fn txt_export_maps_symbol_bullet_from_paragraph_mark_font() {
+        use wordcraft_doc::ListKind;
+        use wordcraft_doc::props::NumRef;
+
+        let mut doc = Document::new();
+        let num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::BulletChar('\u{F0B7}'));
+        Arc::make_mut(&mut doc.numbering).abstracts[0].levels[0].chr.font = None;
+
+        let mut p = Paragraph::with_text("item", CharProps::default());
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        p.mark.font = Some("Symbol".into());
+        doc.body = vec![para_block(p)];
+
+        assert_eq!(String::from_utf8(export(&doc)).unwrap(), "•\titem");
+    }
+
+    #[test]
+    fn txt_export_aligns_labels_after_table_row_with_leading_grid_padding() {
+        use wordcraft_doc::ListKind;
+        use wordcraft_doc::props::NumRef;
+
+        let mut doc = Document::new();
+        let num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Numbered);
+        let item = |text| {
+            let mut p = Paragraph::with_text(text, CharProps::default());
+            p.props.numbering = Some(NumRef { num, level: 0 });
+            para_block(p)
+        };
+
+        let mut nested = Table::new(1, 1, 80.0);
+        nested.rows[0].cells[0].blocks = vec![item("nested")];
+
+        let mut outer = Table::new(1, 1, 200.0);
+        outer.rows[0].props.grid_before = 1;
+        outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(nested))];
+
+        doc.body = vec![Arc::new(Block::Table(outer)), item("after")];
+
+        assert_eq!(String::from_utf8(export(&doc)).unwrap(), "\t1. nested\r\n2.\tafter");
+    }
+
+    #[test]
+    fn txt_export_maps_symbol_bullet_from_paragraph_style_font() {
+        use wordcraft_doc::ListKind;
+        use wordcraft_doc::props::NumRef;
+
+        let mut doc = Document::new();
+        Arc::make_mut(&mut doc.styles).get_mut("Normal").unwrap().chr.font = Some("Symbol".into());
+        let num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::BulletChar('\u{F0B7}'));
+        Arc::make_mut(&mut doc.numbering).abstracts[0].levels[0].chr.font = None;
+
+        let mut p = Paragraph::with_text("item", CharProps::default());
+        p.props.style = Some("Normal".into());
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        doc.body = vec![para_block(p)];
+
+        assert_eq!(String::from_utf8(export(&doc)).unwrap(), "•\titem");
+    }
+
+    #[test]
+    fn txt_export_keeps_list_labels_inside_footnotes() {
+        use wordcraft_doc::para::NoteKind;
+        use wordcraft_doc::props::NumRef;
+        use wordcraft_doc::{InlineObject, ListKind, PartKind, Pos};
+
+        let mut doc = Document::from_text("Main.");
+        let num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::LowerRoman);
+        let item = |text| {
+            let mut p = Paragraph::with_text(text, CharProps::default());
+            p.props.numbering = Some(NumRef { num, level: 0 });
+            para_block(p)
+        };
+        let id = doc.add_part(PartKind::Footnote, vec![item("first"), item("second")]);
+        doc.insert_object(&Pos::body(0, 5), InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() }, &Default::default())
+            .unwrap();
+
+        assert_eq!(String::from_utf8(export(&doc)).unwrap(), "Main.[1]\r\n\r\n[1] i. first ii. second");
+    }
+
+    #[test]
+    fn txt_export_aligns_labels_across_nine_nested_tables() {
+        use wordcraft_doc::ListKind;
+        use wordcraft_doc::props::NumRef;
+
+        let mut doc = Document::new();
+        let num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Numbered);
+        let item = |text| {
+            let mut p = Paragraph::with_text(text, CharProps::default());
+            p.props.numbering = Some(NumRef { num, level: 0 });
+            para_block(p)
+        };
+
+        let mut inner = item("deep");
+        for _ in 0..9 {
+            let mut t = Table::new(1, 1, 100.0);
+            t.rows[0].cells[0].blocks = vec![inner];
+            inner = Arc::new(Block::Table(t));
+        }
+
+        doc.body = vec![inner, item("after")];
+
+        assert_eq!(String::from_utf8(export(&doc)).unwrap(), "1. deep\r\n2.\tafter");
     }
 }
