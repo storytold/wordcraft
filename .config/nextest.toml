@@ -1,3 +1,15 @@
 # Minimum cargo-nextest for this repository: GHSA-vc25-qg58-w57c is fixed in 0.9.150 and CI
 # installs exactly that version, so an older nextest refuses to run (exit 92 REQUIRED_VERSION_NOT_MET).
 nextest-version = "0.9.150"
+
+# `cargo xtask test` and `cargo xtask ci`. The interface audit takes minutes in one test, so it starts
+# first and the others fill the remaining cores; its missing-translation report shows although it passes.
+[[profile.ci.overrides]]
+filter = 'package(wordcraft-ui-egui) & test(=i18n::audit::untranslated_interface_text)'
+priority = 100
+success-output = "immediate"
+
+# The next longest test, for the same reason.
+[[profile.ci.overrides]]
+filter = 'package(wordcraft-ui-egui) & test(=i18n::audit::the_arabic_interface_is_mirrored_and_never_panics)'
+priority = 90

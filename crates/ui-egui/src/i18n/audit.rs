@@ -415,9 +415,9 @@ fn runtime_data_is_exempt_and_wording_is_not() {
 }
 
 /// Fails on interface text drawn without going through the catalog, listed per UI state, and
-/// prints the missing-translation report (`report_catalog_gaps`). `cargo xtask i18n-report` runs it
-/// with `--nocapture`; `cargo xtask test` and `ci` run it that way instead of in the main test run.
-/// It can also run with the other tests: input is synthetic and timed by `TIME`, Read Aloud never
+/// prints the missing-translation report (`report_catalog_gaps`). `cargo xtask test` and `ci` run it
+/// with the other tests, where nextest's `ci` profile starts it first and shows its report; `cargo
+/// xtask i18n-report` runs it alone. It is safe beside other tests: input is synthetic and timed by `TIME`, Read Aloud never
 /// starts a speech thread, and process-wide names other tests change are gathered every frame.
 #[test]
 fn untranslated_interface_text() {
