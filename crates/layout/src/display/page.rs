@@ -495,7 +495,11 @@ pub(crate) fn rule_extent(b: &Border, odf: bool) -> f32 {
 /// How far a border line's ink reaches to either side of it: what a line it meets at a corner runs
 /// on by to close the corner, as Word's do.
 pub(crate) fn rule_reach(b: &Border, odf: bool) -> f32 {
-    rule_width(b).max(rule_extent(b, odf)) / 2.0
+    if b.style != BorderStyle::Double {
+        return rule_width(b) / 2.0;
+    }
+    // From the width its two lines are drawn at, which a thin one's own falls short of.
+    1.5 * rule_width(&Border { width: rule_extent(b, odf) / 3.0, ..*b })
 }
 
 /// `b` as [`rule`] draws it: a double line from the width of each of its lines, a third of ODF's.

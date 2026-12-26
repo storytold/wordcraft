@@ -113,37 +113,40 @@ fn a_page_border_runs_on_where_a_side_is_missing() {
 
 /// The top and bottom lines of a double box reach out as far as the ink of its side lines, round a
 /// page, a table and characters, drawn from each line's width: ODF gives the whole border's.
+/// Thin ones too, whose lines are drawn wider than they are.
 #[test]
 fn double_boxes_close_at_their_corners() {
     use crate::display::{DisplayOptions, Draw, Stroke, page_display};
-    let double = Border { style: BorderStyle::Double, ..line(1.5) };
-    let on_page = |d: &mut Document| d.last_section.page_borders = Some(Borders::box_(double));
-    let on_table = |d: &mut Document| {
-        let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
-        t.props.style = None;
-        t.props.borders = Some(Borders::box_(double));
-        d.insert_block(crate::StoryRef::Body, &crate::Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
-    };
-    let on_text = |d: &mut Document| {
-        d.format_range(&wordcraft_doc::Pos::body(0, 0), &wordcraft_doc::Pos::body(0, 4), &|c| c.border = Some(double)).unwrap();
-    };
-    let boxes: [(&str, &dyn Fn(&mut Document)); 3] = [("page", &on_page), ("table", &on_table), ("text", &on_text)];
     crate::test_fonts();
-    for (what, border) in boxes {
-        for odf in [false, true] {
-            let mut d = Document::from_text("Text\nAfter");
-            d.settings.odf = odf.then(Default::default);
-            border(&mut d);
-            let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
-            // The left ends of the level lines and of the upright ones' ink.
-            let (mut level, mut upright) = (f32::MAX, f32::MAX);
-            for i in page_display(&d, &l.pages[0], &DisplayOptions::default()) {
-                if let Draw::Line { x0, x1, width, stroke: Stroke::BorderDouble, .. } = i {
-                    assert!((width - if odf { 0.5 } else { 1.5 }).abs() < 0.01, "{what}, ODF {odf}: {width}");
-                    if x0 == x1 { upright = upright.min(x0 - 1.5 * width) } else { level = level.min(x0) }
+    for size in [1.5, 0.5] {
+        let double = Border { style: BorderStyle::Double, ..line(size) };
+        let on_page = |d: &mut Document| d.last_section.page_borders = Some(Borders::box_(double));
+        let on_table = |d: &mut Document| {
+            let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
+            t.props.style = None;
+            t.props.borders = Some(Borders::box_(double));
+            d.insert_block(crate::StoryRef::Body, &crate::Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        };
+        let on_text = |d: &mut Document| {
+            d.format_range(&wordcraft_doc::Pos::body(0, 0), &wordcraft_doc::Pos::body(0, 4), &|c| c.border = Some(double)).unwrap();
+        };
+        let boxes: [(&str, &dyn Fn(&mut Document)); 3] = [("page", &on_page), ("table", &on_table), ("text", &on_text)];
+        for (what, border) in boxes {
+            for odf in [false, true] {
+                let mut d = Document::from_text("Text\nAfter");
+                d.settings.odf = odf.then(Default::default);
+                border(&mut d);
+                let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+                // The left ends of the level lines and of the upright ones' ink.
+                let (mut level, mut upright) = (f32::MAX, f32::MAX);
+                for i in page_display(&d, &l.pages[0], &DisplayOptions::default()) {
+                    if let Draw::Line { x0, x1, width, stroke: Stroke::BorderDouble, .. } = i {
+                        assert!((width - (size / if odf { 3.0 } else { 1.0 }).max(0.25)).abs() < 0.01, "{what}, {size} pt, ODF {odf}: {width}");
+                        if x0 == x1 { upright = upright.min(x0 - 1.5 * width) } else { level = level.min(x0) }
+                    }
                 }
+                assert!(level < f32::MAX && (level - upright).abs() < 0.01, "{what}, {size} pt, ODF {odf}: {level} {upright}");
             }
-            assert!(level < f32::MAX && (level - upright).abs() < 0.01, "{what}, ODF {odf}: {level} {upright}");
         }
     }
 }
