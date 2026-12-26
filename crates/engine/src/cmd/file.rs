@@ -550,7 +550,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
                 })?,
                 None => crate::io::save_bytes_with(&name, doc, password, &opts)?,
             };
-            crate::io::confirmed_output::write_captured(&output, &bytes)
+            crate::io::confirmed_output::write_captured(&output.with_recovery_root(recovery_root.as_deref()), &bytes)
         })(),
         Some(_) => Err("The save destination did not match the confirmed output".into()),
         None => write(),

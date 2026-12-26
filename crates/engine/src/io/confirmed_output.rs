@@ -1,6 +1,7 @@
 //! Exclusive descriptor-anchored publication for Linux document providers.
 #[cfg(target_os = "linux")]
 mod native {
+    use super::super::safe_save;
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Write};
     use std::os::fd::AsRawFd;
@@ -37,6 +38,7 @@ mod native {
         handle: File,
         facts: EntryFacts,
         content: Option<[u8; 32]>,
+        marker: Option<safe_save::FileFingerprint>,
     }
     // Exchange changes ctime. Compare the pinned regular file's contents as well,
     // so a same-length edit with a restored mtime cannot pass as the old version.
@@ -69,6 +71,7 @@ mod native {
         directory: File,
         entry: Option<CapturedEntry>,
         pub(super) password_loss_confirmed: bool,
+        pub(super) recovery_root: Option<PathBuf>,
     }
     fn entry(path: &Path) -> io::Result<Option<EntryFacts>> {
         match fs::symlink_metadata(path) {
@@ -96,7 +99,13 @@ mod native {
                     crate::file_access::check_read(&path.to_string_lossy()).map_err(io::Error::other)?;
                 }
                 let content = fingerprint(&handle, &info)?;
-                Some(CapturedEntry { facts: EntryFacts::from(&info), handle, content })
+                let marker = if info.is_file() {
+                    let file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
+                    Some(safe_save::confirmed_backup_marker(file, &info)?)
+                } else {
+                    None
+                };
+                Some(CapturedEntry { facts: EntryFacts::from(&info), handle, content, marker })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
@@ -104,7 +113,7 @@ mod native {
         if identity(&fs::metadata(parent)?) != identity(&directory.metadata()?) {
             return Err(io::Error::other("The output directory changed"));
         }
-        Ok(Captured { directory, entry, password_loss_confirmed: false })
+        Ok(Captured { directory, entry, password_loss_confirmed: false, recovery_root: None })
     }
     impl Captured {
         fn validate(&self, directory: &File, target: &Path) -> io::Result<()> {
@@ -133,10 +142,15 @@ mod native {
         dir: File,
     }
     impl Stage {
-        fn create(parent: &Path) -> io::Result<Self> {
+        fn create(parent: &Path, backup: bool) -> io::Result<Self> {
             let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
             for _ in 0..32 {
-                let path = parent.join(format!(".lumen-save-{}-{stamp}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+                let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = if backup {
+                    parent.join(format!(".wordcraft-save-backup-dir-{}-{seq}.tmp", std::process::id()))
+                } else {
+                    parent.join(format!(".lumen-save-{}-{stamp}-{seq}", std::process::id()))
+                };
                 match fs::DirBuilder::new().mode(0o700).create(&path) {
                     Ok(()) => {
                         let dir = OpenOptions::new().read(true).custom_flags(0o200000 | 0o400000).open(&path)?;
@@ -307,8 +321,10 @@ mod native {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let stage = Stage::create(&anchored)?;
-        let temporary = PathBuf::from(format!("/proc/self/fd/{}/document", stage.dir.as_raw_fd()));
+        let backup = captured.and_then(|c| c.entry.as_ref()).is_some_and(|entry| entry.marker.is_some());
+        let stage = Stage::create(&anchored, backup)?;
+        let leaf = if backup { "backup.orig" } else { "document" };
+        let temporary = PathBuf::from(format!("/proc/self/fd/{}/{}", stage.dir.as_raw_fd(), leaf));
         // New documents inherit the normal creation mode, umask and default ACL.
         // The directory keeps the contents private throughout preparation.
         let mode = if private_output || permissions.is_some() { 0o600 } else { 0o666 };
@@ -350,7 +366,17 @@ mod native {
                 return Err(io::Error::other("The unencrypted output is no longer private"));
             }
             if let Some(old) = existing {
-                exchange_checked(&temporary, &target, owned, old, selected, |p| fs::remove_file(p))?;
+                exchange_checked(&temporary, &target, owned, old, selected, |p| {
+                    // An open writer may still change the old inode even after
+                    // our last check. Keep that inode linked for recovery.
+                    if let Some(marker) = old.marker {
+                        safe_save::retain_confirmed_backup(captured.and_then(|c| c.recovery_root.as_deref()), &target, p, &stage.path, marker);
+                        Ok(())
+                    } else {
+                        // A displaced symlink has no writable file contents.
+                        fs::remove_file(p)
+                    }
+                })?;
             } else if captured.is_some() {
                 // Linking the open descriptor publishes exactly these bytes and atomically
                 // refuses an intervening entry. A substituted staging name is never used.
@@ -829,6 +855,27 @@ mod native {
         }
 
         #[test]
+        fn a_writer_can_finish_after_the_last_check_without_losing_the_displaced_inode() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            fs::write(&path, b"old").unwrap();
+            let captured = capture(&path).unwrap();
+            let mut writer = OpenOptions::new().write(true).open(&path).unwrap();
+            publish_captured(&path, b"new", &captured).unwrap();
+            writer.write_all(b"late edit").unwrap();
+            assert!(writer.metadata().unwrap().nlink() > 0);
+            drop(writer);
+            // Routine saves must not prune another writer's changed backup.
+            for _ in 0..3 {
+                publish_captured(&path, b"next", &capture(&path).unwrap()).unwrap();
+            }
+            assert_eq!(fs::read(path).unwrap(), b"next");
+            let backups: Vec<_> = fs::read_dir(&root.0).unwrap().flatten().map(|e| e.path().join("backup.orig")).filter(|p| p.is_file()).collect();
+            assert_eq!(backups.len(), 3);
+            assert!(backups.iter().any(|p| fs::read(p).unwrap() == b"late edit"));
+        }
+
+        #[test]
         fn an_edit_to_the_displaced_file_survives_cleanup() {
             let root = Fixture::new();
             let path = root.path("copy");
@@ -926,13 +973,24 @@ mod native {
             let path = root.path("copy");
             fs::write(&path, b"old").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-            let captured = super::super::capture_output(&path).unwrap();
+            let recovery = Fixture::new();
+            let captured = super::super::capture_output(&path).unwrap().with_recovery_root(Some(&recovery.0));
             assert_eq!(captured.path(), path);
             let stamp = super::super::write_captured(&captured, b"copy").unwrap();
             assert_eq!(super::super::super::file_stamp(&path), Some(stamp));
             assert_eq!(fs::read(&path).unwrap(), b"copy");
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
-            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+            let backup = fs::read_dir(&root.0).unwrap().flatten().find(|e| e.path().is_dir()).unwrap().path();
+            assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o077, 0);
+            let original = backup.join("backup.orig");
+            assert_eq!(fs::read(&original).unwrap(), b"old");
+            let record = fs::read_dir(crate::recovery::in_place_dir(&recovery.0)).unwrap().flatten().find(|e| e.path().is_dir()).unwrap();
+            let manifest: crate::recovery::InPlaceBackupManifest =
+                serde_json::from_slice(&fs::read(record.path().join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(manifest.destination, fs::canonicalize(&path).unwrap());
+            assert_eq!(manifest.external_backup, Some(fs::canonicalize(original).unwrap()));
+            assert!(manifest.routine_retention && manifest.backup_fingerprint.is_some());
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 2);
         }
     }
 }
@@ -954,6 +1012,12 @@ impl CapturedOutput {
     #[cfg(target_os = "linux")]
     pub(crate) fn password_loss_confirmed(&self) -> bool {
         self.captured.password_loss_confirmed
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_recovery_root(mut self, root: Option<&std::path::Path>) -> Self {
+        self.captured.recovery_root = root.map(std::path::Path::to_owned);
+        self
     }
 
     pub fn path(&self) -> &std::path::Path {
