@@ -4,7 +4,7 @@
 
 use wordcraft_doc::numbering::Counters;
 use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, HeightRule, Rgb, TextDirection, VAlign, VMerge};
-use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
+use wordcraft_doc::styles::{PartSet, TableBands, TablePart, TableStyleProps};
 use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
 
@@ -326,6 +326,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
     let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
     let margins_def = default_margins(t, style.as_ref());
     let ncols = grid_cols(t).clamp(1, wordcraft_doc::table::MAX_COLS);
+    let bands = bands_of(t, style.as_ref());
     let fields = crate::FieldCtx::default();
     let mut cols = vec![(0.0f32, 0.0f32); ncols];
     // Cells spanning several columns: (first column, span, min, max), applied after the others.
@@ -337,7 +338,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
             let span = cell.span();
             let margins = cell.props.resolved_margins(margins_def);
             let side = margins[1].max(0.0) + margins[3].max(0.0);
-            let text = style.as_ref().map(|st| region_text(st, region_of(t, style.as_ref(), ri, g, span, ncols)));
+            let text = style.as_ref().map(|st| region_text(st, region_of(&bands, t, ri, g, span, ncols)));
             let env = crate::para::ParaEnv {
                 doc,
                 width: MEASURE_WIDE,
@@ -554,13 +555,15 @@ pub struct CellBorders<'a> {
     style: Option<TableStyleProps>,
     tborders: Borders,
     ncols: usize,
+    bands: TableBands,
 }
 
 impl<'a> CellBorders<'a> {
     pub fn new(doc: &wordcraft_doc::Document, t: &'a Table) -> Self {
         let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
         let tborders = table_borders(t, style.as_ref());
-        CellBorders { t, style, tborders, ncols: grid_cols(t).max(1) }
+        let bands = bands_of(t, style.as_ref());
+        CellBorders { t, style, tborders, ncols: grid_cols(t).max(1), bands }
     }
 
     /// The borders cell `ci` of row `ri` draws, as [`cell_borders`] gives them.
@@ -568,7 +571,7 @@ impl<'a> CellBorders<'a> {
         let t = self.t;
         let Some(cell) = t.rows.get(ri).and_then(|row| row.cells.get(ci)) else { return Borders::default() };
         let (g, span) = (t.grid_col(ri, ci), cell.span());
-        let look = self.style.as_ref().map(|st| region_look(st, region_of(t, Some(st), ri, g, span, self.ncols)));
+        let look = self.style.as_ref().map(|st| region_look(st, region_of(&self.bands, t, ri, g, span, self.ncols)));
         resolved_cell_borders(t, ri, ci, (g, span, self.ncols), look.as_ref().map(|l| l.borders.as_slice()), self.tborders)
     }
 }
@@ -985,6 +988,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
     let mut looks: Vec<(Region, RegionLook)> = Vec::new();
     let TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x } = table_frame(ctx, t, avail, depth, in_cell, style.as_ref());
     let nrows = t.rows.len();
+    let bands = bands_of(t, style.as_ref());
     let layout_count = match scope {
         RowScope::Prefix(n) => n.min(nrows),
         RowScope::All { .. } => nrows,
@@ -1025,9 +1029,9 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             let m = cell.props.resolved_margins(margins_def);
             let margins = [row_top, m[1], row_bottom, m[3]];
             let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
-            let region = region_of(t, style.as_ref(), ri, g, span, ncols);
-            // Conditional formatting, later parts winning (ECMA-376 §17.7.6): whole table, column
-            // bands, row bands, first/last column, header/total row, corner cells.
+            let region = region_of(&bands, t, ri, g, span, ncols);
+            // Conditional formatting, later parts winning ([`TablePart::ALL`]): whole table, row
+            // bands, column bands, first/last column, header/total row, corner cells.
             if let Some(st) = &style
                 && !cell_text.iter().any(|(r, _)| *r == region)
             {
@@ -2149,11 +2153,14 @@ fn split_rect(r: Rect, cut: f32, shift: f32) -> (Option<Rect>, Option<Rect>) {
 /// A cell's table style parts.
 type Region = PartSet;
 
+/// How `t`'s rows and columns fall into its style's parts.
+fn bands_of(t: &Table, style: Option<&TableStyleProps>) -> TableBands {
+    TableBands::new(&t.props.look, style.map(|s| &s.parts), t.rows.iter().map(|r| r.props.header))
+}
+
 /// The parts of the cell at grid column `g` spanning `span` of `ncols` columns in row `ri`.
-fn region_of(t: &Table, style: Option<&TableStyleProps>, ri: usize, g: usize, span: usize, ncols: usize) -> Region {
-    let rows = style.and_then(|s| s.parts.band_size).unwrap_or(0);
-    let cols = style.and_then(|s| s.parts.col_band_size).unwrap_or(0);
-    PartSet::of_cell(&t.props.look, (rows, cols), (ri, t.rows.len()), (g, span, ncols))
+fn region_of(bands: &TableBands, t: &Table, ri: usize, g: usize, span: usize, ncols: usize) -> Region {
+    PartSet::of_cell(bands, (ri, t.rows.len()), (g, span, ncols))
 }
 
 /// The table style's text formatting in `region`: each part's character formatting and paragraph
@@ -2178,6 +2185,7 @@ fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, dep
     let margins_def = default_margins(t, style);
     // The grid's width once: counting it walks every row.
     let ncols = grid_cols(t);
+    let bands = bands_of(t, style);
     let mut cols = vec![(0.0f32, 0.0f32); ncols.max(1)];
     let mut spanning = Vec::new();
     let mut any = false;
@@ -2186,7 +2194,7 @@ fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, dep
         for cell in &row.cells {
             let span = cell.span();
             if cell.props.vmerge != VMerge::Continue {
-                let text = style.map(|st| region_text(st, region_of(t, style, ri, g, cell.span(), cols.len())));
+                let text = style.map(|st| region_text(st, region_of(&bands, t, ri, g, cell.span(), cols.len())));
                 let (lo, hi) = blocks_content(ctx, &cell.blocks, text.as_ref(), depth);
                 any |= hi > 0.0;
                 let m = cell.props.resolved_margins(margins_def);
