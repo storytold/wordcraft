@@ -200,6 +200,29 @@ fn pane_harness(app: crate::WordApp) -> egui_kittest::Harness<'static, crate::Wo
     h
 }
 
+/// A host's pane takes room beside the document as the editor's own do, and its × clears the field that shows it.
+#[test]
+fn host_pane_docks_beside_the_document_and_closes() {
+    use craft::ui::contract::Show;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("")), crate::Services::default());
+    app.host_pane = Some(super::HostPane {
+        title: "Reports",
+        body: |_, ui| {
+            craft::ui::display::Text::new("From the host").show(ui);
+        },
+    });
+    let mut h = pane_harness(app);
+    let pane = h.get_by_role_and_label(Role::Group, "Reports");
+    assert!(pane.rect().left() > 720.0, "docked on the right");
+    assert!(pane.rect().contains_rect(pane.get_by_label("From the host").rect()));
+    pane.get_by_label("Close").click();
+    h.run_steps(3);
+    assert!(h.state().host_pane.is_none());
+    assert!(h.query_by_label("From the host").is_none());
+}
+
 /// Every pane's body fits a pane at its narrowest body width: button rows wrap and fields narrow. Restrict
 /// Editing shows its style list and password fields.
 #[test]
