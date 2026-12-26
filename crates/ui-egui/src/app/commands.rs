@@ -550,6 +550,11 @@ impl WordApp {
     /// User commands can ask for a supported Save As target or an opening password (#55).
     /// Scripts and agents use [`WordApp::execute`], which never opens these dialogs.
     pub(crate) fn execute_user(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // A toolbar button supplies no arguments. Use the Print page's current settings
+        // and picker, leaving explicit print jobs and automation on the engine path (#6121).
+        if id == "file.printPdf" && params.as_object().is_some_and(|p| p.is_empty()) && !self.browser_saves() && command_enabled(self, id) {
+            return self.pick_print_pdf();
+        }
         // Legacy Word files are import-only (#2445). Only a user's implicit Save asks for
         // a supported target; scripts and explicitly supplied paths keep their normal errors.
         if id == "file.save"
