@@ -25,6 +25,9 @@ struct SuccessContext<'a> {
     results_selection_before: Option<(Pos, Pos)>,
     /// Whether the connector reroute (run before the protected-region check) moved a connector.
     rerouted: bool,
+    /// Whether that reroute's layout refresh already touched the document (so `finish_success`
+    /// does not touch it a second time for the same change).
+    reroute_touched: bool,
 }
 
 struct ElsewhereContext {
@@ -291,17 +294,7 @@ impl Session {
         // Glued connectors follow the shapes they join. The reroute writes connector geometry,
         // so it runs before the protected-region check below: a reroute that changes content
         // outside the editable exceptions then fails the command and rolls back like any other.
-        let rerouted = if !elsewhere && result.is_ok() && spec.mutates && !self.gesture_refused && crate::cmd::connectors::reroutes_after(id) {
-            if let Some((before, ..)) = &before_doc
-                && !self.doc.same_content(before)
-            {
-                // The layout the connectors are rerouted against is the new one.
-                self.touch();
-            }
-            crate::cmd::connectors::reroute(self)
-        } else {
-            false
-        };
+        let (rerouted, reroute_touched) = self.reroute_before_check(id, spec.mutates, result.is_ok(), elsewhere, &before_doc);
         // Restrict Editing: outside the exceptions nothing may change.
         if !elsewhere
             && result.is_ok()
@@ -369,15 +362,12 @@ impl Session {
                     edit_after_before,
                     results_selection_before,
                     rerouted,
+                    reroute_touched,
                 });
                 if preserve_pending_move {
                     self.pending_move = move_before;
                 }
-                if undo_or_redo && self.pending_move.is_some() && before_doc.as_ref().is_some_and(|(doc, ..)| !self.doc.same_content(doc)) {
-                    // Undo/Redo that restores content ends the cut's pending link; one that only
-                    // restored the selection (a Gesture Pen step) leaves it for the next paste.
-                    self.pending_move = None;
-                }
+                self.settle_tracked_move_after_undo(undo_or_redo, &before_doc);
             }
             Err(e) => {
                 self.selection_only_edit = false;
@@ -442,6 +432,33 @@ impl Session {
             }
         }
         result
+    }
+
+    /// Glued connectors follow the shapes they join: reroute them before the protected-region
+    /// check, so a reroute that changes content outside the editable exceptions fails the command
+    /// and rolls back like any other protected change. Returns whether a connector moved, and
+    /// whether the layout refresh for the command's own change already touched the document.
+    fn reroute_before_check(&mut self, id: &str, mutates: bool, ok: bool, elsewhere: bool, before_doc: &Option<RunSnapshot>) -> (bool, bool) {
+        if !ok || elsewhere || !mutates || self.gesture_refused || !crate::cmd::connectors::reroutes_after(id) {
+            return (false, false);
+        }
+        let touched = before_doc.as_ref().is_some_and(|(before, ..)| !self.doc.same_content(before));
+        if touched {
+            // The layout the connectors are rerouted against is the new one.
+            self.touch();
+        }
+        (crate::cmd::connectors::reroute(self), touched)
+    }
+
+    /// Undo/Redo that restores content ends the pending link from a tracked cut to its paste;
+    /// one that only restored the selection (an Action Pen step) leaves the link for the next paste.
+    fn settle_tracked_move_after_undo(&mut self, undo_or_redo: bool, before_doc: &Option<RunSnapshot>) {
+        if !undo_or_redo || self.pending_move.is_none() {
+            return;
+        }
+        if before_doc.as_ref().is_some_and(|(doc, ..)| !self.doc.same_content(doc)) {
+            self.pending_move = None;
+        }
     }
 
     /// Marks a pushed selection-only step, or clears a step a joined content edit turned into
@@ -546,6 +563,7 @@ impl Session {
             edit_after_before,
             results_selection_before,
             rerouted,
+            reroute_touched,
         } = context;
         let mut selection_only = std::mem::take(&mut self.selection_only_edit);
         let refused = std::mem::take(&mut self.gesture_refused);
@@ -577,7 +595,7 @@ impl Session {
                 _ => false,
             };
             let changed = !unchanged(self);
-            if changed && (!selection_only || content_changed) {
+            if changed && (!selection_only || content_changed) && !reroute_touched {
                 // The layout the connectors are rerouted against is the new one.
                 self.touch();
             }
