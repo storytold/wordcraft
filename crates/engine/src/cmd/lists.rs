@@ -308,6 +308,7 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
     // Skipped blank paragraphs that were in a list before this command: only those have numbering to
     // clear. Worked out before the styles are linked below, so a blank paragraph that is numbered
     // only by a style linked in this call is left alone (a direct "no list" would override the link).
+    // Once the styles are linked, those the linked styles number in this list are dropped as well.
     let apply = p::bool(v, "apply").unwrap_or(true);
     let (list_paths, blank_paths) = if apply { super::para::list_target_paths(s) } else { Default::default() };
     let blank_paths: Vec<_> = {
@@ -332,6 +333,19 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
         linked.append(&mut inherited);
         touch_styles(s, &linked)?;
     }
+    // A blank paragraph with no numbering of its own that a linked style numbers in this list now
+    // follows that style, whether the link is new or was already there: leave it alone.
+    let blank_paths: Vec<_> = {
+        let story = s.sel.ordered().0.story;
+        blank_paths
+            .into_iter()
+            .filter(|path| {
+                s.doc.para(story, path).is_none_or(|x| {
+                    x.props.numbering.is_some_and(|n| n.num != 0) || s.doc.styles.resolve_para(&x.props).numbering.is_none_or(|n| n.num != num)
+                })
+            })
+            .collect()
+    };
     if apply {
         super::para::apply_to_list_targets(s, &list_paths, &blank_paths, &|pp| {
             // Paragraphs already in a list keep their level.

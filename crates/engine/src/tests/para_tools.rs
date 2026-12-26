@@ -561,6 +561,23 @@ fn defining_a_list_linked_to_a_style_leaves_blank_paragraphs_of_that_style_numbe
 }
 
 #[test]
+fn redefining_a_style_linked_list_in_place_leaves_blank_paragraphs_of_the_style_numbered_by_it() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
+    for path in s.doc.para_paths(StoryRef::Body) {
+        s.doc.para_mut(StoryRef::Body, &path).unwrap().props.style = Some("Heading1".into());
+    }
+    run(&mut s, "list.multilevelPreset", json!({"preset": "headings"}));
+    let blank = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    let num = s.doc.styles.resolve_para(&blank.props).numbering.map(|n| n.num).unwrap();
+    assert_ne!(num, 0, "Heading 1 is linked to the list");
+    select_all(&mut s);
+    run(&mut s, "list.define", json!({"num": num, "levels": [{"format": "upperRoman", "text": "%1."}]}));
+    assert_eq!(listed(&s), [true; 3]);
+    let blank = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(blank.props.numbering, None, "the blank paragraph keeps following its style");
+}
+
+#[test]
 fn defining_a_list_skips_blank_paragraphs_when_enabled() {
     // Define New Bullet
     let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
