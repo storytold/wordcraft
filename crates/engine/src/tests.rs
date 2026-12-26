@@ -6826,6 +6826,55 @@ fn docx_with_styles(body: &str, styles: &str) -> Vec<u8> {
     zip.finish().unwrap()
 }
 
+/// #9803: hand-written cover sidebar using the OOXML page and margin shares. Its
+/// fixed extent is much smaller than the space it should occupy on either paper size.
+#[test]
+fn docx_sidebar_follows_the_paper_size_after_saving_and_reopening() {
+    let body = r#"<w:p><w:r><w:drawing>
+        <wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+            simplePos="0" relativeHeight="1" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1">
+            <wp:simplePos x="0" y="0"/>
+            <wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>
+            <wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV>
+            <wp:extent cx="635000" cy="1270000"/>
+            <wp:wrapNone/><wp:docPr id="1" name="Sidebar"/>
+            <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+                <wps:wsp><wps:cNvSpPr/><wps:spPr>
+                    <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                    <a:solidFill><a:srgbClr val="146280"/></a:solidFill>
+                </wps:spPr><wps:bodyPr/></wps:wsp>
+            </a:graphicData></a:graphic>
+            <wp14:sizeRelH relativeFrom="margin"><wp14:pctWidth>25000</wp14:pctWidth></wp14:sizeRelH>
+            <wp14:sizeRelV relativeFrom="page"><wp14:pctHeight>100000</wp14:pctHeight></wp14:sizeRelV>
+        </wp:anchor>
+    </w:drawing></w:r><w:r><w:t>Cover</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/>
+    <w:pgMar w:left="1440" w:right="1440" w:top="1440" w:bottom="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
+    let open = |bytes: &[u8]| Session::new(crate::io::open_bytes("cover.docx", bytes).unwrap());
+    let check = |s: &Session| {
+        let layout = s.export_layout();
+        let page = &layout.pages[0];
+        let rect = layout.object(&Pos::body(0, 0), 0).unwrap().rect;
+        assert!((rect.h - page.h).abs() < 0.5, "the sidebar spans the page: {rect:?}");
+        assert!((rect.w - page.body.w / 4.0).abs() < 0.5, "width follows the text area: {rect:?}");
+        rect
+    };
+    let mut s = open(&docx_with_styles(body, ""));
+    let letter = check(&s);
+    s.run("layout.size", &json!({"name": "A4"})).unwrap();
+    let a4 = check(&s);
+    assert!(a4.h > letter.h && a4.w < letter.w, "the two shares follow the new page independently");
+    let saved = crate::io::save_bytes("cover.docx", &s.doc).unwrap();
+    let mut reopened = open(&saved);
+    check(&reopened);
+    reopened.run("layout.size", &json!({"name": "Letter"})).unwrap();
+    let restored = check(&reopened);
+    assert!((restored.h - letter.h).abs() < 0.5 && (restored.w - letter.w).abs() < 0.5, "both shares survived the round trip");
+}
+
 /// #3891: Update Table on a TOC Word wrote in Portuguese keeps the formatting of its TOC styles,
 /// stored under the ids `Sumrio1`/`Sumrio3` (`toc 1`/`toc 3`): bold Arial at level 1, italic and
 /// indented at level 3.
