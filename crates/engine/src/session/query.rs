@@ -427,10 +427,24 @@ impl Session {
         }
         let f = &self.sel.focus;
         let Some(p) = self.doc.para_at(f) else { return CharProps::default() };
-        let props = p.props_at(f.off);
+        // A comment's anchors are not text: typing next to them gets what it would without them,
+        // so look past them to the text on either side.
+        use wordcraft_doc::InlineObject::{CommentEnd, CommentStart};
+        let anchor = |off: usize| matches!(p.object_at(off), Some(CommentStart { .. } | CommentEnd { .. }));
+        let n = wordcraft_doc::para::OBJ.len_utf8();
+        let mut left = f.off;
+        while left >= n && anchor(left - n) {
+            left -= n;
+        }
+        let mut right = f.off;
+        while anchor(right) {
+            right += n;
+        }
+        // At the start (after anchors only), the first character's, or the mark's if none.
+        let props = if left == 0 && right > 0 { p.props_of_char(right) } else { p.props_at(left) };
         // As in Word, text typed at either end of a hyperlink isn't part of it; only typing
         // inside the link extends it.
-        let inside_link = props.link.is_some() && f.off > 0 && f.off < p.len() && p.props_of_char(f.off).link == props.link;
+        let inside_link = props.link.is_some() && left > 0 && right < p.len() && p.props_of_char(right).link == props.link;
         // Text typed next to a symbol is in the text's font, not the symbol's (`w:sym`).
         let mut out = (if props.link.is_some() && !inside_link { props.unlinked() } else { props.clone() }).without_symbol();
         // A footnote or endnote number is raised by its character style; text typed after it is body text.
