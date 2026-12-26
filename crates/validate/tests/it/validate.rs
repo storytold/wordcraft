@@ -3089,7 +3089,8 @@ fn fld_word_accepted_spellings() {
 }
 
 /// Regression test for #8926 probe (1): an unclosed canonical `begin` in one paragraph must not
-/// be hidden by a separate `Begin` + `end` pair in another paragraph.
+/// be hidden by a separate `Begin` + `end` pair in another paragraph. Provisional (†): the Fail
+/// depends on the unmeasured Q1 reservation in `reserves_8926_pair`.
 #[test]
 fn fld_noncanonical_pair_in_other_paragraph_does_not_hide_unclosed_begin() {
     let mut d = Doc::minimal();
@@ -3121,9 +3122,9 @@ fn fld_noncanonical_after_extra_end_does_not_hide_extra_end() {
     }
 }
 
-/// Additional scoping invariants for #8926: noncanonical fields stay isolated from neighbouring
-/// canonical imbalances, while multi-paragraph canonical fields and single-field misspelled
-/// separators across paragraphs keep passing.
+/// Additional scoping invariants for #8926: the ordered per-part matcher still reports unrelated
+/// canonical imbalances beside noncanonical fields, while multi-paragraph canonical fields and
+/// single-field misspelled separators across paragraphs keep passing.
 #[test]
 fn fld_noncanonical_scoping_keeps_unrelated_imbalances_failing_and_valid_fields_passing() {
     let fail_cases = [
