@@ -26,8 +26,11 @@ fn from_shared(shared: craft_wordmodel::Document) -> Result<Document, String> {
 /// full-page picture, #5806) takes all the text's room: every page then draws one line below the
 /// paper and the rest of the body is missing from the render and PDF. The bands grow the margins
 /// only while the text keeps half an inch (Page Setup's rule for margins): the larger margin, the
-/// larger band with it, gives up the excess first, so the smaller band is kept whole. The band's
-/// own height is untouched: the header still draws as tall as its content.
+/// larger band with it, gives up the excess first, so the smaller band is kept whole. The larger
+/// margin is never cut below the smaller one, though: when both bands are too tall to keep either
+/// whole (#8315), both margins give up the same, so each keeps half the page above or below the
+/// text and the header and footer still have room outside it. The band's own height is
+/// untouched: the header still draws as tall as its content.
 ///
 /// `craft-odf` caps a band at the page's longer side rather than at the room left for text; this
 /// is the guard that keeps the text on the page until the shared reader makes the same one.
@@ -46,20 +49,20 @@ fn keep_section_room(sec: &mut SectionProps) {
     if !(sec.page_h.is_finite() && sec.margin_top.is_finite() && sec.margin_bottom.is_finite()) {
         return;
     }
-    let mut excess = sec.margin_top + sec.margin_bottom - (sec.page_h - MIN_TEXT_ROOM);
-    if excess <= 0.0 {
+    let margins = (sec.page_h - MIN_TEXT_ROOM).max(0.0);
+    if sec.margin_top + sec.margin_bottom <= margins {
         return;
     }
-    let (first, second) = if sec.margin_top >= sec.margin_bottom {
+    let half = margins / 2.0;
+    let (larger, smaller) = if sec.margin_top >= sec.margin_bottom {
         (&mut sec.margin_top, &mut sec.margin_bottom)
     } else {
         (&mut sec.margin_bottom, &mut sec.margin_top)
     };
-    let cut = excess.min(first.max(0.0));
-    *first -= cut;
-    excess -= cut;
-    if excess > 0.0 {
-        *second = (*second - excess).max(0.0);
+    if *smaller <= half {
+        *larger = margins - *smaller;
+    } else {
+        (*larger, *smaller) = (half, half);
     }
 }
 
