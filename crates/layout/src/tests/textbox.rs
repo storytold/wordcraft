@@ -1117,3 +1117,18 @@ fn a_text_box_beside_a_picture_too_wide_for_their_box_stays_whole() {
     cuts(&display::page_display(&d, &lay(&d).pages[0], &Default::default()), None, &mut found);
     assert!(found.iter().any(|(drawing, _)| *drawing) && found.iter().all(|(_, clip)| clip.is_none()), "{found:?}");
 }
+
+/// A picture lowered further than its height hangs from the baseline: there it fits the box.
+#[test]
+fn a_picture_lowered_below_its_line_is_not_cut_off_where_it_fits() {
+    crate::test_fonts();
+    let mut d = Document::from_text("");
+    let id = text_box(&mut d, 0, "", 144.0, 72.0, TextBody::default());
+    let lowered = wordcraft_doc::CharProps { position: Some(-60.0), ..Default::default() };
+    let mut p = Paragraph::with_text("x", Default::default());
+    p.insert_object(1, super::picture(40.0, 20.0, Default::default()), &lowered).unwrap();
+    d.parts.get_mut(&id).unwrap().blocks = vec![para_block(p)];
+    let mut found = Vec::new();
+    cuts(&display::page_display(&d, &lay(&d).pages[0], &Default::default()), None, &mut found);
+    assert!(found.iter().any(|(drawing, _)| *drawing) && found.iter().all(|(_, clip)| clip.is_none()), "{found:?}");
+}

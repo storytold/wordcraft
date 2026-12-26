@@ -238,7 +238,8 @@ impl ParaLayout {
         (line.c0..line.c1).filter_map(|k| {
             let c = self.clusters.get(k)?;
             let ClKind::Object(o) = c.kind else { return None };
-            let rect = || wordcraft_geom::Rect::new(line.cl_left(k).unwrap_or(0.0), line.baseline - c.obj_h, c.adv, c.obj_h + c.obj_d);
+            // (Lowered further than its height, its top is on the baseline: `display::inline_rect`.)
+            let rect = || wordcraft_geom::Rect::new(line.cl_left(k).unwrap_or(0.0), line.baseline - c.obj_h.max(0.0), c.adv, c.obj_h + c.obj_d);
             self.pictures.contains(&o).then(rect)
         })
     }
