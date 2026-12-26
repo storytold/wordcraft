@@ -321,25 +321,40 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
     row.group(ribbon_group("clipboard", "Clipboard", "paste", Some("edit.clipboardPane")), |ui| {
-        SplitButton::<u8>::command(
-            CommandRef::new("edit.paste"),
-            SplitMenu::Body(Box::new(|ui, _| {
-                crate::canvas::context_menu::paste_menu_item(app, ui);
-                for (label, id) in [
-                    ("Keep Text Only", "edit.pasteText"),
-                    ("Merge Formatting", "edit.pasteMerge"),
-                    ("Paste as Nested Table", "edit.pasteNestedTable"),
-                    ("Paste Special…", "edit.pasteSpecial"),
-                ] {
-                    MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
-                }
-            })),
-        )
-        .label(tl!("Paste").to_string())
+        // Run `edit.paste` directly instead of `SplitButton::command`: linked to
+        // `EditCommands::Paste`, the button routes through `ViewportCommand::RequestPaste` when
+        // the page has focus, which silently does nothing on Windows 11 (#8849, #10315).
+        let paste_resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
+        let mut paste = SplitButton::<u8>::body(tl!("Paste").to_string(), |ui, _| {
+            crate::canvas::context_menu::paste_menu_item(app, ui);
+            for (label, id) in [
+                ("Keep Text Only", "edit.pasteText"),
+                ("Merge Formatting", "edit.pasteMerge"),
+                ("Paste as Nested Table", "edit.pasteNestedTable"),
+                ("Paste Special…", "edit.pasteSpecial"),
+            ] {
+                MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
+            }
+        })
+        .enabled(paste_resolved.enabled)
         .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]))
         .icon(IconId::new("paste"))
-        .arrangement(Arrangement::Stacked)
-        .show(ui);
+        .arrangement(Arrangement::Stacked);
+        if !paste_resolved.enabled
+            && let Some(hint) = &paste_resolved.hint
+        {
+            paste = paste.tooltip(craft::ui::contract::TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
+        }
+        let paste_out = paste.show(ui);
+        // Keep `edit.paste` attached to the inspected element for language-independent keytips.
+        if !ui.is_sizing_pass() {
+            crate::keytips::note_menu_button(ui.ctx(), paste_out.response.id, Some("edit.paste"));
+        }
+        if paste_out.activated {
+            let _ = app.run("edit.paste", json!({}));
+            app.canvas.focus_page(ui.ctx());
+            ui.ctx().request_repaint();
+        }
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             for (icon, label, id) in [("cut", "Cut", "edit.cut"), ("copy", "Copy", "edit.copy")] {
                 Button::command(CommandRef::new(id))
