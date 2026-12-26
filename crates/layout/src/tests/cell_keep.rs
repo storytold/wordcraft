@@ -215,3 +215,37 @@ fn a_box_starting_a_continued_cell_stays_inside_it() {
         }
     }
 }
+
+/// Its drawings split from it as they fall, so keeping its text would part the two.
+#[test]
+fn a_cell_paragraph_with_a_drawing_splits_as_without_its_keeps() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let parts = |above: f32, wrap: Wrap, text_box: bool, keep: bool| {
+        let mut d = row_doc(above, vec![vec![lines(2, |_| {}), lines(4, |_| {}), lines(2, |_| {})]]);
+        let float = Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 200.0, ..Default::default() };
+        let mut shape = tests::rect_shape(40.0, 10.0, float);
+        if let InlineObject::Shape { story, .. } = &mut shape
+            && text_box
+        {
+            *story = Some(d.add_part(wordcraft_doc::PartKind::TextBox, vec![lines(1, |_| {})]));
+        }
+        let Block::Table(t) = Arc::make_mut(&mut d.body[1]) else { panic!("table") };
+        let Block::Para(p) = Arc::make_mut(&mut t.rows[0].cells[0].blocks[1]) else { panic!("paragraph") };
+        (p.props.keep_lines, p.props.keep_next) = (Some(keep), Some(keep));
+        p.insert_object(0, shape, &Default::default()).unwrap();
+        let part = |it: &Placed| match it {
+            Placed::Lines { path, l0, l1, .. } => (Some((path.clone(), *l0, *l1)), it.vertical_span()),
+            _ => (None, it.vertical_span()),
+        };
+        let l = assert_no_line_lost(&d, "a paragraph with a drawing");
+        l.pages.iter().map(|p| p.items.iter().map(part).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    for wrap in [Wrap::InFrontOfText, Wrap::BehindText, Wrap::Inline] {
+        for text_box in [false, true] {
+            for above in (500..640).step_by(10).map(|above| above as f32) {
+                let (kept, plain) = (parts(above, wrap, text_box, true), parts(above, wrap, text_box, false));
+                assert_eq!(kept, plain, "{wrap:?}, text box {text_box}, {above} points above");
+            }
+        }
+    }
+}

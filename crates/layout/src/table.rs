@@ -10,7 +10,7 @@ use wordcraft_geom::Rect;
 
 use crate::boxes::{BoxContext, border_room};
 use crate::para::{CellText, ClKind, ParaLayout};
-use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
+use crate::{BoxInput, BoxLayout, Ctx, Path, Placed, ViewMode, layout_box};
 
 /// Largest preferred table width, as a share of the text column, that a file can ask for.
 const MAX_WIDTH_SHARE: f32 = 10.0;
@@ -1582,37 +1582,44 @@ pub fn split_row_keeping_cells(row: &RowLayout, cut: f32, keeps: Option<f32>) ->
 /// As in the body, what needs more room than a whole `page` gives the cell breaks where the page
 /// ends. Returns whether the cell is left with nothing, for the row to move on (as Word does,
 /// measured in compatibility mode 15). With `stays` the row has nowhere to move to: the cell's
-/// lines then split where they fall, so that something of it always stays.
+/// lines then split where they fall, so that something of it always stays. A paragraph with a
+/// drawing anchored in it keeps neither: the drawings split where they fall, away from its text.
 fn keep_paras(items: &[Placed], splits: &mut [usize], depth: usize, page: f32, stays: bool) -> bool {
     struct Own<'a> {
         n: u32,
         para: &'a ParaLayout,
+        keeps: bool,
         lines: (usize, usize),
         y: f32,
         split: &'a mut usize,
     }
+    // A text box's text is not the cell's own.
+    let Some(Placed::Cell { story: own, .. }) = items.last() else { return false };
+    let drawn: std::collections::HashSet<&Path> =
+        items.iter().filter_map(|it| if let Placed::Object { story, path, .. } = it { (story == own).then_some(path) } else { None }).collect();
     let before = splits.to_vec();
     let mut paras = Vec::new();
     for (it, split) in items.iter().zip(splits.iter_mut()) {
-        if let Placed::Lines { path, .. } = it
+        if let Placed::Lines { story, path, .. } = it
+            && story == own
             && path.0.len() == depth
             && let (Some(&n), Some((para, l0, l1, y))) = (path.0.last(), text_lines(it))
         {
-            paras.push(Own { n, para, lines: (l0, l1), y, split });
+            paras.push(Own { n, para, keeps: !drawn.contains(path), lines: (l0, l1), y, split });
         }
     }
     let fits = |top: f32, bottom: Option<f32>| bottom.is_some_and(|b| b - top <= page + 0.01);
-    for chain in paras.chunk_by_mut(|a, b| a.para.rp.keep_next && b.n == a.n + 1) {
+    for chain in paras.chunk_by_mut(|a, b| a.keeps && a.para.rp.keep_next && b.n == a.n + 1) {
         for p in chain.iter_mut() {
             let (l0, l1) = p.lines;
-            if p.para.rp.keep_lines && l0 == 0 && *p.split < l1 && fits(p.y, crate::item_bottom(p.y, p.para, l0, l1)) {
+            if p.keeps && p.para.rp.keep_lines && l0 == 0 && *p.split < l1 && fits(p.y, crate::item_bottom(p.y, p.para, l0, l1)) {
                 *p.split = 0;
             }
         }
         // The chain takes its last paragraph's first line along, or all of it.
         let end = chain.last().and_then(|p| {
             let (l0, l1) = p.lines;
-            crate::item_bottom(p.y, p.para, l0, if p.para.rp.keep_lines { l1 } else { l0 + 1 })
+            crate::item_bottom(p.y, p.para, l0, if p.keeps && p.para.rp.keep_lines { l1 } else { l0 + 1 })
         });
         if !chain.first().is_some_and(|p| fits(p.y, end)) {
             continue;
@@ -1625,7 +1632,8 @@ fn keep_paras(items: &[Placed], splits: &mut [usize], depth: usize, page: f32, s
             moved = *p.split == 0;
         }
     }
-    let first = items.iter().zip(splits.iter()).find_map(|(it, &split)| text_lines(it).map(|(_, l0, ..)| split == l0));
+    let of_cell = |it: &&Placed| matches!(it, Placed::Lines { story, .. } if story == own);
+    let first = items.iter().zip(splits.iter()).filter(|(it, _)| of_cell(it)).find_map(|(it, &split)| text_lines(it).map(|(_, l0, ..)| split == l0));
     let emptied = first == Some(true) && splits != before;
     if emptied && stays {
         splits.copy_from_slice(&before);
