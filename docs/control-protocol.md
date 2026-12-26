@@ -23,6 +23,8 @@ document unchanged. Before authentication, a line that isn't a valid `auth` gets
 port can't run a command). After it, a line that isn't valid JSON gets a `bad JSON` error and the
 connection stays open.
 
+> **Update** · 2026-12-18 · Confirm radio conversion before writing a separate Word template (#11421).
+
 ## Token
 
 Any local program (and possibly a web page) can reach a loopback port, so every connection must
@@ -279,6 +281,8 @@ save first (`file.save`), or pass `{"force": true}` to discard the changes and g
 Save ODT radio groups as ODT to keep them editable. To export them as locked labels in a Word package,
 call `file.saveAs` with `{"path":"copy.docx","copy":true,"flattenRadioControls":true}`. The result
 includes a `warning` when the Word copy loses radio interactivity.
+For the programmatic `file.saveTemplate` command, use the same two flags with a separate
+.dotx or .dotm path. A path without a template suffix gets .dotx appended.
 
 `file.close` closes the shown document, so it is refused while that document has unsaved
 changes (`unsaved changes: pass save or force`); `{"save": true}` writes it first (a document with no

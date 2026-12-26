@@ -597,7 +597,7 @@ fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     save(s, v)
 }
 
-fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
+pub(super) fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
     if open == output {
         return true;
     }

@@ -45,6 +45,8 @@
 
 > **XML validation** · 2026-12-16 · The XML scanner can read internal entity declarations when a part’s root element is named `SYSTEM` or `PUBLIC`. External subsets still limit validation coverage (#10741).
 
+> **Radio choices in templates** · 2026-12-18 · The template command now guards radio conversion and reports a warning for a flattened template copy (#11421).
+
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
 > **ODT table spacing:** 2026-12-11 · Keep with next counts the space above an in-flow table (#8395).
@@ -389,6 +391,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-12 | trivial | Validator: exclude every glossary-typed part from main traversal and fallback assignment; multiple content-type fallback candidates are ambiguous, with no selected anchor (#5875). Synthetic controls; no parity estimate changed. |
 | 2026-11-12 | trivial | Validator: mixed Transitional/Strict entry points to the same target skip document checks with coverage in either order (#5875); distinct competing roots retain ambiguity treatment without evaluating the profile gate. No parity estimate changed. |
 | 2026-11-12 | trivial | Validator: competing official role targets produce coverage and suppress dependent findings; both-order, repeated-target, malformed-source and owner-isolation controls (#5875). No parity estimate changed. |
+| 2026-12-18 | trivial | Save as Template refuses unconfirmed radio conversion before writing (#11421). |
 | 2026-11-15 | trivial | Paste: a copied table pasted with the caret in a table cell inserts its rows above (caret in the first column, same width) or overwrites the cells from the caret's, adding rows and columns, as Word's Paste does; `edit.pasteNestedTable` (Paste as Nested Table) nests it (#6739). Pasted cells take the destination's cell formatting (Word keeps the source's: not done). Left as before: copies with merged cells, pictures or ragged rows, merged destinations, a one-column destination, Track Changes, PasteAppendTable. Paste into selected cells overwrites from the top-left for plain grids, even when the copied table is wider than the selection (#6742). |
 | 2026-10-31 | trivial | dialogs are dialogs to screen readers, their tabs are tabs, the one shown selected, and colour fields and swatches say their colour |
 | 2026-11-01 | trivial | formatting shortcuts say what they did to screen readers |
