@@ -277,12 +277,10 @@ impl Fragment {
         }
         self.blocks.append(&mut piece.blocks);
     }
+    /// A paragraph per line of `s`, with vertical tabs as manual line breaks.
     pub fn from_text(s: &str) -> Fragment {
-        let lines: Vec<&str> = s.split('\n').collect();
-        Fragment {
-            blocks: lines.iter().map(|l| Block::Para(Paragraph::with_text(l.trim_end_matches('\r'), CharProps::default()))).collect(),
-            ..Default::default()
-        }
+        let para = |l: &str| Paragraph::with_text(&l.trim_end_matches('\r').replace('\u{B}', "\n"), CharProps::default());
+        Fragment { blocks: s.split('\n').map(|l| Block::Para(para(l))).collect(), ..Default::default() }
     }
 }
 

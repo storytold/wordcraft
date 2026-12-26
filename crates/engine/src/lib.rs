@@ -187,6 +187,11 @@ pub mod p {
     pub fn str<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
         v.get(k).and_then(Value::as_str)
     }
+    /// Field text with the vertical tab many programs write for a manual line break turned into `\n`:
+    /// the .docx writer cannot hold the vertical tab (#3383).
+    pub fn line_feeds(text: &str) -> String {
+        text.replace('\u{B}', "\n")
+    }
     pub fn req_str<'a>(v: &'a Value, k: &str) -> Result<&'a str, CmdError> {
         str(v, k).ok_or_else(|| CmdError::Params(format!("`{k}` (string) is required")))
     }

@@ -256,6 +256,10 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
                 .thumb_height(row_height)
                 .lead_column(LeadColumn::new(Label::Empty).field(icon, |_| {}));
             let Some(date) = &file.note else { return row };
+            if app.recent_details.is_missing(path) {
+                let name = format!("{}, {}, {}", file.name, folder, date);
+                return row.cell(MODIFIED, date.clone()).cell_muted(MODIFIED).accessible_name(name);
+            }
             let name = crate::i18n::fmt(
                 tl!("{name}, {folder}, {column} {date}"),
                 &[("name", file.name.as_str()), ("folder", folder.as_str()), ("column", modified.as_str()), ("date", date.as_str())],
