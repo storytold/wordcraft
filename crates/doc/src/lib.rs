@@ -66,7 +66,7 @@ pub use para::{InlineObject, Paragraph, Run};
 pub use props::{Align, CharProps, ParaProps, Rgb, TextColor};
 pub use section::SectionProps;
 pub use shrink::FitState;
-pub use styles::{Style, StyleKind, StyleSheet};
+pub use styles::{FontTheme, Style, StyleKind, StyleSheet};
 pub use table::{Cell, Row, Table};
 
 mod review;

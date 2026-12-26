@@ -1585,6 +1585,32 @@ fn output_keeps_a_reference_to_a_bookmark_over_paragraphs_as_stored() {
     assert_eq!(results_in(&out, &last), ["stored", "Short mark"]);
 }
 
+/// A REF to a bookmark around a numbered equation keeps its stored result, in output and after F9:
+/// the equation's text is its linear source, which the field would show as raw code. A REF to a
+/// bookmark beside the equation still shows that bookmark's new text.
+#[test]
+fn a_reference_to_a_bookmark_holding_an_equation_keeps_its_result() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Sum  (1) end\nRefs "));
+    let at = |off: usize| wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off };
+    let eq = InlineObject::Equation { linear: "a/b".into(), display: false, math: Default::default() };
+    s.doc.insert_object(&at(4), eq, &Default::default()).unwrap();
+    let len = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+    s.sel = crate::Selection { anchor: at(0), focus: at(len - 4) };
+    s.run("insert.bookmark", &json!({"name": "Whole"})).unwrap();
+    s.run("select.text", &json!({"text": "end"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "Beside"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    for instr in ["REF Whole \\h", "REF Beside \\h"] {
+        s.run("insert.field", &json!({"instr": instr, "result": "x"})).unwrap();
+        s.run("text.insert", &json!({"text": " "})).unwrap();
+    }
+    let last = stale_last_paragraph(&mut s, "Eq. 1");
+    let out = output_fields(&s.doc).expect("the REF beside the equation changes");
+    assert_eq!(results_in(&out, &last), ["Eq. 1", "end"]);
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(results_in(&s.doc, &last), ["Eq. 1", "end"]);
+}
+
 /// A STYLEREF to a heading holding a SEQ field shows the heading with the SEQ field's new number,
 /// in output and after F9: the numbers are filled in before the style references read them.
 #[test]

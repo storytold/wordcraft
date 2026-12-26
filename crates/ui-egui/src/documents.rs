@@ -91,6 +91,12 @@ impl WordApp {
         {
             let _ = self.session.close_document(placeholder);
             self.parked.remove(&placeholder);
+            // The document takes the Start screen's place however it was made (#10709): the New key
+            // left the Start screen up over the new document, so a second press made another.
+            if self.ui.backstage {
+                self.ui.backstage = false;
+                self.canvas.focus_page_after_pass();
+            }
         }
     }
 
@@ -434,6 +440,25 @@ mod tests {
         assert_eq!(super::untitled_title("Document3").as_deref(), Some("Document3"));
         assert_eq!(super::untitled_title("Documents"), None);
         assert_eq!(super::untitled_title("Report"), None);
+    }
+
+    /// #10709: the New key on the Start screen shows the new document, ready for typing, and makes one
+    /// document, not a hidden one that a second press doubles.
+    #[test]
+    fn the_new_key_on_the_start_screen_shows_one_new_document() {
+        let mut a = app();
+        a.ui.start_screen = true;
+        assert!(a.start_screen());
+        let mut h = harness(a);
+        crate::test_harness::frames(&mut h, 3);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::N);
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.state().has_document(), "Mod+N makes a document");
+        assert!(!h.state().ui.backstage, "and the Start screen gives way to it");
+        assert_eq!(h.state().session.documents().len(), 1);
+        h.event(egui::Event::Text("Hello".into()));
+        crate::test_harness::frames(&mut h, 3);
+        assert_eq!(text(h.state()), "Hello", "typing goes to the new document");
     }
 
     /// From the Start screen, Blank document is `Document1` and New after it `Document2`: the

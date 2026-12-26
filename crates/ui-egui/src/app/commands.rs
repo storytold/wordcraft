@@ -109,9 +109,19 @@ impl WordApp {
         };
         let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
         let applied = applied_font(id, &params);
+        // A selection the user makes brings back a mini toolbar that was put away, also over the same text (Ctrl+A in a
+        // document that holds the match alone, Shift+End on a match that ends its line).
+        if id.starts_with("select.") || (id.starts_with("caret.") && params.get("extend").and_then(Value::as_bool) == Some(true)) {
+            self.canvas.mini_dismissed = None;
+        }
         let previous = std::mem::replace(&mut self.user_origin, true);
+        // Find goes to a match to show it, from the dialog, the ribbon or a shortcut alike.
+        let searched = matches!(id, "edit.find" | "edit.findNext" | "edit.findPrevious" | "edit.replace").then(|| self.session.sel.clone());
         let r = if bitmap_if_empty { self.execute_command(id, params, true) } else { self.execute_user(id, params) };
         self.user_origin = previous;
+        if let Some(before) = searched {
+            crate::mini_toolbar::put_away_if_moved(self, &before);
+        }
         if empty_comment
             && let Ok(v) = &r
             && let Some(comment_id) = v.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
@@ -1270,6 +1280,7 @@ impl WordApp {
                 }
                 json!({"startScreen": self.ui.start_screen})
             }
+            "ui.recentCopyPath" => return Some(self.copy_recent_path(s("path"))),
             "ui.recentRemove" => {
                 // Backstage ▸ Home/Open ▸ Recent: take one document off the list (Word's context
                 // menu Remove). The path must be an entry that is on the list (#2716).
@@ -1453,6 +1464,19 @@ impl WordApp {
             self.status(i18n::fmt(tl!("Recipients: {count}"), &[("count", &records)]));
         }
         r
+    }
+
+    fn copy_recent_path(&mut self, path: Option<&str>) -> Result<Value, String> {
+        let path = path.filter(|p| !p.is_empty()).ok_or("`path` must name a document on the recent list")?;
+        let resolved = crate::prefs::expand_recent_path(path);
+        if !self.ui.recent.iter().any(|r| r == path || r == &resolved) {
+            return Err(tl!("The document is no longer on the recent list.").into());
+        }
+        let copied = system_clipboard::copy_path(self, &resolved)?;
+        if copied {
+            self.status(tl!("Copied the document path"));
+        }
+        Ok(json!({"copied": copied, "queued": !copied}))
     }
 
     fn clear_command_targets(&mut self, id: &str) {
@@ -1652,6 +1676,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.caretAnimation"
             | "ui.startScreen"
             | "ui.citations.provider"
+            | "ui.recentCopyPath"
             | "ui.recentRemove"
             | "ui.recentClear"
             | "ui.displayServer"

@@ -357,10 +357,16 @@ fn clipboard(ctx: &egui::Context, p: &Value) -> Reply {
         offered.push("rtf");
     }
     if let Some(b) = text("png") {
-        // PLAN: assumed `wordcraft_engine::cmd::insert::base64_decode` is exported beside `base64_encode`
+        // The budgets pasted pictures have: a file of 500 KB can take gigabytes to decode (#11238).
+        if b.len() > wordcraft_engine::cmd::paste::MAX_PICTURE_BYTES {
+            return err("`png` is too large");
+        }
         let Some(bytes) = wordcraft_engine::cmd::insert::base64_decode(b) else { return err("`png` is not base64") };
-        let Ok(img) = image::load_from_memory(&bytes) else { return err("`png` is not a picture") };
-        let rgba = img.to_rgba8();
+        let rgba = match wordcraft_geom::picture::decode(&bytes, wordcraft_geom::MAX_DECODED_BYTES) {
+            Ok(img) => img.into_rgba8(),
+            Err(wordcraft_geom::picture::Refusal::TooLarge { .. }) => return err("`png` is too large"),
+            Err(_) => return err("`png` is not a picture"),
+        };
         let (Ok(w), Ok(h)) = (usize::try_from(rgba.width()), usize::try_from(rgba.height())) else { return err("`png` is too large") };
         items.push(ClipItem::Image(Arc::new(egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw()))));
         offered.push("png");
