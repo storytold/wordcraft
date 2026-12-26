@@ -20,6 +20,7 @@ pub(crate) enum BoxContext<'a> {
         text: Option<&'a para::CellText>,
         left: f32,
         right: f32,
+        top: f32,
         /// False for a turned text frame: its x axis becomes page y after rotation.
         clamp: bool,
     },
@@ -41,7 +42,8 @@ impl<'a> BoxInput<'a> {
     }
 
     pub(crate) fn cell(story: StoryRef, blocks: &'a Blocks, prefix: &'a [u32], width: f32, cell: Option<&'a para::CellText>, depth: usize) -> Self {
-        Self { story, blocks, prefix, width, context: BoxContext::Cell { text: cell, left: 0.0, right: width, clamp: false }, depth, frame: None }
+        let context = BoxContext::Cell { text: cell, left: 0.0, right: width, top: 0.0, clamp: false };
+        Self { story, blocks, prefix, width, context, depth, frame: None }
     }
 }
 
@@ -69,8 +71,8 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     width: f32,
     frame: Option<PageFrame<'state>>,
     in_cell: bool,
-    /// The outer cell's edges, when its floats are kept inside them.
-    cell_edges: Option<(f32, f32)>,
+    /// The outer cell's left, right and top edges, when its floats are kept inside them.
+    cell_edges: Option<(f32, f32, f32)>,
     depth: usize,
     y: &'state mut f32,
     items: &'state mut Vec<Placed>,
@@ -266,7 +268,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let empty_cell = para::CellText::default();
     let (in_cell, table, cell_edges) = match context {
         BoxContext::Other => (false, None, None),
-        BoxContext::Cell { text, left, right, clamp } => (true, Some(text.unwrap_or(&empty_cell)), clamp.then_some((left, right))),
+        BoxContext::Cell { text, left, right, top, clamp } => (true, Some(text.unwrap_or(&empty_cell)), clamp.then_some((left, right, top))),
     };
     // Word 16.113.3: the override applies in modes 11/12/14, but not mode 15.
     let allow_same_style_space =
@@ -404,7 +406,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     let mut r = float_rect(frame, (0.0, width), float_y, w, h, float);
                     // Only move an offset-positioned float when its box crosses the outer
                     // cell edge. Cell text margins and wrap distances do not move the object.
-                    if let Some((left, right)) = cell_edges
+                    if let Some((left, right, _)) = cell_edges
                         && !float.outside_cell
                         && float.h_align.is_none()
                         && float.wrap != Wrap::InFrontOfText
@@ -742,8 +744,14 @@ fn box_float_table_rect(
     // Nor is there an area to align in: the table starts where the text is.
     let v_align = if frame.is_none() && matches!(f.v_rel, Anchor::Page | Anchor::Margin) { None } else { f.v_align };
     let x = place.x(h_area, f.x, w, PageFrame::h_align(frame.as_ref(), f.h_align));
-    let mut r = clear_of_float_tables(Rect::new(x, align_in(v_area, y_off, h, v_align), w, h), f, place.modern, h_area.0 - place.shift, float_tables);
-    if let (None, Some((left, right))) = (f.h_align, place.cell_edges) {
+    let mut r = Rect::new(x, align_in(v_area, y_off, h, v_align), w, h);
+    // Word doesn't raise a table above the top of the cell it is nested in. Its PDFs show that in
+    // cells without a top margin; that one may reach into the margin, as sideways, isn't checked.
+    if let Some((_, _, top)) = place.cell_edges {
+        r.y = r.y.max(top);
+    }
+    r = clear_of_float_tables(r, f, place.modern, h_area.0 - place.shift, float_tables);
+    if let (None, Some((left, right, _))) = (f.h_align, place.cell_edges) {
         r.x = keep_in_cell(r.x, w, left, right);
     }
     let [dl, dt, dr, db] = f.dist_from_text();
@@ -1070,8 +1078,8 @@ impl TakenUp {
 /// In a cell (`cell_edges`), shading that reaches the text column's edge runs on over the cell
 /// margin to the cell's edge, so the cell's own fill doesn't show beside it (Word). A side with a
 /// border keeps its shading inside the border (Word). Other fills are left alone.
-fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_edges: Option<(f32, f32)>) {
-    let (Some((left, right)), Some(shade)) = (cell_edges, pl.rp.shading) else { return };
+fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_edges: Option<(f32, f32, f32)>) {
+    let (Some((left, right, _)), Some(shade)) = (cell_edges, pl.rp.shading) else { return };
     let b = pl.rp.borders.unwrap_or_default();
     let left = b.left.is_none_or(|l| !l.is_visible()).then_some(left);
     let right = b.right.is_none_or(|r| !r.is_visible()).then_some(right);

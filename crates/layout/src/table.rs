@@ -450,8 +450,8 @@ pub(crate) struct FloatPlace {
     pub(crate) modern: bool,
     /// How far in from the area's left and right a centred or right-aligned one is fitted.
     pub(crate) insets: (f32, f32),
-    /// The outer edges of the cell it is nested in: an offset doesn't move it past them.
-    pub(crate) cell_edges: Option<(f32, f32)>,
+    /// The outer left, right and top edges of the cell it is nested in: an offset doesn't move it past them.
+    pub(crate) cell_edges: Option<(f32, f32, f32)>,
 }
 
 impl FloatPlace {
@@ -467,7 +467,7 @@ impl FloatPlace {
         let (left, right) = match align {
             None => {
                 let x = align_in((start, extent), offset, w, None) - self.shift;
-                return self.cell_edges.map_or(x, |(left, right)| keep_in_cell(x, w, left, right));
+                return self.cell_edges.map_or(x, |(left, right, _)| keep_in_cell(x, w, left, right));
             }
             Some(FloatAlign::Start | FloatAlign::Inside) => (0.0, 0.0),
             Some(_) => self.insets,
@@ -1185,7 +1185,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let BoxLayout { mut items, mut height, floats_bottom, last_top, mark_top, raised, table_areas, .. } = layout_box(
                     ctx,
                     BoxInput {
-                        context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], clamp: true },
+                        context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], top: -margins[0], clamp: true },
                         ..BoxInput::cell(story, &cell.blocks, &cpath, cw, text, depth)
                     },
                 );
@@ -1281,8 +1281,7 @@ struct EndMark<'a> {
 /// whether the cell drops it. A mark that shows something (a number, shading, a border) keeps
 /// its line.
 /// A table raised over text that WordCraft doesn't lay out around it (see `Above`) leaves the
-/// mark its line. One first in its cell counts as not raised: Word keeps it at the cell's top
-/// (WordCraft still draws it a little above).
+/// mark its line. One first in its cell counts as not raised, also in the cell's top margin.
 fn hide_end_mark_below_float(blocks: &Blocks, items: &mut [Placed], at: EndMark<'_>) -> bool {
     let EndMark { depth, last_top, raised, areas } = at;
     let n = blocks.len();

@@ -90,3 +90,20 @@ fn an_end_mark_after_text_wrapping_beside_a_raised_table_keeps_its_line() {
     let (marked, texted) = (below(vec![para("", None)]), below(vec![para("End", None)]));
     assert!((marked - texted).abs() < 0.01, "the row ends at {marked}, with text in the mark's place at {texted}");
 }
+
+/// docxide-pdf `nested-final-mark-modern-y-33-n1`: a table raised out of the top of its cell stays
+/// at the cell's top; one that fits in the cell's top margin is raised into it.
+#[test]
+fn a_nested_table_is_not_raised_above_its_cells_top() {
+    crate::test_fonts();
+    let raised = |margin: f32, y: f32| {
+        let mut outer = table(200.0, 0.0, vec![float("In", 100.0, 0.0, (0.0, y), false), para("", None)]);
+        outer.props.cell_margins = Some([margin, 0.0, 0.0, 0.0]);
+        let mut d = Document::new();
+        d.body = vec![Arc::new(Block::Table(outer)), para("Below", None)];
+        at(&lay(&d), &inside(0)).1
+    };
+    assert!((raised(0.0, -5.0) - raised(0.0, 0.0)).abs() < 0.01, "raised out of the cell: {}", raised(0.0, -5.0));
+    assert!((raised(10.0, -50.0) - raised(0.0, 0.0)).abs() < 0.01, "raised past the margin: {}", raised(10.0, -50.0));
+    assert!((raised(10.0, -5.0) - raised(10.0, 0.0) + 5.0).abs() < 0.01, "raised into the margin: {}", raised(10.0, -5.0));
+}
