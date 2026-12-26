@@ -1376,3 +1376,48 @@ fn a_numbered_equation_survives_docx() {
     again.sel = s.sel.clone();
     assert!(numbered(&mut again, json!({})).is_err(), "still known as numbered");
 }
+
+/// #6889: a cross-reference lists the numbered equations, shows the number alone, and follows it
+/// when an equation before it takes its number: on Update Field, and in output without one.
+#[test]
+fn a_cross_reference_follows_its_equation() {
+    let mut s = session();
+    for linear in ["a=b", "c=d"] {
+        numbered(&mut s, json!({"linear": linear, "edit": false})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+    }
+    s.run("text.insert", &json!({"text": "See Eq. "})).unwrap();
+    assert_eq!(s.run("insert.crossReference", &json!({"to": "equation"})).unwrap(), json!(["(1) a=b", "(2) c=d"]));
+    for show in ["text", "number"] {
+        s.run("insert.crossReference", &json!({"to": "equation", "target": "(2) c=d", "show": show})).unwrap();
+    }
+    // Both use the one bookmark around the number.
+    assert_eq!(s.doc.bookmarks().len(), 1);
+    let last = |lines: Vec<String>| lines.last().cloned().unwrap();
+    assert_eq!(last(body_lines(&s)), "See Eq. (2)(2)");
+    s.run("caret.docStart", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "new", "edit": false})).unwrap();
+    let out = Session::new(crate::cmd::references::output_fields(&s.doc).expect("the references change"));
+    assert_eq!(last(body_lines(&out)), "See Eq. (3)(3)");
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(last(body_lines(&s)), "See Eq. (3)(3)");
+    // And from the file: Word and WordCraft find the number by the bookmark.
+    let back = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    assert_eq!(last(body_lines(&back)), "See Eq. (3)(3)");
+    assert_eq!(back.doc.bookmarks().len(), 1);
+}
+
+/// A chapter separator that is a colon doesn't cut the number short, as it ends a caption's.
+#[test]
+fn a_cross_reference_shows_a_whole_chapter_number() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Methods"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    numbered(&mut s, json!({"linear": "a", "chapter": 1, "separator": ":", "edit": false})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "equation", "target": "(1:1)", "show": "number"})).unwrap();
+    assert_eq!(body_lines(&s).last().unwrap(), "(1:1)");
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(body_lines(&s).last().unwrap(), "(1:1)");
+}

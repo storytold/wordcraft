@@ -10,10 +10,13 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
     let find = |ts: Vec<(String, Pos)>| ts.into_iter().find(|(t, _)| t == target || t.starts_with(target));
     let (text, pos) = find(targets).ok_or_else(|| CmdError::Params(format!("no {to} `{target}`")))?;
     let show = p::str(v, "show").unwrap_or("text");
+    let numbered = to == "equation" && crate::cmd::equation::numbered_target(&s.doc, &pos.path).is_some();
     let result = match show {
         // The page the target's text starts on (after its leading page breaks), as its footer
         // shows it.
         "page" => page_label(s, &Pos { off: leading_breaks(&s.doc, &pos), ..pos.clone() }),
+        // An equation is listed with its number, and a reference to it shows the number alone.
+        "text" | "number" if numbered => s.doc.para_at(&pos).map_or_else(String::new, Paragraph::plain_text),
         "number" => text.split(':').next().unwrap_or(&text).trim().to_string(),
         "aboveBelow" => {
             if pos < s.sel.focus {
@@ -34,7 +37,7 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         // Deleting the selection can move paragraphs: look the target up again.
         let (_, pos) = find(ref_targets(s, to)).ok_or_else(|| CmdError::Params(format!("no {to} `{target}`")))?;
-        ref_bookmark(s, &pos, show == "number", at)?
+        ref_bookmark(s, &pos, show == "number" && !numbered, at)?
     };
     let instr = format!("{} {name} \\h", if show == "page" { "PAGEREF" } else { "REF" });
     let end = s.doc.insert_object(
@@ -131,11 +134,16 @@ pub fn ref_targets(s: &Session, to: &str) -> Vec<(String, Pos)> {
                 _ => "Figure",
             };
             for path in s.doc.para_paths(StoryRef::Body) {
-                if let Some(p) = s.doc.para(StoryRef::Body, &path)
-                    && is_caption(&s.doc, p)
-                    && p.plain_text().starts_with(label)
-                {
-                    targets.push((p.plain_text(), Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
+                let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+                let shown = if is_caption(&s.doc, p) && p.plain_text().starts_with(label) {
+                    Some(p.plain_text())
+                } else if to == "equation" {
+                    crate::cmd::equation::numbered_target(&s.doc, &path)
+                } else {
+                    None
+                };
+                if let Some(shown) = shown {
+                    targets.push((shown, Pos { story: StoryRef::Body, path, off: 0 }));
                 }
             }
         }

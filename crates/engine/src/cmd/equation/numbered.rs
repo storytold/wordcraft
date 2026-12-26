@@ -7,7 +7,7 @@
 //! a display equation.
 
 use wordcraft_doc::props::{Align, Border, Borders, CharProps, VAlign};
-use wordcraft_doc::{Block, Paragraph, Path, StoryRef, Table, para_block};
+use wordcraft_doc::{Block, Document, Paragraph, Path, StoryRef, Table, para_block};
 
 use super::{
     Arg, CmdError, CmdResult, InlineObject, MNode, OBJ, Pos, Selection, Session, Value, equation_at_caret, insert_nodes_as_equation, json,
@@ -91,6 +91,19 @@ fn is_numbered(s: &Session, at: &Pos) -> bool {
     let Some((table, row, _)) = at.path.cell() else { return false };
     let Some(row) = s.doc.table(at.story, &table).and_then(|t| t.rows.get(row)) else { return false };
     row.cells.iter().flat_map(|c| &c.blocks).any(|b| matches!(&**b, Block::Para(p) if p.objects.iter().any(is_equation_number)))
+}
+
+/// How the Cross-reference dialog lists the equation whose number is the body paragraph at `path`:
+/// the number, then the equation in the same table row. `None` for any other paragraph.
+pub(crate) fn target(doc: &Document, path: &Path) -> Option<String> {
+    let (table, row, _) = path.cell()?;
+    let number = doc.para(StoryRef::Body, path).filter(|p| p.objects.iter().any(is_equation_number))?;
+    let row = doc.table(StoryRef::Body, &table)?.rows.get(row)?;
+    let equation = row.cells.iter().flat_map(|c| &c.blocks).find_map(|b| match &**b {
+        Block::Para(p) => p.objects.iter().find(|o| matches!(o, InlineObject::Equation { .. })),
+        Block::Table(_) => None,
+    })?;
+    Some(format!("{} {}", number.plain_text(), equation.plain_text()).trim_end().to_string())
 }
 
 /// Is `o` a `SEQ Equation` field?
