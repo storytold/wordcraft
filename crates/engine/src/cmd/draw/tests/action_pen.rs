@@ -185,6 +185,23 @@ fn a_curve_touching_two_words_joins_them_and_keeps_fields_and_runs() {
     round_trip(&mut s, "join", &before.replacen("alpha beta", "alphabeta", 1));
 }
 
+/// A gesture that moves the selection leaves the formatting that was waiting for the next typed
+/// text behind, like ordinary caret movement, and the column the caret remembered for a vertical
+/// move goes with it.
+#[test]
+fn a_gesture_leaves_the_pending_formatting_and_the_column_goal_behind() {
+    let mut s = session("alpha beta");
+    s.run("format.bold", &json!({"value": true})).unwrap();
+    assert!(s.pending.is_some(), "bold waits for the next typed text");
+    s.goal_x = Some(42.0);
+    let r = word_box(&text_map(&mut s), 0, 5);
+    let pts = around(r.expand(4.0));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("select"), "{out}");
+    assert!(s.pending.is_none(), "the gesture left the pending formatting behind");
+    assert!(s.goal_x.is_none(), "the gesture left the column goal behind");
+}
+
 #[test]
 fn a_vertical_line_inside_a_word_splits_it() {
     let mut s = session("alpha beta");

@@ -785,6 +785,16 @@ pub fn preview(s: &Session, layout: &DocLayout, page: usize, points: &[[f32; 2]]
     classify(points, &text)
 }
 
+/// A gesture that puts the selection somewhere else leaves the formatting that was waiting for the
+/// next typed text behind, like ordinary caret movement: the next text takes the formatting of
+/// where it lands, not the one the user set before the stroke. The column the caret remembers for
+/// a vertical move goes with it, as `caret.set` does.
+fn move_selection(s: &mut Session, sel: Selection) {
+    s.goal_x = None;
+    s.pending = None;
+    s.sel = sel;
+}
+
 /// `draw.actionPenStroke`: classify the stroke and carry the gesture out through the ordinary
 /// edit, selection and revision paths (one undo step for the command). A stroke that makes no
 /// gesture is drawn as ink with `draw.stroke`, exactly as a pen would.
@@ -821,7 +831,7 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
     let name = gesture.name();
     match gesture {
         Gesture::Select { a, b } => {
-            s.sel = Selection { anchor: a.clone(), focus: b.clone() };
+            move_selection(s, Selection { anchor: a.clone(), focus: b.clone() });
             s.selection_only_edit = true;
             let mut out = sel_result(s)?;
             out["gesture"] = Value::from("select");
@@ -831,14 +841,14 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
         // tracked revision, keeps runs and fields around it, and leaves one undo step.
         Gesture::Delete { a, b } | Gesture::Join { a, b } => {
             let (a, b) = if a <= b { (a, b) } else { (b, a) };
-            s.sel = Selection { anchor: a.clone(), focus: b.clone() };
+            move_selection(s, Selection { anchor: a.clone(), focus: b.clone() });
             let at = delete_selection(s)?;
             Ok(json!({"gesture": name, "anchor": pos_json(&a), "focus": pos_json(&b), "at": pos_json(&at)}))
         }
         // A split puts a space in the word, through the typing path (tracked when Track Changes
         // is on, and content controls and fields are respected).
         Gesture::Split { at } => {
-            s.sel = Selection::caret(at.clone());
+            move_selection(s, Selection::caret(at.clone()));
             type_text(s, " ")?;
             let mut out = sel_result(s)?;
             out["gesture"] = Value::from("split");
@@ -849,7 +859,7 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
         // seam) types the words in the same undo step; otherwise the app's ordinary typing path
         // (keyboard and IME, `text.insert`) does.
         Gesture::Insert { at } => {
-            s.sel = Selection::caret(at.clone());
+            move_selection(s, Selection::caret(at.clone()));
             if let Some(t) = p::str(v, "text").filter(|t| !t.is_empty()) {
                 type_text(s, t)?;
             } else {
@@ -865,7 +875,7 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
         // check box or list takes no paragraph break, and a locked control refuses the edit.
         // `split_para` enforces neither, so check them here before splitting.
         Gesture::NewLine { at } => {
-            s.sel = Selection::caret(at.clone());
+            move_selection(s, Selection::caret(at.clone()));
             crate::cmd::controls::prepare_edit(s)?;
             let at = delete_selection(s)?;
             let new = split_para(s, &at)?;
