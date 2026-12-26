@@ -2475,6 +2475,20 @@ fn compare_inserted_table_cell_paragraph_mark_drops_a_foreign_del() {
 }
 
 #[test]
+fn repeat_and_macro_keep_only_successful_commands() {
+    let mut s = Session::new(Document::new());
+    s.run("tools.recordMacro", &json!({"name":"greeting"})).unwrap();
+    s.run("text.insert", &json!({"text":"Hi "})).unwrap();
+    assert!(matches!(s.run("insert.field", &json!({"instr":""})), Err(crate::CmdError::Params(_))));
+    assert!(matches!(s.run("select.text", &json!({"text":"Missing"})), Err(crate::CmdError::Failed(_))));
+    let recorded = s.run("tools.recordMacro", &json!({})).unwrap();
+    assert_eq!(recorded["steps"], 1);
+    s.run("edit.repeat", &json!({})).unwrap();
+    s.run("tools.macros", &json!({"run":"greeting"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hi Hi Hi ");
+}
+
+#[test]
 fn macros_record_and_run() {
     let mut s = Session::new(Document::new());
     s.run("tools.recordMacro", &json!({"name": "hi"})).unwrap();
@@ -4317,6 +4331,78 @@ fn compare_maps_revision_ranges_across_greek_final_sigma() {
     assert_eq!(suffix_run.1.fmt_change, None);
     let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
     assert_eq!(keep_run.1.ins, None);
+}
+
+/// #12100: a matched word can carry a different separator on the revised
+/// side. Resolving a nearby word edit must still recover both documents.
+#[test]
+fn compare_ignored_separator_change_survives_accept_and_reject() {
+    let tmp = TempTestDir::new("wc-compare-separators");
+    let path = tmp.path("revised.docx");
+    for (before, after, case_changes) in [
+        ("start old same end", "start new same\t end", true),
+        ("start old same\t end", "start new same end", true),
+        ("start old same\tend", "start new same\t end", true),
+        ("start old same\t end", "start new same\tend", true),
+        ("start old same\u{a0} end", "start new same\t end", true),
+        // Case is ignored too, so the word is the revised one on both resolutions.
+        ("start old Same end", "start new same\t end", false),
+        ("start old Same\t end", "start new same end", false),
+        // The Kelvin sign folds to a one-byte letter, so the two words differ in byte length.
+        ("start old \u{212a}same end", "start new ksame\t end", false),
+    ] {
+        // Without case changes the word's case is the revised one even after Reject All.
+        let before_rejected = if case_changes { before.to_string() } else { before.to_lowercase() };
+        let mut original = Document::from_text(before);
+        let Block::Para(para) = Arc::make_mut(&mut original.body[0]) else { panic!("expected a paragraph") };
+        para.format(0, para.len(), &|c| c.bold = Some(true)).unwrap();
+        let mut revised = Document::from_text(after);
+        let Block::Para(para) = Arc::make_mut(&mut revised.body[0]) else { panic!("expected a paragraph") };
+        let at = after.find("same").unwrap();
+        para.format(at, at + "same".len(), &|c| c.italic = Some(true)).unwrap();
+        crate::io::save_path(&path, &revised).unwrap();
+        for (command, expected, bold) in [("review.rejectAll", before_rejected.as_str(), true), ("review.acceptAll", after, false)] {
+            let mut s = Session::new(original.clone());
+            s.run(
+                "review.compare",
+                &json!({"path": path.to_string_lossy(), "level": "word", "whiteSpace": false, "caseChanges": case_changes, "formatting": true}),
+            )
+            .unwrap();
+            // Without the space after a tab, the word tokenizer keeps "same\tend"
+            // together. Only check the matched word when both sides split here.
+            if before.ends_with(" end") && after.ends_with(" end") {
+                let p = s.doc.body[0].as_para().unwrap();
+                let word = p.run_ranges().find(|(range, _)| p.text[range.clone()].contains("same")).unwrap().1;
+                assert!(word.ins.is_none() && word.del.is_none(), "{before:?} → {after:?}");
+            }
+            s.run(command, &json!({})).unwrap();
+            let p = s.doc.body[0].as_para().unwrap();
+            assert_eq!(p.plain_text(), expected, "{command}: {before:?} → {after:?}");
+            assert!(p.run_ranges().all(|(_, props)| props.bold.unwrap_or(false) == bold), "{command}: {before:?} → {after:?}");
+            assert_eq!(p.run_ranges().find(|(range, _)| p.text[range.clone()].contains("same")).unwrap().1.italic.unwrap_or(false), !bold);
+        }
+    }
+}
+
+#[test]
+fn compare_plain_text_separator_change_keeps_original_formatting() {
+    let mut original = Document::from_text("start old same end");
+    let Block::Para(para) = Arc::make_mut(&mut original.body[0]) else { panic!("expected a paragraph") };
+    para.format(0, para.len(), &|c| c.bold = Some(true)).unwrap();
+    for (command, expected) in [("review.rejectAll", "start old same end"), ("review.acceptAll", "start new same\t end")] {
+        let mut s = Session::new(original.clone());
+        s.run("review.compare", &json!({"text": "start new same\t end", "level": "word", "whiteSpace": false})).unwrap();
+        s.run(command, &json!({})).unwrap();
+        let p = s.doc.body[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), expected, "{command}");
+        // The word edit itself follows the plain text's formatting; the matched word and the
+        // separator keep the original bold.
+        let pieces: &[&str] = if command == "review.acceptAll" { &["same", "\t"] } else { &["same"] };
+        for piece in pieces {
+            let (_, props) = p.run_ranges().find(|(range, _)| p.text[range.clone()].contains(piece)).unwrap();
+            assert!(props.bold.unwrap_or(false), "{command}: {piece:?} keeps the original bold");
+        }
+    }
 }
 
 /// #5861: Leading whitespace keeps its formatting when `whiteSpace: false` normalizes runs.

@@ -2465,6 +2465,91 @@ fn ref_style_is_a_warning() {
 }
 
 #[test]
+fn undefined_comment_reference_does_not_fire_ref_style() {
+    let normal_styles = format!(
+        r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#
+    );
+    let latent_styles = format!(
+        r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:latentStyles w:defLockedState="0" w:defUIPriority="99" w:defSemiHidden="0" w:defUnhideWhenUsed="0" w:defQFormat="0" w:count="1"><w:lsdException w:name="annotation reference" w:semiHidden="1" w:uiPriority="99" w:unhideWhenUsed="1"/></w:latentStyles><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#
+    );
+    let commented_doc = |extra: &str| {
+        format!(
+            r#"<w:p>{extra}<w:commentRangeStart w:id="0"/><w:r><w:t>hello</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="0"/></w:r></w:p>"#
+        )
+    };
+    let build = |styles: &str, body: String| {
+        let mut d = Doc::minimal();
+        d.add_with_override("word/styles.xml", CT_STYLES, styles.to_string());
+        d.add_with_override(
+            "word/comments.xml",
+            CT_COMMENTS,
+            format!(
+                r#"<?xml version="1.0"?><w:comments xmlns:w="{W_NS}"><w:comment w:id="0" w:author="Reviewer" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment></w:comments>"#
+            ),
+        );
+        d.set_doc_rels(concat!(
+            r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+            r#"<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#,
+        ));
+        d.set_document(&body);
+        validate(&d)
+    };
+    for (label, styles) in [("without latentStyles", &normal_styles), ("with latentStyles exception", &latent_styles)] {
+        let report = build(styles, commented_doc(""));
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(report.checks_run.contains(&"REF-STYLE"), "{label}: {report:?}");
+        assert!(!has(&report, "REF-STYLE"), "{label}: {:?}", report.findings);
+    }
+    // Control: an undefined non-built-in style id alongside CommentReference still warns.
+    let report = build(&latent_styles, commented_doc(r#"<w:pPr><w:pStyle w:val="NoSuchStyle"/></w:pPr>"#));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let ref_styles: Vec<_> = report.findings.iter().filter(|f| f.rule == "REF-STYLE").collect();
+    assert_eq!(ref_styles.len(), 1, "{ref_styles:?}");
+    assert_eq!(ref_styles[0].part.as_deref(), Some("word/document.xml"));
+    assert_eq!(ref_styles[0].severity, Severity::Warning);
+    assert!(ref_styles[0].message.contains("NoSuchStyle"), "{}", ref_styles[0].message);
+}
+
+#[test]
+fn defined_comment_reference_keeps_style_checks() {
+    let build = |style_type: &str| {
+        let mut d = Doc::minimal();
+        d.add_with_override(
+            "word/styles.xml",
+            CT_STYLES,
+            format!(
+                r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="{style_type}" w:styleId="CommentReference"><w:name w:val="annotation reference"/></w:style></w:styles>"#
+            ),
+        );
+        d.add_with_override(
+            "word/comments.xml",
+            CT_COMMENTS,
+            format!(
+                r#"<?xml version="1.0"?><w:comments xmlns:w="{W_NS}"><w:comment w:id="0" w:author="Reviewer" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment></w:comments>"#
+            ),
+        );
+        d.set_doc_rels(concat!(
+            r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+            r#"<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#,
+        ));
+        d.set_document(
+            r#"<w:p><w:commentRangeStart w:id="0"/><w:r><w:t>hello</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="0"/></w:r></w:p>"#,
+        );
+        validate(&d)
+    };
+    let clean = build("character");
+    assert_eq!(clean.verdict, Verdict::Pass, "{clean:?}");
+    assert!(!has(&clean, "REF-STYLE"), "{:?}", clean.findings);
+    assert!(!has(&clean, "STYLE-RESERVED-NAME"), "{:?}", clean.findings);
+
+    let wrong_type = build("paragraph");
+    assert_eq!(wrong_type.verdict, Verdict::Pass, "{wrong_type:?}");
+    assert!(!has(&wrong_type, "REF-STYLE"), "{:?}", wrong_type.findings);
+    let f = assert_finding(&wrong_type, "STYLE-RESERVED-NAME", Some("word/styles.xml"));
+    assert_eq!(f.severity, Severity::Warning);
+}
+
+#[test]
 fn num_dangling() {
     let mut d = Doc::minimal();
     d.add_with_override(

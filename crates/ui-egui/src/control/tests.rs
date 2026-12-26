@@ -288,6 +288,36 @@ fn ui_clipboard_sets_each_flavour_it_is_given() {
     assert_eq!(r["ok"], false, "{r}");
 }
 
+/// `ui.clipboard` refuses a picture over the app's budgets, whatever its file size, and leaves the clipboard as it was (#11238).
+#[test]
+fn ui_clipboard_refuses_a_picture_too_large_to_decode() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::ClipboardHandle;
+    let ctx = crate::test_harness::context_with(|| crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default())));
+    let mut a = app();
+    let png = |width: u32, height: u32| {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([200, 30, 30, 255]));
+        let mut bytes = wordcraft_geom::picture::encode_png(&img.into()).unwrap();
+        // The size IHDR declares, and its checksum over the new values.
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc =
+            bytes[12..29].iter().fold(u32::MAX, |crc, b| (0..8).fold(crc ^ u32::from(*b), |c, _| (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())));
+        bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        wordcraft_engine::cmd::insert::base64_encode(&bytes)
+    };
+    let r = call(&mut a, &ctx, "ui.clipboard", json!({"text": "before", "png": png(1, 1)}));
+    assert_eq!(r["result"]["offered"], json!(["text", "png"]), "{r}");
+    // The first is over the app's budget and not over the PNG reader's own; the second would take 14 GB.
+    let over = "A".repeat(wordcraft_engine::cmd::paste::MAX_PICTURE_BYTES + 1);
+    for picture in [png(8_200, 8_200), png(60_000, 60_000), over] {
+        let r = call(&mut a, &ctx, "ui.clipboard", json!({"text": "after", "png": picture}));
+        assert_eq!(r["ok"], false);
+        assert!(r.to_string().contains("too large"), "{r}");
+    }
+    assert_eq!(ClipboardHandle::of(&ctx).read_text().unwrap().as_deref(), Some("before"), "a refused request writes nothing");
+}
+
 /// A queued request stays in the channel until the font warm-up frames have passed, rather than
 /// running against a layout with no usable font atlas.
 #[test]

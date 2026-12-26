@@ -68,6 +68,16 @@ fn copy_page_number_results(to: &mut Paragraph, from: &Paragraph) {
     }
 }
 
+/// Insert one field at the caret, tracking its object marker separately from any text it replaces.
+fn insert_inline_field(s: &mut Session, field: InlineObject, mut props: CharProps) -> Result<(), CmdError> {
+    let at = delete_selection(s)?;
+    props.ins = s.doc.settings.track_changes.then(|| crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Insert));
+    props.del = None;
+    props.fmt_change = None;
+    s.sel = Selection::caret(s.doc.insert_object(&at, field, &props)?);
+    Ok(())
+}
+
 pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     let position = p::str(v, "position").unwrap_or("bottom");
     let align = match p::str(v, "align").unwrap_or("center") {
@@ -78,10 +88,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     let x_of_y = p::str(v, "format").is_some_and(|f| f.contains("of"));
     let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
     if position == "current" {
-        let props = s.typing_props();
-        let at = delete_selection(s)?;
-        let end = s.doc.insert_object(&at, field, &props)?;
-        s.sel = Selection::caret(end);
+        insert_inline_field(s, field, s.typing_props())?;
         return sel_result(s);
     }
     let header = position == "top";
@@ -166,13 +173,11 @@ pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
     }
     let text = format_date_in(fmt, effective_language.as_deref());
     if p::bool(v, "update").unwrap_or(false) {
-        let at = delete_selection(s)?;
-        let end = s.doc.insert_object(
-            &at,
+        insert_inline_field(
+            s,
             InlineObject::Field { instr: format!("DATE \\@ \"{fmt}\""), result: text, locked: false, dirty: false, code: false, form: String::new() },
-            &props,
+            props,
         )?;
-        s.sel = Selection::caret(end);
     } else {
         type_text_with_lang(s, &text, language)?;
     }
@@ -431,11 +436,8 @@ pub(super) fn field(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("bad field code".into()));
     }
     let result = p::str(v, "result").unwrap_or("").to_string();
-    let props = s.typing_props();
-    let at = delete_selection(s)?;
-    let end =
-        s.doc.insert_object(&at, InlineObject::Field { instr, result, locked: false, dirty: false, code: false, form: String::new() }, &props)?;
-    s.sel = Selection::caret(end);
+    let field = InlineObject::Field { instr, result, locked: false, dirty: false, code: false, form: String::new() };
+    insert_inline_field(s, field, s.typing_props())?;
     let _ = crate::cmd::references::update_fields(s);
     sel_result(s)
 }

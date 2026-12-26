@@ -6,6 +6,34 @@ use wordcraft_doc::{Document, Pos};
 
 use super::*;
 
+/// #7960: a press on plain text still checks for a draggable shape behind it.
+/// A miss on this page must not inspect unrelated pages.
+#[test]
+fn a_missed_behind_text_drag_only_searches_the_pointer_page() {
+    let measure = |extra: usize| {
+        let mut doc = Document::from_text(&vec!["Text"; extra + 1].join("\n"));
+        for i in 1..=extra {
+            doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap().props.page_break_before = Some(true);
+        }
+        let mut app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+        app.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 60})).unwrap();
+        app.run("arrange.wrap", json!({"wrap": "behindText"})).unwrap();
+        app.run("arrange.bounds", json!({"page": 0, "x": 200, "y": 300})).unwrap();
+        app.run("caret.docStart", json!({})).unwrap();
+        let layout = app.session.layout();
+        assert!(layout.pages.len() > extra);
+        let drag_at = |point| behind_drag_on_page(&app, &layout, StoryRef::Body, 0, point, EDGE);
+        let hit = drag_at((250.0, 330.0)).unwrap();
+        assert_eq!(hit.pos(), Pos::body(0, 0));
+        wordcraft_doc::work::count(|| {
+            assert!(drag_at((120.0, 100.0)).is_none());
+        })
+    };
+    let small = measure(0);
+    let large = measure(200);
+    assert_eq!(small, large, "the same first page should take the same work");
+}
+
 /// #4764: Ctrl+Shift drags the selected object into an aligned copy, without changing
 /// the original or clipboard, and the whole drop is one undo step.
 #[test]
