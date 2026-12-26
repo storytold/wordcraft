@@ -150,6 +150,43 @@ fn txt_save_writes_list_labels() {
 }
 
 #[test]
+fn docx_lists_restart_at_a_section_break_only_when_flagged() {
+    // Generate both DOCX inputs here with WordCraft's writer. Each uses one list across two sections.
+    for restart in [true, false] {
+        let mut doc = wordcraft_doc::Document::from_text("First\nSecond\nThird");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let id = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let abstract_id = numbering.num(id).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|a| a.id == abstract_id).unwrap().restart_after_section_break = restart;
+        doc.format_paragraphs(&Pos::body(0, 0), &Pos::body(2, 5), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 }))
+            .unwrap();
+        doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().section = Some(Box::default());
+
+        for _ in 0..2 {
+            let bytes = wordcraft_docx::write(&doc).unwrap();
+            let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 100, max_total_bytes: 1 << 20 }).unwrap();
+            let xml = String::from_utf8(zip.read("word/numbering.xml", 1 << 20).unwrap().unwrap()).unwrap();
+            assert_eq!(xml.contains(r#"w15:restartNumberingAfterBreak="1""#), restart);
+
+            doc = wordcraft_docx::read(&bytes).unwrap();
+            let layout = Session::new(doc.clone()).layout();
+            let labels: Vec<_> = layout
+                .pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter_map(|item| match item {
+                    wordcraft_layout::Placed::Lines { para, l0: 0, .. } => para.label.as_ref().map(|label| &label.text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels.len(), 3);
+            assert_ne!(labels[0], labels[1]);
+            assert_eq!(labels[0] == labels[2], restart);
+        }
+    }
+}
+
+#[test]
 fn every_command_has_unique_id() {
     let reg = cmd::registry();
     let mut ids: Vec<&str> = reg.all().iter().map(|c| c.id).collect();
