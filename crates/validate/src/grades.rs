@@ -320,8 +320,10 @@ pub(crate) const COREPROP_TIMESTAMP: RuleSpec = RuleSpec { id: "COREPROP-TIMESTA
 /// `NUM-MARK-FINAL-PICTURE-BULLETS`: an established custom-properties part sets `_MarkAsFinal`
 /// to boolean `true` and the established main numbering part contains two or more `w:numPicBullet`
 /// elements. Observed (Windows-only, #8261): Word for Windows 16.0.20625.20232 refuses to open
-/// this combination (`0x800A16A0`) while opening a single picture bullet cleanly; the same shape
-/// opens clean on Word for Mac, so the grade rests solely on the Windows oracle measurements.
+/// this combination (`0x800A16A0`); a single picture bullet opens cleanly per the issue #8261
+/// evidence row (no Word build recorded — 16.0.20625.20232 is recorded for the one-bullet cell
+/// only in the void run). The same shape opens clean on Word for Mac, so the grade rests solely
+/// on the Windows oracle measurements.
 pub(crate) const NUM_MARK_FINAL_PICTURE_BULLETS: RuleSpec =
     RuleSpec { id: "NUM-MARK-FINAL-PICTURE-BULLETS", severity: Severity::Error, evidence: Evidence::Observed };
 /// `NUM-DANGLING`: a list-numbering reference or abstract-number reference with no definition, or a
