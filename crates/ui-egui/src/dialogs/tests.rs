@@ -119,6 +119,100 @@ fn cancel(h: &mut egui_kittest::Harness<'_, WordApp>, id: DialogId) {
     h.run_steps(3);
 }
 
+// ---------------------------------------------------------------- Insert Link
+
+const LINK_URL: &str = "https://example.org/wordcraft#links";
+const LINK_SELECTION_MARKER: &str = "<<Selection in document>>";
+const LINK_PARAGRAPHS: &str = "Alpha beta\ngamma delta";
+
+fn link_harness(text: &str) -> egui_kittest::Harness<'static, WordApp> {
+    let mut app = app_with(text);
+    app.ui.language = "en".into();
+    app_harness(app)
+}
+
+fn open_link_dialog(h: &mut egui_kittest::Harness<'_, WordApp>, display: &str) -> DialogId {
+    let id = open_named(h, "link", json!({}));
+    assert_eq!(fields_of(h.state(), "link")["display"], display);
+    set_field(h, "link", "url", json!(LINK_URL));
+    id
+}
+
+fn assert_link_result(app: &WordApp, body: &str, linked_ranges: &[(usize, std::ops::Range<usize>)]) {
+    assert!(!is_open(app, "link"), "the accepted dialog closes");
+    assert_eq!(body_of(app), body);
+    let links: Vec<_> = app
+        .session
+        .doc
+        .body
+        .iter()
+        .enumerate()
+        .filter_map(|(block, content)| content.as_para().map(|para| (block, para)))
+        .flat_map(|(block, para)| para.run_ranges().filter_map(move |(range, props)| props.link.as_deref().map(|url| (block, range, url))))
+        .collect();
+    let expected: Vec<_> = linked_ranges.iter().map(|(block, range)| (*block, range.clone(), LINK_URL)).collect();
+    assert_eq!(links, expected);
+}
+
+#[test]
+fn link_dialog_keeps_text_when_automation_changes_the_selection() {
+    use craft::automation::control::{ControlRequest, Reply};
+
+    let mut h = link_harness(LINK_PARAGRAPHS);
+    h.state_mut().run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 1, "off": 5}})).unwrap();
+    let id = open_link_dialog(&mut h, LINK_SELECTION_MARKER);
+    let (request, _reply) = ControlRequest::new(
+        "engine.execute",
+        json!({"command": "select.range", "params": {"anchor": {"block": 1, "off": 6}, "focus": {"block": 1, "off": 11}}}),
+    );
+    let ctx = h.ctx.clone();
+    let Reply::Done(reply) = crate::control::handle(h.state_mut(), &ctx, &request) else { panic!("expected a command result") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(h.state().session.selected_text(), "delta");
+    assert_eq!(fields_of(h.state(), "link")["display"], LINK_SELECTION_MARKER);
+    confirm(&mut h, id);
+    assert_link_result(h.state(), LINK_PARAGRAPHS, &[(1, 6..11)]);
+}
+
+#[test]
+fn link_dialog_links_a_selected_literal_marker() {
+    let mut h = link_harness(LINK_SELECTION_MARKER);
+    h.state_mut().run("select.text", json!({"text": LINK_SELECTION_MARKER})).unwrap();
+    let id = open_link_dialog(&mut h, LINK_SELECTION_MARKER);
+    confirm(&mut h, id);
+    assert_link_result(h.state(), LINK_SELECTION_MARKER, &[(0, 0..LINK_SELECTION_MARKER.len())]);
+}
+
+#[test]
+fn link_dialog_keeps_a_marker_typed_as_a_new_label() {
+    let mut h = link_harness("");
+    open_link_dialog(&mut h, "");
+    set_text_field(&mut h, "Text to display:", LINK_SELECTION_MARKER);
+    assert_eq!(fields_of(h.state(), "link")["display"], LINK_SELECTION_MARKER);
+    press(&mut h, "OK");
+    assert_link_result(h.state(), LINK_SELECTION_MARKER, &[(0, 0..LINK_SELECTION_MARKER.len())]);
+}
+
+#[test]
+fn link_dialog_keeps_an_unchanged_multiline_selection() {
+    let mut h = link_harness(LINK_PARAGRAPHS);
+    h.state_mut().run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 1, "off": 5}})).unwrap();
+    let id = open_link_dialog(&mut h, LINK_SELECTION_MARKER);
+    confirm(&mut h, id);
+    assert_link_result(h.state(), LINK_PARAGRAPHS, &[(0, 6..10), (1, 0..5)]);
+    assert!(h.state().status_message().is_none(), "the unchanged display field produces no warning");
+}
+
+#[test]
+fn link_dialog_applies_a_custom_label_to_selected_text() {
+    let mut h = link_harness("Read old label today");
+    h.state_mut().run("select.text", json!({"text": "old label"})).unwrap();
+    let id = open_link_dialog(&mut h, "old label");
+    set_field(&mut h, "link", "display", json!("new label"));
+    confirm(&mut h, id);
+    assert_link_result(h.state(), "Read new label today", &[(0, 5..14)]);
+}
+
 /// Opens the Paragraph dialog, edits what it shows through its fields, as automation does, and answers OK.
 fn apply_paragraph(h: &mut egui_kittest::Harness<'_, WordApp>, edit: impl FnOnce(&mut ParagraphFormat)) {
     let id = open_named(h, "paragraph", json!({}));
