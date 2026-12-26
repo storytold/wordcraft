@@ -316,9 +316,11 @@ impl<'a> Builder<'a> {
             let (font, family) = ea_font.map_or((rc.font.as_str(), family), |f| (f, lookup_script_family_in(self.db, self.env.doc, f)));
             // The font table alternate drawing the text gives it its own line; Calibri or Cambria
             // standing in for the font doesn't, installed or not.
+            let resolve = |f: &str| wordcraft_fonts::word::resolve_in(self.db, f, rc.bold, rc.italic);
+            // East Asian text goes to a fallback face where the alternate lacks its characters.
+            let draws = || ea_font.is_none() || resolve(family).face.id() == face.id();
             let alternate = self.env.doc.settings.font_alt_names.iter().any(|(f, alt)| f.eq_ignore_ascii_case(font) && alt.trim() == family);
-            let font = if alternate { family } else { font };
-            wordcraft_fonts::word::resolve_in(self.db, font, rc.bold, rc.italic).east_asian_line
+            resolve(if alternate && draws() { family } else { font }).east_asian_line
         };
         let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r).or_else(east_asian_line) {
             Some((a, d)) => (a * face.upem, d * face.upem),
