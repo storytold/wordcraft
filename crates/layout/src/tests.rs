@@ -6360,6 +6360,41 @@ fn consecutive_shaded_paragraphs_are_one_band() {
 }
 
 #[test]
+fn consecutive_unbordered_shaded_paragraphs_shade_the_space_between_them() {
+    // #12243: consecutive paragraphs with the same shading, no borders, and space after draw as
+    // one continuous shaded box (both screen rendering and PDF draw the layout's `Placed::Fill`).
+    let (shade, other) = (wordcraft_doc::props::Rgb(0xED, 0xF1, 0xF4), wordcraft_doc::props::Rgb(0xDD, 0xE2, 0xE7));
+    let shaded = |middle| {
+        let mut d = Document::from_text("Before\nfirst shaded paragraph\nsecond shaded paragraph\nthird shaded paragraph\nAfter");
+        for i in 1..4 {
+            let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+            p.props.shading = Some(if i == 2 { middle } else { shade });
+            (p.props.space_before, p.props.space_after) = (Some(0.0), Some(6.0));
+        }
+        let l = lay(&d);
+        let items = &l.pages[0].items;
+        let lines: Vec<(f32, f32)> = items
+            .iter()
+            .filter_map(|i| {
+                if let Placed::Lines { y, para, l0, l1, .. } = i { crate::page::item_bottom(*y, para, *l0, *l1).map(|b| (*y, b)) } else { None }
+            })
+            .collect();
+        let fills: Vec<Rect> = items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some(*rect) } else { None }).collect();
+        (lines, fills)
+    };
+    let (lines, fills) = shaded(shade);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    // One continuous band spans all three paragraphs and the 6 pt spaces between them.
+    assert!(lines[2].0 - lines[1].1 > 5.9 && lines[3].0 - lines[2].1 > 5.9, "{lines:?}");
+    assert!(fills[0].y <= lines[1].0 + 0.01 && fills[0].bottom() >= lines[3].1 - 0.01, "{lines:?} {fills:?}");
+    assert!(fills[0].y >= lines[0].1 - 0.01 && fills[0].bottom() <= lines[4].0 + 0.01, "{lines:?} {fills:?}");
+    // A different shading colour breaks the band and leaves the gaps unshaded.
+    let (_, fills) = shaded(other);
+    assert_eq!(fills.len(), 3, "{fills:?}");
+    assert!(fills[1].y - fills[0].bottom() > 5.9 && fills[2].y - fills[1].bottom() > 5.9, "{fills:?}");
+}
+
+#[test]
 fn a_long_shaded_run_on_one_web_page_keeps_its_reading_order() {
     // #10496 review: Web view's one page joins a long run of shaded paragraphs; a picture in front
     // of the text, anchored in the middle of the run, is still read just after its anchor.

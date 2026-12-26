@@ -781,16 +781,20 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
     out
 }
 
-/// Word joins neighbouring paragraphs with the same borders and indents into one box: the top
-/// border goes above the first of them only, the bottom one below the last, and the shading and
-/// side borders run on through the space between them (`table`: the cell's paragraph properties).
+/// Word joins neighbouring paragraphs with the same borders and indents (or, with no borders,
+/// the same shading and indents) into one box: the top border goes above the first of them only,
+/// the bottom one below the last, and the shading and side borders run on through the space
+/// between them (`table`: the cell's paragraph properties).
 fn border_group(doc: &Document, a: &Paragraph, b: &Paragraph, table: Option<&wordcraft_doc::props::ParaProps>) -> bool {
-    // An empty paragraph that ends a section has no borders (see `paragraph_props`), so it is no part of a group.
+    // An empty paragraph that ends a section has no borders or shading (see `paragraph_props`), so it is no part of a group.
     if [a, b].iter().any(|p| p.section.is_some() && p.text.is_empty()) {
         return false;
     }
     let (a, b) = (doc.styles.resolve_para_in(&a.props, table), doc.styles.resolve_para_in(&b.props, table));
-    a.borders.is_some() && a.borders == b.borders && a.indent_left == b.indent_left && a.indent_right == b.indent_right
+    let same_box = a.indent_left == b.indent_left && a.indent_right == b.indent_right;
+    let same_borders = a.borders.is_some() && a.borders == b.borders;
+    let same_shading = a.borders.is_none() && b.borders.is_none() && a.shading.is_some() && a.shading == b.shading;
+    same_box && (same_borders || same_shading)
 }
 
 /// Whether paragraph `i` of `blocks` and the one at `j` are of one border group.
