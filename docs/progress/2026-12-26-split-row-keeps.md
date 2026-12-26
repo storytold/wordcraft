@@ -1,0 +1,1 @@
+- 2026-12-26 · A table row that runs over to the next page keeps its cells' lines and paragraphs together where they ask for it (Keep lines together, Keep with next), as in Word 2013 and later.
