@@ -767,6 +767,14 @@ fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), 
     Ok(())
 }
 
+/// Let a copy from another document share the pictures stored here, but none with a Reset Picture or
+/// look history (see [`Fragment::share_media`]). A copy from this document already has their keys.
+pub(super) fn share_media(s: &Session, frag: &mut Fragment) {
+    if frag.source.is_some_and(|id| id != s.document_id()) {
+        frag.share_media(s.originals.keys().chain(s.picture_looks.keys()).cloned().collect());
+    }
+}
+
 /// [`insert_fragment`], leaving the chains of the linked text boxes it removes to its caller.
 fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
@@ -800,6 +808,7 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
         at = s.sel.focus.clone();
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
+    share_media(s, &mut frag);
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
     let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
     // The first of several pasted paragraphs brings its paragraph mark and formatting.
