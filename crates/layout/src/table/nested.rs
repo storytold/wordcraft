@@ -187,6 +187,8 @@ struct Closing<'a> {
     floor: f32,
     /// How far what follows the rows was moved up already.
     moved: f32,
+    /// The items that weren't, by their index, when some were.
+    stay: &'a [bool],
     /// Whether an item still needs its room.
     needed: &'a dyn Fn(usize, &Placed) -> bool,
     /// The end of the page's text, for cells not aligned any more; none when they stay aligned.
@@ -221,6 +223,10 @@ fn row_end(items: &[Placed], (key, last): (&NestedKey, usize)) -> f32 {
 }
 
 impl Closing<'_> {
+    fn stays(&self, i: usize) -> bool {
+        self.stay.get(i) == Some(&true)
+    }
+
     /// Makes the nested rows `keys` in a cell of `row`, whose content `items` end at `end`, as
     /// short as what they still hold lets them, the deepest first, and moves up what follows them.
     /// `spacing` learns their new heights. `edges` are the items that are a paragraph's box.
@@ -292,11 +298,14 @@ impl Closing<'_> {
         }
         // Text beside a floating table.
         let clips = ClippedCells::of(row, items.iter().map(|it| (it, 0.0)), self.own);
-        let reaches = |it: &Placed| match place(it, key) {
-            Place::Beside if it.vertical_span().0 + self.moved < bottom - 0.01 => reach(row, it, &clips),
-            _ => None,
+        let reaches = |(i, it): (usize, &Placed)| {
+            let moved = if self.stays(i) { 0.0 } else { self.moved };
+            match place(it, key) {
+                Place::Beside if it.vertical_span().0 + moved < bottom - 0.01 => reach(row, it, &clips),
+                _ => None,
+            }
         };
-        let beside = items.iter().filter_map(reaches).fold(f32::MIN, f32::max);
+        let beside = items.iter().enumerate().filter_map(reaches).fold(f32::MIN, f32::max);
         let after = up.min(bottom - beside).max(0.0);
         // Aligned above the page's bottom margin where the row now ends with the page.
         let shown = bottom - up;
@@ -305,7 +314,7 @@ impl Closing<'_> {
         for (it, owner) in items.iter_mut().zip(owners) {
             let Some((place, y)) = places.get(*owner) else { continue };
             match *place {
-                Place::Beside if y + self.moved >= bottom - 0.01 => it.translate(0.0, self.moved - after),
+                Place::Beside if !self.stays(*owner) && y + self.moved >= bottom - 0.01 => it.translate(0.0, self.moved - after),
                 Place::Cell { row: r, .. } if r > key.2 => it.translate(0.0, self.moved - up),
                 Place::Cell { row: r, cell, content: false } => {
                     if let Some(&bottom) = through.get(&(r, cell)) {
@@ -406,7 +415,7 @@ pub(super) fn end_spacing(
                     _ => it.vertical_span().1 > limit + 0.01,
                 }
         };
-        let closing = Closing { own, floor: cut, moved: 0.0, needed: &needed, limit: Some(limit) };
+        let closing = Closing { own, floor: cut, moved: 0.0, stay: &[], needed: &needed, limit: Some(limit) };
         // A row can get shorter by the ones nested in it only when one of those does.
         if !rows.iter().any(|(key, last)| closing.measure(row, &row.spacing, items, (key, *last)).up > 0.01) {
             continue;
@@ -442,13 +451,17 @@ fn path_of(it: &Placed) -> Option<(StoryRef, Vec<u32>)> {
 struct Raised {
     story: StoryRef,
     path: Vec<u32>,
+    y: f32,
+    /// Where each table nested in the line's cell starts and ends.
+    tables: HashMap<(StoryRef, Vec<u32>), (f32, f32)>,
     /// The nested cell that ends above it and cuts it off: nothing outside follows the line.
     within: Option<Vec<u32>>,
 }
 
 impl Raised {
     /// Whether an item no higher than the line, of a cell in a table `own` deep, moves up with it:
-    /// not in a nested cell beside the line's. `through` are the nested rows it is in or beside.
+    /// not in a nested cell beside the line's, nor beside a floating table around it, nor in one beside
+    /// it. `through` are the nested rows it is in or beside.
     fn takes(&self, it: &Placed, own: usize, through: &[(NestedKey, usize)]) -> bool {
         let Some((story, path)) = path_of(it) else { return true };
         if self.within.as_ref().is_some_and(|cell| story != self.story || !path.starts_with(cell)) {
@@ -456,6 +469,11 @@ impl Raised {
         }
         // The first place where the paths part: a row's index, a cell's or a block's.
         let Some(at) = self.path.iter().zip(&path).position(|(a, b)| a != b).filter(|_| story == self.story) else { return true };
+        if (at + 1).checked_sub(own).is_some_and(|blocks| blocks % 3 == 0) {
+            let table = |path: &[u32]| path.get(..=at).and_then(|table| self.tables.get(&(story, table.to_vec()))).copied();
+            let beside_line = table(&path).is_some_and(|(top, _)| top < self.y - 0.01);
+            return !beside_line && table(&self.path).is_none_or(|(_, bottom)| it.vertical_span().0 >= bottom - 0.01);
+        }
         let (Some(depth), Some(row), Some(its_row)) = (at.checked_sub(own + 3), self.path.get(at), path.get(at)) else { return true };
         // One in another row is beside the line when a cell is merged down.
         let runs = |((_, table, r), _): &(NestedKey, usize)| path.starts_with(&table.0) && table.0.len() == at && *r == *its_row as usize;
@@ -486,7 +504,16 @@ pub(super) fn raise_from(
         let above = items.iter().filter(|it| matches!(it, Placed::Cell { rect, table, .. } if table.0.len() > own && rect.bottom() <= y + 0.01));
         above.filter_map(path_of).filter(|(s, cell)| s == story && path.0.starts_with(cell)).map(|(_, cell)| cell).min_by_key(Vec::len)
     };
-    let line = Raised { story: *story, path: path.0.clone(), within: cell_above(story, path) };
+    let mut tables: HashMap<(StoryRef, Vec<u32>), (f32, f32)> = HashMap::new();
+    for it in items.iter() {
+        if let Placed::Cell { rect, table, story, .. } = it
+            && table.0.len() > own
+        {
+            let (top, bottom) = tables.entry((*story, table.0.clone())).or_insert((f32::MAX, f32::MIN));
+            (*top, *bottom) = (top.min(rect.y), bottom.max(rect.bottom()));
+        }
+    }
+    let line = Raised { story: *story, path: path.0.clone(), y, tables, within: cell_above(story, path) };
     let through = nested_rows(items.iter().enumerate(), own, |top, bottom| top < y - 0.01 && bottom > y + 0.01);
     // What goes with something else moves with that: a paragraph's shading and borders with its
     // lines, and the borders of a nested table around the line stay with its area.
@@ -502,8 +529,12 @@ pub(super) fn raise_from(
         }
     }
     let moved = if line.within.is_none() { by } else { 0.0 };
-    *end = end.map(|e| e - moved);
-    let closing = Closing { own, floor: f32::MIN, moved: by, needed: &|_, _| true, limit: None };
+    // A floating table beside the line keeps its room.
+    let clips = ClippedCells::of(row, items.iter().map(|it| (it, 0.0)), own);
+    let left = || items.iter().zip(&moves).filter(|(_, moves)| !**moves).filter_map(|(it, _)| reach(row, it, &clips)).fold(f32::MIN, f32::max);
+    *end = end.map(|e| if moved > 0.0 && around.is_empty() { (e - moved).max(left().min(e)) } else { e - moved });
+    let stay: Vec<bool> = moves.iter().map(|moves| !moves).collect();
+    let closing = Closing { own, floor: f32::MIN, moved: by, stay: &stay, needed: &|_, _| true, limit: None };
     closing.close((row, spacing), (items, &edges), end, &around);
 }
 impl RowLayout {

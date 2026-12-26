@@ -2328,46 +2328,74 @@ struct LowLine {
 /// better. Word draws it as far down as the space says, in the bottom margin or off the paper;
 /// here it ends with the text area, so it is always seen.
 ///
-/// Not checked in Word, but our own choice: of nested cells beside each other only a line that then
-/// fits is raised, and the others' text goes on with its space before. Text that fits already stays
-/// where it is.
+/// Not checked in Word, but our own choice: of nested cells beside each other every first line that
+/// then fits is raised, also below the text of another that fits already, and the others' text goes
+/// on with its space before. Text that fits already stays where it is.
 pub(crate) fn raise_first_lines(row: &RowLayout, room: f32) -> Option<RowLayout> {
     let limit = room - row.bottom.clamp(0.0, room.max(0.0));
-    // The first lines to raise in a cell.
+    let own = table_depth(row);
+    // The first lines to raise in a cell, the highest first.
     let raise = |c: &CellPart| -> Vec<LowLine> {
         // A cell that doesn't fit runs from its top whatever its alignment.
         let dy = c.align.as_ref().map_or(0.0, |al| al.dy);
         let content = row.items.get(c.content.clone()).unwrap_or(&[]);
-        // Each line that ends below the limit.
+        // What a nested cell ending above the limit cuts off needs no room.
+        let clips = own.map(|own| ClippedCells::of(row, content.iter().map(|it| (it, dy)), own)).unwrap_or_default();
+        let cut_off =
+            |it: &Placed| matches!(it, Placed::Lines { story, path, .. } if clips.around(*story, &path.0).is_some_and(|end| end <= limit + 0.01));
+        let top = |it: &Placed| text_lines(it).map(|(.., y)| y).filter(|_| !cut_off(it));
+        let start = content.iter().filter_map(top).fold(f32::MAX, f32::min);
+        // The cell's first line, and the first in each nested cell with nothing on the page above it.
+        let nested = own.map(|own| nested::first_lines(content, own, start)).unwrap_or_default();
+        // Each of those that ends below the limit.
         let low = |(item, it): (usize, &Placed)| {
+            top(it).filter(|&y| y <= start + 0.01 || nested.contains(&item))?;
             let (para, l0, _, y) = text_lines(it)?;
-            let room = if l0 == 0 { para_room(row, it)[0] } else { 0.0 };
             let over = crate::item_bottom(y - dy, para, l0, l0 + 1)? - limit;
+            let room = if over > 0.01 && l0 == 0 { para_room(row, it)[0] } else { 0.0 };
             (over > 0.01).then_some(LowLine { item, y: y - dy, over, room })
         };
-        // Mostly the first line fits; every line's space is looked up only when it doesn't.
-        let top = |it: (usize, &Placed)| text_lines(it.1).map(|(.., y)| y);
-        let highest = content.iter().enumerate().filter_map(|it| top(it).map(|y| (it, y))).min_by(|a, b| a.1.total_cmp(&b.1));
-        let Some(first) = highest.and_then(|(it, _)| low(it)) else { return Vec::new() };
-        // Of the first lines in nested cells beside each other, those that then fit. One that doesn't
-        // is left for the next page if it fits higher up.
+        let mut lines: Vec<LowLine> = content.iter().enumerate().filter_map(low).collect();
+        lines.sort_by(|a, b| a.y.total_cmp(&b.y));
+        // Those that then fit are raised. One that doesn't is left for the next page if it fits higher
+        // up there, or if there is other text on this one.
         let higher = |l: &LowLine| l.y - l.room > c.top + 0.01 && l.over + limit - l.y <= limit - c.top;
-        let mut lines: Vec<LowLine> = content.iter().enumerate().filter_map(low).filter(|l| l.over <= l.room + 0.01).collect();
-        if lines.is_empty() && !higher(&first) {
-            lines = content.iter().enumerate().filter_map(low).filter(|l| !higher(l)).collect();
+        let alone = lines.first().is_some_and(|l| l.y <= start - dy + 0.01 && !higher(l));
+        if lines.iter().any(|l| l.over <= l.room + 0.01) || !alone {
+            lines.retain(|l| l.over <= l.room + 0.01);
+        } else {
+            lines.retain(|l| !higher(l));
         }
-        // The highest, with the others as low as that.
-        let y = lines.iter().map(|l| l.y).fold(f32::MAX, f32::min);
-        lines.retain(|l| l.y <= y + 0.01 && l.room > 0.0);
+        lines.retain(|l| l.room > 0.0);
         lines
     };
-    let raised: Vec<Vec<LowLine>> = row.cells.iter().map(raise).collect();
-    if raised.iter().all(Vec::is_empty) {
-        return None;
+    let mut lines: Vec<Vec<LowLine>> = row.cells.iter().map(raise).collect();
+    while lines.iter().any(|lines| !lines.is_empty()) {
+        let raised = with_raised(row, &lines, own);
+        // One in a nested row that goes on whole all the same keeps its space before.
+        let mut stay = true;
+        for (c, lines) in raised.cells.iter().zip(&mut lines).filter(|(_, lines)| !lines.is_empty()) {
+            let content = raised.items.get(c.content.clone()).unwrap_or(&[]);
+            let top = |it: &Placed| text_lines(it).map(|(.., y)| y);
+            let start = content.iter().filter_map(top).fold(f32::MAX, f32::min);
+            if let Some(cut) = own.and_then(|own| nested_cut(&raised, content, own, limit, start)) {
+                let raised = lines.len();
+                lines.retain(|l| content.get(l.item).and_then(top).is_some_and(|y| y < cut.top - 0.01));
+                stay &= lines.len() == raised;
+            }
+        }
+        if stay {
+            return Some(raised);
+        }
     }
-    let (mut raised_row, own) = (row.clone(), table_depth(row));
+    None
+}
+
+/// `row` with `lines`, some in each of its cells, raised. Its own table is `own` deep.
+fn with_raised(row: &RowLayout, lines: &[Vec<LowLine>], own: Option<usize>) -> RowLayout {
+    let mut raised_row = row.clone();
     let RowLayout { items, cells, spacing, .. } = &mut raised_row;
-    for (c, lines) in cells.iter_mut().zip(raised).filter(|(_, lines)| !lines.is_empty()) {
+    for (c, lines) in cells.iter_mut().zip(lines).filter(|(_, lines)| !lines.is_empty()) {
         let dy = c.align.take().map_or(0.0, |al| al.dy);
         let Some(content) = items.get_mut(c.content.clone()) else { continue };
         content.iter_mut().for_each(|it| it.translate(0.0, -dy));
@@ -2383,7 +2411,7 @@ pub(crate) fn raise_first_lines(row: &RowLayout, room: f32) -> Option<RowLayout>
     }
     // Its space before made the row that much taller.
     raised_row.shorten(row);
-    Some(raised_row)
+    raised_row
 }
 
 /// `row`, taller than the `room` left on its page but with all of its text above that, ending with

@@ -1264,3 +1264,98 @@ fn a_nested_line_that_fits_stays_beside_one_that_does_not() {
         }
     }
 }
+
+/// Of nested cells beside each other each first line that ends below the page is raised, also where
+/// a higher one fits, and each by what it needs. A later paragraph isn't: it goes on whole.
+#[test]
+fn every_low_first_line_of_nested_cells_is_raised() {
+    let one = || table(&[&[Vec::new()]]);
+    for mode in [14, 15] {
+        let a = || para("A", 1).before(100.0);
+        // Its line is from 640 to 658 pt down, 10 too low.
+        let p = pages(mode, None, nesting(one(), table(&[&[vec![a()], vec![para("B", 1).before(640.0)]]])));
+        assert!(at(&p, 0, &[("A1", 100.0), ("B1", 630.0)]) && at(&p, 1, &[("E1", 0.0), ("Z1", LINE)]), "mode {mode}: {p:?}");
+        // So it is with only 20 pt before it, at the bottom of its cell.
+        let mut inner = tall(table(&[&[vec![a()], vec![para("B", 1).before(20.0)]]]), 658.0, HeightRule::AtLeast);
+        inner.rows[0].cells[1].props.valign = Some(VAlign::Bottom);
+        let p = pages(mode, None, nesting(one(), inner));
+        assert!(at(&p, 0, &[("A1", 100.0), ("B1", 630.0)]) && at(&p, 1, &[("E1", 10.0)]), "mode {mode}, at the bottom: {p:?}");
+        // Three cells, and none that fits, in any order.
+        for first in [100.0, 635.0] {
+            for turn in 0..3 {
+                let mut cells = [vec![para("A", 1).before(first)], vec![para("B", 1).before(640.0)], vec![para("C", 1).before(700.0)]];
+                cells.rotate_left(turn);
+                let p = pages(mode, None, nesting(one(), table(&[&cells])));
+                let a = f32::min(first, 630.0);
+                assert!(at(&p, 0, &[("A1", a), ("B1", 630.0), ("C1", 630.0)]) && at(&p, 1, &[("E1", 0.0)]), "mode {mode}, {first}, {turn}: {p:?}");
+            }
+        }
+        // Not the second paragraph of a nested cell, nor that of the page's own.
+        let b = || vec![para("B", 1), para("B", 2).before(622.0)];
+        // In the nested cell the lines kept beside its space take their part of that.
+        for (t, y) in [(nesting(one(), table(&[&[vec![a()], b()]])), 622.0 - 100.0), (table(&[&[vec![a()], b()]]), 622.0)] {
+            let p = pages(mode, None, t);
+            assert!(at(&p, 0, &[("A1", 100.0), ("B1", 0.0)]) && at(&p, 1, &[("B2", y)]), "mode {mode}: {p:?}");
+        }
+        // On the page the row goes on to: 660 pt before it, 18 of them beside `A2` on the first.
+        let inner = table(&[&[paras("A", 5), vec![para("B", 1), para("B", 2).before(660.0)]]]);
+        let p = pages(mode, Some(2.0 * LINE + 2.0), nesting(one(), inner));
+        assert!(at(&p, 1, &[("A3", 0.0), ("A5", 2.0 * LINE), ("B2", 630.0)]) && at(&p, 2, &[("E1", 0.0)]), "mode {mode}, goes on: {p:?}");
+    }
+}
+
+/// `t` floating at the left of the text it stands in.
+fn floating(mut t: Table) -> Table {
+    t.props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() });
+    t
+}
+
+/// A low first line in a floating nested table is raised, and one beside such a table: neither takes
+/// along the other's text.
+#[test]
+fn a_line_is_raised_alone_beside_a_floating_nested_table() {
+    for mode in [14, 15] {
+        let beside = |inner: Table, blocks: Vec<Arc<Block>>| {
+            let mut t = table(&[&[Vec::new()]]);
+            t.rows[0].cells[0].blocks = [vec![Arc::new(Block::Table(floating(inner)))], blocks].concat();
+            t
+        };
+        // A tall line: raised above where the last lines beside it start.
+        for n in [36, 40] {
+            let inner = table_of(100.0, &[&[Vec::new()]]);
+            let mut t = beside(inner, paras("E", n).iter().map(Para::block).collect());
+            if let Block::Table(inner) = Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) {
+                inner.rows[0].cells[0].blocks = vec![with_height(&para("B", 1).before(640.0), 60.0)];
+            }
+            let p = pages(mode, None, t);
+            assert!(at(&p, 0, &[("B1", 588.0)]), "mode {mode}, {n}: {p:?}");
+            for i in 1..=n {
+                assert!(at(&p, (i - 1) / 36, &[(&format!("E{i}"), LINE * ((i - 1) % 36) as f32)]), "mode {mode}, {n}: {p:?}");
+            }
+            assert!(at(&p, 1, &[("Z1", LINE * (n - 36) as f32)]), "mode {mode}, {n}: {p:?}");
+        }
+        // The text beside the table is what is raised, its own line fits.
+        let small = |n: usize| with_height(&para("B", n).before(if n == 1 { 635.0 } else { 0.0 }), 10.0);
+        let mut inner = table_of(100.0, &[&[Vec::new()]]);
+        inner.rows[0].cells[0].blocks = vec![small(1), small(2), small(3)];
+        let p = page_lines_of(mode, beside(inner, vec![para("E", 1).before(634.0).block()]));
+        assert!(at(&p, 0, &[("B1", 635.0), ("E1", 630.0)]) && at(&p, 1, &[("B2", 0.0), ("B3", 10.0), ("Z1", 20.0)]), "mode {mode}: {p:?}");
+    }
+}
+
+fn page_lines_of(mode: u32, t: Table) -> Pages {
+    let (d, laid) = lay_table(mode, None, t);
+    page_lines(&d, &laid)
+}
+
+/// What an exact nested row on the page cuts off doesn't keep the line below that row from being
+/// raised.
+#[test]
+fn a_line_below_text_an_exact_nested_row_cuts_off_is_raised() {
+    for mode in [14, 15] {
+        let mut t = nesting(table(&[&[Vec::new()]]), tall(table(&[&[vec![para("B", 1).before(700.0)]]]), 100.0, HeightRule::Exact));
+        t.rows[0].cells[0].blocks[1] = para("E", 1).before(640.0).block();
+        let p = page_lines_of(mode, t);
+        assert!(at(&p, 0, &[("B1", 700.0), ("E1", 630.0)]) && at(&p, 1, &[("Z1", 0.0)]), "mode {mode}: {p:?}");
+    }
+}
