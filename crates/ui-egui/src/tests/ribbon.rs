@@ -214,6 +214,66 @@ fn citations_provider_menu_has_zotero_checked() {
     assert_eq!(checked, Some(true), "and it is marked as the chosen one");
 }
 
+/// #6996: a click on the tab shown hides the ribbon and a click on any tab brings it back, as in
+/// Office; a click on another tab while the ribbon is up only switches to it.
+#[test]
+fn a_click_on_the_shown_tab_hides_the_ribbon() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(app());
+    h.run_steps(4);
+    h.get_by_label("Insert").click();
+    h.run_steps(3);
+    assert!(h.state().ui.tab == "Insert" && !h.state().ui.ribbon_collapsed, "another tab only switches");
+    h.get_by_label("Insert").click();
+    h.run_steps(3);
+    assert!(h.state().ui.ribbon_collapsed, "a click on the tab shown hides the ribbon");
+    h.get_by_label("Home").click();
+    h.run_steps(3);
+    assert!(h.state().ui.tab == "Home" && !h.state().ui.ribbon_collapsed, "a click on any tab brings it back");
+}
+
+/// #6996: a press over a tab that belongs to what lies above it (a menu, or the backdrop of a modal dialog) leaves the
+/// ribbon as it is.
+#[test]
+fn a_press_on_a_menu_or_beside_a_dialog_over_a_tab_keeps_the_ribbon() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+    let click = |h: &mut egui_kittest::Harness<'_, WordApp>, pos: egui::Pos2| {
+        h.event(egui::Event::PointerMoved(pos));
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.run_steps(2);
+        }
+    };
+
+    // The Quick Access Toolbar's menu drops over the tab strip, with a row over the Layout tab.
+    let mut a = app();
+    a.run("ui.tab", json!({"tab": "Layout"})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(4);
+    let tab = h.get_by_role_and_label(Role::Tab, "Layout").rect();
+    let opener = h.get_by_role_and_label(Role::Button, "Customize Quick Access Toolbar").rect();
+    click(&mut h, opener.center());
+    let over = h
+        .query_all(By::new().predicate(|node| matches!(node.role(), Role::MenuItem | Role::MenuItemCheckBox)))
+        .map(|row| row.rect().intersect(tab))
+        .find(|shared| shared.is_positive())
+        .expect("a menu row over the tab")
+        .center();
+    click(&mut h, over);
+    assert!(!h.state().ui.ribbon_collapsed, "a press on a menu row over the shown tab");
+
+    let mut h = harness(app());
+    h.run_steps(4);
+    let tab = h.get_by_role_and_label(Role::Tab, "Home").rect();
+    h.state_mut().run("ui.dialog", json!({"name": "zoom"})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().dialog_host.shows_modal(), "a modal dialog is open");
+    click(&mut h, tab.center());
+    assert!(!h.state().ui.ribbon_collapsed, "a press beside a modal dialog");
+}
+
 /// A size picked on Insert › Table's grid, with the pointer or the keys, hands the keyboard to the new table, so
 /// what is typed next goes into its first cell. The menu's close gave focus back to the Table button, and the typing
 /// was lost.
