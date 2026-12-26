@@ -17353,10 +17353,30 @@ fn nested_group_text_box_survives_mutating_session_commands() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct ExportTestDir(std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ExportTestDir {
+    fn new(label: &str) -> Self {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("wordcraft-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ExportTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn inline_document_name_becomes_protected_only_after_an_adopting_save() {
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let path = std::env::temp_dir().join(format!("wordcraft-inline-{}-{nonce}.txt", std::process::id()));
+    let temp = ExportTestDir::new("inline");
+    let path = temp.0.join("draft.txt");
     let mut s = Session::new(wordcraft_doc::Document::new());
     run(&mut s, "file.open", json!({"path": path, "data": "aGk="}));
     run(&mut s, "text.insert", json!({"text": "edited"}));
@@ -17366,23 +17386,12 @@ fn inline_document_name_becomes_protected_only_after_an_adopting_save() {
     run(&mut s, "file.save", json!({"path": path}));
     assert!(s.disk_stamp.is_some());
     assert!(s.run("file.saveAs", &json!({"path": path, "copy": true})).is_err());
-    std::fs::remove_file(path).unwrap();
 }
 
 #[cfg(unix)]
 #[test]
 fn an_export_copy_cannot_replace_the_working_document_or_an_alias() {
-    struct TempDir(std::path::PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let path = std::env::temp_dir().join(format!("wordcraft-export-source-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&path).unwrap();
-    let temp = TempDir(path);
+    let temp = ExportTestDir::new("export-source");
     let dir = &temp.0;
     let original = dir.join("draft.docx");
     let mut s = Session::new(wordcraft_doc::Document::new());
