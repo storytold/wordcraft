@@ -8,7 +8,9 @@ use wordcraft_doc::{Document, Paragraph, para_block};
 
 pub use wordcraft_doc::encoding::cp1252;
 
-use crate::model::{FBlock, FlowOpts, Fmt, Inline, ListCounter, from_doc_with, part_flow};
+use craft_wordmodel::numbering::{Counters, Numbering};
+
+use crate::model::{FBlock, FlowOpts, Fmt, Inline, ListCounter, ListInfo, from_doc_with, part_flow};
 
 #[cfg(test)]
 mod legacy_oracle_tests;
@@ -92,20 +94,60 @@ pub fn import_on(bytes: &[u8], page: &wordcraft_doc::SectionProps) -> Document {
     doc
 }
 
+/// The labels the document's list paragraphs show, one after another in document order: each
+/// level's own level text and number format, counted per abstract list, as craft-flow's
+/// `ListLabels` gives them, plus the restart a section end brings to the lists flagged to restart
+/// after one, as the page does (`ListLabels` has no such reset; this counts with craft-wordmodel's
+/// `Counters` itself).
+struct Labels<'a> {
+    numbering: &'a Numbering,
+    counters: Counters,
+}
+
+impl<'a> Labels<'a> {
+    fn new(numbering: &'a Numbering) -> Self {
+        Labels { numbering, counters: Counters::default() }
+    }
+
+    /// The label list paragraph `li` shows, counting it. `None` when the source states no
+    /// numbering instance for it or the numbering defines no such level.
+    fn label(&mut self, li: &ListInfo) -> Option<String> {
+        if li.num == 0 {
+            return None;
+        }
+        let (label, level) = self.counters.next_label(self.numbering, li.num, li.level)?;
+        // A bullet of a symbol font shows the character its glyph stands for.
+        Some(match level.chr.font.as_deref() {
+            Some(font) => craft_wordmodel::symbol_fonts::map_text(font, &label),
+            None => label,
+        })
+    }
+
+    /// A section ends: the lists that start over after a section break do.
+    fn section_break(&mut self) {
+        self.counters.section_break(self.numbering);
+    }
+}
+
 /// `starts` (body level only) says which of `blocks` begin a paragraph of the document rather
-/// than continue one after a page break inside it.
-fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, lists: &mut ListCounter, depth: usize) {
+/// than continue one after a page break inside it. A list paragraph gets the label the
+/// document's numbering shows it, and, for a list the source states no numbering instance for,
+/// the plain look of its level. A body paragraph that ends a section starts the lists over that
+/// restart after a section break.
+fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, labels: &mut Labels<'_>, plain: &mut ListCounter, depth: usize) {
     for (i, b) in blocks.iter().enumerate() {
         match b {
             FBlock::Para(p) => {
                 let mut line = String::new();
                 match p.list {
                     Some(li) => {
-                        line.push_str(&"\t".repeat(li.level as usize));
-                        line.push_str(&lists.label(li));
+                        line.push_str(&labels.label(&li).unwrap_or_else(|| plain.label(li)));
                         line.push('\t');
                     }
-                    None => lists.reset(),
+                    None => plain.reset(),
+                }
+                if depth == 0 && p.section.is_some() {
+                    labels.section_break();
                 }
                 let text = p.shown_text();
                 if depth == 0 {
@@ -129,7 +171,7 @@ fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, lists:
                 out.push(line);
             }
             FBlock::Table(t) => {
-                lists.reset();
+                plain.reset();
                 let cols = t.cols();
                 for row in &t.rows {
                     let mut cells: Vec<String> = Vec::new();
@@ -138,7 +180,7 @@ fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, lists:
                             cells.push(String::new());
                         } else {
                             let mut parts = Vec::new();
-                            blocks_text(&c.blocks, &[], &mut parts, &mut ListCounter::default(), depth + 1);
+                            blocks_text(&c.blocks, &[], &mut parts, labels, &mut ListCounter::default(), depth + 1);
                             parts.retain(|part| !part.is_empty());
                             // Flatten structural separators while preserving spaces typed in the cell.
                             cells.push(
@@ -160,10 +202,11 @@ fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, lists:
     }
 }
 
-/// A note's text on one line: its paragraphs and cells apart by a space.
-fn note_text(blocks: &[FBlock]) -> String {
+/// A note's text on one line: its paragraphs and cells apart by a space. Its lists are labelled
+/// from the document's `numbering`, counted apart from the body's.
+fn note_text(blocks: &[FBlock], numbering: &Numbering) -> String {
     let mut lines = Vec::new();
-    blocks_text(blocks, &[], &mut lines, &mut ListCounter::default(), 1);
+    blocks_text(blocks, &[], &mut lines, &mut Labels::new(numbering), &mut ListCounter::default(), 1);
     let text = lines.join(" ").replace('\u{000E}', " ");
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -171,7 +214,7 @@ fn note_text(blocks: &[FBlock]) -> String {
 /// Puts the mark of each note reference in the text as `[mark]` and adds its `[mark] note` line to
 /// `notes`. Footnotes and endnotes share one numbering, so no two automatic marks are the same; a
 /// custom mark takes a number too, as in the layout.
-fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>) {
+fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>, numbering: &Numbering) {
     for b in blocks {
         match b {
             FBlock::Para(p) => {
@@ -183,7 +226,7 @@ fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>) {
                             String::new()
                         } else {
                             let mark = if custom.is_empty() { format!("[{}]", notes.len() + 1) } else { format!("[{custom}]") };
-                            notes.push(format!("{mark} {}", note_text(blocks)));
+                            notes.push(format!("{mark} {}", note_text(blocks, numbering)));
                             mark
                         };
                         *i = Inline::Text(mark, Fmt::default());
@@ -192,7 +235,7 @@ fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>) {
             }
             FBlock::Table(t) => {
                 for c in t.rows.iter_mut().flatten().filter(|c| !c.covered) {
-                    mark_notes(&mut c.blocks, notes);
+                    mark_notes(&mut c.blocks, notes, numbering);
                 }
             }
         }
@@ -205,7 +248,7 @@ pub fn export(doc: &Document) -> Vec<u8> {
     let Ok(shared) = wordcraft_docx::to_shared_model(doc) else {
         return Vec::new();
     };
-    let opts = FlowOpts { notes: true, ..Default::default() };
+    let opts = FlowOpts { notes: true, numbering: true, ..Default::default() };
     let mut flow = from_doc_with(&shared, opts);
     // The flow splits a paragraph at each page break inside it, the same as two paragraphs with a
     // break starting the second: which flow paragraphs start one of the document's tells them apart.
@@ -222,9 +265,9 @@ pub fn export(doc: &Document) -> Vec<u8> {
         .collect();
     let starts = if starts.len() == flow.blocks.len() { starts } else { Vec::new() };
     let mut notes = Vec::new();
-    mark_notes(&mut flow.blocks, &mut notes);
+    mark_notes(&mut flow.blocks, &mut notes, &shared.numbering);
     let mut lines = Vec::new();
-    blocks_text(&flow.blocks, &starts, &mut lines, &mut ListCounter::default(), 0);
+    blocks_text(&flow.blocks, &starts, &mut lines, &mut Labels::new(&shared.numbering), &mut ListCounter::default(), 0);
     if !notes.is_empty() {
         lines.push(String::new());
         lines.extend(notes);
@@ -379,12 +422,71 @@ mod tests {
 
         let mut out = Vec::new();
         let blocks = vec![FBlock::Table(t)];
-        blocks_text(&blocks, &[], &mut out, &mut ListCounter::default(), 0);
+        blocks_text(&blocks, &[], &mut out, &mut Labels::new(&Numbering::default()), &mut ListCounter::default(), 0);
 
         assert_eq!(out.len(), 2);
         // The second field pads the two-column span of the first cell.
         assert_eq!(out[0], "Merged Header Item With Breaks\t\tCol 3");
         // Row 2: Covered cell is empty -> "\tRow 2 Col 2\tRow 2 Col 3"
         assert_eq!(out[1], "\tRow 2 Col 2\tRow 2 Col 3");
+    }
+
+    fn numbered(abstract_flag: bool) -> Numbering {
+        use craft_wordmodel::numbering::{AbstractNum, Level, Num};
+        use craft_wordmodel::section::NumFormat;
+        let level = Level { format: NumFormat::Decimal, text: "%1.".into(), ..Level::default() };
+        Numbering {
+            abstracts: vec![
+                AbstractNum { id: 0, levels: vec![level.clone()], restart_after_section_break: abstract_flag, ..Default::default() },
+                AbstractNum { id: 1, levels: vec![level], ..Default::default() },
+            ],
+            nums: vec![Num { id: 1, abstract_id: 0, ..Default::default() }, Num { id: 2, abstract_id: 1, ..Default::default() }],
+        }
+    }
+
+    fn item(text: &str, num: u32, ends_section: bool) -> FBlock {
+        let mut p = Para::default();
+        p.push_text(text, &Fmt::default());
+        p.list = Some(ListInfo { ordered: true, num, ..Default::default() });
+        if ends_section {
+            p.section = Some(Box::default());
+        }
+        FBlock::Para(p)
+    }
+
+    /// A section end starts over the lists flagged to restart after one, as the page does, and
+    /// only those; an ordinary paragraph between two items does not.
+    #[test]
+    fn a_section_end_starts_a_flagged_list_over() {
+        let mut plain = Para::default();
+        plain.push_text("between", &Fmt::default());
+        for (flag, second) in [(true, "1.\tB"), (false, "2.\tB")] {
+            let numbering = numbered(flag);
+            let blocks = vec![item("A", 1, false), FBlock::Para(plain.clone()), item("B", 1, false)];
+            let mut out = Vec::new();
+            blocks_text(&blocks, &[], &mut out, &mut Labels::new(&numbering), &mut ListCounter::default(), 0);
+            assert_eq!(out, ["1.\tA", "between", "2.\tB"], "an ordinary paragraph keeps the count (flag {flag})");
+            let blocks = vec![item("A", 1, false), item("end", 2, true), item("B", 1, false), item("C", 2, false)];
+            let mut out = Vec::new();
+            blocks_text(&blocks, &[], &mut out, &mut Labels::new(&numbering), &mut ListCounter::default(), 0);
+            assert_eq!(out, ["1.\tA", "1.\tend", second, "2.\tC"], "flag {flag}");
+        }
+    }
+
+    /// A list in a note is labelled from the document's numbering, counted apart from the body's.
+    #[test]
+    fn a_note_list_follows_the_numbering() {
+        let numbering = numbered(false);
+        let mut p = Para::default();
+        p.inlines.push(Inline::Note {
+            endnote: false,
+            custom: String::new(),
+            blocks: vec![item("one", 1, false), item("two", 1, false)],
+            fmt: Fmt::default(),
+        });
+        let mut blocks = vec![item("body", 1, false), FBlock::Para(p)];
+        let mut notes = Vec::new();
+        mark_notes(&mut blocks, &mut notes, &numbering);
+        assert_eq!(notes, ["[1] 1. one 2. two"]);
     }
 }
