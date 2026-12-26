@@ -1424,3 +1424,24 @@ fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
         assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
     }
 }
+
+/// #11725: Backstage File › Save failure must surface the error on the Save As page instead of
+/// switching silently while Backstage hides the status bar.
+#[test]
+fn backstage_save_failure_surfaces_error_on_save_as_page() {
+    let mut a = new_app();
+    a.session.path = Some(std::env::temp_dir());
+    let _ = a.run("ui.backstage", json!({"value": true, "page": "save"}));
+    assert_eq!(a.ui.backstage_page, "saveAs");
+    assert!(a.backstage_state.save_as_error.is_some(), "Backstage Save As page must show the save error");
+    assert!(a.status_message().is_some_and(|m| m.tone == craft::theme::variant::Tone::Bad), "failed save must post a Bad-tone status message");
+}
+
+/// #11725: Ctrl+S / QAT file.save failure must post a Bad-tone status message.
+#[test]
+fn direct_save_failure_posts_bad_tone_status() {
+    let mut a = new_app();
+    a.session.path = Some(std::env::temp_dir());
+    assert!(a.run("file.save", json!({})).is_err());
+    assert!(a.status_message().is_some_and(|m| m.tone == craft::theme::variant::Tone::Bad), "failed file.save must post a Bad-tone status message");
+}

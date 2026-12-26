@@ -36,6 +36,11 @@ impl WordApp {
         self.post_status(s.into(), STATUS_LONG_MS, Tone::Neutral);
     }
 
+    /// An error message in the status bar, kept for [`STATUS_LONG_MS`] with [`Tone::Bad`].
+    pub(crate) fn status_error(&mut self, s: impl Into<String>) {
+        self.post_status(s.into(), STATUS_LONG_MS, Tone::Bad);
+    }
+
     fn post_status(&mut self, text: String, ms: f64, tone: Tone) {
         self.status = Some(Status { text, until: monotonic_ms() + ms, tone });
     }

@@ -70,7 +70,7 @@ impl WordApp {
             if let Some(target) = target
                 && let Err(error) = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &target, &params)
             {
-                self.status(error.clone());
+                self.report_command_error(id, error.clone());
                 return Err(error);
             }
         }
@@ -317,23 +317,40 @@ impl WordApp {
             let name = if id == "file.exportPdf" && !has_pdf_suffix { format!("{name}.pdf") } else { name };
             // `copy` (File › Export, #6131) writes a copy: the document keeps its unsaved changes,
             // its name and its save stamps, as for a PDF.
-            let as_copy = self.copy_save(id, &name, &params)?;
-            let radio_warning = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &name, &params)?;
+            let as_copy = match self.copy_save(id, &name, &params) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.report_command_error(id, e.clone());
+                    return Err(e);
+                }
+            };
+            let radio_warning = match wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &name, &params) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.report_command_error(id, e.clone());
+                    return Err(e);
+                }
+            };
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
             {
                 if !wordcraft_engine::io::can_encrypt(&name) || pw.as_str().is_none_or(str::is_empty) {
-                    return Err("only Word documents (.docx, .docm, .dotx, .dotm) and OpenDocument text files (.odt, .ott) can be saved with a password, and it can't be empty".into());
+                    let e = "only Word documents (.docx, .docm, .dotx, .dotm) and OpenDocument text files (.odt, .ott) can be saved with a password, and it can't be empty".to_string();
+                    self.status_error(e.clone());
+                    return Err(e);
                 }
-                self.session.run("file.encrypt", &json!({"password": pw})).map_err(|e| e.to_string())?;
+                if let Err(e) = self.session.run("file.encrypt", &json!({"password": pw})).map_err(|e| e.to_string()) {
+                    self.status_error(e.clone());
+                    return Err(e);
+                }
             }
             // Said in the status bar too: this branch returns before the one below that does.
             if matches!(id, "file.save" | "file.saveAs")
                 && !as_copy
                 && let Err(e) = wordcraft_engine::cmd::file::check_keeps_password(&self.session, &name)
             {
-                self.status(e.clone());
+                self.status_error(e.clone());
                 return Err(e);
             }
             // Like a failed native save, a failed serialization or delivery keeps the save stamps.
@@ -375,6 +392,7 @@ impl WordApp {
                         self.session.doc.core.modified,
                         self.session.doc.core.revision,
                     ) = before_stamp;
+                    self.report_command_error(id, error.clone());
                     return Err(error);
                 }
             };
@@ -496,9 +514,17 @@ impl WordApp {
         self.after_command(id, r.is_ok() && stroke_history_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
-            self.status(e.clone());
+            self.report_command_error(id, e.clone());
         }
         r
+    }
+
+    fn report_command_error(&mut self, id: &str, error: String) {
+        if matches!(id, "file.save" | "file.saveAs") {
+            self.status_error(error);
+        } else {
+            self.status(error);
+        }
     }
 
     fn stroke_history_keeps_view(&self, id: &str, params: &Value) -> bool {

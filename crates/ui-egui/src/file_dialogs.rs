@@ -573,7 +573,7 @@ impl WordApp {
                 // failed write would otherwise leave the Save As page with nothing to say why,
                 // since its own render loop skips the status bar while Backstage is open.
                 // `fail_save_as` reaches both.
-                let result = picked.map(|path| self.run("file.save", json!({"path": path})));
+                let result = picked.map(|path| self.run("file.save", json!({"path": crate::portal_path::resolve_save_path(&path)})));
                 let saved = matches!(&result, Some(Ok(v)) if v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some());
                 if saved {
                     self.ui.backstage = false;
@@ -624,10 +624,11 @@ impl WordApp {
         }
     }
 
-    /// A plain Save As (Backstage's Browse…, AutoSave) failed to write: say so on the status bar,
-    /// and on the Save As page, whose render loop skips the status bar while Backstage is open.
-    fn fail_save_as(&mut self, error: &str) {
-        self.status(error.to_string());
+    /// A plain Save As (Backstage's Browse…, AutoSave) or Backstage Save failed to write: say so on
+    /// the status bar, and on the Save As page, whose render loop skips the status bar while
+    /// Backstage is open.
+    pub(crate) fn fail_save_as(&mut self, error: &str) {
+        self.status_error(error.to_string());
         self.backstage_state.save_as_error = Some(error.to_string());
     }
 
