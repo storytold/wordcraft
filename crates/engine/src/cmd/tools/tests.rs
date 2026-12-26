@@ -2475,6 +2475,20 @@ fn compare_inserted_table_cell_paragraph_mark_drops_a_foreign_del() {
 }
 
 #[test]
+fn repeat_and_macro_keep_only_successful_commands() {
+    let mut s = Session::new(Document::new());
+    s.run("tools.recordMacro", &json!({"name":"greeting"})).unwrap();
+    s.run("text.insert", &json!({"text":"Hi "})).unwrap();
+    assert!(matches!(s.run("insert.field", &json!({"instr":""})), Err(crate::CmdError::Params(_))));
+    assert!(matches!(s.run("select.text", &json!({"text":"Missing"})), Err(crate::CmdError::Failed(_))));
+    let recorded = s.run("tools.recordMacro", &json!({})).unwrap();
+    assert_eq!(recorded["steps"], 1);
+    s.run("edit.repeat", &json!({})).unwrap();
+    s.run("tools.macros", &json!({"run":"greeting"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hi Hi Hi ");
+}
+
+#[test]
 fn macros_record_and_run() {
     let mut s = Session::new(Document::new());
     s.run("tools.recordMacro", &json!({"name": "hi"})).unwrap();
