@@ -230,7 +230,14 @@ fn line_pitches_for(doc: &wordcraft_doc::Document, story: StoryRef, sources: &[u
         return vec![None; sources.len()];
     }
     let sections = doc.sections();
-    sources.iter().map(|&bi| sections.iter().find(|(end, _)| bi <= *end).and_then(|(_, sec)| sec.grid_line_pitch())).collect()
+    // Section endpoints ascend by body index: binary-search the first one at or after `bi`.
+    sources
+        .iter()
+        .map(|&bi| {
+            let i = sections.partition_point(|(end, _)| *end < bi);
+            sections.get(i).and_then(|(_, sec)| sec.grid_line_pitch())
+        })
+        .collect()
 }
 
 /// Resolve line-unit paragraph spacing (`space_before_lines`, `space_after_lines`) into points
