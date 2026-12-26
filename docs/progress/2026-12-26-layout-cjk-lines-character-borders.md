@@ -1,0 +1,1 @@
+- 2026-12-26 · Lines in a Chinese, Japanese or Korean font that isn't installed are as tall as in Word, a border around text takes room beside, above and below it (around a picture, too), and an empty section mark with a page break before no longer leaves an empty page.
