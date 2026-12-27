@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::para::OBJ;
-use crate::{Block, Blocks, Document, InlineObject, PartKind, Path, Pos, StoryRef};
+use crate::{Block, Blocks, Document, InlineObject, Path, Pos, StoryRef};
 
 /// Deepest table nesting scanned (matches `walk` in the crate root).
 const MAX_DEPTH: usize = 16;
@@ -818,9 +818,10 @@ fn walk_controls_in<'a>(bl: &'a Blocks, f: &mut dyn FnMut(&ContentControl), deep
 
 /// A pasted table wrapper keeps its id on a move. Where the original is still in the
 /// document, or an inline control in the paste has it, omit the copy's id as Split Table does.
-/// A text box story no box shows any more is about to be dropped, so its ids don't count.
-/// `fit_tables` has bounded the nesting.
-pub(crate) fn omit_duplicate_wrapper_ids(doc: &Document, blocks: &mut [Block]) {
+/// A text box story that will not outlive the paste (an unshown box, a follower whose text
+/// the chain repair drops) doesn't count, and one that outlives it does, with the text it will
+/// then hold. `fit_tables` has bounded the nesting.
+pub(crate) fn omit_duplicate_wrapper_ids(doc: &Document, blocks: &mut [Block], boxes_before: Option<&BTreeSet<u32>>) {
     fn visit(b: &mut Block, check: &mut dyn FnMut(&mut ControlWrap)) {
         let Block::Table(t) = b else { return };
         check(&mut t.controls);
@@ -843,11 +844,9 @@ pub(crate) fn omit_duplicate_wrapper_ids(doc: &Document, blocks: &mut [Block]) {
     // Only scan the document if a wrapper brings an id. A file can open with
     // tables deeper than editing builds them, and their controls count too.
     let existing = || {
+        let plan = boxes_before.map(|before| doc.plan_text_box_repair(before, &anchored)).unwrap_or_default();
         let mut ids = BTreeSet::new();
-        // A text box no box shows is about to be dropped with its controls.
-        let live = doc.live_text_boxes(&anchored);
-        let mut pending = vec![&doc.body];
-        pending.extend(doc.parts.iter().filter(|(id, p)| p.kind != PartKind::TextBox || live.contains(id)).map(|(_, p)| &p.blocks));
+        let mut pending = doc.stories_after_repair(&plan, &anchored);
         while let Some(story) = pending.pop() {
             walk_controls_in(story, &mut |c| ids.extend(c.id), &mut |cell| pending.push(cell));
         }

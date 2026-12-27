@@ -622,6 +622,109 @@ fn pasting_a_table_keeps_a_wrapper_id_that_only_a_replaced_text_box_held() {
     assert_eq!(table(&s).unwrap().controls, wrap);
 }
 
+/// A tracked cut leaves the table in place, its content struck: accepting the move empties
+/// the source without removing it, so it keeps the id and the pasted table goes without.
+#[test]
+fn a_tracked_move_of_a_wrapped_table_leaves_the_id_on_the_source_table() {
+    use wordcraft_doc::{ContentControl, ControlWrap, Path};
+
+    let control = ContentControl { id: Some(36), tag: "grid".into(), block: true, ..Default::default() };
+    for select in ["table.selectTable", "table.selectColumn"] {
+        let mut s = merged_title_table(None);
+        s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap().controls = ControlWrap { open: vec![control.clone()], close: 1 };
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "text.insert", json!({"text": "Divider\r", "raw": true}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        caret_in(&mut s, 1, 1, 0);
+        run(&mut s, select, json!({}));
+        run(&mut s, "edit.cut", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.paste", json!({}));
+        let ids = |s: &Session| s.doc.body.iter().filter_map(|b| b.as_table()).map(|t| t.controls.open[0].id).collect::<Vec<_>>();
+        assert_eq!(ids(&s), vec![control.id, None], "{select}");
+        run(&mut s, "review.acceptAll", json!({}));
+        assert_eq!(ids(&s), vec![control.id, None], "{select}: accepted");
+    }
+}
+
+/// Two text boxes linked head to follower, each anchored in its own paragraph, the head's text
+/// holding a control with id 11 and the follower's a control with id 12.
+fn linked_boxes_session() -> (Session, u32, u32) {
+    use wordcraft_doc::{CharProps, ContentControl, Document, Paragraph, PartKind, para_block};
+
+    let story = |id: i64| {
+        let mut field = Paragraph::with_text("entry", Default::default());
+        let control = ContentControl { id: Some(id), tag: "inside".into(), ..Default::default() };
+        field.insert_object(0, InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+        field.insert_object(field.len(), InlineObject::ControlEnd, &Default::default()).unwrap();
+        vec![para_block(field)]
+    };
+    let shape = |story| InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 50.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let mut s = Session::new(Document::from_text("one\ntwo"));
+    let (head, follower) = (s.doc.add_part(PartKind::TextBox, story(11)), s.doc.add_part(PartKind::TextBox, story(12)));
+    s.doc.parts.get_mut(&head).unwrap().body.next = Some(follower);
+    s.doc.insert_object(&Pos::body(0, 0), shape(head), &CharProps::default()).unwrap();
+    s.doc.insert_object(&Pos::body(1, 0), shape(follower), &CharProps::default()).unwrap();
+    (s, head, follower)
+}
+
+/// Paste a table with one wrapper, `id`, over the whole of paragraph `para`.
+fn paste_wrapped_table_over(s: &mut Session, para: usize, id: i64) {
+    use wordcraft_doc::edit::Fragment;
+    use wordcraft_doc::{Block, ContentControl, ControlWrap};
+
+    let len = s.doc.para_at(&Pos::body(para, 0)).unwrap().len();
+    s.sel = Selection { anchor: Pos::body(para, 0), focus: Pos::body(para, len) };
+    let mut t = Table::new(1, 1, 100.0);
+    t.controls = ControlWrap { open: vec![ContentControl { id: Some(id), tag: "same".into(), ..Default::default() }], close: 1 };
+    s.clipboard = Some(Fragment::new(vec![Block::Table(t)], Default::default(), Default::default()));
+    run(s, "edit.paste", json!({}));
+}
+
+fn control_ids(s: &Session) -> Vec<Option<i64>> {
+    let mut ids = Vec::new();
+    let mut add = |bl: &wordcraft_doc::Blocks| wordcraft_doc::control::walk_controls(bl, &mut |c| ids.push(c.id));
+    add(&s.doc.body);
+    for p in s.doc.parts.values() {
+        add(&p.blocks);
+    }
+    ids
+}
+
+#[test]
+fn pasting_a_table_over_a_chain_head_drops_the_id_the_promoted_text_keeps() {
+    let (mut s, head, follower) = linked_boxes_session();
+    paste_wrapped_table_over(&mut s, 0, 11);
+    // The follower now shows the head's text, with its control 11.
+    assert_eq!(s.doc.parts.keys().copied().collect::<Vec<_>>(), vec![follower]);
+    assert!(!s.doc.parts.contains_key(&head));
+    assert_eq!(table(&s).unwrap().controls.open[0].id, None);
+    assert_eq!(control_ids(&s).iter().filter(|id| **id == Some(11)).count(), 1);
+}
+
+#[test]
+fn pasting_a_table_over_a_chain_follower_keeps_the_id_only_the_dropped_text_held() {
+    let (mut s, head, follower) = linked_boxes_session();
+    paste_wrapped_table_over(&mut s, 1, 12);
+    // The head links on to nothing, and the follower's text is gone with its anchor.
+    assert_eq!(s.doc.parts.keys().copied().collect::<Vec<_>>(), vec![head]);
+    assert!(!s.doc.parts.contains_key(&follower));
+    assert_eq!(table(&s).unwrap().controls.open[0].id, Some(12));
+    assert_eq!(control_ids(&s).iter().filter(|id| **id == Some(12)).count(), 1);
+}
+
 /// A column through the merged title copies all the text. A tracked Paste should link
 /// to this Cut, even if an earlier Cut put exactly the same text on the clipboard.
 #[test]

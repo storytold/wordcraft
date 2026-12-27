@@ -44,6 +44,11 @@ pub struct Fragment {
     /// copied: by the id of the box linked to, the linking box's id and its stamps then.
     #[serde(skip)]
     link_in: BTreeMap<u32, (u32, Vec<u64>)>,
+    /// The text boxes anchored before the paste's caller deleted the selection, when it will close
+    /// up the chains of linked boxes once the paste is in (see [`Document::plan_text_box_repair`]).
+    /// Pasted wrappers' content control ids are checked against the document as that leaves it.
+    #[serde(skip)]
+    pub boxes_before: Option<BTreeSet<u32>>,
 }
 
 impl Fragment {
@@ -58,6 +63,7 @@ impl Fragment {
             source: None,
             link_marks: BTreeMap::new(),
             link_in: BTreeMap::new(),
+            boxes_before: None,
         }
     }
 
@@ -2528,7 +2534,7 @@ impl Document {
             target.section = sect;
             return Ok(Pos { off: pos.off + added, ..pos.clone() });
         }
-        crate::control::omit_duplicate_wrapper_ids(self, &mut blocks);
+        crate::control::omit_duplicate_wrapper_ids(self, &mut blocks, frag.boxes_before.as_ref());
         // Multi-block: split, merge first into left part, last into right part. Bookmarks that
         // start the paragraph stay with its text: the paste goes in front of them. A list item at the
         // end of the paste takes the words after it into the list, so there the caret's place counts.
