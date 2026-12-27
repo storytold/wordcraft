@@ -1208,3 +1208,62 @@ fn heading_page_follows_a_break_inside_a_comment_or_editable_range() {
         }
     }
 }
+
+#[test]
+fn citation_color_changes_only_live_item_results_in_body_and_notes() {
+    use wordcraft_doc::{
+        PartKind,
+        para::{NoteKind, OBJ},
+        para_block,
+        props::TextColor,
+    };
+
+    const ITEM: &str = r#"ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"example"}"#;
+    let props = CharProps::default();
+    let mut para = Paragraph::new();
+    for code in [ITEM, "ADDIN ZOTERO_BIBL {}", "ADDIN ZOTERO_ITEMIZED"] {
+        para.insert_text(para.len(), "See ", &props).unwrap();
+        para.insert_object(para.len(), InlineObject::FieldStart { instr: code.into(), locked: false, dirty: false }, &props).unwrap();
+        para.insert_text(para.len(), "α", &CharProps { italic: Some(true), ..Default::default() }).unwrap();
+        para.insert_object(para.len(), InlineObject::FieldEnd, &props).unwrap();
+    }
+    let mut doc = Document::new();
+    let note = para_block(para.clone());
+    for (part, kind) in [(PartKind::Footnote, NoteKind::Footnote), (PartKind::Endnote, NoteKind::Endnote)] {
+        let id = doc.add_part(part, vec![note.clone()]);
+        para.insert_object(para.len(), InlineObject::NoteRef { kind, id, custom: String::new() }, &props).unwrap();
+    }
+    *doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap() = para;
+    let mut s = Session::new(doc);
+    let command = "references.citationColor";
+    let args = json!({"color":"123ABC"});
+    let color = TextColor::parse("123ABC").unwrap();
+    let check = |doc: &Document, colored: bool| {
+        let mut stories = 0;
+        for story in std::iter::once(StoryRef::Body)
+            .chain(doc.parts.iter().filter_map(|(&id, p)| matches!(p.kind, PartKind::Footnote | PartKind::Endnote).then_some(StoryRef::Part(id))))
+        {
+            stories += 1;
+            let fields = doc.field_ranges(story);
+            assert_eq!(fields.len(), 3);
+            assert_eq!(fields[0].instr.trim(), ITEM);
+            for f in fields {
+                let p = doc.para_at(&f.start).unwrap();
+                let result = p.props_of_char(f.start.off + OBJ.len_utf8());
+                assert_eq!(result.italic, Some(true));
+                assert_eq!(result.color == Some(color), colored && f.instr.trim() == ITEM);
+                assert_ne!(p.props_of_char(f.start.off - 1).color, Some(color));
+            }
+        }
+        assert_eq!(stories, 3);
+    };
+    assert!(s.run(command, &json!({"color":"invalid"})).is_err());
+    assert_eq!(s.run(command, &args).unwrap()["citations"], 3);
+    check(&s.doc, true);
+    check(&wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap(), true);
+    assert!(s.undo());
+    check(&s.doc, false);
+    s.doc.settings.track_changes = true;
+    assert!(s.run(command, &args).is_err());
+    check(&s.doc, false);
+}
