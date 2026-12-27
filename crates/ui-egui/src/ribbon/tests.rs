@@ -3234,3 +3234,39 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
 }
+
+#[test]
+fn save_selected_text_and_reuse_it_from_the_insert_menu() {
+    use crate::test_harness::frames;
+    use wordcraft_doc::Document;
+    let mut app = WordApp::new(Session::new(Document::from_text("Clause here")), Default::default());
+    app.run("select.text", json!({"text":"Clause"})).unwrap();
+    app.run("format.bold", json!({})).unwrap();
+    app.run("insert.quickParts", json!({"save":"Existing"})).unwrap();
+    let mut h = tab_harness(app, "Insert");
+    click_button(&mut h, "Quick Parts");
+    click_row(&mut h, "Save Selected Text");
+    let submit = |h: &mut Harness, name: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Passage name").click();
+        frames(h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        frames(h, 2);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Passage name").type_text(name);
+        frames(h, 2);
+        h.key_press(egui::Key::Enter);
+        frames(h, 5);
+    };
+    submit(&mut h, "Existing");
+    assert!(h.state().session.doc.glossary.is_empty(), "a session entry would hide this name");
+    submit(&mut h, "Terms");
+    let bytes = wordcraft_engine::io::save_bytes("clauses.docx", &h.state().session.doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("clauses.docx", &bytes).unwrap();
+    let mut app = WordApp::new(Session::new(reopened), Default::default());
+    app.run("select.text", json!({"text":"here"})).unwrap();
+    let mut h = tab_harness(app, "Insert");
+    click_button(&mut h, "Quick Parts");
+    click_row(&mut h, "Terms");
+    let p = h.state().session.doc.body.first().unwrap().as_para().unwrap();
+    assert_eq!(p.text.as_str(), "Clause Clause");
+    assert_eq!(p.props_at(p.len() - 1).bold, Some(true));
+}

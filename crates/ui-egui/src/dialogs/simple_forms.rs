@@ -1,4 +1,4 @@
-//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code, Cell Margins and
+//! The one-field dialogs: Rename Document, Save Selected Text, Insert Table, Watermark, Field Code / Edit Field Code, Cell Margins and
 //! Edit Chart Title.
 //! Each is a hosted parameter dialog with a held OK: OK files the values, `settle` runs the command and answers the
 //! refusal (shown under the rows) or acceptance.
@@ -22,6 +22,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
     let ctx = app.ctx.clone().unwrap_or_default();
     match name {
         "renameDocument" => Some(open_rename(app, &ctx, parent)),
+        "savePassage" if !app.session.sel.is_collapsed() && app.session.column_segments().is_none() => Some(open_passage(app, &ctx, parent)),
         "insertTable" => Some(open_insert_table(app, &ctx, parent)),
         "watermark" => Some(open_watermark(app, &ctx, parent)),
         "fieldCode" => Some(open_field_code(app, &ctx, parent, None)),
@@ -58,6 +59,50 @@ fn open_hosted(
     settle: fn(&mut WordApp, &Context, DialogId) -> Settle,
 ) -> DialogId {
     open_with(app, parent, dialog.held_ok(), DialogHooks { prepare: None, settle })
+}
+
+// An automation command can change the selection while the dialog is open.
+fn passage_source(app: &WordApp) -> String {
+    json!([app.session.document_id(), app.session.rev(), app.session.sel]).to_string()
+}
+
+fn open_passage(app: &mut WordApp, ctx: &Context, parent: Option<DialogId>) -> DialogId {
+    let fields = DialogFields::from_pairs([("name", String::new()), ("source", passage_source(app))]);
+    let dialog = HostedParamDialog::new(ctx, "savePassage", fields, |fields| {
+        let ready = fields.text("name").is_some_and(|s| !s.trim().is_empty());
+        let params = vec![
+            Param::new("name", tl!("Passage name").to_string(), ParamKind::text(""))
+                .max_chars(200)
+                .hint(tl!("To keep this passage, save the document as DOCX or WordCraft JSON.").to_string()),
+        ];
+        ParamDialog::command("savePassage", tl!("Save Selected Text").to_string(), params)
+            .ok_label(Label::from(tl!("Save")))
+            .ok_enabled(ready)
+            .values(Bind::bound(fields))
+            .alt_resets(false)
+    });
+    open_hosted(app, parent, dialog, settle_passage)
+}
+
+fn settle_passage(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
+    settle_with(app, id, |app, result| {
+        let name = result.fields.text("name").unwrap_or_default().trim();
+        if result.fields.text("source") != Some(passage_source(app).as_str())
+            || app.session.sel.is_collapsed()
+            || app.session.column_segments().is_some()
+        {
+            return Err(tl!("Select the text again in the original document.").to_string());
+        }
+        // Session entries take precedence in the menu. Don't hide a new passage or replace an old one.
+        if app.session.building_blocks.contains_key(name)
+            || app.session.doc.glossary.iter().any(|e| e.gallery == wordcraft_doc::QUICK_PARTS_GALLERY && e.name == name)
+        {
+            return Err(tl!("That passage name is already in use. Choose another name.").to_string());
+        }
+        app.run("insert.quickParts", json!({"save":name, "in":"document"}))?;
+        app.status(tl!("Added the selected text to this document's reusable passages."));
+        Ok(())
+    })
 }
 
 fn open_rename(app: &mut WordApp, ctx: &Context, parent: Option<DialogId>) -> DialogId {
