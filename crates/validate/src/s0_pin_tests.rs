@@ -11,7 +11,7 @@ use crate::resolution::Resolution;
 use crate::resolution_tests::common;
 use crate::{
     Evidence, Limits, NS_DS, NS_W, Report, Severity, Verdict, check_custom_xml, check_doctypes, check_xml, discovery_incomplete,
-    discovery_unavailable, has_unique_rels_owner, ownership_discovery_complete, validate_bytes_limited,
+    discovery_unavailable, has_unique_rels_owner, ownership_discovery_complete, validate_bytes, validate_bytes_limited,
 };
 
 fn load_pkg(bytes: &[u8], limits: Limits) -> Option<Package> {
@@ -310,5 +310,242 @@ fn assert_custom_xml_note(bytes: &[u8], expected_owner: OwnerContext, dir_cut: b
         !report.coverage_notes.iter().any(|n| n.ends_with("which is not attached in settings.xml")),
         "unattached schema note must be withheld: {:?}",
         report.coverage_notes
+    );
+}
+
+// ---------- S0-T2: A14 loading / stage-order behaviour pins ----------
+
+/// A14(a) align before classify: an entry stored as `word/my%20styles.bin` targeted by a styles
+/// relationship spelled `my%20styles.bin` (with a non-XML manifest type) is aligned before XML
+/// classification, so it is classified as XML, decoded, and checked. Controls: an incomplete
+/// archive (`entries_truncated`) skips alignment, and a literal-space target (`my styles.bin`)
+/// does not match `word/my%20styles.bin`.
+#[test]
+fn s0_a14_align_before_classify() {
+    let dup_styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Dup"/><w:style w:type="paragraph" w:styleId="Dup"/></w:styles>"#
+    );
+    let mut d = common::Doc::minimal();
+    d.set("[Content_Types].xml", common::content_types_xml(&[("bin", "application/octet-stream")], &[]));
+    d.set("word/my%20styles.bin", dup_styles.as_bytes().to_vec());
+    d.link_main("styles", "my%20styles.bin");
+    let bytes = d.build();
+
+    let pkg = load_pkg(&bytes, Limits::default());
+    assert!(pkg.is_some());
+    let Some(pkg) = pkg else { return };
+    assert!(package::is_xml_part(&pkg, "word/my%20styles.bin"), "aligned styles target must be classified as XML");
+    let entry = package::entry_by_name(&pkg, "word/my%20styles.bin");
+    assert!(matches!(entry, Resolution::One(e) if e.decoded.is_some()), "classified styles part must be decoded");
+
+    let report = validate_bytes(&bytes);
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert!(
+        report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID" && f.part.as_deref() == Some("word/my%20styles.bin")),
+        "expected STYLE-DUP-ID on decoded styles part: {report:?}"
+    );
+    assert!(!report.findings.iter().any(|f| f.rule == "REL-DANGLING"), "{report:?}");
+
+    // Control 1: incomplete archive (`entries_truncated`) skips target alignment, so the `.bin`
+    // entry is not classified as XML and not decoded.
+    let mut truncated_doc = d;
+    truncated_doc.set("word/trailing.bin", b"pad".to_vec());
+    let truncated_bytes = truncated_doc.build();
+    let pkg_cut = load_pkg(&truncated_bytes, Limits { entries: 5, ..Limits::default() });
+    assert!(pkg_cut.is_some());
+    let Some(pkg_cut) = pkg_cut else { return };
+    assert!(pkg_cut.entries_truncated);
+    assert!(!package::is_xml_part(&pkg_cut, "word/my%20styles.bin"));
+    assert!(matches!(package::entry_by_name(&pkg_cut, "word/my%20styles.bin"), Resolution::One(e) if e.decoded.is_none()));
+
+    // Control 2: literal-space target (`my styles.bin`) does not match `word/my%20styles.bin`.
+    let mut space_doc = common::Doc::minimal();
+    space_doc.set("[Content_Types].xml", common::content_types_xml(&[("bin", "application/octet-stream")], &[]));
+    space_doc.set("word/my%20styles.bin", dup_styles.as_bytes().to_vec());
+    space_doc.link_main("styles", "my styles.bin");
+    let space_bytes = space_doc.build();
+    let pkg_space = load_pkg(&space_bytes, Limits::default());
+    assert!(pkg_space.is_some());
+    let Some(pkg_space) = pkg_space else { return };
+    assert!(!package::is_xml_part(&pkg_space, "word/my%20styles.bin"));
+    assert!(matches!(package::entry_by_name(&pkg_space, "word/my%20styles.bin"), Resolution::One(e) if e.decoded.is_none()));
+    let space_report = validate_bytes(&space_bytes);
+    assert!(space_report.findings.iter().any(|f| f.rule == "REL-DANGLING"), "{space_report:?}");
+    assert!(!space_report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID"), "{space_report:?}");
+}
+
+/// A14(b) align before choosing main: when the entry and root `officeDocument` target are both
+/// spelled with `%20`, alignment runs before main selection so `pkg.main` resolves and no
+/// `PKG-NO-MAIN` finding is emitted. Control: a literal-space target triggers `PKG-NO-MAIN`.
+#[test]
+fn s0_a14_align_before_choosing_main() {
+    let build_main_doc = |target: &str| {
+        let mut d = common::Doc::minimal();
+        d.remove("word/document.xml");
+        d.remove("word/_rels/document.xml.rels");
+        d.set("[Content_Types].xml", common::content_types_xml(&[], &[("/word/my%20doc.xml", common::CT_MAIN)]));
+        d.set(
+            "_rels/.rels",
+            common::rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="{target}"/>"#
+            )),
+        );
+        d.set("word/my%20doc.xml", common::document_xml(r#"<w:p><w:r><w:t>Hi</w:t></w:r></w:p>"#));
+        d.set("word/_rels/my%20doc.xml.rels", common::rels_xml(""));
+        d.build()
+    };
+
+    let aligned_bytes = build_main_doc("word/my%20doc.xml");
+    let pkg = load_pkg(&aligned_bytes, Limits::default());
+    assert!(pkg.is_some());
+    let Some(pkg) = pkg else { return };
+    assert_eq!(pkg.main, Resolution::One("word/my%20doc.xml".to_string()));
+    let report = validate_bytes(&aligned_bytes);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(!report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report:?}");
+
+    let mismatch_bytes = build_main_doc("word/my doc.xml");
+    let pkg_bad = load_pkg(&mismatch_bytes, Limits::default());
+    assert!(pkg_bad.is_some());
+    let Some(pkg_bad) = pkg_bad else { return };
+    assert_eq!(pkg_bad.main, Resolution::Absent);
+    let report_bad = validate_bytes(&mismatch_bytes);
+    assert!(report_bad.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report_bad:?}");
+}
+
+fn raw_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 0 { crc >> 1 } else { (crc >> 1) ^ 0xedb8_8320 };
+        }
+    }
+    !crc
+}
+
+fn raw_zip_disagreement(real: &[(&str, &[u8])], decoy_rename: (&str, &str)) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut offsets = Vec::with_capacity(real.len());
+    for (name, body) in real {
+        offsets.push(out.len() as u32);
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        out.extend(20u16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(0x21u16.to_le_bytes());
+        out.extend(raw_crc32(body).to_le_bytes());
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend((name.len() as u16).to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(name.as_bytes());
+        out.extend(*body);
+    }
+    let write_cd = |entries: &[(&str, &[u8])], offs: &[u32]| {
+        let mut cd = Vec::new();
+        for ((name, body), offset) in entries.iter().zip(offs) {
+            cd.extend(0x0201_4b50u32.to_le_bytes());
+            cd.extend(20u16.to_le_bytes());
+            cd.extend(20u16.to_le_bytes());
+            cd.extend(0u16.to_le_bytes());
+            cd.extend(0u16.to_le_bytes());
+            cd.extend(0u16.to_le_bytes());
+            cd.extend(0x21u16.to_le_bytes());
+            cd.extend(raw_crc32(body).to_le_bytes());
+            cd.extend((body.len() as u32).to_le_bytes());
+            cd.extend((body.len() as u32).to_le_bytes());
+            cd.extend((name.len() as u16).to_le_bytes());
+            cd.extend(0u16.to_le_bytes());
+            cd.extend(0u16.to_le_bytes());
+            cd.extend(0u16.to_le_bytes());
+            cd.extend(0u16.to_le_bytes());
+            cd.extend(0u32.to_le_bytes());
+            cd.extend(offset.to_le_bytes());
+            cd.extend(name.as_bytes());
+        }
+        cd
+    };
+    let write_eocd = |count: u16, cd_size: u32, cd_off: u32, comment_len: u16| {
+        let mut rec = Vec::new();
+        rec.extend(0x0605_4b50u32.to_le_bytes());
+        rec.extend(0u16.to_le_bytes());
+        rec.extend(0u16.to_le_bytes());
+        rec.extend(count.to_le_bytes());
+        rec.extend(count.to_le_bytes());
+        rec.extend(cd_size.to_le_bytes());
+        rec.extend(cd_off.to_le_bytes());
+        rec.extend(comment_len.to_le_bytes());
+        rec
+    };
+    let decoy: Vec<(&str, &[u8])> = real.iter().map(|&(n, b)| (if n == decoy_rename.0 { decoy_rename.1 } else { n }, b)).collect();
+    let decoy_off = out.len() as u32;
+    let decoy_cd = write_cd(&decoy, &offsets);
+    let real_cd = write_cd(real, &offsets);
+    out.extend(&decoy_cd);
+    out.extend(write_eocd(decoy.len() as u16, decoy_cd.len() as u32, decoy_off, (real_cd.len() + 23) as u16));
+    let real_off = out.len() as u32;
+    out.extend(&real_cd);
+    out.extend(write_eocd(real.len() as u16, real_cd.len() as u32, real_off, 0));
+    out.push(b'X');
+    out
+}
+
+/// A14(c) stop before inspecting bodies: when the central directory disagrees with the ZIP reader,
+/// `package::load` stops and returns `None` before any body-level finding (DOCTYPE, malformed XML)
+/// can be emitted, preserving the exact loader coverage-note order.
+#[test]
+fn s0_a14_stop_before_inspecting_bodies_on_directory_disagreement() {
+    let ct = common::content_types_xml(&[], &[]);
+    let pkg_rels = common::package_rels_xml();
+    let bad_doc = format!(r#"<?xml version="1.0"?><!DOCTYPE document [<!ENTITY x "y">]><w:document xmlns:w="{NS_W}"><w:body><broken"#).into_bytes();
+    let empty_rels = common::rels_xml("");
+    let pad = b"<pad/>".to_vec();
+
+    // Control without disagreement: both XML-DOCTYPE and XML-MALFORMED fire.
+    let mut ctrl = common::Doc::minimal();
+    ctrl.set("word/document.xml", bad_doc.clone());
+    let ctrl_report = validate_bytes(&ctrl.build());
+    assert_eq!(ctrl_report.verdict, Verdict::Fail, "{ctrl_report:?}");
+    assert!(ctrl_report.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "{ctrl_report:?}");
+    assert!(ctrl_report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{ctrl_report:?}");
+
+    // Disagreement archive: reader sees `word/pad.xml`, nested directory renames it to `word/zad.xml`.
+    let disputed = raw_zip_disagreement(
+        &[
+            ("[Content_Types].xml", ct.as_slice()),
+            ("_rels/.rels", pkg_rels.as_slice()),
+            ("word/document.xml", bad_doc.as_slice()),
+            ("word/_rels/document.xml.rels", empty_rels.as_slice()),
+            ("word/pad.xml", pad.as_slice()),
+        ],
+        ("word/pad.xml", "word/zad.xml"),
+    );
+    assert!(load_pkg(&disputed, Limits::default()).is_none(), "disagreement must return None from package::load");
+    let report = validate_bytes(&disputed);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert!(report.findings.is_empty(), "no body findings may appear on directory disagreement: {report:?}");
+    assert_eq!(
+        report.coverage_notes,
+        vec![
+            "the zip central directory's selection or decoded names disagree with the reader; entry identities are unknown and dependent absence checks were skipped",
+            "the selected entry bodies were not checked because their directory identities could not be established",
+        ]
+    );
+
+    // Prepended-stub unparseable directory also stops before inspecting bodies, with exact note order.
+    let mut stubbed = vec![b'X'; 64];
+    stubbed.extend_from_slice(&ctrl.build());
+    assert!(load_pkg(&stubbed, Limits::default()).is_none());
+    let stub_report = validate_bytes(&stubbed);
+    assert_eq!(stub_report.verdict, Verdict::Incomplete, "{stub_report:?}");
+    assert!(stub_report.findings.is_empty(), "{stub_report:?}");
+    assert_eq!(
+        stub_report.coverage_notes,
+        vec![
+            "the zip central directory could not be parsed; duplicate entry names were not checked",
+            "the selected entry bodies were not checked because their directory identities could not be established",
+        ]
     );
 }
