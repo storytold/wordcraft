@@ -187,6 +187,30 @@ fn vertical_table_page_break_above_spanned_row() {
     assert_eq!(back, from);
 }
 
+/// A page break between paragraphs in one cell must not insert a heading stop.
+#[test]
+fn vertical_table_page_break_between_cell_paragraphs() {
+    let mut doc = navigation_table_doc(1);
+    let wordcraft_doc::Block::Table(table) = std::sync::Arc::make_mut(&mut doc.body[1]) else { panic!("table") };
+    table.rows.truncate(2);
+    table.rows[1].cells.truncate(1);
+    table.rows[1].cells[0].props.span = 3;
+    table.rows[1].cells[0].blocks =
+        (0..60).map(|i| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Line {i}"), Default::default()))).collect();
+    let layout = lay(&doc);
+    let lines = crate::hit::page_lines(&layout.pages[0], StoryRef::Body);
+    let next = crate::hit::page_lines(&layout.pages[1], StoryRef::Body);
+    assert!(next.iter().any(|l| l.path.0.starts_with(&[1, 0])), "expected a repeated heading");
+    let last = lines.iter().filter(|l| l.path.0.starts_with(&[1, 1, 0])).max_by(|a, b| a.top.total_cmp(&b.top)).unwrap();
+    let first = next.iter().filter(|l| l.path.0.starts_with(&[1, 1, 0])).min_by(|a, b| a.top.total_cmp(&b.top)).unwrap();
+    assert_ne!(last.path, first.path);
+    let a = Pos::new(StoryRef::Body, last.path.clone(), 0);
+    let b = Pos::new(StoryRef::Body, first.path.clone(), 0);
+    let (down, _, down_page) = layout.vertical(&a, None, 1, 0).unwrap();
+    let (up, _, up_page) = layout.vertical(&b, None, -1, 1).unwrap();
+    assert_eq!((down, down_page, up, up_page), (b, 1, a, 0));
+}
+
 /// Continuing lines of one tall cell are not mistaken for copies of its heading.
 #[test]
 fn vertical_table_page_break_keeps_split_cell_lines() {

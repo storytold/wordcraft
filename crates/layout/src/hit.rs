@@ -960,12 +960,20 @@ impl DocLayout {
                 return self.navigation_lines(page, pos.story);
             }
             let lines = page_lines(p, pos.story);
-            let continues = if page == c.page {
-                dir < 0 && self.index.get(&(pos.story, pos.path.clone())).is_some_and(|pieces| pieces.iter().any(|(i, _)| *i < page))
-            } else {
-                dir > 0 && lines.iter().any(|l| *l.path == pos.path || beside(&pos.path, l.path))
+            // A break can fall between paragraphs of the same cell. Match the
+            // table and row across the boundary, not the paragraph or column.
+            let across = match (page == c.page, dir < 0) {
+                (true, true) => page.checked_sub(1),
+                (false, false) => Some(page),
+                _ => None,
             };
-            if continues && pos.path.cell().is_some() {
+            if let [table, row, _, _, ..] = pos.path.0.as_slice()
+                && let Some(other) = across.and_then(|i| self.pages.get(i))
+                && other
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Placed::Lines { story, path, .. } if *story == pos.story && path.0.starts_with(&[*table, *row])))
+            {
                 let body = self.navigation_lines(page, pos.story);
                 if page != c.page || body.iter().any(|l| *l.path == pos.path) {
                     return body;
