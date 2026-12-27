@@ -29,6 +29,8 @@ pub(crate) use objects::{image_ext, picture};
 
 /// Command specifications for the Insert ribbon tab and menu.
 pub fn specs() -> Vec<CommandSpec> {
+    // Plasma may reserve Ctrl+F9 for the window overview before the application sees it.
+    let field_keys = if cfg!(target_os = "linux") { "Mod+F9 / Mod+Shift+I" } else { "Mod+F9" };
     vec![
         CommandSpec::new("insert.pageBreak", "Page Break", "Insert › Pages", |s, _| {
             check_member_replacement(s)?;
@@ -124,7 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         CommandSpec::new("insert.dateTime", "Date & Time", "Insert › Text", date_time).params(r#"{"format"?: "M/d/yyyy", "update"?: bool, "language"?: "en-US|pt-BR"}"#),
         CommandSpec::new("insert.symbol", "Symbol", "Insert › Symbols", symbol).params(r#"{"char": string, "font"?: family (the symbol's own font)}"#),
-        CommandSpec::new("insert.field", "Field", "Insert › Text › Quick Parts", field).key("Mod+F9").params(r#"{"instr": string, "result"?: string}"#),
+        CommandSpec::new("insert.field", "Field", "Insert › Text › Quick Parts", field).key(field_keys).params(r#"{"instr": string, "result"?: string}"#),
         // Word's Alt+Shift+D / T / P (Control+Shift+… in Word for Mac): DATE, TIME and PAGE fields.
         CommandSpec::new("insert.dateField", "Insert Date Field", "Insert › Text › Quick Parts", |s, _| field(s, &json!({"instr": "DATE"})))
             .key(super::mac_or("Ctrl+Shift+D", "Alt+Shift+D")),

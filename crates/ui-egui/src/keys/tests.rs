@@ -1833,3 +1833,19 @@ fn typing_right_after_ctrl_enter_goes_on_the_new_page() {
         assert_eq!(h.state_mut().session.layout().page_of(&focus), Some(1), "{at:?}");
     }
 }
+
+/// A Linux desktop can take Ctrl+F9 before WordCraft receives it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_field_dialog_has_a_second_linux_shortcut() {
+    use craft::host::target::Os;
+    for chord in ["Mod+F9", "Mod+Shift+I"] {
+        let mut h = alt_frame_app();
+        craft::ui::testing::windows::set_os(&h.ctx, Os::Linux);
+        crate::test_harness::frame(&mut h);
+        let (key, held) = craft::keymap::Chord::parse(chord).unwrap().to_egui_input(Os::Linux);
+        mods_frame(&mut h, held, vec![key_event(key, true, held)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(key, false, Modifiers::NONE)]);
+        assert!(h.state().dialog_host.open_dialogs().iter().any(|dialog| dialog.key.as_deref() == Some("field")), "{chord} opens Field");
+    }
+}
