@@ -320,7 +320,11 @@ fn a_page_of_another_section_takes_clicks_and_the_scroll_bar_drags() {
 
     let bar = h.get_by_label("Vertical scroll bar").rect();
     let before = h.state().canvas.view.offset.1;
-    drag_between(&mut h, bar.center(), bar.center() - vec2(0.0, bar.height() / 8.0));
+    let from = bar.lerp_inside(vec2(0.5, 0.75));
+    click_at(&mut h, from);
+    h.run_steps(4);
+    assert_eq!(h.state().canvas.view.offset.1, before, "a click on the thumb leaves the view still");
+    drag_between(&mut h, from, from - vec2(0.0, bar.height() / 8.0));
     assert!(h.state().canvas.view.offset.1 < before, "the scroll bar drags over another section's page");
 
     h.state_mut().canvas.view.offset.1 = before;
