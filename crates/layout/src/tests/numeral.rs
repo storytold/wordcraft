@@ -319,4 +319,27 @@ fn context_mode_keeps_latin_page_field_digits_and_hindi_mode_unchanged() {
     d.body = vec![para_block(p)];
     let (ctx, ara) = doc_gids_pair(&d, NumeralMode::Context, NumeralMode::Arabic, false);
     assert_eq!(ctx, ara, "Latin field result inside RTL paragraph keeps Western digits in Context mode");
+
+    // Letter-free field result with separators inherits the paragraph's RTL direction throughout.
+    let mut p = Paragraph::with_text("تاريخ ", Default::default());
+    let at = p.len();
+    let date_ref =
+        InlineObject::Field { instr: "DATE".into(), result: "12/31/2026".into(), locked: true, dirty: false, code: false, form: String::new() };
+    p.insert_object(at, date_ref, &Default::default()).unwrap();
+    p.props.bidi = Some(true);
+    let mut d = Document::new();
+    d.body = vec![para_block(p)];
+    let (ctx, hin) = doc_gids_pair(&d, NumeralMode::Context, NumeralMode::Hindi, false);
+    assert_eq!(ctx, hin, "letter-free field result 12/31/2026 uses Hindi digits throughout in RTL Context mode");
+
+    // Mixed field result starting with an Arabic letter followed by strong Latin text keeps Latin digit Western.
+    let mut p = Paragraph::with_text("", Default::default());
+    let mixed_ref =
+        InlineObject::Field { instr: "PAGEREF bm".into(), result: "س Page 1".into(), locked: true, dirty: false, code: false, form: String::new() };
+    p.insert_object(0, mixed_ref, &Default::default()).unwrap();
+    p.props.bidi = Some(true);
+    let mut d = Document::new();
+    d.body = vec![para_block(p)];
+    let (ctx, ara) = doc_gids_pair(&d, NumeralMode::Context, NumeralMode::Arabic, false);
+    assert_eq!(ctx, ara, "field result 'س Page 1' keeps trailing digit Western in Context mode");
 }

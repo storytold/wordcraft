@@ -191,7 +191,15 @@ impl<'a> Builder<'a> {
             return Vec::new();
         }
         match dir {
-            Dir::Own(levels, default_rtl) if !levels.is_empty() || default_rtl => context_digit_dirs(text, levels, 0, default_rtl),
+            Dir::Own(levels, default_rtl) if !levels.is_empty() || default_rtl => {
+                let mut has_strong = false;
+                let mut has_ltr = false;
+                for d in text.chars().filter_map(strong_rtl) {
+                    has_strong = true;
+                    has_ltr |= !d;
+                }
+                if !has_strong { vec![default_rtl; text.len()] } else { context_digit_dirs(text, levels, 0, default_rtl && !has_ltr) }
+            }
             Dir::Para | Dir::Own(..) | Dir::Guess => Vec::new(),
         }
     }
