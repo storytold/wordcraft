@@ -162,6 +162,7 @@ pub struct CanvasState {
     pub(crate) turning: Option<crate::objects::Turning>,
     /// Page content fingerprints of the current layout, for the page revision.
     pub(crate) page_keys: PageKeys,
+    find_marks: Option<FindMarks>,
     /// Cached `(body.y, body.bottom)` pairs for `PageView::bodies`, keyed by the `DocLayout` instance.
     pub(crate) page_bodies: Option<(std::sync::Weak<DocLayout>, std::rc::Rc<Vec<(f64, f64)>>)>,
     /// The caret colour last worked out and the key of the place it was worked out for, so a blink doesn't rebuild the
@@ -502,6 +503,7 @@ impl Default for CanvasState {
             turning: None,
             page_keys: PageKeys::default(),
             page_bodies: None,
+            find_marks: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
             scroll_to_caret: true,
@@ -721,24 +723,58 @@ fn mark_area(page: usize, r: &wordcraft_geom::Rect, kind: MarkKind) -> MarkArea 
     MarkArea::new(page, rect, kind)
 }
 
+/// Page geometry for the last painted search. A weak key lets old layouts go.
+struct FindMarks {
+    layout: std::sync::Weak<DocLayout>,
+    revision: u64,
+    hint: usize,
+    ranges: Vec<(Pos, Pos)>,
+    areas: Vec<MarkArea>,
+}
+
 /// The selection, Find › Reading Highlight and Read Aloud marks, in page points.
-pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usize, wordcraft_geom::Rect)]) -> Vec<MarkArea> {
+pub(crate) fn mark_areas(app: &mut WordApp, layout: &Arc<DocLayout>, selected: &[(usize, wordcraft_geom::Rect)]) -> Vec<MarkArea> {
     let mut areas: Vec<MarkArea> = selected.iter().map(|(page, r)| mark_area(*page, r, MarkKind::Selection)).collect();
     // Find's places are the document's, not the preview's.
     if preview_sel(app).is_none() {
         let hint = app.session.page_hint;
         // Highlight Navigation pane search results across all tabs while the pane is open (#9229, #9408).
-        let found: Vec<(Pos, Pos)> = if app.session.find.highlight {
-            app.session.find_highlights().iter().take(5000).cloned().collect()
+        let revision = app.session.rev();
+        let found = if app.session.find.highlight {
+            app.session.find_highlights()
         } else if app.session.view.nav_pane && crate::panes::results_match(app) {
-            app.session.find_results().iter().take(5000).cloned().collect()
+            app.session.find_results()
         } else {
-            Vec::new()
+            &[]
         };
-        for (a, b) in &found {
-            for (page, r) in layout.selection_rects(&app.session.doc, a, b, hint) {
-                areas.push(mark_area(page, &r, MarkKind::Found));
+        // Compare the actual painted ranges. The query and count alone miss changes in scope or options.
+        const LIMIT: usize = 5000;
+        let found = found.get(..LIMIT).unwrap_or(found);
+        if found.is_empty() {
+            app.canvas.find_marks = None;
+        } else if let Some(cached) = &app.canvas.find_marks
+            && cached.revision == revision
+            && cached.hint == hint
+            && cached.layout.ptr_eq(&Arc::downgrade(layout))
+            && cached.ranges == found
+        {
+            areas.extend_from_slice(&cached.areas);
+        } else {
+            let ranges = found.to_vec();
+            let start = areas.len();
+            for (a, b) in &ranges {
+                for (page, r) in layout.selection_rects(&app.session.doc, a, b, hint) {
+                    areas.push(mark_area(page, &r, MarkKind::Found));
+                }
             }
+            // One range can cover many lines. Bound the retained geometry too, without cutting the paint.
+            app.canvas.find_marks = areas.get(start..).filter(|marks| marks.len() <= LIMIT).map(|marks| FindMarks {
+                layout: Arc::downgrade(layout),
+                revision,
+                hint,
+                ranges,
+                areas: marks.to_vec(),
+            });
         }
     }
     if let Some((a, b)) = crate::read_aloud::highlight(app) {

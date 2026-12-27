@@ -4918,3 +4918,24 @@ fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
         assert!(s.painter.is_none(), "drag={drag}: the painter is used up");
     }
 }
+
+#[test]
+fn find_marks_follow_a_different_query_on_the_same_layout() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("pear plum")), Default::default());
+    let layout = app.session.layout();
+    app.run("edit.advancedFind", json!({"text":"pear", "highlight":true})).unwrap();
+    let pear = mark_areas(&mut app, &layout, &[]);
+    assert!(!pear.is_empty());
+    assert_eq!(mark_areas(&mut app, &layout, &[]), pear);
+    app.run("edit.advancedFind", json!({"text":"plum", "highlight":true})).unwrap();
+    let plum = mark_areas(&mut app, &layout, &[]);
+    assert_eq!(plum.len(), pear.len());
+    assert_ne!(plum, pear, "equal match counts can cover different text");
+    app.run("para.alignRight", json!({})).unwrap();
+    let moved = app.session.layout();
+    let aligned = mark_areas(&mut app, &moved, &[]);
+    assert_eq!(aligned.len(), plum.len());
+    assert_ne!(aligned, plum, "the same match moves with its paragraph");
+    app.run("edit.advancedFind", json!({"highlight":false})).unwrap();
+    assert!(mark_areas(&mut app, &moved, &[]).is_empty());
+}
