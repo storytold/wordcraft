@@ -1152,7 +1152,7 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
         if results.is_empty() {
             continue;
         }
-        super::controls::check_deletions(s, story, results.iter().filter(|f| !f.identity && !f.blocked).map(|f| (&f.a, &f.b)))?;
+        super::controls::check_deletions(s, story, results.iter().filter(|f| !f.identity).map(|f| (&f.a, &f.b)))?;
         found.push(results);
     }
     let n: usize = found.iter().flat_map(|v| v.iter()).filter(|f| !f.blocked).count();
