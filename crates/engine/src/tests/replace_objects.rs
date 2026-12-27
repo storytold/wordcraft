@@ -473,3 +473,44 @@ fn replace_all_refuses_the_batch_when_a_match_partly_touches_a_content_locked_co
     assert!(s.run("edit.replaceAll", &params).is_err(), "the batch is refused");
     assert_eq!(s.doc.body, before, "no match in the batch was applied");
 }
+
+#[test]
+fn replace_all_object_match_spanning_paragraphs_preserves_following_paragraph_props() {
+    // Toaster's flag: a Replace All match that carries an object goes through the
+    // fragment path, which builds every fragment paragraph from the match-start
+    // paragraph's props and never runs the spanned-paragraph capture/restore the
+    // plain-text loop (and single Replace) got from #11473 — so the following
+    // paragraph's own props would be lost to the first paragraph's.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha end\nbeta start\ntail"}));
+    let picture = InlineObject::Image {
+        media: "pic".into(),
+        w: 48.,
+        h: 24.,
+        alt: "demo".into(),
+        float: Default::default(),
+        crop: [0.; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    s.doc.insert_object(&Pos::body(0, 6), picture, &Default::default()).unwrap();
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "para.style", json!({"style": "Heading1"}));
+    run(&mut s, "para.bullets", json!({}));
+    let p0_before = s.doc.body[0].as_para().unwrap().props.clone();
+    let p1_before = s.doc.body[1].as_para().unwrap().props.clone();
+    let p2_before = s.doc.body[2].as_para().unwrap().props.clone();
+    assert_eq!(p0_before.style.as_deref(), Some("Heading1"));
+    assert!(p0_before.numbering.is_some());
+    assert_eq!(p1_before.style.as_deref(), None);
+    assert_eq!(p1_before.numbering, None);
+
+    let res = run(&mut s, "edit.replaceAll", json!({"text": "(Alpha \u{fffc}end)\\n(beta start)", "with": "$1\\n$2!", "regex": true}));
+    assert_eq!(res["replaced"], 1);
+    assert_eq!(s.doc.body[0].as_para().unwrap().text, "Alpha \u{fffc}end");
+    assert_eq!(s.doc.body[1].as_para().unwrap().text, "beta start!");
+    assert_eq!(s.doc.body[2].as_para().unwrap().text, "tail");
+    assert_eq!(s.doc.body[0].as_para().unwrap().props, p0_before);
+    assert_eq!(s.doc.body[1].as_para().unwrap().props, p1_before);
+    assert_eq!(s.doc.body[2].as_para().unwrap().props, p2_before);
+}

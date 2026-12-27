@@ -1377,9 +1377,17 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
         props.fmt_change = None;
         let len = s.doc.para_at(b).map_or(0, |p| p.len());
         if !f.objects.is_empty() {
+            // The fragment's paragraphs all start from the match-start paragraph's
+            // props, so a cross-paragraph match takes the same spanned-paragraph
+            // capture/restore as the plain path below (and single Replace): the
+            // last paragraph the fragment creates is the following paragraph,
+            // with its own props and mark.
             let fragment = replacement_fragment(s, &f, &props)?;
+            let spanned = capture_spanned_para_state(&s.doc, a, b);
+            let parts_count = fragment.blocks.iter().filter(|block| matches!(block, wordcraft_doc::Block::Para(_))).count();
             let at = s.doc.delete_range(a, b)?;
             let end = s.doc.insert_fragment_linked(&at, &fragment)?;
+            restore_spanned_para_state(&mut s.doc, a, parts_count, &spanned);
             keep_place(s, a, b, len, &end);
             continue;
         }
