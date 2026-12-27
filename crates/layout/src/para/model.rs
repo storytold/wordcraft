@@ -411,6 +411,8 @@ pub struct ParaEnv<'a> {
     /// The byte range of the word being typed in this paragraph: it gets no spelling squiggle
     /// until the caret leaves it ([`crate::LayoutOptions::typing_word`]).
     pub typing_word: Option<(usize, usize)>,
+    /// Keep a Polish single-letter word with the word after its ordinary space.
+    pub keep_polish_words: bool,
     /// How digits look on screen (an unresolved `System` shows Western digits).
     pub numeral: NumeralMode,
     /// Areas text must flow around (floating objects), relative to the paragraph: x from the

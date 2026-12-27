@@ -53,6 +53,13 @@ pub(crate) use paragraph::layout_para_in;
 pub(crate) use paragraph::word_widths;
 pub use proof::{ProofRun, is_list_item, paragraph_issues, proof_runs, proof_text};
 
+/// Opt-in layout setting saved as a DOCX custom text property.
+pub const KEEP_POLISH_WORDS: &str = "WordCraft.KeepPolishWords";
+
+pub fn keep_polish_words(doc: &Document) -> bool {
+    doc.custom_prop(KEEP_POLISH_WORDS) == Some("true")
+}
+
 /// The East Asian family requested by layout for this run, before installed-font substitution.
 /// A theme slot takes precedence over the inherited name and can have no resolved face.
 pub fn east_asian_font<'a>(doc: &'a Document, run: &'a ResolvedChar) -> Option<&'a str> {
@@ -387,6 +394,7 @@ mod label_spacing_tests {
             exclusions: &[],
             space_before: 0.0,
             eq_number: 0,
+            keep_polish_words: false,
             numeral: crate::NumeralMode::default(),
             read_line_spacing: None,
             fit_objects: false,
@@ -605,6 +613,7 @@ mod tests {
             exclusions: &[],
             space_before: 0.0,
             eq_number: 0,
+            keep_polish_words: false,
             numeral: Default::default(),
             read_line_spacing: None,
             fit_objects: false,

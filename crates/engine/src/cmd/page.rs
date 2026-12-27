@@ -30,6 +30,8 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(
                 r#"{"count": 1-12, "space"?: pt, "separator"?: bool, "preset"?: "left|right", "widths"?: [[width pt, space after pt], …] (unequal columns; sets the count), "apply"?: "section|document|forward|selection"} (default: selection when text is selected in the main text — section breaks around it — else section)"#,
             ),
+        CommandSpec::new("layout.keepPolishWords", "Keep Polish single-letter words with next word", "Layout › Page Setup › Hyphenation", keep_polish_words)
+            .params(r#"{"value"?: bool} — keep Polish a, i, o, u, w and z with the following word in this document (default off, omit to toggle)"#),
         CommandSpec::new("layout.break", "Breaks", "Layout › Page Setup", breaks)
             .params(r#"{"kind": "page|column|textWrapping|nextPage|continuous|evenPage|oddPage"}"#),
         CommandSpec::new("layout.lineNumbers", "Line Numbers", "Layout › Page Setup", line_numbers).params(
@@ -98,6 +100,20 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .pure(),
     ]
+}
+
+fn keep_polish_words(s: &mut Session, v: &Value) -> CmdResult {
+    use wordcraft_layout::para;
+    let on = match v.get("value") {
+        Some(value) => value.as_bool().ok_or_else(|| CmdError::Params("value must be a boolean".into()))?,
+        None => !para::keep_polish_words(&s.doc),
+    };
+    if on {
+        s.doc.set_custom_prop(para::KEEP_POLISH_WORDS, "true");
+    } else {
+        s.doc.remove_custom_prop(para::KEEP_POLISH_WORDS);
+    }
+    Ok(json!({"value": on}))
 }
 
 /// Line Numbers: on with a restart mode (`value`), or off (`none`). `start`, `countBy` and

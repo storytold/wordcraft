@@ -55,6 +55,8 @@ pub struct LayoutCache {
     /// entry holds a weak reference to its bytes: their allocation isn't freed while the entry is
     /// kept, so no other picture's bytes can come to have its address ([`Outlines`]).
     pub(crate) outlines: Outlines,
+    /// Read the custom property once per pass, not once per paragraph.
+    pub(crate) keep_polish_words: bool,
     pub(crate) env: u64,
     pub(crate) styles_env: Option<StylesEnv>,
     pub(crate) used: HashSet<Key>,
@@ -167,6 +169,8 @@ pub(crate) fn env_hash(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOpt
     opts.hide_marked.hash(&mut h);
     opts.deletions_in_balloons.hash(&mut h);
     opts.proofing.hash(&mut h);
+    cache.keep_polish_words = crate::para::keep_polish_words(doc);
+    cache.keep_polish_words.hash(&mut h);
     opts.numeral.hash(&mut h);
     opts.field_codes.hash(&mut h);
     opts.proof.hash(&mut h);

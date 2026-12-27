@@ -1843,6 +1843,7 @@ fn para_ahead_or_lay(ctx: &mut Ctx, p: &Paragraph, width: f32, label: Option<(St
                 table: None,
                 proofing: None,
                 typing_word: None,
+                keep_polish_words: ctx.cache.keep_polish_words,
                 numeral: ctx.opts.numeral,
                 exclusions: &[],
                 space_before: 0.0,

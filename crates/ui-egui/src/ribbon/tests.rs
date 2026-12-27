@@ -3234,3 +3234,21 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
 }
+
+#[test]
+fn keep_polish_words_is_independent_of_automatic_hyphenation() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    let mut h = tab_harness(app, "Layout");
+    let hyphenation = h.state().session.doc.settings.auto_hyphenation;
+    let label = "Keep Polish single-letter words with next word";
+    click_button(&mut h, "Hyphenation");
+    let item = h.get(menu_row(label));
+    assert_eq!(item.accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    item.focus();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 4);
+    click_button(&mut h, "Hyphenation");
+    assert!(checked(&h).iter().any(|name| name.contains(label)));
+    assert_eq!(h.state().session.doc.settings.auto_hyphenation, hyphenation);
+}

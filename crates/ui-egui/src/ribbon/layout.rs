@@ -145,6 +145,10 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .show(ui);
                     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "manualHyphenation"}))).label(tl!("Manual…")).show(ui);
                     Divider::horizontal().show(ui);
+                    MenuItem::command(CommandRef::new("layout.keepPolishWords"))
+                        .label(tl!("Keep Polish single-letter words with next word"))
+                        .check(wordcraft_layout::para::keep_polish_words(&app.session.doc))
+                        .show(ui);
                     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "hyphenation"})))
                         .label(tl!("Hyphenation Options…"))
                         .show(ui);

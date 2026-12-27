@@ -326,6 +326,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
     let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
     let margins_def = default_margins(t, style.as_ref());
     let ncols = grid_cols(t).clamp(1, wordcraft_doc::table::MAX_COLS);
+    let keep_polish_words = crate::para::keep_polish_words(doc);
     let fields = crate::FieldCtx::default();
     let mut cols = vec![(0.0f32, 0.0f32); ncols];
     // Cells spanning several columns: (first column, span, min, max), applied after the others.
@@ -350,6 +351,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
                 proofing: None,
                 typing_word: None,
                 // Measurement uses a fixed environment (like show_hidden/proofing above).
+                keep_polish_words,
                 numeral: crate::NumeralMode::default(),
                 exclusions: &[],
                 space_before: 0.0,

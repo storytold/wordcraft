@@ -556,6 +556,32 @@ impl<'a> BreakText<'a> {
     }
 }
 
+/// Suppress only the wrap opportunity. The space still stretches during justification.
+/// The letter can have a different proofing language from the space that follows it.
+fn keep_polish_words(clusters: &mut [Cluster], text: &str, styles: &[StyleRun]) {
+    let mut after_letter = None;
+    for c in clusters {
+        let part = text.get(c.start..c.end);
+        if after_letter == Some(c.start) && part == Some(" ") && text.get(c.end..).and_then(|s| s.chars().next()).is_some_and(char::is_alphanumeric) {
+            c.break_after = false;
+        }
+        after_letter = None;
+        if matches!(part, Some("a" | "A" | "i" | "I" | "o" | "O" | "u" | "U" | "w" | "W" | "z" | "Z"))
+            && text
+                .get(..c.start)
+                .and_then(|s| s.chars().next_back())
+                .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '„' | '«' | '"'))
+            && styles
+                .get(c.style as usize)
+                .and_then(|s| s.rc.lang.as_deref())
+                .and_then(|tag| tag.split(['-', '_']).next())
+                .is_some_and(|lang| lang.eq_ignore_ascii_case("pl"))
+        {
+            after_letter = Some(c.end);
+        }
+    }
+}
+
 /// Mark the clusters a line may break after.
 fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &ResolvedPara, source: &str, styles: &[StyleRun]) {
     // The slashes in a complex-script run (`w:cs`, or `w:rtl`), by their offset in the paragraph:
@@ -789,6 +815,9 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     skip.extend(sh.bare.iter().cloned());
     let bt = BreakText::new(&p.text, skip);
     mark_break_opportunities(&mut sh.b.clusters, &bt, &rp, &p.text, &sh.b.styles);
+    if env.keep_polish_words {
+        keep_polish_words(&mut sh.b.clusters, &p.text, &sh.b.styles);
+    }
     let label = list_label(&cx, &mut sh.b, mark_style);
     let joined_cluster_starts = joined_cluster_starts(p, &sh.b.clusters);
     let Shaped {

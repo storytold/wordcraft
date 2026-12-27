@@ -925,3 +925,34 @@ fn exact_margins_survive_margins_and_orientation() {
     sides.sort_by(f32::total_cmp);
     assert_eq!(sides, [40.0, 60.0], "the exact margins' sizes go to the sides");
 }
+
+#[test]
+fn keep_polish_words_uses_the_letters_language_and_preserves_the_text() {
+    use wordcraft_doc::{Document, Path};
+    let text = "Spotkanie w domu";
+    let mut doc = Document::from_text(&format!("{text}\n{text}"));
+    std::sync::Arc::make_mut(&mut doc.styles).default_chr.lang = Some("en-US".into());
+    let at = "Spotkanie ".len();
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(at, at + 1, &|p| p.lang = Some("pl-PL".into())).unwrap();
+    // Leave room for the lone letter but not for the following word, using the active font.
+    let measure = Session::new(doc.clone()).layout();
+    let x = |off| measure.caret(&Pos::body(0, off)).unwrap().x;
+    doc.last_section.page_w = doc.last_section.margin_left + doc.last_section.margin_right + x(at + 2) - x(0) + 1.0;
+    let mut s = Session::new(doc);
+    let joined = |s: &mut Session, block| {
+        let lay = s.layout();
+        let top = |off| lay.caret(&Pos::body(block, off)).unwrap().top;
+        top(at + 1) == top(at + 3)
+    };
+    assert!(!joined(&mut s, 0));
+    let before = s.doc.plain_text(StoryRef::Body);
+    s.run("layout.keepPolishWords", &json!({"value": true})).unwrap();
+    assert!(joined(&mut s, 0));
+    assert!(!joined(&mut s, 1));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before);
+    let bytes = crate::io::save_bytes("letter.docx", &s.doc).unwrap();
+    let mut opened = Session::new(crate::io::open_bytes("letter.docx", &bytes).unwrap());
+    assert!(joined(&mut opened, 0));
+    assert!(s.undo());
+    assert!(!joined(&mut s, 0));
+}

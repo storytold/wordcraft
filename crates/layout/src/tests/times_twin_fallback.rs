@@ -99,6 +99,7 @@ pub(super) fn test_env<'a>(doc: &'a Document, fields: &'a FieldCtx) -> ParaEnv<'
         table: None,
         proofing: None,
         typing_word: None,
+        keep_polish_words: false,
         numeral: NumeralMode::default(),
         exclusions: &[],
         space_before: 0.0,
