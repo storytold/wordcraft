@@ -3803,3 +3803,31 @@ fn modify_style_for_new_documents_with_a_read_only_template() {
     let fields = fields_of(h.state(), "modifyStyle");
     assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
 }
+
+#[test]
+fn find_prefill_distinguishes_selected_paragraph_marks_and_line_breaks() {
+    for (start, end, code, result) in [(Pos::body(0, 1), Pos::body(0, 2), "^l", "a=b\nc"), (Pos::body(0, 3), Pos::body(1, 0), "^p", "a\nb=c")] {
+        let mut a = app_with("ab\nc");
+        a.run("caret.set", json!({"pos":Pos::body(0,1)})).unwrap();
+        a.run("text.lineBreak", json!({})).unwrap();
+        a.run("select.range", json!({"anchor":start,"focus":end})).unwrap();
+        let mut h = app_harness(a);
+        open_named(&mut h, "replace", json!({}));
+        assert_eq!(fields_of(h.state(), "find")["find"], code);
+        set_field(&mut h, "find", "replace", json!("="));
+        press(&mut h, "Replace All");
+        assert_eq!(body_of(h.state()), result);
+    }
+}
+
+#[test]
+fn find_prefill_quotes_literal_carets_and_respects_the_open_dialog_mode() {
+    let mut a = app_with("^p\tz");
+    a.run("select.all", json!({})).unwrap();
+    let mut h = app_harness(a);
+    open_named(&mut h, "find", json!({}));
+    assert_eq!(fields_of(h.state(), "find")["find"], "^^p^tz");
+    set_field(&mut h, "find", "regex", json!(true));
+    open_named(&mut h, "replace", json!({}));
+    assert_eq!(fields_of(h.state(), "find")["find"], "^p\tz");
+}

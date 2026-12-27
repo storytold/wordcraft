@@ -3,7 +3,7 @@
 
 use craft::text::find::FindOptions;
 use craft::text::ui::find::{FindReplaceDialog, FindRequest, FindTab, GoToKind};
-use craft::ui::dialog::{DialogId, dialog_id};
+use craft::ui::dialog::{DialogId, StackDialog, dialog_id};
 use serde_json::{Value, json};
 
 use super::find::goto_page;
@@ -36,7 +36,43 @@ pub(super) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
 /// The selection's text when there is one, else the last Find what.
 fn query(app: &WordApp) -> String {
     let s = &app.session;
-    if s.sel.is_collapsed() { s.find.query.clone() } else { s.selected_text() }
+    if s.sel.is_collapsed() {
+        return s.find.query.clone();
+    }
+    // A modeless dialog can have a different search mode from the last executed query.
+    let fields = app.dialog_host.get_by_id::<Keyed<FindReplaceDialog>>(dialog_id(KEY)).and_then(|d| d.json_fields());
+    let on = |key: &str, last| fields.as_ref().and_then(|v| v.get(key)?.as_bool()).unwrap_or(last);
+    if s.find.literal || on("regex", s.find.regex) || on("wildcards", s.find.wildcards) || s.column_segments().is_some() {
+        return s.selected_text();
+    }
+
+    // Plain text uses the same newline for a paragraph boundary and a manual line
+    // break. Encode them before flattening the selection into the single-line field.
+    let (a, b) = s.sel.ordered();
+    let fragment = s.doc.copy_range(&a, &b);
+    if !fragment.parts.is_empty() || a.path.parent() != b.path.parent() {
+        return fragment.plain_text();
+    }
+    let mut query = String::new();
+    for (i, block) in fragment.blocks.iter().enumerate() {
+        let wordcraft_doc::Block::Para(p) = block else { return fragment.plain_text() };
+        for c in p.plain_text().chars() {
+            match c {
+                '^' => query.push_str("^^"),
+                '\n' => query.push_str("^l"),
+                '\t' => query.push_str("^t"),
+                '\u{c}' => query.push_str("^m"),
+                '\u{e}' => query.push_str("^n"),
+                '\u{a0}' => query.push_str("^s"),
+                '\u{ad}' => query.push_str("^-"),
+                _ => query.push(c),
+            }
+        }
+        if i + 1 < fragment.blocks.len() {
+            query.push_str(if p.section.is_some() { "^b" } else { "^p" });
+        }
+    }
+    query
 }
 
 /// The Go To kinds; bookmark names starting with `_` are hidden ones.
