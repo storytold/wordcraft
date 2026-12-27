@@ -991,7 +991,9 @@ fn s0_a3_e6_glossary_owners_permission_rows_and_unsupported_roots() {
     ]);
     assert_eq!(unc_report.checks_run, expected_unc_checks);
 
-    // Row 4: entries_truncated alone keeps Transitional profile and runs full story checks.
+    // Row 4: entry-cut row with both entries_truncated and directory_truncated set
+    // (identity_incomplete = false); keeps Transitional profile and runs full story checks
+    // because the uncertain branch requires directory_truncated && !entries_truncated.
     let mut trunc = common::Doc::minimal();
     trunc.set("word/extra.xml", b"<extra/>".to_vec());
     let trunc_report = validate_bytes_limited(&trunc.build(), Limits { entries: 4, ..Limits::default() });
