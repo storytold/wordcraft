@@ -57,3 +57,28 @@ fn arabic_chart_text_is_drawn_right_to_left_in_every_chart_type() {
         assert!(letters > title.chars().count(), "{kind}: {letters} Arabic letters checked");
     }
 }
+
+/// The letters of an Arabic chart title join into contextual initial/medial/final forms rather
+/// than isolated glyphs (runs against `wordcraft-engine`'s normal font discovery so an Arabic
+/// fallback face is exercised rather than the fixed 16-font layout test set).
+#[test]
+fn arabic_chart_text_is_drawn_with_joined_letters() {
+    let title = "ببب";
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.chart", &json!({"type": "pie", "title": title})).unwrap();
+    let layout = s.layout();
+    let mut runs = Vec::new();
+    glyph_runs(page_display(&s.doc, &layout.pages[0], &Default::default()), &mut runs);
+    let (face, glyphs) = runs
+        .iter()
+        .find_map(|run| match run {
+            Draw::Glyphs { face, text, glyphs, .. } if text == title => Some((*face, glyphs)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("chart title run {title:?} not found: {runs:?}"));
+    assert!(face.covers('ب'), "expected a fallback face covering Arabic U+0628");
+    let drawn: Vec<u32> = glyphs.iter().map(|g| g.0).collect();
+    let isolated: Vec<u32> = wordcraft_fonts::shape_run(face.get(), "ب", &[], |c| c, true).iter().map(|g| g.gid).collect();
+    assert!(!drawn.contains(&0), "{drawn:?}");
+    assert_ne!(drawn, isolated.repeat(3), "initial, medial and final forms, not three isolated letters");
+}

@@ -111,6 +111,12 @@ fn mixed_graphic_text_takes_its_direction_from_its_first_letter() {
     let xs = char_xs(label, &label_draws(label, TextAlign::Center, 0.0));
     let x = |c| x_of(&xs, label, c);
     assert!(x(' ') < x('ق') && x('ق') < x('ر') && x('ر') < x('ش'), "{xs:?}");
+    // UAX #9 rule P2: isolate contents are skipped when choosing the base direction, so the first
+    // strong letter outside the isolate (`N`) makes this label LTR with the RTL isolate at left.
+    let label = "\u{2067}שלום\u{2069} North";
+    let xs = char_xs(label, &label_draws(label, TextAlign::Center, 0.0));
+    let x = |c| x_of(&xs, label, c);
+    assert!(x('ם') < x('ש') && x('ש') < x('N') && x('N') < x('h'), "{xs:?}");
 }
 
 /// Brackets around a right-to-left word still enclose it: each is drawn at the other's end, turned
@@ -136,21 +142,4 @@ fn brackets_around_right_to_left_graphic_text_are_mirrored() {
         assert!(open_x > close_x, "{label}: the opening bracket is drawn at the right: {open_x} {close_x}");
         assert!(open != latin_open && close != latin_close, "{label}: mirrored ({open}, {close}) vs LTR ({latin_open}, {latin_close})");
     }
-}
-
-/// The letters of an Arabic word join in a chart as they do in a paragraph: the glyphs drawn are
-/// contextual initial/medial/final forms rather than isolated letters.
-#[test]
-fn arabic_graphic_text_is_drawn_with_joined_letters() {
-    let label = "ببب";
-    let draws = label_draws(label, TextAlign::Center, 0.0);
-    let [Draw::Glyphs { face, glyphs, .. }] = draws.as_slice() else { panic!("one run: {draws:?}") };
-    if !face.covers('ب') {
-        eprintln!("skipped: no font with Arabic letters installed");
-        return;
-    }
-    let drawn: Vec<u32> = glyphs.iter().map(|g| g.0).collect();
-    let isolated: Vec<u32> = wordcraft_fonts::shape_run(face.get(), "ب", &[], |c| c, true).iter().map(|g| g.gid).collect();
-    assert!(!drawn.contains(&0), "{drawn:?}");
-    assert_ne!(drawn, isolated.repeat(3), "initial, medial and final forms, not three isolated letters");
 }

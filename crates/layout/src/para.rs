@@ -27,7 +27,7 @@ mod paragraph;
 mod proof;
 mod tabs;
 
-pub(crate) use bidi::strong_rtl;
+pub(crate) use bidi::first_strong_rtl;
 pub use bidi::{bidi_levels, visual_order};
 #[cfg(test)]
 pub(crate) use builder::is_times_twin;

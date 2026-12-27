@@ -516,7 +516,7 @@ fn text_glyphs(
 /// comes from its first strong letter (UAX #9 rules P2 and P3); trailing spaces take that
 /// direction (rule L1).
 fn label_levels(text: &str) -> Vec<u8> {
-    let base_rtl = text.chars().find_map(crate::para::strong_rtl) == Some(true);
+    let base_rtl = crate::para::first_strong_rtl(text);
     let mut levels = crate::para::bidi_levels(text, base_rtl);
     let end = text.trim_end().len();
     if let Some(trailing) = levels.get_mut(end..) {
