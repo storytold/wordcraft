@@ -20217,3 +20217,118 @@ fn docx_radio_export_refuses_before_writing_and_warns_only_on_flattened_copy() {
     assert!(checkbox_only.is_file());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Copies all of the document and opens a new one, with a change by Bob before the caret.
+fn copy_to_a_document_of_bob(s: &mut Session) {
+    run(s, "select.all", json!({}));
+    run(s, "edit.copy", json!({}));
+    run(s, "file.new", json!({}));
+    s.author = "Bob".into();
+    s.doc.settings.track_changes = true;
+    run(s, "text.insert", json!({"text": "Bob wrote this. "}));
+    s.doc.settings.track_changes = false;
+}
+
+#[test]
+fn a_tracked_deletion_pasted_into_another_document_keeps_its_author() {
+    for (cmd, args) in [
+        ("edit.paste", json!({})),
+        ("edit.pasteSpecial", json!({"as": "formatted"})),
+        ("edit.pasteClipboardItem", json!({"index": 0})),
+        ("edit.pasteAllClipboard", json!({})),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("price is not final"));
+        s.author = "Alice".into();
+        s.doc.settings.track_changes = true;
+        s.sel = crate::Selection { anchor: Pos::body(0, 9), focus: Pos::body(0, 13) };
+        run(&mut s, "text.delete", json!({}));
+        copy_to_a_document_of_bob(&mut s);
+        run(&mut s, cmd, args);
+
+        let saved = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [&s.doc, &saved] {
+            let runs = || doc.body.iter().filter_map(|b| b.as_para()).flat_map(|p| &p.runs);
+            let author = |rev: Option<u32>| rev.map(|r| doc.revisions[r as usize].author.as_str());
+            assert_eq!(runs().find_map(|r| author(r.props.del)), Some("Alice"), "{cmd}");
+            assert_eq!(runs().find_map(|r| author(r.props.ins)), Some("Bob"), "{cmd}");
+        }
+    }
+}
+
+#[test]
+fn rejecting_a_pasted_move_leaves_the_moves_of_this_document_alone() {
+    let moved = |s: &mut Session| {
+        s.doc.settings.track_changes = true;
+        s.doc.settings.track_moves = true;
+        s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 11) };
+        run(s, "edit.cut", json!({}));
+        run(s, "caret.docEnd", json!({}));
+        run(s, "edit.paste", json!({}));
+        s.doc.settings.track_changes = false;
+    };
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Pay later. Call them. "));
+    moved(&mut s);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "text.insert", json!({"text": "Sign here. Send it. "}));
+    moved(&mut s);
+    let own = s.doc.body[0].as_para().unwrap().clone();
+    run(&mut s, "text.newParagraph", json!({}));
+    // The newest item is the text this document moved itself.
+    run(&mut s, "edit.pasteClipboardItem", json!({"index": 1}));
+
+    let last = s.doc.body.len() - 1;
+    let end = s.doc.body[last].as_para().unwrap().text.len();
+    s.sel = crate::Selection::caret(Pos::body(last, end - 1));
+    run(&mut s, "review.reject", json!({}));
+    let kept = s.doc.body[0].as_para().unwrap();
+    assert_eq!((&kept.text, kept.runs.len()), (&own.text, own.runs.len()), "the move of this document is still open");
+    assert_eq!(s.doc.body[last].as_para().unwrap().text.to_string(), "Pay later. Call them. ", "the pasted move is undone");
+}
+
+/// A merged cell, formatting and Ruby text refer to revisions too, and a paste that is tracked adds
+/// none that its own insertion replaces.
+#[test]
+fn pasted_cells_and_ruby_text_keep_their_tracked_changes_in_another_document() {
+    use wordcraft_doc::props::{CellMergeChange, MergeMark, PropChange};
+    use wordcraft_doc::{Block, CharProps, InlineObject, Revision, RevisionKind, Table, para::RubyAlign};
+
+    let change = |kind, author: &str| Revision::new(kind, author, "");
+    let old = || PropChange::boxed(2, CharProps::default());
+    let ruby = InlineObject::Ruby {
+        base: "漢字".into(),
+        ruby: "かんじ".into(),
+        align: RubyAlign::Center,
+        size: 6.0,
+        raise: 10.0,
+        base_size: 12.0,
+        lang: "ja-JP".into(),
+        props: Box::new(CharProps { fmt_change: old(), ..Default::default() }),
+    };
+    let mut t = Table::new(1, 1, 200.0);
+    t.rows[0].cells[0].props.merge_change = Some(CellMergeChange { rev: 1, v_merge: Some(MergeMark::Restart), v_merge_orig: None });
+    if let Block::Para(p) = Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) {
+        p.insert_text(0, "x", &CharProps { fmt_change: old(), ..Default::default() }).unwrap();
+        p.insert_object(1, ruby, &CharProps::default()).unwrap();
+    }
+    let mut doc = wordcraft_doc::Document::new();
+    doc.revisions = vec![change(RevisionKind::Insert, "Unused"), change(RevisionKind::Format, "Merger"), change(RevisionKind::Format, "Alice")];
+    doc.body.insert(0, Arc::new(Block::Table(t)));
+
+    for tracked in [false, true] {
+        let mut s = Session::new(doc.clone());
+        copy_to_a_document_of_bob(&mut s);
+        s.doc.settings.track_changes = tracked;
+        run(&mut s, "edit.paste", json!({}));
+
+        let author = |rev: u32| s.doc.revisions[rev as usize].author.as_str();
+        let cell = &s.doc.body.iter().find_map(|b| b.as_table()).unwrap().rows[0].cells[0];
+        let p = cell.blocks[0].as_para().unwrap();
+        let InlineObject::Ruby { props, .. } = &p.objects[0] else { panic!("the Ruby text is gone") };
+        assert_eq!(author(cell.props.merge_change.unwrap().rev), "Merger");
+        assert_eq!(author(props.fmt_change.as_ref().unwrap().rev), "Alice");
+        assert_eq!(p.runs[0].props.fmt_change.as_ref().map(|c| author(c.rev)), (!tracked).then_some("Alice"));
+        assert!(s.doc.revisions.iter().all(|r| r.author != "Unused"));
+    }
+}

@@ -9,6 +9,7 @@
 //! Plain text has no formatting to keep, so Paste inserts it as Keep Text Only does.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{StyleKind, StyleSheet};
-use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, Pos};
+use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, Pos, Revision};
 use wordcraft_layout::fields::FieldCtx;
 
 use super::sel_result;
@@ -198,7 +199,10 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
-        "formatted" => copied_fragment(s, s.clipboard.as_ref().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?)?,
+        "formatted" => {
+            let (f, revisions) = (s.clipboard.clone(), s.clipboard_revisions.clone());
+            copied_fragment(s, f.ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?, &revisions)?
+        }
         "html" => {
             // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
             let text = p::str(v, "html").and(p::str(v, "text"));
@@ -370,18 +374,93 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
     Ok(pasted)
 }
 
-fn copied_fragment(s: &Session, source: &Fragment) -> Result<Fragment, CmdError> {
-    let mut fragment = source.clone();
-    s.remap_pasted_radio_forms(&mut fragment)?;
-    Ok(fragment)
+/// The revisions a copied fragment refers to, by their index in the document it was copied from.
+pub(crate) type CopiedRevisions = Arc<BTreeMap<u32, Revision>>;
+
+fn fragment_blocks(frag: &Fragment) -> impl Iterator<Item = &Block> {
+    frag.blocks.iter().chain(frag.parts.values().flat_map(|p| p.blocks.iter().map(|b| &**b)))
+}
+
+/// The entries of `table`, the source document's revisions, that `frag` refers to.
+pub(crate) fn copied_revisions(frag: &Fragment, table: &[Revision]) -> CopiedRevisions {
+    let mut used = BTreeMap::new();
+    for b in fragment_blocks(frag) {
+        super::review::collect_block(b, &mut |i| {
+            let Some(r) = table.get(i as usize) else { return false };
+            used.entry(i).or_insert_with(|| r.clone());
+            true
+        });
+    }
+    Arc::new(used)
+}
+
+/// Rough memory use of `revisions`, for the budget of the collected clipboard items.
+pub(crate) fn revision_bytes(revisions: &CopiedRevisions) -> usize {
+    let text = |r: &Revision| {
+        [Some(&r.author), Some(&r.date), r.move_name.as_ref(), r.date_utc.as_ref()].into_iter().flatten().map(String::len).sum::<usize>()
+    };
+    revisions.values().map(|r| size_of::<(u32, Revision)>().saturating_add(text(r))).fold(0, usize::saturating_add)
+}
+
+/// `frag` as this document can take it. Copied from another open document, its tracked changes
+/// refer to that document's revisions: the ones it uses are added here and it is pointed at them.
+pub(crate) fn copied_fragment(s: &mut Session, mut frag: Fragment, revisions: &CopiedRevisions) -> Result<Fragment, CmdError> {
+    s.remap_pasted_radio_forms(&mut frag)?;
+    if frag.source.is_none_or(|id| id == s.document_id()) {
+        return Ok(frag);
+    }
+    if s.doc.settings.track_changes {
+        // The pasted text becomes an insertion of its own (see `replace_with_fragment`), so these are not used.
+        for b in &mut frag.blocks {
+            each_para(b, 0, &mut |p| {
+                for run in &mut p.runs {
+                    run.props.ins = None;
+                    run.props.fmt_change = None;
+                }
+                p.mark.ins = None;
+                p.mark.del = None;
+            });
+        }
+    }
+    adopt_revisions(&mut s.doc, &mut frag, revisions);
+    Ok(frag)
+}
+
+fn adopt_revisions(doc: &mut Document, frag: &mut Fragment, revisions: &CopiedRevisions) {
+    let mut map: Vec<Option<u32>> = Vec::new();
+    let mut used = BTreeSet::new();
+    for b in fragment_blocks(frag) {
+        super::review::collect_block(b, &mut |i| {
+            used.insert(i);
+            true
+        });
+    }
+    let taken: BTreeSet<String> = doc.revisions.iter().filter_map(|r| r.move_name.clone()).collect();
+    let mut free = (1u64..).map(|n| format!("move{n}")).filter(|n| !taken.contains(n));
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
+    for (&i, r) in revisions.iter().filter(|(i, _)| used.contains(i)) {
+        let mut r = r.clone();
+        // The two ends of a move share a name, which must not be that of a move already here.
+        r.move_name = r.move_name.map(|old| names.entry(old).or_insert_with(|| free.next().unwrap_or_default()).clone());
+        map.resize(i as usize + 1, None);
+        map[i as usize] = u32::try_from(doc.revisions.len()).ok();
+        doc.revisions.push(r);
+    }
+    let mut blocks: wordcraft_doc::Blocks = std::mem::take(&mut frag.blocks).into_iter().map(Arc::new).collect();
+    super::review::remap_blocks(&mut blocks, &map);
+    frag.blocks = blocks.into_iter().map(Arc::unwrap_or_clone).collect();
+    for part in frag.parts.values_mut() {
+        super::review::remap_blocks(&mut part.blocks, &map);
+    }
 }
 
 fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
     if matches_session_clipboard(s, v)
-        && let Some(f) = &s.clipboard
+        && let Some(f) = s.clipboard.clone()
     {
+        let revisions = s.clipboard_revisions.clone();
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
-        return Ok((Pasted::Fragment(copied_fragment(s, f)?), styles));
+        return Ok((Pasted::Fragment(copied_fragment(s, f, &revisions)?), styles));
     }
     if let Some(doc) = rich_document(v) {
         let styles = doc.styles.clone();

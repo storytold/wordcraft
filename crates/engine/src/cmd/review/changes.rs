@@ -818,7 +818,7 @@ fn collect_table(table: &wordcraft_doc::table::Table, f: &mut impl FnMut(u32) ->
     }
 }
 
-fn collect_block(block: &wordcraft_doc::Block, f: &mut impl FnMut(u32) -> bool) {
+pub(crate) fn collect_block(block: &wordcraft_doc::Block, f: &mut impl FnMut(u32) -> bool) {
     match block {
         wordcraft_doc::Block::Para(p) => collect_para(p, f),
         wordcraft_doc::Block::Table(t) => collect_table(t, f),
@@ -843,7 +843,7 @@ fn block_needs_rewrite(block: &wordcraft_doc::Block, remap: &[Option<u32>]) -> b
     needs
 }
 
-fn remap_blocks(blocks: &mut wordcraft_doc::Blocks, remap: &[Option<u32>]) {
+pub(crate) fn remap_blocks(blocks: &mut wordcraft_doc::Blocks, remap: &[Option<u32>]) {
     let mut stack: Vec<&mut std::sync::Arc<wordcraft_doc::Block>> = blocks.iter_mut().collect();
     while let Some(arc_b) = stack.pop() {
         if !block_needs_rewrite(arc_b, remap) {
