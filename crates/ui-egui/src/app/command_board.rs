@@ -38,8 +38,8 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
         return (false, None);
     }
     match app.session.registry.get(id) {
-        Some(_) => {
-            let reason = app.session.why_disabled(id);
+        Some(spec) => {
+            let reason = app.session.why_disabled_spec(spec);
             (reason.is_none(), reason)
         }
         None if id.starts_with("ui.zotero.") => (app.zotero.busy.is_none() && !cfg!(target_arch = "wasm32"), None),
@@ -125,6 +125,13 @@ fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
     .fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()))
 }
 
+struct RegisteredCommand {
+    /// Index in the registry held by the cache.
+    index: usize,
+    command: CommandRef,
+    last: Option<(bool, Option<&'static str>)>,
+}
+
 /// Precomputed command references, translated hints, and last gate results for
 /// [`WordApp::command_input`], rebuilt when the engine registry or interface language changes.
 ///
@@ -134,9 +141,7 @@ fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
 pub(crate) struct CommandStatesCache {
     registry: Arc<wordcraft_engine::Registry>,
     lang: &'static str,
-    /// `(id, location, label, prebuilt CommandRef, last (enabled, reason))` for every registered
-    /// engine command, in registry order.
-    registered: Vec<(&'static str, &'static str, &'static str, CommandRef, Option<(bool, Option<&'static str>)>)>,
+    registered: Vec<RegisteredCommand>,
     /// `(id, prebuilt CommandRef, last enabled)` for gated `ui.*` commands.
     ui_commands: Vec<(&'static str, CommandRef, Option<bool>)>,
     /// `(id, prebuilt CommandRef, last enabled)` for unimplemented Word catalog commands.
@@ -151,7 +156,14 @@ pub(crate) struct CommandStatesCache {
 
 impl CommandStatesCache {
     fn new(registry: Arc<wordcraft_engine::Registry>, lang: &'static str) -> Self {
-        let registered = registry.all().iter().map(|spec| (spec.id, spec.location, spec.label, CommandRef::new(spec.id), None)).collect();
+        // Resolve each id once. A custom registry can shadow an earlier command of the same id.
+        let registered = registry
+            .all()
+            .iter()
+            .enumerate()
+            .filter(|(_, spec)| registry.get(spec.id).is_some_and(|active| std::ptr::eq(active, *spec)))
+            .map(|(index, spec)| RegisteredCommand { index, command: CommandRef::new(spec.id), last: None })
+            .collect();
         let ui_commands = ["ui.collapseRibbon", "ui.resetInterfaceSize", "ui.print", "ui.printSubmit"]
             .into_iter()
             .chain(GATED_UI_COMMANDS.iter().map(|(id, _)| *id))
@@ -173,11 +185,11 @@ impl CommandStatesCache {
 }
 
 /// Gate check for a command known to live in `app.session.registry` (skips the extra registry lookup).
-fn gate_registered(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
-    if !app.has_document() && !super::commands::works_without_document(id) {
+fn gate_registered(app: &WordApp, spec: &wordcraft_engine::CommandSpec) -> (bool, Option<&'static str>) {
+    if !app.has_document() && !super::commands::works_without_document(spec.id) {
         return (false, None);
     }
-    let reason = app.session.why_disabled(id);
+    let reason = app.session.why_disabled_spec(spec);
     (reason.is_none(), reason)
 }
 
@@ -332,9 +344,9 @@ impl WordApp {
         // Re-evaluate every command's gate without allocating on idle frames. A fresh cache has
         // `None` in every `last` slot, so the same compare pass collects every entry for it.
         let mut reg_changes: Vec<(usize, bool, Option<&'static str>)> = Vec::new();
-        for (i, &(id, _, _, _, last)) in cache.registered.iter().enumerate() {
-            let current = gate_registered(self, id);
-            if last != Some(current) {
+        for (i, entry) in cache.registered.iter().enumerate() {
+            let current = gate_registered(self, &cache.registry.all()[entry.index]);
+            if entry.last != Some(current) {
                 reg_changes.push((i, current.0, current.1));
             }
         }
@@ -359,13 +371,14 @@ impl WordApp {
         if fresh_cache || any_changed {
             let apply = |kept: &mut CommandStates| {
                 for (i, enabled, reason) in reg_changes {
-                    let (_, location, label, _, _) = cache.registered[i];
-                    cache.registered[i].4 = Some((enabled, reason));
+                    let spec = &cache.registry.all()[cache.registered[i].index];
+                    let (location, label) = (spec.location, spec.label);
+                    cache.registered[i].last = Some((enabled, reason));
                     let mut state = CommandState::new().enabled(enabled);
                     if let Some(hint) = cache.hint_for(i, location, label, reason) {
                         state = state.hint(hint);
                     }
-                    kept.set(cache.registered[i].3.clone(), state);
+                    kept.set(cache.registered[i].command.clone(), state);
                 }
                 for (i, enabled) in ui_changes {
                     cache.ui_commands[i].2 = Some(enabled);
@@ -573,6 +586,23 @@ mod tests {
                 "unimplemented catalog command {id} must publish an explicit disabled state, got {state:?}"
             );
         }
+    }
+
+    #[test]
+    fn command_input_checks_only_the_active_binding_when_protection_changes() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Default::default());
+        let edit = wordcraft_engine::CommandSpec::new("text.insert", "Insert", "Home", |_, _| Ok(json!({})));
+        let restrict = app.session.registry.get("review.restrict").unwrap().clone();
+        let bold = app.session.registry.get("format.bold").unwrap().clone();
+        // The last definition is pure. An earlier mutating definition would switch to
+        // disabled on the next frame and overwrite the unchanged active state.
+        app.session.registry = std::sync::Arc::new(wordcraft_engine::Registry::new(vec![edit.clone(), edit.pure(), restrict, bold]));
+        let _ = app.command_input();
+        assert!(app.command_states.get(&CommandRef::new("format.bold")).unwrap().is_enabled());
+        app.session.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+        let _ = app.command_input();
+        assert!(!app.command_states.get(&CommandRef::new("format.bold")).unwrap().is_enabled());
+        assert!(app.command_states.get(&CommandRef::new("text.insert")).unwrap().is_enabled());
     }
 
     /// Cached `command_input()` keeps steady-state idle calls zero-change while immediately reflecting
