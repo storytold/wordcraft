@@ -953,6 +953,26 @@ impl WordApp {
                 }
                 json!({"focusRibbon": self.ribbon_dropped})
             }
+            "ui.ribbonButtons" => {
+                let Some(fields) = p.as_object() else {
+                    return Some(Err("Expected ribbon button settings.".into()));
+                };
+                let mut buttons = self.ui.ribbon_buttons;
+                for (key, value) in fields {
+                    let field = match key.as_str() {
+                        "comments" => &mut buttons.comments,
+                        "editing" => &mut buttons.editing,
+                        "share" => &mut buttons.share,
+                        _ => return Some(Err(format!("Unknown ribbon button `{key}`."))),
+                    };
+                    let Some(on) = value.as_bool() else {
+                        return Some(Err(format!("`{key}` must be true or false")));
+                    };
+                    *field = on;
+                }
+                self.ui.ribbon_buttons = buttons;
+                json!(buttons)
+            }
             "ui.quickAccessToolbar" => {
                 // Hide Quick Access Toolbar (its menu) and Show Quick Access Toolbar (the ribbon's
                 // right-click menu, Customize Ribbon), #1945: `value` true shows the toolbar in
@@ -1663,6 +1683,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.dialog"
             | "ui.closeDialog"
             | "ui.collapseRibbon"
+            | "ui.ribbonButtons"
             | "ui.quickAccessToolbar"
             | "ui.keytips"
             | "ui.dark"
