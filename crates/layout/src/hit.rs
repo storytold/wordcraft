@@ -740,7 +740,6 @@ impl DocLayout {
         self.caret_on(pos, 0)
     }
 
-    /// Caret geometry on the hinted occurrence of a repeating or continued story.
     pub fn caret_on(&self, pos: &Pos, page_hint: usize) -> Option<Caret> {
         for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
             let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { continue };
@@ -871,13 +870,18 @@ impl DocLayout {
 
     /// Find a destination cell of a split row when its text lies on a different page from
     /// the row's nearest line. Stay inside the same table and stop when that row ends.
-    fn split_row_column(&self, from: &Path, target: &Path, story: StoryRef, lines: &[LineHit<'_>], mut page: usize, dir: i32) -> Option<LineHit<'_>> {
-        let (table, _, column) = from.cell()?;
-        let (target_table, _, target_column) = target.cell()?;
-        if table != target_table || column == target_column {
+    fn split_row_column(&self, from: &Pos, target: &LineHit<'_>, gx: f32, lines: &[LineHit<'_>], mut page: usize, dir: i32) -> Option<LineHit<'_>> {
+        let (table, _, _) = from.path.cell()?;
+        let (target_table, target_row, target_column) = target.path.cell()?;
+        if table != target_table {
             return None;
         }
-        let row = &target.0[..target.0.len() - 2];
+        // Spans change cell indices between rows. Follow the goal x in the destination row.
+        let (hit_table, hit_row, column) = story_cell_at(self.pages.get(page)?, from.story, gx, (target.top + target.bottom) * 0.5)?;
+        if *hit_table != table || hit_row != target_row || column == target_column {
+            return None;
+        }
+        let row = &target.path.0[..target.path.0.len() - 2];
         let column_at = |path: &Path| path.0.strip_prefix(row).and_then(|tail| tail.first()).map(|col| *col as usize);
         if lines.iter().any(|line| column_at(line.path) == Some(column)) {
             return None;
@@ -885,7 +889,7 @@ impl DocLayout {
         let step = if dir < 0 { -1 } else { 1 };
         loop {
             page = page.checked_add_signed(step)?;
-            let lines = self.navigation_lines(page, story);
+            let lines = self.navigation_lines(page, from.story);
             if !lines.iter().any(|line| column_at(line.path).is_some()) {
                 return None;
             }
@@ -905,7 +909,7 @@ impl DocLayout {
         let across: Vec<&LineHit> = cands.iter().copied().filter(|l| gx >= l.left - 2.0 && gx <= l.right + 2.0).collect();
         let target = match nearest(&across, dir) {
             // The nearest line across gx, unless a table row whose text gx misses
-            // comes first in document order.
+            // comes first in document order (gx is left of the table or between cells).
             Some(t) => {
                 let skipped: Vec<&LineHit> = cands
                     .iter()
@@ -917,7 +921,7 @@ impl DocLayout {
             None => in_row(&cands, gx, dir),
         };
         let land = |page, lines: &[LineHit<'_>], line: &LineHit<'_>| {
-            let on_split_row = self.split_row_column(&pos.path, line.path, pos.story, lines, page, dir);
+            let on_split_row = self.split_row_column(pos, line, gx, lines, page, dir);
             let line = on_split_row.as_ref().unwrap_or(line);
             let off = line.para.off_at_x(line.li, gx - line.x);
             (Pos { story: line.story, path: line.path.clone(), off }, gx)
@@ -1244,7 +1248,6 @@ impl DocLayout {
     }
 }
 
-/// Distance from a page point to a line, preferring a nearby line whose horizontal span contains it.
 fn score(l: &LineHit, x: f32, y: f32) -> f32 {
     let dy = if y < l.top {
         l.top - y

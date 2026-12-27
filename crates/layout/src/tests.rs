@@ -138,6 +138,27 @@ fn vertical_table_page_break_leaves_split_row_from_short_cell() {
     assert_eq!(layout.caret_on(&back, first_page).unwrap().page, first_page);
 }
 
+/// A span to the left changes cell indices without changing the visual column.
+#[test]
+fn vertical_table_page_break_above_spanned_row() {
+    let mut doc = navigation_table_doc(1);
+    let table = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    table.rows.truncate(3);
+    let text = "This cell continues onto the next page. ".repeat(35);
+    table.rows[1].cells[2].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&text, Default::default()))];
+    table.rows[2].cells.remove(1);
+    table.rows[2].cells[0].props.span = 2;
+    let layout = lay(&doc);
+    let from = Pos::new(StoryRef::Body, Path(vec![1, 2, 1, 0]), 0);
+    let page = layout.caret(&from).unwrap().page;
+    let short = Pos::new(StoryRef::Body, Path(vec![1, 1, 1, 0]), 0);
+    assert!(layout.caret(&short).unwrap().page < page);
+    let (up, gx) = layout.vertical(&from, None, -1, page).unwrap();
+    assert_eq!(up.path, Path(vec![1, 1, 2, 0]));
+    let (back, _) = layout.vertical(&up, Some(gx), 1, layout.caret(&up).unwrap().page).unwrap();
+    assert_eq!(back, from);
+}
+
 /// Continuing lines of one tall cell are not mistaken for copies of its heading.
 #[test]
 fn vertical_table_page_break_keeps_split_cell_lines() {
@@ -169,7 +190,6 @@ fn vertical_table_page_break_keeps_split_cell_lines() {
     assert!(crossings > 0, "exercise an actual continuation across a page boundary");
 }
 
-/// Lay out a synthetic document with a fresh cache and default layout options.
 fn lay(doc: &Document) -> DocLayout {
     let mut c = LayoutCache::new();
     layout(doc, &mut c, &LayoutOptions::default())

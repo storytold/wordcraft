@@ -182,9 +182,9 @@ File > Print offers 2, 4, 6, 9 or 16 logical pages per physical sheet side and l
 
 Table rows and cells inside `mc:AlternateContent` use the same selected-branch policy as paragraphs and runs (#5219), rather than disappearing on open and save. Original synthetic fixtures cover Choice/Fallback selection, namespace aliases, mixed requirements, row/cell order and nested content controls through two DOCX saves. This fixes a focused preservation case; native Word and broader real-world corpus qualification remain open.
 
-Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
+Up/Down in multi-page tables (#3591) skips repeated headings and follows the visual column across split rows, including when cells to the left span several columns. Shift+Down extends the selection without editing the document.
 
-Up/Down in multi-page tables (#3591) skips repeated headings and keeps the column when only the neighbouring cells continue across the page break. Shift+Down extends the selection without editing the document.
+Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
 ## Revision history
 
@@ -210,6 +210,7 @@ Up/Down in multi-page tables (#3591) skips repeated headings and keeps the colum
 | 2026-10-30 | trivial | #29: Left and Right step into an equation next to the caret and leave it on the far side (#4138); right-to-left paragraphs stay open in typing-parity's known gaps; readiness estimates unchanged |
 | 2026-11-21 | trivial | Pagination gap #4: strict column balancing measures kept paragraphs again after moving them to account for wrap areas in the new column (#6821). Readiness estimates unchanged |
 | 2026-11-19 | trivial | Pagination gap #4: strict widow/orphan control releases the wrap area of a float whose anchor moves to another column during balancing (#6821). Readiness estimates unchanged |
+| 2026-12-27 | trivial | Table page navigation (#3591): skip repeated headings and stay in the same visual column across split rows. Readiness unchanged. |
 | 2026-11-19 | trivial | #4 narrowed: a narrow Square, Tight or Through logo leaves legacy header lines in place at mode 14. The same lines flow beside the logo at mode 15. Measured in Word for Windows with a synthetic document (#6805). |
 | 2026-11-18 | trivial | DOCX validation reports undeclared binary tombstones in coverage notes when relationship discovery establishes that no relationship targets the part. |
 | 2026-11-18 | trivial | DOCX validation excludes the content-type manifest from main-part cardinality and reports untargeted ordinary document parts in coverage when one ordinary main is established. |
@@ -278,7 +279,6 @@ Up/Down in multi-page tables (#3591) skips repeated headings and keeps the colum
 | 2026-11-03 | trivial | #4: a hyphen before a slash and a letter is a line break opportunity, a hyphen before a slash and a digit stays whole (#3408) |
 | 2026-11-03 | trivial | #8: language-packs-2 published and pinned, 75 packs; Danish, German, Dutch, Swedish, Norwegian, Hungarian, Estonian, Croatian, Persian and Esperanto available as Language packs |
 | 2026-11-03 | trivial | #19 narrowed: an ODT saved without edits keeps what WordCraft doesn't model (unedited paragraphs, tables, named sections, indexes, forms, style definitions, page layouts, document properties written back as read). Over the 133-file corpus 95 files round-trip pixel-identical, and the element kinds a save loses fall from 77 to 19 |
-| 2026-11-02 | trivial | Table page navigation (#3591): skip repeated headings and stay in the same column across split rows. Readiness unchanged. |
 | 2026-11-02 | trivial | Picture hyperlinks show on hover, follow on Ctrl/⌘+click and round-trip as Word stores them (#5267); no ranked gap changed; readiness estimates unchanged |
 | 2026-11-02 | trivial | #26 narrowed: MHT opens and `w:altChunk` content is brought in on open; saving MHT remains |
 | 2026-11-02 | trivial | In Print Layout the horizontal ruler shades the spaces between the caret section's text columns, and their edges drag the spacing (#5197); no ranked gap changed; readiness estimates unchanged |
