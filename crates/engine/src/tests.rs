@@ -18495,6 +18495,7 @@ fn down_from_bottom_of_table_page_moves_to_next_page_heading_copy() {
     // Up from the repeated Heading on page 2 -> Row 2 on page 1.
     run(&mut s, "caret.up", json!({}));
     assert_eq!(s.sel.focus.path, Path(vec![0, 2, 0, 0]));
+    assert_eq!(s.page_hint, 1);
     assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 1);
 }
 
