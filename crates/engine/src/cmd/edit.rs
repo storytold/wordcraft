@@ -881,10 +881,7 @@ fn control_sequence_blocked(s: &Session, story: StoryRef, a: &Pos, b: &Pos, obje
     let mut tails: Vec<(Pos, usize)> = Vec::new();
     for &i in &involved {
         let r = &ranges[i];
-        if r.end >= *b
-            && seq.iter().any(|&(j, is_start)| j == i && is_start)
-            && !seq.iter().any(|&(j, is_start)| j == i && !is_start)
-        {
+        if r.end >= *b && seq.iter().any(|&(j, is_start)| j == i && is_start) && !seq.iter().any(|&(j, is_start)| j == i && !is_start) {
             tails.push((r.end.clone(), i));
         }
     }
@@ -1262,7 +1259,39 @@ fn replacement_fragment(s: &Session, f: &Found, props: &wordcraft_doc::CharProps
         fragment.blocks.push(Block::Para(p));
     }
     wordcraft_doc::control::balance_blocks(&mut fragment.blocks);
+    balance_perm_markers(&mut fragment);
     Ok(fragment)
+}
+
+/// Range-permission (Restrict Editing exception) markers in a replacement fragment are
+/// balanced across the fragment, the way Document pairs them: a PermEnd closes the latest
+/// open PermStart of its id, an end with nothing open is dropped, and a start left open is
+/// dropped — a pair is emitted whole and in order, or not at all. Left alone, an unmatched
+/// start runs to the end of the story and widens the exception it was captured from, and a
+/// reordered end before its start does the same.
+fn balance_perm_markers(fragment: &mut Fragment) {
+    use wordcraft_doc::{Block, InlineObject};
+    let mut open: std::collections::HashMap<u32, Vec<(usize, usize)>> = std::collections::HashMap::new();
+    let mut drop: Vec<(usize, usize)> = Vec::new();
+    for (bi, block) in fragment.blocks.iter().enumerate() {
+        let Block::Para(p) = block else { continue };
+        for (off, obj) in p.objects_with_offsets() {
+            match obj {
+                InlineObject::PermStart { id, .. } => open.entry(*id).or_default().push((bi, off)),
+                InlineObject::PermEnd { id } if open.get_mut(id).and_then(Vec::pop).is_none() => drop.push((bi, off)),
+                InlineObject::PermEnd { .. } => {}
+                _ => {}
+            }
+        }
+    }
+    drop.extend(open.into_values().flatten());
+    // Delete from the end of the fragment backwards so earlier offsets stay valid.
+    drop.sort_unstable_by(|x, y| y.cmp(x));
+    for (bi, off) in drop {
+        if let Some(Block::Para(p)) = fragment.blocks.get_mut(bi) {
+            let _ = p.delete(off, off + OBJ.len_utf8());
+        }
+    }
 }
 
 fn paste_replacement(s: &mut Session, f: &Found) -> Result<(), CmdError> {

@@ -381,7 +381,9 @@ fn reused_exception_start_is_not_copied_or_left_unmatched() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text":"abcd"}));
     s.doc.insert_object(&Pos::body(0, 3), InlineObject::PermEnd { id: 1 }, &Default::default()).unwrap();
-    s.doc.insert_object(&Pos::body(0, 0), InlineObject::PermStart { id: 1, group: String::new(), editor: "a@x".into() }, &Default::default()).unwrap();
+    s.doc
+        .insert_object(&Pos::body(0, 0), InlineObject::PermStart { id: 1, group: String::new(), editor: "a@x".into() }, &Default::default())
+        .unwrap();
     run(&mut s, "edit.replaceAll", json!({"text":"(\u{fffc}ab)","with":"$1 $1","regex":true}));
     let p = s.doc.body[0].as_para().unwrap();
     assert_eq!(p.text, "ab abc\u{fffc}d");
@@ -399,17 +401,18 @@ fn inverted_permission_pair_is_dropped_whole() {
     run(&mut s, "text.insert", json!({"text":"aabbcc"}));
     s.doc.insert_object(&Pos::body(0, 5), InlineObject::PermEnd { id: 1 }, &Default::default()).unwrap();
     s.doc.insert_object(&Pos::body(0, 4), InlineObject::PermEnd { id: 2 }, &Default::default()).unwrap();
-    s.doc.insert_object(&Pos::body(0, 2), InlineObject::PermStart { id: 2, group: String::new(), editor: "other@x".into() }, &Default::default()).unwrap();
-    s.doc.insert_object(&Pos::body(0, 0), InlineObject::PermStart { id: 1, group: String::new(), editor: "me@x".into() }, &Default::default()).unwrap();
+    s.doc
+        .insert_object(&Pos::body(0, 2), InlineObject::PermStart { id: 2, group: String::new(), editor: "other@x".into() }, &Default::default())
+        .unwrap();
+    s.doc
+        .insert_object(&Pos::body(0, 0), InlineObject::PermStart { id: 1, group: String::new(), editor: "me@x".into() }, &Default::default())
+        .unwrap();
     run(&mut s, "edit.replaceAll", json!({"text":"(\u{fffc}bb)(\u{fffc})","with":r"\2\1","regex":true}));
     let p = s.doc.body[0].as_para().unwrap();
-    assert_eq!(p.text, "\u{fffc}aabbcc\u{fffc}");
+    assert_eq!(p.text, "\u{fffc}aabbc\u{fffc}c");
     assert_eq!(
         p.objects,
-        vec![
-            InlineObject::PermStart { id: 1, group: String::new(), editor: "me@x".into() },
-            InlineObject::PermEnd { id: 1 },
-        ],
+        vec![InlineObject::PermStart { id: 1, group: String::new(), editor: "me@x".into() }, InlineObject::PermEnd { id: 1 },],
         "the inverted pair is dropped whole; the outer pair is untouched"
     );
     let ranges = s.doc.perm_ranges();
@@ -435,4 +438,3 @@ fn replace_all_refuses_the_batch_when_a_match_partly_touches_a_content_locked_co
     assert!(s.run("edit.replaceAll", &params).is_err(), "the batch is refused");
     assert_eq!(s.doc.body, before, "no match in the batch was applied");
 }
-
