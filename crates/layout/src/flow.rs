@@ -8,7 +8,7 @@ use super::floats::{
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
-use super::table_flow::kept_table_need;
+use super::table_flow::{KeptAbove, KeptTable, kept_table_need};
 use super::{
     Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, Rect, StoryRef, TextDirection,
     ViewMode, outline, para,
@@ -493,26 +493,33 @@ impl<'a> Flow<'a> {
         // The page body's height, which decides whether a floating table leaves the text flow.
         let room = (!pb.web).then(|| pb.uncapped_bottom() - pb.top);
         let new_page = pb.next_starts_page;
-        // The room the paragraph and what it keeps with need where the page body is `room` high.
-        let need_in = |ctx: &mut Ctx, room: Option<f32>| {
-            height
-                + if rp.keep_next && !closes_page {
-                    let ahead = Ahead { width: self.laid_width, room, new_page };
-                    next_first_line(ctx, self.block, rp.space_after, ahead, 0, &mut ctx.counters.clone())
-                } else {
-                    0.0
-                }
-        };
-        let need = need_in(ctx, room);
         let next_room = pb.next_room(self.body_top);
+        let next_top = if pb.col + 1 < pb.cols.len() { pb.top } else { self.body_top };
+        let sect = pb.sect;
+        // The room the paragraph and what it keeps with need where the page body is `room` high,
+        // and whether a floating table it keeps with would stay with it if they moved on.
+        let need_in = |ctx: &mut Ctx, room: Option<f32>| {
+            let (ahead_need, follows) = if rp.keep_next && !closes_page {
+                let above = KeptAbove { sect, top: next_top, room: next_room, height, space_after: rp.space_after };
+                let ahead = Ahead { width: self.laid_width, room, new_page };
+                next_first_line(ctx, self.block, above, ahead, 0, &mut ctx.counters.clone())
+            } else {
+                (0.0, true)
+            };
+            (height + ahead_need, follows)
+        };
+        let (need, follows) = need_in(ctx, room);
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
         if pb.y + need > pb.bottom + 0.01 && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb)) && {
             // Where it goes over to, a floating table leaves the text flow or not by that
             // page's body, which may be taller than this one's (footnotes here, another header).
-            let there = if room.is_some_and(|here| (here - next_room).abs() > 0.01) { need_in(ctx, Some(next_room)) } else { need };
-            there <= next_room
+            let (there, follows) =
+                if room.is_some_and(|here| (here - next_room).abs() > 0.01) { need_in(ctx, Some(next_room)) } else { (need, follows) };
+            // A floating table that would not stay with them there is no reason to move on; they
+            // still move when they don't fit here without it.
+            there <= next_room && (follows || pb.y + there - (height - own) > pb.bottom + 0.01)
         } {
             pb.advance(self.block, self.body_top);
             unjoin(ctx, self.p);
@@ -1254,11 +1261,12 @@ struct Ahead {
 /// of it under keep lines together — or all of it and what it keeps with in turn when it is
 /// kept with the next too (a chain moves together in Word). Word carries a kept heading over
 /// when the paragraph after it cannot start on the page (#966). `new_page`: the next section starts
-/// on a new page, so the chain ends at the paragraph closing this one. A table starts below
-/// `space_after`, the space after of paragraph `block`, unless it is placed at its own position,
-/// taking no room in the text flow (#8394); `room`: the page body's height, as for
-/// [`kept_table_need`].
-fn next_first_line(ctx: &mut Ctx, block: usize, space_after: f32, ahead: Ahead, depth: usize, counters: &mut Counters) -> f32 {
+/// on a new page, so the chain ends at the paragraph closing this one. A table starts below the
+/// space after of paragraph `block`, unless it is placed at its own position, taking no room in the
+/// text flow (#8394); `room`: the page body's height, as for [`kept_table_need`]. `above`: the
+/// kept paragraphs up to `block` where they would move to. The second value is `false` when the
+/// chain ends at a floating table that would not stay with them there; it then needs no room.
+fn next_first_line(ctx: &mut Ctx, block: usize, above: KeptAbove, ahead: Ahead, depth: usize, counters: &mut Counters) -> (f32, bool) {
     let Ahead { width, room, new_page } = ahead;
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
         Some(Block::Para(p)) => {
@@ -1300,13 +1308,14 @@ fn next_first_line(ctx: &mut Ctx, block: usize, space_after: f32, ahead: Ahead, 
             // with nothing on this page (Word ignores its Keep with next).
             if pl.rp.keep_next && depth < 8 && !(new_page && p.section.is_some()) {
                 let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
-                pl.rp.space_before
-                    + top
-                    + pl.height
-                    + bottom
-                    // Below a table it counts in `next_first_line`.
-                    + if matches!(ctx.doc.body.get(block + 2).map(|b| &**b), Some(Block::Table(_))) { 0.0 } else { pl.rp.space_after }
-                    + next_first_line(ctx, block + 1, pl.rp.space_after, ahead, depth + 1, counters)
+                let (before, after) = (pl.rp.space_before, pl.rp.space_after);
+                // Where this one ends below `above`, for a floating table further on.
+                let gap = if ctx.doc.settings.sum_paragraph_spacing { above.space_after + before } else { above.space_after.max(before) };
+                let below = KeptAbove { height: above.height + gap + top + pl.height + bottom, space_after: after, ..above };
+                // Below a table the space after counts in `next_first_line`.
+                let counted = if matches!(ctx.doc.body.get(block + 2).map(|b| &**b), Some(Block::Table(_))) { 0.0 } else { after };
+                let (rest, follows) = next_first_line(ctx, block + 1, below, ahead, depth + 1, counters);
+                (before + top + pl.height + bottom + counted + rest, follows)
             } else {
                 // The room this one needs to start on the page with the kept paragraph before
                 // it (#966).
@@ -1314,20 +1323,22 @@ fn next_first_line(ctx: &mut Ctx, block: usize, space_after: f32, ahead: Ahead, 
                     (Some(first), Some(last)) => last.top + last.height - first.top,
                     _ => 0.0,
                 };
-                pl.rp.space_before
-                    + top
-                    + if pl.rp.keep_lines {
-                        pl.height
-                    } else if pl.rp.widow_control && pl.lines.len() >= 2 {
-                        // Neither split of three lines is allowed (`settled_end`).
-                        to(if pl.lines.len() == 3 { 2 } else { 1 })
-                    } else {
-                        to(0)
-                    }
+                let start = if pl.rp.keep_lines {
+                    pl.height
+                } else if pl.rp.widow_control && pl.lines.len() >= 2 {
+                    // Neither split of three lines is allowed (`settled_end`).
+                    to(if pl.lines.len() == 3 { 2 } else { 1 })
+                } else {
+                    to(0)
+                };
+                (pl.rp.space_before + top + start, true)
             }
         }
-        Some(Block::Table(t)) => kept_table_need(ctx, t, block + 1, width, room).map_or(24.0, |need| space_after + need),
-        None => 0.0,
+        Some(Block::Table(t)) => match kept_table_need(ctx, t, block + 1, width, room, &above) {
+            KeptTable::InFlow(need) => (above.space_after + need, true),
+            KeptTable::Floating { follows } => (if follows { 24.0 } else { 0.0 }, follows),
+        },
+        None => (0.0, true),
     }
 }
 

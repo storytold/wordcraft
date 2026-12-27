@@ -6,7 +6,7 @@ use super::headers::{begins_section, header_items_cap, header_table_areas, place
 use super::notes::table_notes;
 use super::page::{PageBuilder, PageFrame, page_frame};
 use super::placed::Placed;
-use super::{Anchor, Arc, HeightRule, Path, Rect, StoryRef, TableFloat, ViewMode, WrapText, table};
+use super::{Anchor, Arc, HeightRule, Path, Rect, SectionProps, StoryRef, TableFloat, ViewMode, WrapText, table};
 
 /// Footer page tables wrap only the intersecting body lines, which resume below them.
 pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapArea> {
@@ -70,15 +70,57 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
     areas
 }
 
-/// What a paragraph kept with table `t` needs of it on the page: `None` when [`place_table`] places
-/// it at its own position, taking no room in the text flow — a floating table that fits in `room`,
-/// the page body's height (`None` in Web layout, where every table is in the flow) — otherwise
-/// [`start_need`]. Lays the table out once.
-pub(crate) fn kept_table_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32, room: Option<f32>) -> Option<f32> {
+/// What a paragraph kept with a table needs of it (see [`kept_table_need`]).
+pub(crate) enum KeptTable {
+    /// In the text flow: the room it needs to start on a page (see [`start_need`]).
+    InFlow(f32),
+    /// Placed at its own position by [`place_table`], taking no room in the text flow. `follows`:
+    /// it stays on the page or column the paragraphs kept with it would move to.
+    Floating { follows: bool },
+}
+
+/// Where the paragraphs kept with a table would be if they moved on to the next column or page.
+pub(crate) struct KeptAbove<'a> {
+    pub(crate) sect: &'a SectionProps,
+    /// The top of the body there.
+    pub(crate) top: f32,
+    /// The body's height there.
+    pub(crate) room: f32,
+    /// From `top` down to the end of the last kept paragraph.
+    pub(crate) height: f32,
+    /// That paragraph's space after, which the table comes below.
+    pub(crate) space_after: f32,
+}
+
+/// What a paragraph kept with table `t` needs of it on the page. A floating table that fits in
+/// `room`, the page body's height (`None` in Web layout, where every table is in the flow), is
+/// placed at its own position. `above`: the kept paragraphs where they would move to. Lays the
+/// table out once.
+pub(crate) fn kept_table_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32, room: Option<f32>, above: &KeptAbove) -> KeptTable {
     let tl = look_ahead(ctx, t, block, width);
     match (room, t.props.float) {
-        (Some(room), Some(_)) if fits_floating(&tl, room) => None,
-        _ => Some(start_need(ctx, t, &tl)),
+        (Some(room), Some(f)) if fits_floating(&tl, room) => KeptTable::Floating { follows: follows_kept(&tl, &f, above) },
+        _ => KeptTable::InFlow(start_need(ctx, t, &tl)),
+    }
+}
+
+/// Whether floating table `tl` stays where the paragraphs `above` it move to, rather than going
+/// on again by itself, as [`place_floating_table`] decides: one placed relative to the paragraph
+/// when it ends on the page below them, one placed on the page or margin when it also does not
+/// cover their text. A table too tall for the body there runs in the text flow and follows them.
+fn follows_kept(tl: &table::TableLayout, f: &TableFloat, above: &KeptAbove) -> bool {
+    if !fits_floating(tl, above.room) {
+        return true;
+    }
+    let h = floating_height(tl);
+    let anchor = above.top + above.height + above.space_after;
+    let y = align_in(float_table_v_area(above.sect, f, anchor), f.y, h, f.v_align);
+    let bottom = above.top + above.room + 0.01;
+    if f.v_rel == Anchor::Paragraph {
+        y + h <= bottom
+    } else {
+        let covers_text = y < above.top + above.height && y + h > above.top;
+        !covers_text || anchor + h <= bottom
     }
 }
 
@@ -122,6 +164,21 @@ fn start_need(ctx: &Ctx, t: &wordcraft_doc::Table, tl: &table::TableLayout) -> f
 /// page body's height. A taller one runs across pages in the text flow ([`place_table`]).
 fn fits_floating(tl: &table::TableLayout, room: f32) -> bool {
     tl.rows.iter().map(|r| r.height).sum::<f32>() <= room + 0.01
+}
+
+/// A floating table's height where [`place_floating_table`] places it.
+fn floating_height(tl: &table::TableLayout) -> f32 {
+    tl.rows.iter().map(|r| r.height).sum::<f32>().clamp(0.0, 100_000.0)
+}
+
+/// The area a floating table's `y` is measured in, on a page of `s`: its top and height. `text` is
+/// where the text the table is anchored to stands.
+fn float_table_v_area(s: &SectionProps, f: &TableFloat, text: f32) -> (f32, f32) {
+    match f.v_rel {
+        Anchor::Page => (0.0, s.page_h),
+        Anchor::Margin => (s.margin_top, s.text_height()),
+        _ => (text, 0.0),
+    }
 }
 
 fn row_keeps_next(row: &table::RowLayout) -> bool {
@@ -408,18 +465,14 @@ const MAX_TABLE_SPACE: f32 = 1584.0;
 /// Place floating table `tl` (`w:tblpPr`): at its own position, which takes no room in the text
 /// flow; the text after it wraps around it.
 fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLayout, f: &TableFloat, legacy: f32, block: usize, body_top: f32) {
-    let h: f32 = tl.rows.iter().map(|r| r.height).sum::<f32>().clamp(0.0, 100_000.0);
+    let h = floating_height(tl);
     let w = tl.width.clamp(1.0, 100_000.0);
     let [dl, dt, dr, db] = f.dist_from_text();
     for attempt in 0..2 {
         let s = pb.sect;
         let h_area = float_table_h_area(pb, f, ctx.mirror);
         // The text a table anchored to it stands in: where the next paragraph starts.
-        let v_area = match f.v_rel {
-            Anchor::Page => (0.0, s.page_h),
-            Anchor::Margin => (s.margin_top, s.text_height()),
-            _ => (pb.y, 0.0),
-        };
+        let v_area = float_table_v_area(s, f, pb.y);
         let x = float_table_x(pb, w, f, legacy, ctx.mirror);
         let mut obstacles = if f.overlap { Vec::new() } else { header_table_areas(ctx, pb) };
         obstacles.extend_from_slice(&pb.float_tables);

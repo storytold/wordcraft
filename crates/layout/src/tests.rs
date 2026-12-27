@@ -19092,8 +19092,9 @@ fn a_caption_kept_with_a_floating_table_too_tall_for_a_page_counts_its_space_aft
 }
 
 /// A floating table too tall for this page's body but not for the next page's (a taller header on
-/// the first page) goes over to the next page, so the caption kept with it needs only the room to
-/// start there, the flat 24 pt, to go over with it rather than stay alone at the foot of this one.
+/// the first page) goes over to the next page, and fits there below the caption kept with it, so
+/// the caption needs only the room to start there, the flat 24 pt, to go over with it rather than
+/// stay alone at the foot of this one.
 #[test]
 fn a_caption_kept_with_a_floating_table_that_fits_the_next_page_goes_over_with_it() {
     use wordcraft_doc::para::Anchor;
@@ -19107,17 +19108,61 @@ fn a_caption_kept_with_a_floating_table_that_fits_the_next_page_goes_over_with_i
         let body = d.last_section.page_h - d.last_section.margin_top - d.last_section.margin_bottom;
         let foot = d.last_section.page_h - d.last_section.margin_bottom;
         d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill, 0), &|p| p.keep_next = Some(true)).unwrap();
-        // One row almost as tall as the next page's body, and the caption is taller than the rest.
+        // One row too tall for the first page's body that leaves room for the caption on the next.
         let mut t = Table::new(1, 1, 200.0);
-        t.rows[0].props.height = Some(body - 4.0);
+        t.rows[0].props.height = Some(body - 60.0);
         t.rows[0].props.height_rule = HeightRule::Exact;
         t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() });
         d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
-        let caret = lay(&d).caret(&Pos::body(fill, 0)).unwrap();
+        let l = lay(&d);
+        let caret = l.caret(&Pos::body(fill, 0)).unwrap();
         assert!(
             caret.page > 0 || caret.top + caret.height + 24.0 <= foot + 0.01,
             "{fill} fillers: the caption is alone at the foot of page 1: {caret:?}"
         );
+        // With filler above the caption on the second page too, there is no room left for both.
+        if fill > 0 && l.caret(&Pos::body(fill - 1, 0)).unwrap().page == 0 {
+            let table = l.pages.iter().position(|p| p.items.iter().any(|it| matches!(it, Placed::Cell { .. })));
+            assert_eq!(table, Some(caret.page), "{fill} fillers: the caption and its table are apart");
+        }
+    }
+}
+
+/// A floating table that fills the body does not fit below a paragraph kept with it on any page,
+/// so Keep with next leaves the paragraph where it is rather than move it on alone, whether the
+/// table would run in this page's text flow (a taller header on the first page) or not, and
+/// whether it is placed relative to the paragraph or the margin.
+#[test]
+fn keep_with_next_leaves_a_caption_whose_floating_table_would_not_follow() {
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::{HeightRule, TableFloat};
+    let caption_page = |fill: usize, tall_header: bool, v_rel: Anchor, keep: bool| {
+        let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
+        if tall_header {
+            let tall: Vec<_> = (0..12).map(|_| wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())).collect();
+            let id = d.add_part(wordcraft_doc::PartKind::Header, tall);
+            d.last_section.headers.first = Some(id);
+            d.last_section.title_page = true;
+        }
+        let body = d.last_section.page_h - d.last_section.margin_top - d.last_section.margin_bottom;
+        d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill, 0), &|p| p.keep_next = Some(keep)).unwrap();
+        let mut t = Table::new(1, 1, 200.0);
+        t.rows[0].props.height = Some(body - 4.0);
+        t.rows[0].props.height_rule = HeightRule::Exact;
+        t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel, ..Default::default() });
+        d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
+        lay(&d).caret(&Pos::body(fill, 0)).unwrap().page
+    };
+    for fill in 1..40 {
+        for tall_header in [false, true] {
+            for v_rel in [Anchor::Paragraph, Anchor::Margin] {
+                assert_eq!(
+                    caption_page(fill, tall_header, v_rel, true),
+                    caption_page(fill, tall_header, v_rel, false),
+                    "{fill} fillers, tall header {tall_header}, {v_rel:?}: Keep with next moved the caption away from the table"
+                );
+            }
+        }
     }
 }
 
