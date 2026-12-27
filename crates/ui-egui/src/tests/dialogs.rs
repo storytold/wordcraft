@@ -816,6 +816,77 @@ fn ctrl_f_with_a_word_selected_keeps_that_word_selected() {
 }
 
 #[test]
+fn nav_origin_is_not_reused_in_another_document() {
+    // One window shows both documents in turn (the web shape): an origin captured in the
+    // first must not steer a search in the second, even when the second's selection and
+    // revision happen to match what the first document's search left behind.
+    let text_a = "word one. aaaa bbbb. word two.";
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text_a)), Services::default());
+    app.windows.single();
+    app.session.view.nav_pane = true;
+    let gap = text_a.find("bbbb").unwrap();
+    app.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, gap));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    h.run_steps(2);
+    let doc_a = h.state().session.document_id();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.event(egui::Event::Text("word".into()));
+    h.run_steps(2);
+    let two = text_a.find("word two").unwrap();
+    assert_eq!(h.state().session.sel.ordered().0.off, two, "the search from the gap caret lands on word two");
+
+    // The second document has the same layout, plus a "word" where the first had "bbbb":
+    // the first document's origin (the gap) would land on it; a fresh origin is the
+    // selection, which is put exactly where the first search landed.
+    let text_b = "word one. aaaa word. word two.";
+    h.state_mut().session.add_document(wordcraft_doc::Document::from_text(text_b));
+    h.state_mut().session.view.nav_pane = true;
+    h.run_steps(2);
+    assert_ne!(h.state().session.document_id(), doc_a);
+    let start = wordcraft_doc::Pos::body(0, two);
+    let end = wordcraft_doc::Pos::body(0, two + 4);
+    h.state_mut().run("select.range", json!({"anchor": start, "focus": end})).unwrap();
+    h.run_steps(2);
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(2);
+    let s = &h.state().session;
+    assert_eq!(s.selected_text(), "wor");
+    assert_eq!(s.sel.ordered().0.off, two, "the edit searches from this document's selection, not the other document's origin");
+}
+
+#[test]
+fn find_in_navigation_pane_searches_from_the_selection_and_keeps_the_origin() {
+    let text = "Kilns fire clay. Kilns cool. Kilns warm.";
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), Services::default());
+    let second = text.match_indices("Kilns").nth(1).unwrap().0;
+    app.session.sel =
+        wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(0, second), focus: wordcraft_doc::Pos::body(0, second + "Kilns".len()) };
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    crate::dialogs::find_in_navigation_pane(h.state_mut(), &ctx, "Kilns");
+    h.run_steps(2);
+    let s = &h.state().session;
+    assert_eq!(s.find.results.len(), 3);
+    // From the selection's start, not its end: the selected word itself is the match, as
+    // with Ctrl+F — a search from the end would step to the third Kilns.
+    assert_eq!(s.sel.ordered(), s.find.results[1]);
+    assert_eq!(s.sel.ordered().0.off, second);
+
+    // The origin it kept serves the pane's next edit, as the pane's own searches do.
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(2);
+    let s = &h.state().session;
+    assert_eq!(s.selected_text(), "Kiln");
+    assert_eq!(s.sel.ordered().0.off, second);
+}
+
+#[test]
 fn find_next_after_nav_pane_search_keeps_nav_pane_highlights() {
     for command in ["edit.findNext", "edit.findPrevious"] {
         let mut app =

@@ -68,28 +68,60 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         app.nav_query = q.clone();
         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
         if !q.is_empty() {
-            // An edit starts a fresh search from where the search session began, not from the selected hit
-            // (resuming after it would step on every letter) and not from the document's start. The session
-            // began at the caret when the user first typed; later edits reuse that origin as long as the
-            // selection is still the match this search put there and the document is unchanged. If the user
-            // moved the selection (Enter, next, previous, a click) or edited the text, the session starts
-            // over from the selection as it is now, so the search follows them instead of jumping back.
-            let oid = app.window_id("nav_origin");
-            let kept = ui.data(|d| d.get_temp::<(Pos, wordcraft_engine::Selection, u64)>(oid));
-            let origin = match kept {
-                Some((origin, landed, rev)) if picked.is_none() && landed == app.session.sel && rev == app.session.rev() => origin,
-                _ => app.session.sel.ordered().0,
-            };
-            let before = app.session.sel.clone();
-            let _ = app.session.run("edit.find", &json!({"text": q, "origin": origin}));
-            crate::mini_toolbar::put_away_if_moved(app, &before);
-            ui.data_mut(|d| d.insert_temp(oid, (origin, app.session.sel.clone(), app.session.rev())));
-            app.nav_results_gen = Some(app.session.find.results_gen);
+            find_with_origin(app, ctx, &q, picked.is_none());
         } else {
             app.session.find.clear_results();
             app.nav_results_gen = None;
         }
     }
+}
+
+/// Where a Navigation search session began, kept in the window's memory between frames: the
+/// position the search runs from, the selection it landed on, and the document and revision it
+/// belongs to. One window can show many documents in turn, so the document is part of the kept
+/// state: an origin captured in one document is never reused in another.
+#[derive(Clone)]
+struct NavOrigin {
+    origin: Pos,
+    landed: wordcraft_engine::Selection,
+    rev: u64,
+    document: u64,
+}
+
+/// Runs a Navigation search for `text` and keeps where it began as the window's [`NavOrigin`].
+/// An edit starts a fresh search from where the search session began, not from the selected hit
+/// (resuming after it would step on every letter) and not from the document's start. The session
+/// began at the caret when the user first typed; later edits reuse that origin (`reuse`) as long
+/// as it belongs to this document and story and the selection is still the match this search put
+/// there and the document is unchanged. If the user moved the selection (Enter, next, previous,
+/// a click) or edited the text, or the search moved to another document or story, the session
+/// starts over from the selection as it is now, so the search follows them instead of jumping
+/// back. Every search entry point (the pane's field, Search's "Find in the document") runs
+/// through here, so they all treat the origin the same way.
+pub(crate) fn find_with_origin(app: &mut WordApp, ctx: &egui::Context, text: &str, reuse: bool) {
+    let oid = app.window_id("nav_origin");
+    let kept = ctx.data(|d| d.get_temp::<NavOrigin>(oid));
+    let caret = app.session.sel.ordered().0;
+    let origin = match kept {
+        Some(kept)
+            if reuse
+                && kept.document == app.session.document_id()
+                && kept.origin.story == caret.story
+                && kept.landed == app.session.sel
+                && kept.rev == app.session.rev() =>
+        {
+            kept.origin
+        }
+        _ => caret,
+    };
+    let before = app.session.sel.clone();
+    let _ = app.session.run("edit.find", &json!({"text": text, "origin": origin}));
+    crate::mini_toolbar::put_away_if_moved(app, &before);
+    let landed = app.session.sel.clone();
+    let rev = app.session.rev();
+    let document = app.session.document_id();
+    ctx.data_mut(|d| d.insert_temp(oid, NavOrigin { origin, landed, rev, document }));
+    app.nav_results_gen = Some(app.session.find.results_gen);
 }
 
 fn tabs(app: &mut WordApp, ui: &mut Ui) {
