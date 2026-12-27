@@ -6,6 +6,7 @@
 //! outside the engine are written directly by [`OptionsModel::set`].
 
 use craft::behavior::{EditEvent, MotionMode, keyed};
+use craft::host::target::{Os, Runtime, ShellInfo};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show, ShowCollection, ShowContainer};
@@ -252,14 +253,15 @@ pub(crate) struct OptionsModel<'a> {
     strings: Strings,
     /// Whether the runtime runs animations in full after applying the app's motion policy.
     motion_full: bool,
+    native_windows: bool,
 }
 
 impl<'a> OptionsModel<'a> {
     /// The model over `app`; `native` is the display's native pixels per point and `motion_full`
     /// the runtime's resolved motion.
-    pub(crate) fn new(app: &'a mut WordApp, native: f32, motion_full: bool) -> Self {
+    pub(crate) fn new(app: &'a mut WordApp, native: f32, motion_full: bool, shell: &ShellInfo) -> Self {
         let strings = Strings::build(app, native);
-        OptionsModel { app, strings, motion_full }
+        OptionsModel { app, strings, motion_full, native_windows: shell.os == Os::Windows && shell.runtime == Runtime::Native }
     }
 
     /// Runs a command; a refusal shows in the status bar.
@@ -336,6 +338,7 @@ impl<'a> OptionsModel<'a> {
                 ("advanced.units", Choice("auto".to_string())),
                 ("advanced.region", Choice("auto".to_string())),
                 ("advanced.keytips", Bool(ui.keytips_enabled)),
+                ("advanced.systemTextPointer", Bool(ui.system_text_pointer)),
                 ("advanced.caretAnimation", Bool(ui.caret_animation)),
                 ("advanced.displayServer", Choice(ui.display_server.code().to_string())),
                 ("advanced.templatesFolder", Text(String::new())),
@@ -610,6 +613,12 @@ impl PreferencesModel for OptionsModel<'_> {
             b("advanced.overrideDocumentZoom", tl!("Override zoom saved in documents"), prefs.override_document_zoom)
                 .enabled(prefs.default_zoom.is_some()),
         );
+        if self.native_windows {
+            display_group.push(
+                b("advanced.systemTextPointer", tl!("Use the system text pointer (I-beam)"), app.ui.system_text_pointer)
+                    .help(tl!("Use the pointer size and color from Windows over pages and text fields.")),
+            );
+        }
         display_group.extend([
             RowSpec::new(
                 "advanced.recentCount",
@@ -787,6 +796,7 @@ impl PreferencesModel for OptionsModel<'_> {
             ("advanced.units", Choice(c)) => self.options(json!({"units": c})),
             ("advanced.region", Choice(c)) => self.options(json!({"region": c})),
             ("advanced.keytips", Bool(v)) => self.run("ui.keytips", json!({"value": v})),
+            ("advanced.systemTextPointer", Bool(v)) if self.native_windows => self.run("ui.systemTextPointer", json!({"value": v})),
             ("advanced.caretAnimation", Bool(v)) => self.run("ui.caretAnimation", json!({"value": v})),
             ("advanced.displayServer", Choice(c)) => self.run("ui.displayServer", json!({"value": c})),
             ("advanced.templatesFolder", Text(t)) => {
@@ -1224,7 +1234,8 @@ pub fn page(app: &mut WordApp, ui: &mut Ui) {
     let mut state = std::mem::take(&mut app.options_state);
     state.selected = current;
     {
-        let mut model = OptionsModel::new(app, native, motion_full);
+        let env = craft::ui::runtime::env::Env::of(ui);
+        let mut model = OptionsModel::new(app, native, motion_full, env.view().shell());
         PreferencesPage::new(Bind::bound(&mut state)).show(ui, &mut model);
     }
     if PANES.contains(&state.selected.as_str()) {

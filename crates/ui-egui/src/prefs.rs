@@ -67,6 +67,8 @@ pub struct Prefs {
     /// Animation effects (smooth scrolling, fades): on, off, or follow the system's setting, which
     /// is the default. An unknown saved value reads as the default.
     pub animations: theme::Animations,
+    /// Use the pointer scheme chosen by the user on native Windows (#11898).
+    pub system_text_pointer: bool,
     /// The dark-mode switch `ui.json` held before `theme` (#115): read once to migrate, never written.
     #[serde(rename = "dark", skip_serializing)]
     pub(crate) legacy_dark: Option<bool>,
@@ -219,6 +221,7 @@ impl Default for Prefs {
             interface_size: theme::InterfaceSize::default(),
             legacy_interface_size: None,
             animations: theme::Animations::default(),
+            system_text_pointer: false,
             legacy_dark: None,
             nav_tab: "headings".into(),
             nav_pane: false,
