@@ -1680,13 +1680,13 @@ fn top_border_room(para: &ParaLayout, y: f32, next: Option<&Placed>) -> f32 {
 
 /// Which of the items of cell `c` go on whole with their paragraph: its shading comes just before
 /// its lines and its borders just after them (`push_para`). Only the cell's own paragraphs: what
-/// follows a nested cell's last lines are that cell's borders.
+/// follows a nested cell's last lines, a text box's table's too, are that cell's borders.
 fn moves_with_para(items: &[Placed], splits: &[usize], c: &CellPart) -> Vec<bool> {
-    let Some(Placed::Cell { table, .. }) = items.last() else { return vec![false; items.len()] };
+    let Some(Placed::Cell { story: cell, table, .. }) = items.last() else { return vec![false; items.len()] };
     let moved = |k: usize| {
         let it = items.get(k)?;
         let (para, l0, ..) = text_lines(it)?;
-        let own = matches!(it, Placed::Lines { path, .. } if path.0.len() == table.0.len() + 3);
+        let own = matches!(it, Placed::Lines { story, path, .. } if story == cell && path.0.len() == table.0.len() + 3);
         (own && splits.get(k) == Some(&l0)).then_some(para)
     };
     let mut borders = false;
