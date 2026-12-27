@@ -1791,6 +1791,89 @@ fn s0_a10_d1_case_variant_rels_twins_and_sidecar() {
     }
 }
 
+/// §8.1 sidecar note regression (`360bdc63e`): a valid `word/_rels/document.xml.rels` followed
+/// by an unreadable `word/_rels/DOCUMENT.XML.RELS` emits the exact `"declarations could not be
+/// read"` note (`package.rs:1874-1879`) and MUST NOT emit an extra `"declarations were not fully
+/// examined"` note (`package.rs:1895-1899`), while marking `relationships_incomplete == true`.
+/// Contrast: a decodable-but-malformed XML sidecar twin takes the distinct `"declarations were
+/// not fully examined"` path with no `"declarations could not be read"` note.
+#[test]
+fn s0_sidecar_note_unreadable_case_twin_regression() {
+    let expected_unreadable = "word/_rels/DOCUMENT.XML.RELS declarations could not be read; dependent absence checks were skipped";
+    let expected_malformed = "word/_rels/DOCUMENT.XML.RELS declarations were not fully examined; dependent absence checks were skipped";
+    let expected_glossary_unknown = "unknown glossaryDocument selection: glossaryDocument relationships were not fully examined; no owner was established by selection; independently typed roots remain checkable";
+
+    // 1. Valid lowercase sidecar followed by invalid-UTF-8 uppercase sidecar (`vec![0xffu8]`).
+    let mut undec = common::Doc::minimal();
+    undec.set("word/_rels/document.xml.rels", common::rels_xml(""));
+    undec.set("word/_rels/DOCUMENT.XML.RELS", vec![0xffu8]);
+    let undec_bytes = undec.build();
+
+    let mut load_acc = Acc::with_limits(Limits::default());
+    let pkg = package::load(&undec_bytes, &mut load_acc);
+    assert!(pkg.is_some());
+    let Some(pkg) = pkg else { return };
+    assert!(package::relationships_incomplete(&pkg, "word/document.xml"));
+    let load_report = load_acc.finish();
+    assert_eq!(load_report.coverage_notes, vec![expected_unreadable, expected_glossary_unknown]);
+    assert!(!load_report.coverage_notes.iter().any(|n| n.contains("declarations were not fully examined")));
+
+    let full_report = validate_bytes(&undec_bytes);
+    assert_eq!(full_report.coverage_notes.first().map(String::as_str), Some(expected_unreadable));
+    assert_eq!(full_report.coverage_notes.iter().filter(|n| n.as_str() == expected_unreadable).count(), 1);
+    assert!(
+        !full_report.coverage_notes.iter().any(|n| n.contains("declarations were not fully examined")),
+        "unreadable sidecar must not also emit not-fully-examined note: {:?}",
+        full_report.coverage_notes
+    );
+    assert!(full_report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{full_report:?}");
+    assert!(
+        full_report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/_rels/DOCUMENT.XML.RELS")),
+        "{full_report:?}"
+    );
+
+    // 2. Valid lowercase sidecar followed by corrupt-deflate uppercase sidecar (`blank_entry`,
+    // `decoded == None`).
+    let mut corrupt_doc = common::Doc::minimal();
+    corrupt_doc.set("word/_rels/document.xml.rels", common::rels_xml(""));
+    corrupt_doc.set("word/_rels/DOCUMENT.XML.RELS", common::rels_xml(""));
+    let corrupt_bytes = common::corrupt_entry_data(&corrupt_doc.build(), "word/_rels/DOCUMENT.XML.RELS");
+    let mut corrupt_acc = Acc::with_limits(Limits::default());
+    let corrupt_pkg = package::load(&corrupt_bytes, &mut corrupt_acc);
+    assert!(corrupt_pkg.is_some());
+    let Some(corrupt_pkg) = corrupt_pkg else { return };
+    assert!(package::relationships_incomplete(&corrupt_pkg, "word/document.xml"));
+    let corrupt_load_report = corrupt_acc.finish();
+    assert_eq!(
+        corrupt_load_report.coverage_notes,
+        vec!["part word/_rels/DOCUMENT.XML.RELS could not be decompressed and was not checked", expected_unreadable, expected_glossary_unknown,]
+    );
+    let corrupt_full = validate_bytes(&corrupt_bytes);
+    assert!(!corrupt_full.coverage_notes.iter().any(|n| n.contains("declarations were not fully examined")), "{:?}", corrupt_full.coverage_notes);
+
+    // 3. Contrast: decodable-but-malformed XML uppercase sidecar hits the distinct
+    // `declarations were not fully examined` path (`package.rs:1895-1899`) with no
+    // `declarations could not be read` note.
+    let mut malformed_doc = common::Doc::minimal();
+    malformed_doc.set("word/_rels/document.xml.rels", common::rels_xml(""));
+    malformed_doc.set(
+        "word/_rels/DOCUMENT.XML.RELS",
+        br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><broken"#.to_vec(),
+    );
+    let malformed_bytes = malformed_doc.build();
+    let mut mal_acc = Acc::with_limits(Limits::default());
+    let mal_pkg = package::load(&malformed_bytes, &mut mal_acc);
+    assert!(mal_pkg.is_some());
+    let Some(mal_pkg) = mal_pkg else { return };
+    assert!(package::relationships_incomplete(&mal_pkg, "word/document.xml"));
+    let mal_load_report = mal_acc.finish();
+    assert_eq!(mal_load_report.coverage_notes, vec![expected_malformed, expected_glossary_unknown]);
+    assert!(!mal_load_report.coverage_notes.iter().any(|n| n.contains("declarations could not be read")));
+    let mal_full = validate_bytes(&malformed_bytes);
+    assert_eq!(mal_full.coverage_notes.first().map(String::as_str), Some(expected_malformed));
+    assert!(!mal_full.coverage_notes.iter().any(|n| n.contains("declarations could not be read")));
+}
+
 /// D2, D3, D4, D5: pin main's remaining four named disagreements unchanged.
 #[test]
 fn s0_d2_d3_d4_d5_existing_disagreements_pins() {
