@@ -273,7 +273,23 @@ fn cut(s: &mut Session, _: &Value) -> CmdResult {
     if !s.doc.settings.track_changes
         && let Some(tp) = &whole
     {
-        super::table::delete_table_at(s, tp)?;
+        // A column through a merged cell can reach both ends of the text without selecting
+        // every cell. We copied the whole table, so clear all its cells but keep the grid.
+        if let Some(range) = s.cell_range()
+            && let Some(t) = s.doc.table(range.story, tp)
+            && (range.table != *tp || range.cells(t).len() != t.rows.iter().map(|row| row.cells.len()).sum::<usize>())
+        {
+            let all = crate::CellRange {
+                story: range.story,
+                table: tp.clone(),
+                rows: (0, t.rows.len().saturating_sub(1)),
+                cols: (0, t.cols().saturating_sub(1)),
+                stream: true,
+            };
+            super::table::clear_range_cells(s, &all)?;
+        } else {
+            super::table::delete_table_at(s, tp)?;
+        }
         super::controls::restore_placeholder(s)?;
         return Ok(r);
     }
