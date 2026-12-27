@@ -16027,6 +16027,30 @@ fn outline_aliases_add_one_undo_step() {
     }
 }
 
+/// #8576: formatting splits a link into runs, but a different target ends it.
+#[test]
+fn link_at_reports_the_whole_address_span_without_moving_the_caret() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "See "}));
+    let start = s.sel.focus.clone();
+    run(&mut s, "insert.link", json!({"url": "#first", "text": "café notes"}));
+    let end = s.sel.focus.clone();
+    run(&mut s, "insert.link", json!({"url": "#next", "text": "more"}));
+    run(&mut s, "select.text", json!({"text": "notes"}));
+    run(&mut s, "format.bold", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": "See café n".len()}}));
+    let caret = s.sel.focus.clone();
+    let expected = json!({"url": "#first", "text": "café notes", "start": start, "end": end});
+    assert_eq!(run(&mut s, "link.at", json!({})), expected);
+    assert_eq!(run(&mut s, "link.at", json!({"pos": start})), expected);
+    assert_eq!(run(&mut s, "link.at", json!({"pos": end}))["url"], "#next");
+    assert!(run(&mut s, "link.at", json!({"pos": {"block": 0, "off": 1}})).is_null());
+    for pos in [json!({"block": 0, "off": "See caf".len() + 1}), json!({"block": 1u64 << 32, "off": start.off}), json!({"block": 0, "off": -1})] {
+        assert!(s.run("link.at", &json!({"pos": pos})).is_err());
+    }
+    assert_eq!(s.sel.focus, caret);
+}
+
 /// Insert › Link › Place in This Document (#1234): a link to a bookmark, a heading or the top of
 /// the document, the list of those places, and following the link.
 #[test]

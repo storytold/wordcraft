@@ -1,5 +1,50 @@
 use super::{CharProps, CmdError, CmdResult, InlineObject, Pos, Selection, Session, StoryRef, Value, json, p, sel_result};
 
+/// The link on the character at the requested position, across formatting changes.
+/// At a boundary between links the character on the right decides.
+pub(super) fn link_at(s: &mut Session, v: &Value) -> CmdResult {
+    let pos = match v.get("pos") {
+        None => s.sel.focus.clone(),
+        Some(raw) => {
+            // The short form of parse_pos defaults an unreadable offset to zero and
+            // narrows the block to u32. A query must not report a different link.
+            if raw.get("block").is_some_and(|b| b.as_u64().and_then(|n| u32::try_from(n).ok()).is_none())
+                || raw.get("off").is_some_and(|o| o.as_u64().and_then(|n| usize::try_from(n).ok()).is_none())
+            {
+                return Err(CmdError::Params("bad `pos`".into()));
+            }
+            crate::cmd::parse_pos(raw).ok_or_else(|| CmdError::Params("bad `pos`".into()))?
+        }
+    };
+    let para = s.doc.para_at(&pos).ok_or_else(|| CmdError::Params("no paragraph at `pos`".into()))?;
+    if !para.text.is_char_boundary(pos.off) {
+        return Err(CmdError::Params("invalid byte offset at `pos`".into()));
+    }
+    if pos.off == para.len() {
+        return Ok(Value::Null);
+    }
+    let Some(url) = para.props_of_char(pos.off).link.as_deref().filter(|url| !url.is_empty()) else {
+        return Ok(Value::Null);
+    };
+    // The last different run before the hit and the first one after it bound the link.
+    let mut start = 0;
+    let mut end = para.len();
+    for (range, props) in para.run_ranges() {
+        if props.link.as_deref() != Some(url) {
+            if range.end <= pos.off {
+                start = range.end;
+            } else {
+                end = range.start;
+                break;
+            }
+        }
+    }
+    let text = para.text_without(&[0..start, end..para.len()]);
+    let start = Pos { off: start, ..pos.clone() };
+    let end = Pos { off: end, ..pos };
+    Ok(json!({"url": url, "text": text, "start": start, "end": end}))
+}
+
 /// What a link can point to inside the document (Insert › Link › Place in This Document): the top
 /// of the document, its headings (body block, level, text) and its bookmarks, without the hidden
 /// ones (names starting with `_`).
