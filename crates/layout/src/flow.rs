@@ -999,12 +999,15 @@ impl<'a> Flow<'a> {
             && let Some((page, col, end, above)) = pb.para_end
             && page == pb.pages.len()
             && col == pb.col
-            && Band::reaches_up(above, &self.pl, x, self.width)
+            && Band::reaches_up(above, &self.pl, x, self.width, None)
         {
             edges.up = (y - end).max(0.0);
         }
         let end = push_para(&mut items, (StoryRef::Body, &[self.block as u32]), &self.pl, (l0, l1), (x, y), self.width, edges);
-        pb.para_end = Some((pb.pages.len(), pb.col, end, Band::of(&self.pl, x, self.width)));
+        // What follows joins the fill that is drawn.
+        if Band::drawn(&self.pl, &items) || pb.para_end.is_none() {
+            pb.para_end = Some((pb.pages.len(), pb.col, end, Band::of(&self.pl, x, self.width, None)));
+        }
         // Late floats whose anchor line came here after all are placed with these lines.
         self.late.piece = (pb.pages.len(), pb.col);
         if !pb.web && !self.late.placed.is_empty() {

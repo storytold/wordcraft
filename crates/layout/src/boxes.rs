@@ -435,12 +435,15 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 edges.joined = [above, below];
                 let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0)) + edges.top;
-                if above && Band::reaches_up(prev_band, &pl, 0.0, width) {
+                if above && Band::reaches_up(prev_band, &pl, 0.0, width, cell_edges) {
                     edges.up = (y + lead - prev_end).max(0.0);
                 }
                 let pushed = items.len();
-                prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
-                prev_band = Band::of(&pl, 0.0, width);
+                let end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                // What follows joins the fill that is drawn.
+                if Band::drawn(&pl, items.get(pushed..).unwrap_or_default()) {
+                    (prev_end, prev_band) = (end, Band::of(&pl, 0.0, width, cell_edges));
+                }
                 mark_top = mark_line_top(&pl, y + lead);
                 shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
                 joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom)
@@ -875,21 +878,31 @@ pub(crate) struct Band {
 }
 
 impl Band {
-    /// That of paragraph `pl`, `width` wide at `x`; `None` with borders or without shading.
-    pub(crate) fn of(pl: &ParaLayout, x: f32, width: f32) -> Option<Band> {
+    /// That of paragraph `pl`, `width` wide at `x`, in a cell with `cell_edges` if it is in one
+    /// (its shading runs out to them, [`shade_to_cell_edges`]); `None` with borders or without
+    /// shading.
+    pub(crate) fn of(pl: &ParaLayout, x: f32, width: f32, cell_edges: Option<(f32, f32)>) -> Option<Band> {
         let color = pl.rp.shading.filter(|_| pl.rp.borders.is_none())?;
-        let (left, right) = text_sides(pl, x, width);
+        let (left, right) = reach_cell_edges(text_sides(pl, x, width), width, cell_edges.map_or((None, None), |(l, r)| (Some(l), Some(r))));
         Some(Band { color, left, right })
     }
 
-    /// Whether paragraph `pl`, `width` wide at `x` and of one group with the one above it
-    /// ([`joined`]), reaches up to that one, whose band is `above`: with borders it does;
-    /// without, only when both are shaded in the same colour between the same sides, as laid
-    /// out (indents in characters, a list level's, a hanging or mirrored one).
-    pub(crate) fn reaches_up(above: Option<Band>, pl: &ParaLayout, x: f32, width: f32) -> bool {
+    /// Whether paragraph `pl`, `width` wide at `x` (in a cell with `cell_edges`) and of one group
+    /// with the one above it ([`joined`]), reaches up to that one, whose band is `above`: with
+    /// borders it does; without, only when both are shaded in the same colour between the same
+    /// sides, as drawn (indents in characters, a list level's, a hanging or mirrored one, the
+    /// cell's edges).
+    pub(crate) fn reaches_up(above: Option<Band>, pl: &ParaLayout, x: f32, width: f32, cell_edges: Option<(f32, f32)>) -> bool {
         let near = |a: f32, b: f32| (a - b).abs() < 0.01;
         pl.rp.borders.is_some()
-            || matches!((above, Band::of(pl, x, width)), (Some(a), Some(b)) if a.color == b.color && near(a.left, b.left) && near(a.right, b.right))
+            || matches!((above, Band::of(pl, x, width, cell_edges)), (Some(a), Some(b)) if a.color == b.color && near(a.left, b.left) && near(a.right, b.right))
+    }
+
+    /// Whether the items `push_para` made for paragraph `pl` show its shading: a shaded paragraph
+    /// that goes on from the line of the one before shows none of its own on that line, so what
+    /// follows joins the fill that is drawn, the one before's.
+    pub(crate) fn drawn(pl: &ParaLayout, items: &[Placed]) -> bool {
+        pl.rp.shading.is_none() || items.iter().any(|it| matches!(it, Placed::Fill { .. }))
     }
 }
 
@@ -1070,17 +1083,24 @@ fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_e
         if *color != shade {
             continue;
         }
-        let l = match left {
-            Some(left) if rect.x <= 0.01 => rect.x.min(left),
-            _ => rect.x,
-        };
-        let r = rect.right();
-        let r = match right {
-            Some(right) if r >= width - 0.01 => r.max(right),
-            _ => r,
-        };
+        let (l, r) = reach_cell_edges((rect.x, rect.right()), width, (left, right));
         *rect = Rect::new(l, rect.y, r - l, rect.h);
     }
+}
+
+/// The sides `(l, r)` of a fill in a text column `width` wide once it reaches out to the cell's
+/// edges `(left, right)` (a side without one stays): a side at the column's edge, or beyond it,
+/// goes out to the cell's.
+fn reach_cell_edges((l, r): (f32, f32), width: f32, (left, right): (Option<f32>, Option<f32>)) -> (f32, f32) {
+    let l = match left {
+        Some(left) if l <= 0.01 => l.min(left),
+        _ => l,
+    };
+    let r = match right {
+        Some(right) if r >= width - 0.01 => r.max(right),
+        _ => r,
+    };
+    (l, r)
 }
 
 /// Paragraph lines plus their shading and borders; returns the bottom of the lines. The

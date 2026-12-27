@@ -6444,6 +6444,41 @@ fn unbordered_shading_joins_paragraphs_by_the_indents_they_are_laid_out_with() {
         });
         assert!(hanging.len() == 2 && hanging[1].y - hanging[0].bottom() > 5.9, "cell {in_cell}: {hanging:?}");
     }
+    // In a cell, shading at the column's edge or beyond it runs out to the cell's edge: indents
+    // of 0 and -3 pt draw the same sides there, and different ones in the body.
+    let out = |in_cell: bool| fills(in_cell, &|p, i| p.props.indent_left = Some(if i == 0 { 0.0 } else { -3.0 }));
+    let (cell, body) = (out(true), out(false));
+    assert_eq!(cell.len(), 1, "{cell:?}");
+    assert!(body.len() == 2 && body[1].y - body[0].bottom() > 5.9, "{body:?}");
+}
+
+#[test]
+fn a_shaded_paragraph_that_shares_a_line_is_joined_to_the_fill_drawn_above_it() {
+    // #3986: `Omega` goes on from `Alpha`'s line (its mark is hidden) and draws no fill of its
+    // own there, so `After` is joined to what is drawn, `Alpha`'s sides, not `Omega`'s.
+    let shade = wordcraft_doc::props::Rgb(0xED, 0xF1, 0xF4);
+    let fills = |after_indent: f32| {
+        let mut d = Document::from_text("Alpha\nOmega\nAfter");
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
+        for i in 0..3 {
+            let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+            p.props.shading = Some(shade);
+            (p.props.space_before, p.props.space_after) = (Some(0.0), Some(if i == 1 { 6.0 } else { 0.0 }));
+            if i == 1 {
+                p.props.indent_left = Some(20.0);
+            }
+            if i == 2 {
+                p.props.indent_left = Some(after_indent);
+            }
+        }
+        let items = lay(&d).pages[0].items.clone();
+        items.iter().filter_map(|i| if let Placed::Fill { rect, color } = i { (*color == shade).then_some(*rect) } else { None }).collect::<Vec<_>>()
+    };
+    // With `Alpha`'s own sides the gap is shaded; with `Omega`'s it is not.
+    let same = fills(0.0);
+    assert_eq!(same.len(), 1, "{same:?}");
+    let apart = fills(20.0);
+    assert!(apart.len() == 2 && apart[1].y - apart[0].bottom() > 5.9, "{apart:?}");
 }
 
 #[test]
