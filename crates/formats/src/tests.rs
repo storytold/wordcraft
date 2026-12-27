@@ -254,6 +254,44 @@ fn html_round_trip() {
     assert_eq!(back.core.title, "Sample Title");
 }
 
+/// #7229: a browser needs a picture it can decode, not the TIFF bytes under a different MIME type.
+#[test]
+fn html_embeds_tiff_pictures_as_png() {
+    use craft_image_codecs::{ChannelLayout, Format, Image, encode};
+
+    let pixels = [255, 0, 0, 0, 255, 0, 0, 0, 255].repeat(2);
+    let image = Image::from_u8(3, 2, ChannelLayout::Rgb, pixels.clone()).unwrap();
+    let tiff = encode(&image, Format::Tiff, &Default::default()).unwrap();
+    let control = png();
+    let mut doc = Document::new();
+    let mut p = Paragraph::default();
+    for (bytes, ext) in [(&tiff, "tiff"), (&control, "png")] {
+        let media = doc.add_media(bytes.clone(), ext);
+        let pic = InlineObject::Image {
+            media,
+            w: 60.0,
+            h: 40.0,
+            alt: ext.into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        p.insert_object(p.len(), pic, &CharProps::default()).unwrap();
+    }
+    doc.body = vec![para_block(p)];
+    let doc = wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap();
+    for html in [crate::html::export(&doc).unwrap(), crate::html::export_fragment(&doc).unwrap()] {
+        let pictures: Vec<_> = html.split('"').filter(|s| s.starts_with("data:image/png;base64,")).filter_map(model::data_uri).collect();
+        assert_eq!(pictures.len(), 2, "both pictures must be PNGs: {html}");
+        assert_eq!(craft_image_codecs::detect(&pictures[0]), Some(Format::Png));
+        let rgb = wordcraft_geom::picture::decode(&pictures[0], wordcraft_geom::MAX_DECODED_BYTES).unwrap().into_rgb8();
+        assert_eq!(rgb.dimensions(), (3, 2));
+        assert_eq!(rgb.as_raw(), &pixels);
+        assert_eq!(pictures[1], control);
+    }
+}
+
 #[test]
 fn html_ruby_round_trip() {
     // #1681: a phonetic guide exports as `<ruby>` and opens back as one ruby object, its base
