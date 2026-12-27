@@ -989,8 +989,64 @@ def inventory_check(actual, expected, kind):
         raise ValueError(f'{kind} inventory differs: missing={missing}; extra={extra}; repeated={repeated}')
 
 
+def s0_mutation_cases():
+    return {
+        'S0 directory_truncated early return in discovery_incomplete': (
+            'lib.rs',
+            lambda s: s.replace(
+                '    if pkg.identity_incomplete || pkg.entries_truncated {\n        return true;\n    }',
+                '    if pkg.directory_truncated {\n        return true;\n    }\n    if pkg.identity_incomplete || pkg.entries_truncated {\n        return true;\n    }',
+                1,
+            ),
+        ),
+        'S0 directory_truncated deletion in find_core_properties': (
+            'lib.rs',
+            lambda s: s.replace(
+                '    if pkg.directory_truncated {\n        return Resolution::Unknown("archive central directory was not fully examined");\n    }',
+                '',
+                1,
+            ),
+        ),
+        'S0 directory_truncated negation in check_custom_xml': (
+            'lib.rs',
+            lambda s: s.replace(
+                '                if pkg.directory_truncated {\n                    // The raw directory was truncated;',
+                '                if !pkg.directory_truncated {\n                    // The raw directory was truncated;',
+                1,
+            ),
+        ),
+        'S0 directory_truncated producer override in load': (
+            'package.rs',
+            lambda s: s.replace(
+                'let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);',
+                'let directory_truncated = false;',
+                1,
+            ),
+        ),
+    }
+
+
+S0_MUTATION_INVENTORY = (
+    'S0 directory_truncated deletion in find_core_properties',
+    'S0 directory_truncated early return in discovery_incomplete',
+    'S0 directory_truncated negation in check_custom_xml',
+    'S0 directory_truncated producer override in load',
+)
+
+S0_EXPECTED_REJECTIONS = {
+    'S0 directory_truncated early return in discovery_incomplete': 'lib.rs::discovery_incomplete: entry-loss predicate differs from its named conservative/lookup contract',
+    'S0 directory_truncated deletion in find_core_properties': 'lib.rs::find_core_properties: entry-loss predicate differs from its named conservative/lookup contract',
+    'S0 directory_truncated negation in check_custom_xml': 'lib.rs::check_custom_xml: entry-loss predicate differs from its named conservative/lookup contract',
+    'S0 directory_truncated producer override in load': 'package.rs::load: entry-loss predicate differs from its named conservative/lookup contract',
+}
+
+
 def inventory_digest():
     return hashlib.sha256(('\n'.join(sorted(MUTATION_INVENTORY))+'\n').encode()).hexdigest()
+
+
+def s0_inventory_digest():
+    return hashlib.sha256(('\n'.join(sorted(S0_MUTATION_INVENTORY))+'\n').encode()).hexdigest()
 
 
 def checked_mutations():
@@ -1000,6 +1056,29 @@ def checked_mutations():
     if len(MUTATION_INVENTORY) != 140 or inventory_digest() != 'cb823adedb87fc9ba64516406abdf954635f7579ed2e695ae42599fcbd7f51d7':
         raise ValueError('pinned round-18 mutation inventory changed')
     return mutations
+
+
+def checked_s0_mutations():
+    mutations = s0_mutation_cases()
+    inventory_check(mutations, S0_MUTATION_INVENTORY, 'S0 mutation')
+    inventory_check(S0_EXPECTED_REJECTIONS, S0_MUTATION_INVENTORY, 'S0 expected rejection')
+    if not set(S0_MUTATION_INVENTORY).isdisjoint(MUTATION_INVENTORY):
+        raise ValueError('S0 mutation inventory overlaps frozen round-18 inventory')
+    if len(S0_MUTATION_INVENTORY) != 4 or s0_inventory_digest() != 'b258f7ae8cb9266ca1eabfec50e03411013df44c461938d91600a04c2f5fc1bb':
+        raise ValueError('pinned S0 mutation inventory changed')
+    return mutations
+
+
+def all_checked_mutations():
+    mutations = dict(checked_mutations())
+    mutations.update(checked_s0_mutations())
+    return mutations
+
+
+def expected_rejection(label):
+    if label in EXPECTED_REJECTIONS:
+        return EXPECTED_REJECTIONS[label]
+    return S0_EXPECTED_REJECTIONS[label]
 
 
 def reject_mutation(sources, label, case):
@@ -1013,15 +1092,17 @@ def reject_mutation(sources, label, case):
         message = str(error).splitlines()[0] if str(error) else ''
         if not message.strip():
             raise ValueError('mutation has no rejection message: '+label)
-        expected = EXPECTED_REJECTIONS[label]
+        expected = expected_rejection(label)
         if message != expected:
             raise ValueError(f'mutation rejected with unexpected diagnostic for {label}: got {message!r}, expected {expected!r}')
         return dict(label=label, message=message)
     raise ValueError('audit accepted mutation: '+label)
 
 
-def accept_control(label, case, rows):
+def accept_control(sources, label, case, rows):
     changed, presence = case
+    if changed == sources:
+        raise ValueError('positive control did not change source: '+label)
     actual = declarations(changed)
     if presence:
         assert len(actual) == len(rows)+1, label
@@ -1030,9 +1111,9 @@ def accept_control(label, case, rows):
         assert actual == rows, label
 
 
-def check_controls(controls, rows):
+def check_controls(sources, controls, rows):
     for label, case in controls.items():
-        accept_control(label, case, rows)
+        accept_control(sources, label, case, rows)
 
 
 def checked_controls(sources):
@@ -1119,7 +1200,7 @@ def case_pool(rows, mutations, controls, jobs, timings):
                 results.extend(shard)
             rejected=[r for r in results if r['kind']=='mutation']
             accepted=[r for r in results if r['kind']=='positive']
-            inventory_check((r['label'] for r in rejected), MUTATION_INVENTORY, 'merged mutation')
+            inventory_check((r['label'] for r in rejected), MUTATION_INVENTORY + S0_MUTATION_INVENTORY, 'merged mutation')
             inventory_check((r['label'] for r in accepted), POSITIVE_INVENTORY, 'merged positive control')
             return {r['label']: r for r in rejected}
         finally:
@@ -1132,12 +1213,12 @@ def case_pool(rows, mutations, controls, jobs, timings):
 
 def self_test(sources, rows, jobs=1, timings=False):
     artifact_self_test()
-    mutations=checked_mutations()
+    mutations=all_checked_mutations()
     controls=checked_controls(sources)
     if jobs == 1:
         results={label: reject_mutation(sources, label, case) for label, case in mutations.items()}
-        inventory_check(results, MUTATION_INVENTORY, 'serial mutation')
-        check_controls(controls, rows)
+        inventory_check(results, MUTATION_INVENTORY + S0_MUTATION_INVENTORY, 'serial mutation')
+        check_controls(sources, controls, rows)
     else:
         results=case_pool(rows, mutations, controls, jobs, timings)
     # Preserve the pre-sharding stdout order, regardless of worker completion order.
@@ -1145,6 +1226,9 @@ def self_test(sources, rows, jobs=1, timings=False):
         print('rejected:', label, '-', results[label]['message'])
     print(f'{len(mutations)} source mutations rejected')
     print('accepted: current production corpus and non-consuming body controls')
+    try: accept_control(sources, 'in-memory noop control', (dict(sources), False), rows)
+    except ValueError: print('rejected: no-op positive control')
+    else: raise ValueError('audit accepted no-op positive control')
     original=outputs(rows)
     try: verify_output('in-memory register', original[0]+'drift', original[0])
     except ValueError: print('rejected: generated register drift (exact byte comparison)')
@@ -1152,7 +1236,7 @@ def self_test(sources, rows, jobs=1, timings=False):
 
     assert declarations(sources)==rows, 'mutation audit contaminated the original sources'
     if timings:
-        print(f'inventory: {len(mutations)} mutations; sha256={inventory_digest()}; {len(controls)} positive controls', file=sys.stderr)
+        print(f'inventory: {len(MUTATION_INVENTORY)} frozen + {len(S0_MUTATION_INVENTORY)} S0 mutations; sha256={inventory_digest()}; s0_sha256={s0_inventory_digest()}; {len(controls)} positive controls', file=sys.stderr)
 
 
 def shard_value(value):
@@ -1193,7 +1277,7 @@ def main():
     start=time.perf_counter()
     if args.shard is not None:
         index, count=args.shard
-        mutations=checked_mutations()
+        mutations=all_checked_mutations()
         controls=checked_controls(sources)
         # The verified parent sends its pristine rows over stdin. Workers never
         # re-audit the pristine tree or share a live recognizer pipe.
@@ -1204,7 +1288,7 @@ def main():
                 item=reject_mutation(sources, label, mutations[label])
                 item['kind']='mutation'
             else:
-                accept_control(label, controls[label], rows)
+                accept_control(sources, label, controls[label], rows)
                 item=dict(kind='positive', label=label, message='accepted')
             print(json.dumps(item))
         if args.timings: print(f'shard {index}/{count} wall: {time.perf_counter()-start:.3f}s', file=sys.stderr)
