@@ -530,16 +530,19 @@ pub(super) fn as_inserted(s: &str) -> String {
     s.replace(SECT_MARK, "\r")
 }
 
-/// Expand captures at their output byte offset. Capture zero is the whole match.
+/// Expand captures at their output byte offset. Capture zero is the whole match; a caller
+/// whose closure has no group zero passes the match text precomputed as `found` instead.
 /// A typed quote is curled by what goes in before it: the replacement so far, else `before`.
-pub fn expand(pieces: &[Piece], mut capture: impl FnMut(usize, usize) -> Option<String>, clip: &str, quotes: Quotes) -> String {
+pub fn expand(pieces: &[Piece], found: &str, mut capture: impl FnMut(usize, usize) -> Option<String>, clip: &str, quotes: Quotes) -> String {
     let mut out = String::new();
     for p in pieces {
         match p {
             Piece::Lit(t) => out.push_str(t),
-            Piece::Found => out.push_str(&as_inserted(&capture(0, out.len()).unwrap_or_default())),
+            Piece::Found => out.push_str(&as_inserted(&capture(0, out.len()).unwrap_or_else(|| found.to_string()))),
             Piece::Group(n) => out.push_str(&as_inserted(&capture(*n, out.len()).unwrap_or_default())),
-            Piece::Clip => out.push_str(&clip.replace("\r\n", "\r").replace('\n', "\r")),
+            // The clipboard's new lines are paragraph marks and its vertical tabs manual line breaks;
+            // Replace with reads `\r` and `\n` for them.
+            Piece::Clip => out.push_str(&clip.replace("\r\n", "\r").replace('\n', "\r").replace('\u{B}', "\n")),
             Piece::Named(_) => {}
             Piece::Quote(q) => {
                 let curly = match quotes {
@@ -584,11 +587,17 @@ mod tests {
     }
 
     fn replaced(with: &str) -> String {
-        expand(&parse_replace(with, &Opts::default()), |_, _| None, "", Quotes::Straight)
+        expand(&parse_replace(with, &Opts::default()), "", |_, _| None, "", Quotes::Straight)
     }
 
     fn curled(with: &str, o: &Opts, before: Option<char>) -> String {
-        expand(&parse_replace(with, o), |_, _| None, "", Quotes::Smart { before })
+        expand(&parse_replace(with, o), "", |_, _| None, "", Quotes::Smart { before })
+    }
+
+    #[test]
+    fn the_clipboard_in_replace_with_keeps_paragraph_marks_and_line_breaks_apart() {
+        let rep = expand(&parse_replace("^c", &Opts::default()), "", |_, _| None, "a\u{B}b\nc\r\nd", Quotes::Straight);
+        assert_eq!(rep, "a\nb\rc\rd");
     }
 
     #[test]

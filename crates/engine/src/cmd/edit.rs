@@ -265,6 +265,8 @@ pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> Cmd
 
 /// Cut the selection, selected object, or whole table cells to the clipboard and remove it from the document.
 fn cut(s: &mut Session, _: &Value) -> CmdResult {
+    // What the deletion takes goes to the clipboard too.
+    super::controls::take_whole_check_box(s);
     let whole = super::table::selected_table(s);
     let r = copy_with(s, whole.as_ref())?;
     // A whole table selected: Cut removes the table, as Delete Table does (#1744). With Track
@@ -297,6 +299,7 @@ const SPIKE: &str = "Spike";
 
 /// Ctrl+F3: cut the selection to the end of the Spike. The clipboard is left alone.
 fn spike(s: &mut Session, _: &Value) -> CmdResult {
+    super::controls::take_whole_check_box(s);
     let (a, b) = s.sel.ordered();
     // Column selection collapses the selection before the command runs.
     if a == b {
@@ -776,7 +779,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                         }
                         Some(text.into_owned())
                     };
-                    find_pattern::expand(pc, group, &s.clipboard_text, quotes)
+                    find_pattern::expand(pc, &captured(m.range()), group, &s.clipboard_text, quotes)
                 });
                 // Equal strings alone cannot tell a swap of two object markers from an identity.
                 let same_objects = in_place && rep.is_some() && objects.len() == found.matches(OBJ).count();
@@ -953,7 +956,11 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     let mut replaced = 0;
     // A match already curled as the replacement would curl it is left as it is (#7307).
     if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
+        let rep = f.rep.as_deref().unwrap_or_default();
+        let spanned = if !s.doc.settings.track_changes { capture_spanned_para_state(&s.doc, &f.a, &f.b) } else { Vec::new() };
+        let parts_count = rep.split(['\r', '\u{2029}']).count();
         paste_replacement(s, &f)?;
+        restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned);
         s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
     }
@@ -1162,6 +1169,51 @@ fn paste_replacement(s: &mut Session, f: &Found) -> Result<(), CmdError> {
     super::paste::insert_as_is(s, fragment)
 }
 
+/// Captures `(props, mark)` for every paragraph in the same container from `a` through `b`
+/// when `a` and `b` span multiple paragraphs.
+fn capture_spanned_para_state(doc: &wordcraft_doc::Document, a: &Pos, b: &Pos) -> Vec<(wordcraft_doc::ParaProps, wordcraft_doc::CharProps)> {
+    if a.story != b.story || a.path == b.path || a.path.0.len() != b.path.0.len() {
+        return Vec::new();
+    }
+    let Some((&i0, prefix_a)) = a.path.0.split_last() else { return Vec::new() };
+    let Some((&im, prefix_b)) = b.path.0.split_last() else { return Vec::new() };
+    if prefix_a != prefix_b || im <= i0 {
+        return Vec::new();
+    }
+    (i0..=im)
+        .filter_map(|idx| {
+            let mut path = prefix_a.to_vec();
+            path.push(idx);
+            let p = doc.para_at(&Pos { story: a.story, path: wordcraft_doc::Path(path), off: 0 })?;
+            Some((p.props.clone(), p.mark.clone()))
+        })
+        .collect()
+}
+
+/// Reapplies captured `(props, mark)` from `spanned` to the `parts_count` paragraphs created
+/// starting at `start` when a cross-paragraph match is replaced with `parts_count > 1` parts.
+fn restore_spanned_para_state(
+    doc: &mut wordcraft_doc::Document,
+    start: &Pos,
+    parts_count: usize,
+    spanned: &[(wordcraft_doc::ParaProps, wordcraft_doc::CharProps)],
+) {
+    if parts_count <= 1 || spanned.len() <= 1 {
+        return;
+    }
+    let Some((&i0, prefix)) = start.path.0.split_last() else { return };
+    for k in 0..parts_count {
+        let src = if k == parts_count - 1 { &spanned[spanned.len() - 1] } else { spanned.get(k).unwrap_or(&spanned[spanned.len() - 1]) };
+        let mut path = prefix.to_vec();
+        path.push(i0.saturating_add(k as u32));
+        if let Ok(p) = doc.para_mut(start.story, &wordcraft_doc::Path(path)) {
+            p.props = src.0.clone();
+            p.mark = src.1.clone();
+            p.touch();
+        }
+    }
+}
+
 /// Replace the matches of one story, last first.
 fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
     for f in results.into_iter().rev() {
@@ -1185,9 +1237,12 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
             keep_place(s, a, b, len, &end);
             continue;
         }
+        let spanned = capture_spanned_para_state(&s.doc, a, b);
         let with = f.rep.unwrap_or_default();
         let mut at = s.doc.delete_range(a, b)?;
-        for (k, part) in with.split(['\r', '\u{2029}']).enumerate() {
+        let parts: Vec<&str> = with.split(['\r', '\u{2029}']).collect();
+        let parts_count = parts.len();
+        for (k, part) in parts.into_iter().enumerate() {
             if k > 0 {
                 at = s.doc.split_paragraph(&at)?;
             }
@@ -1195,6 +1250,7 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
                 at = s.doc.insert_text(&at, part, &props)?;
             }
         }
+        restore_spanned_para_state(&mut s.doc, a, parts_count, &spanned);
         keep_place(s, a, b, len, &at);
     }
     Ok(())

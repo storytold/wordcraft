@@ -541,3 +541,21 @@ fn a_window_view_put_back_follows_the_spelling_setting() {
     s.put_view(held);
     assert!(s.view.proofing);
 }
+
+#[test]
+fn the_pen_gallery_follows_window_switches_but_the_tool_stays_with_its_window() {
+    let mut s = s();
+    let other = s.copy_view();
+    let original_mode = s.view.draw.mode;
+    run(&mut s, "draw.addPen", json!({"kind": "pencil", "color": "1166AA"}));
+    let gallery = s.view.draw.pens.clone();
+    let drawing = s.take_view();
+    s.put_view(other);
+    assert_eq!(s.view.draw.pens, gallery);
+    assert_eq!(s.view.draw.mode, original_mode);
+
+    run(&mut s, "draw.removePen", json!({"index": 0}));
+    s.put_view(drawing);
+    assert!(s.view.draw.pens.is_empty(), "returning to the drawing window must not bring the pen back");
+    assert_ne!(s.view.draw.mode, original_mode);
+}

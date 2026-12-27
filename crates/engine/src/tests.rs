@@ -25,6 +25,7 @@ mod format_painter;
 mod home_borders_cells;
 mod ime_noop;
 mod language_on_blocks;
+mod line_breaks_in_fields;
 mod linked_styles;
 mod normal_template;
 mod page_number_formats_in_lists;
@@ -32,6 +33,7 @@ mod para_tools;
 mod paragraph_sort;
 mod paste_line_breaks;
 mod paste_table_in_cell;
+mod read_line_breaks;
 mod replace_all_caret;
 mod replace_objects;
 mod revision_checks;
@@ -148,6 +150,43 @@ fn txt_save_writes_list_labels() {
     assert_eq!(crate::io::save_bytes("l.txt", &doc).unwrap(), "•\talpha\r\n•\tbeta\r\n1.\tfirst\r\n2.\tsecond".as_bytes());
     let plain = crate::io::open_bytes("p.md", b"alpha\n\nbeta\n").unwrap();
     assert_eq!(crate::io::save_bytes("p.txt", &plain).unwrap(), b"alpha\r\nbeta");
+}
+
+#[test]
+fn docx_lists_restart_at_a_section_break_only_when_flagged() {
+    // Generate both DOCX inputs here with WordCraft's writer. Each uses one list across two sections.
+    for restart in [true, false] {
+        let mut doc = wordcraft_doc::Document::from_text("First\nSecond\nThird");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let id = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let abstract_id = numbering.num(id).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|a| a.id == abstract_id).unwrap().restart_after_section_break = restart;
+        doc.format_paragraphs(&Pos::body(0, 0), &Pos::body(2, 5), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 }))
+            .unwrap();
+        doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().section = Some(Box::default());
+
+        for _ in 0..2 {
+            let bytes = wordcraft_docx::write(&doc).unwrap();
+            let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 100, max_total_bytes: 1 << 20 }).unwrap();
+            let xml = String::from_utf8(zip.read("word/numbering.xml", 1 << 20).unwrap().unwrap()).unwrap();
+            assert_eq!(xml.contains(r#"w15:restartNumberingAfterBreak="1""#), restart);
+
+            doc = wordcraft_docx::read(&bytes).unwrap();
+            let layout = Session::new(doc.clone()).layout();
+            let labels: Vec<_> = layout
+                .pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter_map(|item| match item {
+                    wordcraft_layout::Placed::Lines { para, l0: 0, .. } => para.label.as_ref().map(|label| &label.text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels.len(), 3);
+            assert_ne!(labels[0], labels[1]);
+            assert_eq!(labels[0] == labels[2], restart);
+        }
+    }
 }
 
 #[test]
@@ -6790,6 +6829,55 @@ fn docx_with_styles(body: &str, styles: &str) -> Vec<u8> {
     zip.finish().unwrap()
 }
 
+/// #9803: hand-written cover sidebar using the OOXML page and margin shares. Its
+/// fixed extent is much smaller than the space it should occupy on either paper size.
+#[test]
+fn docx_sidebar_follows_the_paper_size_after_saving_and_reopening() {
+    let body = r#"<w:p><w:r><w:drawing>
+        <wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+            simplePos="0" relativeHeight="1" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1">
+            <wp:simplePos x="0" y="0"/>
+            <wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>
+            <wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV>
+            <wp:extent cx="635000" cy="1270000"/>
+            <wp:wrapNone/><wp:docPr id="1" name="Sidebar"/>
+            <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+                <wps:wsp><wps:cNvSpPr/><wps:spPr>
+                    <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                    <a:solidFill><a:srgbClr val="146280"/></a:solidFill>
+                </wps:spPr><wps:bodyPr/></wps:wsp>
+            </a:graphicData></a:graphic>
+            <wp14:sizeRelH relativeFrom="margin"><wp14:pctWidth>25000</wp14:pctWidth></wp14:sizeRelH>
+            <wp14:sizeRelV relativeFrom="page"><wp14:pctHeight>100000</wp14:pctHeight></wp14:sizeRelV>
+        </wp:anchor>
+    </w:drawing></w:r><w:r><w:t>Cover</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/>
+    <w:pgMar w:left="1440" w:right="1440" w:top="1440" w:bottom="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
+    let open = |bytes: &[u8]| Session::new(crate::io::open_bytes("cover.docx", bytes).unwrap());
+    let check = |s: &Session| {
+        let layout = s.export_layout();
+        let page = &layout.pages[0];
+        let rect = layout.object(&Pos::body(0, 0), 0).unwrap().rect;
+        assert!((rect.h - page.h).abs() < 0.5, "the sidebar spans the page: {rect:?}");
+        assert!((rect.w - page.body.w / 4.0).abs() < 0.5, "width follows the text area: {rect:?}");
+        rect
+    };
+    let mut s = open(&docx_with_styles(body, ""));
+    let letter = check(&s);
+    s.run("layout.size", &json!({"name": "A4"})).unwrap();
+    let a4 = check(&s);
+    assert!(a4.h > letter.h && a4.w < letter.w, "the two shares follow the new page independently");
+    let saved = crate::io::save_bytes("cover.docx", &s.doc).unwrap();
+    let mut reopened = open(&saved);
+    check(&reopened);
+    reopened.run("layout.size", &json!({"name": "Letter"})).unwrap();
+    let restored = check(&reopened);
+    assert!((restored.h - letter.h).abs() < 0.5 && (restored.w - letter.w).abs() < 0.5, "both shares survived the round trip");
+}
+
 /// #3891: Update Table on a TOC Word wrote in Portuguese keeps the formatting of its TOC styles,
 /// stored under the ids `Sumrio1`/`Sumrio3` (`toc 1`/`toc 3`): bold Arial at level 1, italic and
 /// indented at level 3.
@@ -8527,6 +8615,22 @@ fn word_count_includes_text_boxes_by_default() {
     assert_eq!(s.word_count(), 2);
 }
 
+/// File › Info, the status bar and Word Count give one number for one document (#11941).
+#[test]
+fn file_info_counts_the_words_word_count_does() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "one two"}));
+    run(&mut s, "references.footnote", json!({"text": "three four five"}));
+    for (notes, words) in [(true, 5), (false, 2)] {
+        let counted = run(&mut s, "review.wordCount", json!({"includeTextBoxes": notes}))["words"].as_u64();
+        assert_eq!(counted, Some(words));
+        for command in ["file.info", "document.inspect"] {
+            assert_eq!(run(&mut s, command, json!({}))["words"].as_u64(), counted, "{command}, notes counted: {notes}");
+        }
+        assert_eq!(s.word_count() as u64, words);
+    }
+}
+
 #[test]
 fn word_count_includes_numbered_list_labels_in_words_but_not_characters() {
     let mut d = wordcraft_doc::Document::new();
@@ -9101,6 +9205,41 @@ fn exporting_a_copy_keeps_the_documents_file() {
         assert!(!s.dirty);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn exporting_to_another_format_does_not_count_as_a_document_save() {
+    let dir = scratch_dir("export-save-stamps");
+    let original = dir.join("original.docx");
+    let mut doc = wordcraft_doc::Document::from_text("Original");
+    doc.core.modified = "2024-01-02T03:04:05Z".into();
+    doc.core.revision = 7;
+    doc.core.last_modified_by = "Previous editor".into();
+    std::fs::write(&original, wordcraft_docx::write(&doc).unwrap()).unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path":original.to_string_lossy()}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text":" edited"}));
+    run(&mut s, "view.zoom", json!({"value":125}));
+    let before = s.doc.core.clone();
+    let zoom = s.doc.settings.zoom;
+    for extension in ["pdf", "txt"] {
+        let export = dir.join(format!("export.{extension}"));
+        let result = run(&mut s, "file.save", json!({"path":export.to_string_lossy()}));
+        assert_eq!(result["saved"], true);
+        assert!(export.is_file());
+        assert_eq!(s.path.as_deref(), Some(original.as_path()));
+        assert!(s.dirty);
+        assert_eq!(s.doc.core, before, "{extension} changed the document's save metadata");
+        assert_eq!(s.doc.settings.zoom, zoom);
+    }
+    run(&mut s, "file.save", json!({}));
+    let saved = crate::io::open_path(&original).unwrap();
+    assert_eq!(saved.core.revision, before.revision + 1);
+    assert_ne!(saved.core.modified, before.modified);
+    assert_eq!(saved.plain_text(StoryRef::Body), "Original edited");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A copy with no path would open the Save As picker on an untitled document (whose answer is an
@@ -9806,6 +9945,43 @@ fn props_reader_refuses_unknown_keys() {
     // The renamed paragraph fields round-trip under their wire names.
     let read: ParaProps = p::props(&json!({"props": {"autoSpaceDE": true, "autoSpaceDN": false}}), "props").unwrap().unwrap();
     assert_eq!((read.auto_space_de, read.auto_space_dn), (Some(true), Some(false)));
+}
+
+/// #12137: Enter follows the paragraph style ID, even when the command named it by its display name.
+#[test]
+fn styles_modify_resolves_the_next_paragraph_style_before_enter() {
+    for next in ["No Spacing", "no spacing", "NoSpacing"] {
+        let mut s = s();
+        let original = s.doc.styles.get("Heading1").unwrap().next.clone();
+        run(&mut s, "styles.modify", json!({"style": "Heading 1", "next": next}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().next.as_deref(), Some("NoSpacing"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().next, original);
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "para.style", json!({"style": "Heading 1"}));
+        run(&mut s, "text.insert", json!({"text": "Title"}));
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "text.insert", json!({"text": "Body"}));
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [&s.doc, &reopened] {
+            assert_eq!(doc.styles.get("Heading1").unwrap().next.as_deref(), Some("NoSpacing"));
+            let body = doc.body[1].as_para().unwrap();
+            assert_eq!(body.props.style.as_deref(), Some("NoSpacing"));
+            assert_eq!(doc.styles.resolve_para(&body.props).space_after, 0.0);
+        }
+    }
+}
+
+#[test]
+fn styles_modify_rejects_an_invalid_next_style_before_changing_formatting() {
+    let mut s = s();
+    let before = s.doc.clone();
+    for next in [json!("Nonexistent"), json!("Strong"), json!("TableGrid"), json!(""), json!(42)] {
+        let result = s.run("styles.modify", &json!({"style": "Heading1", "next": next, "chr": {"size": 37}, "name": "New title"}));
+        assert!(matches!(result, Err(crate::CmdError::Params(_))), "{next}: {result:?}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), 0);
+    }
 }
 
 /// #9203: `styles.modify` rejects unknown keys in `para` and `chr` (such as snake_case names)
@@ -17051,6 +17227,135 @@ fn rtf_list_round_trip_keeps_text() {
     }
 }
 
+/// #2080: defaults apply on New/Open, saved zoom wins unless explicitly overridden.
+#[test]
+fn default_document_zoom_respects_saved_zoom_and_explicit_override() {
+    use wordcraft_doc::{Document, Zoom, ZoomFit};
+    let mut session = s();
+    run(&mut session, "file.options", json!({"defaultZoom": 125}));
+    assert_eq!(session.view.zoom, 1.0, "changing the preference does not zoom this document");
+    run(&mut session, "file.new", json!({}));
+    assert_eq!(session.view.zoom, 1.25);
+    assert!(!session.dirty && session.doc.settings.zoom.is_none());
+    let mut doc = Document::from_text("Synthetic zoom fixture");
+    doc.settings.zoom = Some(Zoom { percent: 175, fit: Some(ZoomFit::OnePage) });
+    let bytes = wordcraft_docx::write(&doc).unwrap();
+    let data = cmd::insert::base64_encode(&bytes);
+    run(&mut session, "file.open", json!({"path": "synthetic.docx", "data": data}));
+    assert_eq!(session.view.zoom, 1.75);
+    assert_eq!(session.view.fit, "onePage");
+    run(&mut session, "file.options", json!({"overrideDocumentZoom": true}));
+    assert_eq!(session.view.zoom, 1.75, "the preference leaves the current view alone");
+    run(&mut session, "file.open", json!({"path": "synthetic.docx", "data": data}));
+    assert_eq!(session.view.zoom, 1.25);
+    assert!(session.view.fit.is_empty());
+    assert_eq!(session.doc.settings.zoom, doc.settings.zoom, "opening does not rewrite the stored zoom");
+    assert!(!session.dirty);
+    run(&mut session, "file.open", json!({"path": "synthetic.txt", "data": cmd::insert::base64_encode(b"plain text")}));
+    assert_eq!(session.view.zoom, 1.25);
+    run(&mut session, "file.options", json!({"defaultZoom": "pageWidth"}));
+    run(&mut session, "file.new", json!({"template": "letter"}));
+    assert_eq!(session.view.fit, "pageWidth");
+    assert!(session.view.single_column);
+    run(&mut session, "file.options", json!({"defaultZoom": "document"}));
+    run(&mut session, "file.open", json!({"path": "synthetic.docx", "data": data}));
+    assert_eq!(session.view.fit, "onePage");
+    assert_eq!(session.view.zoom, 1.75);
+    let mut legacy = Session::new(Document::new());
+    legacy.view.zoom = 0.8;
+    legacy.view.fit = "pageWidth".into();
+    legacy.set_document(doc);
+    assert_eq!(legacy.view.zoom, 0.8, "without a preference, non-file document switches keep their old view");
+    assert_eq!(legacy.view.fit, "pageWidth");
+}
+
+/// #2080: opening a second document applies the default without resetting either parked view.
+#[test]
+fn default_document_zoom_keeps_independent_open_document_views() {
+    let mut session = s();
+    run(&mut session, "file.options", json!({"defaultZoom": 125}));
+    run(&mut session, "text.insert", json!({"text": "Keep this synthetic document"}));
+    run(&mut session, "view.zoom", json!({"value": 175}));
+    let first = session.document_id();
+    run(
+        &mut session,
+        "file.open",
+        json!({
+            "path": "synthetic-second-zoom.txt",
+            "data": cmd::insert::base64_encode(b"Second synthetic document")
+        }),
+    );
+    let second = session.document_id();
+    assert_ne!(first, second);
+    assert_eq!(session.documents().len(), 2);
+    assert_eq!(session.view.zoom, 1.25);
+    run(&mut session, "view.zoom", json!({"value": 160}));
+    session.activate(first).unwrap();
+    assert!(session.dirty, "the unsaved first document remains open");
+    assert_eq!(session.view.zoom, 1.75);
+    run(&mut session, "file.options", json!({"defaultZoom": 200}));
+    assert_eq!(session.view.zoom, 1.75, "changing defaults leaves the current view alone");
+    session.activate(second).unwrap();
+    assert_eq!(session.view.zoom, 1.6, "activating an open document keeps its own zoom");
+}
+
+/// #2080: replacing the last closed document uses configured defaults without changing legacy views.
+#[test]
+fn default_document_zoom_applies_when_closing_the_last_document() {
+    for (preference, zoom, fit) in [(json!(125), 1.25, ""), (json!("pageWidth"), 1.0, "pageWidth")] {
+        let mut session = s();
+        run(&mut session, "file.options", json!({"defaultZoom": preference}));
+        run(&mut session, "view.zoom", json!({"value": 175}));
+        let closed = session.document_id();
+        session.close_document(closed).unwrap();
+        assert_ne!(session.document_id(), closed);
+        assert_eq!(session.documents().len(), 1);
+        assert_eq!(session.view.zoom, zoom);
+        assert_eq!(session.view.fit, fit);
+        assert!(!session.dirty && session.doc.settings.zoom.is_none());
+    }
+    let mut legacy = s();
+    legacy.view.zoom = 0.8;
+    legacy.view.fit = "onePage".into();
+    let closed = legacy.document_id();
+    legacy.close_document(closed).unwrap();
+    assert_eq!(legacy.view.zoom, 0.8, "no configured default keeps the previous zoom");
+    assert_eq!(legacy.view.fit, "onePage");
+}
+
+/// #2080: invalid options are atomic and legacy saved preferences keep their other values.
+#[test]
+fn default_document_zoom_validates_options_and_saved_preferences() {
+    use wordcraft_doc::{Zoom, ZoomFit};
+    let mut session = s();
+    for value in [json!(0), json!(501), json!(-1), json!(125.5), json!(true), json!({}), json!([]), json!("invalid")] {
+        let prefs = session.prefs.clone();
+        assert!(session.run("file.options", &json!({"defaultZoom": value, "units": "centimeters"})).is_err());
+        assert_eq!(session.prefs, prefs);
+    }
+    run(&mut session, "file.options", json!({"defaultZoom": "onePage", "overrideDocumentZoom": true}));
+    assert_eq!(session.prefs.default_zoom, Some(Zoom { percent: 100, fit: Some(ZoomFit::OnePage) }));
+    let before = session.prefs.clone();
+    assert!(session.run("file.options", &json!({"defaultZoom": 200, "overrideDocumentZoom": "yes"})).is_err());
+    assert_eq!(session.prefs, before);
+    run(&mut session, "file.options", json!({"defaultZoom": null}));
+    assert!(session.prefs.default_zoom.is_none());
+    for value in [
+        json!(false),
+        json!("onePage"),
+        json!({"percent": 0}),
+        json!({"percent": 501}),
+        json!({"percent": 125.5}),
+        json!({"percent": 100, "fit": "invalid"}),
+    ] {
+        let prefs: crate::Prefs = serde_json::from_value(json!({"defaultZoom": value, "ignoreNumbers": false})).unwrap();
+        assert!(prefs.default_zoom.is_none());
+        assert!(!prefs.ignore_numbers);
+    }
+    let legacy: crate::Prefs = serde_json::from_value(json!({"ignoreNumbers": false})).unwrap();
+    assert!(legacy.default_zoom.is_none() && !legacy.override_document_zoom);
+}
+
 /// #3490: `table.cellMargins` preserves existing margins for any sides not passed.
 #[test]
 fn table_cell_margins_preserves_unpassed_sides() {
@@ -17813,6 +18118,59 @@ fn a_single_file_web_page_saved_as_doc_opens_by_content() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn mhtml_pictures_with_case_distinct_paths_survive_docx_conversion() {
+    use wordcraft_doc::InlineObject;
+    // Original synthetic archive. Compare the bytes reached from each paragraph after reopening,
+    // since keeping both media parts alone would miss two references to the same picture.
+    let red = tiny_png();
+    let blue = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(3, 2, image::Rgba([0, 0, 255, 255]))),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let part = |name: &str, png: &[u8]| {
+        let data = wordcraft_formats::model::base64_encode(png);
+        format!(
+            "--B\r\nContent-Type: image/png\r\nContent-Location: https://example.invalid/reports/{name}\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{data}\r\n"
+        )
+    };
+    let upper = part("Item.png", &red);
+    let lower = part("item.png", &blue);
+    for (first, second) in [(&upper, &lower), (&lower, &upper)] {
+        for prefix in ["", "https://example.invalid/reports/"] {
+            let archive = format!(
+                "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=B\r\n\r\n\
+                 --B\r\nContent-Type: text/html\r\nContent-Location: https://example.invalid/reports/index.html\r\n\r\n\
+                 <p><img src=\"{prefix}Item.png\"></p><p><img src=\"{prefix}item.png\"></p>\r\n{first}{second}--B--\r\n"
+            );
+            let chunk = docx_with_chunk(r#"<w:altChunk r:id="rIdC"/>"#, "mht", "message/rfc822", archive.as_bytes());
+            for (name, bytes) in [("report.mht", archive.as_bytes()), ("chunk.docx", chunk.as_slice())] {
+                let doc = crate::io::open_bytes(name, bytes).unwrap();
+                let saved = crate::io::save_bytes("converted.docx", &doc).unwrap();
+                let reopened = crate::io::open_bytes("converted.docx", &saved).unwrap();
+                let pictures: Vec<_> = reopened
+                    .para_paths(StoryRef::Body)
+                    .iter()
+                    .filter_map(|path| reopened.para(StoryRef::Body, path))
+                    .map(|para| {
+                        para.objects
+                            .iter()
+                            .filter_map(|object| match object {
+                                InlineObject::Image { media, .. } => Some(reopened.media[media].as_slice()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                assert_eq!(pictures, [vec![red.as_slice()], vec![blue.as_slice()]], "{name}, prefix {prefix:?}");
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn alt_chunks_open_in_place_as_word_brings_them_in() {
     let png = wordcraft_formats::model::base64_encode(&tiny_png());
     let mht = format!(
@@ -17917,6 +18275,41 @@ fn text_from_file_brings_the_files_pictures() {
     assert_eq!(listed.len(), 1);
     assert_ne!(listed[0], our_list);
     assert!(s.doc.numbering.level(listed[0], 0).is_some_and(|l| l.format == wordcraft_doc::section::NumFormat::Bullet));
+}
+
+#[test]
+fn page_keys_and_clicks_stay_on_the_target_copy_of_a_repeated_table_heading() {
+    use wordcraft_doc::{Block, Document, Paragraph, Table, para_block};
+
+    // One tall body row per page, all under the same heading.
+    let mut table = Table::new(4, 1, 360.0);
+    table.rows[0].props.header = true;
+    table.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Heading", Default::default()))];
+    for row in table.rows.iter_mut().skip(1) {
+        row.props.height = Some(400.0);
+        row.props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+    }
+    let mut doc = Document::new();
+    doc.body.insert(0, Arc::new(Block::Table(table)));
+    let mut s = Session::new(doc);
+    run(&mut s, "caret.docStart", json!({}));
+    let heading = s.sel.focus.clone();
+    let layout = s.layout();
+    assert!(layout.pages.len() >= 3);
+    let at = layout.caret(&heading).unwrap();
+    for (command, target) in [("caret.pageDown", 1), ("caret.pageDown", 2), ("caret.pageUp", 1)] {
+        run(&mut s, command, json!({}));
+        assert_eq!(s.sel.focus.path, heading.path);
+        assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, target, "{command}");
+    }
+    run(&mut s, "caret.set", json!({"page": 2, "x": at.x, "y": at.top + at.height / 2.0}));
+    assert_eq!(s.sel.focus.path, heading.path);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 2);
+    assert_eq!(layout.caret_on(&heading, layout.pages.len()).unwrap().page, at.page);
+
+    // Document Start must still go to the original row, even from the same offset.
+    run(&mut s, "caret.docStart", json!({}));
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, at.page);
 }
 
 #[test]

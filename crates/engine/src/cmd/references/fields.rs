@@ -2,8 +2,8 @@ use crate::cmd::table_formula::{FormulaBookmarks, evaluate_field_with_bookmarks}
 
 use super::numbers::{body_bookmark_paths, para_numbers, ref_number};
 use super::properties::{
-    bookmark_ends_in_its_paragraph, bookmark_text, bookmark_text_at, count_text, date_picture, doc_property, doc_property_arg, new_property_value,
-    set_summary_property, summary_property, text_result,
+    bookmark_ends_in_its_paragraph, bookmark_holds_equation, bookmark_text_at, count_text, date_picture, doc_property, doc_property_arg,
+    new_property_value, set_summary_property, summary_property, text_result,
 };
 use super::toc::{heading_style_level, update_toc};
 use super::{
@@ -293,8 +293,9 @@ pub const REFERENCE_NOT_FOUND: &str = "Error! Reference source not found.";
 /// `\p` ("above" or "below") and the paragraph number switches `\r`, `\n` and `\w` keep the
 /// stored result, and so does a REF to a bookmark that ends in a later paragraph: Word shows such
 /// a bookmark's paragraphs as paragraphs of the result, which a field's one-paragraph result
-/// can't hold (measured in Word for Windows). A bookmark in a header, footer, footnote, endnote,
-/// comment or text box is found too, and a REF to it shows that text as `stored` holds it, its
+/// can't hold (measured in Word for Windows). A REF to a bookmark holding an equation keeps it too:
+/// a plain text result can't show the equation, only its linear source. A bookmark in a header,
+/// footer, footnote, endnote, comment or text box is found too, and a REF to it shows that text as `stored` holds it, its
 /// own fields not yet refreshed, as Word's output does (measured in Word for Windows). The
 /// document's bookmarks are looked up once, and each bookmark's text read once, however many
 /// fields refer to it. `error` is what a REF to a missing bookmark shows ([`REFERENCE_NOT_FOUND`]
@@ -325,7 +326,9 @@ fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, 
             };
             let text = texts.entry(target.to_string()).or_insert_with(|| {
                 let source = if start.story == StoryRef::Body { doc } else { stored };
-                bookmark_ends_in_its_paragraph(source, target, start).then(|| bookmark_text_at(source, target, start)).flatten()
+                (bookmark_ends_in_its_paragraph(source, target, start) && !bookmark_holds_equation(source, target, start))
+                    .then(|| bookmark_text_at(source, target, start))
+                    .flatten()
             });
             if let Some(r) = text.clone() {
                 out.push((StoryRef::Body, path.clone(), k, text_result(instr, r)));
@@ -333,6 +336,21 @@ fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, 
         }
     }
     out
+}
+
+/// What a REF to `target` showing `result` shows after an update: the bookmark's text, else the
+/// value a SET field gave the name (the first of `sets` that has it). `None` keeps `result`: one to
+/// a bookmark holding an equation does, as a plain text result can't hold the equation, only its
+/// linear source.
+fn updated_ref(doc: &wordcraft_doc::Document, target: &str, result: &str, sets: [&std::collections::HashMap<String, String>; 2]) -> Option<String> {
+    let Some((_, start)) = doc.bookmarks().into_iter().find(|(n, _)| n == target) else {
+        let key = target.to_lowercase();
+        return sets.iter().find_map(|set| set.get(&key)).cloned();
+    };
+    if !result.is_empty() && bookmark_holds_equation(doc, target, &start) {
+        return None;
+    }
+    bookmark_text_at(doc, target, &start)
 }
 
 /// The bookmarks outside the body (headers, footers, notes, comments and text boxes), in story
@@ -557,10 +575,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                             let paths = bookmark_paths.get_or_insert_with(|| body_bookmark_paths(&s.doc));
                             paths.get(target).and_then(|tp| ref_number(numbers, tp, from, sw))
                         } else {
-                            bookmark_text(&s.doc, target).or_else(|| {
-                                let key = target.to_lowercase();
-                                set.get(&key).or_else(|| last_set.get(&key)).cloned()
-                            })
+                            updated_ref(&s.doc, target, result, [&set, &last_set])
                         }
                     } else if !has_switch(instr, 'p') {
                         pages.get(target).map(|(num, page_fmt)| {
@@ -657,6 +672,17 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
 /// (`fields.updateAll`) and not on open, again as Word does. A field carrying `w:fldLock` keeps
 /// its stored result, which is what the lock is for.
 pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
+    refresh_stored_fields(doc, false);
+}
+
+/// A new document has no creation stamp yet. Show the date that saving it would stamp, as
+/// Update Field does. Read existing summary values without executing fields that set them.
+/// The template reader has already refreshed DATE and TIME.
+pub(crate) fn refresh_template_fields(doc: &mut wordcraft_doc::Document) {
+    refresh_stored_fields(doc, true);
+}
+
+fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool) {
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(doc.parts.keys().copied().map(StoryRef::Part)).collect();
     for story in stories {
         for path in doc.para_paths(story) {
@@ -665,26 +691,50 @@ pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
             for (k, o) in p.objects.iter().enumerate() {
                 let InlineObject::Field { instr, locked: false, .. } = o else { continue };
                 let name = wordcraft_layout::fields::field_name(instr);
-                if !matches!(name.as_str(), "DATE" | "TIME") {
-                    continue;
-                }
-                // Word's default picture when the code carries no `\@` switch.
-                let lang = field_lang(doc, p, k);
-                let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
-                updates.push((k, text_result(instr, crate::cmd::insert::format_date_in(&pic, lang.as_deref()))));
+                let text = match name.as_str() {
+                    "DATE" | "TIME" if !from_template => current_date_text(doc, p, k, instr, &name),
+                    "CREATEDATE" if from_template => current_date_text(doc, p, k, instr, &name),
+                    "DOCPROPERTY" if from_template => {
+                        let Some(property) = doc_property_arg(instr) else { continue };
+                        if !matches!(
+                            property.to_ascii_lowercase().as_str(),
+                            "author" | "creator" | "title" | "subject" | "keywords" | "comments" | "description"
+                        ) {
+                            continue;
+                        }
+                        let Some(value) = doc_property(doc, &doc.core, &property).filter(|v| !v.is_empty()) else { continue };
+                        value
+                    }
+                    "TITLE" | "SUBJECT" | "AUTHOR" | "KEYWORDS" | "COMMENTS" if from_template => {
+                        let value = summary_property(&doc.core, &name);
+                        if value.is_empty() || new_property_value(instr).is_some() {
+                            continue;
+                        }
+                        value.to_owned()
+                    }
+                    _ => continue,
+                };
+                updates.push((k, text_result(instr, text)));
             }
             if updates.is_empty() {
                 continue;
             }
             let Ok(para) = doc.para_mut(story, &path) else { continue };
             for (k, r) in updates {
-                if let Some(InlineObject::Field { result, .. }) = para.objects.get_mut(k) {
+                if let Some(InlineObject::Field { result, dirty, .. }) = para.objects.get_mut(k) {
                     *result = r;
+                    *dirty = false;
                 }
             }
             para.touch();
         }
     }
+}
+
+fn current_date_text(doc: &wordcraft_doc::Document, p: &Paragraph, k: usize, instr: &str, name: &str) -> String {
+    let lang = field_lang(doc, p, k);
+    let pic = date_picture(instr).unwrap_or_else(|| default_picture(name, lang.as_deref()));
+    crate::cmd::insert::format_date_in(&pic, lang.as_deref())
 }
 
 /// Resolve a field object's language through the paragraph and document defaults.
@@ -713,8 +763,14 @@ fn created_at(stamp: &str) -> Option<(u64, i64)> {
 
 /// Word's default date or time picture when a field instruction carries no `\@` picture switch.
 fn default_picture(name: &str, lang: Option<&str>) -> String {
-    if name == "TIME" { crate::cmd::insert::default_time_picture(lang).into() } else { crate::cmd::insert::default_date_picture(lang).into() }
+    let us_english = lang.is_none_or(|tag| matches!(tag.trim().to_ascii_lowercase().as_str(), "" | "en" | "en-us" | "en_us"));
+    match name {
+        "TIME" => crate::cmd::insert::default_time_picture(lang).into(),
+        "CREATEDATE" | "SAVEDATE" if us_english => "M/d/yy h:mm:ss am/pm".into(),
+        _ => crate::cmd::insert::default_date_picture(lang).into(),
+    }
 }
+
 /// Most names SET fields give values.
 const MAX_SET: usize = 10_000;
 
@@ -742,4 +798,21 @@ fn set_values(s: &Session, paths: &[(StoryRef, Path)]) -> std::collections::Hash
         }
     }
     out
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::default_picture;
+
+    #[test]
+    fn us_timestamp_defaults_include_seconds() {
+        for field in ["SAVEDATE", "CREATEDATE"] {
+            let picture = default_picture(field, Some("en-US"));
+            let shown = crate::cmd::insert::format_date_parts(&picture, 2026, 12, 20, (5, 0, 0), 0);
+            assert_eq!(shown, "12/20/26 5:00:00 AM", "{field}");
+        }
+        assert_eq!(default_picture("DATE", Some("en-US")), "M/d/yyyy");
+        assert_eq!(default_picture("TIME", Some("en-US")), "h:mm am/pm");
+        assert_eq!(default_picture("CREATEDATE", Some("de-DE")), "dd.MM.yyyy");
+    }
 }
