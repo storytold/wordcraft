@@ -69,6 +69,108 @@ fn doc_with_inserted_text(prefix: &str, inserted: &str, suffix: &str) -> Documen
 }
 
 #[test]
+fn compare_refuses_protected_original_with_body_deletion() {
+    let doc = doc_with_deleted_text("Draft original body.", "Draft ");
+    assert_protected_compare_refusal(doc, "protected-body", Some(DeletionStory::Body));
+}
+
+#[test]
+fn compare_refuses_protected_original_without_revisions() {
+    assert_protected_compare_refusal(Document::from_text("Original body."), "protected-no-revisions", None);
+}
+
+#[test]
+fn compare_refuses_protected_original_with_header_deletion() {
+    let mut doc = Document::from_text("Original body.");
+    let header = doc_with_deleted_text("Draft header.", "Draft ");
+    doc.revisions = header.revisions;
+    doc.last_section.headers.default = Some(doc.add_part(wordcraft_doc::PartKind::Header, header.body));
+    assert_protected_compare_refusal(doc, "protected-header", Some(DeletionStory::Header));
+}
+
+enum DeletionStory {
+    Body,
+    Header,
+}
+
+// #11181: the fixtures are generated here from our own text and revision marks. Tracking is
+// deliberately off in settings: the protection mode alone must prevent Compare.
+fn assert_protected_compare_refusal(mut doc: Document, tag: &str, deletion_in: Option<DeletionStory>) {
+    doc.settings.protection = Some("trackedChanges".into());
+    doc.settings.track_changes = false;
+    let path = save_temp_docx(&doc, tag);
+    let original = crate::io::open_path(&path).unwrap();
+    assert_eq!(original.settings.protection.as_deref(), Some("trackedChanges"));
+    assert!(!original.settings.track_changes);
+    let body = original.body[0].as_para().unwrap();
+    assert_eq!(body.props_of_char(0).del.is_some(), matches!(deletion_in, Some(DeletionStory::Body)));
+    if matches!(deletion_in, Some(DeletionStory::Header)) {
+        let header_id = original.last_section.headers.default.unwrap();
+        assert!(original.parts[&header_id].blocks[0].as_para().unwrap().props_of_char(0).del.is_some());
+    }
+    assert_eq!(original.revisions.is_empty(), deletion_in.is_none());
+
+    let mut open = Session::new(original);
+    let before = open.doc.clone();
+    let revised = json!({"text": "Revised body."});
+    let open_result = open.run("review.compare", &revised);
+
+    // Call the handler without Session::run's rollback to catch a late protection check.
+    let mut direct = Session::new(before.clone());
+    let direct_result = super::compare::compare(&mut direct, &revised);
+
+    let mut other = Session::new(Document::from_text("Unrelated open document."));
+    let other_before = other.doc.clone();
+    let file_result = other.run("review.compare", &json!({"original": path.to_string_lossy(), "text": "Revised body."}));
+    assert_eq!(crate::io::open_path(&path).unwrap(), before);
+    std::fs::remove_file(&path).unwrap();
+
+    for result in [open_result, direct_result, file_result] {
+        assert!(
+            matches!(&result, Err(CmdError::Disabled(message)) if message.contains("document protection is in effect")),
+            "expected a document protection refusal, got {result:?}"
+        );
+    }
+    assert_eq!(open.doc, before);
+    assert_eq!(direct.doc, before);
+    assert_eq!(other.doc, other_before);
+}
+
+#[test]
+fn compare_accepts_unprotected_original_file_with_protected_document_open() {
+    let mut open = Document::from_text("Unrelated open document.");
+    open.settings.protection = Some("trackedChanges".into());
+    let mut session = Session::new(open);
+    let original = Document::from_text("Original body.");
+    let path = save_temp_docx(&original, "unprotected-original");
+
+    let result = session.run("review.compare", &json!({"original": path.to_string_lossy(), "text": "Revised body."}));
+    std::fs::remove_file(&path).unwrap();
+
+    result.expect("Compare should use the unprotected original file");
+    assert_eq!(reject_all_text(&session.doc, StoryRef::Body), original.plain_text(StoryRef::Body));
+}
+
+#[test]
+fn compare_accepts_original_with_tracked_changes_protection_enforcement_off() {
+    let mut doc = doc_with_deleted_text("Draft original body.", "Draft ");
+    doc.settings.protection = Some("trackedChanges".into());
+    // Unmeasured in Word. Keep our current behavior for an explicit enforcement="0" in settings.
+    let xml = String::from_utf8(wordcraft_docx::write_flat(&doc).unwrap()).unwrap();
+    let xml_off = xml.replace(r#"w:enforcement="1""#, r#"w:enforcement="0""#);
+    assert_ne!(xml_off, xml);
+    let original = crate::io::open_bytes("unenforced.xml", xml_off.as_bytes()).unwrap();
+    assert!(original.settings.protection.is_none());
+    assert!(original.body[0].as_para().unwrap().props_of_char(0).del.is_some());
+
+    let mut session = Session::new(original);
+    let result = session.run("review.compare", &json!({"text": "Revised body."})).unwrap();
+    assert!(result["changes"].as_u64().unwrap() > 0);
+    assert_eq!(accept_all_text(&session.doc, StoryRef::Body), "Revised body.");
+    assert_eq!(reject_all_text(&session.doc, StoryRef::Body), "original body.");
+}
+
+#[test]
 fn compare_does_not_resurrect_preexisting_tracked_deletion_in_base() {
     let base = doc_with_deleted_text("The draft audit timetable was agreed.", "draft ");
     let rev = Document::from_text("The audit timetable was agreed.");
@@ -553,10 +655,13 @@ fn combine_word_diff_does_not_overmark_expanded_objects_after_deleted_prefix() {
     let (combined_field, _) = combine_docs(&orig_field, &rev_field.doc, "combine-rev-word-diff-field");
     assert_all_revision_indices_valid(&combined_field.doc);
     let fp = combined_field.doc.body[0].as_para().unwrap();
-    let pre_off = fp.text.find("predraft ").unwrap();
+    // The revised field stays one live object (#6268); the original's "predraft" text is the deletion.
+    let pre_off = fp.text.find("pre\u{FFFC} ").unwrap();
+    let field_off = pre_off + "pre".len();
     assert!(fp.props_of_char(pre_off).del.is_some(), "deleted prefix must stay deleted");
-    assert!(fp.props_of_char(pre_off + "pre".len()).del.is_none(), "live field result must not inherit prefix deletion");
-    assert!(fp.props_of_char(pre_off + "predraft".len()).del.is_none(), "live trailing space must not inherit prefix deletion");
+    assert!(matches!(fp.object_at(field_off), Some(InlineObject::Field { .. })), "the field stays a field");
+    assert!(fp.props_of_char(field_off).del.is_none(), "live field must not inherit prefix deletion");
+    assert!(fp.props_of_char(field_off + '\u{FFFC}'.len_utf8()).del.is_none(), "live trailing space must not inherit prefix deletion");
     assert_eq!(accept_all_text(&combined_field.doc, StoryRef::Body), "The draft audit.");
     assert_eq!(reject_all_text(&combined_field.doc, StoryRef::Body), "The predraft audit.");
 
@@ -605,10 +710,13 @@ fn combine_word_diff_does_not_overmark_expanded_objects_after_deleted_prefix() {
     let (combined_del_field, _) = combine_docs(&orig_field, &rev_del_field, "combine-rev-word-diff-del-field");
     assert_all_revision_indices_valid(&combined_del_field.doc);
     let dfp = combined_del_field.doc.body[0].as_para().unwrap();
-    let df_pre = dfp.text.find("predraft ").unwrap();
+    // The deleted field stays one object (#6268); the original's "predraft" text is deleted.
+    let df_pre = dfp.text.find("pre\u{FFFC} ").unwrap();
+    let df_field = df_pre + "pre".len();
     assert!(dfp.props_of_char(df_pre).del.is_none(), "live prefix before deleted field must stay live");
-    assert!(dfp.props_of_char(df_pre + "pre".len()).del.is_some(), "deleted field result must stay deleted");
-    assert!(dfp.props_of_char(df_pre + "predraft".len()).del.is_none(), "live trailing space after deleted field must stay live");
+    assert!(matches!(dfp.object_at(df_field), Some(InlineObject::Field { .. })), "the field stays a field");
+    assert!(dfp.props_of_char(df_field).del.is_some(), "deleted field must stay deleted");
+    assert!(dfp.props_of_char(df_field + '\u{FFFC}'.len_utf8()).del.is_none(), "live trailing space after deleted field must stay live");
     assert_eq!(accept_all_text(&combined_del_field.doc, StoryRef::Body), "The pre audit.");
     assert_eq!(reject_all_text(&combined_del_field.doc, StoryRef::Body), "The predraft audit.");
 }

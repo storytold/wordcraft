@@ -264,6 +264,8 @@ pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> Cmd
 
 /// Cut the selection, selected object, or whole table cells to the clipboard and remove it from the document.
 fn cut(s: &mut Session, _: &Value) -> CmdResult {
+    // What the deletion takes goes to the clipboard too.
+    super::controls::take_whole_check_box(s);
     let whole = super::table::selected_table(s);
     let r = copy_with(s, whole.as_ref())?;
     // A whole table selected: Cut removes the table, as Delete Table does (#1744). With Track
@@ -271,7 +273,23 @@ fn cut(s: &mut Session, _: &Value) -> CmdResult {
     if !s.doc.settings.track_changes
         && let Some(tp) = &whole
     {
-        super::table::delete_table_at(s, tp)?;
+        // A column through a merged cell can reach both ends of the text without selecting
+        // every cell. We copied the whole table, so clear all its cells but keep the grid.
+        if let Some(range) = s.cell_range()
+            && let Some(t) = s.doc.table(range.story, tp)
+            && (range.table != *tp || range.cells(t).len() != t.rows.iter().map(|row| row.cells.len()).sum::<usize>())
+        {
+            let all = crate::CellRange {
+                story: range.story,
+                table: tp.clone(),
+                rows: (0, t.rows.len().saturating_sub(1)),
+                cols: (0, t.cols().saturating_sub(1)),
+                stream: true,
+            };
+            super::table::clear_range_cells(s, &all)?;
+        } else {
+            super::table::delete_table_at(s, tp)?;
+        }
         super::controls::restore_placeholder(s)?;
         return Ok(r);
     }
@@ -296,6 +314,7 @@ const SPIKE: &str = "Spike";
 
 /// Ctrl+F3: cut the selection to the end of the Spike. The clipboard is left alone.
 fn spike(s: &mut Session, _: &Value) -> CmdResult {
+    super::controls::take_whole_check_box(s);
     let (a, b) = s.sel.ordered();
     // Column selection collapses the selection before the command runs.
     if a == b {
@@ -841,6 +860,7 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
     s.find.current = idx;
     if let Some((a, b)) = s.find.results.get(idx).cloned() {
         s.sel = Selection { anchor: a, focus: b };
+        s.pending = None;
     }
     Ok(json!({
         "count": s.find.results.len(),
@@ -897,6 +917,7 @@ fn step(s: &mut Session, dir: i64) -> CmdResult {
     s.find.current = idx;
     if let Some((a, b)) = s.find.results.get(idx).cloned() {
         s.sel = Selection { anchor: a, focus: b };
+        s.pending = None;
     }
     Ok(json!({"index": idx, "count": n}))
 }
@@ -923,7 +944,14 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     let mut replaced = 0;
     // A match already curled as the replacement would curl it is left as it is (#7307).
     if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
-        super::paste_text(s, &f.rep.unwrap_or_default())?;
+        let rep = f.rep.unwrap_or_default();
+        let spanned = if !s.doc.settings.track_changes { capture_spanned_para_state(&s.doc, &f.a, &f.b) } else { Vec::new() };
+        let parts_count = rep.split(['\r', '\u{2029}']).count();
+        super::paste_text(s, &rep)?;
+        restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned);
+        if parts_count > 1 && spanned.len() > 1 {
+            direct_new_paras(s, &f.a);
+        }
         s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
     }
@@ -1008,6 +1036,8 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     }
     let n: usize = found.iter().map(Vec::len).sum();
     let saved_sel = s.sel.clone();
+    // Formatting that waits at the caret is for typing there: the replacements go in without it.
+    let waiting = (s.pending.take(), s.pending_at.take());
     let orig_story = saved_sel.focus.story;
     let mut orig_story_sel = None;
     // The main text comes last, so under Track Changes keep the selection from the caret's own
@@ -1019,11 +1049,92 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
             orig_story_sel = Some(s.sel.clone());
         }
     }
+    // It waits on unless the caret has gone to a replacement, even one that ends at its old offset.
+    if orig_story_sel.is_none() {
+        (s.pending, s.pending_at) = waiting;
+    }
     if s.doc.settings.track_changes {
         s.sel = orig_story_sel.unwrap_or(saved_sel);
+    } else {
+        // The selection has gone along with its text (`keep_place`), and what belongs to it follows:
+        // whole cells that are selected, and formatting that Backspace carried over to the caret.
+        if let Some(crate::ColumnBlock { sel, cells: Some(cells), .. }) = &mut s.column {
+            *sel = s.sel.clone();
+            // The table may have moved down or up. The path of its first selected cell starts with its own.
+            cells.table.0.iter_mut().zip(&sel.anchor.path.0).for_each(|(i, now)| *i = *now);
+        }
+        if s.pending_at.is_some() {
+            s.pending_at = Some(s.sel.focus.clone());
+        }
     }
     s.status = format!("All done. We made {n} replacements.");
     Ok(json!({"replaced": n}))
+}
+
+/// Captures `(props, mark)` for every paragraph in the same container from `a` through `b`
+/// when `a` and `b` span multiple paragraphs.
+fn capture_spanned_para_state(doc: &wordcraft_doc::Document, a: &Pos, b: &Pos) -> Vec<(wordcraft_doc::ParaProps, wordcraft_doc::CharProps)> {
+    if a.story != b.story || a.path == b.path || a.path.0.len() != b.path.0.len() {
+        return Vec::new();
+    }
+    let Some((&i0, prefix_a)) = a.path.0.split_last() else { return Vec::new() };
+    let Some((&im, prefix_b)) = b.path.0.split_last() else { return Vec::new() };
+    if prefix_a != prefix_b || im <= i0 {
+        return Vec::new();
+    }
+    (i0..=im)
+        .filter_map(|idx| {
+            let mut path = prefix_a.to_vec();
+            path.push(idx);
+            let p = doc.para_at(&Pos { story: a.story, path: wordcraft_doc::Path(path), off: 0 })?;
+            Some((p.props.clone(), p.mark.clone()))
+        })
+        .collect()
+}
+
+/// Reapplies captured `(props, mark)` from `spanned` to the `parts_count` paragraphs created
+/// starting at `start` when a cross-paragraph match is replaced with `parts_count > 1` parts.
+fn restore_spanned_para_state(
+    doc: &mut wordcraft_doc::Document,
+    start: &Pos,
+    parts_count: usize,
+    spanned: &[(wordcraft_doc::ParaProps, wordcraft_doc::CharProps)],
+) {
+    if parts_count <= 1 || spanned.len() <= 1 {
+        return;
+    }
+    let Some((&i0, prefix)) = start.path.0.split_last() else { return };
+    for k in 0..parts_count {
+        let src = if k == parts_count - 1 { &spanned[spanned.len() - 1] } else { spanned.get(k).unwrap_or(&spanned[spanned.len() - 1]) };
+        let mut path = prefix.to_vec();
+        path.push(i0.saturating_add(k as u32));
+        if let Ok(p) = doc.para_mut(start.story, &wordcraft_doc::Path(path)) {
+            p.props = src.0.clone();
+            p.mark = src.1.clone();
+            p.touch();
+        }
+    }
+}
+
+/// The properties put back over a replacement from `start` to the caret also undo the direction
+/// [`super::paste_text`] took from its letters (#12279). Give it again to the paragraphs that have
+/// no other letters and no direction of their own.
+fn direct_new_paras(s: &mut Session, start: &Pos) {
+    let end = s.sel.focus.clone();
+    let letters = |text: Option<&str>| text.is_some_and(|t| t.chars().any(char::is_alphabetic));
+    for i in start.path.last()..=end.path.last() {
+        let path = start.path.with_last(i);
+        let Some(p) = s.doc.para(start.story, &path) else { continue };
+        let kept = (path == start.path && letters(p.text.get(..start.off))) || (path == end.path && letters(p.text.get(end.off..)));
+        if !kept
+            && super::no_direction_set(s, p)
+            && wordcraft_doc::bidi::first_strong_is_rtl(&p.text)
+            && let Ok(p) = s.doc.para_mut(start.story, &path)
+        {
+            p.props.bidi = Some(true);
+            p.touch();
+        }
+    }
 }
 
 /// Replace the matches of one story, last first.
@@ -1036,10 +1147,14 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
             super::paste_text(s, &with)?;
             continue;
         }
+        let spanned = capture_spanned_para_state(&s.doc, &a, &b);
         // Replacing a symbol gives the new text the symbol's formatting, not its own font.
         let props = s.doc.para_at(&a).map(|p| p.props_of_char(a.off).clone().without_symbol()).unwrap_or_default();
+        let len = s.doc.para_at(&b).map_or(0, |p| p.len());
         let mut at = s.doc.delete_range(&a, &b)?;
-        for (k, part) in with.split(['\r', '\u{2029}']).enumerate() {
+        let parts: Vec<&str> = with.split(['\r', '\u{2029}']).collect();
+        let parts_count = parts.len();
+        for (k, part) in parts.into_iter().enumerate() {
             if k > 0 {
                 at = s.doc.split_paragraph(&at)?;
             }
@@ -1047,8 +1162,34 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
                 at = s.doc.insert_text(&at, part, &props)?;
             }
         }
+        restore_spanned_para_state(&mut s.doc, &a, parts_count, &spanned);
+        keep_place(s, &a, &b, len, &at);
     }
     Ok(())
+}
+
+/// Keep the caret and the other end of a selection at their text (#11901), now that the text from `a` to
+/// `b` has given way to new text that ends at `at`. An end that was inside it goes behind the new text.
+/// One that was behind it stays as far from the end of its paragraph, which was `len` long: counted from
+/// `at`, it would miss the marks of a content control that can remain there.
+fn keep_place(s: &mut Session, a: &Pos, b: &Pos, len: usize, at: &Pos) {
+    let new_len = s.doc.para_at(at).map_or(0, |p| p.len());
+    let container = b.path.parent();
+    for end in [&mut s.sel.anchor, &mut s.sel.focus] {
+        if end.story != a.story || *end <= *a {
+            continue;
+        }
+        if *end < *b {
+            *end = at.clone();
+        } else if end.path == b.path {
+            *end = Pos { off: (end.off + new_len).saturating_sub(len), ..at.clone() };
+        } else if end.path.0.starts_with(container)
+            && let Some(block) = end.path.0.get_mut(container.len())
+        {
+            // In a later block: the new text can have more or fewer paragraphs than the old.
+            *block = (*block as usize + at.path.last()).saturating_sub(b.path.last()) as u32;
+        }
+    }
 }
 
 fn goto(s: &mut Session, v: &Value) -> CmdResult {
