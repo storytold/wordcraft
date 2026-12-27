@@ -539,6 +539,10 @@ pub(crate) struct Found {
     /// With smart quotes on, the match already is its replacement with the quotes curled the
     /// same kind (a curly apostrophe a typed `'` found): Replace leaves it and doesn't count it.
     pub keep: bool,
+    /// The marker sequence the replacement would emit strands or duplicates a control
+    /// boundary (or keeps standing a control that can't be edited whose start the match
+    /// captured): the match is never applied and never counts toward the limit.
+    blocked: bool,
 }
 
 /// A stretch of searched text: `len` bytes from `hay` are paragraph `para`'s bytes from `raw`.
@@ -635,9 +639,6 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         .configure(meta::Config::new().nfa_size_limit(Some(1 << 20)))
         .build(&c.pattern)
         .map_err(|e| CmdError::Params(format!("bad pattern: {e}")))?;
-    let locked_starts = std::cell::LazyCell::new(|| {
-        s.doc.control_ranges(story).into_iter().filter(|r| !r.control.lock.can_edit()).map(|r| r.start).collect::<std::collections::HashSet<_>>()
-    });
     let pieces = with_rep.then(|| {
         let index = |name: &str| re.group_info().to_index(regex_automata::PatternID::ZERO, name);
         find_pattern::resolve_names(find_pattern::parse_replace(&f.replace, &opts), &index)
@@ -661,7 +662,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
             _ => chunks.push(i..i + 1),
         }
     }
-    let mut out = Vec::new();
+    let mut out: Vec<Found> = Vec::new();
     let mut caps = re.create_captures();
     let mut regions = match mode {
         SearchMode::ReplaceAll { editable, .. } => editable.map(|ranges| ranges.iter().peekable()),
@@ -784,23 +785,25 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 // Equal strings alone cannot tell a swap of two object markers from an identity.
                 let same_objects = in_place && rep.is_some() && objects.len() == found.matches(OBJ).count();
                 let identity = !objects.is_empty() && same_objects && rep.as_ref() == Some(&find_pattern::as_inserted(&captured(m.range())));
-                // Deletion may remove a whole read-only control. Putting it back around
-                // replacement text would edit it. Skip before counting or curling later quotes.
-                if !identity && objects.iter().any(|(_, pos)| locked_starts.contains(pos)) {
-                    continue;
-                }
+                // Judge the marker sequence the replacement would emit, not the capture
+                // alone: a sequence that strands or duplicates a control boundary blocks
+                // the match, while a removal taking a whole control is allowed through.
+                // Blocked matches are skipped before counting or curling later quotes.
+                let blocked = !identity && control_sequence_blocked(s, story, &a, &b, &objects);
                 let keep = smart && same_objects && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
                     if keep {
                         continue;
                     }
-                    // Reject only the first excess edit. Every story is checked before any edits.
-                    if out.len() >= limit {
-                        return Err(CmdError::Failed(format!("Replace All exceeded {limit} replacements per story. No text was changed.")));
+                    if !blocked {
+                        // Reject only the first excess edit. Every story is checked before any edits.
+                        if out.iter().filter(|f| !f.blocked).count() >= limit {
+                            return Err(CmdError::Failed(format!("Replace All exceeded {limit} replacements per story. No text was changed.")));
+                        }
+                        last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
                     }
-                    last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
                 }
-                out.push(Found { a, b, rep, keep, objects, identity });
+                out.push(Found { a, b, rep, keep, objects, identity, blocked });
                 if !matches!(mode, SearchMode::ReplaceAll { .. }) && out.len() >= MAX_MATCHES {
                     return Ok(out);
                 }
@@ -808,6 +811,115 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         }
     }
     Ok(out)
+}
+
+/// Whether the marker sequence a match's replacement would produce strands or duplicates
+/// a content control boundary, or keeps standing a control that can't be edited whose start
+/// the match captured. The sequence judged is the one that lands: the controls open at the
+/// match, the fragment's own markers once balanced (only complete pairs survive), the
+/// markers the deletion preserves from controls straddling the match, and the closings of
+/// the controls still open afterwards. A removal that takes a whole control — neither of
+/// its markers lands — is permitted.
+fn control_sequence_blocked(s: &Session, story: StoryRef, a: &Pos, b: &Pos, objects: &[(usize, Pos)]) -> bool {
+    let ranges = s.doc.control_ranges(story);
+    if ranges.is_empty() {
+        return false;
+    }
+    // The ranges the match overlaps: a marker of theirs inside it, or the control open across it.
+    let involved: Vec<usize> = (0..ranges.len()).filter(|&i| ranges[i].start < *b && ranges[i].end >= *a).collect();
+    if involved.is_empty() {
+        return false;
+    }
+    let marker: std::collections::HashMap<Pos, (usize, bool)> =
+        involved.iter().flat_map(|&i| [(ranges[i].start.clone(), (i, true)), (ranges[i].end.clone(), (i, false))]).collect();
+    let captured: std::collections::HashSet<Pos> = objects.iter().map(|(_, pos)| pos.clone()).collect();
+    // The fragment's markers, deduplicated by source as the fragment builder does, then
+    // balanced within the fragment: only markers forming complete pairs land.
+    let mut emitted: Vec<(usize, bool)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (_, pos) in objects {
+        if seen.insert(pos.clone())
+            && let Some(&m) = marker.get(pos)
+        {
+            emitted.push(m);
+        }
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    let mut paired = vec![false; emitted.len()];
+    for (i, &(_, is_start)) in emitted.iter().enumerate() {
+        if is_start {
+            stack.push(i);
+        } else if let Some(j) = stack.pop() {
+            paired[i] = true;
+            paired[j] = true;
+        }
+    }
+    let emitted: Vec<(usize, bool)> = emitted.into_iter().zip(paired).filter(|(_, p)| *p).map(|(e, _)| e).collect();
+    let mut seq: Vec<(usize, bool)> = Vec::new();
+    // Controls open at the match come first, outermost first (ranges are in document order).
+    for &i in &involved {
+        if ranges[i].start < *a {
+            seq.push((i, true));
+        }
+    }
+    seq.extend(emitted);
+    // Markers the deletion preserves from controls straddling the match land after the
+    // inserted fragment, in document order.
+    let mut preserved: Vec<(Pos, usize, bool)> = Vec::new();
+    for &i in &involved {
+        let r = &ranges[i];
+        if r.start < *a && r.end >= *a && r.end < *b {
+            preserved.push((r.end.clone(), i, false));
+        }
+        if r.start >= *a && r.start < *b && r.end >= *b {
+            preserved.push((r.start.clone(), i, true));
+        }
+    }
+    preserved.sort();
+    seq.extend(preserved.iter().map(|&(_, i, is_start)| (i, is_start)));
+    // The closings of the controls whose start landed and whose end stands after the match.
+    let mut tails: Vec<(Pos, usize)> = Vec::new();
+    for &i in &involved {
+        let r = &ranges[i];
+        if r.end >= *b
+            && seq.iter().any(|&(j, is_start)| j == i && is_start)
+            && !seq.iter().any(|&(j, is_start)| j == i && !is_start)
+        {
+            tails.push((r.end.clone(), i));
+        }
+    }
+    tails.sort();
+    seq.extend(tails.iter().map(|&(_, i)| (i, false)));
+    // Walk the landed sequence as one stack: an end that doesn't close the innermost open
+    // start strands a boundary, a start landed twice duplicates one, and a start left open
+    // at the end is stranded.
+    let mut open: Vec<usize> = Vec::new();
+    let mut landed_start = vec![false; ranges.len()];
+    let mut landed_end = vec![false; ranges.len()];
+    for (i, is_start) in seq {
+        if is_start {
+            if landed_start[i] {
+                return true;
+            }
+            landed_start[i] = true;
+            open.push(i);
+        } else {
+            landed_end[i] = true;
+            if open.last() != Some(&i) {
+                return true;
+            }
+            open.pop();
+        }
+    }
+    if !open.is_empty() {
+        return true;
+    }
+    // A control that can't be edited whose start the match captured stays blocked while
+    // the replacement leaves the control standing; taking it whole is permitted.
+    involved.iter().any(|&i| {
+        let r = &ranges[i];
+        !r.control.lock.can_edit() && captured.contains(&r.start) && landed_start[i] && landed_end[i]
+    })
 }
 
 fn read_opts(s: &mut Session, v: &Value) {
@@ -955,7 +1067,7 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     // happened (#6877): a first call that only selects a match reads as `replaced: 0`.
     let mut replaced = 0;
     // A match already curled as the replacement would curl it is left as it is (#7307).
-    if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
+    if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep && !f.blocked) {
         let rep = f.rep.as_deref().unwrap_or_default();
         let spanned = if !s.doc.settings.track_changes { capture_spanned_para_state(&s.doc, &f.a, &f.b) } else { Vec::new() };
         let parts_count = rep.split(['\r', '\u{2029}']).count();
@@ -1040,10 +1152,10 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
         if results.is_empty() {
             continue;
         }
-        super::controls::check_deletions(s, story, results.iter().filter(|f| !f.identity).map(|f| (&f.a, &f.b)))?;
+        super::controls::check_deletions(s, story, results.iter().filter(|f| !f.identity && !f.blocked).map(|f| (&f.a, &f.b)))?;
         found.push(results);
     }
-    let n: usize = found.iter().map(Vec::len).sum();
+    let n: usize = found.iter().flat_map(|v| v.iter()).filter(|f| !f.blocked).count();
     let saved_sel = s.sel.clone();
     // Formatting that waits at the caret is for typing there: the replacements go in without it.
     let waiting = (s.pending.take(), s.pending_at.take());
@@ -1053,7 +1165,7 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     // story (or restore the saved selection if that story had no match, #9063 / #9186).
     for results in found.into_iter().rev() {
         let is_orig = results[0].a.story == orig_story;
-        let changed = results.iter().any(|f| !f.identity);
+        let changed = results.iter().any(|f| !f.identity && !f.blocked);
         replace_found(s, results)?;
         if s.doc.settings.track_changes && is_orig && changed {
             orig_story_sel = Some(s.sel.clone());
@@ -1217,7 +1329,7 @@ fn restore_spanned_para_state(
 /// Replace the matches of one story, last first.
 fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
     for f in results.into_iter().rev() {
-        if f.identity {
+        if f.identity || f.blocked {
             continue;
         }
         if s.doc.settings.track_changes {

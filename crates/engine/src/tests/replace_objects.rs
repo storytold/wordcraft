@@ -329,3 +329,110 @@ fn single_split_replacement_after_a_prefix_keeps_the_drop_cap_on_the_first_parag
     assert_eq!(caps[0], (Some(2), Some(true), Some(6.0), Some("Calibri".into())), "the paragraph holding `A` keeps its drop cap: {caps:?}");
     assert_eq!(caps[1], (None, None, None, None), "the picture paragraph has none: {caps:?}");
 }
+
+#[test]
+fn reordered_markers_from_two_controls_are_refused() {
+    // CodeRabbit (Architecture Minor): a match crossing the closing marker of one
+    // editable control and the opening marker of the next, covering neither in full,
+    // with its captured markers reordered so the fragment pairs the second control's
+    // opening with the first's closing — Document keeps both originals and inserts
+    // the new pair, an extra deletion-locked control. The emitted sequence pairs one
+    // control's start with another's end, so the match is refused.
+    use wordcraft_doc::control::{ContentControl, ControlLock};
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"aabbcc"}));
+    let locked = ContentControl { lock: ControlLock::SdtLocked, ..Default::default() };
+    s.doc.insert_object(&Pos::body(0, 6), InlineObject::ControlEnd, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 4), InlineObject::ControlStart { control: Box::new(locked) }, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 2), InlineObject::ControlEnd, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 0), InlineObject::ControlStart { control: Default::default() }, &Default::default()).unwrap();
+    let before = s.doc.body.clone();
+    let result = run(&mut s, "edit.replaceAll", json!({"text":"(aa\u{fffc}bb)(\u{fffc}cc)","with":r"\2\1","regex":true}));
+    assert_eq!(result["replaced"], 0);
+    assert_eq!(s.doc.body, before, "no extra control is created");
+}
+
+#[test]
+fn whole_content_locked_control_removal_is_not_refused() {
+    // CodeRabbit (Architecture Trivial): a match covering a whole content-locked but
+    // deletable control whose replacement reuses only its opening marker is skipped
+    // by the early check, though fragment balancing discards that bare opening, so
+    // the removal is the permitted whole-control deletion.
+    use wordcraft_doc::control::{ContentControl, ControlLock};
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"old"}));
+    let control = ContentControl { lock: ControlLock::ContentLocked, ..Default::default() };
+    s.doc.insert_object(&Pos::body(0, 3), InlineObject::ControlEnd, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 0), InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+    let result = run(&mut s, "edit.replaceAll", json!({"text":"(\u{fffc})old(\u{fffc})","with":"${1}new","regex":true}));
+    assert_eq!(result["replaced"], 1);
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.text, "new");
+    assert!(p.objects.is_empty());
+    assert!(s.doc.control_ranges(wordcraft_doc::StoryRef::Body).is_empty());
+}
+
+#[test]
+fn reused_exception_start_is_not_copied_or_left_unmatched() {
+    // CodeRabbit (Architecture Major): exception (range-permission) markers are not
+    // on the once-only list and are never balanced, so a capture holding an exception
+    // start but not its end, reused twice, leaves two starts and one end; the
+    // unmatched start runs to the end of the story, widening the exception.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"abcd"}));
+    s.doc.insert_object(&Pos::body(0, 3), InlineObject::PermEnd { id: 1 }, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 0), InlineObject::PermStart { id: 1, group: String::new(), editor: "a@x".into() }, &Default::default()).unwrap();
+    run(&mut s, "edit.replaceAll", json!({"text":"(\u{fffc}ab)","with":"$1 $1","regex":true}));
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.text, "ab abc\u{fffc}d");
+    assert!(!p.objects.iter().any(|o| matches!(o, InlineObject::PermStart { .. })), "the unmatched start is dropped, not copied: {:?}", p.objects);
+    assert!(s.doc.perm_ranges().is_empty(), "no exception survives widened: {:?}", s.doc.perm_ranges());
+}
+
+#[test]
+fn inverted_permission_pair_is_dropped_whole() {
+    // CodeRabbit (Architecture Major): captured markers can be reordered so another
+    // editor's permission end emits before its start; Document ignores the unmatched
+    // end and extends the later start to the end of the story, widening that grant.
+    // A pair is emitted whole and in order, or not at all.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"aabbcc"}));
+    s.doc.insert_object(&Pos::body(0, 5), InlineObject::PermEnd { id: 1 }, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 4), InlineObject::PermEnd { id: 2 }, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 2), InlineObject::PermStart { id: 2, group: String::new(), editor: "other@x".into() }, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 0), InlineObject::PermStart { id: 1, group: String::new(), editor: "me@x".into() }, &Default::default()).unwrap();
+    run(&mut s, "edit.replaceAll", json!({"text":"(\u{fffc}bb)(\u{fffc})","with":r"\2\1","regex":true}));
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.text, "\u{fffc}aabbcc\u{fffc}");
+    assert_eq!(
+        p.objects,
+        vec![
+            InlineObject::PermStart { id: 1, group: String::new(), editor: "me@x".into() },
+            InlineObject::PermEnd { id: 1 },
+        ],
+        "the inverted pair is dropped whole; the outer pair is untouched"
+    );
+    let ranges = s.doc.perm_ranges();
+    assert_eq!(ranges.len(), 1, "only the outer exception remains: {ranges:?}");
+    assert_eq!(ranges[0].id, 1);
+}
+
+#[test]
+fn replace_all_refuses_the_batch_when_a_match_partly_touches_a_content_locked_control() {
+    // CodeRabbit (Architecture Minor): for a match that captures the opening of a
+    // content-locked control and touches its content without covering it whole, the
+    // deletion preflight used to reject the batch before any writes; discarding the
+    // match during capture expansion loses that refusal and the rest of the batch
+    // runs. The batch refuses whole, and nothing changes.
+    use wordcraft_doc::control::{ContentControl, ControlLock};
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"old more and old"}));
+    let control = ContentControl { lock: ControlLock::ContentLocked, ..Default::default() };
+    s.doc.insert_object(&Pos::body(0, 8), InlineObject::ControlEnd, &Default::default()).unwrap();
+    s.doc.insert_object(&Pos::body(0, 0), InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+    let before = s.doc.body.clone();
+    let params = json!({"text":"(\u{fffc})?old","with":"${1}new","regex":true});
+    assert!(s.run("edit.replaceAll", &params).is_err(), "the batch is refused");
+    assert_eq!(s.doc.body, before, "no match in the batch was applied");
+}
+
