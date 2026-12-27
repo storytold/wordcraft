@@ -709,7 +709,9 @@ impl<'a> Flow<'a> {
             && !self.fresh(pb)
             && (need > room + 0.01 || chain_overflows(ctx, self.block, self.laid_width, pb.next_starts_page, room))
         {
-            if !pb.web && chain_starts_at(ctx, self.block) {
+            // Not one at a page's top below nothing but its own space before: moving it would
+            // leave that page empty (#7468).
+            if !pb.web && !self.fresh_start(pb) && chain_starts_at(ctx, self.block) {
                 need = room;
             } else if rp.keep_lines {
                 need = height;

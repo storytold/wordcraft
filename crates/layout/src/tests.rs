@@ -24566,6 +24566,33 @@ fn keep_with_next_chain_longer_than_the_page_starts_on_a_new_one() {
     }
 }
 
+/// A chain too long for a page that begins at the top of one, below nothing but its own space
+/// before, stays there: moving it would leave that page blank.
+#[test]
+fn keep_with_next_chain_longer_than_the_page_at_a_page_top_with_space_before_stays() {
+    crate::test_fonts();
+    for keep_lines in [false, true] {
+        let mut d = Document::new();
+        d.body.clear();
+        let kept = ParaProps {
+            space_before: Some(12.0),
+            space_after: Some(0.0),
+            keep_next: Some(true),
+            keep_lines: Some(keep_lines),
+            line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(1.0)),
+            ..Default::default()
+        };
+        d.body.extend((0..80).map(|i| {
+            let mut x = wordcraft_doc::Paragraph::with_text(&format!("Line {i}"), Default::default());
+            x.props = ParaProps { space_before: if i == 0 { Some(12.0) } else { Some(0.0) }, ..kept.clone() };
+            wordcraft_doc::para_block(x)
+        }));
+        let l = lay(&d);
+        let first = l.caret(&Pos::body(0, 0)).unwrap().page;
+        assert_eq!(first, 0, "keep lines together: {keep_lines}");
+    }
+}
+
 /// A keep-with-next chain of more than eight paragraphs that fits on a fresh page but not in what
 /// is left of this one moves over whole: its first paragraph is not left alone at the bottom
 /// (#6593 review). The look-ahead stopped after eight kept paragraphs, so with paragraph spacing merged
