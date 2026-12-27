@@ -7,8 +7,12 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use serde::Serialize;
@@ -20,12 +24,14 @@ use crate::error::CliError;
 
 type Result<T> = std::result::Result<T, CliError>;
 
-/// Mirror of `wordcraft_validate`'s default `Limits::input_bytes` (512 MiB) so batch workers
+/// Mirror of `wordcraft_validate`'s default `Limits::input_bytes` (512 MiB) so Unix batch workers
 /// enforce the same pre-read and in-read byte ceiling directly on their verified file handle
 /// without re-opening by pathname through `validate_path`.
+#[cfg(unix)]
 const VALIDATE_INPUT_LIMIT_BYTES: usize = 512 << 20;
 
 /// Maximum recursive directory nesting depth for batch walks (matching base `fb22f5b3b`).
+#[cfg(any(unix, windows, test))]
 const MAX_DIR_DEPTH: usize = 64;
 
 /// Heuristic per-worker sizing baseline in MiB (`input_bytes` 512 MiB + `total_bytes` 512 MiB —
@@ -69,54 +75,10 @@ pub(crate) fn part_cache_enabled(setting: Option<&OsStr>) -> bool {
     !matches!(setting.and_then(|v| v.to_str()), Some("off" | "0"))
 }
 
-/// Buffered writer wrapper that never flushes implicitly on drop.
-///
-/// [`BatchSink::finish`] performs the only intended flush on the healthy path. Discarding any
-/// remaining buffered bytes with [`std::io::BufWriter::into_parts`] in `Drop` guarantees that:
-/// - after a `BrokenPipe` or other write error, drop never retries writing to the underlying sink;
-/// - if the underlying `Write` panics, unwinding never triggers a second write.
-struct ExplicitFlushBufWriter<W: Write> {
-    inner: Option<std::io::BufWriter<W>>,
-}
-
-impl<W: Write> ExplicitFlushBufWriter<W> {
-    fn new(inner: W) -> Self {
-        Self { inner: Some(std::io::BufWriter::new(inner)) }
-    }
-}
-
-impl<W: Write> Write for ExplicitFlushBufWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self.inner.as_mut() {
-            Some(writer) => writer.write(buf),
-            None => Ok(buf.len()),
-        }
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        match self.inner.as_mut() {
-            Some(writer) => writer.write_all(buf),
-            None => Ok(()),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self.inner.as_mut() {
-            Some(writer) => writer.flush(),
-            None => Ok(()),
-        }
-    }
-}
-
-impl<W: Write> Drop for ExplicitFlushBufWriter<W> {
-    fn drop(&mut self) {
-        if let Some(writer) = self.inner.take() {
-            let _ = writer.into_parts();
-        }
-    }
-}
-
 /// Entry point from `commands::validate` for batch mode.
+///
+/// Writes directly to `io.out` and flushes after every completed row so results stream as they are
+/// produced rather than sitting in an 8 KiB buffer until the end of the run.
 pub(crate) fn run(a: ValidateArgs, io: &mut Io) -> Result<u8> {
     let jobs = resolve_batch_jobs(a.jobs, available_cores);
     let config = BatchConfig {
@@ -127,8 +89,7 @@ pub(crate) fn run(a: ValidateArgs, io: &mut Io) -> Result<u8> {
         #[cfg(test)]
         spawn_error_at: None,
     };
-    let mut writer = ExplicitFlushBufWriter::new(&mut *io.out);
-    run_batch_to(&a.files, config, &mut writer)
+    run_batch_to(&a.files, config, &mut io.out)
 }
 
 /// Configuration for one streaming batch validation run.
@@ -143,21 +104,28 @@ pub(crate) struct BatchConfig {
 }
 
 /// Classification of an explicit filesystem operand under the batch link policy:
-/// - Real directories are opened by handle and traversed recursively without following directory
-///   symlinks.
+/// - Real directories are traversed recursively without following directory symlinks (on Unix,
+///   opened by directory descriptor and traversed handle-relatively; on Windows, using the
+///   pre-hardening `std::fs::read_dir` walk while safe 128-bit `FILE_ID_INFO` support is deferred
+///   to `craft-libs`).
 /// - Directory symlinks are skipped both as an operand's final component (after stripping trailing
 ///   separators and `.`) and when discovered during recursive walks; explicitly supplied ancestor
 ///   path components (for example `/tmp/...` or `link/nested`) undergo normal OS resolution.
 /// - Explicit file operands (regular files and symlinks to regular files) are validated regardless
 ///   of where a symlink operand's target lives.
-/// - Walk-discovered `*.docx` file symlinks are governed separately by tree containment:
+/// - On Unix, walk-discovered `*.docx` file symlinks are governed separately by tree containment:
 ///   containment and [`FileIdentity`] are established through lookups bound to the selected
 ///   directory handle, and escaping links are skipped silently.
-/// - Broken symlinks and metadata failures yield per-path IO errors.
+/// - Dangling or looping non-`.docx` symlinks encountered during a walk are ignored; broken
+///   `.docx` walk links, explicit broken-symlink operands, and metadata failures yield per-path
+///   IO errors.
 enum PathKind {
     RealDir,
     DirSymlink,
+    #[cfg(unix)]
     File(FileIdentity),
+    #[cfg(not(unix))]
+    File,
     Other,
 }
 
@@ -186,9 +154,10 @@ fn is_dir_operand(path: &Path) -> bool {
 }
 
 /// Classify an explicit operand's final component without following a final directory symlink
-/// regardless of trailing `/` or `/.` spelling. For regular files and symlinks to regular files,
-/// extracts the target object's [`FileIdentity`] directly from the classified object. Explicitly
-/// supplied ancestor components undergo normal OS path resolution.
+/// regardless of trailing `/` or `/.` spelling. On Unix, extracts the target object's
+/// [`FileIdentity`] directly from the classified object. Explicitly supplied ancestor components
+/// undergo normal OS path resolution.
+#[cfg(not(windows))]
 fn classify_path(path: &Path) -> std::io::Result<PathKind> {
     let probe = strip_trailing_dot_and_sep(path);
     let lmd = std::fs::symlink_metadata(&probe)?;
@@ -206,10 +175,27 @@ fn classify_path(path: &Path) -> std::io::Result<PathKind> {
     if final_ft.is_dir() {
         Ok(PathKind::RealDir)
     } else if final_ft.is_file() {
-        Ok(PathKind::File(identify_explicit_regular(path, &final_md)?))
+        #[cfg(unix)]
+        {
+            Ok(PathKind::File(identify_explicit_regular(path, &final_md)?))
+        }
+        #[cfg(not(unix))]
+        {
+            Err(unsupported_platform_error())
+        }
     } else {
         Ok(PathKind::Other)
     }
+}
+
+#[cfg(windows)]
+fn classify_path(path: &Path) -> std::io::Result<PathKind> {
+    windows_compat::classify_path(path).map(|kind| match kind {
+        windows_compat::RawPathKind::RealDir => PathKind::RealDir,
+        windows_compat::RawPathKind::DirSymlink => PathKind::DirSymlink,
+        windows_compat::RawPathKind::File => PathKind::File,
+        windows_compat::RawPathKind::Other => PathKind::Other,
+    })
 }
 
 #[cfg(unix)]
@@ -224,28 +210,13 @@ fn classify_explicit_symlink(path: &Path) -> std::io::Result<PathKind> {
     }
 }
 
-#[cfg(windows)]
-fn classify_explicit_symlink(path: &Path) -> std::io::Result<PathKind> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
-    let md = handle.metadata()?;
-    if md.is_dir() {
-        Ok(PathKind::DirSymlink)
-    } else if md.is_file() {
-        Ok(PathKind::File(FileIdentity::from_windows_handle(&handle, &md)?))
-    } else {
-        Ok(PathKind::Other)
-    }
-}
-
 #[cfg(not(any(unix, windows)))]
 fn classify_explicit_symlink(path: &Path) -> std::io::Result<PathKind> {
     let md = std::fs::metadata(path)?;
     if md.is_dir() {
         Ok(PathKind::DirSymlink)
     } else if md.is_file() {
-        Err(FileIdentity::unsupported())
+        Err(unsupported_platform_error())
     } else {
         Ok(PathKind::Other)
     }
@@ -256,19 +227,9 @@ fn identify_explicit_regular(_path: &Path, md: &std::fs::Metadata) -> std::io::R
     FileIdentity::from_unix_metadata(md)
 }
 
-#[cfg(windows)]
-fn identify_explicit_regular(path: &Path, _md: &std::fs::Metadata) -> std::io::Result<FileIdentity> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
-    let md = handle.metadata()?;
-    FileIdentity::from_windows_handle(&handle, &md)
-}
-
 #[cfg(not(any(unix, windows)))]
-fn identify_explicit_regular(_path: &Path, _md: &std::fs::Metadata) -> std::io::Result<FileIdentity> {
-    Err(FileIdentity::unsupported())
+fn unsupported_platform_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot establish file identity on this platform")
 }
 
 #[cfg(unix)]
@@ -337,275 +298,135 @@ impl StatI64 for u64 {
     }
 }
 
-/// Windows 128-bit object identity abstraction (`FILE_ID_INFO`) and fail-closed probe boundary.
+/// Pre-hardening (`fb22f5b3b`) batch discovery and validation path, active on Windows under
+/// option (a) while a safe 128-bit `FILE_ID_INFO` helper is deferred to `storytold/craft-libs`
+/// under the workspace's `unsafe_code = "forbid"` rule, plus ignoring dangling/looping non-`.docx`
+/// symlinks during directory walks.
 ///
-/// Microsoft documents that `GetFileInformationByHandle`'s 64-bit `(nFileIndexHigh, nFileIndexLow)`
-/// can be nonunique on ReFS, where objects carry 128-bit file identifiers. Rejecting zero alone
-/// cannot establish identity there. Both per-file verification and directory-handle comparison
-/// therefore require the full 64-bit volume serial number and non-zero 128-bit file ID from
-/// `FILE_ID_INFO`, and fail closed with `ErrorKind::Unsupported` whenever only a legacy 64-bit
-/// index or an all-zero / unavailable ID is available.
+/// Compiled on Windows as the active production path and on other hosts under `#[cfg(test)]` so
+/// unit tests exercise this exact code directly at the abstraction boundary.
 #[cfg(any(windows, test))]
-pub(crate) mod windows_identity {
-    use std::io;
+pub(crate) mod windows_compat {
+    use std::path::{Path, PathBuf};
 
-    /// Raw `FILE_ID_INFO` fields queried from an open Windows handle (64-bit volume serial number
-    /// and 128-bit `FILE_ID_128`). `None` signals that `FILE_ID_INFO` is unavailable (for example
-    /// only a legacy 64-bit `BY_HANDLE_FILE_INFORMATION` index is reachable), which fails closed.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct WindowsRawFileIdInfo {
-        pub(crate) volume_serial_number: u64,
-        pub(crate) file_id: [u8; 16],
+    use super::{BatchError, MAX_DIR_DEPTH, is_docx_path, strip_trailing_dot_and_sep};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum RawPathKind {
+        RealDir,
+        DirSymlink,
+        File,
+        Other,
     }
 
-    /// Validated 128-bit Windows filesystem object identifier shared by file and directory checks.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct WindowsObjectId {
-        volume_serial_number: u64,
-        file_id: [u8; 16],
+    pub(crate) fn classify_path(path: &Path) -> std::io::Result<RawPathKind> {
+        let probe = strip_trailing_dot_and_sep(path);
+        let lmd = std::fs::symlink_metadata(&probe)?;
+        let ft = lmd.file_type();
+        if ft.is_symlink() {
+            let md = std::fs::metadata(path)?;
+            return Ok(if md.is_dir() {
+                RawPathKind::DirSymlink
+            } else if md.is_file() {
+                RawPathKind::File
+            } else {
+                RawPathKind::Other
+            });
+        }
+        let final_ft = if probe.as_os_str() != path.as_os_str() {
+            // Re-check the caller's exact spelling so trailing `/` or `/.` on a regular file still
+            // yields the OS's `ENOTDIR` error instead of classifying it as a readable file.
+            std::fs::symlink_metadata(path)?.file_type()
+        } else {
+            ft
+        };
+        Ok(if final_ft.is_dir() {
+            RawPathKind::RealDir
+        } else if final_ft.is_file() {
+            RawPathKind::File
+        } else {
+            RawPathKind::Other
+        })
     }
 
-    impl WindowsObjectId {
-        pub(crate) fn from_probe(probe: Option<WindowsRawFileIdInfo>, object_kind: &str) -> io::Result<Self> {
-            match probe {
-                Some(raw) => {
-                    if raw.file_id == [0u8; 16] {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            format!("cannot establish 128-bit {object_kind} identity on this filesystem"),
-                        ));
-                    }
-                    Ok(Self { volume_serial_number: raw.volume_serial_number, file_id: raw.file_id })
+    pub(crate) fn collect_docx(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut Vec<BatchError>) {
+        if depth > MAX_DIR_DEPTH {
+            errors.push((dir.to_path_buf(), "directory nesting limit exceeded".to_string()));
+            return;
+        }
+        let read = match std::fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(e) => {
+                errors.push((dir.to_path_buf(), format!("cannot read directory: {e}")));
+                return;
+            }
+        };
+        for entry in read {
+            let entry = match entry {
+                Ok(en) => en,
+                Err(e) => {
+                    errors.push((dir.to_path_buf(), format!("cannot read directory entry: {e}")));
+                    continue;
                 }
-                None => Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("cannot establish 128-bit {object_kind} identity: FILE_ID_INFO is unavailable"),
-                )),
+            };
+            let path = entry.path();
+            let kind = match entry.file_type() {
+                Ok(k) => k,
+                Err(e) => {
+                    errors.push((path, format!("cannot read file metadata: {e}")));
+                    continue;
+                }
+            };
+            if kind.is_dir() {
+                collect_docx(&path, depth + 1, out, errors);
+            } else if kind.is_symlink() {
+                if is_docx_path(&path) {
+                    match std::fs::metadata(&path) {
+                        Ok(md) if md.is_file() => out.push(path),
+                        Ok(_) => {}
+                        Err(e) => errors.push((path, format!("cannot read file metadata: {e}"))),
+                    }
+                }
+            } else if kind.is_file() && is_docx_path(&path) {
+                out.push(path);
             }
         }
     }
 
-    /// Per-file Windows object identity combining the full 64-bit volume serial, 128-bit file ID,
-    /// byte length, and last-write timestamp.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct WindowsFileIdentity {
-        id: WindowsObjectId,
-        len: u64,
-        last_write_time: Option<u64>,
-    }
-
-    impl WindowsFileIdentity {
-        pub(crate) fn from_probe(probe: Option<WindowsRawFileIdInfo>, len: u64, last_write_time: Option<u64>) -> io::Result<Self> {
-            let id = WindowsObjectId::from_probe(probe, "file")?;
-            Ok(Self { id, len, last_write_time })
-        }
-
-        pub(crate) fn verify_probe(&self, probe: io::Result<Option<WindowsRawFileIdInfo>>, len: u64, last_write_time: Option<u64>) -> io::Result<()> {
-            let opened = probe
-                .and_then(|p| Self::from_probe(p, len, last_write_time))
-                .map_err(|e| io::Error::other(format!("cannot verify file identity: {e}")))?;
-            if opened == *self { Ok(()) } else { Err(io::Error::other("file changed between discovery and validation")) }
-        }
-    }
-
-    /// Query a live Windows handle for `FILE_ID_INFO`.
-    ///
-    /// Workspace lints enforce `unsafe_code = "forbid"` and no safe crate in `Cargo.lock` wraps
-    /// `GetFileInformationByHandleEx(FileIdInfo)`. Until a safe `FILE_ID_INFO` helper is provided
-    /// (for example in `storytold/craft-libs`), this fails closed by returning `Ok(None)` rather
-    /// than relying on the 64-bit `GetFileInformationByHandle` index.
-    #[cfg(windows)]
-    pub(crate) fn query_handle_file_id(_handle: &std::fs::File) -> io::Result<Option<WindowsRawFileIdInfo>> {
-        Ok(None)
-    }
-}
-
-/// Windows directory-enumeration root preservation and handle-binding policy.
-///
-/// `cap-primitives 4.0.3`'s `read_base_dir` reconstructs a path via `GetFinalPathNameByHandleW`
-/// and strips exactly four characters, turning extended UNC roots (`\\?\UNC\server\share\tree`)
-/// into relative paths (`UNC\server\share\tree`). This module validates and preserves all rooted
-/// Windows directory forms end-to-end without stripping `\\?\`, rejects malformed/unrooted/device
-/// forms, and fails closed whenever enumeration cannot be bound to the open directory handle.
-#[cfg(any(windows, test))]
-pub(crate) mod windows_enum_path {
-    use std::io;
-
-    const BS: u16 = b'\\' as u16;
-    const FS: u16 = b'/' as u16;
-    const Q: u16 = b'?' as u16;
-    const DOT: u16 = b'.' as u16;
-    const COLON: u16 = b':' as u16;
-    const STAR: u16 = b'*' as u16;
-    const RBRACE: u16 = b'}' as u16;
-
-    /// Classification of a validated rooted Windows directory path.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum WindowsRootKind {
-        /// Verbatim extended UNC root: `\\?\UNC\<server>\<share>[\<rest>]`.
-        ExtendedUnc,
-        /// Verbatim extended drive root: `\\?\<drive>:\[<rest>]`.
-        ExtendedLocal,
-        /// Verbatim extended volume GUID root: `\\?\Volume{<guid>}\[<rest>]`.
-        ExtendedVolume,
-        /// Plain UNC root: `\\<server>\<share>[\<rest>]`.
-        PlainUnc,
-        /// Plain drive-rooted local path: `<drive>:\[<rest>]`.
-        PlainLocal,
-    }
-
-    /// A validated rooted Windows directory path in UTF-16 code units, preserving UNC and
-    /// extended prefixes end-to-end.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct ValidatedWindowsEnumPath {
-        pub(crate) kind: WindowsRootKind,
-        pub(crate) wide: Vec<u16>,
-    }
-
-    fn is_ascii_letter(u: u16) -> bool {
-        (u16::from(b'A')..=u16::from(b'Z')).contains(&u) || (u16::from(b'a')..=u16::from(b'z')).contains(&u)
-    }
-
-    fn starts_with_ascii_ci(slice: &[u16], ascii: &[u8]) -> bool {
-        slice.len() >= ascii.len() && slice.iter().zip(ascii.iter()).all(|(&u, &b)| u <= 0x7f && (u as u8).eq_ignore_ascii_case(&b))
-    }
-
-    fn is_valid_host_or_share(seg: &[u16]) -> bool {
-        !seg.is_empty() && seg != [DOT] && seg != [DOT, DOT] && !seg.iter().any(|&u| matches!(u, COLON | Q | STAR))
-    }
-
-    fn validate_rest_segments(rest: &[u16]) -> io::Result<()> {
-        let trimmed = rest.strip_suffix(&[BS]).unwrap_or(rest);
-        if trimmed.is_empty() {
-            return Ok(());
-        }
-        for seg in trimmed.split(|&u| u == BS) {
-            if seg.is_empty() || seg == [DOT] || seg == [DOT, DOT] {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid component in Windows directory path"));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_unc_tail(tail: &[u16]) -> io::Result<()> {
-        let mut split = tail.splitn(3, |&u| u == BS);
-        let server = split.next().unwrap_or(&[]);
-        let share = split.next().unwrap_or(&[]);
-        if !is_valid_host_or_share(server) || !is_valid_host_or_share(share) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed Windows UNC directory root"));
-        }
-        if let Some(rest) = split.next() {
-            validate_rest_segments(rest)?;
-        }
-        Ok(())
-    }
-
-    fn strip_volume_guid_prefix(after: &[u16]) -> Option<&[u16]> {
-        if !starts_with_ascii_ci(after, b"Volume{") {
-            return None;
-        }
-        let close = after[7..].iter().position(|&u| u == RBRACE)?;
-        let guid = &after[7..7 + close];
-        if guid.is_empty() || guid.contains(&BS) {
-            return None;
-        }
-        let after_brace = &after[7 + close + 1..];
-        after_brace.strip_prefix(&[BS])
-    }
-
-    /// Validate a UTF-16 Windows directory path (for example from `GetFinalPathNameByHandleW`),
-    /// preserving extended UNC, extended local, extended volume, plain UNC, and plain local roots
-    /// without stripping `\\?\`, and failing closed on relative, mangled, device, or malformed
-    /// paths.
-    pub(crate) fn normalize_windows_enum_path(wide: &[u16]) -> io::Result<ValidatedWindowsEnumPath> {
-        if wide.is_empty() || wide.contains(&0) || wide.contains(&FS) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Windows directory path"));
-        }
-        if let Some(after) = wide.strip_prefix(&[BS, BS, Q, BS]) {
-            if starts_with_ascii_ci(after, b"UNC\\") {
-                validate_unc_tail(&after[4..])?;
-                return Ok(ValidatedWindowsEnumPath { kind: WindowsRootKind::ExtendedUnc, wide: wide.to_vec() });
-            }
-            if after.len() >= 3 && is_ascii_letter(after[0]) && after[1] == COLON && after[2] == BS {
-                validate_rest_segments(&after[3..])?;
-                return Ok(ValidatedWindowsEnumPath { kind: WindowsRootKind::ExtendedLocal, wide: wide.to_vec() });
-            }
-            if let Some(rest) = strip_volume_guid_prefix(after) {
-                validate_rest_segments(rest)?;
-                return Ok(ValidatedWindowsEnumPath { kind: WindowsRootKind::ExtendedVolume, wide: wide.to_vec() });
-            }
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported or malformed extended Windows directory root"));
-        }
-        if wide.starts_with(&[BS, BS, DOT, BS]) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "refusing to enumerate Windows device namespace path"));
-        }
-        if wide.len() >= 3 && wide[0] == BS && wide[1] == BS && !matches!(wide[2], Q | DOT | BS) {
-            validate_unc_tail(&wide[2..])?;
-            return Ok(ValidatedWindowsEnumPath { kind: WindowsRootKind::PlainUnc, wide: wide.to_vec() });
-        }
-        if wide.len() >= 3 && is_ascii_letter(wide[0]) && wide[1] == COLON && wide[2] == BS {
-            validate_rest_segments(&wide[3..])?;
-            return Ok(ValidatedWindowsEnumPath { kind: WindowsRootKind::PlainLocal, wide: wide.to_vec() });
-        }
-        Err(io::Error::new(io::ErrorKind::InvalidData, "unrooted or malformed Windows directory path"))
-    }
-
-    /// Enforce handle-binding for Windows directory enumeration.
-    ///
-    /// When native handle-bound enumeration (`GetFileInformationByHandleEx(FileFullDirectoryInfo)`
-    /// or `NtQueryDirectoryFile`) is unavailable, UNC roots cannot be bound to the open directory
-    /// handle via pathname-based `std::fs::read_dir` (remote SMB/DFS paths are not locked against
-    /// server-side swaps by a local handle), so UNC roots fail closed with a directory error.
-    pub(crate) fn verify_windows_enum_binding(validated: &ValidatedWindowsEnumPath, handle_bound_enumeration: bool) -> io::Result<()> {
-        if handle_bound_enumeration {
-            return Ok(());
-        }
-        match validated.kind {
-            WindowsRootKind::ExtendedUnc | WindowsRootKind::PlainUnc => {
-                Err(io::Error::new(io::ErrorKind::Unsupported, "cannot bind Windows UNC directory enumeration to the open handle"))
-            }
-            WindowsRootKind::ExtendedLocal | WindowsRootKind::PlainLocal | WindowsRootKind::ExtendedVolume => Ok(()),
+    pub(crate) fn validate_path(path: &Path, cache: Option<&wordcraft_validate::PartCache>) -> std::io::Result<wordcraft_validate::Report> {
+        match cache {
+            Some(cache) => wordcraft_validate::validate_path_with_cache(path, cache),
+            None => wordcraft_validate::validate_path(path),
         }
     }
 }
 
-/// Identity of the filesystem object approved during batch discovery.
+/// Identity of the filesystem object approved during Unix batch discovery.
 ///
-/// Binds validation to the discovered filesystem object, not to a content snapshot:
-/// - On Unix, captures `(dev, ino, len, mtime, mtime_nsec)` from the approved object's metadata or
-///   `fstatat` result and verifies against `fstat` on the worker's opened handle.
-/// - On Windows, requires the full 64-bit volume serial number and non-zero 128-bit file ID
-///   (`FILE_ID_INFO`) together with byte length and last-write timestamp on the open handle
-///   (never re-deriving a pathname after open, and failing closed whenever only the legacy 64-bit
-///   `GetFileInformationByHandle` index is available).
-/// - On other platforms where no stable object identifier is available, discovery and verification
-///   fail closed with an I/O error rather than validating unverified bytes.
+/// Binds validation to the discovered filesystem object, not to a content snapshot: captures
+/// `(dev, ino, len, mtime, mtime_nsec)` from the approved object's metadata or `fstatat` result
+/// and verifies against `fstat` on the worker's opened handle. On Windows, identity hardening is
+/// not yet active (safe 128-bit `FILE_ID_INFO` is unavailable under `unsafe_code = "forbid"` and
+/// deferred to `craft-libs`), so Windows retains the pre-hardening (`fb22f5b3b`) path-based
+/// validation behaviour.
 ///
 /// An in-place write to the same object after the worker's metadata check is a separate guarantee
-/// not claimed here (and OS inode/file-index reuse after unlink with matching length and mtime is
+/// not claimed here (and OS inode reuse after unlink with matching length and mtime is
 /// indistinguishable without holding every discovered handle open).
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileIdentity {
-    #[cfg(unix)]
     dev: u64,
-    #[cfg(unix)]
     ino: u64,
-    #[cfg(unix)]
     len: u64,
-    #[cfg(unix)]
     mtime: i64,
-    #[cfg(unix)]
     mtime_nsec: i64,
-    #[cfg(all(unix, test))]
+    #[cfg(test)]
     simulate_unsupported: bool,
-    #[cfg(windows)]
-    win: windows_identity::WindowsFileIdentity,
-    #[cfg(not(any(unix, windows)))]
-    _unconstructible: (),
 }
 
+#[cfg(unix)]
 impl FileIdentity {
-    #[cfg(unix)]
     fn from_unix_metadata(md: &std::fs::Metadata) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         if !md.is_file() {
@@ -622,7 +443,6 @@ impl FileIdentity {
         })
     }
 
-    #[cfg(unix)]
     fn from_unix_stat(st: &rustix::fs::Stat) -> std::io::Result<Self> {
         if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
             return Err(std::io::Error::other("not a regular file"));
@@ -638,33 +458,11 @@ impl FileIdentity {
         })
     }
 
-    #[cfg(all(unix, test))]
+    #[cfg(test)]
     pub(crate) fn simulated_unsupported_for_test() -> Self {
         Self { dev: 0, ino: 0, len: 0, mtime: 0, mtime_nsec: 0, simulate_unsupported: true }
     }
 
-    #[cfg(windows)]
-    fn from_windows_handle(handle: &std::fs::File, md: &std::fs::Metadata) -> std::io::Result<Self> {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-        if !md.is_file() || md.file_type().is_symlink() || (md.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0) {
-            return Err(std::io::Error::other("not a regular file"));
-        }
-        let probe = windows_identity::query_handle_file_id(handle)?;
-        let last_write = match md.last_write_time() {
-            0 => None,
-            t => Some(t),
-        };
-        let win = windows_identity::WindowsFileIdentity::from_probe(probe, md.file_size(), last_write)?;
-        Ok(Self { win })
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn unsupported() -> std::io::Error {
-        std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot establish file identity on this platform")
-    }
-
-    #[cfg(unix)]
     fn verify_opened(&self, _handle: &std::fs::File, opened_md: &std::fs::Metadata) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         #[cfg(test)]
@@ -683,41 +481,42 @@ impl FileIdentity {
             Err(std::io::Error::other("file changed between discovery and validation"))
         }
     }
-
-    #[cfg(windows)]
-    fn verify_opened(&self, handle: &std::fs::File, opened_md: &std::fs::Metadata) -> std::io::Result<()> {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-        if !opened_md.is_file() || opened_md.file_type().is_symlink() || (opened_md.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0) {
-            return Err(std::io::Error::other("file changed between discovery and validation"));
-        }
-        let last_write = match opened_md.last_write_time() {
-            0 => None,
-            t => Some(t),
-        };
-        self.win.verify_probe(windows_identity::query_handle_file_id(handle), opened_md.file_size(), last_write)
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn verify_opened(&self, _handle: &std::fs::File, _opened_md: &std::fs::Metadata) -> std::io::Result<()> {
-        Err(Self::unsupported())
-    }
 }
 
-/// One admitted batch file paired with the object identity approved during discovery.
+/// One admitted batch file (paired on Unix with the object identity approved during discovery).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BatchFile {
     pub(crate) path: PathBuf,
+    #[cfg(unix)]
     pub(crate) identity: FileIdentity,
 }
 
-/// Render a native filesystem path as an injective UTF-8 identifier for batch text and JSONL rows:
-/// - Literal `\` is always escaped as `\\` (even on valid UTF-8 paths) so a valid filename
-///   containing literal `\xfe` or `\u{d800}` never collides with an escaped invalid byte or
-///   unpaired surrogate, and never collides with control-character escapes in text mode.
-/// - Valid UTF-8 paths without `\` are returned verbatim.
-/// - On Unix, each invalid UTF-8 byte is escaped as `\xHH`.
-/// - On Windows, each unpaired UTF-16 surrogate code unit is escaped as `\u{HHHH}`.
+/// Render a Windows UTF-16 path as a UTF-8 string with real single-backslash separators.
+///
+/// Valid UTF-16 paths are preserved verbatim (so text rows print single backslashes and decoded
+/// JSONL `path` values are real Windows paths); any unpaired UTF-16 surrogate code unit is
+/// formatted as `\u{HHHH}` so distinct invalid UTF-16 paths stay distinguishable.
+#[cfg(any(windows, test))]
+pub(crate) fn format_windows_wide_path(wide: &[u16]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(wide.len());
+    for decoded in std::char::decode_utf16(wide.iter().copied()) {
+        match decoded {
+            Ok(c) => out.push(c),
+            Err(unpaired) => {
+                let _ = write!(out, "\\u{{{:04x}}}", unpaired.unpaired_surrogate());
+            }
+        }
+    }
+    out
+}
+
+/// Render a native filesystem path as a UTF-8 identifier for batch text and JSONL rows:
+/// - On Unix, literal `\` in a filename is escaped as `\\` and each invalid UTF-8 byte is escaped
+///   as `\xHH`, keeping the identifier injective across valid UTF-8 and raw-byte filenames.
+/// - On Windows, paths keep real single-backslash separators (preserving valid UTF-16 paths
+///   verbatim so text rows show single backslashes and JSONL `path` strings decode to real
+///   Windows paths), with any unpaired UTF-16 surrogate rendered as `\u{HHHH}`.
 pub(crate) fn format_native_path(path: &Path) -> String {
     #[cfg(unix)]
     {
@@ -744,22 +543,12 @@ pub(crate) fn format_native_path(path: &Path) -> String {
     }
     #[cfg(windows)]
     {
-        use std::fmt::Write as _;
         use std::os::windows::ffi::OsStrExt;
         if let Some(s) = path.to_str() {
-            return if s.contains('\\') { s.replace('\\', "\\\\") } else { s.to_string() };
+            return s.to_string();
         }
-        let mut out = String::new();
-        for decoded in std::char::decode_utf16(path.as_os_str().encode_wide()) {
-            match decoded {
-                Ok('\\') => out.push_str("\\\\"),
-                Ok(c) => out.push(c),
-                Err(unpaired) => {
-                    let _ = write!(out, "\\u{{{:04x}}}", unpaired.unpaired_surrogate());
-                }
-            }
-        }
-        out
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        format_windows_wide_path(&wide)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -774,9 +563,9 @@ pub(crate) type BatchOutcome = (PathBuf, std::result::Result<wordcraft_validate:
 /// A per-path collection error captured before validation begins.
 pub(crate) type BatchError = (PathBuf, String);
 
-/// Deterministic test hooks fired during directory discovery so unit tests can mutate directories
-/// mid-walk without timing races.
-#[cfg(test)]
+/// Deterministic test hooks fired during Unix directory discovery so unit tests can mutate
+/// directories mid-walk without timing races.
+#[cfg(all(unix, test))]
 pub(crate) enum DiscoveryHookPoint<'a> {
     /// Fires after a subdirectory entry is classified as a directory, immediately before opening
     /// it for recursion.
@@ -789,40 +578,42 @@ pub(crate) enum DiscoveryHookPoint<'a> {
     VerifySymlinkTarget(&'a Path),
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 struct TestDiscoveryControls<'a> {
     fail_root_canonicalize: bool,
     on_hook: &'a mut dyn FnMut(DiscoveryHookPoint<'_>),
 }
 
 /// Expand batch operands into the sorted `(path, identity)` work list plus per-operand errors
-/// under the split operand vs walk-discovered link policy ([`PathKind`]):
-/// - Real directories are opened by handle without canonicalizing up front and walked recursively
-///   for `*.docx` files (case-insensitive extension) using directory-handle-relative lookups.
+/// under the batch link policy ([`PathKind`]):
+/// - Real directories are traversed recursively for `*.docx` files (case-insensitive extension)
+///   without canonicalizing up front (on Unix, using directory-handle-relative lookups; on
+///   Windows, using `std::fs::read_dir`).
 /// - Directory symlinks are skipped as an operand's final target and during walks (explicitly
 ///   supplied ancestor components undergo normal OS resolution).
-/// - Explicit regular-file operands and explicit symlinks to regular files are admitted with the
-///   target object's [`FileIdentity`], regardless of where the target lives.
-/// - Walk-discovered symlinked `*.docx` files undergo base's metadata check first (so broken links
-///   emit metadata errors and non-candidate links skip silently without canonicalization); only
-///   eligible regular-file `*.docx` links require containment proof and identity derivation bound
-///   to the selected root directory handle. Escaping links are skipped silently; unverified links
-///   fail closed.
-/// - Unreadable, broken-symlink, missing, or unidentifiable entries become error entries that
-///   never abort the batch.
+/// - Explicit regular-file operands and explicit symlinks to regular files are admitted regardless
+///   of where the target lives.
+/// - During a walk, symlinks whose name is not a `*.docx` candidate (including dangling or looping
+///   links) are ignored silently. Eligible `*.docx` symlinks undergo a metadata check (so broken
+///   `.docx` links emit metadata errors and directory symlinks named `*.docx` skip silently); on
+///   Unix, regular-file `*.docx` links additionally require containment proof and identity
+///   derivation bound to the selected root directory handle (escaping links skip silently;
+///   unverified links fail closed).
+/// - Unreadable, broken-`.docx`-symlink, missing, or unidentifiable entries become error entries
+///   that never abort the batch.
 pub(crate) fn collect_batch_files(operands: &[PathBuf]) -> (Vec<BatchFile>, Vec<BatchError>) {
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     let mut noop = |_: DiscoveryHookPoint<'_>| {};
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     let mut controls = TestDiscoveryControls { fail_root_canonicalize: false, on_hook: &mut noop };
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     return collect_batch_files_inner(operands, &mut controls);
-    #[cfg(not(test))]
+    #[cfg(not(all(unix, test)))]
     collect_batch_files_inner(operands)
 }
 
-/// Test seam exposing mid-discovery mutation hooks and synthetic root-canonicalize failure.
-#[cfg(test)]
+/// Test seam exposing mid-discovery mutation hooks and synthetic root-canonicalize failure on Unix.
+#[cfg(all(unix, test))]
 pub(crate) fn collect_batch_files_with_controls<F>(
     operands: &[PathBuf],
     fail_root_canonicalize: bool,
@@ -835,19 +626,25 @@ where
     collect_batch_files_inner(operands, &mut controls)
 }
 
-fn collect_batch_files_inner(operands: &[PathBuf], #[cfg(test)] controls: &mut TestDiscoveryControls<'_>) -> (Vec<BatchFile>, Vec<BatchError>) {
+fn collect_batch_files_inner(
+    operands: &[PathBuf],
+    #[cfg(all(unix, test))] controls: &mut TestDiscoveryControls<'_>,
+) -> (Vec<BatchFile>, Vec<BatchError>) {
     let mut files = Vec::new();
     let mut errors: Vec<BatchError> = Vec::new();
     for op in operands {
         match classify_path(op) {
             Ok(PathKind::RealDir) => {
-                #[cfg(test)]
+                #[cfg(all(unix, test))]
                 collect_real_dir(op, &mut files, &mut errors, controls);
-                #[cfg(not(test))]
+                #[cfg(not(all(unix, test)))]
                 collect_real_dir(op, &mut files, &mut errors);
             }
             Ok(PathKind::DirSymlink) => {}
+            #[cfg(unix)]
             Ok(PathKind::File(identity)) => files.push(BatchFile { path: op.clone(), identity }),
+            #[cfg(not(unix))]
+            Ok(PathKind::File) => files.push(BatchFile { path: op.clone() }),
             Ok(PathKind::Other) => errors.push((op.clone(), "not a regular file or directory".to_string())),
             Err(e) => errors.push((op.clone(), e.to_string())),
         }
@@ -1106,7 +903,7 @@ mod unix_walk {
                     Err(e) => ctx.errors.push((path, format!("cannot read directory: {e}"))),
                 }
             }
-            FileType::Symlink => admit_walked_symlink(frame, raw_name, path, ctx),
+            FileType::Symlink if is_docx_path(&path) => admit_walked_symlink(frame, raw_name, path, ctx),
             FileType::RegularFile if is_docx_path(&path) => admit_walked_file(frame.fd, raw_name, preloaded, path, ctx),
             _ => {}
         }
@@ -1141,16 +938,18 @@ mod unix_walk {
         }
     }
 
-    /// Admit a walk-discovered symlink iff it is an eligible `*.docx` regular-file link whose
-    /// target is reached strictly inside the selected directory handle.
+    /// Admit a walk-discovered `*.docx` candidate symlink iff its target is a regular file reached
+    /// strictly inside the selected directory handle. Non-`.docx` symlinks (including dangling or
+    /// looping ones) are filtered out before entering here; dangling/looping `.docx` symlinks keep
+    /// the pushed head's metadata error, and directory symlinks named `*.docx` are skipped.
     fn admit_walked_symlink(frame: &DirFrame<'_>, raw_name: &CStr, path: PathBuf, ctx: &mut WalkCtx<'_, '_>) {
         if let Some(e) = path_name_too_long(&path) {
             ctx.errors.push((path, format!("cannot read file metadata: {e}")));
             return;
         }
-        // Step 0: preserve base's metadata check for broken and non-candidate links without
-        // canonicalizing the root or link target. This metadata is used only for eligibility,
-        // never for `FileIdentity`.
+        // Step 0: preserve base's metadata check for broken `.docx` links and non-regular targets
+        // (such as directory symlinks named `*.docx`) without canonicalizing the root or target.
+        // This metadata is used only for eligibility, never for `FileIdentity`.
         let probe = match statat(frame.fd, raw_name, AtFlags::empty()) {
             Ok(st) => st,
             Err(e) => {
@@ -1158,7 +957,7 @@ mod unix_walk {
                 return;
             }
         };
-        if FileType::from_raw_mode(probe.st_mode) != FileType::RegularFile || !is_docx_path(&path) {
+        if FileType::from_raw_mode(probe.st_mode) != FileType::RegularFile {
             return;
         }
         match resolve_walked_symlink(frame, raw_name, &path, ctx) {
@@ -1408,336 +1207,15 @@ mod unix_walk {
 use unix_walk::collect_real_dir;
 
 #[cfg(windows)]
-mod windows_walk {
-    use std::ffi::{OsStr, OsString};
-    use std::fs::File;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::os::windows::fs::OpenOptionsExt as StdOpenOptionsExt;
-    use std::path::{Component, Path, PathBuf};
-
-    use cap_primitives::fs::{OpenOptions, OpenOptionsExt, open, open_dir_nofollow, read_link_contents};
-
-    use super::{BatchError, BatchFile, FileIdentity, MAX_DIR_DEPTH, is_docx_path, strip_trailing_dot_and_sep, windows_enum_path, windows_identity};
-    #[cfg(test)]
-    use super::{DiscoveryHookPoint, TestDiscoveryControls};
-
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-
-    struct DirFrame<'a> {
-        dir: &'a File,
-        rel_from_root: PathBuf,
-    }
-
-    struct WalkCtx<'a, 'c> {
-        root_path: &'a Path,
-        root_dir: &'a File,
-        canonical_root: Option<Result<PathBuf, String>>,
-        out: &'a mut Vec<BatchFile>,
-        errors: &'a mut Vec<BatchError>,
-        #[cfg(test)]
-        controls: &'a mut TestDiscoveryControls<'c>,
-        #[cfg(not(test))]
-        _marker: std::marker::PhantomData<&'c ()>,
-    }
-
-    impl WalkCtx<'_, '_> {
-        #[cfg(test)]
-        fn fire_hook(&mut self, point: DiscoveryHookPoint<'_>) {
-            (self.controls.on_hook)(point);
-        }
-
-        fn canonical_root(&mut self) -> Result<PathBuf, String> {
-            if let Some(cached) = &self.canonical_root {
-                return cached.clone();
-            }
-            #[cfg(test)]
-            if self.controls.fail_root_canonicalize {
-                let err = std::io::Error::other("simulated root canonicalize failure").to_string();
-                self.canonical_root = Some(Err(err.clone()));
-                return Err(err);
-            }
-            let resolved = resolve_canonical_root(self.root_path, self.root_dir).map_err(|e| e.to_string());
-            self.canonical_root = Some(resolved.clone());
-            resolved
-        }
-    }
-
-    pub(super) fn collect_real_dir(
-        op: &Path,
-        out: &mut Vec<BatchFile>,
-        errors: &mut Vec<BatchError>,
-        #[cfg(test)] controls: &mut TestDiscoveryControls<'_>,
-    ) {
-        let root_dir = match open_root_dir_nofollow(op) {
-            Ok(d) => d,
-            Err(e) => {
-                errors.push((op.to_path_buf(), format!("cannot read directory: {e}")));
-                return;
-            }
-        };
-        let mut ctx = WalkCtx {
-            root_path: op,
-            root_dir: &root_dir,
-            canonical_root: None,
-            out,
-            errors,
-            #[cfg(test)]
-            controls,
-            #[cfg(not(test))]
-            _marker: std::marker::PhantomData,
-        };
-        let root_frame = DirFrame { dir: &root_dir, rel_from_root: PathBuf::new() };
-        collect_dir_handle(&root_frame, op, 0, &mut ctx);
-    }
-
-    fn open_root_dir_nofollow(op: &Path) -> std::io::Result<File> {
-        let probe = strip_trailing_dot_and_sep(op);
-        let dir = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(&probe)?;
-        let md = dir.metadata()?;
-        if !md.is_dir() || md.file_type().is_symlink() {
-            return Err(std::io::Error::other("directory changed during discovery"));
-        }
-        Ok(dir)
-    }
-
-    fn dir_handle_id(dir: &File) -> std::io::Result<windows_identity::WindowsObjectId> {
-        let probe = windows_identity::query_handle_file_id(dir)?;
-        windows_identity::WindowsObjectId::from_probe(probe, "directory")
-    }
-
-    fn resolve_canonical_root(root_path: &Path, root_dir: &File) -> std::io::Result<PathBuf> {
-        let root_id = dir_handle_id(root_dir)?;
-        let canon = std::fs::canonicalize(root_path)?;
-        let check_dir =
-            std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(&canon)?;
-        if dir_handle_id(&check_dir)? != root_id {
-            return Err(std::io::Error::other("directory root changed during discovery"));
-        }
-        Ok(canon)
-    }
-
-    /// Enumerate an open Windows directory handle without `cap_primitives::fs::read_base_dir`'s
-    /// four-character strip (which mangles `\\?\UNC\server\share\tree` into relative
-    /// `UNC\server\share\tree`). Validates and preserves the root end-to-end, fails closed for
-    /// UNC roots whose pathname-based `read_dir` cannot be bound to `dir`, and confirms 128-bit
-    /// `FILE_ID_INFO` directory identity before reading local directories.
-    fn read_windows_dir_bound(dir: &File) -> std::io::Result<std::fs::ReadDir> {
-        let raw_path = winx::file::get_file_path(dir)?;
-        let wide: Vec<u16> = raw_path.as_os_str().encode_wide().collect();
-        let validated = windows_enum_path::normalize_windows_enum_path(&wide)?;
-        windows_enum_path::verify_windows_enum_binding(&validated, false)?;
-
-        let expected_id = dir_handle_id(dir)?;
-        let enum_path = PathBuf::from(OsString::from_wide(&validated.wide));
-        let check_dir =
-            std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(&enum_path)?;
-        if dir_handle_id(&check_dir)? != expected_id {
-            return Err(std::io::Error::other("directory changed during discovery"));
-        }
-        std::fs::read_dir(&enum_path)
-    }
-
-    fn open_entry_nofollow(dir: &File, name: &OsStr) -> std::io::Result<File> {
-        let mut opts = OpenOptions::new();
-        opts.access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-        open(dir, Path::new(name), &opts)
-    }
-
-    fn collect_dir_handle(frame: &DirFrame<'_>, dir_path: &Path, depth: usize, ctx: &mut WalkCtx<'_, '_>) {
-        if depth > MAX_DIR_DEPTH {
-            ctx.errors.push((dir_path.to_path_buf(), "directory nesting limit exceeded".to_string()));
-            return;
-        }
-        let read = match read_windows_dir_bound(frame.dir) {
-            Ok(r) => r,
-            Err(e) => {
-                ctx.errors.push((dir_path.to_path_buf(), format!("cannot read directory: {e}")));
-                return;
-            }
-        };
-        for entry in read {
-            let entry = match entry {
-                Ok(en) => en,
-                Err(e) => {
-                    ctx.errors.push((dir_path.to_path_buf(), format!("cannot read directory entry: {e}")));
-                    continue;
-                }
-            };
-            dispatch_entry(frame, &entry, dir_path, depth, ctx);
-        }
-    }
-
-    fn dispatch_entry(frame: &DirFrame<'_>, entry: &std::fs::DirEntry, dir_path: &Path, depth: usize, ctx: &mut WalkCtx<'_, '_>) {
-        let name = entry.file_name();
-        let path = dir_path.join(&name);
-        let kind = match entry.file_type() {
-            Ok(k) => k,
-            Err(e) => {
-                ctx.errors.push((path, format!("cannot read file metadata: {e}")));
-                return;
-            }
-        };
-        if kind.is_dir() {
-            if depth >= MAX_DIR_DEPTH {
-                ctx.errors.push((path, "directory nesting limit exceeded".to_string()));
-                return;
-            }
-            #[cfg(test)]
-            ctx.fire_hook(DiscoveryHookPoint::DescendDir(&path));
-            match open_dir_nofollow(frame.dir, Path::new(&name)) {
-                Ok(child_dir) => {
-                    let child_frame = DirFrame { dir: &child_dir, rel_from_root: frame.rel_from_root.join(&name) };
-                    collect_dir_handle(&child_frame, &path, depth + 1, ctx);
-                }
-                Err(e) => ctx.errors.push((path, format!("cannot read directory: {e}"))),
-            }
-        } else if kind.is_symlink() {
-            admit_walked_symlink(frame, &name, path, ctx);
-        } else if kind.is_file() && is_docx_path(&path) {
-            admit_walked_file(frame.dir, &name, path, ctx);
-        }
-    }
-
-    fn admit_walked_file(dir: &File, name: &OsStr, path: PathBuf, ctx: &mut WalkCtx<'_, '_>) {
-        #[cfg(test)]
-        ctx.fire_hook(DiscoveryHookPoint::StatWalkedFile(&path));
-        let handle = match open_entry_nofollow(dir, name) {
-            Ok(h) => h,
-            Err(e) => {
-                ctx.errors.push((path, e.to_string()));
-                return;
-            }
-        };
-        let md = match handle.metadata() {
-            Ok(md) => md,
-            Err(e) => {
-                ctx.errors.push((path, e.to_string()));
-                return;
-            }
-        };
-        if !md.is_file() || md.file_type().is_symlink() {
-            ctx.errors.push((path, "file changed during directory discovery".to_string()));
-            return;
-        }
-        match FileIdentity::from_windows_handle(&handle, &md) {
-            Ok(identity) => ctx.out.push(BatchFile { path, identity }),
-            Err(e) => ctx.errors.push((path, e.to_string())),
-        }
-    }
-
-    fn admit_walked_symlink(frame: &DirFrame<'_>, name: &OsStr, path: PathBuf, ctx: &mut WalkCtx<'_, '_>) {
-        // Step 0: preserve base's metadata check for broken and non-candidate links without
-        // canonicalization. Never used as `FileIdentity`.
-        let probe = match std::fs::metadata(&path) {
-            Ok(md) => md,
-            Err(e) => {
-                ctx.errors.push((path, format!("cannot read file metadata: {e}")));
-                return;
-            }
-        };
-        if !probe.is_file() || !is_docx_path(&path) {
-            return;
-        }
-
-        // Step 1: try sandboxed resolution directly from `root_dir` (handles all relative in-tree
-        // symlinks without canonicalization).
-        let rel_link = frame.rel_from_root.join(name);
-        let mut opts = OpenOptions::new();
-        opts.access_mode(0);
-        match open(ctx.root_dir, &rel_link, &opts) {
-            Ok(handle) => match handle.metadata().and_then(|md| FileIdentity::from_windows_handle(&handle, &md)) {
-                Ok(identity) => ctx.out.push(BatchFile { path, identity }),
-                Err(e) => ctx.errors.push((path, format!("cannot read file metadata: {e}"))),
-            },
-            // `cap_primitives` signals escape attempts (absolute link or `..` past root) with a
-            // synthetic `PermissionDenied` (`raw_os_error().is_none()`): check via Step 2.
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.raw_os_error().is_none() => {
-                verify_external_symlink(frame, name, path, ctx);
-            }
-            Err(e) => ctx.errors.push((path, format!("cannot read file metadata: {e}"))),
-        }
-    }
-
-    fn verify_external_symlink(frame: &DirFrame<'_>, name: &OsStr, path: PathBuf, ctx: &mut WalkCtx<'_, '_>) {
-        let target = match read_link_contents(frame.dir, Path::new(name)) {
-            Ok(t) => t,
-            Err(e) => {
-                ctx.errors.push((path, format!("cannot read file metadata: {e}")));
-                return;
-            }
-        };
-        let canon_root = match ctx.canonical_root() {
-            Ok(c) => c,
-            Err(e) => {
-                ctx.errors.push((path, format!("cannot read file metadata: {e}")));
-                return;
-            }
-        };
-        let candidate = if target.is_absolute() { target } else { canon_root.join(&frame.rel_from_root).join(target) };
-        let canon_target = match std::fs::canonicalize(&candidate) {
-            Ok(c) => c,
-            Err(e) => {
-                ctx.errors.push((path, format!("cannot read file metadata: {e}")));
-                return;
-            }
-        };
-        let Ok(rel_suffix) = canon_target.strip_prefix(&canon_root) else {
-            return;
-        };
-        if rel_suffix.as_os_str().is_empty() {
-            return;
-        }
-        #[cfg(test)]
-        ctx.fire_hook(DiscoveryHookPoint::VerifySymlinkTarget(&path));
-
-        match lookup_strictly_inside_root(ctx.root_dir, rel_suffix) {
-            Ok(Some(identity)) => ctx.out.push(BatchFile { path, identity }),
-            Ok(None) => {}
-            Err(e) => ctx.errors.push((path, format!("cannot read file metadata: {e}"))),
-        }
-    }
-
-    fn lookup_strictly_inside_root(root_dir: &File, rel_suffix: &Path) -> std::io::Result<Option<FileIdentity>> {
-        let mut names = Vec::new();
-        for comp in rel_suffix.components() {
-            match comp {
-                Component::Normal(n) => names.push(n),
-                _ => return Err(std::io::Error::other("cannot verify symlink containment")),
-            }
-        }
-        let Some((final_name, parents)) = names.split_last() else {
-            return Ok(None);
-        };
-        let mut owned_dir: Option<File> = None;
-        for &parent in parents {
-            let cur = owned_dir.as_ref().unwrap_or(root_dir);
-            let next =
-                open_dir_nofollow(cur, Path::new(parent)).map_err(|e| std::io::Error::other(format!("cannot verify symlink containment: {e}")))?;
-            owned_dir = Some(next);
-        }
-        let parent_dir = owned_dir.as_ref().unwrap_or(root_dir);
-        let handle = open_entry_nofollow(parent_dir, *final_name)?;
-        let md = handle.metadata()?;
-        if !md.is_file() || md.file_type().is_symlink() {
-            return Err(std::io::Error::other("file changed during directory discovery"));
-        }
-        FileIdentity::from_windows_handle(&handle, &md).map(Some)
-    }
+fn collect_real_dir(op: &Path, out: &mut Vec<BatchFile>, errors: &mut Vec<BatchError>) {
+    let mut paths = Vec::new();
+    windows_compat::collect_docx(op, 0, &mut paths, errors);
+    out.extend(paths.into_iter().map(|path| BatchFile { path }));
 }
 
-#[cfg(windows)]
-use windows_walk::collect_real_dir;
-
 #[cfg(not(any(unix, windows)))]
-fn collect_real_dir(op: &Path, _out: &mut Vec<BatchFile>, errors: &mut Vec<BatchError>, #[cfg(test)] _controls: &mut TestDiscoveryControls<'_>) {
-    errors.push((op.to_path_buf(), format!("cannot read directory: {}", FileIdentity::unsupported())));
+fn collect_real_dir(op: &Path, _out: &mut Vec<BatchFile>, errors: &mut Vec<BatchError>) {
+    errors.push((op.to_path_buf(), format!("cannot read directory: {}", unsupported_platform_error())));
 }
 
 fn is_docx_path(path: &Path) -> bool {
@@ -1784,6 +1262,7 @@ struct BatchReportRow<'a> {
 /// Typed JSONL row mirroring [`BatchReportRow`] for a verified file that exceeds
 /// [`VALIDATE_INPUT_LIMIT_BYTES`] (matching `wordcraft_validate::validate_path`'s `INCOMPLETE`
 /// report field-for-field and in exact field order).
+#[cfg(unix)]
 #[derive(Serialize)]
 struct BatchIncompleteRow<'a> {
     path: &'a str,
@@ -1848,7 +1327,7 @@ impl BatchSummary {
     fn write_summary<W: Write>(&self, out: &mut W, json: bool, elapsed: f64) -> std::io::Result<()> {
         let total = self.total();
         let rate = if elapsed > 0.0 { total as f64 / elapsed } else { 0.0 };
-        if json {
+        let line = if json {
             let row = BatchSummaryRow {
                 summary: BatchSummaryFields {
                     files: total,
@@ -1860,15 +1339,16 @@ impl BatchSummary {
                     files_per_second: (rate * 10.0).round() / 10.0,
                 },
             };
-            let summary = serde_json::to_string(&row).unwrap_or_default();
-            writeln!(out, "{summary}")
+            let mut summary = serde_json::to_string(&row).unwrap_or_default();
+            summary.push('\n');
+            summary
         } else {
-            writeln!(
-                out,
-                "{total} files: {} passed, {} failed, {} incomplete, {} errors in {elapsed:.2}s ({rate:.1} files/s)",
+            format!(
+                "{total} files: {} passed, {} failed, {} incomplete, {} errors in {elapsed:.2}s ({rate:.1} files/s)\n",
                 self.passed, self.failed, self.incomplete, self.errors
             )
-        }
+        };
+        out.write_all(line.as_bytes())
     }
 }
 
@@ -1887,6 +1367,7 @@ struct PreparedOutcome {
 }
 
 /// Outcome of validating one verified file handle before line formatting.
+#[cfg(unix)]
 enum ValidatedFile {
     Report(wordcraft_validate::Report),
     /// Verified file exceeded [`VALIDATE_INPUT_LIMIT_BYTES`] without being read unbounded into
@@ -1896,20 +1377,19 @@ enum ValidatedFile {
     },
 }
 
-/// Format one finalized validation [`wordcraft_validate::Report`] into a [`PreparedOutcome`] so
-/// the caller can drop the `Report` immediately.
-fn format_batch_report(path: &Path, report: &wordcraft_validate::Report, quiet: bool, json: bool) -> PreparedOutcome {
-    let path_id = format_native_path(path);
+/// Format one finalized validation [`wordcraft_validate::Report`] from an already-rendered path
+/// identifier into a [`PreparedOutcome`].
+fn format_batch_report_id(path_id: &str, report: &wordcraft_validate::Report, quiet: bool, json: bool) -> PreparedOutcome {
     let verdict = report.verdict;
     if quiet && verdict == wordcraft_validate::Verdict::Pass {
         return PreparedOutcome { status: BatchStatus::Verdict(verdict), line: None };
     }
     let line = if json {
-        let mut row = serde_json::to_string(&BatchReportRow { path: &path_id, report }).unwrap_or_default();
+        let mut row = serde_json::to_string(&BatchReportRow { path: path_id, report }).unwrap_or_default();
         row.push('\n');
         row
     } else {
-        let shown = escape_report_text(&path_id);
+        let shown = escape_report_text(path_id);
         let word = verdict_label(verdict);
         let n = report.findings.len();
         let noun = if n == 1 { "finding" } else { "findings" };
@@ -1918,7 +1398,15 @@ fn format_batch_report(path: &Path, report: &wordcraft_validate::Report, quiet: 
     PreparedOutcome { status: BatchStatus::Verdict(verdict), line: Some(line) }
 }
 
+/// Format one finalized validation [`wordcraft_validate::Report`] into a [`PreparedOutcome`] so
+/// the caller can drop the `Report` immediately.
+fn format_batch_report(path: &Path, report: &wordcraft_validate::Report, quiet: bool, json: bool) -> PreparedOutcome {
+    let path_id = format_native_path(path);
+    format_batch_report_id(&path_id, report, quiet, json)
+}
+
 /// Format one oversized-file `INCOMPLETE` outcome identically to [`format_batch_report`].
+#[cfg(unix)]
 fn format_batch_oversized(path: &Path, note: &str, json: bool) -> PreparedOutcome {
     let path_id = format_native_path(path);
     let verdict = wordcraft_validate::Verdict::Incomplete;
@@ -1935,6 +1423,7 @@ fn format_batch_oversized(path: &Path, note: &str, json: bool) -> PreparedOutcom
 }
 
 /// Format one verified-handle validation result into a [`PreparedOutcome`].
+#[cfg(unix)]
 fn format_batch_validated(path: &Path, outcome: &std::result::Result<ValidatedFile, String>, quiet: bool, json: bool) -> PreparedOutcome {
     match outcome {
         Ok(ValidatedFile::Report(report)) => format_batch_report(path, report, quiet, json),
@@ -1943,17 +1432,22 @@ fn format_batch_validated(path: &Path, outcome: &std::result::Result<ValidatedFi
     }
 }
 
-/// Format one pre-collected or validation IO error row.
-fn format_batch_error(path: &Path, err: &str, json: bool) -> PreparedOutcome {
-    let path_id = format_native_path(path);
+/// Format one pre-collected or validation IO error row from an already-rendered path identifier.
+fn format_batch_error_id(path_id: &str, err: &str, json: bool) -> PreparedOutcome {
     let line = if json {
-        let mut row = serde_json::to_string(&BatchErrorRow { path: &path_id, error: err }).unwrap_or_default();
+        let mut row = serde_json::to_string(&BatchErrorRow { path: path_id, error: err }).unwrap_or_default();
         row.push('\n');
         row
     } else {
-        format!("{}: ERROR {}\n", escape_report_text(&path_id), escape_report_text(err))
+        format!("{}: ERROR {}\n", escape_report_text(path_id), escape_report_text(err))
     };
     PreparedOutcome { status: BatchStatus::Error, line: Some(line) }
+}
+
+/// Format one pre-collected or validation IO error row.
+fn format_batch_error(path: &Path, err: &str, json: bool) -> PreparedOutcome {
+    let path_id = format_native_path(path);
+    format_batch_error_id(&path_id, err, json)
 }
 
 /// Bounded-window coordination between worker threads and the ordered emitter.
@@ -1980,6 +1474,14 @@ impl PoolSync {
             can_emit: Condvar::new(),
             window,
         }
+    }
+
+    fn abort(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.aborted = true;
+        }
+        self.can_dispatch.notify_all();
+        self.can_emit.notify_all();
     }
 
     fn claim_next_file(&self, items: &[BatchItem]) -> Option<usize> {
@@ -2013,22 +1515,20 @@ impl PoolSync {
         }
     }
 
+    /// Take the next ordered outcome without advancing `next_emit` yet; the caller either calls
+    /// [`Self::advance_emit`] after writing cleanly or [`Self::abort`] on a fatal write error so
+    /// workers never open another dispatch slot after stdout fails.
     fn take_next_emit(&self, items: &[BatchItem], json: bool) -> Option<PreparedOutcome> {
         let mut st = self.state.lock().ok()?;
         loop {
             let item = items.get(st.next_emit)?;
             match item {
                 BatchItem::Error(path, msg) => {
-                    let prepared = format_batch_error(path, msg, json);
-                    st.next_emit += 1;
-                    self.can_dispatch.notify_all();
-                    return Some(prepared);
+                    return Some(format_batch_error(path, msg, json));
                 }
                 BatchItem::File(_) => {
                     let idx = st.next_emit;
                     if let Some(prepared) = st.ready.remove(&idx) {
-                        st.next_emit += 1;
-                        self.can_dispatch.notify_all();
                         return Some(prepared);
                     }
                     if st.aborted {
@@ -2037,6 +1537,13 @@ impl PoolSync {
                     st = self.can_emit.wait(st).ok()?;
                 }
             }
+        }
+    }
+
+    fn advance_emit(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.next_emit += 1;
+            self.can_dispatch.notify_all();
         }
     }
 }
@@ -2050,16 +1557,14 @@ struct AbortGuard<'a> {
 impl Drop for AbortGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            if let Ok(mut st) = self.sync.state.lock() {
-                st.aborted = true;
-            }
-            self.sync.can_dispatch.notify_all();
-            self.sync.can_emit.notify_all();
+            self.sync.abort();
         }
     }
 }
 
-/// Buffered sink state that stops writing on `BrokenPipe` while recording any other I/O error.
+/// Streaming sink state that flushes every emitted row immediately, stops writing on `BrokenPipe`
+/// (while continuing validation to preserve the batch verdict), and records any other I/O error so
+/// the runner can abort remaining workers promptly.
 struct BatchSink<'a, W: Write> {
     out: &'a mut W,
     summary: BatchSummary,
@@ -2072,12 +1577,16 @@ impl<'a, W: Write> BatchSink<'a, W> {
         Self { out, summary: BatchSummary::default(), stdout_closed: false, io_error: None }
     }
 
+    fn has_io_error(&self) -> bool {
+        self.io_error.is_some()
+    }
+
     fn emit(&mut self, prepared: PreparedOutcome) {
         self.summary.record_status(prepared.status);
         if let Some(line) = prepared.line
             && !self.stdout_closed
             && self.io_error.is_none()
-            && let Err(e) = self.out.write_all(line.as_bytes())
+            && let Err(e) = self.out.write_all(line.as_bytes()).and_then(|()| self.out.flush())
         {
             if e.kind() == std::io::ErrorKind::BrokenPipe {
                 self.stdout_closed = true;
@@ -2107,6 +1616,7 @@ impl<'a, W: Write> BatchSink<'a, W> {
 /// enforce [`VALIDATE_INPUT_LIMIT_BYTES`] directly on that verified handle (mirroring
 /// `wordcraft_validate::validate_path`'s read semantics), and validate exactly the bytes read from
 /// that handle via `validate_bytes` / `validate_bytes_with_cache`.
+#[cfg(unix)]
 fn validate_verified_file(file: &BatchFile, cache: Option<&wordcraft_validate::PartCache>) -> std::io::Result<ValidatedFile> {
     let handle = std::fs::File::open(&file.path)?;
     let opened_md = handle.metadata()?;
@@ -2145,13 +1655,41 @@ fn validate_verified_file(file: &BatchFile, cache: Option<&wordcraft_validate::P
     Ok(ValidatedFile::Report(report))
 }
 
-fn worker_loop(sync: &PoolSync, items: &[BatchItem], cache: Option<&wordcraft_validate::PartCache>, quiet: bool, json: bool) {
+#[cfg(unix)]
+fn validate_and_format_file(file: &BatchFile, cache: Option<&wordcraft_validate::PartCache>, quiet: bool, json: bool) -> PreparedOutcome {
+    let outcome = validate_verified_file(file, cache).map_err(|e| e.to_string());
+    format_batch_validated(&file.path, &outcome, quiet, json)
+}
+
+#[cfg(windows)]
+fn validate_and_format_file(file: &BatchFile, cache: Option<&wordcraft_validate::PartCache>, quiet: bool, json: bool) -> PreparedOutcome {
+    match windows_compat::validate_path(&file.path, cache) {
+        Ok(report) => format_batch_report(&file.path, &report, quiet, json),
+        Err(e) => format_batch_error(&file.path, &e.to_string(), json),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn validate_and_format_file(file: &BatchFile, _cache: Option<&wordcraft_validate::PartCache>, _quiet: bool, json: bool) -> PreparedOutcome {
+    format_batch_error(&file.path, &unsupported_platform_error().to_string(), json)
+}
+
+fn worker_loop(
+    sync: &PoolSync,
+    items: &[BatchItem],
+    cache: Option<&wordcraft_validate::PartCache>,
+    quiet: bool,
+    json: bool,
+    #[cfg(test)] validated_count: Option<&AtomicUsize>,
+) {
     let mut guard = AbortGuard { sync, armed: true };
     while let Some(idx) = sync.claim_next_file(items) {
         let BatchItem::File(file) = &items[idx] else { continue };
-        let outcome = validate_verified_file(file, cache).map_err(|e| e.to_string());
-        let prepared = format_batch_validated(&file.path, &outcome, quiet, json);
-        drop(outcome);
+        #[cfg(test)]
+        if let Some(counter) = validated_count {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        let prepared = validate_and_format_file(file, cache, quiet, json);
         sync.publish_ready(idx, prepared);
     }
     guard.armed = false;
@@ -2161,15 +1699,26 @@ fn worker_loop(sync: &PoolSync, items: &[BatchItem], cache: Option<&wordcraft_va
 pub(crate) fn run_batch_to<W: Write>(operands: &[PathBuf], config: BatchConfig, out: &mut W) -> Result<u8> {
     let started = std::time::Instant::now();
     let (files, errors) = collect_batch_files(operands);
+    #[cfg(test)]
+    return run_batch_plan(files, errors, config, started, out, None);
+    #[cfg(not(test))]
     run_batch_plan(files, errors, config, started, out)
+}
+
+/// Test seam counting how many files workers actually begin validating during a batch run.
+#[cfg(test)]
+pub(crate) fn run_batch_to_counting<W: Write>(operands: &[PathBuf], config: BatchConfig, out: &mut W, validated_count: &AtomicUsize) -> Result<u8> {
+    let started = std::time::Instant::now();
+    let (files, errors) = collect_batch_files(operands);
+    run_batch_plan(files, errors, config, started, out, Some(validated_count))
 }
 
 /// Test seam for running the worker pool and ordered emitter over an already-collected
 /// `(files, errors)` plan so swapped-path tests can deterministically replace files between
 /// discovery and worker execution.
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(crate) fn run_batch_collected_to<W: Write>(files: Vec<BatchFile>, errors: Vec<BatchError>, config: BatchConfig, out: &mut W) -> Result<u8> {
-    run_batch_plan(files, errors, config, std::time::Instant::now(), out)
+    run_batch_plan(files, errors, config, std::time::Instant::now(), out, None)
 }
 
 fn run_batch_plan<W: Write>(
@@ -2178,6 +1727,7 @@ fn run_batch_plan<W: Write>(
     config: BatchConfig,
     started: std::time::Instant,
     out: &mut W,
+    #[cfg(test)] validated_count: Option<&AtomicUsize>,
 ) -> Result<u8> {
     let workers = config.jobs.min(files.len());
     let items = merge_batch_items(files, errors);
@@ -2189,6 +1739,9 @@ fn run_batch_plan<W: Write>(
         for item in &items {
             if let BatchItem::Error(path, msg) = item {
                 sink.emit(format_batch_error(path, msg, config.json));
+                if sink.has_io_error() {
+                    break;
+                }
             }
         }
     } else {
@@ -2203,12 +1756,20 @@ fn run_batch_plan<W: Write>(
                     return Err(std::io::Error::other("injected worker spawn failure"));
                 }
                 std::thread::Builder::new().spawn_scoped(scope, || {
+                    #[cfg(test)]
+                    worker_loop(&sync, &items, cache.as_ref(), config.quiet, config.json, validated_count);
+                    #[cfg(not(test))]
                     worker_loop(&sync, &items, cache.as_ref(), config.quiet, config.json);
                 })?;
             }
 
             while let Some(prepared) = sync.take_next_emit(&items, config.json) {
                 sink.emit(prepared);
+                if sink.has_io_error() {
+                    sync.abort();
+                    break;
+                }
+                sync.advance_emit();
             }
             abort.armed = false;
             Ok(())
@@ -2232,13 +1793,18 @@ pub(crate) fn batch_exit_code(outcomes: &[BatchOutcome]) -> u8 {
 }
 
 #[cfg(test)]
-pub(crate) fn render_batch(outcomes: &[BatchOutcome], quiet: bool, json: bool, elapsed: f64) -> String {
+pub(crate) fn render_batch_with_path_ids(
+    outcomes: &[(String, std::result::Result<wordcraft_validate::Report, String>)],
+    quiet: bool,
+    json: bool,
+    elapsed: f64,
+) -> String {
     let mut out = Vec::new();
     let mut summary = BatchSummary::default();
-    for (path, r) in outcomes {
+    for (path_id, r) in outcomes {
         let prepared = match r {
-            Ok(report) => format_batch_report(path, report, quiet, json),
-            Err(err) => format_batch_error(path, err, json),
+            Ok(report) => format_batch_report_id(path_id, report, quiet, json),
+            Err(err) => format_batch_error_id(path_id, err, json),
         };
         summary.record_status(prepared.status);
         if let Some(line) = prepared.line {
@@ -2247,4 +1813,11 @@ pub(crate) fn render_batch(outcomes: &[BatchOutcome], quiet: bool, json: bool, e
     }
     let _ = summary.write_summary(&mut out, json, elapsed);
     String::from_utf8(out).unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(crate) fn render_batch(outcomes: &[BatchOutcome], quiet: bool, json: bool, elapsed: f64) -> String {
+    let formatted: Vec<(String, std::result::Result<wordcraft_validate::Report, String>)> =
+        outcomes.iter().map(|(path, r)| (format_native_path(path), r.clone())).collect();
+    render_batch_with_path_ids(&formatted, quiet, json, elapsed)
 }

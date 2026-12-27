@@ -36,14 +36,6 @@ clap = { workspace = true }
 # Already in Cargo.lock (`wordcraft-engine`), so this adds no new crate.
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
-[target.'cfg(windows)'.dependencies]
-# Directory-handle traversal and constrained symlink/file lookup.
-# Already in Cargo.lock (`craft-font-store`), so this adds no new crate.
-cap-primitives = "4.0.3"
-# Raw `GetFinalPathNameByHandleW` query without `cap-primitives`'s four-character strip.
-# Already in Cargo.lock (direct dependency of `cap-primitives 4.0.3`), so this adds no new crate.
-winx = "0.36.4"
-
 [dev-dependencies]
 craft-image-codecs = { workspace = true }
 wordcraft-fonts = { workspace = true }

@@ -1416,16 +1416,25 @@ fn collect_batch_files_resolves_explicit_ancestor_symlinks_but_skips_walked_and_
     assert!(errors.is_empty(), "{errors:?}");
 }
 
-/// Windows paths and paths containing literal backslashes double each `\` in batch identifiers
-/// before JSON encoding or text formatting, and batch JSONL rows preserve `Report` and `Finding`
-/// field order recursively.
+/// Batch path formatting and JSONL rendering preserve recursive `Report` and `Finding` field order.
+/// On Unix, literal `\` in filenames is doubled so identifiers remain injective; on Windows, paths
+/// keep real single-backslash separators in both text and decoded JSONL rows.
 #[test]
 fn format_native_path_and_render_batch_escape_windows_and_backslash_paths() {
     use crate::validate_batch::{format_native_path, render_batch};
 
-    assert_eq!(format_native_path(Path::new(r"C:\Users\alice\report.docx")), r"C:\\Users\\alice\\report.docx");
-    assert_eq!(format_native_path(Path::new(r"\\server\share\dir\doc.docx")), r"\\\\server\\share\\dir\\doc.docx");
-    assert_eq!(format_native_path(Path::new(r"dir/a\b.docx")), r"dir/a\\b.docx");
+    #[cfg(unix)]
+    {
+        assert_eq!(format_native_path(Path::new(r"C:\Users\alice\report.docx")), r"C:\\Users\\alice\\report.docx");
+        assert_eq!(format_native_path(Path::new(r"\\server\share\dir\doc.docx")), r"\\\\server\\share\\dir\\doc.docx");
+        assert_eq!(format_native_path(Path::new(r"dir/a\b.docx")), r"dir/a\\b.docx");
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(format_native_path(Path::new(r"C:\Users\alice\report.docx")), r"C:\Users\alice\report.docx");
+        assert_eq!(format_native_path(Path::new(r"\\server\share\dir\doc.docx")), r"\\server\share\dir\doc.docx");
+        assert_eq!(format_native_path(Path::new(r"dir\a\b.docx")), r"dir\a\b.docx");
+    }
 
     let pass_report = wordcraft_validate::validate_bytes(&validate_fixture_zip(&[]));
     let fail_report = wordcraft_validate::validate_bytes(&validate_fixture_zip(&[("word/a.bin", b"x"), ("word/b.bin", b"y")]));
@@ -1440,15 +1449,41 @@ fn format_native_path_and_render_batch_escape_windows_and_backslash_paths() {
 
     let text = render_batch(&outcomes, false, false, 0.5);
     let text_lines: Vec<&str> = text.lines().collect();
-    assert_eq!(text_lines[0], r"C:\\Users\\alice\\pass.docx: PASS (0 findings)");
-    assert_eq!(text_lines[1], r"C:\\Users\\alice\\fail.docx: FAIL (2 findings)");
-    assert_eq!(text_lines[2], r"C:\\Users\\alice\\missing.docx: ERROR not found");
-
     let jsonl = render_batch(&outcomes, false, true, 0.25);
     let json_lines: Vec<&str> = jsonl.lines().collect();
     assert_eq!(json_lines.len(), 4, "{jsonl}");
-    let pass_prefix = r#"{"path":"C:\\\\Users\\\\alice\\\\pass.docx","#;
-    let fail_prefix = r#"{"path":"C:\\\\Users\\\\alice\\\\fail.docx","#;
+
+    #[cfg(unix)]
+    let (exp_pass, exp_fail, exp_miss, pass_prefix, fail_prefix, exp_err_json) = (
+        r"C:\\Users\\alice\\pass.docx: PASS (0 findings)",
+        r"C:\\Users\\alice\\fail.docx: FAIL (2 findings)",
+        r"C:\\Users\\alice\\missing.docx: ERROR not found",
+        r#"{"path":"C:\\\\Users\\\\alice\\\\pass.docx","#,
+        r#"{"path":"C:\\\\Users\\\\alice\\\\fail.docx","#,
+        r#"{"path":"C:\\\\Users\\\\alice\\\\missing.docx","error":"not found"}"#,
+    );
+    #[cfg(windows)]
+    let (exp_pass, exp_fail, exp_miss, pass_prefix, fail_prefix, exp_err_json) = (
+        r"C:\Users\alice\pass.docx: PASS (0 findings)",
+        r"C:\Users\alice\fail.docx: FAIL (2 findings)",
+        r"C:\Users\alice\missing.docx: ERROR not found",
+        r#"{"path":"C:\\Users\\alice\\pass.docx","#,
+        r#"{"path":"C:\\Users\\alice\\fail.docx","#,
+        r#"{"path":"C:\\Users\\alice\\missing.docx","error":"not found"}"#,
+    );
+    #[cfg(not(any(unix, windows)))]
+    let (exp_pass, exp_fail, exp_miss, pass_prefix, fail_prefix, exp_err_json) = (
+        r"C:\Users\alice\pass.docx: PASS (0 findings)",
+        r"C:\Users\alice\fail.docx: FAIL (2 findings)",
+        r"C:\Users\alice\missing.docx: ERROR not found",
+        r#"{"path":"C:\\Users\\alice\\pass.docx","#,
+        r#"{"path":"C:\\Users\\alice\\fail.docx","#,
+        r#"{"path":"C:\\Users\\alice\\missing.docx","error":"not found"}"#,
+    );
+
+    assert_eq!(text_lines[0], exp_pass);
+    assert_eq!(text_lines[1], exp_fail);
+    assert_eq!(text_lines[2], exp_miss);
     assert!(json_lines[0].starts_with(pass_prefix), "row 0: {}", json_lines[0]);
     assert_eq!(format!("{{{}", &json_lines[0][pass_prefix.len()..]), pass_compact);
     assert!(json_lines[1].starts_with(fail_prefix), "row 1: {}", json_lines[1]);
@@ -1458,7 +1493,85 @@ fn format_native_path_and_render_batch_escape_windows_and_backslash_paths() {
         json_lines[1]
     );
     assert_eq!(format!("{{{}", &json_lines[1][fail_prefix.len()..]), fail_compact);
-    assert_eq!(json_lines[2], r#"{"path":"C:\\\\Users\\\\alice\\\\missing.docx","error":"not found"}"#);
+    assert_eq!(json_lines[2], exp_err_json);
+}
+
+/// Finding 7 abstraction-boundary coverage (runs on macOS and Windows): Windows UTF-16 path
+/// rendering keeps single backslashes in both text rows and decoded JSONL `path` strings across
+/// drive, UNC, extended-prefix, relative, control-character, and unpaired-surrogate paths.
+#[test]
+fn windows_path_rendering_seam_preserves_single_backslashes_in_text_and_jsonl() {
+    use crate::validate_batch::{format_windows_wide_path, render_batch_with_path_ids};
+
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+
+    for raw in [
+        r"C:\Users\alice\report.docx",
+        r"\\server\share\dir\doc.docx",
+        r"\\?\C:\Users\alice\long\report.docx",
+        r"\\?\UNC\server\share\tree\doc.docx",
+        r"relative\sub\doc.docx",
+    ] {
+        assert_eq!(format_windows_wide_path(&to_wide(raw)), raw, "Windows path must keep single backslashes for `{raw}`");
+    }
+
+    // Unpaired UTF-16 surrogates keep single `\` path separators and remain distinct from each
+    // other and from U+FFFD.
+    let mut bad_d800 = to_wide(r"C:\dir\bad-");
+    bad_d800.push(0xD800);
+    bad_d800.extend_from_slice(&to_wide(".docx"));
+    let mut bad_d801 = to_wide(r"C:\dir\bad-");
+    bad_d801.push(0xD801);
+    bad_d801.extend_from_slice(&to_wide(".docx"));
+    let valid_fffd = to_wide("C:\\dir\\bad-\u{FFFD}.docx");
+    let s_d800 = format_windows_wide_path(&bad_d800);
+    let s_d801 = format_windows_wide_path(&bad_d801);
+    let s_fffd = format_windows_wide_path(&valid_fffd);
+    assert_eq!(s_d800, r"C:\dir\bad-\u{d800}.docx");
+    assert_eq!(s_d801, r"C:\dir\bad-\u{d801}.docx");
+    assert_eq!(s_fffd, "C:\\dir\\bad-\u{FFFD}.docx");
+    assert_ne!(s_d800, s_d801);
+    assert_ne!(s_d800, s_fffd);
+
+    let pass_report = wordcraft_validate::validate_bytes(&validate_fixture_zip(&[]));
+    let fail_report = wordcraft_validate::validate_bytes(&validate_fixture_zip(&[("word/a.bin", b"x"), ("word/b.bin", b"y")]));
+    let pass_compact = serde_json::to_string(&pass_report).unwrap();
+    let fail_compact = serde_json::to_string(&fail_report).unwrap();
+
+    let p_local = format_windows_wide_path(&to_wide(r"C:\Users\alice\pass.docx"));
+    let p_unc = format_windows_wide_path(&to_wide(r"\\server\share\dir\fail.docx"));
+    let p_ext = format_windows_wide_path(&to_wide(r"\\?\C:\Users\alice\missing.docx"));
+    let p_ctrl = format_windows_wide_path(&to_wide("C:\\Users\\alice\\bad\nname.docx"));
+
+    let outcomes =
+        vec![(p_local, Ok(pass_report)), (p_unc, Ok(fail_report)), (p_ext, Err("not found".to_string())), (p_ctrl, Err("bad name".to_string()))];
+
+    let text = render_batch_with_path_ids(&outcomes, false, false, 0.5);
+    let tlines: Vec<&str> = text.lines().collect();
+    assert_eq!(tlines.len(), 5, "{text}");
+    assert_eq!(tlines[0], r"C:\Users\alice\pass.docx: PASS (0 findings)");
+    assert_eq!(tlines[1], r"\\server\share\dir\fail.docx: FAIL (2 findings)");
+    assert_eq!(tlines[2], r"\\?\C:\Users\alice\missing.docx: ERROR not found");
+    assert_eq!(tlines[3], r"C:\Users\alice\bad\nname.docx: ERROR bad name");
+
+    let jsonl = render_batch_with_path_ids(&outcomes, false, true, 0.25);
+    let jlines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(jlines.len(), 5, "{jsonl}");
+    let pass_prefix = r#"{"path":"C:\\Users\\alice\\pass.docx","#;
+    let fail_prefix = r#"{"path":"\\\\server\\share\\dir\\fail.docx","#;
+    assert!(jlines[0].starts_with(pass_prefix), "row 0: {}", jlines[0]);
+    assert_eq!(format!("{{{}", &jlines[0][pass_prefix.len()..]), pass_compact);
+    assert!(jlines[1].starts_with(fail_prefix), "row 1: {}", jlines[1]);
+    assert_eq!(format!("{{{}", &jlines[1][fail_prefix.len()..]), fail_compact);
+
+    let r0: Value = serde_json::from_str(jlines[0]).unwrap();
+    let r1: Value = serde_json::from_str(jlines[1]).unwrap();
+    let r2: Value = serde_json::from_str(jlines[2]).unwrap();
+    let r3: Value = serde_json::from_str(jlines[3]).unwrap();
+    assert_eq!(r0["path"], r"C:\Users\alice\pass.docx");
+    assert_eq!(r1["path"], r"\\server\share\dir\fail.docx");
+    assert_eq!(r2["path"], r"\\?\C:\Users\alice\missing.docx");
+    assert_eq!(r3["path"], "C:\\Users\\alice\\bad\nname.docx");
 }
 
 /// Native path formatting is injective over all native paths.
@@ -1597,7 +1710,8 @@ fn batch_closed_stdout_preserves_verdict_and_other_write_errors_fail_with_1() {
 }
 
 /// Atomically replace `target` with a newly created file holding `contents` so the replacement is a
-/// distinct filesystem object (new inode on Unix, new content/size on every platform).
+/// distinct filesystem object (new inode on Unix).
+#[cfg(unix)]
 fn atomic_replace_file(scratch: &Path, tag: &str, target: &Path, contents: &[u8]) {
     let tmp = scratch.join(format!(".replacement-{tag}.tmp"));
     std::fs::write(&tmp, contents).unwrap();
@@ -1606,16 +1720,13 @@ fn atomic_replace_file(scratch: &Path, tag: &str, target: &Path, contents: &[u8]
 
 /// Atomically replace `target` with a distinct filesystem object holding `contents` of the exact
 /// same length while preserving `target`'s exact modification timestamp (`File::set_modified`),
-/// proving that verification binds to the object identifier rather than `(path, len, mtime)`.
+/// proving that Unix verification binds to the inode rather than `(path, len, mtime)`.
+#[cfg(unix)]
 fn atomic_replace_preserving_mtime(scratch: &Path, tag: &str, target: &Path, contents: &[u8]) {
+    use std::os::unix::fs::MetadataExt;
     let before = std::fs::metadata(target).unwrap();
     let orig_mtime = before.modified().unwrap();
     assert_eq!(before.len(), contents.len() as u64, "same-length replacement precondition");
-    #[cfg(windows)]
-    let before_win_id = {
-        let f = std::fs::File::open(target).unwrap();
-        crate::validate_batch::windows_identity::query_handle_file_id(&f).unwrap()
-    };
 
     let tmp = scratch.join(format!(".replacement-{tag}.tmp"));
     std::fs::write(&tmp, contents).unwrap();
@@ -1625,27 +1736,15 @@ fn atomic_replace_preserving_mtime(scratch: &Path, tag: &str, target: &Path, con
     let after = std::fs::metadata(target).unwrap();
     assert_eq!(after.len(), before.len(), "replacement must keep identical byte length");
     assert_eq!(after.modified().unwrap(), orig_mtime, "replacement must keep identical mtime");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!((after.mtime(), after.mtime_nsec()), (before.mtime(), before.mtime_nsec()));
-        assert_ne!(after.ino(), before.ino(), "replacement must be a distinct inode");
-    }
-    #[cfg(windows)]
-    {
-        let f = std::fs::File::open(target).unwrap();
-        let after_win_id = crate::validate_batch::windows_identity::query_handle_file_id(&f).unwrap();
-        if let (Some(before), Some(after)) = (before_win_id, after_win_id) {
-            assert_ne!(after, before, "replacement must have a distinct 128-bit FILE_ID_INFO");
-        }
-    }
+    assert_eq!((after.mtime(), after.mtime_nsec()), (before.mtime(), before.mtime_nsec()));
+    assert_ne!(after.ino(), before.ino(), "replacement must be a distinct inode");
 }
 
 /// Replacing a discovered file with a different filesystem object between collection and worker
 /// execution — including an equal-length, equal-mtime replacement at the same path — must yield a
-/// per-file IO-error entry, never a verdict computed from the replacement bytes (with or without
-/// the shared part cache, in both text and JSONL modes). On Windows without a safe `FILE_ID_INFO`
-/// provider, discovery fails closed with IO errors and zero verdicts.
+/// per-file IO-error entry on Unix, never a verdict computed from the replacement bytes (with or
+/// without the shared part cache, in both text and JSONL modes).
+#[cfg(unix)]
 #[test]
 fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict() {
     use crate::validate_batch::{BatchConfig, collect_batch_files, run_batch_collected_to};
@@ -1668,53 +1767,23 @@ fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict(
     std::fs::write(&same_len_mtime_swapped, &pass_bytes).unwrap();
     std::fs::write(&unchanged, &pass_bytes).unwrap();
 
-    #[cfg(unix)]
-    let retargeted_link = {
-        let link = tree.join("e-link-retargeted.docx");
-        std::os::unix::fs::symlink(&unchanged, &link).unwrap();
-        link
-    };
+    let retargeted_link = tree.join("e-link-retargeted.docx");
+    std::os::unix::fs::symlink(&unchanged, &retargeted_link).unwrap();
 
     let (collected, errors) = collect_batch_files(std::slice::from_ref(&tree));
-    #[cfg(windows)]
-    if collected.is_empty() && !errors.is_empty() {
-        // Without a safe 128-bit `FILE_ID_INFO` wrapper under `forbid(unsafe_code)`, Windows
-        // discovery fails closed rather than relying on the 64-bit index: verify zero verdicts.
-        for use_cache in [false, true] {
-            let json_cfg = BatchConfig { jobs: 2, quiet: false, json: true, use_cache, spawn_error_at: None };
-            let mut json_out = Vec::new();
-            let code = run_batch_collected_to(collected.clone(), errors.clone(), json_cfg, &mut json_out).unwrap();
-            assert_eq!(code, 1);
-            let jsonl = String::from_utf8(json_out).unwrap();
-            let jlines: Vec<&str> = jsonl.lines().collect();
-            for line in &jlines[..jlines.len() - 1] {
-                let row: Value = serde_json::from_str(line).unwrap();
-                assert!(row.get("error").and_then(Value::as_str).is_some(), "{row}");
-                assert!(row.get("verdict").is_none(), "fail-closed error must never carry a verdict: {row}");
-            }
-            let summary: Value = serde_json::from_str(jlines.last().unwrap()).unwrap();
-            assert_eq!(summary["summary"]["passed"], 0);
-            assert_eq!(summary["summary"]["failed"], 0);
-            assert_eq!(summary["summary"]["errors"], errors.len());
-        }
-        return;
-    }
     assert!(errors.is_empty(), "{errors:?}");
-    let expected_errors = if cfg!(unix) { 4 } else { 3 };
+    let expected_errors = 4;
     assert_eq!(collected.len(), expected_errors + 1, "{collected:?}");
 
     // Swap after discovery: PASS -> FAIL, FAIL -> PASS, equal-length + equal-mtime PASS -> FAIL,
-    // and (on Unix) retarget the in-tree link to an outside failing document.
+    // and retarget the in-tree link to an outside failing document.
     atomic_replace_file(&scratch.0, "pass-to-fail", &pass_swapped, fail_bytes);
     atomic_replace_file(&scratch.0, "fail-to-pass", &fail_swapped, &pass_bytes);
     atomic_replace_preserving_mtime(&scratch.0, "same-len-mtime", &same_len_mtime_swapped, &same_len_fail);
-    #[cfg(unix)]
-    {
-        let outside = scratch.0.join("outside-fail.docx");
-        std::fs::write(&outside, fail_bytes).unwrap();
-        std::fs::remove_file(&retargeted_link).unwrap();
-        std::os::unix::fs::symlink(&outside, &retargeted_link).unwrap();
-    }
+    let outside = scratch.0.join("outside-fail.docx");
+    std::fs::write(&outside, fail_bytes).unwrap();
+    std::fs::remove_file(&retargeted_link).unwrap();
+    std::os::unix::fs::symlink(&outside, &retargeted_link).unwrap();
 
     for use_cache in [false, true] {
         let text_cfg = BatchConfig { jobs: 2, quiet: false, json: false, use_cache, spawn_error_at: None };
@@ -1728,7 +1797,6 @@ fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict(
         assert!(lines[1].contains("b-fail-swapped.docx: ERROR "), "swapped FAIL->PASS must error: {}", lines[1]);
         assert!(lines[2].contains("c-same-len-mtime-swapped.docx: ERROR "), "equal-length equal-mtime replacement must error: {}", lines[2]);
         assert!(lines[3].contains("d-unchanged.docx: PASS (0 findings)"), "unchanged file must still PASS: {}", lines[3]);
-        #[cfg(unix)]
         assert!(lines[4].contains("e-link-retargeted.docx: ERROR "), "retargeted symlink must error: {}", lines[4]);
         assert!(
             lines.last().unwrap().starts_with(&format!("{} files: 1 passed, 0 failed, 0 incomplete, {expected_errors} errors", expected_errors + 1)),
@@ -1749,12 +1817,9 @@ fn batch_swapped_path_after_collection_emits_io_error_never_replacement_verdict(
         }
         let ok_row: Value = serde_json::from_str(jlines[3]).unwrap();
         assert_eq!(ok_row["verdict"], "Pass");
-        #[cfg(unix)]
-        {
-            let link_row: Value = serde_json::from_str(jlines[4]).unwrap();
-            assert!(link_row.get("error").and_then(Value::as_str).is_some(), "{link_row}");
-            assert!(link_row.get("verdict").is_none(), "{link_row}");
-        }
+        let link_row: Value = serde_json::from_str(jlines[4]).unwrap();
+        assert!(link_row.get("error").and_then(Value::as_str).is_some(), "{link_row}");
+        assert!(link_row.get("verdict").is_none(), "{link_row}");
         let summary: Value = serde_json::from_str(jlines.last().unwrap()).unwrap();
         assert_eq!(summary["summary"]["passed"], 1);
         assert_eq!(summary["summary"]["failed"], 0);
@@ -2041,8 +2106,10 @@ fn batch_directory_mutation_during_discovery_cannot_escape_selected_tree() {
 }
 
 /// Root-canonicalization failure must not gate link-free walks, non-candidate links, or relative
-/// in-tree links; broken non-candidate links keep base's metadata error; and unverified absolute
-/// or escaping eligible file links fail closed rather than being admitted.
+/// in-tree links; broken non-`.docx` links are ignored (Finding 5) while broken `.docx` links keep
+/// base's metadata error; and unverified absolute or escaping eligible file links fail closed
+/// rather than being admitted.
+#[cfg(unix)]
 #[test]
 fn collect_batch_files_keeps_regular_and_non_candidate_walks_independent_of_root_canonicalization() {
     use crate::validate_batch::{BatchConfig, collect_batch_files_with_controls, run_batch_collected_to};
@@ -2069,10 +2136,9 @@ fn collect_batch_files_keeps_regular_and_non_candidate_walks_independent_of_root
         assert_eq!(run_batch_collected_to(files, errors, cfg, &mut out).unwrap(), 0);
     }
 
-    // 2. Tree whose only link is a valid non-candidate (`other.txt -> item`), plus relative
-    // in-tree link, broken non-candidate link, and escaping absolute link under an
-    // uncanonicalizable root.
-    #[cfg(unix)]
+    // 2. Tree whose only links are non-candidates (`other.txt -> item`, `dirlink -> sub`, and a
+    // dangling `broken.txt -> missing`), plus relative in-tree link, broken `.docx` link, and
+    // escaping absolute link under an uncanonicalizable root.
     {
         let scratch = BatchScratch::new("uncanon-links");
         let tree = scratch.0.join("tree");
@@ -2085,9 +2151,11 @@ fn collect_batch_files_keeps_regular_and_non_candidate_walks_independent_of_root
         std::fs::write(&item, &pass_bytes).unwrap();
         std::os::unix::fs::symlink("item", tree.join("other.txt")).unwrap();
         std::os::unix::fs::symlink("sub", tree.join("dirlink")).unwrap();
+        let broken_txt = tree.join("broken.txt");
+        std::os::unix::fs::symlink("missing", &broken_txt).unwrap();
 
         let (files, errors) = collect_batch_files_with_controls(std::slice::from_ref(&tree), true, |_| {});
-        assert!(errors.is_empty(), "non-candidate-only links must not trigger canonicalize error: {errors:?}");
+        assert!(errors.is_empty(), "non-candidate links (including dangling) must be ignored silently: {errors:?}");
         let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
         assert_eq!(paths, vec![doc.clone()]);
 
@@ -2100,9 +2168,10 @@ fn collect_batch_files_keeps_regular_and_non_candidate_walks_independent_of_root
         let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
         assert_eq!(paths, vec![doc.clone(), rel_link.clone()]);
 
-        // A broken non-candidate link preserves base's `cannot read file metadata:` error.
-        let broken_txt = tree.join("broken.txt");
-        std::os::unix::fs::symlink("missing", &broken_txt).unwrap();
+        // A broken `.docx` link preserves base's `cannot read file metadata:` error without
+        // canonicalizing the root.
+        let broken_docx = tree.join("broken.docx");
+        std::os::unix::fs::symlink("missing", &broken_docx).unwrap();
         // An absolute or escaping eligible file link under an uncanonicalizable root must FAIL
         // CLOSED (never admitted unverified).
         let outside_doc = outside.join("secret.docx");
@@ -2115,7 +2184,8 @@ fn collect_batch_files_keeps_regular_and_non_candidate_walks_independent_of_root
         let (files, errors) = collect_batch_files_with_controls(std::slice::from_ref(&tree), true, |_| {});
         let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
         assert_eq!(paths, vec![doc, rel_link], "unverified links must never be admitted: {paths:?}");
-        for expected in [&broken_txt, &abs_escape, &up_escape] {
+        assert!(!errors.iter().any(|(p, _)| p == &broken_txt), "dangling non-.docx link must stay ignored: {errors:?}");
+        for expected in [&broken_docx, &abs_escape, &up_escape] {
             assert!(
                 errors.iter().any(|(p, msg)| p == expected && msg.starts_with("cannot read file metadata:")),
                 "expected fail-closed metadata error for {}: {errors:?}",
@@ -2190,60 +2260,353 @@ fn validate_help_documents_symlink_policy_split() {
     assert!(help.contains("exits") && help.contains("0 files"), "{help}");
 }
 
-/// Item 1 abstraction-boundary coverage: Windows identity requires a full 64-bit volume serial
-/// and non-zero 128-bit `FILE_ID_INFO` for both per-file verification and directory comparisons.
-/// Legacy 64-bit / unsupported IDs and all-zero 128-bit IDs fail closed (`ErrorKind::Unsupported`),
-/// while distinct 128-bit IDs with identical low 64 bits (ReFS collision shape), identical byte
-/// length, and identical write time fail verification and compare unequal.
+/// Option (a) Windows abstraction-boundary coverage (runs on macOS and Windows): exercises the
+/// exact `windows_compat` discovery and validation path active on Windows under option (a),
+/// verifying ordinary files and folders collect and PASS with exit 0, depth > 64 reports the
+/// nesting limit, and dangling/looping non-`.docx` symlinks are ignored while dangling `.docx`
+/// candidates keep the pushed head's metadata error.
 #[test]
-fn windows_file_id_128_rejects_unsupported_zero_and_distinct_ids_with_equal_len_and_time() {
-    use crate::validate_batch::windows_identity::{WindowsFileIdentity, WindowsObjectId, WindowsRawFileIdInfo};
+fn windows_compat_discovery_and_validation_matches_pushed_head_and_ignores_non_docx_dangling_symlinks() {
+    use crate::validate_batch::windows_compat::{RawPathKind, classify_path, collect_docx, validate_path};
 
-    // 1. Legacy 64-bit / unavailable FILE_ID_INFO (`None`) fails closed for both file and directory checks.
-    let err_dir = WindowsObjectId::from_probe(None, "directory").unwrap_err();
-    assert_eq!(err_dir.kind(), std::io::ErrorKind::Unsupported);
-    let err_file = WindowsFileIdentity::from_probe(None, 128, Some(999)).unwrap_err();
-    assert_eq!(err_file.kind(), std::io::ErrorKind::Unsupported);
+    let scratch = BatchScratch::new("win-compat");
+    let tree = scratch.0.join("tree");
+    let sub = tree.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
 
-    // 2. All-zero 128-bit file ID fails closed for both file and directory checks.
-    let zero_probe = Some(WindowsRawFileIdInfo { volume_serial_number: 0x1122_3344_5566_7788, file_id: [0u8; 16] });
-    assert_eq!(WindowsObjectId::from_probe(zero_probe, "directory").unwrap_err().kind(), std::io::ErrorKind::Unsupported);
-    assert_eq!(WindowsFileIdentity::from_probe(zero_probe, 128, Some(999)).unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    let pass_bytes = validate_fixture_zip(&[]);
+    let doc_a = tree.join("a.docx");
+    let doc_b = sub.join("b.DOCX");
+    let note = tree.join("readme.txt");
+    std::fs::write(&doc_a, &pass_bytes).unwrap();
+    std::fs::write(&doc_b, &pass_bytes).unwrap();
+    std::fs::write(&note, b"ignore me").unwrap();
 
-    // 3. ReFS 64-bit collision shape: identical 64-bit volume serial, identical low 64 bits of the
-    //    128-bit file ID, identical length, and identical write time, differing ONLY in the upper
-    //    64 bits of the 128-bit file ID.
-    let vol = 0x1122_3344_5566_7788;
-    let id_a = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 1];
-    let id_b = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 2];
-    let probe_a = Some(WindowsRawFileIdInfo { volume_serial_number: vol, file_id: id_a });
-    let probe_b = Some(WindowsRawFileIdInfo { volume_serial_number: vol, file_id: id_b });
+    assert_eq!(classify_path(&tree).unwrap(), RawPathKind::RealDir);
+    assert_eq!(classify_path(&doc_a).unwrap(), RawPathKind::File);
+    assert!(classify_path(&scratch.0.join("missing.docx")).is_err());
 
-    let dir_a = WindowsObjectId::from_probe(probe_a, "directory").unwrap();
-    let dir_b = WindowsObjectId::from_probe(probe_b, "directory").unwrap();
-    assert_ne!(dir_a, dir_b, "directory comparison must distinguish 128-bit file IDs sharing low 64 bits");
-
-    let file_a = WindowsFileIdentity::from_probe(probe_a, 4096, Some(133_500_000_000_000_000)).unwrap();
-    file_a.verify_probe(Ok(probe_a), 4096, Some(133_500_000_000_000_000)).unwrap();
-    let mismatch = file_a.verify_probe(Ok(probe_b), 4096, Some(133_500_000_000_000_000)).unwrap_err();
-    assert!(mismatch.to_string().contains("file changed between discovery and validation"), "{mismatch}");
-
-    // 4. Full 64-bit volume serial distinction (same low 32 bits, differing upper 32 bits) with
-    //    identical 128-bit file ID, length, and write time.
-    let probe_other_vol = Some(WindowsRawFileIdInfo { volume_serial_number: 0x99AA_BBCC_5566_7788, file_id: id_a });
-    assert_ne!(dir_a, WindowsObjectId::from_probe(probe_other_vol, "directory").unwrap());
-    assert!(file_a.verify_probe(Ok(probe_other_vol), 4096, Some(133_500_000_000_000_000)).is_err());
-
-    // 5. Length or write-time change with matching 128-bit ID fails verification.
-    assert!(file_a.verify_probe(Ok(probe_a), 4097, Some(133_500_000_000_000_000)).is_err());
-    assert!(file_a.verify_probe(Ok(probe_a), 4096, Some(133_500_000_000_000_001)).is_err());
-    assert!(file_a.verify_probe(Ok(probe_a), 4096, None).is_err());
-
-    // 6. Worker-time unsupported/zero/I/O probe fails closed with "cannot verify file identity:".
-    for bad in [Ok(None), Ok(zero_probe), Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))] {
-        let err = file_a.verify_probe(bad, 4096, Some(133_500_000_000_000_000)).unwrap_err();
-        assert!(err.to_string().starts_with("cannot verify file identity:"), "{err}");
+    #[cfg(unix)]
+    {
+        // Dangling and looping non-`.docx` symlinks plus directory symlinks must be skipped
+        // silently by `windows_compat::collect_docx`.
+        std::os::unix::fs::symlink("missing", tree.join("dangling.txt")).unwrap();
+        std::os::unix::fs::symlink("loop-b", tree.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink("loop-a", tree.join("loop-b")).unwrap();
+        std::os::unix::fs::symlink(&sub, tree.join("dir-link")).unwrap();
+        std::os::unix::fs::symlink(&sub, tree.join("dir-link.docx")).unwrap();
+        assert_eq!(classify_path(&tree.join("dir-link")).unwrap(), RawPathKind::DirSymlink);
     }
+
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    collect_docx(&tree, 0, &mut files, &mut errors);
+    files.sort();
+    assert!(errors.is_empty(), "stable tree with only non-.docx dangling links must have 0 errors: {errors:?}");
+    assert_eq!(files, [doc_a.as_path(), doc_b.as_path()]);
+
+    let cache = wordcraft_validate::PartCache::new();
+    for path in &files {
+        assert_eq!(validate_path(path, None).unwrap().verdict, wordcraft_validate::Verdict::Pass);
+        assert_eq!(validate_path(path, Some(&cache)).unwrap().verdict, wordcraft_validate::Verdict::Pass);
+    }
+
+    // Dangling and looping `.docx` candidates keep the pushed head's metadata error.
+    #[cfg(unix)]
+    {
+        let broken_docx = tree.join("broken.docx");
+        let loop_docx = tree.join("loop.docx");
+        std::os::unix::fs::symlink("missing", &broken_docx).unwrap();
+        std::os::unix::fs::symlink("loop.docx", &loop_docx).unwrap();
+
+        let mut files2 = Vec::new();
+        let mut errors2 = Vec::new();
+        collect_docx(&tree, 0, &mut files2, &mut errors2);
+        files2.sort();
+        errors2.sort();
+        assert_eq!(files2, vec![doc_a, doc_b]);
+        assert_eq!(errors2.len(), 2, "{errors2:?}");
+        assert!(errors2.iter().any(|(p, msg)| p == &broken_docx && msg.starts_with("cannot read file metadata:")), "{errors2:?}");
+        assert!(errors2.iter().any(|(p, msg)| p == &loop_docx && msg.starts_with("cannot read file metadata:")), "{errors2:?}");
+    }
+
+    // Depth > 64 reports `directory nesting limit exceeded` before `read_dir`.
+    let deep_root = scratch.0.join("deep");
+    let mut deepest = deep_root.clone();
+    for _ in 0..65 {
+        deepest.push("x");
+    }
+    std::fs::create_dir_all(&deepest).unwrap();
+    let mut deep_files = Vec::new();
+    let mut deep_errors = Vec::new();
+    collect_docx(&deep_root, 0, &mut deep_files, &mut deep_errors);
+    assert!(deep_files.is_empty());
+    assert_eq!(deep_errors, vec![(deepest, "directory nesting limit exceeded".to_string())]);
+}
+
+/// Finding 5 regression (unit): during a walk, dangling or looping symlinks whose name is not a
+/// `.docx` candidate are ignored with no ERROR row and no effect on counts or exit status, while
+/// dangling/looping `.docx` candidates and explicit broken operands retain per-file errors.
+#[cfg(unix)]
+#[test]
+fn batch_walk_ignores_dangling_and_looping_non_docx_symlinks_but_errors_on_docx_candidates() {
+    use crate::validate_batch::{BatchConfig, run_batch_to};
+
+    let scratch = BatchScratch::new("dangling-walk");
+    let tree = scratch.0.join("tree");
+    let sub = tree.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let good = tree.join("a-good.docx");
+    std::fs::write(&good, validate_fixture_zip(&[])).unwrap();
+
+    // Dangling and looping non-`.docx` symlinks (plus a directory symlink named `*.docx`).
+    std::os::unix::fs::symlink("missing-target", tree.join("dangling.txt")).unwrap();
+    std::os::unix::fs::symlink("missing-target", tree.join("dangling-no-ext")).unwrap();
+    std::os::unix::fs::symlink("user@host.1234", tree.join(".#lockfile")).unwrap();
+    std::os::unix::fs::symlink("loop-b", sub.join("loop-a")).unwrap();
+    std::os::unix::fs::symlink("loop-a", sub.join("loop-b")).unwrap();
+    std::os::unix::fs::symlink("self-loop", tree.join("self-loop")).unwrap();
+    std::os::unix::fs::symlink(&sub, tree.join("dir-link.docx")).unwrap();
+
+    for json in [false, true] {
+        let cfg = BatchConfig { jobs: 2, quiet: false, json, use_cache: true, spawn_error_at: None };
+        let mut out = Vec::new();
+        assert_eq!(run_batch_to(std::slice::from_ref(&tree), cfg, &mut out).unwrap(), 0, "json={json}");
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "only good.docx + summary expected (json={json}): {text}");
+        if json {
+            let row: Value = serde_json::from_str(lines[0]).unwrap();
+            assert_eq!(row["verdict"], "Pass");
+            let summary: Value = serde_json::from_str(lines[1]).unwrap();
+            assert_eq!(
+                (summary["summary"]["files"].as_u64(), summary["summary"]["passed"].as_u64(), summary["summary"]["errors"].as_u64()),
+                (Some(1), Some(1), Some(0))
+            );
+        } else {
+            assert!(lines[0].contains("a-good.docx: PASS (0 findings)"), "{text}");
+            assert!(lines[1].starts_with("1 files: 1 passed, 0 failed, 0 incomplete, 0 errors"), "{text}");
+        }
+    }
+
+    // Dangling and looping `.docx` candidates inside the same walk keep pushed-head ERROR rows.
+    let broken_lower = tree.join("b-broken.docx");
+    let broken_upper = sub.join("c-BROKEN.DOCX");
+    let loop_docx = tree.join("d-loop.docx");
+    std::os::unix::fs::symlink("missing-doc", &broken_lower).unwrap();
+    std::os::unix::fs::symlink("missing-doc", &broken_upper).unwrap();
+    std::os::unix::fs::symlink("d-loop.docx", &loop_docx).unwrap();
+
+    for json in [false, true] {
+        let cfg = BatchConfig { jobs: 2, quiet: false, json, use_cache: true, spawn_error_at: None };
+        let mut out = Vec::new();
+        assert_eq!(run_batch_to(std::slice::from_ref(&tree), cfg, &mut out).unwrap(), 1, "json={json}");
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "1 good + 3 broken .docx + summary (json={json}): {text}");
+        assert!(!text.contains("dangling.txt") && !text.contains("loop-a") && !text.contains("self-loop") && !text.contains(".#lockfile"), "{text}");
+        if json {
+            let summary: Value = serde_json::from_str(lines[4]).unwrap();
+            assert_eq!(summary["summary"]["files"], 4);
+            assert_eq!(summary["summary"]["passed"], 1);
+            assert_eq!(summary["summary"]["errors"], 3);
+            for line in &lines[1..4] {
+                let row: Value = serde_json::from_str(line).unwrap();
+                assert!(row["error"].as_str().is_some_and(|e| e.starts_with("cannot read file metadata:")), "{row}");
+            }
+        } else {
+            assert!(lines[4].starts_with("4 files: 1 passed, 0 failed, 0 incomplete, 3 errors"), "{text}");
+        }
+    }
+
+    // Explicit broken non-`.docx` symlink operand still yields a per-operand error.
+    let explicit_broken = scratch.0.join("explicit-broken.txt");
+    std::os::unix::fs::symlink("missing-explicit", &explicit_broken).unwrap();
+    let cfg = BatchConfig { jobs: 1, quiet: false, json: true, use_cache: false, spawn_error_at: None };
+    let mut out = Vec::new();
+    assert_eq!(run_batch_to(&[good, explicit_broken], cfg, &mut out).unwrap(), 1);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("explicit-broken.txt") && text.contains("\"error\":"), "{text}");
+}
+
+/// Finding 8 regression: a non-`BrokenPipe` stdout write or flush error aborts remaining workers
+/// promptly so remaining files are not validated, while `BrokenPipe` keeps validating quietly and
+/// preserves the batch exit verdict.
+#[test]
+fn batch_non_broken_pipe_write_error_stops_workers_promptly_while_broken_pipe_preserves_verdict() {
+    use crate::validate_batch::{BatchConfig, run_batch_to_counting};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailAfterWrites {
+        allow_writes: usize,
+        fail_on_flush: bool,
+        kind: std::io::ErrorKind,
+        write_calls: usize,
+        flush_calls: usize,
+    }
+    impl Write for FailAfterWrites {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.write_calls += 1;
+            if !self.fail_on_flush && self.write_calls > self.allow_writes {
+                return Err(std::io::Error::new(self.kind, "sink write failed"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flush_calls += 1;
+            if self.fail_on_flush && self.flush_calls > self.allow_writes {
+                return Err(std::io::Error::new(self.kind, "sink flush failed"));
+            }
+            Ok(())
+        }
+    }
+
+    let scratch = BatchScratch::new("stop-on-write-err");
+    let tree = scratch.0.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let pass_bytes = validate_fixture_zip(&[]);
+    let total = 32usize;
+    for i in 0..total - 1 {
+        std::fs::write(tree.join(format!("doc-{i:02}.docx")), &pass_bytes).unwrap();
+    }
+    // Put a failing file last so `BrokenPipe` must validate all 32 to observe exit code 1.
+    std::fs::write(tree.join("zz-fail.docx"), b"not a zip").unwrap();
+
+    for (jobs, json) in [(1, false), (1, true), (2, false), (2, true)] {
+        let cfg = BatchConfig { jobs, quiet: false, json, use_cache: false, spawn_error_at: None };
+
+        // 1. Immediate non-BrokenPipe write error on row 0: stops promptly within initial window.
+        let validated = AtomicUsize::new(0);
+        let mut sink =
+            FailAfterWrites { allow_writes: 0, fail_on_flush: false, kind: std::io::ErrorKind::PermissionDenied, write_calls: 0, flush_calls: 0 };
+        let res = run_batch_to_counting(std::slice::from_ref(&tree), cfg, &mut sink, &validated);
+        assert!(matches!(res, Err(CliError::Failed(_))), "jobs={jobs} json={json}: {res:?}");
+        assert_eq!((sink.write_calls, sink.flush_calls), (1, 0), "jobs={jobs} json={json}");
+        let count = validated.load(Ordering::SeqCst);
+        assert!(count <= jobs * 2, "expected prompt stop within dispatch window (jobs={jobs} json={json}), validated {count} of {total}");
+
+        // 2. Non-BrokenPipe write error after 2 rows: stops promptly mid-batch.
+        let validated = AtomicUsize::new(0);
+        let mut sink = FailAfterWrites { allow_writes: 2, fail_on_flush: false, kind: std::io::ErrorKind::WriteZero, write_calls: 0, flush_calls: 0 };
+        let res = run_batch_to_counting(std::slice::from_ref(&tree), cfg, &mut sink, &validated);
+        assert!(matches!(res, Err(CliError::Failed(_))), "jobs={jobs} json={json}: {res:?}");
+        assert_eq!(sink.write_calls, 3, "jobs={jobs} json={json}");
+        let count = validated.load(Ordering::SeqCst);
+        assert!(count <= 2 + jobs * 2, "expected prompt mid-batch stop (jobs={jobs} json={json}), validated {count} of {total}");
+
+        // 3. Non-BrokenPipe flush error on row 0: also stops promptly.
+        let validated = AtomicUsize::new(0);
+        let mut sink =
+            FailAfterWrites { allow_writes: 0, fail_on_flush: true, kind: std::io::ErrorKind::PermissionDenied, write_calls: 0, flush_calls: 0 };
+        let res = run_batch_to_counting(std::slice::from_ref(&tree), cfg, &mut sink, &validated);
+        assert!(matches!(res, Err(CliError::Failed(_))), "jobs={jobs} json={json}: {res:?}");
+        assert_eq!((sink.write_calls, sink.flush_calls), (1, 1), "jobs={jobs} json={json}");
+        let count = validated.load(Ordering::SeqCst);
+        assert!(count <= jobs * 2, "flush error must stop workers promptly (jobs={jobs} json={json}), validated {count} of {total}");
+
+        // 4. BrokenPipe contract unchanged: validates all 32 quietly and preserves exit code 1.
+        let validated = AtomicUsize::new(0);
+        let mut sink =
+            FailAfterWrites { allow_writes: 0, fail_on_flush: false, kind: std::io::ErrorKind::BrokenPipe, write_calls: 0, flush_calls: 0 };
+        let code = run_batch_to_counting(std::slice::from_ref(&tree), cfg, &mut sink, &validated).unwrap();
+        assert_eq!(code, 1, "BrokenPipe must preserve failing verdict of zz-fail.docx (jobs={jobs} json={json})");
+        assert_eq!((sink.write_calls, sink.flush_calls), (1, 0), "jobs={jobs} json={json}");
+        assert_eq!(validated.load(Ordering::SeqCst), total, "BrokenPipe must still validate every file for exit verdict");
+    }
+
+    // 5. workers == 0 (all pre-collected missing-file errors): stops emitting after first write error.
+    let missing_ops: Vec<PathBuf> = (0..16).map(|i| scratch.0.join(format!("missing-{i:02}.docx"))).collect();
+    let validated = AtomicUsize::new(0);
+    let mut sink =
+        FailAfterWrites { allow_writes: 0, fail_on_flush: false, kind: std::io::ErrorKind::PermissionDenied, write_calls: 0, flush_calls: 0 };
+    let cfg = BatchConfig { jobs: 2, quiet: false, json: false, use_cache: false, spawn_error_at: None };
+    let res = run_batch_to_counting(&missing_ops, cfg, &mut sink, &validated);
+    assert!(matches!(res, Err(CliError::Failed(_))));
+    assert_eq!((sink.write_calls, sink.flush_calls), (1, 0));
+}
+
+/// Finding 9 regression: completed batch rows are flushed as they are produced (not held in an
+/// 8 KiB buffer until the end of the run), both through `run_batch_to_counting` and through the
+/// top-level `wordcraft_cli::run` entry point.
+#[test]
+fn batch_flushes_completed_rows_as_produced_not_held_to_end_of_run() {
+    use crate::validate_batch::{BatchConfig, run_batch_to_counting};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FlushRecorder<'a> {
+        buf: Vec<u8>,
+        flush_line_counts: Vec<usize>,
+        validated_at_flush: Vec<usize>,
+        validated_counter: Option<&'a AtomicUsize>,
+    }
+    impl<'a> FlushRecorder<'a> {
+        fn new(validated_counter: Option<&'a AtomicUsize>) -> Self {
+            Self { buf: Vec::new(), flush_line_counts: Vec::new(), validated_at_flush: Vec::new(), validated_counter }
+        }
+    }
+    impl Write for FlushRecorder<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let lines = self.buf.iter().filter(|&&b| b == b'\n').count();
+            self.flush_line_counts.push(lines);
+            if let Some(c) = self.validated_counter {
+                self.validated_at_flush.push(c.load(Ordering::SeqCst));
+            }
+            Ok(())
+        }
+    }
+
+    let scratch = BatchScratch::new("stream-flush");
+    let tree = scratch.0.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let pass_bytes = validate_fixture_zip(&[]);
+    // Five rows stay well below 8 KiB in both text (~500 B) and JSONL (~6 KiB) while leaving
+    // remaining files unvalidated past the 2-item `--jobs 1` dispatch window when row 0 flushes.
+    let n = 5usize;
+    for i in 0..n {
+        std::fs::write(tree.join(format!("doc-{i:02}.docx")), &pass_bytes).unwrap();
+    }
+
+    // 1. Streaming per-row flush while later files have not yet been validated (total output is
+    //    well under 8 KiB).
+    for json in [false, true] {
+        let validated = AtomicUsize::new(0);
+        let mut rec = FlushRecorder::new(Some(&validated));
+        let cfg = BatchConfig { jobs: 1, quiet: false, json, use_cache: false, spawn_error_at: None };
+        assert_eq!(run_batch_to_counting(std::slice::from_ref(&tree), cfg, &mut rec, &validated).unwrap(), 0);
+        assert!(rec.buf.len() < 8192, "test output must sit below 8 KiB so buffering would have hidden rows: {} bytes", rec.buf.len());
+        let expected_lines: Vec<usize> = (1..=n + 1).collect();
+        assert_eq!(rec.flush_line_counts, expected_lines, "each row + summary must flush incrementally (json={json})");
+        assert!(
+            rec.validated_at_flush[0] <= 2,
+            "row 0 must flush before remaining files finish validating (json={json}): {:?}",
+            rec.validated_at_flush
+        );
+    }
+
+    // 2. Top-level `wordcraft_cli::run` (exercising `validate_batch::run`) flushes every small
+    //    row immediately instead of holding rows in an 8 KiB BufWriter until end of run.
+    let tree_s = tree.to_string_lossy().into_owned();
+    let expected_lines: Vec<usize> = (1..=n + 1).collect();
+    for extra in [&["validate", "--jobs", "1", tree_s.as_str()][..], &["validate", "--json", "--jobs", "1", tree_s.as_str()][..]] {
+        let mut rec = FlushRecorder::new(None);
+        let mut err = Vec::new();
+        assert_eq!(crate::run(extra, &mut rec, &mut err), 0);
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        assert!(rec.buf.len() < 8192, "output must stay below 8 KiB: {} bytes", rec.buf.len());
+        assert_eq!(rec.flush_line_counts, expected_lines, "validate_batch::run must flush each row as produced ({extra:?})");
+    }
+
+    // 3. `--quiet`: suppressed PASS rows do not flush; FAIL rows and summary each flush once.
+    std::fs::write(tree.join("doc-09-fail.docx"), b"not a zip").unwrap();
+    let mut quiet_rec = FlushRecorder::new(None);
+    let mut err = Vec::new();
+    assert_eq!(crate::run(["validate", "--quiet", "--jobs", "1", &tree_s], &mut quiet_rec, &mut err), 1);
+    assert!(err.is_empty());
+    assert_eq!(quiet_rec.flush_line_counts, vec![1, 2], "quiet mode must flush emitted FAIL row and closing summary");
 }
 
 /// Item 1 batch-runner seam: when identity verification fails closed as unsupported on a real
@@ -2294,101 +2657,6 @@ fn batch_unsupported_file_identity_fails_closed_with_io_error_and_no_verdict() {
         assert_eq!(summary["summary"]["incomplete"], 0);
         assert_eq!(summary["summary"]["errors"], 2);
     }
-}
-
-/// Item 2 abstraction-boundary coverage: Windows enumeration root preservation across extended
-/// UNC, extended local, extended volume GUID, plain UNC, and plain local forms; fail-closed
-/// rejection of mangled (`UNC\server\share\tree`), relative, malformed, and device paths; and
-/// fail-closed binding policy for UNC roots when native handle-bound enumeration is unavailable.
-#[test]
-fn windows_enum_path_preserves_roots_and_fails_closed_on_mangled_or_unbound_roots() {
-    use crate::validate_batch::windows_enum_path::{WindowsRootKind, normalize_windows_enum_path, verify_windows_enum_binding};
-
-    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
-
-    let valid_cases = [
-        (r"\\?\UNC\server\share\tree", WindowsRootKind::ExtendedUnc),
-        (r"\\?\UNC\server\share", WindowsRootKind::ExtendedUnc),
-        (r"\\?\UNC\server\share\", WindowsRootKind::ExtendedUnc),
-        (r"\\?\unc\FileSrv\Docs\sub\dir", WindowsRootKind::ExtendedUnc),
-        (r"\\?\C:\Users\alice\tree", WindowsRootKind::ExtendedLocal),
-        (r"\\?\C:\", WindowsRootKind::ExtendedLocal),
-        (r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\tree", WindowsRootKind::ExtendedVolume),
-        (r"\\server\share\tree", WindowsRootKind::PlainUnc),
-        (r"\\server\share", WindowsRootKind::PlainUnc),
-        (r"C:\Users\alice\tree", WindowsRootKind::PlainLocal),
-        (r"C:\", WindowsRootKind::PlainLocal),
-    ];
-
-    for (raw, expected_kind) in valid_cases {
-        let wide = to_wide(raw);
-        let validated = normalize_windows_enum_path(&wide).unwrap_or_else(|e| panic!("expected valid root for `{raw}`: {e}"));
-        assert_eq!(validated.kind, expected_kind, "root kind for `{raw}`");
-        assert_eq!(validated.wide, wide, "root prefix and path must be preserved end-to-end for `{raw}`");
-
-        // Under native handle-bound enumeration, all validated roots are accepted.
-        verify_windows_enum_binding(&validated, true).unwrap_or_else(|e| panic!("handle-bound enum should accept `{raw}`: {e}"));
-
-        // Without native handle-bound enumeration, UNC roots MUST fail closed (never claiming a
-        // patched path-based `read_dir` is bound to the open handle).
-        match expected_kind {
-            WindowsRootKind::ExtendedUnc | WindowsRootKind::PlainUnc => {
-                let err = verify_windows_enum_binding(&validated, false).unwrap_err();
-                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "UNC root `{raw}` must fail closed");
-            }
-            WindowsRootKind::ExtendedLocal | WindowsRootKind::PlainLocal | WindowsRootKind::ExtendedVolume => {
-                verify_windows_enum_binding(&validated, false).unwrap();
-            }
-        }
-    }
-
-    // Extended UNC containing an unpaired UTF-16 surrogate preserves all code units verbatim.
-    let mut wide_surrogate = to_wide(r"\\?\UNC\server\share\dir-");
-    wide_surrogate.push(0xD800);
-    let validated_surrogate = normalize_windows_enum_path(&wide_surrogate).unwrap();
-    assert_eq!(validated_surrogate.kind, WindowsRootKind::ExtendedUnc);
-    assert_eq!(validated_surrogate.wide, wide_surrogate);
-
-    // Mangled (including cap-primitives 4.0.3's `UNC\server\share\tree`), relative, drive-relative,
-    // device-namespace, and malformed paths MUST fail closed.
-    let invalid_cases = [
-        "",
-        r"UNC\server\share\tree",
-        r"relative\tree",
-        r"\root-relative\tree",
-        r"C:drive-relative\tree",
-        r"\\?\UNC\",
-        r"\\?\UNC\server",
-        r"\\?\UNC\server\",
-        r"\\?\UNC\\share",
-        r"\\?\UNC\.\share",
-        r"\\?\UNC\server\..",
-        r"\\?\UNC\server\share\..\escape",
-        r"\\?\UNC\server\share\a\\b",
-        r"\\?\UNC\server/share\tree",
-        r"\\?\",
-        r"\\?\C:",
-        r"\\?\C:rel",
-        r"\\?\C:\dir\..\escape",
-        r"\\?\C:\dir\.\sub",
-        r"\\?\Volume{}\tree",
-        r"\\?\Volume{abc}",
-        r"\\.\C:\tree",
-        r"\\.\pipe\wordcraft",
-        r"\\server",
-        r"\\server\",
-        r"\\server\share\..\escape",
-        r"C:/Users/alice/tree",
-    ];
-    for raw in invalid_cases {
-        let err = normalize_windows_enum_path(&to_wide(raw)).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "malformed/unrooted `{raw}` must fail closed: {err}");
-    }
-
-    // Embedded NUL must fail closed.
-    let mut with_nul = to_wide(r"\\?\C:\dir");
-    with_nul.push(0);
-    assert_eq!(normalize_windows_enum_path(&with_nul).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
 }
 
 /// Item 3 regression (unit): walking a short root with nested 180-byte directory names crossing

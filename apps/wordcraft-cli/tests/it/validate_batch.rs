@@ -158,12 +158,12 @@ fn strip_json_pretty_whitespace(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Independent expectation of the batch path-identifier encoding for valid UTF-8 paths: every
-/// literal `\` (Windows path separators as well as Unix filenames containing `\`) is doubled
-/// before JSON encoding or text formatting.
+/// Independent expectation of the batch path-identifier encoding for valid UTF-8 paths: on Unix,
+/// literal `\` in filenames is doubled before JSON encoding or text formatting; on Windows, real
+/// single-backslash path separators are preserved.
 fn expected_batch_path_id(path: &Path) -> String {
     let raw = path.to_str().expect("test path is valid UTF-8");
-    if cfg!(any(unix, windows)) { raw.replace('\\', "\\\\") } else { raw.to_string() }
+    if cfg!(unix) { raw.replace('\\', "\\\\") } else { raw.to_string() }
 }
 
 /// Assert that one raw batch JSONL row equals the standalone single-file `--json` output at the
@@ -1169,4 +1169,64 @@ fn batch_depth_limit_precedence_matches_base_for_mode_000_and_readable_65th_dir(
     let row: serde_json::Value = serde_json::from_str(jlines[0]).unwrap();
     assert_eq!(row["path"], deepest.to_string_lossy().as_ref());
     assert_eq!(row["error"], "directory nesting limit exceeded");
+}
+
+/// End-to-end check for Finding 5: dangling or looping non-`.docx` symlinks inside a walked
+/// folder are ignored (no ERROR row, exit 0), while a dangling or looping `.docx` candidate keeps
+/// the pushed head's `cannot read file metadata:` error and exits 1.
+#[cfg(unix)]
+#[test]
+fn batch_walk_ignores_dangling_and_looping_non_docx_symlinks_end_to_end() {
+    let scratch = Scratch::new("dangling-non-docx");
+    let tree = scratch.0.join("tree");
+    let sub = tree.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let sample = tree.join("a-good.docx");
+    assert!(cli().args(["run", "--template", "sample", "--save", &sample.to_string_lossy()]).output().unwrap().status.success());
+
+    // Add dangling and looping non-`.docx` symlinks inside the walked tree.
+    std::os::unix::fs::symlink("does-not-exist", tree.join("dangling.txt")).unwrap();
+    std::os::unix::fs::symlink("does-not-exist", tree.join(".#lock")).unwrap();
+    std::os::unix::fs::symlink("loop-b", sub.join("loop-a")).unwrap();
+    std::os::unix::fs::symlink("loop-a", sub.join("loop-b")).unwrap();
+
+    let tree_s = tree.to_string_lossy().into_owned();
+    for (jobs, cache) in [("1", "off"), ("4", "on")] {
+        let (text_bytes, text_err, text_code) = run_batch(&[&tree_s, "--jobs", jobs], cache);
+        assert_eq!((text_code, text_err.as_str()), (Some(0), ""), "{}", String::from_utf8_lossy(&text_bytes));
+        let text = String::from_utf8(text_bytes).unwrap();
+        let tlines: Vec<&str> = text.lines().collect();
+        assert_eq!(tlines.len(), 2, "only a-good.docx + summary expected: {text}");
+        assert!(tlines[0].contains("a-good.docx: PASS (0 findings)"), "{text}");
+        assert!(tlines[1].starts_with("1 files: 1 passed, 0 failed, 0 incomplete, 0 errors"), "{text}");
+
+        let (json_bytes, json_err, json_code) = run_batch(&[&tree_s, "--json", "--jobs", jobs], cache);
+        assert_eq!((json_code, json_err.as_str()), (Some(0), ""));
+        let jlines = split_lf_lines(&json_bytes);
+        assert_eq!(jlines.len(), 2, "{}", String::from_utf8_lossy(&json_bytes));
+        let summary: serde_json::Value = serde_json::from_slice(jlines[1]).unwrap();
+        assert_eq!(
+            (summary["summary"]["files"].as_u64(), summary["summary"]["passed"].as_u64(), summary["summary"]["errors"].as_u64()),
+            (Some(1), Some(1), Some(0))
+        );
+    }
+
+    // Add a dangling `.docx` symlink: must produce an ERROR row and exit 1 while non-`.docx`
+    // dangling/looping symlinks remain ignored.
+    let broken_docx = tree.join("b-broken.docx");
+    std::os::unix::fs::symlink("does-not-exist", &broken_docx).unwrap();
+    let (json_bytes, json_err, json_code) = run_batch(&[&tree_s, "--json", "--jobs", "2"], "on");
+    assert_eq!((json_code, json_err.as_str()), (Some(1), ""));
+    let jsonl = String::from_utf8(json_bytes).unwrap();
+    let jlines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(jlines.len(), 3, "{jsonl}");
+    assert!(!jsonl.contains("dangling.txt") && !jsonl.contains("loop-a") && !jsonl.contains(".#lock"), "{jsonl}");
+    let err_row: serde_json::Value = serde_json::from_str(jlines[1]).unwrap();
+    assert_eq!(err_row["path"], broken_docx.to_string_lossy().as_ref());
+    assert!(err_row["error"].as_str().is_some_and(|e| e.starts_with("cannot read file metadata:")), "{err_row}");
+    let summary: serde_json::Value = serde_json::from_str(jlines[2]).unwrap();
+    assert_eq!(
+        (summary["summary"]["files"].as_u64(), summary["summary"]["passed"].as_u64(), summary["summary"]["errors"].as_u64()),
+        (Some(2), Some(1), Some(1))
+    );
 }

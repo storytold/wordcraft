@@ -71,10 +71,11 @@ pub(crate) enum Command {
     ///
     /// Symlinks: directory symlinks are skipped as an operand's final target and during walks,
     /// while explicitly supplied ancestor path components undergo normal OS resolution. Explicit
-    /// file-symlink operands are validated regardless of target location, whereas walk-discovered
+    /// file-symlink operands are validated regardless of target location; on Unix, walk-discovered
     /// `.docx` file symlinks are validated only when their target stays within the walked folder
     /// tree and escaping links are skipped silently (so a walk containing only outside links exits
-    /// 0 with 0 files; broken links still yield per-file errors).
+    /// 0 with 0 files). Dangling or looping non-`.docx` links encountered during a walk are ignored,
+    /// while broken `.docx` links and explicit broken operands still yield per-file errors.
     ///
     /// Batch workers default to min(available parallelism, 4) (falling back to 4), a concurrency
     /// heuristic sized from the validator's two raw byte limits (`input_bytes` + `total_bytes`,
