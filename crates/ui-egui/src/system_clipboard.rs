@@ -302,9 +302,14 @@ pub(crate) fn copy_path(app: &mut WordApp, path: &str) -> Result<bool, String> {
     Ok(written)
 }
 
-/// The original media of a single selected picture, never a picture somewhere in a text selection.
+/// The original media of a single selected picture, never a picture somewhere in a text selection
+/// or one of several selected objects (Shift+click).
 pub(crate) fn selected_image(app: &WordApp) -> Option<&[u8]> {
-    let (_, wordcraft_doc::InlineObject::Image { media, .. }) = wordcraft_engine::cmd::objects::object_selection(&app.session)? else {
+    use wordcraft_engine::cmd::objects::{object_selection, picked_objects};
+    if picked_objects(&app.session).len() != 1 {
+        return None;
+    }
+    let (_, wordcraft_doc::InlineObject::Image { media, .. }) = object_selection(&app.session)? else {
         return None;
     };
     app.session.doc.media.get(media).map(|data| data.as_slice())
@@ -1171,6 +1176,10 @@ mod tests {
         assert_eq!((image.width, image.height), (3, 2));
         assert!(clip.read(&[HTML, RTF, TEXT]).unwrap().is_none());
         assert!(!h.state().clipboard_published, "Paste must read the bitmap instead of the earlier rich copy");
+        h.state_mut().run("caret.docEnd", json!({})).unwrap();
+        h.state_mut().run("insert.picture", json!({"data":data})).unwrap();
+        h.state_mut().run("select.addObject", json!({"index": 0})).unwrap();
+        assert!(h.state_mut().run("ui.copyImage", json!({})).is_err(), "two selected pictures are not one picture");
     }
 
     #[derive(Clone, Default)]
