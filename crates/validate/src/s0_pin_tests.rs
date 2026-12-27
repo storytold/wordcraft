@@ -11,10 +11,11 @@ use crate::package::{self, Package};
 use crate::resolution::Resolution;
 use crate::resolution_tests::common;
 use crate::{
-    AlternateAssessment, Evidence, Limits, NS_DS, NS_MC, NS_R, NS_W, Report, Severity, Verdict, check_core_properties, check_custom_xml,
-    check_doctypes, check_owned_ids, check_xml, decode_alternate_image, discovery_incomplete, discovery_unavailable, find_by_type,
-    find_core_properties, has_unique_rels_owner, is_main_typed, owner_rel_part, owner_rel_selection, ownership_discovery_complete, part_reached,
-    supporting_part, validate_bytes, validate_bytes_limited, xml_source_complete,
+    AlternateAssessment, Evidence, Limits, NS_DS, NS_MC, NS_R, NS_W, Report, Severity, Verdict, check_commentex, check_core_properties,
+    check_custom_xml, check_doctypes, check_note_pr, check_numbering, check_owned_ids, check_story, check_style_refs, check_vocabulary, check_xml,
+    decode_alternate_image, discovery_incomplete, discovery_unavailable, find_by_type, find_core_properties, has_unique_rels_owner, is_main_typed,
+    owner_rel_part, owner_rel_selection, ownership_discovery_complete, part_reached, report_unreferenced_comments, supporting_part, validate_bytes,
+    validate_bytes_limited, xml_source_complete,
 };
 use craft_image_codecs::{self as codecs, Format};
 
@@ -628,24 +629,103 @@ fn s0_a1_orphan_styles_vs_fallback() {
     assert!(fb_report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID" && f.part.as_deref() == Some("word/styles.xml")), "{fb_report:?}");
 }
 
-/// A2: all nine supporting roles' relationship kinds, content-type fallbacks, and exact
-/// `supporting_part` ambiguity / unknown message wordings.
+/// Invoke every real production caller of `supporting_part` for `kind` (bypassing any test-side
+/// content-type constant) and return `(caller_name, report)` pairs.
+fn run_real_supporting_callers(pkg: &Package, kind: &str) -> Vec<(&'static str, Report)> {
+    let run_xml_check = |f: fn(&Package, &crate::XmlScan, &mut Acc)| -> Report {
+        let mut scan_acc = Acc::with_limits(Limits::default());
+        let xml = check_xml(pkg, &mut scan_acc);
+        let mut acc = Acc::with_limits(Limits::default());
+        f(pkg, &xml, &mut acc);
+        acc.finish()
+    };
+    let run_vocab = || -> Report {
+        let mut acc = Acc::with_limits(Limits::default());
+        check_vocabulary(pkg, &mut acc);
+        acc.finish()
+    };
+    match kind {
+        "styles" => vec![
+            ("check_style_refs", run_xml_check(check_style_refs)),
+            ("check_vocabulary", run_vocab()),
+            ("check_numbering", run_xml_check(check_numbering)),
+        ],
+        "fontTable" => vec![("check_vocabulary", run_vocab())],
+        "numbering" => vec![("check_numbering", run_xml_check(check_numbering))],
+        "settings" => vec![("check_note_pr", run_xml_check(check_note_pr)), ("check_custom_xml", run_xml_check(check_custom_xml))],
+        "comments" => {
+            vec![("check_story", run_xml_check(check_story)), ("report_unreferenced_comments", run_xml_check(report_unreferenced_comments))]
+        }
+        "commentsExtended" | "commentsIds" => vec![("check_commentex", run_xml_check(check_commentex))],
+        "footnotes" | "endnotes" => vec![("check_note_pr", run_xml_check(check_note_pr)), ("check_story", run_xml_check(check_story))],
+        _ => Vec::new(),
+    }
+}
+
+/// A2: all nine supporting roles' relationship kinds, independently specified OOXML/MS-DOCX
+/// content types (not referencing production `package::*_CONTENT_TYPE` constants), real caller
+/// pairings (`check_vocabulary`, `check_style_refs`, `check_numbering`, `check_note_pr`,
+/// `check_custom_xml`, `check_commentex`, `check_story`, `report_unreferenced_comments`), and
+/// exact full `Resolution` reasons and coverage notes across owner, fallback, and unknown paths.
 #[test]
 fn s0_a2_supporting_roles_kind_type_and_wording() {
+    // Independently specified ECMA-376 / MS-DOCX literal strings (never referencing production constants).
     let roles: [(&str, &str, &str); 9] = [
-        ("styles", package::STYLES_CONTENT_TYPE, NS_R),
-        ("fontTable", package::FONT_TABLE_CONTENT_TYPE, NS_R),
-        ("numbering", package::NUMBERING_CONTENT_TYPE, NS_R),
-        ("settings", package::SETTINGS_CONTENT_TYPE, NS_R),
-        ("comments", package::COMMENTS_CONTENT_TYPE, NS_R),
-        ("commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE, "http://schemas.microsoft.com/office/2011/relationships"),
-        ("commentsIds", package::COMMENTS_IDS_CONTENT_TYPE, "http://schemas.microsoft.com/office/2016/09/relationships"),
-        ("footnotes", package::FOOTNOTES_CONTENT_TYPE, NS_R),
-        ("endnotes", package::ENDNOTES_CONTENT_TYPE, NS_R),
+        (
+            "styles",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        ),
+        (
+            "fontTable",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        ),
+        (
+            "numbering",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        ),
+        (
+            "settings",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        ),
+        (
+            "comments",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        ),
+        (
+            "commentsExtended",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml",
+            "http://schemas.microsoft.com/office/2011/relationships",
+        ),
+        (
+            "commentsIds",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml",
+            "http://schemas.microsoft.com/office/2016/09/relationships",
+        ),
+        (
+            "footnotes",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        ),
+        (
+            "endnotes",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        ),
     ];
 
     for (kind, ct, ns) in roles {
-        // Owner scope: two competing official relationships emit exact ambiguity wording.
+        let expected_owner_ambig =
+            format!("ambiguous {kind} selection for word/document.xml: distinct official targets compete; dependent checks were skipped");
+        let expected_fb_ambig =
+            format!("ambiguous {kind} selection for the package: multiple content-type candidates compete; dependent checks were skipped");
+
+        // 1. Owner scope: two competing official relationships exercise both `validate_bytes` and
+        // every real caller for `kind`.
         let mut d = common::Doc::minimal();
         d.add_with_override("word/a.xml", ct, b"<root/>".to_vec());
         d.add_with_override("word/b.xml", ct, b"<root/>".to_vec());
@@ -656,52 +736,161 @@ fn s0_a2_supporting_roles_kind_type_and_wording() {
         let pkg = load_pkg(&bytes, Limits::default());
         assert!(pkg.is_some());
         let Some(pkg) = pkg else { return };
-        let mut acc = Acc::with_limits(Limits::default());
-        let sel = supporting_part(&pkg, Some("word/document.xml"), kind, ct, &mut acc);
-        assert!(matches!(sel, Resolution::Ambiguous("distinct official targets compete")), "kind={kind}");
-        let report = acc.finish();
-        assert_eq!(report.verdict, Verdict::Incomplete, "kind={kind}");
-        assert_eq!(
-            report.coverage_notes,
-            vec![format!("ambiguous {kind} selection for word/document.xml: distinct official targets compete; dependent checks were skipped")],
-            "kind={kind}"
+        assert!(matches!(owner_rel_part(&pkg, "word/document.xml", kind), Resolution::Ambiguous("distinct official targets compete")), "kind={kind}");
+
+        let full_report = validate_bytes(&bytes);
+        assert_eq!(full_report.verdict, Verdict::Incomplete, "owner validate_bytes kind={kind}: {full_report:?}");
+        assert!(
+            full_report.coverage_notes.iter().any(|n| n == &expected_owner_ambig),
+            "owner validate_bytes missing exact note for kind={kind}: {:?}",
+            full_report.coverage_notes
         );
 
-        // Fallback scope: two competing content-type candidates emit exact fallback wording.
+        for (caller, rep) in run_real_supporting_callers(&pkg, kind) {
+            assert_eq!(rep.verdict, Verdict::Incomplete, "owner caller={caller} kind={kind}: {rep:?}");
+            assert!(rep.coverage_notes.iter().any(|n| n == &expected_owner_ambig), "owner caller={caller} kind={kind}: {:?}", rep.coverage_notes);
+        }
+
+        // Also exercise `check_commentex`'s `comments` caller site when commentsExtended is active.
+        if kind == "comments" {
+            let mut d_ce = d;
+            d_ce.add_with_override(
+                "word/ext.xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml",
+                b"<w15:commentsEx xmlns:w15=\"http://schemas.microsoft.com/office/word/2012/wordml\"/>".to_vec(),
+            );
+            d_ce.set_doc_rels(&format!(
+                concat!(
+                    r#"<Relationship Id="r1" Type="{ns}/comments" Target="a.xml"/>"#,
+                    r#"<Relationship Id="r2" Type="{ns}/comments" Target="b.xml"/>"#,
+                    r#"<Relationship Id="rE" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="ext.xml"/>"#,
+                ),
+                ns = ns
+            ));
+            let ce_pkg = load_pkg(&d_ce.build(), Limits::default());
+            assert!(ce_pkg.is_some());
+            let Some(ce_pkg) = ce_pkg else { return };
+            let xml = check_xml(&ce_pkg, &mut Acc::with_limits(Limits::default()));
+            let mut acc = Acc::with_limits(Limits::default());
+            check_commentex(&ce_pkg, &xml, &mut acc);
+            let ce_rep = acc.finish();
+            assert_eq!(ce_rep.verdict, Verdict::Incomplete);
+            assert!(ce_rep.coverage_notes.iter().any(|n| n == &expected_owner_ambig), "{:?}", ce_rep.coverage_notes);
+        }
+
+        // 2. Fallback scope: two competing content-type candidates using ONLY the independent
+        // literal `ct` string exercise `validate_bytes` and every real caller for `kind`.
         let mut fb = common::Doc::minimal();
         fb.remove("_rels/.rels");
         fb.remove("word/document.xml");
         fb.remove("word/_rels/document.xml.rels");
         fb.add_with_override("word/a.xml", ct, b"<root/>".to_vec());
         fb.add_with_override("word/b.xml", ct, b"<root/>".to_vec());
-        let fb_pkg = load_pkg(&fb.build(), Limits::default());
+        let fb_bytes = fb.build();
+        let fb_pkg = load_pkg(&fb_bytes, Limits::default());
         assert!(fb_pkg.is_some());
         let Some(fb_pkg) = fb_pkg else { return };
-        let mut fb_acc = Acc::with_limits(Limits::default());
-        let fb_sel = supporting_part(&fb_pkg, None, kind, ct, &mut fb_acc);
-        assert!(matches!(fb_sel, Resolution::Ambiguous("multiple content-type candidates compete")), "kind={kind}");
-        let fb_report = fb_acc.finish();
-        assert_eq!(fb_report.verdict, Verdict::Incomplete, "kind={kind}");
-        assert_eq!(
-            fb_report.coverage_notes,
-            vec![format!("ambiguous {kind} selection for the package: multiple content-type candidates compete; dependent checks were skipped")],
-            "kind={kind}"
+
+        let fb_full = validate_bytes(&fb_bytes);
+        assert_eq!(fb_full.verdict, Verdict::Fail, "fallback validate_bytes has PKG-NO-MAIN kind={kind}: {fb_full:?}");
+        assert!(
+            fb_full.coverage_notes.iter().any(|n| n == &expected_fb_ambig),
+            "fallback validate_bytes missing exact note for kind={kind}: {:?}",
+            fb_full.coverage_notes
         );
 
-        // Unknown path under incomplete discovery emits exact `unknown {kind} selection` wording.
-        let base_pkg = load_pkg(&common::Doc::minimal().build(), Limits::default());
-        assert!(base_pkg.is_some());
-        let Some(mut base_pkg) = base_pkg else { return };
-        base_pkg.entries_truncated = true;
-        let mut unk_acc = Acc::with_limits(Limits::default());
-        let unk_sel = supporting_part(&base_pkg, Some("word/document.xml"), kind, ct, &mut unk_acc);
-        assert!(matches!(unk_sel, Resolution::Unknown(_)), "kind={kind}");
-        let unk_report = unk_acc.finish();
-        assert_eq!(unk_report.verdict, Verdict::Incomplete, "kind={kind}");
+        for (caller, rep) in run_real_supporting_callers(&fb_pkg, kind) {
+            assert_eq!(rep.verdict, Verdict::Incomplete, "fallback caller={caller} kind={kind}: {rep:?}");
+            assert!(rep.coverage_notes.iter().any(|n| n == &expected_fb_ambig), "fallback caller={caller} kind={kind}: {:?}", rep.coverage_notes);
+        }
+
+        if kind == "comments" {
+            let mut fb_ce = fb;
+            fb_ce.add_with_override(
+                "word/ext.xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml",
+                b"<w15:commentsEx xmlns:w15=\"http://schemas.microsoft.com/office/word/2012/wordml\"/>".to_vec(),
+            );
+            let fb_ce_pkg = load_pkg(&fb_ce.build(), Limits::default());
+            assert!(fb_ce_pkg.is_some());
+            let Some(fb_ce_pkg) = fb_ce_pkg else { return };
+            let xml = check_xml(&fb_ce_pkg, &mut Acc::with_limits(Limits::default()));
+            let mut acc = Acc::with_limits(Limits::default());
+            check_commentex(&fb_ce_pkg, &xml, &mut acc);
+            let ce_rep = acc.finish();
+            assert_eq!(ce_rep.verdict, Verdict::Incomplete);
+            assert!(ce_rep.coverage_notes.iter().any(|n| n == &expected_fb_ambig), "{:?}", ce_rep.coverage_notes);
+        }
+    }
+
+    // 3. Unknown path under real incomplete discovery (owner scope via malformed
+    // `word/_rels/document.xml.rels`, AND fallback scope via truncated archive): verify exact
+    // `Resolution::Unknown("source discovery was not fully examined")` AND exact complete
+    // coverage note (including `; dependent checks were skipped`) through real callers.
+    let mut unk_owner_doc = common::Doc::minimal();
+    unk_owner_doc.set(
+        "word/_rels/document.xml.rels",
+        br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><broken"#.to_vec(),
+    );
+    let unk_owner_bytes = unk_owner_doc.build();
+    let unk_owner_pkg = load_pkg(&unk_owner_bytes, Limits::default());
+    assert!(unk_owner_pkg.is_some());
+    let Some(unk_owner_pkg) = unk_owner_pkg else { return };
+    assert_eq!(owner_scopes(&unk_owner_pkg), vec![OwnerContext::Main("word/document.xml".to_string())]);
+    assert!(discovery_unavailable(&unk_owner_pkg, Some("word/document.xml")));
+    let unk_owner_report = validate_bytes(&unk_owner_bytes);
+
+    let mut unk_fb_doc = common::Doc::minimal();
+    unk_fb_doc.remove("_rels/.rels");
+    unk_fb_doc.remove("word/document.xml");
+    unk_fb_doc.remove("word/_rels/document.xml.rels");
+    unk_fb_doc.set("word/pad.xml", b"<pad/>".to_vec());
+    unk_fb_doc.set("word/extra.xml", b"<extra/>".to_vec());
+    let unk_fb_bytes = unk_fb_doc.build();
+    let unk_fb_limits = Limits { entries: 2, ..Limits::default() };
+    let unk_fb_pkg = load_pkg(&unk_fb_bytes, unk_fb_limits);
+    assert!(unk_fb_pkg.is_some());
+    let Some(unk_fb_pkg) = unk_fb_pkg else { return };
+    assert!(unk_fb_pkg.entries_truncated);
+    assert_eq!(owner_scopes(&unk_fb_pkg), vec![OwnerContext::Fallback]);
+    let unk_fb_report = validate_bytes_limited(&unk_fb_bytes, unk_fb_limits);
+    assert_eq!(unk_fb_report.verdict, Verdict::Incomplete);
+
+    for (kind, ct, _) in roles {
+        let ct_lower = ct.to_ascii_lowercase();
+        let expected_owner_unk =
+            format!("unknown {kind} selection for word/document.xml: source discovery was not fully examined; dependent checks were skipped");
+        let expected_fb_unk =
+            format!("unknown {kind} selection for the package: source discovery was not fully examined; dependent checks were skipped");
+
+        let mut owner_acc = Acc::with_limits(Limits::default());
         assert!(
-            unk_report.coverage_notes.iter().any(|n| n.starts_with(&format!("unknown {kind} selection for word/document.xml:"))),
-            "kind={kind}: {:?}",
-            unk_report.coverage_notes
+            matches!(
+                supporting_part(&unk_owner_pkg, Some("word/document.xml"), kind, &ct_lower, &mut owner_acc),
+                Resolution::Unknown("source discovery was not fully examined")
+            ),
+            "owner unknown reason kind={kind}"
+        );
+        assert_eq!(owner_acc.finish().coverage_notes, vec![expected_owner_unk.clone()], "owner unknown note kind={kind}");
+        assert!(
+            unk_owner_report.coverage_notes.iter().any(|n| n == &expected_owner_unk),
+            "owner validate_bytes missing exact unknown note for kind={kind}: {:?}",
+            unk_owner_report.coverage_notes
+        );
+
+        let mut fb_acc = Acc::with_limits(Limits::default());
+        assert!(
+            matches!(
+                supporting_part(&unk_fb_pkg, None, kind, &ct_lower, &mut fb_acc),
+                Resolution::Unknown("source discovery was not fully examined")
+            ),
+            "fallback unknown reason kind={kind}"
+        );
+        assert_eq!(fb_acc.finish().coverage_notes, vec![expected_fb_unk.clone()], "fallback unknown note kind={kind}");
+        assert!(
+            unk_fb_report.coverage_notes.iter().any(|n| n == &expected_fb_unk),
+            "fallback validate_bytes_limited missing exact unknown note for kind={kind}: {:?}",
+            unk_fb_report.coverage_notes
         );
     }
 }
