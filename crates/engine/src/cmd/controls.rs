@@ -17,6 +17,8 @@ use wordcraft_doc::{InlineObject, Pos, StoryRef};
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
+mod placeholders;
+
 const LOC: &str = "Developer › Controls";
 /// The character style placeholder text is shown in.
 pub const PLACEHOLDER_STYLE: &str = "PlaceholderText";
@@ -60,6 +62,9 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"control"?: tag or title, "title"?: string, "tag"?: string, "lockDelete"?: bool, "lockEdit"?: bool, "temporary"?: bool, "multiLine"?: bool, "placeholder"?: string, "items"?: [string | {"display", "value"}], "format"?: "M/d/yyyy", "checkedSymbol"?: char, "uncheckedSymbol"?: char}"#,
         ),
         CommandSpec::new("developer.control", "Content Control at Selection", LOC, info).params(r#"{"control"?: tag or title, "at"?: pos}"#).pure(),
+        CommandSpec::new("developer.placeholders", "List Document Placeholders", LOC, placeholders::list)
+            .params(r#"{"offset"?: integer >= 0, "limit"?: 1..256} → {items: [{name, type, default, start, end}], next: offset or null}. Body and table cells, in order. Syntax: {name[::text|date|time|multiline][||default]}. Unicode letter or _ then letters, numbers or _. Literal defaults. Up to 1024 characters between braces."#)
+            .pure(),
         CommandSpec::new("developer.toggleCheckBox", "Toggle Check Box", LOC, toggle_check_box).params(r#"{"control"?: tag or title, "at"?: pos, "value"?: bool}"#),
         CommandSpec::new("developer.chooseItem", "Choose List Item", LOC, choose_item)
             .params(r#"{"control"?: tag or title, "at"?: pos, "index"?: number, "value"?: string, "text"?: string}"#),
