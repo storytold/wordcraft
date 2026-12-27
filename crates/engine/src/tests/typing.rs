@@ -979,6 +979,27 @@ fn dashes() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "A – b and c – d and e—f and café—g ");
 }
 
+#[test]
+fn double_hyphens_between_digits_make_an_en_dash() {
+    let s = typed("12--34 2--x x--3 ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "12–34 2—x x—3 ");
+}
+
+/// #12285: a Russian dash is complete on the closing space, before the next word.
+#[test]
+fn russian_spaced_dashes_replace_two_or_three_hyphens_on_space() {
+    let mut s = s();
+    run(&mut s, "review.language", json!({"lang": "ru-RU", "default": true}));
+    typ(&mut s, "Текст -- ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Текст — ");
+    typ(&mut s, "слово --- ");
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert_eq!(text, "Текст — слово — ");
+    assert_eq!(s.sel.focus.off, text.len());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Текст — слово --- ");
+}
+
 /// #2036: a dash AutoFormat makes right after a symbol is text, not the symbol's font.
 #[test]
 fn a_dash_after_a_symbol_is_not_in_the_symbol_font() {

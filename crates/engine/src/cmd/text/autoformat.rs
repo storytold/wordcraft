@@ -287,11 +287,29 @@ fn double_space_period(s: &mut Session) -> Result<(), CmdError> {
     Ok(())
 }
 
-/// "word -- word" → en dash, "word--word" → em dash (on the space after).
+/// Spaced hyphens normally make an en dash, unspaced pairs an em dash.
+/// Russian spaced pairs and triples and numeric ranges have their own rules (#12285).
 fn dash_autoformat(s: &mut Session) -> Result<bool, CmdError> {
+    use wordcraft_proof::ProofLang;
+
     let f = s.sel.focus.clone();
     let Some(para) = s.doc.para_at(&f) else { return Ok(false) };
     let Some(before) = para.text.get(..f.off) else { return Ok(false) };
+    // Use the language of the hyphens, including the style and document defaults.
+    // The closing space finishes a Russian dash without waiting for another word.
+    if let Some(prefix) = before.strip_suffix(" -- ").or_else(|| before.strip_suffix(" --- ")) {
+        let start = prefix.len() + 1;
+        let props = para.props_of_char(start);
+        let lang = s.doc.styles.resolve_char(para.props.style.as_deref(), props).lang;
+        if ProofLang::from_tag(lang.as_deref().or(s.editing_lang.as_deref())) == ProofLang::Ru {
+            let props = props.clone().without_symbol();
+            let p = s.doc.para_mut(f.story, &f.path)?;
+            p.delete(start, f.off - 1)?;
+            let added = p.insert_text(start, "—", &props)?;
+            s.sel = Selection::caret(Pos { off: start + added + 1, ..f });
+            return Ok(true);
+        }
+    }
     if before.ends_with(' ')
         && let Some(i) = before.trim_end().rfind(" -- ")
         && before.trim_end().get(i + 4..).is_some_and(|w| !w.is_empty() && !w.contains(' '))
@@ -318,10 +336,11 @@ fn dash_autoformat(s: &mut Session) -> Result<bool, CmdError> {
         && i > 0
         && before.trim_end()[..i].chars().next_back().is_some_and(|c| c != ' ')
     {
+        let range = before[..i].ends_with(char::is_numeric) && before[i + 2..].starts_with(char::is_numeric);
         let p = s.doc.para_mut(f.story, &f.path)?;
         let props = p.props_at(i).clone().without_symbol();
         p.delete(i, i + 2)?;
-        p.insert_text(i, "\u{2014}", &props)?;
+        p.insert_text(i, if range { "–" } else { "—" }, &props)?;
         s.sel = Selection::caret(Pos { off: f.off + 1, ..f });
         return Ok(true);
     }

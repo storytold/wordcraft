@@ -302,6 +302,10 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   `bold_and_italic_marks_stay_as_typed_unless_they_enclose_words`,
   `autocorrect_goes_on_after_bold_and_italic_marks`).
 - `word -- word` → en dash, `word - word` → en dash, `word--word` → em dash (`dashes`).
+  Between digits, `12--34` becomes `12–34` (`double_hyphens_between_digits_make_an_en_dash`).
+  In Russian text, two or three hyphens surrounded by spaces become an em dash as soon
+  as the closing space is typed (`russian_spaced_dashes_replace_two_or_three_hyphens_on_space`).
+  These are WordCraft typing rules from #12285.
 - Web addresses become links; following text isn't linked (`web_addresses_become_links`).
 - A hyperlink covers only its own text: typing at either end of it, or after Enter at its end,
   isn't linked; typing inside it is. Linking a whole paragraph doesn't link its mark, so the
