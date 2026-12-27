@@ -323,7 +323,8 @@ fn start(app: &mut WordApp, scope: Scope, model: Box<dyn Model>) -> Result<(), S
         return Err(tl!("Click in the main text first. Notes, headers and text boxes aren't checked.").to_string());
     }
     let at = caret.path.0.first().map_or(0, |i| *i as usize);
-    let paras = text::covered(text::paragraphs(&app.session.doc), scope, at);
+    let all = text::paragraphs(&app.session.doc);
+    let paras = text::covered(all.clone(), scope, at);
     if paras.is_empty() {
         return Err(tl!("There's no text to check there. Tables aren't checked.").to_string());
     }
@@ -336,7 +337,7 @@ fn start(app: &mut WordApp, scope: Scope, model: Box<dyn Model>) -> Result<(), S
         (Scope::Chapter, None) => tl!("the text before the first heading").to_string(),
     };
     let name = i18n::fmt(tl!("{text} ({skill})"), &[("text", &what), ("skill", &skill.name)]);
-    let parts = text::parts(paras);
+    let parts = text::parts(paras, &all);
     let prompts = parts.iter().map(|part| text::prompt(&rules, part)).collect();
     let (say, answers) = channel();
     let halt = Arc::new(Halt::default());
