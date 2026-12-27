@@ -2172,28 +2172,163 @@ fn s0_d2_d3_d4_d5_existing_disagreements_pins() {
     let d4_report = validate_bytes(&d4_bytes);
     assert!(d4_report.findings.iter().any(|f| f.rule == "CT-MAIN-TYPE" && f.part.as_deref() == Some("word/document.xml")), "{d4_report:?}");
 
-    // D5: `check_owned_ids` checks `pkg.collapsed_names.contains(&entry.name)` using EXACT case,
-    // whereas `has_unique_rels_owner` checks case-insensitive `has_collapsed_name`.
-    let mut d5 = common::Doc::minimal();
-    d5.set_document(r#"<w:p><w:r><w:footnoteReference w:id="99"/></w:r></w:p>"#);
-    d5.add_linked(
-        "word/footnotes.xml",
-        common::CT_FOOTNOTES,
-        format!(r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#),
-    );
-    let d5_bytes = d5.build();
-    let run_d5 = |collapsed_entry: &str| {
-        let pkg = load_pkg(&d5_bytes, Limits::default());
+    // D5: `check_owned_ids` checks `pkg.collapsed_names.contains(...)` using EXACT case on BOTH
+    // the definition source (`&entry.name`) and the reference source (`&facts.name`), whereas
+    // `has_unique_rels_owner` checks ASCII case-insensitive `has_collapsed_name`. Every case below
+    // uses a real ZIP duplicate + case twin so `package::load` genuinely populates both
+    // `pkg.collapsed_names` and `pkg.collapsed_names_lower`.
+    let fn_xml = format!(r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#);
+
+    // D5(a) Definition source: real duplicate `word/FOOTNOTES.xml` + case twin `word/footnotes.xml`.
+    for dup_first in [false, true] {
+        let mut d5_def = common::Doc::minimal();
+        d5_def.set_document(r#"<w:p><w:r><w:footnoteReference w:id="99"/></w:r></w:p>"#);
+        if dup_first {
+            d5_def.add_with_override("word/FOOTNOTES.xml", common::CT_FOOTNOTES, fn_xml.as_bytes().to_vec());
+            d5_def.set("word/XOOTNOTES.xml", fn_xml.as_bytes().to_vec());
+            d5_def.add_with_override("word/footnotes.xml", common::CT_FOOTNOTES, fn_xml.as_bytes().to_vec());
+        } else {
+            d5_def.add_with_override("word/footnotes.xml", common::CT_FOOTNOTES, fn_xml.as_bytes().to_vec());
+            d5_def.add_with_override("word/FOOTNOTES.xml", common::CT_FOOTNOTES, fn_xml.as_bytes().to_vec());
+            d5_def.set("word/XOOTNOTES.xml", fn_xml.as_bytes().to_vec());
+        }
+        d5_def.link_main("footnotes", "footnotes.xml");
+        let bytes = common::replace_all(&d5_def.build(), b"word/XOOTNOTES.xml", b"word/FOOTNOTES.xml");
+        let pkg = load_pkg(&bytes, Limits::default());
         assert!(pkg.is_some());
-        let Some(mut pkg) = pkg else { return false };
-        pkg.collapsed_names.insert(collapsed_entry.to_string());
-        let mut acc = Acc::with_limits(Limits::default());
-        let xml = check_xml(&pkg, &mut acc);
-        let _ = check_owned_ids(&pkg, &xml, "footnotes", package::FOOTNOTES_CONTENT_TYPE, |f| &f.footnote_defs, |f| &f.footnote_refs, &mut acc);
-        acc.finish().findings.iter().any(|f| f.rule == "REF-NOTE")
-    };
-    assert!(run_d5("WORD/FOOTNOTES.XML"), "case-differing collapsed_names entry does not skip check_owned_ids");
-    assert!(!run_d5("word/footnotes.xml"), "exact-case collapsed_names entry skips check_owned_ids");
+        let Some(pkg) = pkg else { return };
+        assert!(pkg.collapsed_names.contains("word/FOOTNOTES.xml"));
+        assert!(!pkg.collapsed_names.contains("word/footnotes.xml"));
+        assert!(package::has_collapsed_name(&pkg, "word/footnotes.xml"));
+        let expected_selected = if dup_first { "word/FOOTNOTES.xml" } else { "word/footnotes.xml" };
+        assert!(matches!(package::entry_by_name(&pkg, "word/footnotes.xml"), Resolution::One(e) if e.name == expected_selected));
+
+        let mut scan_acc = Acc::with_limits(Limits::default());
+        let xml = check_xml(&pkg, &mut scan_acc);
+        let mut join_acc = Acc::with_limits(Limits::default());
+        let completion =
+            check_owned_ids(&pkg, &xml, "footnotes", package::FOOTNOTES_CONTENT_TYPE, |f| &f.footnote_defs, |f| &f.footnote_refs, &mut join_acc);
+        let join_report = join_acc.finish();
+        let full_report = validate_bytes(&bytes);
+        assert!(full_report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
+        assert!(full_report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"));
+
+        if dup_first {
+            // Exact-case match on definition source (`entry.name == "word/FOOTNOTES.xml"`) skips
+            // the join before collecting references, withholding REF-NOTE and its credit.
+            assert!(!completion.active && completion.skipped && !completion.ran(), "dup_first=true");
+            assert!(!join_report.findings.iter().any(|f| f.rule == "REF-NOTE"));
+            assert!(!full_report.findings.iter().any(|f| f.rule == "REF-NOTE"));
+            assert!(!full_report.checks_run.contains(&"REF-NOTE"));
+        } else {
+            // Case-differing collapsed duplicate (`word/FOOTNOTES.xml`) does NOT skip definition
+            // source (`entry.name == "word/footnotes.xml"`): REF-NOTE fires and is credited!
+            // Because `word/FOOTNOTES.xml` is also the last scanned twin in `xml.parts`, the
+            // reference loop marks `completion.skipped = true` while retaining positive refs.
+            assert!(completion.active && completion.skipped && completion.ran(), "dup_first=false");
+            assert!(join_report.findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/document.xml")));
+            assert!(full_report.findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/document.xml")));
+            assert!(full_report.checks_run.contains(&"REF-NOTE"));
+        }
+    }
+
+    // D5(a2) Definition source with a non-duplicated third spelling last (`word/Footnotes.xml`) so
+    // neither `entry.name` nor `facts.name` exact-matches `collapsed_names = {"word/FOOTNOTES.xml"}`:
+    // join completes with `active == true && !skipped && ran()`, REF-NOTE fires and is credited.
+    let mut d5_def3 = common::Doc::minimal();
+    d5_def3.set_document(r#"<w:p><w:r><w:footnoteReference w:id="99"/></w:r></w:p>"#);
+    d5_def3.add_with_override("word/footnotes.xml", common::CT_FOOTNOTES, fn_xml.as_bytes().to_vec());
+    d5_def3.add_with_override("word/FOOTNOTES.xml", common::CT_FOOTNOTES, fn_xml.as_bytes().to_vec());
+    d5_def3.set("word/XOOTNOTES.xml", fn_xml.as_bytes().to_vec());
+    d5_def3.add_with_override("word/Footnotes.xml", common::CT_FOOTNOTES, fn_xml.as_bytes().to_vec());
+    d5_def3.link_main("footnotes", "footnotes.xml");
+    let def3_bytes = common::replace_all(&d5_def3.build(), b"word/XOOTNOTES.xml", b"word/FOOTNOTES.xml");
+    let def3_pkg = load_pkg(&def3_bytes, Limits::default());
+    assert!(def3_pkg.is_some());
+    let Some(def3_pkg) = def3_pkg else { return };
+    assert!(def3_pkg.collapsed_names.contains("word/FOOTNOTES.xml"));
+    assert!(package::has_collapsed_name(&def3_pkg, "word/footnotes.xml"));
+    let def3_xml = check_xml(&def3_pkg, &mut Acc::with_limits(Limits::default()));
+    let mut def3_acc = Acc::with_limits(Limits::default());
+    let def3_comp = check_owned_ids(
+        &def3_pkg,
+        &def3_xml,
+        "footnotes",
+        package::FOOTNOTES_CONTENT_TYPE,
+        |f| &f.footnote_defs,
+        |f| &f.footnote_refs,
+        &mut def3_acc,
+    );
+    assert!(def3_comp.active && !def3_comp.skipped && def3_comp.ran());
+    assert!(def3_acc.finish().findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/document.xml")));
+    let def3_full = validate_bytes(&def3_bytes);
+    assert!(def3_full.findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/document.xml")));
+    assert!(def3_full.checks_run.contains(&"REF-NOTE"));
+
+    // D5(b) Reference source: real duplicate `word/HEADER1.xml` + case twin `word/header1.xml`.
+    // `xml.parts` retains the LAST scanned twin's `facts.name`, so placing `word/HEADER1.xml`
+    // first vs last varies whether `pkg.collapsed_names.contains(&facts.name)` matches.
+    let hdr_plain = header_xml("<w:p/>");
+    let hdr_with_fn_ref = header_xml(r#"<w:p><w:r><w:footnoteReference w:id="99"/></w:r></w:p>"#);
+
+    for (with_positive_ref, dup_last) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut d5_ref = common::Doc::minimal();
+        if with_positive_ref {
+            d5_ref.add_linked("word/footnotes.xml", common::CT_FOOTNOTES, fn_xml.as_bytes().to_vec());
+        }
+        let last_body = if with_positive_ref { hdr_with_fn_ref.clone() } else { hdr_plain.clone() };
+        if dup_last {
+            d5_ref.add_with_override("word/header1.xml", common::CT_HEADER, hdr_plain.clone());
+            d5_ref.add_with_override("word/HEADER1.xml", common::CT_HEADER, last_body.clone());
+            d5_ref.set("word/XEADER1.xml", last_body);
+        } else {
+            d5_ref.add_with_override("word/HEADER1.xml", common::CT_HEADER, hdr_plain.clone());
+            d5_ref.set("word/XEADER1.xml", hdr_plain.clone());
+            d5_ref.add_with_override("word/header1.xml", common::CT_HEADER, last_body);
+        }
+        d5_ref.link_main("header", "header1.xml");
+        let bytes = common::replace_all(&d5_ref.build(), b"word/XEADER1.xml", b"word/HEADER1.xml");
+        let pkg = load_pkg(&bytes, Limits::default());
+        assert!(pkg.is_some());
+        let Some(pkg) = pkg else { return };
+        assert!(pkg.collapsed_names.contains("word/HEADER1.xml"));
+        assert!(!pkg.collapsed_names.contains("word/header1.xml"));
+        assert!(package::has_collapsed_name(&pkg, "word/header1.xml"));
+
+        let mut scan_acc = Acc::with_limits(Limits::default());
+        let xml = check_xml(&pkg, &mut scan_acc);
+        let expected_facts_name = if dup_last { "word/HEADER1.xml" } else { "word/header1.xml" };
+        assert_eq!(xml.parts.get(&PartId::new("word/header1.xml")).map(|p| p.name.as_str()), Some(expected_facts_name));
+
+        let mut join_acc = Acc::with_limits(Limits::default());
+        let completion =
+            check_owned_ids(&pkg, &xml, "footnotes", package::FOOTNOTES_CONTENT_TYPE, |f| &f.footnote_defs, |f| &f.footnote_refs, &mut join_acc);
+        let join_report = join_acc.finish();
+        let full_report = validate_bytes(&bytes);
+        assert!(full_report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
+        assert!(full_report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"));
+
+        // Exact-case match on reference source (`dup_last == true`) sets `completion.skipped = true`,
+        // while keeping positive references active (lines 2903-2911). Case-differing collapsed
+        // duplicate (`dup_last == false`) leaves `completion.skipped == false`.
+        assert_eq!(completion.skipped, dup_last, "with_positive_ref={with_positive_ref} dup_last={dup_last}");
+        assert_eq!(completion.active, with_positive_ref, "with_positive_ref={with_positive_ref} dup_last={dup_last}");
+        assert_eq!(completion.ran(), with_positive_ref || !dup_last, "with_positive_ref={with_positive_ref} dup_last={dup_last}");
+
+        if with_positive_ref {
+            assert!(
+                join_report.findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some(expected_facts_name)),
+                "positive ref retained even when dup_last={dup_last}: {join_report:?}"
+            );
+            assert!(full_report.findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some(expected_facts_name)));
+            assert!(full_report.checks_run.contains(&"REF-NOTE"));
+            assert_eq!(full_report.checks_run.contains(&"ID-COMMENT-REF"), !dup_last);
+        } else {
+            assert!(!join_report.findings.iter().any(|f| f.rule == "REF-NOTE"));
+            assert_eq!(full_report.checks_run.contains(&"REF-NOTE"), !dup_last);
+            assert_eq!(full_report.checks_run.contains(&"ID-COMMENT-REF"), !dup_last);
+        }
+    }
 
     // Contrast: `has_collapsed_name` (used by `has_unique_rels_owner`) is ASCII case-insensitive.
     let dup_bytes = build_unique_owner_fixture(true, false);
