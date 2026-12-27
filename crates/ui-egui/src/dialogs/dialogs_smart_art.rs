@@ -263,7 +263,7 @@ pub fn custom_swatches(cx: &ContentPainterCx, r: Rect, g: &SmartArtSpec, theme: 
 }
 
 /// `cells` side by side across `r`, a gap between them.
-fn paint_strip(cx: &ContentPainterCx, r: Rect, cells: Vec<DataColor>) {
+pub(crate) fn paint_strip(cx: &ContentPainterCx, r: Rect, cells: Vec<DataColor>) {
     let w = r.width() / cells.len().max(1) as f32;
     cx.with_draw(|d| {
         for (k, color) in cells.into_iter().enumerate() {
