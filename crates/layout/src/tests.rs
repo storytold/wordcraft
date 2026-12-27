@@ -1480,10 +1480,10 @@ fn hit_and_caret_agree() {
         assert_eq!(back, pos, "off {off}");
     }
     let c1 = l.caret(&Pos::body(1, 0)).unwrap();
-    let (down, _) = l.vertical(&Pos::body(0, 0), None, 1, 0).unwrap();
+    let (down, _, _) = l.vertical(&Pos::body(0, 0), None, 1, 0).unwrap();
     assert_eq!(down.path, Path::top(1));
     assert!(c1.top > l.caret(&Pos::body(0, 0)).unwrap().top);
-    let (up, _) = l.vertical(&Pos::body(1, 3), None, -1, 0).unwrap();
+    let (up, _, _) = l.vertical(&Pos::body(1, 3), None, -1, 0).unwrap();
     assert_eq!(up.path, Path::top(0));
 }
 

@@ -261,7 +261,8 @@ fn caret_in_a_continued_footnote_is_found_on_its_page() {
         let c = l.caret_on(&cont, hint).unwrap_or_else(|| panic!("no caret with hint {hint}"));
         assert_eq!(c.page, 1, "hint {hint}");
         // Up goes to the line above, not to the note's start.
-        let (up, _) = l.vertical(&cont, None, -1, hint).unwrap();
+        let (up, _, page) = l.vertical(&cont, None, -1, hint).unwrap();
+        assert_eq!(page, 1, "hint {hint}");
         assert_eq!(para.line_of(up.off), k, "hint {hint}: {up:?}");
     }
 }
