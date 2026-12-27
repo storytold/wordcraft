@@ -191,7 +191,7 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = s.doc.styles.new_id(&name);
     let based = match v.get("basedOn") {
         None | Some(Value::Null) => "Normal".into(),
-        Some(_) => style_id(s, p::req_str(v, "basedOn")?)?,
+        Some(_) => style_id(s, p::req_str(v, "basedOn")?.trim())?,
     };
     let mut st = Style {
         id: id.clone(),

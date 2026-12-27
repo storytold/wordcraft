@@ -10099,7 +10099,10 @@ fn styles_create_refuses_an_unknown_parent_without_applying_a_new_style() {
         assert_eq!(s.doc, before);
         assert_eq!(s.undo_depth(), 0);
     }
-    run(&mut s, "styles.create", json!({"name":"Callout","basedOn":"heading 1"}));
+    let result = s.run("styles.create", &json!({"name":"Callout","basedOn":"   "}));
+    assert!(matches!(result, Err(crate::CmdError::Params(_))), "{result:?}");
+    assert_eq!(s.doc, before);
+    run(&mut s, "styles.create", json!({"name":"Callout","basedOn":" heading 1 "}));
     assert_eq!(s.doc.styles.find("Callout").unwrap().based_on.as_deref(), Some("Heading1"));
 }
 
