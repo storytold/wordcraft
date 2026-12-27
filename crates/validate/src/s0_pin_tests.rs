@@ -5,13 +5,14 @@
 //! altering production behaviour or making any package-authority / closure claim.
 
 use crate::grades::Acc;
-use crate::ownership::OwnerContext;
+use crate::ownership::{OwnerContext, owner_scopes};
 use crate::package::{self, Package};
 use crate::resolution::Resolution;
 use crate::resolution_tests::common;
 use crate::{
-    Evidence, Limits, NS_DS, NS_W, Report, Severity, Verdict, check_custom_xml, check_doctypes, check_xml, discovery_incomplete,
-    discovery_unavailable, has_unique_rels_owner, ownership_discovery_complete, validate_bytes, validate_bytes_limited,
+    Evidence, Limits, NS_DS, NS_R, NS_W, Report, Severity, Verdict, check_custom_xml, check_doctypes, check_xml, discovery_incomplete,
+    discovery_unavailable, has_unique_rels_owner, owner_rel_part, owner_rel_selection, ownership_discovery_complete, supporting_part, validate_bytes,
+    validate_bytes_limited,
 };
 
 fn load_pkg(bytes: &[u8], limits: Limits) -> Option<Package> {
@@ -548,4 +549,409 @@ fn s0_a14_stop_before_inspecting_bodies_on_directory_disagreement() {
             "the selected entry bodies were not checked because their directory identities could not be established",
         ]
     );
+}
+
+// ---------- S0-T3: A1-A5, E6 permission rows, and unsupported-root notes ----------
+
+/// A1: an unreferenced orphan styles part beside an established main with a complete `.rels`
+/// resolves to `Resolution::Absent` in both ZIP orders (neither vocabulary nor style-ref joins
+/// adopt it). Control: with no roots, `OwnerContext::Fallback` selects the orphan styles part.
+#[test]
+fn s0_a1_orphan_styles_vs_fallback() {
+    let dup_styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Used"/><w:style w:type="paragraph" w:styleId="Dup"/><w:style w:type="paragraph" w:styleId="Dup"/></w:styles>"#
+    );
+    let doc_body = r#"<w:p><w:pPr><w:pStyle w:val="Used"/></w:pPr><w:r><w:t>Hello</w:t></w:r></w:p>"#;
+    for reverse in [false, true] {
+        let mut d = common::Doc::minimal();
+        d.set_document(doc_body);
+        d.add_with_override("word/styles.xml", common::CT_STYLES, dup_styles.as_bytes().to_vec());
+        if reverse {
+            d.entries.reverse();
+        }
+        let bytes = d.build();
+        let pkg = load_pkg(&bytes, Limits::default());
+        assert!(pkg.is_some());
+        let Some(pkg) = pkg else { return };
+        assert_eq!(owner_scopes(&pkg), vec![OwnerContext::Main("word/document.xml".to_string())]);
+        assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::Absent), "reverse={reverse}");
+
+        let report = validate_bytes(&bytes);
+        assert_eq!(report.verdict, Verdict::Pass, "reverse={reverse}: {report:?}");
+        assert!(!report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID"), "orphan styles must not run vocabulary: {report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n == "no styles part is reachable; w:pStyle/w:rStyle references were not checked"),
+            "reverse={reverse}: {:?}",
+            report.coverage_notes
+        );
+    }
+
+    // Control: with no roots at all, fallback scope selects the orphan styles part.
+    let mut fallback = common::Doc::minimal();
+    fallback.remove("_rels/.rels");
+    fallback.remove("word/document.xml");
+    fallback.remove("word/_rels/document.xml.rels");
+    fallback.add_with_override("word/styles.xml", common::CT_STYLES, dup_styles.as_bytes().to_vec());
+    let fb_bytes = fallback.build();
+    let fb_pkg = load_pkg(&fb_bytes, Limits::default());
+    assert!(fb_pkg.is_some());
+    let Some(fb_pkg) = fb_pkg else { return };
+    assert_eq!(owner_scopes(&fb_pkg), vec![OwnerContext::Fallback]);
+    assert!(matches!(
+        owner_rel_selection(&fb_pkg, None, "styles", package::STYLES_CONTENT_TYPE),
+        Resolution::One(e) if e.name == "word/styles.xml"
+    ));
+    let fb_report = validate_bytes(&fb_bytes);
+    assert!(fb_report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID" && f.part.as_deref() == Some("word/styles.xml")), "{fb_report:?}");
+}
+
+/// A2: all nine supporting roles' relationship kinds, content-type fallbacks, and exact
+/// `supporting_part` ambiguity / unknown message wordings.
+#[test]
+fn s0_a2_supporting_roles_kind_type_and_wording() {
+    let roles: [(&str, &str, &str); 9] = [
+        ("styles", package::STYLES_CONTENT_TYPE, NS_R),
+        ("fontTable", package::FONT_TABLE_CONTENT_TYPE, NS_R),
+        ("numbering", package::NUMBERING_CONTENT_TYPE, NS_R),
+        ("settings", package::SETTINGS_CONTENT_TYPE, NS_R),
+        ("comments", package::COMMENTS_CONTENT_TYPE, NS_R),
+        ("commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE, "http://schemas.microsoft.com/office/2011/relationships"),
+        ("commentsIds", package::COMMENTS_IDS_CONTENT_TYPE, "http://schemas.microsoft.com/office/2016/09/relationships"),
+        ("footnotes", package::FOOTNOTES_CONTENT_TYPE, NS_R),
+        ("endnotes", package::ENDNOTES_CONTENT_TYPE, NS_R),
+    ];
+
+    for (kind, ct, ns) in roles {
+        // Owner scope: two competing official relationships emit exact ambiguity wording.
+        let mut d = common::Doc::minimal();
+        d.add_with_override("word/a.xml", ct, b"<root/>".to_vec());
+        d.add_with_override("word/b.xml", ct, b"<root/>".to_vec());
+        d.set_doc_rels(&format!(
+            r#"<Relationship Id="r1" Type="{ns}/{kind}" Target="a.xml"/><Relationship Id="r2" Type="{ns}/{kind}" Target="b.xml"/>"#
+        ));
+        let bytes = d.build();
+        let pkg = load_pkg(&bytes, Limits::default());
+        assert!(pkg.is_some());
+        let Some(pkg) = pkg else { return };
+        let mut acc = Acc::with_limits(Limits::default());
+        let sel = supporting_part(&pkg, Some("word/document.xml"), kind, ct, &mut acc);
+        assert!(matches!(sel, Resolution::Ambiguous("distinct official targets compete")), "kind={kind}");
+        let report = acc.finish();
+        assert_eq!(report.verdict, Verdict::Incomplete, "kind={kind}");
+        assert_eq!(
+            report.coverage_notes,
+            vec![format!("ambiguous {kind} selection for word/document.xml: distinct official targets compete; dependent checks were skipped")],
+            "kind={kind}"
+        );
+
+        // Fallback scope: two competing content-type candidates emit exact fallback wording.
+        let mut fb = common::Doc::minimal();
+        fb.remove("_rels/.rels");
+        fb.remove("word/document.xml");
+        fb.remove("word/_rels/document.xml.rels");
+        fb.add_with_override("word/a.xml", ct, b"<root/>".to_vec());
+        fb.add_with_override("word/b.xml", ct, b"<root/>".to_vec());
+        let fb_pkg = load_pkg(&fb.build(), Limits::default());
+        assert!(fb_pkg.is_some());
+        let Some(fb_pkg) = fb_pkg else { return };
+        let mut fb_acc = Acc::with_limits(Limits::default());
+        let fb_sel = supporting_part(&fb_pkg, None, kind, ct, &mut fb_acc);
+        assert!(matches!(fb_sel, Resolution::Ambiguous("multiple content-type candidates compete")), "kind={kind}");
+        let fb_report = fb_acc.finish();
+        assert_eq!(fb_report.verdict, Verdict::Incomplete, "kind={kind}");
+        assert_eq!(
+            fb_report.coverage_notes,
+            vec![format!("ambiguous {kind} selection for the package: multiple content-type candidates compete; dependent checks were skipped")],
+            "kind={kind}"
+        );
+
+        // Unknown path under incomplete discovery emits exact `unknown {kind} selection` wording.
+        let base_pkg = load_pkg(&common::Doc::minimal().build(), Limits::default());
+        assert!(base_pkg.is_some());
+        let Some(mut base_pkg) = base_pkg else { return };
+        base_pkg.entries_truncated = true;
+        let mut unk_acc = Acc::with_limits(Limits::default());
+        let unk_sel = supporting_part(&base_pkg, Some("word/document.xml"), kind, ct, &mut unk_acc);
+        assert!(matches!(unk_sel, Resolution::Unknown(_)), "kind={kind}");
+        let unk_report = unk_acc.finish();
+        assert_eq!(unk_report.verdict, Verdict::Incomplete, "kind={kind}");
+        assert!(
+            unk_report.coverage_notes.iter().any(|n| n.starts_with(&format!("unknown {kind} selection for word/document.xml:"))),
+            "kind={kind}: {:?}",
+            unk_report.coverage_notes
+        );
+    }
+}
+
+/// A3, E6 permission matrix, and §8.1 unsupported-root notes:
+/// - Multi-glossary owner order and case-variant deduplication in both ZIP orders.
+/// - Exact `checks_run` boundaries across all four `check_document` permission rows.
+/// - Ordered unsupported-root notes in owner order, including under a tight note cap.
+#[test]
+fn s0_a3_e6_glossary_owners_permission_rows_and_unsupported_roots() {
+    let gloss_xml = format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts/></w:glossaryDocument>"#);
+    // 1. A3: main + selected glossary + case-variant extra glossaries in both ZIP orders.
+    for reverse in [false, true] {
+        let mut d = common::Doc::minimal();
+        d.add_linked("word/glossary/sel.xml", common::CT_GLOSSARY, gloss_xml.as_bytes().to_vec());
+        d.add_with_override("word/glossary/b.xml", common::CT_GLOSSARY, gloss_xml.as_bytes().to_vec());
+        d.add_with_override("word/glossary/a.xml", common::CT_GLOSSARY, gloss_xml.as_bytes().to_vec());
+        d.add_with_override("word/glossary/A.xml", common::CT_GLOSSARY, gloss_xml.as_bytes().to_vec());
+        d.add_with_override("word/glossary/SEL.xml", common::CT_GLOSSARY, gloss_xml.as_bytes().to_vec());
+        if reverse {
+            d.entries.reverse();
+        }
+        let pkg = load_pkg(&d.build(), Limits::default());
+        assert!(pkg.is_some());
+        let Some(pkg) = pkg else { return };
+        let expected_selected = if reverse { "word/glossary/SEL.xml" } else { "word/glossary/sel.xml" };
+        assert_eq!(
+            owner_scopes(&pkg),
+            vec![
+                OwnerContext::Main("word/document.xml".to_string()),
+                OwnerContext::Glossary(expected_selected.to_string()),
+                OwnerContext::Glossary("word/glossary/A.xml".to_string()),
+                OwnerContext::Glossary("word/glossary/b.xml".to_string()),
+            ],
+            "reverse={reverse}"
+        );
+    }
+
+    // 2. E6 permission rows: exact checks_run across all four check_document paths.
+    let streaming_eight = [
+        "BOOKMARK-UNPAIRED",
+        "COMMENT-RANGE-UNPAIRED",
+        "PARAID-DUP",
+        "PARAID-VALUE",
+        "FLD-UNBALANCED",
+        "STRUCT-TC-NO-P",
+        "STRUCT-DELTEXT",
+        "STRUCT-MOVE-UNPAIRED",
+    ];
+
+    let stopped_checks = ["PKG-NOT-ZIP", "PKG-DUP-ENTRY", "PKG-CASE-COLLISION", "PKG-NO-CONTENT-TYPES", "PKG-NO-MAIN", "XML-DOCTYPE"];
+
+    // Row 1: Strict profile stops before package/story checks; only loader rules + XML-DOCTYPE run.
+    let mut strict = common::Doc::minimal();
+    strict.set(
+        "_rels/.rels",
+        common::rels_xml(
+            r#"<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#,
+        ),
+    );
+    let strict_report = validate_bytes(&strict.build());
+    assert_eq!(strict_report.verdict, Verdict::Incomplete);
+    assert_eq!(strict_report.checks_run, stopped_checks);
+
+    // Row 2: roots_ambiguous runs package/XML/rels/core/media checks, withholds story AND the 8 streaming credits.
+    let mut ambig = common::Doc::minimal();
+    ambig.add_with_override("word/doc2.xml", common::CT_MAIN, common::document_xml("<w:p/>"));
+    ambig.set(
+        "_rels/.rels",
+        common::rels_xml(concat!(
+            r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="r2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/doc2.xml"/>"#,
+        )),
+    );
+    let ambig_report = validate_bytes(&ambig.build());
+    assert!(ambig_report.checks_run.contains(&"XML-MALFORMED"), "{:?}", ambig_report.checks_run);
+    assert!(ambig_report.checks_run.contains(&"MEDIA-MAGIC"), "{:?}", ambig_report.checks_run);
+    assert!(!ambig_report.checks_run.contains(&"BOOKMARK-COUNT"), "{:?}", ambig_report.checks_run);
+    for rule in streaming_eight {
+        assert!(!ambig_report.checks_run.contains(&rule), "roots_ambiguous must not credit {rule}: {:?}", ambig_report.checks_run);
+    }
+
+    // Row 3: directory_truncated uncertain profile withholds story checks but credits the 8 streaming rules.
+    let mut unc = common::Doc::minimal();
+    unc.set("_rels/.xels", common::package_rels_xml());
+    let unc_bytes = common::replace_all(&unc.build(), b"_rels/.xels", b"_rels/.rels");
+    let unc_report = validate_bytes_limited(&unc_bytes, Limits { entries: 4, ..Limits::default() });
+    assert_eq!(unc_report.verdict, Verdict::Incomplete);
+    assert!(unc_report.checks_run.contains(&"XML-MALFORMED"));
+    assert!(unc_report.checks_run.contains(&"MEDIA-MAGIC"));
+    assert!(!unc_report.checks_run.contains(&"BOOKMARK-COUNT"));
+    assert!(!unc_report.checks_run.contains(&"NOTE-PR-LISTING"));
+    for rule in streaming_eight {
+        assert!(unc_report.checks_run.contains(&rule), "uncertain profile must credit {rule}: {:?}", unc_report.checks_run);
+    }
+
+    // Row 4: entries_truncated alone keeps Transitional profile and runs full story checks.
+    let mut trunc = common::Doc::minimal();
+    trunc.set("word/extra.xml", b"<extra/>".to_vec());
+    let trunc_report = validate_bytes_limited(&trunc.build(), Limits { entries: 4, ..Limits::default() });
+    assert!(trunc_report.checks_run.contains(&"BOOKMARK-COUNT"), "{:?}", trunc_report.checks_run);
+    assert!(trunc_report.checks_run.contains(&"NOTE-PR-LISTING"), "{:?}", trunc_report.checks_run);
+    for rule in streaming_eight {
+        assert!(trunc_report.checks_run.contains(&rule), "{:?}", trunc_report.checks_run);
+    }
+
+    // 3. §8.1 ordered unsupported-root notes in owner order, including under a tight note cap.
+    // Link `word/glossary/a.xml` as the selected glossary so `roots_ambiguous == false` and
+    // `owner_roots_supported` checks all three owners (`document.xml`, `a.xml`, `b.xml`) in order.
+    let mut bad_roots = common::Doc::minimal();
+    bad_roots.set_document_raw(&format!(r#"<?xml version="1.0"?><w:wrongMain xmlns:w="{NS_W}"/>"#));
+    bad_roots.add_linked("word/glossary/a.xml", common::CT_GLOSSARY, format!(r#"<?xml version="1.0"?><w:wrongA xmlns:w="{NS_W}"/>"#));
+    bad_roots.add_with_override("word/glossary/b.xml", common::CT_GLOSSARY, format!(r#"<?xml version="1.0"?><w:wrongB xmlns:w="{NS_W}"/>"#));
+    let bad_bytes = bad_roots.build();
+    let full_bad = validate_bytes(&bad_bytes);
+    assert_eq!(full_bad.verdict, Verdict::Incomplete);
+    assert_eq!(full_bad.checks_run, stopped_checks);
+    assert_eq!(
+        full_bad.coverage_notes,
+        vec![
+            format!("word/document.xml has root {{{NS_W}}}wrongMain; document checks require {{{NS_W}}}document"),
+            format!("word/glossary/a.xml has root {{{NS_W}}}wrongA; document checks require {{{NS_W}}}glossaryDocument"),
+            format!("word/glossary/b.xml has root {{{NS_W}}}wrongB; document checks require {{{NS_W}}}glossaryDocument"),
+        ]
+    );
+
+    let capped_bad = validate_bytes_limited(&bad_bytes, Limits { notes: 2, ..Limits::default() });
+    assert_eq!(capped_bad.verdict, Verdict::Incomplete);
+    assert_eq!(capped_bad.checks_run, stopped_checks);
+    assert_eq!(
+        capped_bad.coverage_notes,
+        vec![
+            format!("word/document.xml has root {{{NS_W}}}wrongMain; document checks require {{{NS_W}}}document"),
+            "coverage-note budget exhausted; additional explanations omitted".to_string(),
+        ]
+    );
+}
+
+/// A4: probing (`owner_rel_selection`) records nothing; selecting (`supporting_part`) always marks
+/// the run incomplete across note limits 0, 1, full, and when a slot is freed by coreprop
+/// abstention compaction (`compact_coreprop_abstains`).
+#[test]
+fn s0_a4_probe_vs_select_and_note_limits_compaction() {
+    let mut d = common::Doc::minimal();
+    let ext_xml = br#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"/>"#.to_vec();
+    d.add_with_override("word/ext1.xml", common::CT_COMMENTS_EXT, ext_xml.clone());
+    d.add_with_override("word/ext2.xml", common::CT_COMMENTS_EXT, ext_xml);
+    d.set_doc_rels(concat!(
+        r#"<Relationship Id="r1" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="ext1.xml"/>"#,
+        r#"<Relationship Id="r2" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="ext2.xml"/>"#,
+    ));
+    let bytes = d.build();
+    let pkg = load_pkg(&bytes, Limits::default());
+    assert!(pkg.is_some());
+    let Some(pkg) = pkg else { return };
+
+    // Probe only: returns Ambiguous without touching any accumulator.
+    assert!(matches!(
+        owner_rel_selection(&pkg, Some("word/document.xml"), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE),
+        Resolution::Ambiguous("distinct official targets compete")
+    ));
+
+    let expected_note =
+        "ambiguous commentsExtended selection for word/document.xml: distinct official targets compete; dependent checks were skipped";
+
+    // Limit 0: no note slots exist, yet selection still marks the run incomplete.
+    let mut acc0 = Acc::with_limits(Limits { notes: 0, ..Limits::default() });
+    let _ = supporting_part(&pkg, Some("word/document.xml"), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE, &mut acc0);
+    let r0 = acc0.finish();
+    assert_eq!(r0.verdict, Verdict::Incomplete);
+    assert!(r0.coverage_notes.is_empty());
+
+    // Limit 1 (empty): fits the single note; calling supporting_part a second time deduplicates via note_once.
+    let mut acc1 = Acc::with_limits(Limits { notes: 1, ..Limits::default() });
+    let _ = supporting_part(&pkg, Some("word/document.xml"), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE, &mut acc1);
+    let _ = supporting_part(&pkg, Some("word/document.xml"), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE, &mut acc1);
+    let r1 = acc1.finish();
+    assert_eq!(r1.verdict, Verdict::Incomplete);
+    assert_eq!(r1.coverage_notes, vec![expected_note]);
+
+    // Full (1 of 1 slot already taken): selection triggers the exhaustion marker and stays incomplete.
+    let mut acc_full = Acc::with_limits(Limits { notes: 1, ..Limits::default() });
+    acc_full.note("earlier note".to_string());
+    let _ = supporting_part(&pkg, Some("word/document.xml"), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE, &mut acc_full);
+    let r_full = acc_full.finish();
+    assert_eq!(r_full.verdict, Verdict::Incomplete);
+    assert_eq!(r_full.coverage_notes, vec!["coverage-note budget exhausted; additional explanations omitted"]);
+
+    // Freed by compaction: 2 coreprop abstention bucket notes fill 2 of 2 slots, then
+    // `supporting_part` triggers `compact_coreprop_abstains()`, collapsing them into the summary
+    // so the ambiguity note survives in slot 2.
+    let mut acc_compact = Acc::with_limits(Limits { notes: 2, ..Limits::default() });
+    let mut buckets = vec!["abstain bucket 1".to_string(), "abstain bucket 2".to_string()];
+    acc_compact.note_coreprop_abstains(&mut buckets, "coreprop summary".to_string());
+    let _ = supporting_part(&pkg, Some("word/document.xml"), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE, &mut acc_compact);
+    let r_compact = acc_compact.finish();
+    assert_eq!(r_compact.verdict, Verdict::Incomplete);
+    assert_eq!(r_compact.coverage_notes, vec!["coreprop summary", expected_note]);
+
+    // End-to-end report with compaction under `validate_bytes_limited` (notes: 2): core.xml has
+    // two distinct abstention buckets (nested child on created + capture budget on modified)
+    // filling 2 of 2 slots, then check_commentex triggers compaction into 1 summary slot so the
+    // ambiguous commentsExtended note survives in slot 2.
+    let mut e2e = d;
+    let long_val = "a".repeat(2048);
+    let core_xml = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-01-01T00:00:00Z<child/></dcterms:created>"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{long}</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        ),
+        long = long_val
+    );
+    e2e.add_with_override("docProps/core.xml", common::CT_CORE_PROPS, core_xml);
+    e2e.set(
+        "_rels/.rels",
+        common::rels_xml(&format!(
+            concat!(
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"<Relationship Id="rId2" Type="{}" Target="docProps/core.xml"/>"#,
+            ),
+            common::REL_CORE_PROPS
+        )),
+    );
+    let e2e_report = validate_bytes_limited(&e2e.build(), Limits { notes: 2, ..Limits::default() });
+    assert_eq!(e2e_report.verdict, Verdict::Incomplete);
+    assert_eq!(e2e_report.coverage_notes.len(), 2, "{:?}", e2e_report.coverage_notes);
+    assert!(e2e_report.coverage_notes[0].contains("COREPROP-TIMESTAMP"), "{:?}", e2e_report.coverage_notes);
+    assert_eq!(e2e_report.coverage_notes[1], expected_note, "{:?}", e2e_report.coverage_notes);
+}
+
+/// A5: a retained `Resolution::One` hit under incomplete discovery (`directory_truncated` or
+/// truncated owner `.rels`) still runs positive vocabulary checks (`STYLE-DUP-ID`), while
+/// suppressing missing-definition absence findings (`REF-STYLE`).
+#[test]
+fn s0_a5_retained_hit_with_incomplete_discovery() {
+    let styles_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Dup"/><w:style w:type="paragraph" w:styleId="Dup"/></w:styles>"#
+    );
+    let doc_body = r#"<w:p><w:pPr><w:pStyle w:val="MissingStyle"/></w:pPr><w:r><w:t>Hello</w:t></w:r></w:p>"#;
+    let mut d = common::Doc::minimal();
+    d.set_document(doc_body);
+    d.add_with_override("word/styles.xml", common::CT_STYLES, styles_xml);
+    d.set_doc_rels(
+        r#"<Relationship Id="rSt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+    );
+
+    // Complete-discovery control: both STYLE-DUP-ID and REF-STYLE fire.
+    let ctrl_report = validate_bytes(&d.build());
+    assert!(ctrl_report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID"), "{ctrl_report:?}");
+    assert!(ctrl_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{ctrl_report:?}");
+
+    // Truncated owner `.rels` (valid styles edge before malformed tail): hit stays One so
+    // STYLE-DUP-ID still fires, while REF-STYLE is withheld.
+    let mut cut_rels = d;
+    cut_rels.set(
+        "word/_rels/document.xml.rels",
+        b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rSt\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/><Broken".to_vec(),
+    );
+    let cut_bytes = cut_rels.build();
+    let pkg = load_pkg(&cut_bytes, Limits::default());
+    assert!(pkg.is_some());
+    let Some(pkg) = pkg else { return };
+    assert!(discovery_unavailable(&pkg, Some("word/document.xml")));
+    let mut acc = Acc::with_limits(Limits::default());
+    assert!(matches!(
+        supporting_part(&pkg, Some("word/document.xml"), "styles", package::STYLES_CONTENT_TYPE, &mut acc),
+        Resolution::One(e) if e.name == "word/styles.xml"
+    ));
+    let cut_report = validate_bytes(&cut_bytes);
+    assert!(cut_report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID"), "retained hit must still check vocabulary: {cut_report:?}");
+    assert!(!cut_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "incomplete discovery must withhold REF-STYLE: {cut_report:?}");
 }
