@@ -1305,6 +1305,27 @@ fn paste_dropdown_item_inserts_into_focused_comment_box() {
 }
 
 #[test]
+fn table_styles_gallery_marks_the_applied_style_and_follows_undo() {
+    use egui::accesskit::{Role, Toggled};
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("insert.table", json!({"rows":2,"cols":2})).unwrap();
+    let mut h = tab_harness(app, "Table Design");
+    let checked = |h: &Harness, name: &str| h.get_by_role_and_label(Role::RadioButton, name).accesskit_node().toggled() == Some(Toggled::True);
+    h.get_by_role_and_label(Role::RadioButton, "Plain Table 1").click();
+    crate::test_harness::frames(&mut h, 4);
+    let s = &h.state().session;
+    let (path, _, _) = s.sel.focus.path.cell().unwrap();
+    let table = s.doc.table(s.sel.focus.story, &path).unwrap();
+    assert_eq!(table.props.style.as_deref(), Some("PlainTable1"));
+    assert!(checked(&h, "Plain Table 1"));
+    assert!(!checked(&h, "Table Grid"));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(checked(&h, "Table Grid"));
+    assert!(!checked(&h, "Plain Table 1"));
+}
+
+#[test]
 fn table_styles_gallery_uses_large_landscape_thumbnails() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::{By, Queryable};

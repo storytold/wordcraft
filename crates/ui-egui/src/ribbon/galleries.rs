@@ -213,7 +213,7 @@ pub(crate) fn style_sets(ui: &mut Ui, app: &mut WordApp) {
 }
 
 /// Table Design's gallery of table styles; a modified table style redraws, as the revision covers the style sheet.
-pub(crate) fn table_styles(ui: &mut Ui, app: &mut WordApp) {
+pub(crate) fn table_styles(ui: &mut Ui, app: &mut WordApp, current: Option<&String>) {
     let mode = interface_mode(ui);
     let dark = mode == Mode::Dark;
     let ppp = ui.ctx().pixels_per_point();
@@ -237,7 +237,7 @@ pub(crate) fn table_styles(ui: &mut Ui, app: &mut WordApp) {
         // ratio `table_style_image` renders (112×74 pt including margins), matching the sibling
         // `Styles` and `Style Sets` galleries and v0.18.1's ribbon previews.
         gallery_rows(ui, |ui| {
-            Gallery::new(tl!("Table Styles"), &items, None).tiles(7, 4).thumb(ThumbSize::Large).aspect(ThumbAspect::new(3, 2)).show(ui)
+            Gallery::new(tl!("Table Styles"), &items, current).tiles(7, 4).thumb(ThumbSize::Large).aspect(ThumbAspect::new(3, 2)).show(ui)
         })
     };
     if let Some(style) = out.and_then(|out| out.picked) {
