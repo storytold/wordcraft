@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
 use craft::keymap::Mods;
+use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
 use craft::ui::display::Text;
 use craft::ui::list::{List, ListRow, RowEvent};
@@ -253,6 +254,18 @@ impl DisplayOrder<usize> for Outline<'_> {
 impl ItemSource<usize> for Outline<'_> {}
 
 fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+    if Button::new(tl!("Jump to beginning").to_owned()).show(ui).clicked() {
+        // Ctrl+Home stays in the current story. The outline always targets the body.
+        let moved = if app.session.sel.focus.story == StoryRef::Body {
+            app.run("caret.docStart", json!({}))
+        } else {
+            let start = app.session.doc.start_of(StoryRef::Body);
+            app.run("caret.set", json!({"pos": start}))
+        };
+        if moved.is_ok() {
+            show_destination(app, ctx);
+        }
+    }
     let items = nav_headings(&app.session.doc);
     if items.is_empty() {
         Text::new(tl!("Create an interactive outline of your document.\n\nIt's a great way to keep track of where you are or quickly move your content around.\n\nTo get started, go to the Home tab and apply Heading styles to the headings in your document.").to_owned()).show(ui);
@@ -290,12 +303,15 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     if let Some((path, ..)) = go.and_then(|i| items.get(i)) {
         let _ = app.run("caret.set", json!({"pos": Pos { story: StoryRef::Body, path: path.clone(), off: 0 }}));
-        // Align the chosen heading's page immediately against this pane, rather
-        // than the indeterminate minimum movement from scroll_to_rect.
-        app.canvas.nav_to_caret = true;
-        app.canvas.scroll_to_caret = false;
-        app.canvas.focus_page(ctx);
+        show_destination(app, ctx);
     }
+}
+
+/// Align the destination against the pane and put the keyboard back on the page.
+fn show_destination(app: &mut WordApp, ctx: &egui::Context) {
+    app.canvas.nav_to_caret = true;
+    app.canvas.scroll_to_caret = false;
+    app.canvas.focus_page(ctx);
 }
 
 /// The body's headings (paragraphs with an outline level) in document order, as (path, level,
