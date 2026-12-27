@@ -5,14 +5,15 @@
 //! altering production behaviour or making any package-authority / closure claim.
 
 use crate::grades::Acc;
-use crate::ownership::{OwnerContext, owner_scopes};
+use crate::observed::Completeness;
+use crate::ownership::{OwnerContext, PartId, owner_scopes};
 use crate::package::{self, Package};
 use crate::resolution::Resolution;
 use crate::resolution_tests::common;
 use crate::{
-    Evidence, Limits, NS_DS, NS_R, NS_W, Report, Severity, Verdict, check_custom_xml, check_doctypes, check_xml, discovery_incomplete,
-    discovery_unavailable, has_unique_rels_owner, owner_rel_part, owner_rel_selection, ownership_discovery_complete, supporting_part, validate_bytes,
-    validate_bytes_limited,
+    Evidence, Limits, NS_DS, NS_R, NS_W, Report, Severity, Verdict, check_core_properties, check_custom_xml, check_doctypes, check_xml,
+    discovery_incomplete, discovery_unavailable, find_core_properties, has_unique_rels_owner, owner_rel_part, owner_rel_selection,
+    ownership_discovery_complete, supporting_part, validate_bytes, validate_bytes_limited,
 };
 
 fn load_pkg(bytes: &[u8], limits: Limits) -> Option<Package> {
@@ -954,4 +955,157 @@ fn s0_a5_retained_hit_with_incomplete_discovery() {
     let cut_report = validate_bytes(&cut_bytes);
     assert!(cut_report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID"), "retained hit must still check vocabulary: {cut_report:?}");
     assert!(!cut_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "incomplete discovery must withhold REF-STYLE: {cut_report:?}");
+}
+
+// ---------- S0-T4: A6 core-properties selection precedence truth matrix ----------
+
+#[derive(Clone, Copy)]
+enum RootScanState {
+    Clean,
+    Unscanned,
+    Malformed,
+}
+
+fn core_props_xml() -> Vec<u8> {
+    concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-01-01T00:00:00Z</dcterms:created>"#,
+        r#"</cp:coreProperties>"#,
+    )
+    .as_bytes()
+    .to_vec()
+}
+
+fn build_core_props_case(shape: &str) -> Vec<u8> {
+    let mut d = common::Doc::minimal();
+    let office_rel = r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#;
+    let core_rel_1 = format!(r#"<Relationship Id="rCp1" Type="{}" Target="docProps/core.xml"/>"#, common::REL_CORE_PROPS);
+    let core_rel_2 = format!(r#"<Relationship Id="rCp2" Type="{}" Target="docProps/core2.xml"/>"#, common::REL_CORE_PROPS);
+    let core_rel_bad_mode =
+        format!(r#"<Relationship Id="rCpBad" Type="{}" Target="docProps/core.xml" TargetMode="external"/>"#, common::REL_CORE_PROPS);
+    d.add_with_override("docProps/core.xml", common::CT_CORE_PROPS, core_props_xml());
+    match shape {
+        "one" => {
+            d.set("_rels/.rels", common::rels_xml(&format!("{office_rel}{core_rel_1}")));
+        }
+        "two_targets" => {
+            d.add_with_override("docProps/core2.xml", common::CT_CORE_PROPS, core_props_xml());
+            d.set("_rels/.rels", common::rels_xml(&format!("{office_rel}{core_rel_1}{core_rel_2}")));
+        }
+        "two_roots" => {
+            d.set("_rels/.rels", common::rels_xml(&format!("{office_rel}{core_rel_1}")));
+            d.set("_RELS/.rels", common::rels_xml(&format!("{office_rel}{core_rel_1}")));
+        }
+        "invalid_mode" => {
+            d.set("_rels/.rels", common::rels_xml(&format!("{office_rel}{core_rel_bad_mode}")));
+        }
+        _ => {
+            d.set("_rels/.rels", common::rels_xml(office_rel));
+        }
+    }
+    d.build()
+}
+
+fn run_core_matrix_cell(shape: &str, scan_state: RootScanState) -> (String, Report) {
+    let bytes = build_core_props_case(shape);
+    let pkg = load_pkg(&bytes, Limits::default());
+    assert!(pkg.is_some());
+    let Some(pkg) = pkg else {
+        return (String::new(), Acc::default().finish());
+    };
+    let mut scan_acc = Acc::with_limits(Limits::default());
+    let mut xml = check_xml(&pkg, &mut scan_acc);
+    match scan_state {
+        RootScanState::Clean => {}
+        RootScanState::Unscanned => {
+            xml.parts.remove(&PartId::new("_rels/.rels"));
+        }
+        RootScanState::Malformed => {
+            if let Some(row) = xml.parts.get_mut(&PartId::new("_rels/.rels")) {
+                row.malformed = true;
+                row.syntax = Completeness::Incomplete("forced malformed root");
+            }
+        }
+    }
+    let summary = match find_core_properties(&pkg, &xml) {
+        Resolution::One(e) => format!("One({})", e.name),
+        Resolution::Absent => "Absent".to_string(),
+        Resolution::Ambiguous(r) => format!("Ambiguous({r})"),
+        Resolution::Unknown(r) => format!("Unknown({r})"),
+    };
+    let mut check_acc = Acc::with_limits(Limits::default());
+    check_core_properties(&pkg, &xml, &mut check_acc);
+    (summary, check_acc.finish())
+}
+
+fn assert_core_loss_cell(shape: &str, scan_state: RootScanState, expected_sel: &str, expected_note: &str) {
+    let (sel, rep) = run_core_matrix_cell(shape, scan_state);
+    assert_eq!(sel, expected_sel);
+    assert_eq!(rep.verdict, Verdict::Incomplete);
+    assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert_eq!(rep.coverage_notes, vec![expected_note]);
+}
+
+/// A6: core-properties selection matrix pinning exact precedence: `directory_truncated` and
+/// collapsed `_rels/.rels` first; then competing roots, competing targets, and invalid
+/// `TargetMode` BEFORE `_rels/.rels` scan status (clean, unscanned, malformed).
+#[test]
+fn s0_a6_core_properties_selection_precedence_matrix() {
+    for scan_state in [RootScanState::Clean, RootScanState::Unscanned, RootScanState::Malformed] {
+        match scan_state {
+            RootScanState::Clean => {
+                let (one_sel, one_rep) = run_core_matrix_cell("one", scan_state);
+                assert_eq!(one_sel, "One(docProps/core.xml)");
+                assert_eq!(one_rep.verdict, Verdict::Pass);
+                assert!(one_rep.checks_run.contains(&"COREPROP-TIMESTAMP"));
+                assert!(one_rep.coverage_notes.is_empty());
+            }
+            RootScanState::Unscanned | RootScanState::Malformed => {
+                assert_core_loss_cell(
+                    "one",
+                    scan_state,
+                    "Unknown(package relationships were malformed or not fully examined)",
+                    "core-properties selection is unknown (package relationships were malformed or not fully examined); COREPROP-TIMESTAMP was not checked",
+                );
+            }
+        }
+        assert_core_loss_cell(
+            "two_targets",
+            scan_state,
+            "Ambiguous(distinct core-properties targets compete)",
+            "core-properties selection is ambiguous (distinct core-properties targets compete); COREPROP-TIMESTAMP was not checked",
+        );
+        assert_core_loss_cell(
+            "two_roots",
+            scan_state,
+            "Ambiguous(case-colliding _rels/.rels entries compete)",
+            "core-properties selection is ambiguous (case-colliding _rels/.rels entries compete); COREPROP-TIMESTAMP was not checked",
+        );
+        assert_core_loss_cell(
+            "invalid_mode",
+            scan_state,
+            "Unknown(core-properties relationship has an unrecognized TargetMode)",
+            "core-properties selection is unknown (core-properties relationship has an unrecognized TargetMode); COREPROP-TIMESTAMP was not checked",
+        );
+    }
+
+    let (abs_sel, abs_rep) = run_core_matrix_cell("absent", RootScanState::Clean);
+    assert_eq!(abs_sel, "Absent");
+    assert_eq!(abs_rep.verdict, Verdict::Pass);
+    assert!(!abs_rep.checks_run.contains(&"COREPROP-TIMESTAMP"));
+    assert!(abs_rep.coverage_notes.is_empty());
+
+    let two_targets_bytes = build_core_props_case("two_targets");
+    let pkg = load_pkg(&two_targets_bytes, Limits::default());
+    assert!(pkg.is_some());
+    let Some(mut pkg) = pkg else { return };
+    pkg.directory_truncated = true;
+    let xml = check_xml(&pkg, &mut Acc::with_limits(Limits::default()));
+    assert!(matches!(find_core_properties(&pkg, &xml), Resolution::Unknown("archive central directory was not fully examined")));
+
+    pkg.directory_truncated = false;
+    pkg.collapsed_names.insert("_rels/.rels".to_string());
+    assert!(matches!(find_core_properties(&pkg, &xml), Resolution::Unknown("_rels/.rels is duplicated")));
 }
