@@ -66,6 +66,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::io::Read;
 use std::path::Path;
+use std::rc::Rc;
 
 use craft_image_codecs::{self as codecs, CodecError, DecodeOptions, DecodeWarning, Format, Limits as CodecLimits};
 use serde::Serialize;
@@ -1756,25 +1757,38 @@ fn rel_targets_content_type(pkg: &Package, rel: &package::Rel, want: &str) -> bo
     pkg.content_types.of(target).is_some_and(|ct| ct.eq_ignore_ascii_case(want))
 }
 
-/// Whether `bindings`'s first declaration for `id` targets a part with effective content type `want`.
-fn binding_targets_content_type(pkg: &Package, bindings: &package::RelationshipBindings<'_>, id: &str, want: &str) -> bool {
-    match bindings.resolve(id) {
-        Resolution::One(rel) => rel_targets_content_type(pkg, rel, want),
-        Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => false,
-    }
-}
-
-/// Cached first-declaration bindings and qualifying-target flags for all loaded `.rels` bodies
-/// sharing one lowercased relationships part name.
+/// Cached first-declaration bindings and qualifying IDs for all loaded `.rels` bodies sharing one
+/// lowercased relationships part name.
 struct CachedRelsBindings<'a> {
     bodies: Vec<package::RelationshipBindings<'a>>,
-    has_text_xml: Option<bool>,
-    has_ink_ml: Option<bool>,
+    text_xml: Option<QualifyingIds<'a>>,
+    ink_ml: Option<QualifyingIds<'a>>,
+}
+
+/// The IDs whose first declaration in at least one body targets one content type.
+struct QualifyingIds<'a> {
+    any: bool,
+    ids: Option<CompleteSet<&'a str>>,
+}
+
+impl QualifyingIds<'_> {
+    fn holds(&self, id: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*1";
+            scope: "membership in the first-bound IDs of one relationships part name that target one content type";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "a missing ID only drops an exemption candidate";
+            package_loss: "independent";
+        }
+
+        self.ids.as_ref().is_some_and(|ids| !ids.missing(&id))
+    }
 }
 
 /// Per-validation cache of [`package::RelationshipBindings`] keyed by lowercased `.rels` name,
 /// ensuring [`retain_skipped_text_xml_refs`] and [`retain_native_ink_refs`] build each `.rels`
-/// body's bindings map (and scan its qualifying targets) at most once per package validation.
+/// body's bindings map (and collect its qualifying IDs) at most once per package validation.
 #[derive(Default)]
 struct RelsBindingsCache<'a> {
     rels_by_name: Option<HashMap<String, Vec<usize>>>,
@@ -1815,10 +1829,26 @@ impl<'a> RelsBindingsCache<'a> {
                             .collect()
                     })
                     .unwrap_or_default();
-                vacant.insert(CachedRelsBindings { bodies, has_text_xml: None, has_ink_ml: None })
+                vacant.insert(CachedRelsBindings { bodies, text_xml: None, ink_ml: None })
             }
         }
     }
+}
+
+/// Collect the [`QualifyingIds`] of `bodies` for content type `want`.
+fn ids_targeting<'a>(pkg: &Package, bodies: &[package::RelationshipBindings<'a>], want: &str) -> QualifyingIds<'a> {
+    observation_contract! {
+        rules: "-";
+        collections: "access.into_complete_set*1,type.HashSet*1,type.Observed*1";
+        scope: "first-bound relationship IDs of one relationships part name that target one content type";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence; a missing ID only drops an exemption candidate";
+        package_loss: "independent";
+    }
+
+    let ids: HashSet<&'a str> =
+        bodies.iter().flat_map(|by_id| by_id.values()).filter(|rel| rel_targets_content_type(pkg, rel, want)).map(|rel| rel.id.as_str()).collect();
+    QualifyingIds { any: !ids.is_empty(), ids: Observed::complete(ids).into_complete_set() }
 }
 
 /// Retain only skipped references whose first-wins relationship resolves to text/xml in at least
@@ -1829,7 +1859,7 @@ impl<'a> RelsBindingsCache<'a> {
 fn retain_skipped_text_xml_refs<'a>(pkg: &'a Package, owner: &str, ids: &mut Vec<RelId>, capped: bool, cache: &mut RelsBindingsCache<'a>) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.bodies*3,type.Vec*1";
+        collections: "field.bodies*2,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1845,12 +1875,9 @@ fn retain_skipped_text_xml_refs<'a>(pkg: &'a Package, owner: &str, ids: &mut Vec
         ids.clear();
         return false;
     }
-    let text_xml_targets = capped
-        && *cached
-            .has_text_xml
-            .get_or_insert_with(|| cached.bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "text/xml"))));
-    ids.retain(|id| cached.bodies.iter().any(|by_id| binding_targets_content_type(pkg, by_id, id.as_str(), "text/xml")));
-    text_xml_targets
+    let qualifying = cached.text_xml.get_or_insert_with(|| ids_targeting(pkg, &cached.bodies, "text/xml"));
+    ids.retain(|id| qualifying.holds(id.as_str()));
+    capped && qualifying.any
 }
 
 /// Retain first-wins native references to InkML (MS-ODRAWXML §2.1.4) that qualify in at least one
@@ -1860,7 +1887,7 @@ fn retain_skipped_text_xml_refs<'a>(pkg: &'a Package, owner: &str, ids: &mut Vec
 fn retain_native_ink_refs<'a>(pkg: &'a Package, owner: &str, ids: &mut Vec<RelId>, capped: bool, cache: &mut RelsBindingsCache<'a>) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.bodies*3,type.Vec*1";
+        collections: "field.bodies*2,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1876,12 +1903,9 @@ fn retain_native_ink_refs<'a>(pkg: &'a Package, owner: &str, ids: &mut Vec<RelId
         ids.clear();
         return false;
     }
-    let ink_targets = capped
-        && *cached.has_ink_ml.get_or_insert_with(|| {
-            cached.bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "application/inkml+xml")))
-        });
-    ids.retain(|id| cached.bodies.iter().any(|by_id| binding_targets_content_type(pkg, by_id, id.as_str(), "application/inkml+xml")));
-    ink_targets
+    let qualifying = cached.ink_ml.get_or_insert_with(|| ids_targeting(pkg, &cached.bodies, "application/inkml+xml"));
+    ids.retain(|id| qualifying.holds(id.as_str()));
+    capped && qualifying.any
 }
 
 /// `NOTE-PR-LISTING` (ECMA-376 Part 1 §17.11.9) and its reverse,
@@ -2495,7 +2519,9 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
 /// An image element (`a:blip`, `v:imagedata`) must resolve to an image relationship whose target is
 /// an image part; anything else is `REL-TYPED` at the referencing part. The check keeps the element
 /// identity, so it applies to every owner (including a header's own image references, resolved
-/// against the header's `.rels`).
+/// against the header's `.rels`). An image relationship whose `TargetMode` is unresolved draws no
+/// finding, because the conclusions about its target need the mode; a relationship of another type is
+/// wrong in either mode.
 fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &mut Acc) {
     observation_contract! {
         rules: "REL-TYPED";
@@ -2517,7 +2543,8 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                 continue;
             }
             let Resolution::One(rel) = by_id.resolve(r.value.as_str()) else { continue };
-            if rel.mode_unresolved {
+            // An omitted `Type` may be supplied by the same DTD that leaves the mode open.
+            if rel.mode_unresolved && (rel.kind.is_empty() || rel.role.kind() == Some("image")) {
                 continue;
             }
             if rel.role.kind() != Some("image") {
@@ -2744,20 +2771,9 @@ enum OwnerSetConsumption {
     Evaluated(CompleteSet<RelId>, bool),
 }
 
-/// Per-tier consumption cache for one loaded relationships body so conflicting Override types
-/// evaluate their own exemption without bleeding across tiers.
-struct BodyConsumption {
-    direct: OwnerSetConsumption,
-    text_xml: Option<OwnerSetConsumption>,
-    ink_ml: Option<OwnerSetConsumption>,
-}
-
-impl BodyConsumption {
-    fn all_incomplete() -> Self {
-        Self { direct: OwnerSetConsumption::Incomplete, text_xml: None, ink_ml: None }
-    }
-
-    fn all_empty() -> Self {
+impl OwnerSetConsumption {
+    /// Complete evidence that nothing is consumed.
+    fn none_consumed() -> Self {
         observation_contract! {
             rules: "-";
             collections: "access.into_complete_set*1,type.HashSet*1,type.Observed*1";
@@ -2767,20 +2783,105 @@ impl BodyConsumption {
             package_loss: "independent";
         }
 
-        let direct = match Observed::complete(HashSet::new()).into_complete_set() {
-            Some(consumed) => OwnerSetConsumption::Evaluated(consumed, false),
-            None => OwnerSetConsumption::Incomplete,
-        };
-        Self { direct, text_xml: None, ink_ml: None }
-    }
-
-    fn for_tier(&self, tier: ExemptionTier) -> &OwnerSetConsumption {
-        match tier {
-            ExemptionTier::DirectOnly => &self.direct,
-            ExemptionTier::TextXml => self.text_xml.as_ref().unwrap_or(&self.direct),
-            ExemptionTier::InkMl => self.ink_ml.as_ref().unwrap_or(&self.direct),
+        match Observed::complete(HashSet::new()).into_complete_set() {
+            Some(consumed) => Self::Evaluated(consumed, false),
+            None => Self::Incomplete,
         }
     }
+}
+
+/// Per-tier consumption evidence for one owner across all of its case-variant spellings, so
+/// conflicting Override types evaluate their own exemption without bleeding across tiers. None of
+/// it depends on a relationships body, so every body of the owner shares one evaluation.
+///
+/// The `text_xml` and `ink_ml` sets hold each skipped or native ID whatever it targets: a tier is
+/// only asked about the first relationship bound to an ID, whose target has that tier's type.
+struct OwnerEvidence {
+    direct: OwnerSetConsumption,
+    text_xml: OwnerSetConsumption,
+    ink_ml: OwnerSetConsumption,
+}
+
+impl OwnerEvidence {
+    fn all_incomplete() -> Self {
+        Self { direct: OwnerSetConsumption::Incomplete, text_xml: OwnerSetConsumption::Incomplete, ink_ml: OwnerSetConsumption::Incomplete }
+    }
+
+    fn all_empty() -> Self {
+        Self {
+            direct: OwnerSetConsumption::none_consumed(),
+            text_xml: OwnerSetConsumption::none_consumed(),
+            ink_ml: OwnerSetConsumption::none_consumed(),
+        }
+    }
+}
+
+/// One relationships body's view of its owner's evidence. The skipped and native tiers apply only
+/// to a body that binds a target of their type; otherwise the direct tier answers.
+struct BodyConsumption {
+    owner: Rc<OwnerEvidence>,
+    has_text_xml: bool,
+    has_ink_ml: bool,
+}
+
+impl BodyConsumption {
+    fn for_tier(&self, tier: ExemptionTier) -> &OwnerSetConsumption {
+        match tier {
+            ExemptionTier::TextXml if self.has_text_xml => &self.owner.text_xml,
+            ExemptionTier::InkMl if self.has_ink_ml => &self.owner.ink_ml,
+            ExemptionTier::DirectOnly | ExemptionTier::TextXml | ExemptionTier::InkMl => &self.owner.direct,
+        }
+    }
+}
+
+/// Per-validation owner evidence by folded owner name, so a package with many case-variant
+/// spellings of a relationships part and of its owner evaluates each owner once.
+#[derive(Default)]
+struct OwnerEvidenceCache<'a> {
+    /// The `customXml` relationship IDs declared by any body of each owner not yet evaluated.
+    candidates: Option<HashMap<String, HashSet<&'a RelId>>>,
+    evaluated: HashMap<String, Rc<OwnerEvidence>>,
+}
+
+impl<'a> OwnerEvidenceCache<'a> {
+    fn evidence(&mut self, pkg: &'a Package, xml: &XmlScan, owner: String) -> Rc<OwnerEvidence> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.candidates*1,field.evaluated*2,type.Vec*1";
+            scope: "per-validation cache of consumption evidence by folded owner name";
+            loss: "unreadable/capped XML scan or unexamined duplicate, as recorded by owner_evidence";
+            fallback: "return the one evaluation of this owner to every relationships body";
+            package_loss: "independent";
+        }
+
+        if let Some(known) = self.evaluated.get(&owner) {
+            return Rc::clone(known);
+        }
+        let candidates = self.candidates.get_or_insert_with(|| custom_xml_ids_by_owner(pkg));
+        let ids: Vec<&RelId> = candidates.remove(&owner).unwrap_or_default().into_iter().collect();
+        let evidence = Rc::new(owner_evidence(pkg, xml, &owner, &ids));
+        self.evaluated.insert(owner, Rc::clone(&evidence));
+        evidence
+    }
+}
+
+/// The IDs whose consumption can be asked about: every `customXml` relationship's, by owner.
+fn custom_xml_ids_by_owner(pkg: &Package) -> HashMap<String, HashSet<&RelId>> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,type.HashMap*3,type.HashSet*2";
+        scope: "customXml relationship IDs of every loaded relationships body, by folded owner name";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence; these IDs are queries, never negative evidence";
+        package_loss: "independent";
+    }
+
+    let mut ids: HashMap<String, HashSet<&RelId>> = HashMap::new();
+    for rp in &pkg.rels {
+        let Some(owner) = rels_owner_name(&rp.name) else { continue };
+        ids.entry(owner).or_default().extend(rp.rels.iter().filter(|r| r.role.kind() == Some("customXml")).map(|r| &r.id));
+    }
+    ids
 }
 
 /// Borrowed per-variant consumption view for one exemption tier, avoiding cloning `direct_ids`
@@ -2809,23 +2910,20 @@ impl VariantConsumption<'_> {
     }
 }
 
-/// Evaluate one exemption tier for one indexed case-variant owner against the active relationships
-/// body. Skipped and native candidate IDs and loss apply only to their own content-type tier.
-fn variant_consumption<'a>(
-    pkg: &Package,
-    xml: &'a XmlScan,
-    variant: &package::IndexedPart,
-    bindings: &package::RelationshipBindings<'_>,
-    tier: ExemptionTier,
-) -> VariantConsumption<'a> {
+/// Evaluate one exemption tier for one indexed case-variant owner. Skipped and native candidate IDs
+/// and loss apply only to their own content-type tier.
+fn variant_consumption<'a>(pkg: &Package, xml: &'a XmlScan, variant: &package::IndexedPart, tier: ExemptionTier) -> VariantConsumption<'a> {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*2,access.is_complete*1,access.prefix*5,field.collapsed_names*1,field.content_types*1,field.entry_consumption*1,field.entry_index*1,field.native_ids*1,field.skipped_ids*1,type.HashSet*2,type.Observed*2";
-        scope: "consumption observation for one stored case-variant owner spelling and exemption tier qualified against the active relationships body";
+        collections: "access.into_complete_set*1,access.is_complete*1,access.prefix*5,field.collapsed_names*1,field.content_types*1,field.entry_consumption*1,field.entry_index*1,field.native_ids*1,field.skipped_ids*1,type.HashSet*1,type.Observed*1";
+        scope: "consumption observation for one stored case-variant owner spelling and exemption tier";
         loss: "owner past entry budget, unreadable/unscanned XML, unexamined duplicate record, or budget-capped scan";
         fallback: "return Incomplete for this variant so set evaluation cannot manufacture a false exemption or false mismatch";
         package_loss: "independent";
     }
+
+    #[cfg(test)]
+    resolution_tests::record_variant_consumption();
 
     let Some(entry_index) = variant.entry_index else {
         return VariantConsumption::Incomplete;
@@ -2852,27 +2950,13 @@ fn variant_consumption<'a>(
         };
         let extra = match tier {
             ExemptionTier::DirectOnly => None,
-            ExemptionTier::TextXml => {
-                let skipped = &observed.prefix().skipped_ids;
-                if skipped.is_empty() {
-                    None
-                } else {
-                    let set: HashSet<&'a RelId> =
-                        skipped.iter().filter(|id| binding_targets_content_type(pkg, bindings, id.as_str(), "text/xml")).collect();
-                    Observed::complete(set).into_complete_set()
-                }
-            }
-            ExemptionTier::InkMl => {
-                let native = &observed.prefix().native_ids;
-                if native.is_empty() {
-                    None
-                } else {
-                    let set: HashSet<&'a RelId> =
-                        native.iter().filter(|id| binding_targets_content_type(pkg, bindings, id.as_str(), "application/inkml+xml")).collect();
-                    Observed::complete(set).into_complete_set()
-                }
-            }
+            ExemptionTier::TextXml => Some(&observed.prefix().skipped_ids),
+            ExemptionTier::InkMl => Some(&observed.prefix().native_ids),
         };
+        let extra = extra.filter(|ids| !ids.is_empty()).and_then(|ids| {
+            let set: HashSet<&'a RelId> = ids.iter().collect();
+            Observed::complete(set).into_complete_set()
+        });
         return VariantConsumption::Evaluated(direct, extra);
     }
     let unknown = match package::xml_part_classified(pkg, &variant.name) {
@@ -2883,97 +2967,107 @@ fn variant_consumption<'a>(
     if unknown { VariantConsumption::Incomplete } else { VariantConsumption::Empty }
 }
 
-/// Intersect one exemption tier across all case-variant owners for one relationships body.
+/// Intersect one exemption tier across all case-variant owners, keeping those of `ids` that every
+/// complete owner consumes.
 fn intersect_consumption_tier(
     pkg: &Package,
     xml: &XmlScan,
-    rp: &RelsPart,
     variants: &[package::IndexedPart],
-    bindings: &package::RelationshipBindings<'_>,
+    ids: &[&RelId],
     tier: ExemptionTier,
 ) -> OwnerSetConsumption {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*1,field.rels*1,type.HashSet*3,type.Observed*1";
-        scope: "intersection of one exemption tier across all case-variant owners for one relationships part";
+        collections: "access.into_complete_set*1,type.HashSet*1,type.Observed*1,type.Vec*1";
+        scope: "intersection of one exemption tier across all case-variant owners of one relationships owner";
         loss: "unreadable/capped XML scan or unexamined duplicate";
         fallback: "withhold when no complete owner proves non-consumption for this tier";
         package_loss: "independent";
     }
 
-    let mut intersection: Option<HashSet<RelId>> = None;
+    // A dense list, so each spelling costs only the IDs still standing.
+    let mut standing: Option<Vec<&RelId>> = None;
     let mut has_incomplete = false;
     for variant in variants {
-        let view = variant_consumption(pkg, xml, variant, bindings, tier);
+        let view = variant_consumption(pkg, xml, variant, tier);
         if matches!(view, VariantConsumption::Incomplete) {
             has_incomplete = true;
             continue;
         }
-        if matches!(view, VariantConsumption::Empty) {
-            match &mut intersection {
-                None => intersection = Some(HashSet::new()),
-                Some(prev) => prev.clear(),
-            }
-            continue;
-        }
-        let ids: HashSet<RelId> = match &mut intersection {
-            None => {
-                // Collect every consumed ID from this complete variant via positive lookup.
-                rp.rels.iter().filter(|r| view.consumes(&r.id)).map(|r| r.id.clone()).collect()
-            }
-            Some(prev) => {
-                prev.retain(|id| view.consumes(id));
-                continue;
-            }
-        };
-        intersection = Some(ids);
+        standing.get_or_insert_with(|| ids.to_vec()).retain(|id| view.consumes(id));
     }
-    match intersection.and_then(|ids| Observed::complete(ids).into_complete_set()) {
+    let consumed = standing.and_then(|ids| {
+        let set: HashSet<RelId> = ids.into_iter().cloned().collect();
+        Observed::complete(set).into_complete_set()
+    });
+    match consumed {
         Some(consumed) => OwnerSetConsumption::Evaluated(consumed, has_incomplete),
         None => OwnerSetConsumption::Incomplete,
     }
 }
 
-/// Per-owner-set consumption evidence from the canonical case-insensitive package index;
-/// evaluates the entire set of case-variant owners rather than the first or last hit in ZIP order.
-fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart, bindings: &package::RelationshipBindings<'_>) -> BodyConsumption {
+/// Consumption evidence for `owner` from the canonical case-insensitive package index; evaluates the
+/// entire set of case-variant owners rather than the first or last hit in ZIP order.
+fn owner_evidence(pkg: &Package, xml: &XmlScan, owner: &str, ids: &[&RelId]) -> OwnerEvidence {
     observation_contract! {
         rules: "-";
         collections: "field.content_types*1,field.entry_index*1,lookup.entry_by_name*1";
-        scope: "all case-variant owners for one relationships part from the canonical package name index";
+        scope: "all case-variant spellings of one relationships owner from the canonical package name index";
         loss: "missing or straddling case-variant owner, unreadable/capped XML scan, or unexamined duplicate";
         fallback: "withhold on straddling collision or when no complete owner proves non-consumption";
+        package_loss: "independent";
+    }
+
+    let variants = pkg.indexed_parts(owner);
+    if variants.is_empty() {
+        let unknown = match entry_by_name(pkg, owner) {
+            Resolution::One(_) => match package::xml_part_classified(pkg, owner) {
+                Resolution::One(is_xml) => is_xml || pkg.content_types.of(owner).is_none(),
+                Resolution::Absent => false,
+                Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
+            },
+            Resolution::Absent => package::is_xml_part(pkg, owner),
+            Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
+        };
+        return if unknown { OwnerEvidence::all_incomplete() } else { OwnerEvidence::all_empty() };
+    }
+    if variants.iter().any(|v| v.entry_index.is_none()) {
+        return OwnerEvidence::all_incomplete();
+    }
+    OwnerEvidence {
+        direct: intersect_consumption_tier(pkg, xml, variants, ids, ExemptionTier::DirectOnly),
+        text_xml: intersect_consumption_tier(pkg, xml, variants, ids, ExemptionTier::TextXml),
+        ink_ml: intersect_consumption_tier(pkg, xml, variants, ids, ExemptionTier::InkMl),
+    }
+}
+
+/// One relationships body's consumption evidence: its owner's, and which tiers its targets reach.
+fn content_consumption<'a>(
+    pkg: &'a Package,
+    xml: &XmlScan,
+    rp: &RelsPart,
+    bindings: &package::RelationshipBindings<'_>,
+    cache: &mut OwnerEvidenceCache<'a>,
+) -> BodyConsumption {
+    observation_contract! {
+        rules: "-";
+        collections: "-";
+        scope: "one relationships body's tiers over its owner's cached evidence";
+        loss: "as recorded by owner_evidence";
+        fallback: "a relationships part with no owner consumes nothing";
         package_loss: "independent";
     }
 
     #[cfg(test)]
     resolution_tests::record_content_consumption_eval();
 
-    let Some(owner) = rels_owner_name(&rp.name) else {
-        return BodyConsumption::all_empty();
+    let has_text_xml = bindings.values().any(|rel| rel_targets_content_type(pkg, rel, "text/xml"));
+    let has_ink_ml = bindings.values().any(|rel| rel_targets_content_type(pkg, rel, "application/inkml+xml"));
+    let owner = match rels_owner_name(&rp.name) {
+        Some(owner) => cache.evidence(pkg, xml, owner),
+        None => Rc::new(OwnerEvidence::all_empty()),
     };
-    let variants = pkg.indexed_parts(&owner);
-    if variants.is_empty() {
-        let unknown = match entry_by_name(pkg, &owner) {
-            Resolution::One(_) => match package::xml_part_classified(pkg, &owner) {
-                Resolution::One(is_xml) => is_xml || pkg.content_types.of(&owner).is_none(),
-                Resolution::Absent => false,
-                Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
-            },
-            Resolution::Absent => package::is_xml_part(pkg, &owner),
-            Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
-        };
-        return if unknown { BodyConsumption::all_incomplete() } else { BodyConsumption::all_empty() };
-    }
-    if variants.iter().any(|v| v.entry_index.is_none()) {
-        return BodyConsumption::all_incomplete();
-    }
-    let body_has_text_xml = bindings.values().any(|rel| rel_targets_content_type(pkg, rel, "text/xml"));
-    let body_has_ink = bindings.values().any(|rel| rel_targets_content_type(pkg, rel, "application/inkml+xml"));
-    let direct = intersect_consumption_tier(pkg, xml, rp, variants, bindings, ExemptionTier::DirectOnly);
-    let text_xml = body_has_text_xml.then(|| intersect_consumption_tier(pkg, xml, rp, variants, bindings, ExemptionTier::TextXml));
-    let ink_ml = body_has_ink.then(|| intersect_consumption_tier(pkg, xml, rp, variants, bindings, ExemptionTier::InkMl));
-    BodyConsumption { direct, text_xml, ink_ml }
+    BodyConsumption { owner, has_text_xml, has_ink_ml }
 }
 
 /// Deterministic mismatch candidates for `target` without allocating or scanning the full conflict
@@ -3029,7 +3123,7 @@ fn custom_xml_type_exempt(
     let (rp_name, rp_key) = rp_names;
 
     let tier = ExemptionTier::for_content_type(ct);
-    let all_owners_examined_as_xml = matches!(consumption.direct, OwnerSetConsumption::Evaluated(_, false));
+    let all_owners_examined_as_xml = matches!(consumption.owner.direct, OwnerSetConsumption::Evaluated(_, false));
     let mut record_note = || {
         let key = match (tier, all_owners_examined_as_xml) {
             (ExemptionTier::TextXml, true) => format!("{rp_key}:text_xml"),
@@ -3109,6 +3203,7 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         .map(|owner| rels_part_name(owner).to_ascii_lowercase())
         .collect();
     let mut skipped_consumption = HashSet::new();
+    let mut owner_evidence_cache = OwnerEvidenceCache::default();
     for rp in &pkg.rels {
         let is_non_main_owner = non_main_owner_rels.contains(&rp.name.to_ascii_lowercase());
         let rp_key = rp.name.to_ascii_lowercase();
@@ -3135,7 +3230,7 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 if kind == "customXml" {
                     let bindings = bindings.get_or_insert_with(|| package::relationship_bindings(rp));
                     let first_with_id = bindings.is_first(r);
-                    let consumption = consumption.get_or_insert_with(|| content_consumption(pkg, xml, rp, bindings));
+                    let consumption = consumption.get_or_insert_with(|| content_consumption(pkg, xml, rp, bindings, &mut owner_evidence_cache));
                     if custom_xml_type_exempt(consumption, ct, &r.id, first_with_id, (&rp.name, &rp_key), &mut skipped_consumption, acc) {
                         continue;
                     }

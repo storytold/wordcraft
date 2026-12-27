@@ -2089,7 +2089,9 @@ fn cr8303_item7_unrelated_raw_duplicate_preserves_established_off_settings() {
     let bm_hdr = bm.into_bytes();
     let settings_off = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
     let settings_on = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:uiCompat97to2003/></w:settings>"#).into_bytes();
-    let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/>"#));
+    let doc_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/><Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#
+    ));
 
     let base_with_20000_unique = || {
         let mut entries = vec![
@@ -2154,6 +2156,10 @@ fn cr8303_item6_simultaneous_body_and_raw_loss_tests_settings_duplicates_indepen
     let settings_off = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
     let settings_on = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:uiCompat97to2003/></w:settings>"#).into_bytes();
     let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/>"#));
+    // The Off controls link the header, so their BOOKMARK-COUNT assertions would see it counted.
+    let doc_rels_with_header = common::rels_xml(&format!(
+        r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/><Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#
+    ));
 
     let base_with_20001_unique = |first_settings: Vec<u8>| {
         let mut entries = vec![
@@ -2171,6 +2177,7 @@ fn cr8303_item6_simultaneous_body_and_raw_loss_tests_settings_duplicates_indepen
 
     // 1. Reader retains Off while competing exact settings record has On -> DiscoveryIncomplete.
     let mut mixed_off_retained = base_with_20001_unique(settings_on.clone());
+    mixed_off_retained[3].1 = doc_rels_with_header.clone();
     mixed_off_retained.push(("word/settingx.xml".to_string(), settings_off.clone()));
     let bytes_off = common::replace_all(&stored_zip(&mixed_off_retained), b"word/settingx.xml", b"word/settings.xml");
     let r_off = validate_bytes(&bytes_off);
@@ -2204,15 +2211,12 @@ fn cr8303_item6_simultaneous_body_and_raw_loss_tests_settings_duplicates_indepen
     // 2b. Positive control for case 2: with a header relationship the header part is
     // reachable, so the same competing-duplicate package with established On settings
     // DOES fire BOOKMARK-COUNT and the story-reachability note disappears.
-    let doc_rels_with_header = common::rels_xml(&format!(
-        r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/><Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#
-    ));
     let settings_on_bytes = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:uiCompat97to2003/></w:settings>"#).into_bytes();
     let mut linked_on_retained = vec![
         ("[Content_Types].xml".to_string(), ct.clone()),
         ("_rels/.rels".to_string(), common::package_rels_xml()),
         ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
-        ("word/_rels/document.xml.rels".to_string(), doc_rels_with_header),
+        ("word/_rels/document.xml.rels".to_string(), doc_rels_with_header.clone()),
         ("word/settings.xml".to_string(), settings_off.clone()),
         ("word/header1.xml".to_string(), bm_hdr.clone()),
     ];
@@ -2239,6 +2243,7 @@ fn cr8303_item6_simultaneous_body_and_raw_loss_tests_settings_duplicates_indepen
 
     // 3. Mixed loss with ONLY an unrelated padding duplicate preserves established Off.
     let mut mixed_unrelated = base_with_20001_unique(settings_off);
+    mixed_unrelated[3].1 = doc_rels_with_header;
     mixed_unrelated.push(("pad/x00000.bin".to_string(), Vec::new()));
     let bytes_unrelated = common::replace_all(&stored_zip(&mixed_unrelated), b"pad/x00000.bin", b"pad/f00000.bin");
     let r_unrelated = validate_bytes(&bytes_unrelated);
@@ -4422,10 +4427,11 @@ fn fix2_finding7_unresolved_target_mode_skips_typed_content() {
 }
 
 /// PR #8303 fix round 2, finding 7: `check_typed_image_refs` (isolated on a header part so
-/// `check_typed_targets` does not participate) must skip relationships whose `TargetMode` is
+/// `check_typed_targets` does not participate) must skip image relationships whose `TargetMode` is
 /// unresolved (`Rel::mode_unresolved`) — emitting neither the mistyped-target `REL-TYPED` Error
 /// nor the external-relationship `REL-TYPED` Error — while explicit `Internal` / `External`
-/// controls under the same malformed DTD still emit their respective `REL-TYPED` Errors.
+/// controls under the same malformed DTD still emit their respective `REL-TYPED` Errors. A
+/// relationship of another type is wrong in either mode and keeps its Error.
 #[test]
 fn fix2_finding7_unresolved_target_mode_skips_typed_image_refs() {
     let rels_with_unresolved_dtd = |rel_body: &str| {
@@ -4441,7 +4447,7 @@ fn fix2_finding7_unresolved_target_mode_skips_typed_image_refs() {
     .into_bytes();
     let doc_rels_hdr = common::rels_xml(&format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#));
     let png = b"\x89PNG\r\n\x1a\n".to_vec();
-    let run_image_refs = |target: &str, mode_attr: &str| {
+    let run_image_refs = |kind: &str, target: &str, mode_attr: &str| {
         validate_bytes(&stored_zip(&[
             ("[Content_Types].xml".to_string(), ct_img.clone()),
             ("_rels/.rels".to_string(), common::package_rels_xml()),
@@ -4450,26 +4456,32 @@ fn fix2_finding7_unresolved_target_mode_skips_typed_image_refs() {
             ("word/header1.xml".to_string(), hdr_blip.clone()),
             (
                 "word/_rels/header1.xml.rels".to_string(),
-                rels_with_unresolved_dtd(&format!(r#"<Relationship Id="rImg" Type="{R_NS}/image" Target="{target}"{mode_attr}/>"#)),
+                rels_with_unresolved_dtd(&format!(r#"<Relationship Id="rImg" Type="{R_NS}/{kind}" Target="{target}"{mode_attr}/>"#)),
             ),
             ("word/media/not_image.bin".to_string(), b"not-an-image".to_vec()),
             ("word/media/pic.png".to_string(), png.clone()),
         ]))
     };
-    let img_unresolved_bad = run_image_refs("media/not_image.bin", "");
+    let img_unresolved_bad = run_image_refs("image", "media/not_image.bin", "");
     assert!(!fix2_has_rule(&img_unresolved_bad, "REL-TYPED"), "check_typed_image_refs must skip mode_unresolved: {img_unresolved_bad:?}");
     assert_eq!(img_unresolved_bad.verdict, Verdict::Incomplete, "check_typed_image_refs unresolved bad: {img_unresolved_bad:?}");
-    let img_internal_bad = run_image_refs("media/not_image.bin", r#" TargetMode="Internal""#);
+    let img_internal_bad = run_image_refs("image", "media/not_image.bin", r#" TargetMode="Internal""#);
     assert!(fix2_has_rule(&img_internal_bad, "REL-TYPED"), "check_typed_image_refs internal control must error: {img_internal_bad:?}");
     assert_eq!(img_internal_bad.verdict, Verdict::Fail, "check_typed_image_refs internal bad: {img_internal_bad:?}");
-    let img_unresolved_ok = run_image_refs("media/pic.png", "");
+    let img_unresolved_ok = run_image_refs("image", "media/pic.png", "");
     assert!(!fix2_has_rule(&img_unresolved_ok, "REL-TYPED"), "mode_unresolved must not draw external-image REL-TYPED: {img_unresolved_ok:?}");
     assert_eq!(img_unresolved_ok.verdict, Verdict::Incomplete, "check_typed_image_refs unresolved ok: {img_unresolved_ok:?}");
-    let img_external = run_image_refs("media/pic.png", r#" TargetMode="External""#);
+    let img_external = run_image_refs("image", "media/pic.png", r#" TargetMode="External""#);
     assert!(
         img_external.findings.iter().any(|f| f.rule == "REL-TYPED" && f.message.contains("external relationship")),
         "explicit External control must still draw external-image REL-TYPED: {img_external:?}"
     );
+    let link_unresolved = run_image_refs("hyperlink", "media/pic.png", "");
+    assert!(
+        link_unresolved.findings.iter().any(|f| f.rule == "REL-TYPED" && f.message.contains("not an image relationship")),
+        "a non-image relationship is wrong whatever its unresolved mode: {link_unresolved:?}"
+    );
+    assert_eq!(link_unresolved.verdict, Verdict::Fail, "{link_unresolved:?}");
 }
 
 /// PR #8303 fix round 2, finding 9: a past-cap duplicate of `word/settings.xml` (or

@@ -811,6 +811,11 @@ thread_local! {
     static ENTRY_BY_NAME_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CONFLICT_TYPE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static NAME_INDEX_VARIANT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VARIANT_CONSUMPTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_variant_consumption() {
+    VARIANT_CONSUMPTIONS.with(|c| c.set(c.get() + 1));
 }
 
 pub(super) fn record_content_consumption_eval() {
@@ -876,6 +881,102 @@ fn cr8303_cr3_content_consumption_deferred_and_cached_per_rels_body() {
     check_typed_content(&pkg_one, &xml_one, &mut Acc::default());
     let evals_one = CONTENT_CONSUMPTION_EVALS.with(std::cell::Cell::get);
     assert_eq!(evals_one, 1, "one rels body with 4 internal customXml links must evaluate consumption once, got {evals_one}");
+}
+
+/// Case-variant `.rels` bodies of one owner share that owner's consumption evidence: each owner
+/// spelling is evaluated once per tier, however many bodies ask, and every body still reports.
+#[test]
+fn case_variant_rels_bodies_share_one_owner_consumption_evaluation() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const OWNERS: [&str; 4] = ["word/item.xml", "word/Item.xml", "word/iTem.xml", "word/itEm.xml"];
+    const BODIES: [&str; 4] = ["word/_rels/item.xml.rels", "word/_rels/Item.xml.rels", "word/_rels/iTem.xml.rels", "word/_rels/itEm.xml.rels"];
+    let mut d = Doc::minimal();
+    d.add_with_override("word/data.xml", "text/xml", "<root/>");
+    for owner in OWNERS {
+        d.set(owner, "<root/>");
+    }
+    for body in BODIES {
+        d.set(body, common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{REL_NS}/customXml" Target="data.xml"/>"#)));
+    }
+    let pkg = package::load(&d.build(), &mut Acc::default()).unwrap();
+    let xml = check_xml(&pkg, &mut Acc::default());
+    VARIANT_CONSUMPTIONS.with(|c| c.set(0));
+    check_typed_content(&pkg, &xml, &mut Acc::default());
+    let visits = VARIANT_CONSUMPTIONS.with(std::cell::Cell::get);
+    assert!(visits <= 3 * OWNERS.len(), "each owner spelling is evaluated once per tier, not once per body; got {visits}");
+
+    let report = validate_bytes(&d.build());
+    let mismatches = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").count();
+    assert_eq!(mismatches, BODIES.len(), "every body of the shared owner still reports: {report:?}");
+}
+
+/// Case-variant owners that disagree about consumption exempt only what all of them consume, in both
+/// archive orders; a direct reference in one and a skipped `text/xml` reference in the other agree.
+#[test]
+fn case_variant_owners_exempt_only_what_every_spelling_consumes() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let owner = |body: &str| format!(r#"<w:hdr {NS} xmlns:x="urn:unknown">{body}</w:hdr>"#).into_bytes();
+    let direct = owner(r#"<w:p><w:r><w:contentPart r:id="rC"/></w:r></w:p>"#);
+    let skipped = owner(
+        r#"<mc:AlternateContent><mc:Choice Requires="x"><w:p><w:r><w:contentPart r:id="rC"/></w:r></w:p></mc:Choice><mc:Fallback/></mc:AlternateContent>"#,
+    );
+    let silent = owner("<w:p/>");
+    for (label, other, mismatch) in [("silent", &silent, true), ("skipped", &skipped, false), ("direct", &direct, false)] {
+        for reversed in [false, true] {
+            let mut d = Doc::minimal();
+            d.add_with_override("word/data.xml", "text/xml", "<root/>");
+            let mut owners = [("word/header1.xml", direct.clone()), ("word/Header1.xml", other.clone())];
+            if reversed {
+                owners.reverse();
+            }
+            for (name, body) in owners {
+                d.set(name, body);
+            }
+            d.set(
+                "word/_rels/header1.xml.rels",
+                common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{REL_NS}/customXml" Target="data.xml"/>"#)),
+            );
+            let report = validate_bytes(&d.build());
+            assert_eq!(report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), mismatch, "{label} reversed={reversed}: {report:?}");
+        }
+    }
+}
+
+/// A reached relationships part whose DTD is proven to hide no internal edge loses no settings
+/// declaration, so padding past the entry limit does not leave settings discovery incomplete; a DTD
+/// that could hide one still does.
+#[test]
+fn proven_external_default_sidecar_is_not_settings_discovery_loss() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let rels = |dtd: &str, body: &str| {
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE Relationships [{dtd}]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#
+        )
+        .into_bytes()
+    };
+    let link = format!(r#"<Relationship Id="rL" Type="{REL_NS}/hyperlink" Target="https://example.invalid/"/>"#);
+    let header_link = format!(r#"<Relationship Id="rH" Type="{REL_NS}/header" Target="header1.xml"/>"#);
+    let external = r#"<!ATTLIST Relationship TargetMode CDATA "External">"#;
+    let unproven = "<!ELEMENT Relationships GARBAGE>";
+    for (label, dtd, lost) in [("external default", external, false), ("unproven", unproven, true)] {
+        for sidecar in ["word/_rels/header1.xml.rels", "word/_rels/document.xml.rels"] {
+            let mut entries = vec![
+                ("[Content_Types].xml".to_string(), common::content_types_xml(&[("bin", "application/octet-stream")], &[])),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+                ("word/header1.xml".to_string(), format!(r#"<w:hdr {NS}><w:p/></w:hdr>"#).into_bytes()),
+            ];
+            if sidecar == "word/_rels/header1.xml.rels" {
+                entries.push(("word/_rels/document.xml.rels".to_string(), common::rels_xml(&header_link)));
+            }
+            entries.push((sidecar.to_string(), rels(dtd, &link)));
+            let limits = Limits { entries: entries.len(), ..Limits::default() };
+            entries.push(("pad/trailing.bin".to_string(), vec![0u8; 4]));
+            let raw = Doc { entries }.build();
+            let pkg = package::load(&raw, &mut Acc::with_limits(limits)).unwrap();
+            assert_eq!(package::settings_discovery_incomplete(&pkg), lost, "{label} in {sidecar}");
+        }
+    }
 }
 
 /// PR #8303 CR fix item 5: a settings `<Override>` overwritten by a later `application/xml`

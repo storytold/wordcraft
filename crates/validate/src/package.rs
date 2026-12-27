@@ -1305,12 +1305,32 @@ impl Package {
     }
 }
 
+impl RelsPart {
+    /// Whether a declaration of this part may have gone unexamined. An incomplete part that delivered
+    /// relationships and left no edge unexamined has a DTD proven to supply only the External
+    /// `TargetMode` default, which hides none.
+    fn may_hide_declarations(&self) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1,field.rels*1";
+            scope: "one loaded relationships part's declaration loss";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unevaluated DTD";
+            fallback: "an incomplete part with no delivered relationship is treated as hiding declarations";
+            package_loss: "independent";
+        }
+
+        self.edges_incomplete || (self.incomplete && self.rels.is_empty())
+    }
+}
+
 /// Whether archive entry truncation or unexamined reader-collapsed duplicates left settings-part
 /// discovery incomplete (without falsely flagging complete settings or settings-free packages).
+/// A loaded relationships part counts as lost discovery when it
+/// [may hide declarations](RelsPart::may_hide_declarations).
 pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*4,field.entries*1,field.incomplete*3,field.reachable*2,field.rels*6";
+        collections: "field.content_types*4,field.entries*1,field.incomplete*1,field.reachable*2,field.rels*6";
         scope: "package settings-part discovery sources under archive truncation or unexamined duplicates";
         loss: "entry cap or unexamined reader-collapsed duplicates leaving settings discovery incomplete";
         fallback: "report discovery incompleteness only when a missing discovery source or unexamined duplicate can supply or alter a settings part";
@@ -1329,13 +1349,13 @@ pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
             || pkg.rels_in_entry_suffix("_rels/.rels")
             || observed_or_main.is_some_and(|m| {
                 let want = rels_part_name(m);
-                pkg.rels_in_entry_suffix(&want) || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&want) && rp.incomplete)
+                pkg.rels_in_entry_suffix(&want) || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&want) && rp.may_hide_declarations())
             })
             || pkg.reachable.iter().any(|part| pkg.rels_in_entry_suffix(&rels_part_name(part)))
-            || pkg
-                .rels
-                .iter()
-                .any(|rp| rp.incomplete && crate::rels_owner_name(&rp.name).is_some_and(|owner| pkg.reachable.contains(&owner.to_ascii_lowercase())))
+            || pkg.rels.iter().any(|rp| {
+                rp.may_hide_declarations()
+                    && crate::rels_owner_name(&rp.name).is_some_and(|owner| pkg.reachable.contains(&owner.to_ascii_lowercase()))
+            })
             || pkg.rels.iter().any(|rp| {
                 rp.rels.iter().any(|r| {
                     !r.is_effective_external()
