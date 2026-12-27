@@ -36,6 +36,26 @@ fn tokens(node: &impl ToTokens) -> String {
 fn ident(node: &proc_macro2::Ident) -> String {
     node.to_string().trim_start_matches("r#").to_owned()
 }
+
+// Rust normalizes identifiers, while the audit keys its maps by spelling. ASCII names
+// have a unique spelling after removing r#. Check both sides of the template before
+// dummy expansion, including capture uses nested inside groups. Leave arguments alone.
+fn ascii_captures(stream: TokenStream) -> bool {
+    let mut pending = vec![stream];
+    while let Some(group) = pending.pop() {
+        let mut dollar = false;
+        for token in group {
+            match &token {
+                TokenTree::Ident(name) if dollar && !ident(name).is_ascii() => return false,
+                TokenTree::Group(g) => pending.push(g.stream()),
+                _ => {}
+            }
+            dollar = matches!(token, TokenTree::Punct(p) if p.as_char() == '$');
+        }
+    }
+    true
+}
+
 fn bad(kind: &str, node: &impl ToTokens) -> String {
     format!("unrecognized {kind}: {}", tokens(node).chars().take(180).collect::<String>())
 }
@@ -401,21 +421,30 @@ impl<'ast> Visit<'ast> for Audit {
                     self.fail(bad("macro definition", m));
                     return;
                 };
-                if matches!(ident(name).as_str(), "format" | "vec" | "matches" | "debug_assert") {
+                let name = ident(name);
+                if !name.is_ascii() {
+                    self.fail("macro name identity cannot be verified".into());
+                    return;
+                }
+                if matches!(name.as_str(), "format" | "vec" | "matches" | "debug_assert") {
                     self.fail("standard expression macro shadowing is outside the closed grammar".into());
+                    return;
+                }
+                if !ascii_captures(m.mac.tokens.clone()) {
+                    self.fail("macro capture identity cannot be verified".into());
                     return;
                 }
                 match template(&m.mac) {
                     Ok(t) => {
                         match instantiate(&t, None) {
                             Ok(stream) => {
-                                self.scope.push(format!("<template {}>", ident(name)));
+                                self.scope.push(format!("<template {name}>"));
                                 self.expanded_items(stream);
                                 self.scope.pop();
                             }
                             Err(e) => self.fail(e),
                         }
-                        if self.templates.insert(ident(name), t).is_some() {
+                        if self.templates.insert(name, t).is_some() {
                             self.fail("macro shadowing is unsupported".into());
                         }
                     }
@@ -424,6 +453,10 @@ impl<'ast> Visit<'ast> for Audit {
             }
             Item::Macro(m) => {
                 let name = tokens(&m.mac.path);
+                if !name.is_ascii() {
+                    self.fail("macro name identity cannot be verified".into());
+                    return;
+                }
                 if let Some(t) = self.templates.get(&name).cloned() {
                     match instantiate(&t, Some(m.mac.tokens.clone())) {
                         Ok(stream) => self.expanded_items(stream),
@@ -568,6 +601,10 @@ impl<'ast> Visit<'ast> for Audit {
     }
     fn visit_macro(&mut self, mac: &'ast Macro) {
         let path = tokens(&mac.path);
+        if !path.is_ascii() {
+            self.fail("macro name identity cannot be verified".into());
+            return;
+        }
         let name = match path.as_str() {
             "std :: format" => "format",
             "std :: vec" => "vec",
@@ -858,6 +895,42 @@ mod cache_tests {
 
     fn source(value: &str) -> String {
         format!("macro_rules! make {{ ($name:ident) => {{ fn $name() -> u8 {{ {value} }} }}; }}")
+    }
+
+    #[test]
+    fn macro_identity_is_checked_before_a_template_can_seed_another_file() {
+        let mut cache = Cache::default();
+        let lib = "macro_rules! K { () => {} }";
+        let child = "macro_rules! K { () => {} }";
+        let good = json!({"lib.rs": lib, "child.rs": "K!();"});
+        let expected = cache.request(good.clone()).unwrap();
+        for (request, file) in [
+            (json!({"lib.rs": child, "child.rs": "K!();"}), "lib.rs"),
+            (json!({"lib.rs": lib, "child.rs": child}), "child.rs"),
+            (json!({"lib.rs": lib, "child.rs": "K!();"}), "child.rs"),
+            (json!({"lib.rs": "fn check() { let _ = K!(); }"}), "lib.rs"),
+            (json!({"lib.rs": format!("{lib} {child}")}), "lib.rs"),
+            (json!({"lib.rs": "macro_rules! café { () => {} } café!();"}), "lib.rs"),
+            (json!({"lib.rs": "macro_rules! unused { () => { macro_rules! K { () => {} } } }"}), "lib.rs"),
+        ] {
+            assert_eq!(cache.request(request).unwrap_err(), format!("{file}: macro name identity cannot be verified"));
+            assert_eq!(cache.request(good.clone()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn capture_identity_is_checked_before_expansion_or_argument_matching() {
+        let mut cache = Cache::default();
+        for definition in [
+            "macro_rules! f { ($é:ident) => { fn $é() {} } }",
+            "macro_rules! f { ($K:ident) => { fn f() { let _ = ($K); } } }",
+            "macro_rules! f { (tag $K:ident) => { fn $K() {} } } f!(other item);",
+            "macro_rules! f { ($r#K:literal) => {} }",
+        ] {
+            assert_eq!(cache.request(json!({"lib.rs": definition})).unwrap_err(), "lib.rs: macro capture identity cannot be verified");
+        }
+        // Raw ASCII names keep their identity. A substituted argument is not a capture name.
+        cache.request(json!({"lib.rs": "macro_rules! r#make { ($r#x:ident) => { fn $x() {} } } make!(naïve);"})).unwrap();
     }
 
     #[test]

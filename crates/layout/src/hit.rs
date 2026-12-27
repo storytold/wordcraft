@@ -141,7 +141,8 @@ fn all_objects(page: &Page, index: usize) -> impl Iterator<Item = ObjectHit> + '
 }
 
 fn objects_in(items: &[Placed], index: usize) -> impl Iterator<Item = ObjectHit> + '_ {
-    // Count each item inspected, including pages a lookup searches without finding its object.
+    // Use the document counter so engine tests can see these inspections. Count every item,
+    // including non-objects and items on pages where the lookup misses.
     items.iter().rev().inspect(|_| wordcraft_doc::work::steps(1)).filter_map(move |it| match it {
         Placed::Object { rect, spin, story, path, off, text_box, wrap, origin, .. } => Some(ObjectHit {
             page: index,
@@ -625,10 +626,16 @@ impl DocLayout {
         })
     }
 
+    /// The first matching object on this page, including its header and footer.
+    /// A pointer miss here cannot be a hit on any other page (#7960).
+    pub fn find_object_on_page(&self, page: usize, f: impl Fn(&ObjectHit) -> bool) -> Option<ObjectHit> {
+        all_objects(self.pages.get(page)?, page).find(f)
+    }
+
     /// The first object matching `f`, looking on `page_hint` first (where the caret is: one page
     /// to scan, not the whole document).
     pub fn find_object(&self, page_hint: usize, f: impl Fn(&ObjectHit) -> bool) -> Option<ObjectHit> {
-        let on = |i: usize| self.pages.get(i).and_then(|p| all_objects(p, i).find(|o| f(o)));
+        let on = |i: usize| self.find_object_on_page(i, &f);
         on(page_hint).or_else(|| (0..self.pages.len()).filter(|i| *i != page_hint).find_map(on))
     }
 
@@ -735,13 +742,37 @@ impl DocLayout {
         items_of(p, story).filter(|it| matches!(it, Placed::Lines { story: s, path: q, .. } if *s == story && q == path)).map(|it| (pi, it)).collect()
     }
 
+    /// The formatting the paragraph at `pos` is laid out with. Unlike the styles' own answer it has the list
+    /// level's indents, indents given in characters as points and, in an ODF document, the padding beside the text.
+    pub fn para_props_at(&self, pos: &Pos, page_hint: usize) -> Option<&wordcraft_doc::resolve::ResolvedPara> {
+        self.pieces(pos.story, &pos.path, page_hint).into_iter().find_map(|(_, it)| match it {
+            Placed::Lines { para, .. } => Some(&para.rp),
+            _ => None,
+        })
+    }
+
     /// Caret geometry for a position.
     pub fn caret(&self, pos: &Pos) -> Option<Caret> {
         self.caret_on(pos, 0)
     }
 
+    /// Repeated table headings share a body path and line numbers. Look on the page
+    /// that was clicked or paged to first. Keep the other pieces for split paragraphs
+    /// and stale hints, and leave the document order used by range selections alone.
+    fn caret_pieces(&self, pos: &Pos, page_hint: usize) -> Vec<(usize, &Placed)> {
+        let mut pieces = self.pieces(pos.story, &pos.path, page_hint);
+        if pos.story == StoryRef::Body
+            && pos.path.depth() > 0
+            && pieces.len() > 1
+            && let Some(i) = pieces.iter().position(|(page, _)| *page == page_hint)
+        {
+            pieces.rotate_left(i);
+        }
+        pieces
+    }
+
     pub fn caret_on(&self, pos: &Pos, page_hint: usize) -> Option<Caret> {
-        for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (pi, it) in self.caret_pieces(pos, page_hint) {
             let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { continue };
             let li = para.line_of(pos.off);
             if li < *l0 || li >= *l1 {
@@ -790,7 +821,7 @@ impl DocLayout {
     /// composition is drawn with them, as Word draws it in the text's own font and size. `None` in
     /// turned text, whose lines aren't horizontal.
     pub fn typing_style(&self, pos: &Pos, page_hint: usize) -> Option<(StyleRun, f32)> {
-        for (_, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (_, it) in self.caret_pieces(pos, page_hint) {
             let Placed::Lines { para, l0, l1, y, turn, .. } = it else { continue };
             let li = para.line_of(pos.off);
             if li < *l0 || li >= *l1 {
@@ -870,7 +901,15 @@ impl DocLayout {
 
     /// Find a destination cell of a split row when its text lies on a different page from
     /// the row's nearest line. Stay inside the same table and stop when that row ends.
-    fn split_row_column(&self, from: &Pos, target: &LineHit<'_>, gx: f32, lines: &[LineHit<'_>], mut page: usize, dir: i32) -> Option<LineHit<'_>> {
+    fn split_row_column(
+        &self,
+        from: &Pos,
+        target: &LineHit<'_>,
+        gx: f32,
+        lines: &[LineHit<'_>],
+        mut page: usize,
+        dir: i32,
+    ) -> Option<(LineHit<'_>, usize)> {
         let (table, _, _) = from.path.cell()?;
         let (target_table, target_row, target_column) = target.path.cell()?;
         if table != target_table {
@@ -895,16 +934,46 @@ impl DocLayout {
             }
             let candidates: Vec<_> = lines.iter().filter(|line| column_at(line.path) == Some(column)).collect();
             if let Some(line) = nearest(&candidates, dir) {
-                return Some(line.clone());
+                return Some((line.clone(), page));
             }
         }
     }
 
-    /// The position one line up (dir < 0) or down from pos, keeping the goal page x.
-    pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32)> {
+    /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x),
+    /// together with that `goal_x` and the page the line was taken from.
+    pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32, usize)> {
+        self.vertical_move(pos, goal_x, dir, page_hint, false)
+    }
+
+    /// Extend in document order. A repeated heading would take the selection back to its original row.
+    pub fn vertical_selection(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32, usize)> {
+        self.vertical_move(pos, goal_x, dir, page_hint, true)
+    }
+
+    /// Keep a split row continuous, but let plain arrows visit heading copies between complete rows.
+    fn vertical_move(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize, extending: bool) -> Option<(Pos, f32, usize)> {
         let c = self.caret_on(pos, page_hint)?;
         let gx = goal_x.unwrap_or(c.x);
-        let lines = self.navigation_lines(c.page, pos.story);
+        let lines_on = |page: usize| {
+            let Some(p) = self.pages.get(page) else { return Vec::new() };
+            if extending {
+                return self.navigation_lines(page, pos.story);
+            }
+            let lines = page_lines(p, pos.story);
+            let continues = if page == c.page {
+                dir < 0 && self.index.get(&(pos.story, pos.path.clone())).is_some_and(|pieces| pieces.iter().any(|(i, _)| *i < page))
+            } else {
+                dir > 0 && lines.iter().any(|l| *l.path == pos.path || beside(&pos.path, l.path))
+            };
+            if continues && pos.path.cell().is_some() {
+                let body = self.navigation_lines(page, pos.story);
+                if page != c.page || body.iter().any(|l| *l.path == pos.path) {
+                    return body;
+                }
+            }
+            lines
+        };
+        let lines = lines_on(c.page);
         let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir) && !beside(&pos.path, l.path)).collect();
         let across: Vec<&LineHit> = cands.iter().copied().filter(|l| gx >= l.left - 2.0 && gx <= l.right + 2.0).collect();
         let target = match nearest(&across, dir) {
@@ -922,9 +991,9 @@ impl DocLayout {
         };
         let land = |page, lines: &[LineHit<'_>], line: &LineHit<'_>| {
             let on_split_row = self.split_row_column(pos, line, gx, lines, page, dir);
-            let line = on_split_row.as_ref().unwrap_or(line);
+            let (line, page) = on_split_row.as_ref().map_or((line, page), |(hit, p)| (hit, *p));
             let off = line.para.off_at_x(line.li, gx - line.x);
-            (Pos { story: line.story, path: line.path.clone(), off }, gx)
+            (Pos { story: line.story, path: line.path.clone(), off }, gx, page)
         };
         if let Some(line) = target {
             return Some(land(c.page, &lines, line));
@@ -936,7 +1005,7 @@ impl DocLayout {
         let mut page = c.page;
         loop {
             page = page.checked_add_signed(step)?;
-            let lines = self.navigation_lines(page, pos.story);
+            let lines = lines_on(page);
             if lines.is_empty() {
                 return None;
             }
@@ -1180,7 +1249,7 @@ impl DocLayout {
     /// The box around the equation at `pos` (its U+FFFC): its own width, and the height of its
     /// line (Word frames the equation the caret is in this way), in page coordinates.
     pub fn equation_box(&self, pos: &Pos, page_hint: usize) -> Option<EquationBox> {
-        for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (pi, it) in self.caret_pieces(pos, page_hint) {
             // Equations in turned text aren't edited in place.
             let Placed::Lines { para, l0, l1, x, y, turn: TextDirection::Horizontal, .. } = it else { continue };
             let li = para.line_of(pos.off);
@@ -1270,13 +1339,8 @@ fn score(l: &LineHit, x: f32, y: f32) -> f32 {
 mod object_index_tests {
     use super::*;
 
-    /// Compare with the ordinary lookup, including repeated rows/parts and within-page ties.
-    #[test]
-    fn indexed_objects_keep_page_hints_and_first_match_order() {
-        let body = Pos::body(0, 3);
-        let header = Pos::new(StoryRef::Part(7), Path(vec![0, 0, 0, 1]), 6);
-        let footer = Pos::new(StoryRef::Part(8), Path(vec![0]), 0);
-        let object = |pos: &Pos, x| Placed::Object {
+    fn object(pos: &Pos, x: f32) -> Placed {
+        Placed::Object {
             rect: Rect::new(x, 20.0, 40.0, 30.0),
             spin: wordcraft_geom::Spin::default(),
             story: pos.story,
@@ -1286,7 +1350,39 @@ mod object_index_tests {
             wrap: Wrap::InFrontOfText,
             origin: Point::new(5.0, 6.0),
             group_boxes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn object_lookup_counts_inspected_items_in_document_work() {
+        let pos = Pos::body(0, 3);
+        let non_object = || Placed::Fill { rect: Rect::new(0.0, 0.0, 1.0, 1.0), color: wordcraft_doc::props::Rgb(0, 0, 0) };
+        let layout = DocLayout {
+            pages: vec![
+                Page { items: vec![object(&pos, 10.0), non_object()], ..Default::default() },
+                Page { items: vec![non_object()], ..Default::default() },
+            ],
+            ..Default::default()
         };
+        for (target, expected_page, expected_steps) in [(pos, Some(0), 2), (Pos::body(99, 3), None, 3)] {
+            let mut document_steps = 0;
+            let layout_steps = crate::work::count(|| {
+                document_steps = wordcraft_doc::work::count(|| {
+                    assert_eq!(layout.object(&target, 0).map(|hit| hit.page), expected_page);
+                });
+            });
+            assert_eq!(document_steps, expected_steps);
+            assert_eq!(layout_steps, 0);
+        }
+    }
+
+    /// Compare with the ordinary lookup, including repeated rows/parts and within-page ties.
+    #[test]
+    fn indexed_objects_keep_page_hints_and_first_match_order() {
+        let body = Pos::body(0, 3);
+        let header = Pos::new(StoryRef::Part(7), Path(vec![0, 0, 0, 1]), 6);
+        let footer = Pos::new(StoryRef::Part(8), Path(vec![0]), 0);
+
         let layout = DocLayout {
             pages: vec![
                 Page { items: vec![object(&body, 10.0), object(&body, 11.0)], header: vec![object(&header, 12.0)], ..Default::default() },

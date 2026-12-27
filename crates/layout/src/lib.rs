@@ -87,7 +87,7 @@ use headers::MAX_HEADER_ITEMS;
 use headers::placed_cost;
 use headers::placed_cost_by;
 pub use metafile::{MAX_METAFILE_DASHES, crop_sides, crop_window, metafile_average_color, metafile_dashes, metafile_miter_limit};
-pub use missing::{MAX_MISSING_GLYPHS, MissingGlyphs, metafile_text_run, missing_watermark_glyphs, watermark_run};
+pub use missing::{MAX_MISSING_GLYPHS, MetafileTextRun, MetafileTextSpan, MissingGlyphs, metafile_text_run, missing_watermark_glyphs, watermark_run};
 pub use notes::DECOR_STORY;
 pub(crate) use notes::NOTE_SEP_W;
 use notes::{MAX_NOTE_PASSES, footnote_pages};
@@ -96,6 +96,7 @@ use notes::{NOTE_SEP, note_numbers};
 use page::item_bottom;
 use pass::layout_pass;
 pub use pass::now_ms;
+pub use pass::share_base_on;
 pub use placed::{HfSlot, Placed, turn_point, turn_rect, unturn_point};
 pub use strict::{MAX_PDF_PICTURE_SIDE, MAX_PNG_PICTURE_SIDE, StrictOutput, media_check, undecodable_pictures};
 pub use substituted::MAX_SUBSTITUTED;
@@ -328,6 +329,10 @@ pub struct Page {
     /// The top-level body tables placed on this page as floating tables (`w:tblpPr`): a click
     /// outside one doesn't land in its cells ([`DocLayout::hit`]).
     pub float_tables: Vec<Path>,
+    /// The section frames floating objects on this page were placed with, top down: its own
+    /// section's, then that of each continuous section starting on it, as laid out in the view
+    /// (reflowed in the continuous views, unturned in a turned section) ([`share_base_on`]).
+    pub sect_frames: Vec<(usize, Arc<SectionProps>)>,
 }
 
 /// The whole layout.
@@ -352,7 +357,7 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
     // numbered again on each page likewise settle over a few more passes.
     let per_page = opts.view == ViewMode::Print
         && doc.sections().iter().any(|(_, s)| doc.note_options(s, false).num_restart == wordcraft_doc::section::NoteRestart::EachPage);
-    let mut note_pages = HashMap::new();
+    let mut locations = pass::PassPages::default();
     let mut note_passes = 1;
     let mut totals = Totals::first_guess(doc.sections().len());
     let mut passes = 0;
@@ -361,15 +366,14 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
     // show the pages the pass before found for their bookmarks, until those hold (bounded, like
     // the totals). The first pass, with no pages found yet, shows their stored results.
     let page_refs = opts.output_page_refs && headers::flow_refers_to_pages(doc);
-    let mut marks: Option<Arc<fields::BookmarkPages>> = None;
     let mut mark_passes = 0;
+    let mut cell_passes = 0;
     // Linked boxes sized as a share of the page or a margin split their text at their size on the
-    // page the pass before drew them on: odd until a pass finds them on an even page (bounded).
-    let mut chain_even = Arc::new(std::collections::BTreeSet::new());
+    // page the pass before drew them on. First-page parts shown by continuous or next-column
+    // sections also use their first drawn section (bounded).
     let mut chain_passes = 0;
     let mut l = loop {
-        let found = (&note_pages, marks.as_ref(), &chain_even);
-        match layout_pass(doc, cache, opts, found, &totals, passes < MAX_TOTAL_PASSES, (&early, rewraps < MAX_REWRAP_PASSES)) {
+        match layout_pass(doc, cache, opts, &locations, &totals, passes < MAX_TOTAL_PASSES, (&early, rewraps < MAX_REWRAP_PASSES)) {
             Pass::Again(t) => {
                 totals = t;
                 passes += 1;
@@ -382,16 +386,28 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
                 if per_page && note_passes < MAX_NOTE_PASSES {
                     // Number each page's footnotes from where the pass before placed them, until they stay.
                     let placed = footnote_pages(doc, &l.pages);
-                    if placed != note_pages {
-                        note_pages = placed;
+                    if placed != locations.notes {
+                        locations.notes = placed;
                         note_passes += 1;
+                        continue;
+                    }
+                }
+                // Row placement is known only after measuring the cells. Rebreak their
+                // paragraphs with the displayed page numbers (a wider result can move a row).
+                if cell_passes < MAX_PAGE_REF_PASSES {
+                    let found = table_flow::cell_pages(doc, &l);
+                    if found != *locations.cells {
+                        locations.cells = Arc::new(found);
+                        cell_passes += 1;
+                        passes = 0;
+                        note_passes = 1;
                         continue;
                     }
                 }
                 if page_refs && mark_passes < MAX_PAGE_REF_PASSES {
                     let found = headers::bookmark_pages(doc, &l.pages, &doc.sections());
-                    if marks.as_deref() != Some(&found) {
-                        marks = Some(Arc::new(found));
+                    if locations.marks.as_deref() != Some(&found) {
+                        locations.marks = Some(Arc::new(found));
                         mark_passes += 1;
                         // The page numbers shown can move text to other pages: the page totals and
                         // footnotes numbered per page get their passes to settle again.
@@ -401,9 +417,9 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
                     }
                 }
                 if chain_passes < textbox::MAX_CHAIN_PASSES {
-                    let even = textbox::chain_pages(doc, &l.pages);
-                    if even != *chain_even {
-                        chain_even = Arc::new(even);
+                    let found = textbox::chain_pages(doc, &l.pages);
+                    if found != *locations.chains {
+                        locations.chains = Arc::new(found);
                         chain_passes += 1;
                         // The text split anew can move text to other pages, as page numbers can.
                         passes = 0;

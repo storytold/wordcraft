@@ -92,11 +92,16 @@ pub(crate) fn prepare(app: &mut WordApp) {
 /// Runs every `settle` hook, children before the dialogs they were opened from, then drops the hooks of dialogs that
 /// are no longer open or said they are spent; once per window pass, after `DialogHost::run`.
 pub(crate) fn settle(app: &mut WordApp, ctx: &Context) {
+    let window = app.windows.shown();
     let snapshot = app.dialog_hooks.clone();
     let mut done = vec![false; snapshot.len()];
     for (at, (id, hooks)) in snapshot.iter().enumerate().rev() {
         if let Some(flag) = done.get_mut(at) {
             *flag = (hooks.settle)(app, ctx, *id) == Settle::Done;
+        }
+        // A command can open a new document window. Its hooks belong to that window.
+        if app.windows.shown() != window {
+            return;
         }
     }
     let added = app.dialog_hooks.split_off(snapshot.len().min(app.dialog_hooks.len()));
@@ -261,6 +266,11 @@ pub(crate) trait WordForm: Clone + Default + PartialEq + Serialize + Deserialize
     fn prepare_mut(&mut self, app: &mut WordApp) {
         self.prepare(app);
     }
+    /// Takes from `before` the `#[serde(skip)]` fields that [`prepare`](Self::prepare) does not fill: a field set from
+    /// outside rebuilds the form from its JSON, which loses them.
+    fn keep_on_set(&mut self, before: &Self) {
+        let _ = before;
+    }
     /// Writes app state the body edits in place back to the app; runs after every pass and on the confirmed form in
     /// the pass the dialog finishes.
     fn write_back(&self, app: &mut WordApp) {
@@ -417,7 +427,9 @@ impl<F: WordForm> StackDialog for FormHost<F> {
             return Err(format!("no field `{field}` in this dialog"));
         }
         map.insert(field.to_string(), value);
-        self.form = serde_json::from_value(fields).map_err(|e| e.to_string())?;
+        let mut form: F = serde_json::from_value(fields).map_err(|e| e.to_string())?;
+        form.keep_on_set(&self.form);
+        self.form = form;
         Ok(())
     }
 }
@@ -537,6 +549,7 @@ fn form_settle<F: WordForm>(app: &mut WordApp, ctx: &Context, id: DialogId) -> S
     let mut answers: Vec<ChildAnswer> = Vec::new();
 
     if let Some(filed) = filed {
+        let window = app.windows.shown();
         let refusal = filed.check(app).err();
         let ran = if refusal.is_none() { Some(run_steps(app, filed.commands())) } else { None };
         let answer = match refusal {
@@ -546,8 +559,20 @@ fn form_settle<F: WordForm>(app: &mut WordApp, ctx: &Context, id: DialogId) -> S
                 _ => Ok(()),
             },
         };
-        if let Some(host) = app.dialog_host.get_mut_by_id::<FormHost<F>>(id) {
-            host.held.answer(answer);
+        let moved = app.windows.shown() != window;
+        let accepted = answer.is_ok();
+        if let Some(dialogs) = app.window_dialog_host_mut(window) {
+            if let Some(host) = dialogs.get_mut_by_id::<FormHost<F>>(id) {
+                host.held.answer(answer);
+            }
+            // Finish an accepted form in its own window before the new one takes focus.
+            if moved && accepted {
+                dialogs.confirm_by_id(ctx, id);
+            }
+        }
+        if moved {
+            ctx.request_repaint();
+            return Settle::Keep;
         }
         if let Some(ran) = ran {
             apply::<F>(app, id, Filed::Ok, outcome(&ran));

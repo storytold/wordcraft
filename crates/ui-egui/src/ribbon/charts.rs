@@ -3,10 +3,13 @@ use craft::keymap::CommandRef;
 use craft::menu::ribbon::{Gallery, GalleryFace, GalleryItem, RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button, ToggleButton};
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::MenuItem;
 use craft::ui::primitives::{ContentPainterCx, FacePaint};
+
+use wordcraft_engine::cmd::objects::drawn_frame_size;
 
 use super::common::{menu_button, size_field, two_rows};
 use super::{WordApp, json};
@@ -15,8 +18,9 @@ use super::{WordApp, json};
 /// size outside the range is shown as it is and writes nothing.
 fn graphic_size(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("size", tl!("Size").to_string(), IconId::new("size").into()), |ui| {
-        let (w0, h0) =
-            wordcraft_engine::cmd::objects::selected(&app.session).and_then(|(_, o)| o.frame().map(|(w, h, _)| (w, h))).unwrap_or((0.0, 0.0));
+        let (w0, h0) = wordcraft_engine::cmd::objects::selected(&app.session)
+            .and_then(|(at, object)| object.frame().map(|frame| drawn_frame_size(&mut app.session, &at, frame)))
+            .unwrap_or_default();
         // Two rows of fields spread over the ribbon's height, as Home's Font and Paragraph (`two_rows`).
         two_rows(ui, |ui, at| {
             let (label, key, v0) = if at == 0 { ("H:", "height", h0) } else { ("W:", "width", w0) };
@@ -134,6 +138,9 @@ pub(super) fn chart_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             {
                 MenuItem::command(CommandRef::with_params("chart.title", params)).label(tl!(label).to_string()).radio_mark(on).show(ui);
             }
+            // The title's words: None and Above Chart only say whether there is a title (#11920).
+            Divider::horizontal().show(ui);
+            MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "chartTitle"}))).label(tl!("Edit Title…").to_string()).show(ui);
         });
         let face = Button::new(tl!("Legend").to_string()).icon(IconId::new("legend")).arrangement(Arrangement::Stacked);
         let _ = menu_button(ui, face, tl!("Legend").to_string(), None, |ui, _| {

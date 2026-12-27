@@ -2,6 +2,11 @@ use super::ime_state::{ImeCaretState, next_ime_state_revision};
 use super::{CmdError, ImeEditOutcome, Session, Value};
 
 impl Session {
+    /// Whether the current command was entered through the input method's transaction.
+    pub(crate) fn is_ime_command(&self) -> bool {
+        self.ime_origin
+    }
+
     /// The current command's explicit IME effect classification.
     pub fn ime_edit_outcome(&self) -> ImeEditOutcome {
         self.ime_edit_outcome

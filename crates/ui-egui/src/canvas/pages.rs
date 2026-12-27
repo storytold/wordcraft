@@ -130,48 +130,41 @@ pub(crate) fn page_screen_scale(rect: Rect, page: &Page, fallback: f32) -> f32 {
     if page.w > 0.0 { rect.width() / page.w } else { fallback }
 }
 
-/// The layout the page shows: the document's own, or with the table Insert › Table's grid is
-/// hovering over (#3931). The preview is laid out on a copy, so the document and its undo history
-/// change only when a square is clicked.
+/// The live layout or the preview from Insert › Table or the floating formatting toolbar.
+/// A preview runs on a copy. Clicking the control applies its command to the document.
 pub(super) fn shown_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
     let table = app.canvas.table_preview.take().map(|(rows, cols)| ("insert.table".to_string(), json!({"rows": rows, "cols": cols})));
     let command = app.canvas.command_preview.take();
     app.canvas.command_previewed = command.clone().filter(|_| table.is_none());
     let Some((id, params)) = table.or(command) else {
-        app.canvas.table_preview_layout = None;
+        app.canvas.layout_preview = None;
         return app.session.layout();
     };
     // The caret can move, or the view change, with the grid still hovered: the table then goes
     // somewhere else, or the page is laid out to another width.
-    let key = ((id.clone(), params.clone(), app.session.document_id(), app.session.rev(), app.session.sel.clone()), app.session.layout());
-    if let Some((k, _, _, l)) = &app.canvas.table_preview_layout
-        && k.0 == key.0
-        && std::sync::Arc::ptr_eq(&k.1, &key.1)
-    {
-        return l.clone();
+    let live = app.session.layout();
+    let request = (id.clone(), params.clone(), app.session.document_id(), app.session.rev(), app.session.sel.clone());
+    if !app.canvas.layout_preview.as_ref().is_some_and(|cached| cached.request == request && std::sync::Arc::ptr_eq(&cached.live, &live)) {
+        // A formatting preview that adds or removes a sheet can rearrange the columns under its
+        // own button. The pointer then leaves and re-enters it every other frame (#10591).
+        // Defer that reflow to the click. Insert Table's grid is anchored outside the page.
+        let toolbar = app.canvas.command_previewed.is_some();
+        let shown = app.session.preview_layout(&id, &params).filter(|(_, _, trial)| !toolbar || trial.pages.len() == live.pages.len());
+        app.canvas.layout_preview = Some(super::LayoutPreview { request, live: live.clone(), shown });
     }
-    match app.session.preview_layout(&id, &params) {
-        Some((doc, sel, l)) => {
-            app.canvas.table_preview_layout = Some((key, doc, sel, l.clone()));
-            l
-        }
-        None => {
-            app.canvas.table_preview_layout = None;
-            app.session.layout()
-        }
-    }
+    app.canvas.shown_preview().map_or(live, |(_, _, layout)| layout.clone())
 }
 
 /// The document the pages of [`shown_layout`] are drawn from: the previewed copy while the page
 /// shows Insert › Table's preview, whose paragraph paths are the layout's (#3931).
 pub(crate) fn page_doc(app: &WordApp) -> &wordcraft_doc::Document {
-    app.canvas.table_preview_layout.as_ref().map_or(&app.session.doc, |(_, doc, _, _)| doc)
+    app.canvas.shown_preview().map_or(&app.session.doc, |(doc, _, _)| doc)
 }
 
 /// The previewed copy's selection while the page shows Insert › Table's preview: the caret and
 /// selection are drawn from it, as the document's own name other places in the preview's layout.
 pub(crate) fn preview_sel(app: &WordApp) -> Option<&wordcraft_engine::Selection> {
-    app.canvas.table_preview_layout.as_ref().map(|(_, _, sel, _)| sel)
+    app.canvas.shown_preview().map(|(_, sel, _)| sel)
 }
 
 /// Whether the pages are drawn dark: View › Switch Modes, or in Read Mode the Page color's

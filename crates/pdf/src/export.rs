@@ -12,9 +12,15 @@ use super::{
 /// markup area with the comment balloons. Page references in the body show their bookmarks'
 /// pages, as Word's export fills them in.
 pub fn export(doc: &Document, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    export_and_layout(doc, opts).map(|(bytes, _)| bytes)
+}
+
+/// Write the PDF and return the layout used to draw it.
+pub fn export_and_layout(doc: &Document, opts: &PdfOptions) -> Result<(Vec<u8>, DocLayout), PdfError> {
     write::guard(|| {
         let lay = layout(doc, &mut LayoutCache::new(), &opts.layout_options());
-        export_layout_inner(doc, &lay, opts)
+        let bytes = export_layout_inner(doc, &lay, opts)?;
+        Ok((bytes, lay))
     })
 }
 
@@ -88,7 +94,9 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
     }
     let settings = krilla::SerializeSettings { compress_content_streams: opts.compress, enable_tagging: opts.tagged, ..Default::default() };
     let language = doc.styles.default_chr.lang.clone().filter(|l| !l.is_empty() && l.is_ascii());
-    let mut writer = Writer::new_with_language(settings, metadata(doc, opts), language);
+    let meta = metadata(doc, opts);
+    let titled = meta.title.is_some();
+    let mut writer = Writer::new_with_language(settings, meta, language);
     let pdf = writer.document_mut();
 
     let mut ex = Exporter {
@@ -108,6 +116,8 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
         at: (0, 0),
         links: Vec::new(),
         last_link: None,
+        picture_link_at: HashMap::new(),
+        figure_links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
     if let Some(o) = ex.outline(pages) {
@@ -154,6 +164,7 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
         return Err(error);
     }
     match writer.finish() {
+        Ok(bytes) if titled => Ok(Attempt::Done(crate::viewer_prefs::display_doc_title(bytes))),
         Ok(bytes) => Ok(Attempt::Done(bytes)),
         Err(WriteError::Serialization(error)) => match *error {
             KrillaError::Font(font, msg) => {

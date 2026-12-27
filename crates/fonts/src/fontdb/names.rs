@@ -127,7 +127,7 @@ pub(crate) fn face_names(f: &skrifa::FontRef<'_>) -> Option<(String, String, Opt
 /// variable font's named instance: the family plus the style's words other than Regular, Bold and
 /// Italic, which stay styles within it (OpenType `name` table, IDs 1/2 vs 16/17). "Roboto" +
 /// "Light Italic" → "Roboto Light"; "Roboto" + "Bold Italic" → "Roboto".
-pub(crate) fn legacy_family(family: &str, style: &str) -> String {
+pub fn legacy_family(family: &str, style: &str) -> String {
     const RIBBI: &[&str] = &["regular", "normal", "bold", "italic", "oblique"];
     let extra: Vec<&str> = base_style(style).split_whitespace().filter(|w| !RIBBI.iter().any(|r| w.eq_ignore_ascii_case(r))).collect();
     if extra.is_empty() { family.to_string() } else { format!("{family} {}", extra.join(" ")) }
