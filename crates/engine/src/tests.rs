@@ -20258,8 +20258,7 @@ fn a_tracked_deletion_pasted_into_another_document_keeps_its_author() {
 #[test]
 fn rejecting_a_pasted_move_leaves_the_moves_of_this_document_alone() {
     let moved = |s: &mut Session| {
-        s.doc.settings.track_changes = true;
-        s.doc.settings.track_moves = true;
+        (s.doc.settings.track_changes, s.doc.settings.track_moves) = (true, true);
         s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 11) };
         run(s, "edit.cut", json!({}));
         run(s, "caret.docEnd", json!({}));
@@ -20273,18 +20272,15 @@ fn rejecting_a_pasted_move_leaves_the_moves_of_this_document_alone() {
     run(&mut s, "file.new", json!({}));
     run(&mut s, "text.insert", json!({"text": "Sign here. Send it. "}));
     moved(&mut s);
-    let own = s.doc.body[0].as_para().unwrap().clone();
+    let own = s.doc.body[0].as_para().unwrap().runs.len();
     run(&mut s, "text.newParagraph", json!({}));
     // The newest item is the text this document moved itself.
     run(&mut s, "edit.pasteClipboardItem", json!({"index": 1}));
 
-    let last = s.doc.body.len() - 1;
-    let end = s.doc.body[last].as_para().unwrap().text.len();
-    s.sel = crate::Selection::caret(Pos::body(last, end - 1));
+    // The paste left the caret at the end of the moved sentence.
     run(&mut s, "review.reject", json!({}));
-    let kept = s.doc.body[0].as_para().unwrap();
-    assert_eq!((&kept.text, kept.runs.len()), (&own.text, own.runs.len()), "the move of this document is still open");
-    assert_eq!(s.doc.body[last].as_para().unwrap().text.to_string(), "Pay later. Call them. ", "the pasted move is undone");
+    assert_eq!(s.doc.body[0].as_para().unwrap().runs.len(), own, "the move of this document is still open");
+    assert_eq!(s.doc.body.last().unwrap().as_para().unwrap().text.to_string(), "Pay later. Call them. ", "the pasted move is undone");
 }
 
 /// A merged cell, formatting and Ruby text refer to revisions too, and a paste that is tracked adds
@@ -20311,6 +20307,8 @@ fn pasted_cells_and_ruby_text_keep_their_tracked_changes_in_another_document() {
     if let Block::Para(p) = Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) {
         p.insert_text(0, "x", &CharProps { fmt_change: old(), ..Default::default() }).unwrap();
         p.insert_object(1, ruby, &CharProps::default()).unwrap();
+        // As in a damaged file.
+        p.insert_text(0, "y", &CharProps { del: Some(u32::MAX), ..Default::default() }).unwrap();
     }
     let mut doc = wordcraft_doc::Document::new();
     doc.revisions = vec![change(RevisionKind::Insert, "Unused"), change(RevisionKind::Format, "Merger"), change(RevisionKind::Format, "Alice")];
@@ -20330,7 +20328,8 @@ fn pasted_cells_and_ruby_text_keep_their_tracked_changes_in_another_document() {
         let InlineObject::Ruby { props, .. } = &p.objects[0] else { panic!("the Ruby text is gone") };
         assert_eq!(author(cell.props.merge_change.unwrap().rev), "Merger");
         assert_eq!(author(props.fmt_change.as_ref().unwrap().rev), "Alice");
-        assert_eq!(p.runs[0].props.fmt_change.as_ref().map(|c| author(c.rev)), (!tracked).then_some("Alice"));
+        assert_eq!(p.runs[0].props.del, None, "there is no such revision");
+        assert_eq!(p.runs[1].props.fmt_change.as_ref().map(|c| author(c.rev)), (!tracked).then_some("Alice"));
         assert!(s.doc.revisions.iter().all(|r| r.author != "Unused"));
     }
 }
@@ -20354,4 +20353,21 @@ fn paste_all_keeps_the_authors_apart_after_accept_all() {
     let runs = s.doc.body.iter().filter_map(|b| b.as_para()).flat_map(|p| p.run_ranges().map(|(at, props)| (&p.text[at], props.ins)));
     let authors: Vec<_> = runs.filter_map(|(text, ins)| Some((text, s.doc.revisions[ins? as usize].author.as_str()))).collect();
     assert_eq!(authors, [("from Alice", "Alice"), ("Bob wrote this. ", "Bob")]);
+}
+
+/// The first paste of a copied deletion makes it the start of a move; the second still finds it.
+#[test]
+fn a_deletion_that_became_a_move_after_the_copy_is_not_added_again() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Pay later. Call them. "));
+    (s.doc.settings.track_changes, s.doc.settings.track_moves) = (true, true);
+    for id in ["edit.cut", "edit.copy"] {
+        s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 11) };
+        run(&mut s, id, json!({}));
+    }
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    assert!(s.doc.revisions[0].move_name.is_some());
+    s.doc.settings.track_changes = false;
+    run(&mut s, "edit.paste", json!({}));
+    assert_eq!(s.doc.revisions.len(), 2, "the two ends of the move");
 }

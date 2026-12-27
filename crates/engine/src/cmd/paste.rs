@@ -377,29 +377,27 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
 /// The revisions a copied fragment refers to, by their index in the document it was copied from.
 pub(crate) type CopiedRevisions = Arc<BTreeMap<u32, Revision>>;
 
-fn fragment_blocks(frag: &Fragment) -> impl Iterator<Item = &Block> {
-    frag.blocks.iter().chain(frag.parts.values().flat_map(|p| p.blocks.iter().map(|b| &**b)))
+fn each_revision(frag: &Fragment, f: &mut impl FnMut(u32) -> bool) {
+    for b in frag.blocks.iter().chain(frag.parts.values().flat_map(|p| p.blocks.iter().map(|b| &**b))) {
+        super::review::collect_block(b, f);
+    }
 }
 
 /// The entries of `table`, the source document's revisions, that `frag` refers to.
 pub(crate) fn copied_revisions(frag: &Fragment, table: &[Revision]) -> CopiedRevisions {
     let mut used = BTreeMap::new();
-    for b in fragment_blocks(frag) {
-        super::review::collect_block(b, &mut |i| {
-            let Some(r) = table.get(i as usize) else { return false };
-            used.entry(i).or_insert_with(|| r.clone());
-            true
-        });
-    }
+    each_revision(frag, &mut |i| {
+        let Some(r) = table.get(i as usize) else { return false };
+        used.entry(i).or_insert_with(|| r.clone());
+        true
+    });
     Arc::new(used)
 }
 
 /// Rough memory use of `revisions`, for the budget of the collected clipboard items.
 pub(crate) fn revision_bytes(revisions: &CopiedRevisions) -> usize {
-    let text = |r: &Revision| {
-        [Some(&r.author), Some(&r.date), r.move_name.as_ref(), r.date_utc.as_ref()].into_iter().flatten().map(String::len).sum::<usize>()
-    };
-    revisions.values().map(|r| size_of::<(u32, Revision)>().saturating_add(text(r))).fold(0, usize::saturating_add)
+    let text = |r: &Revision| r.author.len() + r.date.len() + [&r.move_name, &r.date_utc].into_iter().flatten().map(String::len).sum::<usize>();
+    revisions.values().map(|r| size_of::<(u32, Revision)>() + text(r)).sum()
 }
 
 /// `frag` as this document can take it. Its tracked changes refer to revisions of the document it
@@ -407,7 +405,7 @@ pub(crate) fn revision_bytes(revisions: &CopiedRevisions) -> usize {
 /// those of another open document, and its own once they were resolved or undone since the copy.
 pub(crate) fn copied_fragment(s: &mut Session, mut frag: Fragment, revisions: &CopiedRevisions) -> Result<Fragment, CmdError> {
     s.remap_pasted_radio_forms(&mut frag)?;
-    let Some(source) = frag.source else { return Ok(frag) };
+    let Some(own) = frag.source.map(|id| id == s.document_id()) else { return Ok(frag) };
     if s.doc.settings.track_changes {
         // The pasted text becomes an insertion of its own (see `replace_with_fragment`), so these are not used.
         for b in &mut frag.blocks {
@@ -421,7 +419,6 @@ pub(crate) fn copied_fragment(s: &mut Session, mut frag: Fragment, revisions: &C
             });
         }
     }
-    let own = source == s.document_id();
     adopt_revisions(&mut s.doc, &mut frag, revisions, own);
     Ok(frag)
 }
@@ -429,16 +426,16 @@ pub(crate) fn copied_fragment(s: &mut Session, mut frag: Fragment, revisions: &C
 fn adopt_revisions(doc: &mut Document, frag: &mut Fragment, revisions: &CopiedRevisions, own: bool) {
     let mut map: Vec<Option<u32>> = Vec::new();
     let mut used = BTreeSet::new();
-    for b in fragment_blocks(frag) {
-        super::review::collect_block(b, &mut |i| {
-            used.insert(i);
-            true
-        });
-    }
+    each_revision(frag, &mut |i| {
+        used.insert(i);
+        true
+    });
     let taken: BTreeSet<String> = doc.revisions.iter().filter_map(|r| r.move_name.clone()).collect();
     let mut free = (1u64..).map(|n| format!("move{n}")).filter(|n| !taken.contains(n));
-    let here: BTreeSet<u32> =
-        used.iter().copied().filter(|i| own && doc.revisions.get(*i as usize).is_some_and(|r| revisions.get(i).is_none_or(|c| c == r))).collect();
+    // A deletion pasted elsewhere since the copy got the name of a move, and is still the same one.
+    let same = |r: &Revision, c: &Revision| r == c || c.move_name.is_none() && *r == Revision { move_name: r.move_name.clone(), ..c.clone() };
+    let is_here = |i: &u32| own && doc.revisions.get(*i as usize).is_some_and(|r| revisions.get(i).is_none_or(|c| same(r, c)));
+    let here: BTreeSet<u32> = used.iter().copied().filter(is_here).collect();
     if here.len() == used.len() {
         return;
     }
@@ -446,17 +443,17 @@ fn adopt_revisions(doc: &mut Document, frag: &mut Fragment, revisions: &CopiedRe
     let mut names: BTreeMap<String, String> =
         here.iter().filter_map(|i| doc.revisions.get(*i as usize)?.move_name.clone()).map(|n| (n.clone(), n)).collect();
     for i in used {
-        map.resize(i as usize + 1, None);
-        if here.contains(&i) {
-            map[i as usize] = Some(i);
-            continue;
+        let mut to = Some(i);
+        if !here.contains(&i) {
+            // A damaged file can refer to any number: only one with a revision makes `map` longer.
+            let Some(mut r) = revisions.get(&i).cloned() else { continue };
+            // The two ends of a move share a name, which must not be that of a move already here.
+            r.move_name = r.move_name.map(|old| names.entry(old).or_insert_with(|| free.next().unwrap_or_default()).clone());
+            to = u32::try_from(doc.revisions.len()).ok();
+            doc.revisions.push(r);
         }
-        let Some(r) = revisions.get(&i) else { continue };
-        let mut r = r.clone();
-        // The two ends of a move share a name, which must not be that of a move already here.
-        r.move_name = r.move_name.map(|old| names.entry(old).or_insert_with(|| free.next().unwrap_or_default()).clone());
-        map[i as usize] = u32::try_from(doc.revisions.len()).ok();
-        doc.revisions.push(r);
+        map.resize(i as usize, None);
+        map.push(to);
     }
     let mut blocks: wordcraft_doc::Blocks = std::mem::take(&mut frag.blocks).into_iter().map(Arc::new).collect();
     super::review::remap_blocks(&mut blocks, &map);
