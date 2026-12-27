@@ -1570,6 +1570,34 @@ fn find_replace() {
 }
 
 #[test]
+fn inserting_text_rejects_mistyped_options_before_replacing_a_selection() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("keep this"));
+    run(&mut s, "select.all", json!({}));
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+    for (key, value) in [("paragraph", json!(true)), ("raw", json!("yes")), ("paragraphs", json!(1))] {
+        let err = s.run("text.insert", &json!({"text": "replacement", (key): value})).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains(key)));
+        assert_eq!(text(&s), "keep this");
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.undo_mark(), undo);
+    }
+}
+
+#[test]
+fn paragraph_shortcuts_reject_unexpected_arguments_before_changing_style() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("leave this paragraph alone"));
+    let undo = s.undo_mark();
+    let before = s.doc.para_at(&s.sel.focus).unwrap().props.clone();
+    let err = s.run("para.heading1", &json!({"level": 2})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains("level")));
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props, before);
+    assert_eq!(s.undo_mark(), undo);
+    run(&mut s, "para.heading1", json!(null));
+    assert_ne!(s.doc.para_at(&s.sel.focus).unwrap().props, before);
+}
+
+#[test]
 fn replace_all_refuses_unknown_parameters_before_editing() {
     let original = "cedar Cedar maple";
     let mut fresh = Session::new(wordcraft_doc::Document::from_text(original));

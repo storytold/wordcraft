@@ -27,7 +27,8 @@ pub(super) fn apply_style(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// The dedicated paragraph style shortcuts always target paragraphs.
-pub(super) fn apply_paragraph_style(s: &mut Session, name: &str) -> CmdResult {
+pub(super) fn apply_paragraph_style(s: &mut Session, v: &Value, name: &str) -> CmdResult {
+    p::only_keys(v, &[])?;
     apply_named_style(s, name, false)
 }
 
