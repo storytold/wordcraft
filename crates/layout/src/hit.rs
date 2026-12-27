@@ -878,8 +878,9 @@ impl DocLayout {
         Some((Pos { story: pos.story, path: (*path).clone(), off }, gx))
     }
 
-    /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x).
-    pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32)> {
+    /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x),
+    /// together with that `goal_x` and the page the line was taken from.
+    pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32, usize)> {
         let c = self.caret_on(pos, page_hint)?;
         let gx = goal_x.unwrap_or(c.x);
         let page = self.pages.get(c.page)?;
@@ -903,7 +904,7 @@ impl DocLayout {
         };
         if let Some(l) = target {
             let off = l.para.off_at_x(l.li, gx - l.x);
-            return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
+            return Some((Pos { story: l.story, path: l.path.clone(), off }, gx, c.page));
         }
         // Next/previous page.
         let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
@@ -911,7 +912,7 @@ impl DocLayout {
         let lines = page_lines(p, pos.story);
         let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
         let off = l.para.off_at_x(l.li, gx - l.x);
-        Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
+        Some((Pos { story: l.story, path: l.path.clone(), off }, gx, np))
     }
 
     /// Page Up (`dir < 0`) or Page Down within the caret's page: of the lines above (or below)

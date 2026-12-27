@@ -322,17 +322,31 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
             Block::Para(p) => {
                 // A paragraph after one whose mark is hidden goes on from that one's last line
                 // (Word, #3986; see `Joint`); one that shows nothing passes the place on.
-                let (mark_hidden, shows_nothing, taken) = Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame);
+                // A cell's fields show the pages the pass before found for its lines: the probe of a
+                // paragraph going on from a shared line sees them too.
+                let paged = in_cell && story == StoryRef::Body && !ctx.cell_pages.is_empty();
+                let (mark_hidden, shows_nothing, taken) = if paged {
+                    crate::table_flow::with_cell_pages(ctx, &path, |ctx| Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame))
+                } else {
+                    Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame)
+                };
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
-                let mut pl = ctx.para_labelled(p, width, table, &[], 0.0, label.clone());
+                let layout = |ctx: &mut Ctx, width, exclusions: &[para::Exclusion], before, label| {
+                    if paged {
+                        crate::table_flow::with_cell_pages(ctx, &path, |ctx| ctx.para_labelled(p, width, table, exclusions, before, label))
+                    } else {
+                        ctx.para_labelled(p, width, table, exclusions, before, label)
+                    }
+                };
+                let mut pl = layout(ctx, width, &[], 0.0, label.clone());
                 // A text frame (a footer's page number in a frame, say) is placed apart, like a
                 // floating object, and the text after it wraps around it; it takes no room in
                 // the flow.
                 if let Some(fr) = pl.rp.frame.clone().filter(|fr| frames && cell_frame(fr)) {
                     let fw = fr.w.unwrap_or_else(|| natural_width(&pl)).clamp(1.0, 1584.0);
-                    let pf = if (fw - width).abs() > 0.01 { ctx.para_labelled(p, fw, table, &[], 0.0, label) } else { pl };
+                    let pf = if (fw - width).abs() > 0.01 { layout(ctx, fw, &[], 0.0, label) } else { pl };
                     let h = match fr.h {
                         Some(h) if fr.h_exact => h,
                         Some(h) => h.max(pf.height),
@@ -417,7 +431,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 let rel = rel_exclusions(&excl, 0.0, y, applied);
                 if !rel.is_empty() {
-                    pl = ctx.para_labelled(p, width, table, &rel, applied, label);
+                    pl = layout(ctx, width, &rel, applied, label);
                 }
                 TakenUp::clear(taken.as_ref(), &mut excl);
                 // Bordered paragraphs: room for their borders, those of a group joined in one box.

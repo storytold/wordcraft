@@ -548,19 +548,20 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     let ext = extend(v);
     let l = s.layout();
     let from = s.sel.focus.clone();
-    let to = match l.vertical(&from, s.goal_x, dir, s.page_hint) {
-        Some((p, gx)) => {
+    let (to, page) = match l.vertical(&from, s.goal_x, dir, s.page_hint) {
+        Some((p, gx, page)) => {
             s.goal_x = Some(gx);
-            p
+            (p, page)
         }
         None => {
             // Top/bottom of the story: go to its start/end.
-            if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
+            let p = if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) };
+            let hint = if from.story == StoryRef::Body { if dir < 0 { 0 } else { l.pages.len().saturating_sub(1) } } else { s.page_hint };
+            let page = l.caret_on(&p, hint).map_or(s.page_hint, |c| c.page);
+            (p, page)
         }
     };
-    if let Some(c) = l.caret_on(&to, s.page_hint) {
-        s.set_page_hint(c.page);
-    }
+    s.set_page_hint(page);
     let gx = s.goal_x;
     apply(s, to, ext);
     s.goal_x = gx;

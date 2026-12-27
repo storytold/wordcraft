@@ -9,6 +9,55 @@ use super::para::block_spans;
 use super::placed::Placed;
 use super::{Anchor, Arc, HeightRule, Path, Rect, StoryRef, TableFloat, ViewMode, WrapText, table};
 
+/// Body cell paragraph path → where each new page starts in its text (byte offset, displayed page).
+pub(crate) type CellPages = std::collections::HashMap<Vec<u32>, Vec<(usize, u32)>>;
+
+/// Run `f`, a layout or measurement of the body cell paragraph at `path`, with the pages the
+/// preceding pass found for its continuations as the field context's page map (when it has any).
+pub(crate) fn with_cell_pages<T>(ctx: &mut Ctx, path: &[u32], f: impl FnOnce(&mut Ctx) -> T) -> T {
+    let Some(pages) = ctx.cell_pages.get(path).cloned() else { return f(ctx) };
+    let outer = std::mem::replace(&mut ctx.fields.page_from, pages);
+    let out = f(ctx);
+    ctx.fields.page_from = outer;
+    out
+}
+
+/// The pages of the continuations of each body cell paragraph that has PAGE fields. Like a split
+/// body paragraph (`MAX_PAGE_RELAYS`), a paragraph keeps at most that many entries, its first
+/// placement included: fields in text past the last one keep that entry's page number.
+pub(crate) fn cell_pages(doc: &wordcraft_doc::Document, layout: &super::DocLayout) -> CellPages {
+    let mut found = CellPages::new();
+    if layout.pages.len() < 2 {
+        return found;
+    }
+    for ((story, path), pieces) in &layout.index {
+        if *story != StoryRef::Body || path.0.len() <= 1 {
+            continue;
+        }
+        let mut pages = Vec::new();
+        for &(pi, ii) in pieces {
+            let Some(page) = layout.pages.get(pi) else { continue };
+            let Some(Placed::Lines { para, l0, .. }) = page.items.get(ii) else { continue };
+            if pages.is_empty() && (!para.has_page_fields || !doc.para(*story, path).is_some_and(super::cache::has_page_number_fields)) {
+                break;
+            }
+            let Some(line) = para.lines.get(*l0) else { continue };
+            // Only continuations count. A repeated heading starts at the same offset.
+            if pages.last().is_some_and(|&(off, n)| line.start <= off || page.number == n) {
+                continue;
+            }
+            pages.push((line.start, page.number));
+            if pages.len() >= super::flow::MAX_PAGE_RELAYS {
+                break;
+            }
+        }
+        if !pages.is_empty() {
+            found.insert(path.0.clone(), pages);
+        }
+    }
+    found
+}
+
 /// Footer page tables wrap only the intersecting body lines, which resume below them.
 pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapArea> {
     if pb.web || ctx.opts.view == ViewMode::Read {
@@ -304,8 +353,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // its cells' fields (PAGE) are those of the page it lands on.
     if t.props.float.is_none() && !pb.at_top() && !pb.web && table_page_break_before(ctx.doc, t) {
         pb.new_page(block, body_top);
-        ctx.fields.page = pb.number;
     }
+    ctx.fields.page = pb.number;
     let width = pb.col_w();
     let mut tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1, false);
     if let Some(f) = t.props.float.filter(|_| !pb.web) {
