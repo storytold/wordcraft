@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
 use craft::keymap::Mods;
-use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
+use craft::ui::contract::{Bind, CollectionEvent, DragScope, Props, ReorderMove, ReorderRule, SelectMode, Show, ShowCollection};
 use craft::ui::display::Text;
 use craft::ui::list::{List, ListRow, RowEvent};
 use craft::ui::primitives::Span;
@@ -265,6 +265,10 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         .natural_height(true)
         .tree(true)
         .select(SelectMode::Single)
+        .reorder(ReorderRule::new())
+        .drag_scope(DragScope::Grabbed)
+        .can_drag(|key| items.get(*key).is_some_and(|(p, ..)| body_block(p).is_some()))
+        .accepts_move(|mv| resolve_heading_reorder(&items, &outline.shown, mv).is_some())
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &outline, &mut |key, _| {
             let Some((_, level, text)) = items.get(*key) else { return ListRow::new(String::new()) };
@@ -273,6 +277,7 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         });
     let groups: Vec<usize> = (0..items.len()).filter(|i| outline.has_children.get(*i).copied().unwrap_or(false)).collect();
     let mut go = None;
+    let mut reorder = None;
     for event in &out.events {
         if let CollectionEvent::Open(change) = event {
             let targets = if change.all { groups.clone() } else { vec![change.key] };
@@ -284,18 +289,107 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
                     let _ = app.ui.nav_collapsed.insert(path.clone());
                 }
             }
+        } else if let CollectionEvent::Reorder(edit) = event {
+            if let Some(mv) = edit.value() {
+                reorder = resolve_heading_reorder(&items, &outline.shown, mv);
+            }
         } else if let Some(i) = picked_row(event) {
             go = Some(i);
         }
     }
-    if let Some((path, ..)) = go.and_then(|i| items.get(i)) {
+    if let Some((from, before)) = reorder {
+        let levels = wordcraft_layout::outline::levels(&app.session.doc);
+        let len = levels.len();
+        let end = wordcraft_layout::outline::subtree_end(&levels, from).clamp(from.saturating_add(1), len);
+        let tracked = app.session.doc.settings.track_changes;
+        let target = before.map_or_else(|| json!("end"), |b| json!(b));
+        if app.run("outline.moveSubtree", json!({"block": from, "before": target})).is_ok() {
+            let before_idx = before.unwrap_or(len);
+            let n = end.saturating_sub(from);
+            app.ui.nav_collapsed = app.ui.nav_collapsed.iter().map(|p| moved_path(p, from, n, before_idx, tracked)).collect();
+            app.canvas.nav_to_caret = true;
+            app.canvas.scroll_to_caret = false;
+        }
+    } else if let Some((path, ..)) = go.and_then(|i| items.get(i)) {
         let _ = app.run("caret.set", json!({"pos": Pos { story: StoryRef::Body, path: path.clone(), off: 0 }}));
         // Align the chosen heading's page immediately against this pane, rather
-        // than the indeterminate minimum movement from scroll_to_rect.
+        // than the indeterminate minimum movement from scroll_to_caret.
         app.canvas.nav_to_caret = true;
         app.canvas.scroll_to_caret = false;
         app.canvas.focus_page(ctx);
     }
+}
+
+/// Top-level body block index of `path`, or `None` for headings nested inside tables.
+fn body_block(path: &Path) -> Option<usize> {
+    (path.0.len() == 1).then(|| path.last())
+}
+
+/// Maps a `List` reorder of the Headings outline to `outline.moveSubtree`'s `(block, before)`
+/// arguments (`None` for `"end"`), or `None` when the drop would land inside the dragged heading's
+/// own subtree, leave it in place, or originate from a non-body heading.
+pub(super) fn resolve_heading_reorder(items: &[(Path, u8, String)], shown: &[usize], mv: &ReorderMove<usize>) -> Option<(usize, Option<usize>)> {
+    if mv.copy {
+        return None;
+    }
+    let src_item = mv.key;
+    let (src_path, src_level, _) = items.get(src_item)?;
+    let from_block = body_block(src_path)?;
+    let src_pos = shown.iter().position(|&i| i == src_item)?;
+    let insert = if mv.to < src_pos {
+        mv.to
+    } else if mv.to > src_pos {
+        mv.to.checked_add(1)?
+    } else {
+        return None;
+    };
+    // The engine's subtree ends at the next top-level body heading of the same or higher level;
+    // headings inside tables do not terminate it.
+    let own_end_item = items
+        .iter()
+        .enumerate()
+        .skip(src_item.saturating_add(1))
+        .find(|(_, (p, lv, _))| body_block(p).is_some() && *lv <= *src_level)
+        .map_or(items.len(), |(k, _)| k);
+    let target_item = match shown.get(insert) {
+        Some(&i) => {
+            // Only accept gaps directly before a top-level body heading (or at the end), so the
+            // drop line always matches where `outline.moveSubtree` places the section.
+            body_block(&items.get(i)?.0)?;
+            Some(i)
+        }
+        None => None,
+    };
+    match target_item {
+        Some(t) if (src_item..=own_end_item).contains(&t) => None,
+        Some(t) => Some((from_block, body_block(&items.get(t)?.0))),
+        None if own_end_item == items.len() => None,
+        None => Some((from_block, None)),
+    }
+}
+
+/// Remaps a folded heading's `Path` after `n` blocks starting at `start` moved before `before`.
+/// With `tracked` on, the source stays in place and a copy is inserted at `before`, shifting
+/// everything from `before` onward by `n`.
+pub(super) fn moved_path(path: &Path, start: usize, n: usize, before: usize, tracked: bool) -> Path {
+    let Some(&first) = path.0.first() else { return path.clone() };
+    let i = first as usize;
+    let next = if tracked {
+        if i >= before { i.saturating_add(n) } else { i }
+    } else if i >= start && i < start.saturating_add(n) {
+        if before < start { before.saturating_add(i - start) } else { before.saturating_sub(n).saturating_add(i - start) }
+    } else if before < start && i >= before && i < start {
+        i.saturating_add(n)
+    } else if before > start && i >= start.saturating_add(n) && i < before {
+        i.saturating_sub(n)
+    } else {
+        i
+    };
+    let mut out = path.clone();
+    if let Some(slot) = out.0.first_mut() {
+        *slot = next as u32;
+    }
+    out
 }
 
 /// The body's headings (paragraphs with an outline level) in document order, as (path, level,

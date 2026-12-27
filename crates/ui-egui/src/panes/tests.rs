@@ -1274,3 +1274,100 @@ fn middle_clicking_a_style_in_styles_pane_applies_nothing() {
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
 }
+
+fn headings_app() -> crate::WordApp {
+    let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Kilns\na\nGlazes\nb\nFiring\nc"));
+    for (i, style) in [(0, "Heading1"), (2, "Heading2"), (4, "Heading1")] {
+        s.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(i, 0));
+        s.run("para.style", &serde_json::json!({"style": style})).unwrap();
+    }
+    let mut app = crate::WordApp::new(s, crate::Services::default());
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app
+}
+
+/// Press on the heading row labelled `from`, drag it to `to` and, unless `escape` is pressed on
+/// the way, let go there.
+#[cfg(not(target_arch = "wasm32"))]
+fn drag_heading_row(h: &mut egui_kittest::Harness<'static, crate::WordApp>, from: &str, to: egui::Pos2, escape: bool) {
+    use egui_kittest::kittest::Queryable;
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let at = h.get_by_label(from).rect().center();
+    h.input_mut().events.extend([egui::Event::PointerMoved(at), button(at, true)]);
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::PointerMoved(at + egui::vec2(0.0, -8.0)));
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::PointerMoved(to));
+    h.run_steps(2);
+    if escape {
+        press(h, egui::Key::Escape, egui::Modifiers::NONE);
+    }
+    h.input_mut().events.push(button(to, false));
+    h.run_steps(3);
+}
+
+/// #4288: dragging a heading row in Navigation › Headings and letting go above another row moves
+/// the heading with its content (its subheadings and body text) before that heading, in one undo
+/// step; Escape on the way cancels; dropping into its own content does nothing.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn dragging_a_heading_row_moves_its_section() {
+    use egui_kittest::kittest::Queryable;
+    let text = |h: &egui_kittest::Harness<'static, crate::WordApp>| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    let mut h = pane_harness(headings_app());
+    let kilns = h.get_by_label("Kilns").rect();
+    let above_kilns = egui::pos2(kilns.center().x, kilns.top() + 2.0);
+    drag_heading_row(&mut h, "Firing", above_kilns, true);
+    assert_eq!(text(&h), "Kilns\na\nGlazes\nb\nFiring\nc", "Escape cancelled the drag");
+    drag_heading_row(&mut h, "Firing", above_kilns, false);
+    assert_eq!(text(&h), "Firing\nc\nKilns\na\nGlazes\nb");
+    assert_eq!(h.state().session.sel.focus, wordcraft_doc::Pos::body(0, 0), "the caret is at the moved heading");
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    assert_eq!(text(&h), "Kilns\na\nGlazes\nb\nFiring\nc", "one undo step");
+    // Down, past the end: "Kilns" takes "Glazes" (its subheading) and the body text along.
+    h.run_steps(2);
+    let firing = h.get_by_label("Firing").rect();
+    drag_heading_row(&mut h, "Kilns", egui::pos2(firing.center().x, firing.bottom() - 2.0), false);
+    assert_eq!(text(&h), "Firing\nc\nKilns\na\nGlazes\nb");
+    // Into its own content: nothing moves.
+    h.run_steps(2);
+    let glazes = h.get_by_label("Glazes").rect();
+    drag_heading_row(&mut h, "Kilns", egui::pos2(glazes.center().x, glazes.top() + 2.0), false);
+    assert_eq!(text(&h), "Firing\nc\nKilns\na\nGlazes\nb");
+}
+
+/// Heading reorder resolution refuses drops inside the dragged section's own content (ignoring
+/// table headings inside it, which the engine does not stop at), and remaps folded heading paths.
+#[test]
+fn heading_reorder_resolution_skips_table_headings_and_own_subtree() {
+    use craft::ui::contract::ReorderMove;
+    use wordcraft_doc::Path;
+
+    let item = |path: Path, level: u8, name: &str| (path, level, name.to_string());
+    // Kilns (block 0, L0), TableH1 (in a table, L0), Glazes (block 3, L1), Firing (block 5, L0).
+    let items = vec![
+        item(Path::top(0), 0, "Kilns"),
+        item(Path(vec![2, 0, 0, 0]), 0, "TableH1"),
+        item(Path::top(3), 1, "Glazes"),
+        item(Path::top(5), 0, "Firing"),
+    ];
+    let shown = [0, 1, 2, 3];
+    let resolve = |key: usize, to: usize| super::nav::resolve_heading_reorder(&items, &shown, &ReorderMove::new(key, vec![key], to, false));
+
+    assert_eq!(resolve(3, 0), Some((5, Some(0))), "Firing above Kilns");
+    assert_eq!(resolve(3, 1), None, "no drop directly above a table heading");
+    assert_eq!(resolve(3, 2), Some((5, Some(3))), "Firing above Glazes");
+    assert_eq!(resolve(3, 3), None, "Firing stays where it is");
+    assert_eq!(resolve(1, 0), None, "a heading inside a table does not move");
+    assert_eq!(resolve(0, 1), None, "Kilns does not stop at TableH1; Glazes is still inside Kilns");
+    assert_eq!(resolve(0, 2), None, "dropping right before Firing is where Kilns already ends");
+    assert_eq!(resolve(0, 3), Some((0, None)), "Kilns moves past Firing to the end");
+    assert_eq!(resolve(2, 0), Some((3, Some(0))), "a subheading moves out of its parent");
+
+    // Folded headings stay folded where their heading went.
+    let moved = |i: usize, tracked: bool| super::nav::moved_path(&Path::top(i), 4, 2, 0, tracked).0[0];
+    assert_eq!((moved(0, false), moved(2, false), moved(4, false), moved(5, false)), (2, 4, 0, 1));
+    assert_eq!((moved(0, true), moved(4, true)), (2, 6));
+    let down = |i: usize| super::nav::moved_path(&Path::top(i), 0, 4, 6, false).0[0];
+    assert_eq!((down(0), down(2), down(4), down(5)), (2, 4, 0, 1));
+}
