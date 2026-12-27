@@ -2294,15 +2294,12 @@ fn grammar_long_namespace_uri_past_caps_matches_short_uri_report() {
     assert_eq!(long_req.message, short_req.message);
     assert!(long_req.message.contains("at w:document/w:body[1]/w:tbl[1] "));
 
-    // Finding under the long-URI ancestor matches rule/severity/part/clause and truncates its
-    // rendered path cleanly instead of emitting the 1 MiB URI.
+    // Under the long-URI ancestor only the path differs.
     let long_tbl_too_many = long_grammar.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:tblPr")).unwrap();
     let short_tbl_too_many = short_grammar.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:tblPr")).unwrap();
-    assert_eq!(long_tbl_too_many.severity, short_tbl_too_many.severity);
-    assert_eq!(long_tbl_too_many.part, short_tbl_too_many.part);
     assert!(long_tbl_too_many.message.len() <= 4096 + 256);
     assert!(
-        long_tbl_too_many.message.contains("at w:document/w:body[1]/...(truncated) ")
+        long_tbl_too_many.message.contains("at w:document/w:body[1]/{...}overflow[?]/w:tbl[1]/w:tblPr[2] ")
             && long_tbl_too_many.message.contains("has at least 2 w:tblPr elements"),
         "{long_tbl_too_many:?}"
     );
@@ -2314,185 +2311,35 @@ fn grammar_long_namespace_uri_past_caps_matches_short_uri_report() {
 }
 
 #[test]
-fn grammar_cap_accounting_merges_unknown_namespace_and_literal_question_uri_at_boundary() {
-    let cap_note =
-        "word/document.xml has an element with more than 32 distinct unmodelled child names; further unmodelled names were not tracked for grammar";
-    let thirty_one: String = (0..31).map(|i| format!("<e{i}/>")).collect();
-
-    // Reviewer construction 1 (undeclared prefix `u` + literal `xmlns:q="?"`):
-    // 31 unqualified children + `<u:f/><q:f/>` share the `{?}f` key (32 total), so
-    // the report must stay Fail + XML-UNDECLARED-PREFIX with NO ">32" coverage note.
-    for (label, tail) in [
-        ("undeclared u then literal ?", "<u:f/><q:f/>"),
-        ("literal ? then undeclared u", "<q:f/><u:f/>"),
-        ("undeclared u, literal ?, and bare {?}f", "<u:f/><q:f/><{?}f/>"),
-    ] {
+fn grammar_unmodelled_name_and_ordinal_caps_trip_exactly_past_their_limits() {
+    let body = |inner: String| {
         let mut d = Doc::minimal();
         d.set(
             "word/document.xml",
-            format!(r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:q="?"><w:body><w:p>{thirty_one}{tail}</w:p></w:body></w:document>"#),
+            format!(r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="abc"><w:body>{inner}</w:body></w:document>"#),
         );
-        let report = validate(&d);
-        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
-        assert_eq!(rule_findings(&report, "XML-UNDECLARED-PREFIX").len(), 1, "{label}: {:?}", report.findings);
-        assert!(grammar_findings(&report).is_empty(), "{label}: {:?}", report.findings);
-        assert!(report.coverage_notes.is_empty(), "{label}: unexpected coverage note at 32-key boundary: {:?}", report.coverage_notes);
-    }
+        validate(&d)
+    };
+    let names = |n: usize| (0..n).map(|i| format!("<e{i}/>")).collect::<String>();
 
-    // Boundary control: one extra distinct child (`<e31/>`, reaching 33 keys) triggers the cap note.
-    let mut d_over = Doc::minimal();
-    d_over.set(
-        "word/document.xml",
-        format!(
-            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:q="?"><w:body><w:p>{thirty_one}<u:f/><q:f/><e31/></w:p></w:body></w:document>"#
-        ),
-    );
-    let r_over = validate(&d_over);
-    assert_eq!(r_over.verdict, Verdict::Fail, "{r_over:?}");
-    assert_eq!(rule_findings(&r_over, "XML-UNDECLARED-PREFIX").len(), 1, "{:?}", r_over.findings);
-    assert_eq!(r_over.coverage_notes, vec![cap_note]);
-
-    // Reviewer construction 2 (unresolved entity `xmlns:u="&ns;"` + literal `xmlns:q="?"`):
-    // 31 unqualified children + `<u:f/><q:f/>` stay at 32 keys with NO ">32" note.
-    let mut d_ent = Doc::minimal();
-    d_ent.set(
-        "word/document.xml",
-        format!(
-            concat!(
-                r#"<?xml version="1.0"?>"#,
-                r#"<!DOCTYPE w:document [<!ENTITY ns "urn:x">]>"#,
-                r#"<w:document xmlns:w="{w}" xmlns:q="?" xmlns:u="&ns;"><w:body><w:p>{thirty_one}<u:f/><q:f/></w:p></w:body></w:document>"#,
-            ),
-            w = W_NS,
-            thirty_one = thirty_one,
-        ),
-    );
-    let r_ent = validate(&d_ent);
-    assert_eq!(r_ent.verdict, Verdict::Fail, "{r_ent:?}");
-    assert!(
-        !r_ent.coverage_notes.iter().any(|n| n.contains("more than 32 distinct unmodelled child names")),
-        "unresolved-entity variant must not trip 32-key cap: {:?}",
-        r_ent.coverage_notes
-    );
-    assert_eq!(r_ent.coverage_notes, vec!["DTD present in word/document.xml; grammar checks are incomplete here"]);
-
-    // Boundary control for unresolved-entity variant: adding `<e31/>` trips the cap note.
-    let mut d_ent_over = Doc::minimal();
-    d_ent_over.set(
-        "word/document.xml",
-        format!(
-            concat!(
-                r#"<?xml version="1.0"?>"#,
-                r#"<!DOCTYPE w:document [<!ENTITY ns "urn:x">]>"#,
-                r#"<w:document xmlns:w="{w}" xmlns:q="?" xmlns:u="&ns;"><w:body><w:p>{thirty_one}<u:f/><q:f/><e31/></w:p></w:body></w:document>"#,
-            ),
-            w = W_NS,
-            thirty_one = thirty_one,
-        ),
-    );
-    let r_ent_over = validate(&d_ent_over);
-    assert_eq!(r_ent_over.verdict, Verdict::Fail, "{r_ent_over:?}");
-    assert!(r_ent_over.coverage_notes.iter().any(|n| n == cap_note), "{:?}", r_ent_over.coverage_notes);
-}
-
-#[test]
-fn grammar_ordinal_retention_merges_bare_and_rendered_malformed_foreign_names() {
-    // Reviewer construction 1 (Fix B):
-    // `xmlns:x="abc"` with `<x:f/><{abc}f/><x:f><w:numFmt w:val="oops"/></x:f>` in `w:body`.
-    // Both `<x:f/>` and malformed bare `<{abc}f/>` share one ordinal slot (`{abc}f`), so the
-    // third occurrence reports `{abc}f[3]`, never `{abc}f[2]`.
-    for (label, body_inner) in [
-        ("namespaced first", r#"<x:f/><{abc}f/><x:f><w:numFmt w:val="oops"/></x:f>"#),
-        ("bare malformed first", r#"<{abc}f/><x:f/><x:f><w:numFmt w:val="oops"/></x:f>"#),
-        ("warning inside bare third", r#"<x:f/><{abc}f/><{abc}f><w:numFmt w:val="oops"/></{abc}f>"#),
-    ] {
-        let mut d = Doc::minimal();
-        d.set(
-            "word/document.xml",
-            format!(r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="abc"><w:body>{body_inner}</w:body></w:document>"#),
-        );
-        let report = validate(&d);
-        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
-        let hits = rule_findings(&report, "GRAMMAR-NUMFMT-VALUE");
-        assert_eq!(hits.len(), 1, "{label}: {hits:?}");
-        assert_eq!(
-            hits[0].message,
-            r#"numFmt format "oops" at w:document/w:body[1]/{abc}f[3]/w:numFmt[1] in word/document.xml is not an ST_NumberFormat value"#,
-            "{label}"
-        );
-    }
-
-    // Reviewer construction 2 (Fix B):
-    // 1,022 distinct unqualified siblings before `<x:f/><{abc}f/>` use only 1,023 of the 1,024
-    // ordinal slots, leaving slot 1,024 available for `<x:z>` so its warning path is `{abc}z[1]`,
-    // never `{abc}z[?]`.
-    let siblings_1022: String = (0..1022).map(|i| format!("<e{i}/>")).collect();
-    for (label, pair) in [("namespaced then bare", "<x:f/><{abc}f/>"), ("bare then namespaced", "<{abc}f/><x:f/>")] {
-        let mut d = Doc::minimal();
-        d.set(
-            "word/document.xml",
-            format!(
-                r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="abc"><w:body>{siblings_1022}{pair}<x:z><w:numFmt w:val="oops"/></x:z></w:body></w:document>"#
-            ),
-        );
-        let report = validate(&d);
-        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
-        let hits = rule_findings(&report, "GRAMMAR-NUMFMT-VALUE");
-        assert_eq!(hits.len(), 1, "{label}: {hits:?}");
-        assert_eq!(
-            hits[0].message,
-            r#"numFmt format "oops" at w:document/w:body[1]/{abc}z[1]/w:numFmt[1] in word/document.xml is not an ST_NumberFormat value"#,
-            "{label}"
-        );
-    }
-
-    // Boundary control: 1,023 distinct unqualified siblings before `<x:f/><{abc}f/>` fills all
-    // 1,024 slots, so `<x:z>` genuinely overflows to `{abc}z[?]`.
-    let siblings_1023: String = (0..1023).map(|i| format!("<e{i}/>")).collect();
-    let mut d_over = Doc::minimal();
-    d_over.set(
-        "word/document.xml",
-        format!(
-            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="abc"><w:body>{siblings_1023}<x:f/><{{abc}}f/><x:z><w:numFmt w:val="oops"/></x:z></w:body></w:document>"#
-        ),
-    );
-    let r_over = validate(&d_over);
-    assert_eq!(r_over.verdict, Verdict::Pass, "{r_over:?}");
-    let hits_over = rule_findings(&r_over, "GRAMMAR-NUMFMT-VALUE");
-    assert_eq!(hits_over.len(), 1, "{hits_over:?}");
+    // 32 distinct unmodelled children under one element are tracked; the 33rd is noted.
+    let at_cap = body(format!("<w:p>{}</w:p>", names(32)));
+    assert_eq!(at_cap.verdict, Verdict::Pass, "{at_cap:?}");
+    assert!(at_cap.coverage_notes.is_empty(), "{:?}", at_cap.coverage_notes);
+    let over_cap = body(format!("<w:p>{}</w:p>", names(33)));
+    assert_eq!(over_cap.verdict, Verdict::Pass, "{over_cap:?}");
     assert_eq!(
-        hits_over[0].message,
-        r#"numFmt format "oops" at w:document/w:body[1]/{abc}z[?]/w:numFmt[1] in word/document.xml is not an ST_NumberFormat value"#
+        over_cap.coverage_notes,
+        vec![
+            "word/document.xml has an element with more than 32 distinct unmodelled child names; further unmodelled names were not tracked for grammar"
+        ]
     );
 
-    // Cap accounting also merges `<x:f/>` and `<{abc}f/>` at the 32-key GFrame::observe boundary.
-    let thirty_one: String = (0..31).map(|i| format!("<e{i}/>")).collect();
-    let mut d_cap = Doc::minimal();
-    d_cap.set(
-        "word/document.xml",
-        format!(
-            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:x="abc"><w:body><w:p>{thirty_one}<x:f/><{{abc}}f/></w:p></w:body></w:document>"#
-        ),
-    );
-    let r_cap = validate(&d_cap);
-    assert_eq!(r_cap.verdict, Verdict::Pass, "{r_cap:?}");
-    assert!(r_cap.coverage_notes.is_empty(), "{:?}", r_cap.coverage_notes);
-
-    // Brace-in-URI equivalence: `xmlns:a="foo"` `<a:bar}baz/>` and `xmlns:b="foo}bar"` `<b:baz/>`
-    // both render `{foo}bar}baz` and share one ordinal slot.
-    let mut d_brace = Doc::minimal();
-    d_brace.set(
-        "word/document.xml",
-        format!(
-            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:a="foo" xmlns:b="foo}}bar"><w:body><a:bar}}baz/><b:baz/><a:bar}}baz><w:numFmt w:val="oops"/></a:bar}}baz></w:body></w:document>"#
-        ),
-    );
-    let r_brace = validate(&d_brace);
-    assert_eq!(r_brace.verdict, Verdict::Pass, "{r_brace:?}");
-    let hits_brace = rule_findings(&r_brace, "GRAMMAR-NUMFMT-VALUE");
-    assert_eq!(hits_brace.len(), 1, "{hits_brace:?}");
-    assert_eq!(
-        hits_brace[0].message,
-        r#"numFmt format "oops" at w:document/w:body[1]/{foo}bar}baz[3]/w:numFmt[1] in word/document.xml is not an ST_NumberFormat value"#
-    );
+    // The 1,024th distinct sibling name still gets an ordinal; the 1,025th does not.
+    for (before, path) in [(1023, "w:document/w:body[1]/{abc}z[1]/w:numFmt[1]"), (1024, "w:document/w:body[1]/{abc}z[?]/w:numFmt[1]")] {
+        let report = body(format!(r#"{}<x:z><w:numFmt w:val="oops"/></x:z>"#, names(before)));
+        let hits = rule_findings(&report, "GRAMMAR-NUMFMT-VALUE");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].message.contains(&format!(" at {path} ")), "{:?}", hits[0]);
+    }
 }

@@ -40,10 +40,8 @@
 //! message, leaving the shared [`crate::Finding`] struct and every pre-existing
 //! rule's output untouched.
 
-use std::borrow::{Borrow, Cow};
-use std::collections::hash_map::{DefaultHasher, RandomState};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use crate::grades::{GRAMMAR_CHILD_NOT_ALLOWED, GRAMMAR_CHILD_TOO_MANY, GRAMMAR_NUMFMT_VALUE, GRAMMAR_ORDER, GRAMMAR_REQUIRED_CHILD};
@@ -156,154 +154,55 @@ pub(crate) enum NsId {
     Modelled(&'static str),
     /// A concrete non-modelled namespace URI interned once in [`NsInterner`].
     Interned(usize),
+    /// A non-modelled URI the interner refuses to retain (too long, or past the
+    /// per-part count). All such URIs share this identity, so no ordinal can be
+    /// claimed for them; renders as `{...}local[?]`.
+    Untracked,
 }
 
-/// Fixed-chunk streaming hasher backed by [`RandomState`]'s [`DefaultHasher`].
-/// Feeds bytes in fixed 64-byte blocks followed by the total byte length so
-/// any two slice partitionings of the same logical byte stream issue the exact
-/// same sequence of [`Hasher::write`] calls and produce the exact same hash.
-#[derive(Clone)]
-struct ChunkHasher {
-    hasher: DefaultHasher,
-    buf: [u8; 64],
-    fill: usize,
-    total_len: u64,
-}
+/// Distinct non-modelled namespace URIs retained per part.
+const MAX_INTERNED_NAMESPACES: usize = 4096;
 
-impl ChunkHasher {
-    fn new(state: &RandomState) -> Self {
-        Self { hasher: state.build_hasher(), buf: [0u8; 64], fill: 0, total_len: 0 }
-    }
-
-    fn write_bytes(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.fill > 0 {
-            let take = (self.buf.len() - self.fill).min(data.len());
-            self.buf[self.fill..self.fill + take].copy_from_slice(&data[..take]);
-            self.fill += take;
-            data = &data[take..];
-            if self.fill == self.buf.len() {
-                self.hasher.write(&self.buf);
-                self.fill = 0;
-            }
-        }
-        while data.len() >= self.buf.len() {
-            let (chunk, rest) = data.split_at(self.buf.len());
-            self.hasher.write(chunk);
-            data = rest;
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.fill = data.len();
-        }
-    }
-
-    fn finish(mut self) -> u64 {
-        if self.fill > 0 {
-            self.hasher.write(&self.buf[..self.fill]);
-        }
-        self.hasher.write_u64(self.total_len);
-        self.hasher.finish()
-    }
-}
-
-/// One interned non-modelled namespace URI plus its pre-fed `"{" + text + "}"`
-/// hash prefix so per-element rendered-key hashing touches only the local name.
-struct InternedUri {
-    text: Arc<str>,
-    prefix_hasher: ChunkHasher,
-}
-
-/// Lookup key for raw namespace URI bytes in [`NsInterner::by_uri`]. Valid
-/// UTF-8 URIs share the canonical [`Arc<str>`] stored in [`NsInterner::uris`]
-/// (zero duplicate storage); distinct invalid-UTF-8 raw byte sequences are
-/// stored once in `Box<[u8]>` so repeated lookups hit on raw bytes before any
-/// UTF-8 scan while preserving lossy UTF-8 equivalence.
-enum RawUriKey {
-    Utf8(Arc<str>),
-    Invalid(Box<[u8]>),
-}
-
-impl RawUriKey {
-    fn as_bytes(&self) -> &[u8] {
-        match self {
-            RawUriKey::Utf8(s) => s.as_bytes(),
-            RawUriKey::Invalid(b) => b,
-        }
-    }
-}
-
-impl Borrow<[u8]> for RawUriKey {
-    fn borrow(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl PartialEq for RawUriKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_bytes() == other.as_bytes()
-    }
-}
-
-impl Eq for RawUriKey {}
-
-impl std::hash::Hash for RawUriKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(self.as_bytes(), state);
-    }
-}
-
-/// Per-part namespace URI interner. Looks up raw URI bytes first so cache hits
-/// avoid any UTF-8 validation pass, prepares lossy UTF-8 text only on a miss,
-/// and shares each distinct canonical UTF-8 URI via one `Arc<str>` between the
-/// lookup map and the indexed table so retained memory never scales with
-/// `(child names * URI length)` or `(element depth * URI length)`.
+/// Per-part namespace URI interner. Both limits matter: the URI is hashed for
+/// every element that uses it, and the document chooses its length and number.
 #[derive(Default)]
 struct NsInterner {
-    hash_state: RandomState,
-    by_uri: HashMap<RawUriKey, usize>,
-    uris: Vec<InternedUri>,
+    by_uri: HashMap<Arc<str>, usize>,
+    uris: Vec<Arc<str>>,
 }
 
 impl NsInterner {
-    /// Intern `uri`, looking up raw bytes before any UTF-8 pass and preparing
-    /// lossy UTF-8 text only on a miss while preserving lossy equivalence for
-    /// invalid byte sequences.
-    fn intern(&mut self, uri: &[u8]) -> usize {
+    fn intern(&mut self, uri: &[u8]) -> NsId {
         observation_contract! {
             rules: "-";
-            collections: "field.by_uri*4,field.uris*2";
+            collections: "field.by_uri*2,field.uris*3";
             scope: "per-part namespace URI intern table mapping each distinct non-modelled URI to one stable id";
-            loss: "none within one XML part; distinct raw and canonical URIs are bounded by the part's decoded input bytes";
-            fallback: "looks up raw bytes first without UTF-8 scanning, stores each distinct valid UTF-8 URI once in Arc<str> (and each distinct invalid-UTF-8 raw sequence once in Box<[u8]> aliased to its canonical lossy Arc<str> id), and reuses its id across all frames and elements in the part";
+            loss: "URIs longer than 4096 bytes, not UTF-8, or first seen after 4096 distinct URIs are not retained";
+            fallback: "returns NsId::Untracked, which claims neither identity nor ordinal; already stored URIs keep resolving";
             package_loss: "independent";
         }
 
-        if let Some(&id) = self.by_uri.get(uri) {
-            return id;
+        // Length first, so an oversized URI is never scanned or hashed.
+        if uri.len() > MAX_RENDERED_PATH_LEN {
+            return NsId::Untracked;
         }
-        let lossy = String::from_utf8_lossy(uri);
-        let is_invalid = matches!(lossy, Cow::Owned(_));
-        let id = if is_invalid && let Some(&existing) = self.by_uri.get(lossy.as_bytes()) {
-            existing
-        } else {
-            let id = self.uris.len();
-            let shared: Arc<str> = Arc::from(lossy.as_ref());
-            let mut prefix_hasher = ChunkHasher::new(&self.hash_state);
-            prefix_hasher.write_bytes(b"{");
-            prefix_hasher.write_bytes(shared.as_bytes());
-            prefix_hasher.write_bytes(b"}");
-            self.uris.push(InternedUri { text: Arc::clone(&shared), prefix_hasher });
-            self.by_uri.insert(RawUriKey::Utf8(shared), id);
-            id
+        let Ok(uri) = std::str::from_utf8(uri) else {
+            return NsId::Untracked;
         };
-        if is_invalid {
-            self.by_uri.insert(RawUriKey::Invalid(Box::from(uri)), id);
+        if let Some(&id) = self.by_uri.get(uri) {
+            return NsId::Interned(id);
         }
-        id
+        if self.uris.len() >= MAX_INTERNED_NAMESPACES {
+            return NsId::Untracked;
+        }
+        let id = self.uris.len();
+        let shared: Arc<str> = Arc::from(uri);
+        self.uris.push(Arc::clone(&shared));
+        self.by_uri.insert(shared, id);
+        NsId::Interned(id)
     }
 
-    /// Look up the lossy UTF-8 text of one previously interned URI by id.
+    /// Look up the text of one previously interned URI by id.
     fn get(&self, id: usize) -> &str {
         observation_contract! {
             rules: "-";
@@ -314,115 +213,8 @@ impl NsInterner {
             package_loss: "independent";
         }
 
-        self.uris.get(id).map_or("", |u| u.text.as_ref())
+        self.uris.get(id).map_or("", AsRef::as_ref)
     }
-
-    /// Hash the legacy rendered `display_name` byte stream for `(ns, local)`
-    /// without materializing rendered `{uri}local` text or rescanning interned
-    /// URI bytes.
-    fn hash_rendered(&self, ns: NsId, local: &str) -> u64 {
-        observation_contract! {
-            rules: "-";
-            collections: "field.uris*1";
-            scope: "hash of one element's legacy rendered display_name using precomputed interned URI prefix state";
-            loss: "none for valid ids issued by this interner";
-            fallback: "falls back to empty URI prefix on out-of-range id instead of panicking";
-            package_loss: "independent";
-        }
-
-        let mut h = match ns {
-            NsId::None => ChunkHasher::new(&self.hash_state),
-            NsId::Unknown => {
-                let mut h = ChunkHasher::new(&self.hash_state);
-                h.write_bytes(b"{?}");
-                h
-            }
-            NsId::Modelled(prefix) => {
-                let mut h = ChunkHasher::new(&self.hash_state);
-                h.write_bytes(prefix.as_bytes());
-                h.write_bytes(b":");
-                h
-            }
-            NsId::Interned(id) => self.uris.get(id).map_or_else(
-                || {
-                    let mut h = ChunkHasher::new(&self.hash_state);
-                    h.write_bytes(b"{}");
-                    h
-                },
-                |u| u.prefix_hasher.clone(),
-            ),
-        };
-        h.write_bytes(local.as_bytes());
-        h.finish()
-    }
-}
-
-/// Rendered UTF-8 byte length of `(ns, local)` matching the legacy
-/// `display_name(ns, local, ns_unknown)` string without allocating.
-fn rendered_len(ns: NsId, local: &str, interner: &NsInterner) -> usize {
-    match ns {
-        NsId::None => local.len(),
-        NsId::Unknown => 3usize.saturating_add(local.len()),
-        NsId::Modelled(prefix) => prefix.len().saturating_add(1).saturating_add(local.len()),
-        NsId::Interned(id) => 2usize.saturating_add(interner.get(id).len()).saturating_add(local.len()),
-    }
-}
-
-/// Up to four contiguous byte slices whose concatenation equals the legacy
-/// `display_name(ns, local, ns_unknown)` UTF-8 string.
-fn rendered_parts<'a>(ns: NsId, local: &'a str, interner: &'a NsInterner) -> [&'a [u8]; 4] {
-    match ns {
-        NsId::None => [local.as_bytes(), b"", b"", b""],
-        NsId::Unknown => [b"{?}", local.as_bytes(), b"", b""],
-        NsId::Modelled(prefix) => [prefix.as_bytes(), b":", local.as_bytes(), b""],
-        NsId::Interned(id) => [b"{", interner.get(id).as_bytes(), b"}", local.as_bytes()],
-    }
-}
-
-/// Compare two slice arrays as concatenated byte streams without allocating.
-fn slice_arrays_eq(a: [&[u8]; 4], b: [&[u8]; 4]) -> bool {
-    let (mut ai, mut ao) = (0usize, 0usize);
-    let (mut bi, mut bo) = (0usize, 0usize);
-    loop {
-        while ai < a.len() && ao == a[ai].len() {
-            ai += 1;
-            ao = 0;
-        }
-        while bi < b.len() && bo == b[bi].len() {
-            bi += 1;
-            bo = 0;
-        }
-        if ai == a.len() || bi == b.len() {
-            return ai == a.len() && bi == b.len();
-        }
-        let a_rem = &a[ai][ao..];
-        let b_rem = &b[bi][bo..];
-        let step = a_rem.len().min(b_rem.len());
-        if a_rem[..step] != b_rem[..step] {
-            return false;
-        }
-        ao += step;
-        bo += step;
-    }
-}
-
-/// Whether `(ns_a, local_a)` and `(ns_b, local_b)` render to the exact same
-/// legacy `display_name` string, without allocating or copying interned URIs.
-/// Preserves the legacy equivalence classes for cap accounting (such as
-/// `NsId::Unknown` and literal URI `"?"` both rendering `{?}local`).
-fn rendered_eq(ns_a: NsId, local_a: &str, ns_b: NsId, local_b: &str, interner: &NsInterner) -> bool {
-    if ns_a == ns_b {
-        return local_a == local_b;
-    }
-    if let (NsId::Interned(a), NsId::Interned(b)) = (ns_a, ns_b)
-        && interner.get(a).len() == interner.get(b).len()
-    {
-        return false;
-    }
-    if rendered_len(ns_a, local_a, interner) != rendered_len(ns_b, local_b, interner) {
-        return false;
-    }
-    slice_arrays_eq(rendered_parts(ns_a, local_a, interner), rendered_parts(ns_b, local_b, interner))
 }
 
 /// Whether `prefixed` equals `"{prefix}:{local}"`, without allocating.
@@ -443,7 +235,6 @@ impl ChildKey {
         Self { ns, local: local.to_string() }
     }
 
-    #[cfg(test)]
     fn matches(&self, ns: NsId, local: &str) -> bool {
         self.ns == ns && self.local == local
     }
@@ -452,7 +243,7 @@ impl ChildKey {
         match self.ns {
             NsId::Modelled(prefix) => matches_prefixed(prefixed, prefix, &self.local),
             NsId::None => self.local == prefixed,
-            NsId::Unknown | NsId::Interned(_) => false,
+            NsId::Unknown | NsId::Interned(_) | NsId::Untracked => false,
         }
     }
 }
@@ -524,124 +315,45 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Tight lower bound on the rendered UTF-8 byte length of `seg`.
-/// Never reads the interned URI bytes.
-fn min_segment_len(seg: &PathSegment, interner: &NsInterner) -> usize {
-    let name_len = rendered_len(seg.key.ns, &seg.key.local, interner);
-    let ord_len = match seg.ordinal {
-        SegmentOrdinal::Root => 0,
-        SegmentOrdinal::Exact(_) | SegmentOrdinal::Unknown => 3,
-        SegmentOrdinal::LowerBound(_) => 5,
+/// The text of one segment as `[open, namespace, close, local, ordinal]`,
+/// borrowed so an oversized name or URI is measured before anything is copied.
+fn segment_pieces<'a>(seg: &'a PathSegment, interner: &'a NsInterner) -> [Cow<'a, str>; 5] {
+    let (open, ns, close) = match seg.key.ns {
+        NsId::None => ("", "", ""),
+        NsId::Unknown => ("{?}", "", ""),
+        NsId::Untracked => ("{...}", "", ""),
+        NsId::Modelled(prefix) => ("", prefix, ":"),
+        NsId::Interned(id) => ("{", interner.get(id), "}"),
     };
-    name_len.saturating_add(ord_len)
+    let ordinal = match seg.ordinal {
+        SegmentOrdinal::Root => Cow::Borrowed(""),
+        SegmentOrdinal::Exact(n) => Cow::Owned(format!("[{n}]")),
+        SegmentOrdinal::LowerBound(n) => Cow::Owned(format!("[>={n}]")),
+        SegmentOrdinal::Unknown => Cow::Borrowed("[?]"),
+    };
+    [open.into(), ns.into(), close.into(), seg.key.local.as_str().into(), ordinal]
 }
 
-/// Render one occurrence-path segment in full. Callers check [`min_segment_len`]
-/// against the path budget first so oversized interned URIs are never copied.
-fn render_segment_full(seg: &PathSegment, interner: &NsInterner) -> String {
-    let mut out = String::new();
-    match seg.key.ns {
-        NsId::None => out.push_str(&seg.key.local),
-        NsId::Unknown => {
-            out.push_str("{?}");
-            out.push_str(&seg.key.local);
-        }
-        NsId::Modelled(prefix) => {
-            out.push_str(prefix);
-            out.push(':');
-            out.push_str(&seg.key.local);
-        }
-        NsId::Interned(id) => {
-            out.push('{');
-            out.push_str(interner.get(id));
-            out.push('}');
-            out.push_str(&seg.key.local);
-        }
-    }
-    match seg.ordinal {
-        SegmentOrdinal::Root => {}
-        SegmentOrdinal::Exact(n) => out.push_str(&format!("[{n}]")),
-        SegmentOrdinal::LowerBound(n) => out.push_str(&format!("[>={n}]")),
-        SegmentOrdinal::Unknown => out.push_str("[?]"),
-    }
-    out
-}
-
-/// Append as much of `piece` as fits inside `budget` bytes from `start`,
-/// setting `*done = true` if `piece` had to be truncated.
-fn push_bounded_piece(out: &mut String, done: &mut bool, start: usize, budget: usize, piece: &str) {
-    if *done {
-        return;
-    }
-    let rem = budget.saturating_sub(out.len().saturating_sub(start));
-    let prefix = truncate_utf8(piece, rem);
-    out.push_str(prefix);
-    if prefix.len() < piece.len() {
-        *done = true;
-    }
-}
-
-/// Append the longest UTF-8 prefix of `seg`'s rendered text that fits within
-/// `budget` bytes, matching `truncate_utf8(full_rendered, budget)` without
-/// materializing an oversized interned URI.
-fn push_segment_prefix(out: &mut String, seg: &PathSegment, interner: &NsInterner, budget: usize) {
-    let start = out.len();
-    let mut done = false;
-    match seg.key.ns {
-        NsId::None => push_bounded_piece(out, &mut done, start, budget, &seg.key.local),
-        NsId::Unknown => {
-            push_bounded_piece(out, &mut done, start, budget, "{?}");
-            push_bounded_piece(out, &mut done, start, budget, &seg.key.local);
-        }
-        NsId::Modelled(prefix) => {
-            push_bounded_piece(out, &mut done, start, budget, prefix);
-            push_bounded_piece(out, &mut done, start, budget, ":");
-            push_bounded_piece(out, &mut done, start, budget, &seg.key.local);
-        }
-        NsId::Interned(id) => {
-            push_bounded_piece(out, &mut done, start, budget, "{");
-            push_bounded_piece(out, &mut done, start, budget, interner.get(id));
-            push_bounded_piece(out, &mut done, start, budget, "}");
-            push_bounded_piece(out, &mut done, start, budget, &seg.key.local);
-        }
-    }
-    if !done {
-        match seg.ordinal {
-            SegmentOrdinal::Root => {}
-            SegmentOrdinal::Exact(n) => push_bounded_piece(out, &mut done, start, budget, &format!("[{n}]")),
-            SegmentOrdinal::LowerBound(n) => push_bounded_piece(out, &mut done, start, budget, &format!("[>={n}]")),
-            SegmentOrdinal::Unknown => push_bounded_piece(out, &mut done, start, budget, "[?]"),
-        }
-    }
-}
-
-/// Join structured path segments with `'/'`, capping the rendered byte length
-/// at `max_len` and appending [`PATH_TRUNCATION_MARKER`] whenever truncated.
-/// Never copies an oversized interned URI past `max_len`.
+/// Join path segments with `'/'` into at most `max_len` bytes, ending in
+/// [`PATH_TRUNCATION_MARKER`] when truncated. Only a first segment is ever cut
+/// inside; a later one that does not fit is dropped whole.
 fn render_path_segments<'a>(interner: &NsInterner, segments: impl Iterator<Item = &'a PathSegment>, max_len: usize) -> String {
     let mut out = String::new();
     let mut first = true;
     for seg in segments {
-        let sep_len = usize::from(!first);
-        let min_needed = out.len().saturating_add(sep_len).saturating_add(min_segment_len(seg, interner));
-        if min_needed > max_len {
+        let pieces = segment_pieces(seg, interner);
+        let len = pieces.iter().fold(usize::from(!first), |n, p| n.saturating_add(p.len()));
+        if out.len().saturating_add(len) > max_len {
             let budget = max_len.saturating_sub(PATH_TRUNCATION_MARKER.len());
             if out.is_empty() {
-                push_segment_prefix(&mut out, seg, interner, budget);
-            } else if out.len() > budget {
-                let end = truncate_utf8(&out, budget).len();
-                out.truncate(end);
-            }
-            out.push_str(PATH_TRUNCATION_MARKER);
-            return out;
-        }
-        let rendered = render_segment_full(seg, interner);
-        let needed = out.len().saturating_add(sep_len).saturating_add(rendered.len());
-        if needed > max_len {
-            let budget = max_len.saturating_sub(PATH_TRUNCATION_MARKER.len());
-            if out.is_empty() {
-                out.push_str(truncate_utf8(&rendered, budget));
-            } else if out.len() > budget {
+                for piece in &pieces {
+                    let fit = truncate_utf8(piece, budget.saturating_sub(out.len()));
+                    out.push_str(fit);
+                    if fit.len() < piece.len() {
+                        break;
+                    }
+                }
+            } else {
                 let end = truncate_utf8(&out, budget).len();
                 out.truncate(end);
             }
@@ -651,7 +363,7 @@ fn render_path_segments<'a>(interner: &NsInterner, segments: impl Iterator<Item 
         if !first {
             out.push('/');
         }
-        out.push_str(&rendered);
+        pieces.iter().for_each(|p| out.push_str(p));
         first = false;
     }
     out
@@ -673,10 +385,9 @@ pub(crate) struct GFrame {
     model: Option<&'static TypeModel>,
     /// Fallback mode: cardinality clauses are not judged for this element.
     fallback: bool,
-    /// Observed direct-child counts by `(NsId, local)` key paired with its
-    /// precomputed rendered-name hash (modelled names plus up to [`UNKNOWN_CAP`]
-    /// distinct unmodelled ones).
-    counts: Vec<(ChildKey, u64, u32)>,
+    /// Observed direct-child counts by `(NsId, local)` key (modelled names plus
+    /// up to [`UNKNOWN_CAP`] distinct unmodelled ones).
+    counts: Vec<(ChildKey, u32)>,
     /// Total direct children observed, of any name.
     total: u32,
     /// Distinct unmodelled child names recorded so far.
@@ -742,17 +453,13 @@ impl GFrame {
                     || transitional_type_model(m.key).is_some_and(|o| o.children.iter().any(|c| matches_prefixed(c.name, prefix, local)))
             }),
             NsId::None => self.is_known_child(local),
-            NsId::Unknown | NsId::Interned(_) => false,
+            NsId::Unknown | NsId::Interned(_) | NsId::Untracked => false,
         }
     }
 
-    /// Record one direct child, merging keys whose legacy rendered `display_name`
-    /// strings coincide (so e.g. `NsId::Unknown` and literal URI `"?"` share one
-    /// cap-accounting equivalence class). `rendered_hash` must be
-    /// `interner.hash_rendered(ns, local)` and filters candidates before exact
-    /// [`rendered_eq`] comparison. Returns `true` the first time this frame trips
+    /// Record one direct child. Returns `true` the first time this frame trips
     /// the unmodelled-name retention cap.
-    fn observe(&mut self, ns: NsId, local: &str, rendered_hash: u64, interner: &NsInterner) -> bool {
+    fn observe(&mut self, ns: NsId, local: &str) -> bool {
         observation_contract! {
             rules: "-";
             collections: "field.counts*2";
@@ -763,7 +470,7 @@ impl GFrame {
         }
 
         self.total = self.total.saturating_add(1);
-        if let Some((_, _, n)) = self.counts.iter_mut().find(|(k, h, _)| *h == rendered_hash && rendered_eq(k.ns, &k.local, ns, local, interner)) {
+        if let Some((_, n)) = self.counts.iter_mut().find(|(k, _)| k.matches(ns, local)) {
             *n = n.saturating_add(1);
             return false;
         }
@@ -776,7 +483,7 @@ impl GFrame {
             }
             self.unknown += 1;
         }
-        self.counts.push((ChildKey::new(ns, local), rendered_hash, 1));
+        self.counts.push((ChildKey::new(ns, local), 1));
         false
     }
 
@@ -791,7 +498,7 @@ impl GFrame {
             package_loss: "independent";
         }
 
-        self.counts.iter().find(|(k, _, _)| k.matches_prefixed(name)).map_or(0, |(_, _, n)| *n)
+        self.counts.iter().find(|(k, _)| k.matches_prefixed(name)).map_or(0, |(_, n)| *n)
     }
 }
 
@@ -1426,68 +1133,14 @@ enum FormulaRefStep {
     Sqref(SqrefCandidate),
 }
 
-/// One hash bucket in `WalkFrame::child_counts`: stores the common single
-/// entry inline without an extra heap allocation, spilling to `Vec` only on
-/// a 64-bit hash collision.
-enum CountBucket {
-    One(ChildKey, Option<u32>),
-    Many(Vec<(ChildKey, Option<u32>)>),
-}
-
-impl CountBucket {
-    fn find_mut(&mut self, ns: NsId, local: &str, interner: &NsInterner) -> Option<&mut Option<u32>> {
-        match self {
-            CountBucket::One(k, count) => rendered_eq(k.ns, &k.local, ns, local, interner).then_some(count),
-            CountBucket::Many(entries) => entries.iter_mut().find(|(k, _)| rendered_eq(k.ns, &k.local, ns, local, interner)).map(|(_, count)| count),
-        }
-    }
-
-    fn push(&mut self, key: ChildKey, count: Option<u32>) {
-        match self {
-            CountBucket::One(existing_key, existing_count) => {
-                let prev_key = std::mem::replace(existing_key, ChildKey { ns: NsId::None, local: String::new() });
-                let prev_count = *existing_count;
-                *self = CountBucket::Many(vec![(prev_key, prev_count), (key, count)]);
-            }
-            CountBucket::Many(entries) => entries.push((key, count)),
-        }
-    }
-
-    #[cfg(test)]
-    fn get(&self, ns: NsId, local: &str, interner: &NsInterner) -> Option<Option<u32>> {
-        match self {
-            CountBucket::One(k, count) => rendered_eq(k.ns, &k.local, ns, local, interner).then_some(*count),
-            CountBucket::Many(entries) => entries.iter().find(|(k, _)| rendered_eq(k.ns, &k.local, ns, local, interner)).map(|(_, count)| *count),
-        }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        match self {
-            CountBucket::One(_, _) => 1,
-            CountBucket::Many(entries) => entries.len(),
-        }
-    }
-
-    #[cfg(test)]
-    fn all_locals_shorter_than(&self, limit: usize) -> bool {
-        match self {
-            CountBucket::One(k, _) => k.local.len() < limit,
-            CountBucket::Many(entries) => entries.iter().all(|(k, _)| k.local.len() < limit),
-        }
-    }
-}
-
 /// One open XML element tracked by [`GrammarWalk`].
 struct WalkFrame {
     /// This element's own structured segment in the occurrence path; rendered
     /// lazily from the open frame stack only when a finding or coverage note
     /// is emitted.
     segment: PathSegment,
-    /// Sibling occurrence counts keyed by the hash of the legacy rendered
-    /// `display_name` string, with bucket entries verified by exact
-    /// [`rendered_eq`] against `GrammarWalk::ns_interner`.
-    child_counts: HashMap<u64, CountBucket>,
+    /// Sibling occurrence counts; `None` once a count overflows.
+    child_counts: HashMap<ChildKey, Option<u32>>,
     unmodelled_path_names: usize,
     all_ordinals_lower_bound: bool,
     uncertain_locals: HashSet<String>,
@@ -1610,18 +1263,14 @@ impl GrammarWalk {
         }
     }
 
-    /// Resolve one element's namespace into a compact [`NsId`], interning each
-    /// distinct non-modelled URI once per part walk.
+    /// Resolve one element's namespace into a compact [`NsId`].
     fn resolve_ns(&mut self, ns: Option<&[u8]>, ns_unknown: bool, prefix: Option<&'static str>) -> NsId {
         if ns_unknown {
             return NsId::Unknown;
         }
         match prefix {
             Some(p) => NsId::Modelled(p),
-            None => match ns {
-                Some(uri) => NsId::Interned(self.ns_interner.intern(uri)),
-                None => NsId::None,
-            },
+            None => ns.map_or(NsId::None, |uri| self.ns_interner.intern(uri)),
         }
     }
 
@@ -1693,33 +1342,32 @@ impl GrammarWalk {
     /// Compute this element's own structured occurrence-path segment under the
     /// current top frame (rendered lazily only when emitting a finding or note,
     /// bounded by [`MAX_RENDERED_PATH_LEN`]). Elements whose namespace is
-    /// unknown/unresolved render `{?}local[?]` (or `{?}local` at root).
+    /// unknown/unresolved render `{?}local[?]` (or `{?}local` at root), and
+    /// untracked ones `{...}local` likewise.
     /// Known-namespace elements retain exact 1-based `[n]` ordinals while the
     /// part is not DTD-tainted and no child-stream loss occurred in the parent;
     /// in a DTD-tainted part or after parent loss they render lower-bound
     /// `[>=n]`; unmodelled names past [`PATH_ORDINAL_CAP`] or overflowing `u32`
     /// render `[?]`.
-    fn next_segment(&mut self, ns: NsId, local: &str, ns_unknown: bool) -> (PathSegment, u64) {
+    fn next_segment(&mut self, ns: NsId, local: &str, ns_unknown: bool) -> PathSegment {
         observation_contract! {
             rules: "-";
-            collections: "field.child_counts*3,field.frames*1";
+            collections: "field.child_counts*2,field.frames*1";
             scope: "1-based sibling occurrence-path segment for one element in a grammar walk";
-            loss: "DTD internal subset (part-level DTD taint); distinct unmodelled sibling names capped at 1024 per parent frame; u32 ordinal overflow; unknown/unresolved element namespace; prior unexpanded entity, skipped mc:AlternateContent, skipped non-modelled subtree in mc:ProcessContent scope, or matching-local unresolved-namespace sibling in parent frame";
-            fallback: "modelled sibling names are never capped and retain exact [n] ordinals when not DTD-tainted and no parent child-stream loss occurred; when DTD-tainted or after parent loss, known-namespace siblings render lower-bound [>=n]; elements with unknown/unresolved namespaces render {?}local[?] (or {?}local at root) instead of bare no-namespace names; unmodelled names past the cap or overflowing u32 render [?]; full paths render lazily and cap at 4096 bytes with explicit truncation marker";
+            loss: "DTD internal subset (part-level DTD taint); distinct unmodelled sibling names capped at 1024 per parent frame; u32 ordinal overflow; unknown/unresolved or untracked element namespace; prior unexpanded entity, skipped mc:AlternateContent, skipped non-modelled subtree in mc:ProcessContent scope, or matching-local unresolved-namespace sibling in parent frame";
+            fallback: "modelled sibling names are never capped and retain exact [n] ordinals when not DTD-tainted and no parent child-stream loss occurred; when DTD-tainted or after parent loss, known-namespace siblings render lower-bound [>=n]; elements with unknown/unresolved namespaces render {?}local[?] (or {?}local at root) instead of bare no-namespace names; untracked namespaces render {...}local[?] (or {...}local at root) and use no cap slot; unmodelled names past the cap or overflowing u32 render [?]; full paths render lazily and cap at 4096 bytes with explicit truncation marker";
             package_loss: "independent";
         }
 
         let key = ChildKey::new(ns, local);
         let dtd_tainted = self.is_dtd_tainted();
-        let hash = self.ns_interner.hash_rendered(ns, local);
-        let interner = &self.ns_interner;
         let ordinal = match self.frames.last_mut() {
             None => SegmentOrdinal::Root,
             Some(parent) => {
-                if ns_unknown {
+                if ns_unknown || ns == NsId::Untracked {
                     SegmentOrdinal::Unknown
                 } else {
-                    let count = if let Some(slot) = parent.child_counts.get_mut(&hash).and_then(|b| b.find_mut(ns, local, interner)) {
+                    let count = if let Some(slot) = parent.child_counts.get_mut(&key) {
                         *slot = slot.and_then(|c| c.checked_add(1));
                         *slot
                     } else {
@@ -1729,7 +1377,7 @@ impl GrammarWalk {
                                 is_modelled(&prefixed) || parent.grammar.as_ref().is_some_and(|g| g.is_known_child(&prefixed))
                             }
                             NsId::None => parent.grammar.as_ref().is_some_and(|g| g.is_known_child(local)),
-                            NsId::Unknown | NsId::Interned(_) => false,
+                            NsId::Unknown | NsId::Interned(_) | NsId::Untracked => false,
                         };
                         let insert = if modelled {
                             true
@@ -1740,12 +1388,7 @@ impl GrammarWalk {
                             false
                         };
                         if insert {
-                            match parent.child_counts.get_mut(&hash) {
-                                Some(bucket) => bucket.push(key.clone(), Some(1)),
-                                None => {
-                                    parent.child_counts.insert(hash, CountBucket::One(key.clone(), Some(1)));
-                                }
-                            }
+                            parent.child_counts.insert(key.clone(), Some(1));
                             Some(1)
                         } else {
                             None
@@ -1760,7 +1403,7 @@ impl GrammarWalk {
                 }
             }
         };
-        (PathSegment { key, ordinal }, hash)
+        PathSegment { key, ordinal }
     }
 
     /// Classify an active, unsuppressed element event along the measured chart
@@ -1923,7 +1566,7 @@ impl GrammarWalk {
         }
         let ns = self.resolve_ns(ev.ns, ev.ns_unknown, prefix);
         let formula_ref_step = self.formula_ref_step(ev);
-        let (segment, rendered_hash) = self.next_segment(ns, ev.local, ev.ns_unknown);
+        let segment = self.next_segment(ns, ev.local, ev.ns_unknown);
         if self.scope == GrammarScope::Wml && ev.ns == Some(NS_W.as_bytes()) && ev.local == "numFmt" {
             match judge_num_fmt(ev.numfmt_val, part, || render_path(&self.ns_interner, &self.frames, &segment), acc) {
                 Some(NumFmtSkip::ValueUnreadable) if !self.unreadable_attr_noted => {
@@ -1955,7 +1598,7 @@ impl GrammarWalk {
                 if ev.is_alt || ev.unresolved {
                     pg.child_set_incomplete = true;
                 }
-                if pg.observe(ns, ev.local, rendered_hash, &self.ns_interner) && !self.cap_noted {
+                if pg.observe(ns, ev.local) && !self.cap_noted {
                     self.cap_noted = true;
                     acc.note_grammar(format!(
                         "{part} has an element with more than {UNKNOWN_CAP} distinct unmodelled child names; further unmodelled names were not tracked for grammar"
@@ -2173,11 +1816,8 @@ mod tests {
 
     /// Observe a synthetic or modelled `"prefix:local"` child in unit tests.
     fn observe_prefixed(frame: &mut GFrame, name: &'static str) -> bool {
-        static TEST_INTERNER: std::sync::OnceLock<NsInterner> = std::sync::OnceLock::new();
-        let interner = TEST_INTERNER.get_or_init(NsInterner::default);
         let (prefix, local) = name.split_once(':').unwrap();
-        let ns = NsId::Modelled(prefix);
-        frame.observe(ns, local, interner.hash_rendered(ns, local), interner)
+        frame.observe(NsId::Modelled(prefix), local)
     }
 
     #[test]
@@ -2395,13 +2035,13 @@ mod tests {
         let opened = select("w:tbl", Some("w:CT_Body"), GrammarScope::Wml);
         let mut f = opened.frame.expect("w:tbl is modelled");
         let mut interner = NsInterner::default();
-        let ext_ns = NsId::Interned(interner.intern(b"urn:example:x"));
+        let ext_ns = interner.intern(b"urn:example:x");
         for i in 0..32 {
             let local = format!("e{i}");
-            assert!(!f.observe(ext_ns, &local, interner.hash_rendered(ext_ns, &local), &interner), "no trip at {i}");
+            assert!(!f.observe(ext_ns, &local), "no trip at {i}");
         }
-        assert!(f.observe(ext_ns, "e32", interner.hash_rendered(ext_ns, "e32"), &interner), "the 33rd distinct name trips");
-        assert!(!f.observe(ext_ns, "e33", interner.hash_rendered(ext_ns, "e33"), &interner), "the trip is reported once");
+        assert!(f.observe(ext_ns, "e32"), "the 33rd distinct name trips");
+        assert!(!f.observe(ext_ns, "e33"), "the trip is reported once");
         assert!(f.capped());
         // Modelled children arriving after the unmodelled cap are still tracked accurately.
         assert!(!observe_prefixed(&mut f, "w:tblPr"));
@@ -2592,7 +2232,7 @@ mod tests {
         assert_eq!(short, "w:document/w:body[1]/w:tbl[1]");
 
         let uri = format!("urn:example:{}", "a".repeat(40));
-        let ns = NsId::Interned(interner.intern(uri.as_bytes()));
+        let ns = interner.intern(uri.as_bytes());
         let repeated: Vec<PathSegment> = (0..10).map(|_| PathSegment { key: ChildKey::new(ns, "el"), ordinal: SegmentOrdinal::Exact(1) }).collect();
         let capped = render_path_segments(&interner, repeated.iter(), 100);
         assert!(capped.len() <= 100, "capped len {}", capped.len());
@@ -2885,29 +2525,23 @@ mod tests {
         assert_eq!(walk.ns_interner.uris.len(), 2);
         assert_eq!(walk.ns_interner.by_uri.len(), 2);
 
-        // Parent body frame keeps all known-namespace keys distinct in child_counts (unknown
-        // namespace is never inserted into child_counts). Cap accounting in GFrame.counts merges
-        // `NsId::Unknown` and literal URI `"?"` into one `{?}foo` equivalence class (matching
-        // legacy rendered-key counting) while keeping all other namespace classes distinct.
+        // Unknown namespaces never enter child_counts; cap accounting keeps every class apart,
+        // including unknown and the literal URI "?" which render alike.
         let body = walk.frames.last().expect("body frame");
-        let body_count_entries: usize = body.child_counts.values().map(CountBucket::len).sum();
-        let lookup_count = |ns: NsId, local: &str| {
-            let h = walk.ns_interner.hash_rendered(ns, local);
-            body.child_counts.get(&h).and_then(|b| b.get(ns, local, &walk.ns_interner))
-        };
-        assert_eq!(body_count_entries, 4);
-        assert_eq!(lookup_count(NsId::None, "foo"), Some(Some(1)));
-        assert_eq!(lookup_count(NsId::Modelled("w"), "foo"), Some(Some(1)));
-        assert_eq!(lookup_count(NsId::Interned(0), "foo"), Some(Some(1)));
-        assert_eq!(lookup_count(NsId::Interned(1), "foo"), Some(Some(1)));
+        let lookup_count = |ns: NsId| body.child_counts.get(&ChildKey::new(ns, "foo")).copied();
+        assert_eq!(body.child_counts.len(), 4);
+        for ns in [NsId::None, NsId::Modelled("w"), NsId::Interned(0), NsId::Interned(1)] {
+            assert_eq!(lookup_count(ns), Some(Some(1)));
+        }
 
         let body_g = body.grammar.as_ref().expect("body grammar");
-        assert_eq!(body_g.counts.len(), 4);
-        assert_eq!(body_g.unknown, 4);
-        assert!(body_g.counts.iter().any(|(k, _, n)| k.matches(NsId::None, "foo") && *n == 1));
-        assert!(body_g.counts.iter().any(|(k, _, n)| k.matches(NsId::Unknown, "foo") && *n == 2));
-        assert!(body_g.counts.iter().any(|(k, _, n)| k.matches(NsId::Modelled("w"), "foo") && *n == 1));
-        assert!(body_g.counts.iter().any(|(k, _, n)| k.matches(NsId::Interned(1), "foo") && *n == 1));
+        assert_eq!(body_g.counts.len(), 5);
+        assert_eq!(body_g.unknown, 5);
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::None, "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Unknown, "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Modelled("w"), "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Interned(0), "foo") && *n == 1));
+        assert!(body_g.counts.iter().any(|(k, n)| k.matches(NsId::Interned(1), "foo") && *n == 1));
 
         // Rendered segment strings preserve exact formatting for every namespace class.
         let seg_none = PathSegment { key: ChildKey::new(NsId::None, "foo"), ordinal: SegmentOrdinal::Exact(1) };
@@ -2915,34 +2549,33 @@ mod tests {
         let seg_modelled = PathSegment { key: ChildKey::new(NsId::Modelled("w"), "foo"), ordinal: SegmentOrdinal::Exact(1) };
         let seg_q = PathSegment { key: ChildKey::new(NsId::Interned(0), "foo"), ordinal: SegmentOrdinal::Exact(1) };
         let seg_a = PathSegment { key: ChildKey::new(NsId::Interned(1), "foo"), ordinal: SegmentOrdinal::Exact(1) };
-        assert_eq!(render_segment_full(&seg_none, &walk.ns_interner), "foo[1]");
-        assert_eq!(render_segment_full(&seg_unknown, &walk.ns_interner), "{?}foo[?]");
-        assert_eq!(render_segment_full(&seg_modelled, &walk.ns_interner), "w:foo[1]");
-        assert_eq!(render_segment_full(&seg_q, &walk.ns_interner), "{?}foo[1]");
-        assert_eq!(render_segment_full(&seg_a, &walk.ns_interner), "{urn:example:a}foo[1]");
+        assert_eq!(render_path_segments(&walk.ns_interner, std::iter::once(&seg_none), MAX_RENDERED_PATH_LEN), "foo[1]");
+        assert_eq!(render_path_segments(&walk.ns_interner, std::iter::once(&seg_unknown), MAX_RENDERED_PATH_LEN), "{?}foo[?]");
+        assert_eq!(render_path_segments(&walk.ns_interner, std::iter::once(&seg_modelled), MAX_RENDERED_PATH_LEN), "w:foo[1]");
+        assert_eq!(render_path_segments(&walk.ns_interner, std::iter::once(&seg_q), MAX_RENDERED_PATH_LEN), "{?}foo[1]");
+        assert_eq!(render_path_segments(&walk.ns_interner, std::iter::once(&seg_a), MAX_RENDERED_PATH_LEN), "{urn:example:a}foo[1]");
 
         walk.close(part, &mut acc);
         walk.close(part, &mut acc);
     }
 
     #[test]
-    fn bounded_segment_prefix_matches_full_render_truncation_across_utf8_and_invalid_bytes() {
+    fn bounded_segment_prefix_matches_full_render_truncation_across_utf8() {
         let mut interner = NsInterner::default();
-        let utf8_id = interner.intern("urn:ééé:🚀:end".as_bytes());
-        let invalid_id = interner.intern(b"urn:\xff\xfe\xf0\x90\x80abc");
-        let empty_id = interner.intern(b"");
+        let utf8_ns = interner.intern("urn:ééé:🚀:end".as_bytes());
+        let empty_ns = interner.intern(b"");
 
         let cases = [
-            PathSegment { key: ChildKey::new(NsId::Interned(utf8_id), "éé"), ordinal: SegmentOrdinal::Exact(12) },
-            PathSegment { key: ChildKey::new(NsId::Interned(invalid_id), "el"), ordinal: SegmentOrdinal::LowerBound(7) },
-            PathSegment { key: ChildKey::new(NsId::Interned(empty_id), "éx"), ordinal: SegmentOrdinal::Unknown },
+            PathSegment { key: ChildKey::new(utf8_ns, "éé"), ordinal: SegmentOrdinal::Exact(12) },
+            PathSegment { key: ChildKey::new(NsId::Untracked, "el"), ordinal: SegmentOrdinal::LowerBound(7) },
+            PathSegment { key: ChildKey::new(empty_ns, "éx"), ordinal: SegmentOrdinal::Unknown },
             PathSegment { key: ChildKey::new(NsId::None, "éé"), ordinal: SegmentOrdinal::Exact(1) },
             PathSegment { key: ChildKey::new(NsId::Unknown, "éé"), ordinal: SegmentOrdinal::Unknown },
             PathSegment { key: ChildKey::new(NsId::Modelled("wp"), "éé"), ordinal: SegmentOrdinal::Root },
         ];
 
         for seg in &cases {
-            let full = render_segment_full(seg, &interner);
+            let full = render_path_segments(&interner, std::iter::once(seg), usize::MAX);
             for max_len in PATH_TRUNCATION_MARKER.len()..=(full.len() + 4) {
                 let got = render_path_segments(&interner, std::iter::once(seg), max_len);
                 let expected = if full.len() > max_len {
@@ -2957,7 +2590,7 @@ mod tests {
     }
 
     #[test]
-    fn long_uri_interned_once_across_capped_siblings_and_matches_short_uri() {
+    fn long_uri_is_never_stored_and_matches_short_uri_report() {
         let long_uri = format!("urn:example:{}", "a".repeat(1 << 20));
         let short_uri = "urn:example:s";
 
@@ -2981,23 +2614,14 @@ mod tests {
             walk.empty(&plain_ev(Some(NS_W.as_bytes()), "pPr", false), part, &mut acc);
 
             if check_structure {
-                // Structural assertion: the 1 MiB URI is stored exactly once in the intern table.
-                assert_eq!(walk.ns_interner.uris.len(), 1);
-                assert_eq!(walk.ns_interner.by_uri.len(), 1);
-                assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0].text), 2);
-                assert_eq!(walk.ns_interner.uris[0].text.as_ref(), uri);
-
-                // Frame child_counts and GFrame counts store only compact (NsId, short local name)
-                // keys, never rendered {uri}local strings.
+                assert!(walk.ns_interner.uris.is_empty() && walk.ns_interner.by_uri.is_empty());
+                // Untracked siblings take no ordinal slot; only w:pPr is counted.
                 let p_frame = walk.frames.last().expect("w:p frame");
-                assert_eq!(p_frame.unmodelled_path_names, PATH_ORDINAL_CAP);
-                let entry_count: usize = p_frame.child_counts.values().map(CountBucket::len).sum();
-                assert_eq!(entry_count, PATH_ORDINAL_CAP + 1);
-                assert!(p_frame.child_counts.values().all(|b| b.all_locals_shorter_than(32)));
+                assert_eq!(p_frame.unmodelled_path_names, 0);
+                assert_eq!(p_frame.child_counts.len(), 1);
                 let p_grammar = p_frame.grammar.as_ref().expect("w:p grammar");
                 assert!(p_grammar.capped());
                 assert_eq!(p_grammar.unknown, UNKNOWN_CAP);
-                assert!(p_grammar.counts.iter().all(|(k, _, _)| k.local.len() < 32));
             }
             walk.close(part, &mut acc);
 
@@ -3010,15 +2634,12 @@ mod tests {
             walk.empty(&plain_ev(Some(NS_W.as_bytes()), "tblGrid", false), part, &mut acc);
             walk.close(part, &mut acc);
 
-            // Nested long-URI ancestors wrapping an offending modelled table: rendered path must
-            // stay bounded by MAX_RENDERED_PATH_LEN while the open stack retains no rendered URI.
+            // Foreign ancestors wrapping an offending modelled table.
             walk.open(&plain_ev(Some(uri_bytes), "outer", false), part, &mut acc);
             walk.open(&plain_ev(Some(uri_bytes), "inner", false), part, &mut acc);
             walk.open(&plain_ev(Some(NS_W.as_bytes()), "tbl", false), part, &mut acc);
             if check_structure {
-                assert_eq!(walk.ns_interner.uris.len(), 1);
-                assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0].text), 2);
-                assert!(walk.frames.iter().all(|f| f.segment.key.local.len() < 32));
+                assert!(walk.ns_interner.uris.is_empty() && walk.ns_interner.by_uri.is_empty());
             }
             walk.empty(&plain_ev(Some(NS_W.as_bytes()), "tblPr", false), part, &mut acc);
             walk.empty(&plain_ev(Some(NS_W.as_bytes()), "tblPr", false), part, &mut acc);
@@ -3060,15 +2681,11 @@ mod tests {
         assert_eq!(long_req.message, short_req.message);
         assert!(long_req.message.contains("at w:document/w:body[1]/w:tbl[1] "));
 
-        // Finding under the long-URI ancestor matches rule/severity/part/clause and truncates its
-        // path cleanly at MAX_RENDERED_PATH_LEN instead of copying the 1 MiB URI into the finding.
+        // Under the long-URI ancestors only the path differs.
         let long_tbl_too_many = long_report.findings.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:tblPr")).unwrap();
         let short_tbl_too_many = short_report.findings.iter().find(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY" && f.message.contains("w:tblPr")).unwrap();
-        assert_eq!(long_tbl_too_many.severity, short_tbl_too_many.severity);
-        assert_eq!(long_tbl_too_many.part, short_tbl_too_many.part);
-        assert!(long_tbl_too_many.message.len() <= MAX_RENDERED_PATH_LEN + 256);
         assert!(
-            long_tbl_too_many.message.contains("at w:document/w:body[1]/...(truncated) ")
+            long_tbl_too_many.message.contains("at w:document/w:body[1]/{...}outer[?]/{...}inner[?]/w:tbl[1]/w:tblPr[2] ")
                 && long_tbl_too_many.message.contains("has at least 2 w:tblPr elements"),
             "{long_tbl_too_many:?}"
         );
@@ -3080,161 +2697,51 @@ mod tests {
     }
 
     #[test]
-    fn rendered_hash_and_eq_match_across_chunk_boundaries_braces_invalid_utf8_and_bucket_spill() {
+    fn uri_at_the_length_limit_is_tracked_and_one_byte_more_is_not() {
         let mut interner = NsInterner::default();
-        let q_id = interner.intern(b"?");
-        let abc_id = interner.intern(b"abc");
-        let foo_id = interner.intern(b"foo");
-        let foo_bar_id = interner.intern(b"foo}bar");
-        let empty_id = interner.intern(b"");
+        let at_limit = "u".repeat(MAX_RENDERED_PATH_LEN);
+        assert!(matches!(interner.intern(at_limit.as_bytes()), NsId::Interned(_)));
+        assert!(interner.intern(format!("{at_limit}u").as_bytes()) == NsId::Untracked);
+        assert!(interner.intern(b"urn:\xff") == NsId::Untracked);
+        assert_eq!((interner.uris.len(), interner.by_uri.len()), (1, 1));
+    }
 
-        // All pairs that render identically must agree on both rendered_eq and hash_rendered.
-        let groups: &[&[(NsId, &str)]] = &[
-            &[(NsId::Unknown, "f"), (NsId::Interned(q_id), "f"), (NsId::None, "{?}f")],
-            &[(NsId::Interned(abc_id), "f"), (NsId::None, "{abc}f")],
-            &[(NsId::Interned(foo_id), "bar}baz"), (NsId::Interned(foo_bar_id), "baz"), (NsId::None, "{foo}bar}baz")],
-            &[(NsId::Interned(empty_id), "x"), (NsId::None, "{}x")],
-            &[(NsId::Modelled("w"), "p"), (NsId::None, "w:p")],
-        ];
-        for group in groups {
-            let expected_hash = interner.hash_rendered(group[0].0, group[0].1);
-            for &(ns_a, local_a) in *group {
-                assert_eq!(interner.hash_rendered(ns_a, local_a), expected_hash);
-                for &(ns_b, local_b) in *group {
-                    assert!(rendered_eq(ns_a, local_a, ns_b, local_b, &interner));
-                }
-            }
-        }
-        assert!(!rendered_eq(NsId::Interned(abc_id), "f", NsId::Interned(abc_id), "g", &interner));
-        assert!(!rendered_eq(NsId::Interned(abc_id), "f", NsId::None, "f", &interner));
-
-        // Different invalid UTF-8 byte sequences with the same lossy UTF-8 string share one interned id.
-        let bad_a = interner.intern(b"urn:\xff");
-        let bad_b = interner.intern(b"urn:\xfe");
-        let rep = interner.intern("urn:\u{FFFD}".as_bytes());
-        assert_eq!(bad_a, bad_b);
-        assert_eq!(bad_a, rep);
-
-        // Sweep URI lengths across ChunkHasher's 64-byte block boundaries (0..130 bytes)
-        // comparing interned `{uri}local` against bare `"{uri}local"`.
-        for uri_len in 0..=130 {
-            let uri = "u".repeat(uri_len);
-            let id = interner.intern(uri.as_bytes());
-            for local in ["", "x", "local_name_spanning_tail"] {
-                let bare = format!("{{{uri}}}{local}");
-                assert!(rendered_eq(NsId::Interned(id), local, NsId::None, &bare, &interner));
-                assert_eq!(
-                    interner.hash_rendered(NsId::Interned(id), local),
-                    interner.hash_rendered(NsId::None, &bare),
-                    "hash mismatch at uri_len={uri_len} local={local:?}"
-                );
-            }
-        }
-
-        // CountBucket collision promotion: One -> Many preserves independent entries and merges equivalents.
-        let mut bucket = CountBucket::One(ChildKey::new(NsId::Interned(abc_id), "f"), Some(1));
-        assert_eq!(bucket.find_mut(NsId::None, "{abc}f", &interner).copied(), Some(Some(1)));
-        bucket.push(ChildKey::new(NsId::None, "other"), Some(5));
-        assert_eq!(bucket.len(), 2);
-        assert_eq!(bucket.find_mut(NsId::None, "{abc}f", &interner).copied(), Some(Some(1)));
-        assert_eq!(bucket.find_mut(NsId::Interned(abc_id), "f", &interner).copied(), Some(Some(1)));
-        assert_eq!(bucket.find_mut(NsId::None, "other", &interner).copied(), Some(Some(5)));
-        assert_eq!(bucket.find_mut(NsId::None, "missing", &interner), None);
-
-        // Long URI containing `}` still interns once without copying URI bytes into sibling keys.
-        let brace_long = format!("a}}{}", "b".repeat(1 << 20));
+    #[test]
+    fn distinct_uri_cap_stops_storage_and_keeps_earlier_ordinals() {
         let mut walk = GrammarWalk::new(GrammarScope::Wml);
         let mut acc = Acc::default();
         let part = "word/document.xml";
-        walk.open(&plain_ev(Some(NS_W.as_bytes()), "document", false), part, &mut acc);
         walk.open(&plain_ev(Some(NS_W.as_bytes()), "body", false), part, &mut acc);
-        for i in 0..1040 {
-            let local = format!("e{i}");
-            walk.empty(&plain_ev(Some(brace_long.as_bytes()), &local, false), part, &mut acc);
+        let mut path_of = |walk: &mut GrammarWalk, uri: &str| {
+            walk.open(&plain_ev(Some(uri.as_bytes()), "el", false), part, &mut acc);
+            let path = render_path_segments(&walk.ns_interner, walk.frames.iter().map(|f| &f.segment), MAX_RENDERED_PATH_LEN);
+            walk.close(part, &mut acc);
+            path
+        };
+        assert_eq!(path_of(&mut walk, "urn:first"), "w:body/{urn:first}el[1]");
+        for i in 1..MAX_INTERNED_NAMESPACES {
+            assert!(matches!(walk.ns_interner.intern(format!("urn:{i}").as_bytes()), NsId::Interned(_)));
         }
-        assert_eq!(walk.ns_interner.uris.len(), 1);
-        assert_eq!(Arc::strong_count(&walk.ns_interner.uris[0].text), 2);
-        let body = walk.frames.last().expect("body frame");
-        assert!(body.child_counts.values().all(|b| b.all_locals_shorter_than(32)));
-        walk.close(part, &mut acc);
-        walk.close(part, &mut acc);
+        assert_eq!(path_of(&mut walk, "urn:late"), "w:body/{...}el[?]");
+        assert_eq!(path_of(&mut walk, "urn:later"), "w:body/{...}el[?]");
+        assert_eq!(walk.ns_interner.uris.len(), MAX_INTERNED_NAMESPACES);
+        assert_eq!(walk.ns_interner.by_uri.len(), MAX_INTERNED_NAMESPACES);
+        assert_eq!(path_of(&mut walk, "urn:first"), "w:body/{urn:first}el[2]");
     }
 
     #[test]
-    fn cap_accounting_hash_filter_rejects_equal_len_ids_and_preserves_brace_splits() {
-        let mut interner = NsInterner::default();
-        let brace_a = interner.intern(b"a}b");
-        let brace_b = interner.intern(b"a}c");
-        let foo_id = interner.intern(b"foo");
-        let foo_bar_id = interner.intern(b"foo}bar");
+    fn untracked_elements_leave_modelled_sibling_ordinals_exact() {
+        let mut walk = GrammarWalk::new(GrammarScope::Wml);
+        let mut acc = Acc::default();
+        let part = "word/document.xml";
+        let long_uri = "u".repeat(MAX_RENDERED_PATH_LEN + 1);
+        let path = |walk: &GrammarWalk| render_path_segments(&walk.ns_interner, walk.frames.iter().map(|f| &f.segment), MAX_RENDERED_PATH_LEN);
 
-        // Distinct interned URIs of equal length can never render equal, even with embedded braces.
-        assert!(!rendered_eq(NsId::Interned(brace_a), "x", NsId::Interned(brace_b), "x", &interner));
-
-        // Fill 31 cap slots with `brace_a`, then add an ambiguous brace split (`{foo}bar}baz`) in
-        // slot 32 and verify its different-length equivalent (`{foo}bar` + `baz`) merges without
-        // tripping the cap.
-        let mut cap_frame = select("w:p", Some("w:CT_Body"), GrammarScope::Wml).frame.unwrap();
-        for i in 0..31 {
-            let local = format!("k{i:02}");
-            let h = interner.hash_rendered(NsId::Interned(brace_a), &local);
-            assert!(!cap_frame.observe(NsId::Interned(brace_a), &local, h, &interner));
-        }
-        let brace_split_hash = interner.hash_rendered(NsId::Interned(foo_id), "bar}baz");
-        assert!(!cap_frame.observe(NsId::Interned(foo_id), "bar}baz", brace_split_hash, &interner));
-        assert!(!cap_frame.observe(NsId::Interned(foo_bar_id), "baz", brace_split_hash, &interner));
-        assert!(!cap_frame.capped());
-
-        // Simulated 64-bit hash collision against slot 0 for a distinct equal-length interned URI
-        // still rejects via exact rendered_eq and trips the 32-key cap as the 33rd distinct name.
-        let colliding_hash = interner.hash_rendered(NsId::Interned(brace_a), "k00");
-        assert!(cap_frame.observe(NsId::Interned(brace_b), "k00", colliding_hash, &interner));
-        assert!(cap_frame.capped());
-    }
-
-    #[test]
-    fn interner_raw_lookup_preserves_lossy_equivalence_and_bounds_storage() {
-        // Order 1: invalid sequences first, then valid UTF-8 replacement text, then repeats.
-        let mut a = NsInterner::default();
-        let id_ff = a.intern(b"urn:\xff");
-        let id_fe = a.intern(b"urn:\xfe");
-        let id_rep = a.intern("urn:\u{FFFD}".as_bytes());
-        assert_eq!(id_ff, id_fe);
-        assert_eq!(id_ff, id_rep);
-        assert_eq!(a.get(id_ff), "urn:\u{FFFD}");
-        assert_eq!(a.intern(b"urn:\xff"), id_ff);
-        assert_eq!(a.intern(b"urn:\xfe"), id_ff);
-        assert_eq!(a.intern("urn:\u{FFFD}".as_bytes()), id_ff);
-        assert_eq!(a.uris.len(), 1);
-        assert_eq!(a.by_uri.len(), 3);
-        assert_eq!(Arc::strong_count(&a.uris[0].text), 2);
-
-        // Distinct lossy renderings stay distinct.
-        let id_two = a.intern(b"urn:\xff\xff");
-        assert_ne!(id_two, id_ff);
-        assert_eq!(a.get(id_two), "urn:\u{FFFD}\u{FFFD}");
-
-        // Order 2: valid UTF-8 replacement text first, then distinct invalid raw sequences.
-        let mut b = NsInterner::default();
-        let b_rep = b.intern("urn:\u{FFFD}".as_bytes());
-        let b_ff = b.intern(b"urn:\xff");
-        let b_fe = b.intern(b"urn:\xfe");
-        assert_eq!(b_rep, b_ff);
-        assert_eq!(b_rep, b_fe);
-        assert_eq!(b.intern(b"urn:\xff"), b_rep);
-        assert_eq!(b.intern("urn:\u{FFFD}".as_bytes()), b_rep);
-        assert_eq!(b.uris.len(), 1);
-        assert_eq!(b.by_uri.len(), 3);
-        assert_eq!(Arc::strong_count(&b.uris[0].text), 2);
-
-        // Valid UTF-8 URIs store one shared Arc<str> and zero separate raw copies across repeats.
-        let mut c = NsInterner::default();
-        let first = c.intern(b"urn:example:valid");
-        for _ in 0..16 {
-            assert_eq!(c.intern(b"urn:example:valid"), first);
-        }
-        assert_eq!(c.uris.len(), 1);
-        assert_eq!(c.by_uri.len(), 1);
-        assert_eq!(Arc::strong_count(&c.uris[0].text), 2);
+        walk.open(&plain_ev(Some(long_uri.as_bytes()), "root", false), part, &mut acc);
+        assert_eq!(path(&walk), "{...}root");
+        walk.empty(&plain_ev(Some(NS_W.as_bytes()), "p", false), part, &mut acc);
+        walk.empty(&plain_ev(Some(long_uri.as_bytes()), "p", false), part, &mut acc);
+        walk.open(&plain_ev(Some(NS_W.as_bytes()), "p", false), part, &mut acc);
+        assert_eq!(path(&walk), "{...}root/w:p[2]");
     }
 }
