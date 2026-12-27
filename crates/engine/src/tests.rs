@@ -15738,6 +15738,29 @@ fn spacing_commands_handle_automatic_spacing() {
     assert!(s.run("para.spacing", &json!({"beforeAuto": "yes"})).is_ok(), "junk is ignored, never a panic");
 }
 
+#[test]
+fn remove_space_after_clears_automatic_spacing_across_the_selection() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Pasted\nTyped", "paragraphs": true}));
+    run(&mut s, "para.spacing", json!({"after": 6}));
+    run(&mut s, "select.text", json!({"text": "Pasted"}));
+    run(&mut s, "para.spacing", json!({"beforeAuto": true, "afterAuto": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+
+    let spacing = |s: &Session, i: usize| s.doc.styles.resolve_para(&s.doc.body[i].as_para().unwrap().props);
+    assert_eq!(spacing(&s, 0).space_after, 0.0, "the automatic gap before the second paragraph is gone");
+    assert_eq!(spacing(&s, 1).space_after, 0.0);
+    assert!(spacing(&s, 0).before_auto, "space before was not changed");
+
+    run(&mut s, "para.spacing", json!({"before": 3, "after": 6, "afterAuto": true}));
+    for i in 0..2 {
+        let p = spacing(&s, i);
+        assert_eq!(p.space_before, 3.0);
+        assert!(p.after_auto, "explicit Auto still wins");
+    }
+}
+
 /// Spacing in lines (`w:beforeLines`, from WPS Office and East Asian Word files) wins over the
 /// points, so setting the space in points cancels it (`Some(0.0)`, which also beats lines
 /// inherited from the style), as Word does; spacing in lines left alone is kept.

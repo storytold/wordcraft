@@ -25,19 +25,34 @@ fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRe
     Some(doc.styles.table_style(table.props.style.as_deref()?)?.para)
 }
 
-/// After setting the space before/after in points in the selected paragraphs: keep spacing in
-/// lines (each paragraph's own or inherited, from its style or its table's style) from winning
-/// over it, as Word does (`w:beforeLines="0"`). Paragraphs without spacing in lines are left as
-/// they are.
-pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) -> CmdResult {
+pub(super) fn set_spacing(s: &mut Session, spacing: &ParaProps) -> CmdResult {
+    fmt(s, &|p| p.overlay(spacing))?;
+    let before = spacing.space_before.is_some();
+    let after = spacing.space_after.is_some();
+    let auto = [before && spacing.space_before_auto.is_none(), after && spacing.space_after_auto.is_none()];
+    cancel_overridden_spacing(s, [before, after], auto)
+}
+
+/// Keep spacing in lines and automatic spacing from winning over points on the requested sides
+/// (before, after). Resolve each paragraph with its styles: Auto on a pasted paragraph can differ
+/// from the one at the caret (#7926). Leave paragraphs without those settings alone.
+fn cancel_overridden_spacing(s: &mut Session, lines: [bool; 2], auto: [bool; 2]) -> CmdResult {
     let story = s.sel.focus.story;
     for path in crate::cmd::selected_paths(s) {
         let Some(para) = s.doc.para(story, &path) else { continue };
         let table = table_style_para(&s.doc, story, &path);
-        let [b, a] = s.doc.styles.resolve_para_in(&para.props, table.as_ref()).space_lines;
-        let (b, a) = (before && b != 0.0, after && a != 0.0);
-        if b || a {
+        let rp = s.doc.styles.resolve_para_in(&para.props, table.as_ref());
+        let [b, a] = rp.space_lines;
+        let (b, a) = (lines[0] && b != 0.0, lines[1] && a != 0.0);
+        let (b_auto, a_auto) = (auto[0] && rp.before_auto, auto[1] && rp.after_auto);
+        if b || a || b_auto || a_auto {
             let para = s.doc.para_mut(story, &path)?;
+            if b_auto {
+                para.props.space_before_auto = Some(false);
+            }
+            if a_auto {
+                para.props.space_after_auto = Some(false);
+            }
             for (on, lines) in [(b, &mut para.props.space_before_lines), (a, &mut para.props.space_after_lines)] {
                 if on {
                     *lines = Some(0.0);
@@ -192,10 +207,11 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
             s.doc.para_mut(story, &path)?.props.cancel_char_indents(l, r, f);
         }
     }
-    // The space given in points (the dialog's Before/After) wins over spacing in lines, unless
-    // `props` gives the lines too.
+    // The Paragraph dialog sends resolved points even for an unchanged Auto setting. Only
+    // cancel spacing in lines here, unless `props` gives the lines too.
     let points_only = |pt: Option<f32>, lines: Option<f32>| pt.is_some() && lines.is_none();
-    cancel_line_spacing(s, points_only(props.space_before, props.space_before_lines), points_only(props.space_after, props.space_after_lines))
+    let lines = [points_only(props.space_before, props.space_before_lines), points_only(props.space_after, props.space_after_lines)];
+    cancel_overridden_spacing(s, lines, [false; 2])
 }
 
 /// A list item that moves to another level takes that level's indents: a direct indent (a ruler
