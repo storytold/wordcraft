@@ -3803,3 +3803,21 @@ fn modify_style_for_new_documents_with_a_read_only_template() {
     let fields = fields_of(h.state(), "modifyStyle");
     assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
 }
+
+#[test]
+fn special_characters_uses_the_dialog_width_for_names_and_shortcuts() {
+    let mut h = app_harness(app_with("Text"));
+    h.run_steps(3);
+    super::open(h.state_mut(), "specialCharacters", &json!({})).unwrap();
+    h.run_steps(5);
+    use egui::accesskit::Role;
+    let dialog = h.get_by_role_and_label(Role::Dialog, "Symbol").rect();
+    let table = h.get_by_role_and_label(Role::Table, "Special Characters").rect();
+    let names = h.get_by_role_and_label(Role::ColumnHeader, "Special Characters").rect();
+    let shortcuts = h.get_by_role_and_label(Role::ColumnHeader, "Shortcut key:").rect();
+    assert!(dialog.contains_rect(table) && table.contains_rect(shortcuts));
+    assert!(names.right() <= shortcuts.left());
+    let left = table.left() - dialog.left();
+    let right = dialog.right() - table.right();
+    assert!(right <= left * 2.0, "table {table:?} leaves unused space in {dialog:?}");
+}
