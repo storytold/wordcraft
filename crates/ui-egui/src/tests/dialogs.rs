@@ -858,6 +858,37 @@ fn nav_origin_is_not_reused_in_another_document() {
 }
 
 #[test]
+fn activating_the_selected_result_row_ends_the_search_session() {
+    // "worn xx word": the search for "word" lands on the match at the end; clicking that
+    // already-selected result and backspacing must not send the search back to "worn" —
+    // activating a row ends the session the kept origin belongs to.
+    let text = "worn xx word";
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), Services::default());
+    app.session.view.nav_pane = true;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    h.run_steps(2);
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.event(egui::Event::Text("word".into()));
+    h.run_steps(2);
+    let word = text.find("word").unwrap();
+    assert_eq!(h.state().session.sel.ordered().0.off, word);
+    assert_eq!(h.state().session.sel.ordered().1.off, word + 4);
+
+    h.get_by_label("worn xx word").click();
+    h.run_steps(2);
+    assert_eq!(h.state().session.sel.ordered().0.off, word, "the click selects the same match");
+
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(2);
+    let s = &h.state().session;
+    assert_eq!(s.selected_text(), "wor");
+    assert_eq!(s.sel.ordered().0.off, word, "the shortened query searches from the activated match, not back to worn");
+}
+
+#[test]
 fn find_in_navigation_pane_searches_from_the_selection_and_keeps_the_origin() {
     let text = "Kilns fire clay. Kilns cool. Kilns warm.";
     let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), Services::default());

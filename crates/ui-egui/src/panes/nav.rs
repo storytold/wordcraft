@@ -124,6 +124,16 @@ pub(crate) fn find_with_origin(app: &mut WordApp, ctx: &egui::Context, text: &st
     app.nav_results_gen = Some(app.session.find.results_gen);
 }
 
+/// Ends the kept search session: a results row was activated, so the next query edit starts
+/// over from the selection the activation leaves, even when it is the match already selected
+/// (the kept origin would otherwise send the search back to where the session began).
+fn clear_origin(app: &WordApp, ui: &mut Ui) {
+    let oid = app.window_id("nav_origin");
+    ui.data_mut(|d| {
+        d.remove::<NavOrigin>(oid);
+    });
+}
+
 fn tabs(app: &mut WordApp, ui: &mut Ui) {
     let labels: Vec<Place> = TABS.iter().enumerate().map(|(at, (_, label))| (at, tl!(label).to_owned())).collect();
     let shown = TABS.iter().position(|(key, _)| *key == app.ui.nav_tab).unwrap_or(0);
@@ -209,6 +219,7 @@ fn results(app: &mut WordApp, ui: &mut Ui) {
         },
     );
     for at in out.events.iter().filter_map(picked_row) {
+        clear_origin(app, ui);
         if let Some((a, b)) = results.get(at) {
             // Also when the match is selected already: the search box went to it, or the row is picked again.
             if app.run("select.range", json!({"anchor": a, "focus": b})).is_ok() {
