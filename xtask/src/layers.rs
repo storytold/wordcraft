@@ -75,7 +75,7 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
 /// those crates also arrive through the `craft` umbrella crate's features ([`CRAFT_UI_FEATURES`]),
 /// so neither the crate names nor those facade features may be depended on below L6.
 pub const UI_CRATES: &[&str] =
-    &["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy*", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update"];
+    &["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy*", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update", "craft-dialogs"];
 
 /// Features on the `craft` umbrella crate that pull in `egui` or UI/windowing crates, including
 /// facade aliases that transitively enable one of them (e.g. `ui-app` enables `ui`).
@@ -106,6 +106,7 @@ pub const CRAFT_UI_FEATURES: &[&str] = &[
     "draw",
     "imaging",
     "keymap-egui",
+    "dialogs",
 ];
 
 /// First layer allowed to use UI crates.
@@ -240,6 +241,83 @@ pub fn check(crates: &[Crate]) -> Vec<Violation> {
     out
 }
 
+/// Catch new facade features and aliases after a craft-libs repin (#9650). The
+/// manifest checks above still give a more specific diagnostic for known features.
+pub fn check_craft_trees(crates: &[Crate], tree: impl Fn(&str) -> Result<String, String>) -> Result<Vec<Violation>, String> {
+    let mut violations = Vec::new();
+    for c in crates {
+        let Some(layer) = classify(&c.name).and_then(Class::layer) else { continue };
+        if layer >= UI_MIN_LAYER || !c.deps.iter().any(|d| d.name == "craft") {
+            continue;
+        }
+        let resolved = tree(&c.name)?;
+        if let Some(ui) = craft_ui_dependency(&resolved).map_err(|e| format!("{}: {e}", c.name))? {
+            violations.push(Violation::UiBelowL6 { krate: c.name.clone(), dep: format!("{ui} via craft"), layer });
+        }
+    }
+    Ok(violations)
+}
+
+/// Walk only the direct `craft` dependency's subtree. Cargo prints a shared
+/// subtree once and marks later references with (*), so index the edges first.
+/// Keep version, source and enabled features in the key to distinguish builds.
+fn craft_ui_dependency(tree: &str) -> Result<Option<&str>, String> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut path = Vec::new();
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut pending = Vec::new();
+    for line in tree.lines() {
+        let (depth, package) = line.split_once(' ').ok_or("cargo tree: missing package")?;
+        let depth = depth.parse::<usize>().map_err(|_| "cargo tree: invalid depth")?;
+        if depth > path.len() {
+            return Err("cargo tree: missing parent".into());
+        }
+        let package = package.strip_suffix(" (*)").unwrap_or(package);
+        path.truncate(depth);
+        if let Some(&parent) = path.last() {
+            edges.entry(parent).or_default().push(package);
+        }
+        if depth == 1 && package.starts_with("craft ") {
+            pending.push(package);
+        }
+        path.push(package);
+    }
+    if pending.is_empty() {
+        return Err("cargo tree: missing direct craft dependency".into());
+    }
+    let mut seen = HashSet::new();
+    while let Some(package) = pending.pop() {
+        if !seen.insert(package) {
+            continue;
+        }
+        let name = package.split_whitespace().next().ok_or("cargo tree: empty package")?;
+        if is_ui_crate(name) {
+            return Ok(Some(name));
+        }
+        if let Some(children) = edges.get(package) {
+            pending.extend(children);
+        }
+    }
+    Ok(None)
+}
+
+/// Extract `dep/feature` and `dep?/feature` activations from a package's `[features]` map (#9648).
+fn feature_table_dep_features(pkg: &Value) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    for entries in pkg["features"].as_object().into_iter().flat_map(|m| m.values()) {
+        for item in entries.as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if let Some((raw_dep, feat)) = item.split_once('/') {
+                let dep = raw_dep.strip_suffix('?').unwrap_or(raw_dep);
+                if !dep.is_empty() && !feat.is_empty() {
+                    out.push((dep, feat));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Build the model from `cargo metadata --format-version 1 --no-deps`.
 pub fn from_metadata(meta: &Value) -> Result<Vec<Crate>, String> {
     let pkgs = meta["packages"].as_array().ok_or("metadata: no packages array")?;
@@ -247,16 +325,23 @@ pub fn from_metadata(meta: &Value) -> Result<Vec<Crate>, String> {
     let mut out = Vec::new();
     for p in pkgs {
         let name = p["name"].as_str().ok_or("package without name")?.to_owned();
+        let table_features = feature_table_dep_features(p);
         let mut deps = Vec::new();
         for d in p["dependencies"].as_array().into_iter().flatten() {
             let dname = d["name"].as_str().unwrap_or_default().to_owned();
+            let dep_key = d["rename"].as_str().unwrap_or(&dname);
             let kind = match d["kind"].as_str() {
                 Some("dev") => DepKind::Dev,
                 Some("build") => DepKind::Build,
                 _ => DepKind::Normal,
             };
             let workspace = members.contains(&dname.as_str()) || d["path"].is_string();
-            let features = d["features"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+            let mut features: Vec<String> = d["features"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+            for &(target, feat) in &table_features {
+                if target == dep_key && !features.iter().any(|existing| existing == feat) {
+                    features.push(feat.to_owned());
+                }
+            }
             deps.push(Dep { name: dname, kind, workspace, features });
         }
         out.push(Crate { name, deps });
@@ -338,9 +423,20 @@ mod tests {
 
     #[test]
     fn ui_crates_below_l6_flagged() {
-        for dep in
-            ["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy_ecs", "bevy", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update"]
-        {
+        for dep in [
+            "egui",
+            "eframe",
+            "winit",
+            "egui_kittest",
+            "rfd",
+            "bevy_ecs",
+            "bevy",
+            "craft-ui",
+            "craft-ui-test-kit",
+            "craft-window",
+            "craft-update",
+            "craft-dialogs",
+        ] {
             for workspace in [false, true] {
                 let v = check(&[c("wordcraft-engine", &[(dep, Normal, workspace)])]);
                 assert!(matches!(v[..], [Violation::UiBelowL6 { layer: 4, .. }]), "{dep} (workspace={workspace})");
@@ -363,6 +459,30 @@ mod tests {
         assert!(matches!(&v[..], [Violation::UiBelowL6 { dep, .. }] if dep == "craft[ui-app]"), "{v:?}");
         assert!(check(&[c_feat("wordcraft-mcp", "craft", &["automation", "control", "settings"])]).is_empty());
         assert!(check(&[c_feat("wordcraft-ui-egui", "craft", &["ui", "window"])]).is_empty());
+    }
+
+    #[test]
+    fn resolved_craft_features_catch_new_ui_aliases_below_l6() {
+        let crates =
+            [c_feat("wordcraft-mcp", "craft", &["new-alias"]), c_feat("wordcraft-ui-egui", "craft", &["new-alias"]), c("wordcraft-doc", &[])];
+        let violations = check_craft_trees(&crates, |name| {
+            assert_eq!(name, "wordcraft-mcp");
+            Ok("0 wordcraft-mcp v1 []\n1 common v1 [picker]\n2 rfd v1 []\n1 craft v1 [new-alias]\n2 common v1 [picker] (*)".into())
+        })
+        .unwrap();
+        assert!(matches!(&violations[..], [Violation::UiBelowL6 { layer: 5, dep, .. }] if dep.contains("rfd")));
+    }
+
+    #[test]
+    fn resolved_craft_features_do_not_inherit_a_siblings_ui() {
+        let tree = "0 wordcraft-mcp v1 []\n1 common v1 [picker]\n2 rfd v1 []\n1 craft v1 [control]\n2 common v1 []";
+        assert_eq!(craft_ui_dependency(tree).unwrap(), None);
+    }
+
+    #[test]
+    fn incomplete_craft_tree_cannot_pass_the_layer_check() {
+        assert!(craft_ui_dependency("0 wordcraft-mcp v1 []").is_err());
+        assert!(craft_ui_dependency("0 wordcraft-mcp v1 []\n1 craft v1 []\n3 egui v1 []").is_err());
     }
 
     #[test]
@@ -409,5 +529,60 @@ mod tests {
         assert_eq!(doc.deps[1].features, vec!["derive"]);
         assert_eq!(doc.deps[2].kind, Dev);
         assert!(check(&g).is_empty());
+    }
+
+    #[test]
+    fn craft_ui_features_from_package_features_table_flagged() {
+        let meta: Value = serde_json::from_str(
+            r#"{"packages":[
+                {
+                    "name": "wordcraft-mcp",
+                    "dependencies": [
+                        {"name": "craft", "kind": null, "features": ["automation"]},
+                        {"name": "craft", "rename": "craft_opt", "kind": null, "optional": true, "features": []}
+                    ],
+                    "features": {
+                        "gui": ["craft/ui"],
+                        "weak": ["craft?/window"],
+                        "renamed": ["craft_opt/ui-app"],
+                        "safe": ["craft/control"]
+                    }
+                },
+                {
+                    "name": "wordcraft-engine",
+                    "dependencies": [
+                        {"name": "craft", "kind": null, "features": []}
+                    ],
+                    "features": {
+                        "safe": ["craft/automation", "craft?/settings"]
+                    }
+                },
+                {
+                    "name": "wordcraft-ui-egui",
+                    "dependencies": [
+                        {"name": "craft", "kind": null, "features": []}
+                    ],
+                    "features": {
+                        "test-ui": ["craft/ui-testing", "craft?/ui"]
+                    }
+                }
+            ]}"#,
+        )
+        .unwrap();
+        let g = from_metadata(&meta).unwrap();
+        let v = check(&g);
+        let deps: Vec<(&str, &str)> = v
+            .iter()
+            .filter_map(|item| match item {
+                Violation::UiBelowL6 { krate, dep, layer: 5 } => Some((krate.as_str(), dep.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deps,
+            vec![("wordcraft-mcp", "craft[ui-app]"), ("wordcraft-mcp", "craft[ui]"), ("wordcraft-mcp", "craft[window]")],
+            "unexpected violations: {v:?}"
+        );
+        assert_eq!(v.len(), 3, "non-UI features and L6 crates must not be flagged: {v:?}");
     }
 }

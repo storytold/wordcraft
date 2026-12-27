@@ -36,6 +36,9 @@ pub(super) static BUNDLED: &[&[u8]] = &[
     INTER_REGULAR,
     include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
     INTER_SEMIBOLD,
+    include_bytes!("../../../../assets/fonts/Inter-Bold.ttf"),
+    include_bytes!("../../../../assets/fonts/Inter-Italic.ttf"),
+    include_bytes!("../../../../assets/fonts/Inter-BoldItalic.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
 ];
 

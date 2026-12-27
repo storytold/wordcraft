@@ -18,7 +18,7 @@ use super::{settled, word};
 use crate::WordApp;
 use crate::dialogs::host::{Asks, DialogHooks, Keyed, Settle, WordForm, captioned, open_with};
 use crate::options::lengths;
-use crate::widgets::font_box::{CatalogRef, font_picker};
+use crate::widgets::font_box::{CatalogRef, font_picker, name_picked_face};
 
 // ---------------------------------------------------------------------------------------------
 // Drop Cap (#2601)
@@ -117,9 +117,10 @@ impl WordForm for DropCapForm {
             GroupBox::new(word("Options"), None).show(ui, |ui, _| {
                 if let Some(catalog) = self.catalog.get() {
                     Field::new(word("Font:")).show(ui, |ui, _| {
-                        font_picker(word("Font:"), Bind::bound(&mut self.font), catalog, Bind::bound(&mut self.settings), &[], None)
+                        let mut out = font_picker(word("Font:"), Bind::bound(&mut self.font), catalog, Bind::bound(&mut self.settings), &[], None)
                             .enabled(enabled)
                             .show(ui);
+                        name_picked_face(&mut out, &mut self.font, catalog);
                     });
                 }
                 let mut lines = Some(f64::from(self.lines));

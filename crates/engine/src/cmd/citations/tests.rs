@@ -320,6 +320,34 @@ fn table_of_figures_options() {
     }
 }
 
+/// #10814: the References update command refreshes an Equation list after a new caption is added.
+#[test]
+fn update_generated_lists_refreshes_equation_table() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Keep selection\nFormula\n"));
+    s.run("select.text", &json!({"text": "Formula"})).unwrap();
+    s.run("references.caption", &json!({"label": "Equation", "text": "Formula"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Equation"})).unwrap();
+    assert_eq!(list_entries(&s).iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["Equation 1: Formula\t1"]);
+
+    // Add a caption after the generated list: it must remain stale until the user updates it.
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Second formula"})).unwrap();
+    s.run("select.text", &json!({"text": "Second formula"})).unwrap();
+    s.run("references.caption", &json!({"label": "Equation", "text": "Second formula"})).unwrap();
+    assert_eq!(list_entries(&s).iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["Equation 1: Formula\t1"]);
+
+    // Use a unique selection before the generated list so rebuilding it does not shift the selection.
+    s.run("select.text", &json!({"text": "Keep selection"})).unwrap();
+    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(
+        list_entries(&s).iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(),
+        ["Equation 1: Formula\t1", "Equation 2: Second formula\t1"]
+    );
+    assert_eq!(s.selected_text(), "Keep selection");
+}
+
 /// #3013: a table of figures from Word (`TOC \h \z \c "Figure"`, switches in any order) and
 /// hand-typed captions are listed (the label in any case); a caption whose label only starts
 /// with another's is not.
@@ -981,4 +1009,36 @@ fn a_ref_bookmark_before_a_page_break_reads_the_heading_page() {
     assert_eq!(pageref(&s), ("PAGEREF _Ref000000003 \\h".to_string(), "2".to_string()));
     crate::cmd::references::update_fields_in(&mut s, true).unwrap();
     assert_eq!(pageref(&s).1, "2");
+}
+
+/// Update Field rebuilds the contents table first, which lays the document out; the table of
+/// figures then removes its old entries, and its captions' pages must be read from a layout
+/// made after that, not the one that still holds them (#9911).
+#[test]
+fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Front page"));
+    for page in 2..=5 {
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.pageBreak", &json!({})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": format!("Heading on page {page}")})).unwrap();
+        s.run("para.style", &json!({"style": "Heading 1"})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("para.style", &json!({"style": "Normal"})).unwrap();
+        s.run("references.caption", &json!({"label": "Table", "text": format!("On page {page}")})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+    }
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Table"})).unwrap();
+    let inserted = list_entries(&s);
+    assert_eq!(inserted.len(), 4, "{inserted:?}");
+    // Each caption is on its own page, 2 to 5: a page number that fell back to 1 would also stay
+    // the same through the update.
+    for (entry, page) in inserted.iter().zip(2..=5) {
+        assert!(entry.0.ends_with(&format!("\t{page}")), "{inserted:?}");
+    }
+    s.run("references.updateFields", &json!({"all": true})).unwrap();
+    assert_eq!(list_entries(&s), inserted);
 }

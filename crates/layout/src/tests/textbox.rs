@@ -344,6 +344,65 @@ fn inline_box_that_resizes_to_fit_takes_its_texts_height() {
 /// the next page, as in Word).
 const FILLER: usize = 20;
 
+/// #5060: a warped text box inside a group (WordArt in a Word 2007 locked canvas) is drawn bent
+/// and stretched over its frame, as one on its own is, by the PDF export too (it draws the page
+/// one item at a time); without the warp its text is plain.
+#[test]
+fn a_warped_text_box_in_a_group_is_drawn_bent() {
+    use kurbo::Shape as _;
+    use wordcraft_doc::para::{Anchor, Float, GroupChild, ShapeKind, Wrap};
+    let drawn = |warp: Option<wordcraft_doc::wordart::TextWarp>| {
+        let mut d = Document::from_text("Under the group.");
+        let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Wide", Default::default()))]);
+        let member = InlineObject::Shape {
+            kind: ShapeKind::TextBox,
+            w: 200.0,
+            h: 60.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            float: Float::default(),
+            story: Some(id),
+            effects: Default::default(),
+            freeform: None,
+            extra: wordcraft_doc::connector::ShapeExtra { warp, ..Default::default() },
+        };
+        let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 20.0, y: 20.0, ..Default::default() };
+        let group = InlineObject::Group {
+            w: 240.0,
+            h: 100.0,
+            float,
+            ch_w: 240.0,
+            ch_h: 100.0,
+            children: vec![GroupChild { x: 20.0, y: 20.0, obj: member }],
+            canvas: None,
+        };
+        d.insert_object(&Pos::body(0, 0), group, &Default::default()).unwrap();
+        let l = lay(&d);
+        let page = &l.pages[0];
+        let arts = |draws: Vec<crate::display::Draw>| {
+            draws
+                .into_iter()
+                .filter_map(|i| match i {
+                    crate::display::Draw::Art { path, .. } => Some(path.bounding_box()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // The page as drawn on screen, and one item at a time as the PDF export draws it.
+        let shown = crate::display::ItemDisplay::new(&d, page);
+        let opts = Default::default();
+        let per_item = page.header.iter().chain(&page.footer).chain(&page.items).flat_map(|it| shown.draws(it, &opts)).collect();
+        (arts(crate::display::page_display(&d, page, &opts)), arts(per_item))
+    };
+    let (bent, per_item) = drawn(wordcraft_doc::wordart::TextWarp::new("textChevron"));
+    let [art] = bent.as_slice() else { panic!("one bent text: {bent:?}") };
+    // Stretched over the 200 pt frame inside its 7.2 pt margins.
+    assert!((art.width() - 185.6).abs() < 2.0, "{art:?}");
+    assert_eq!(per_item, bent, "the PDF export draws it bent too");
+    assert_eq!(drawn(None), (Vec::new(), Vec::new()), "plain text without a warp");
+}
+
 /// A floating box that resizes to fit its text takes its text's height too, both where it is
 /// drawn and the room the text beside it wraps around (an OpenDocument frame without a height).
 #[test]
@@ -534,4 +593,308 @@ fn a_linked_box_on_an_even_page_splits_the_text_at_its_size_there() {
     assert_eq!(drawn_w, own_w, "drawn 90 pt wide on page 2");
     assert!(drawn > 0);
     assert_eq!(drawn, own, "the first box takes the text that fits it on page 2");
+}
+
+/// #9786: a linked box in a header sized as a share of the margin takes its part of the chain's
+/// text at the size it is drawn in the header, as a box that size by its own width does.
+#[test]
+fn a_linked_box_in_a_header_sized_by_a_share_splits_the_text_at_its_drawn_size() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past the first little box. ".repeat(12);
+    let chain = |rel: bool| {
+        let mut d = Document::from_text("one\ntwo");
+        let w = if rel { 72.0 } else { d.last_section.text_width() };
+        let rel_w = rel.then_some(RelSize { from: SizeFrom::Margin, pct: 100_000 });
+        let a = text_box_with(&mut d, 0, &text, w, 60.0, TextBody::default(), Float { rel_w, ..super::page_float(72.0, 72.0) });
+        let b = text_box_with(&mut d, 1, "", 144.0, 400.0, TextBody::default(), super::page_float(72.0, 300.0));
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        // Both boxes' paragraphs become the header's.
+        let blocks = std::mem::replace(&mut d.body, Document::from_text("body").body);
+        let hid = d.add_part(PartKind::Header, blocks);
+        d.last_section.headers.default = Some(hid);
+        let l = lay(&d);
+        let header = &l.pages[0].header;
+        let w = header
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Object { rect, text_box: Some(s), .. } if *s == a => Some(*rect),
+                _ => None,
+            })
+            .min_by(|p, q| (p.y, p.x).partial_cmp(&(q.y, q.x)).unwrap())
+            .unwrap()
+            .w;
+        // The lines both boxes show: fewer when the first box takes more of the text.
+        let shown: usize = header
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: StoryRef::Part(s), l0, l1, .. } if *s == a => Some(l1 - l0),
+                _ => None,
+            })
+            .sum();
+        (w, shown)
+    };
+    let (drawn_w, drawn) = chain(true);
+    let (own_w, own) = chain(false);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at in the header");
+}
+
+/// The width the first of two linked boxes is drawn at in the header of page `page`, and the
+/// lines of the chain's text it shows. The first box is sized as a share of the inside margin
+/// (`rel`), else is `fixed` wide; the page's left and right margins are 36 and 108 pt. `place`
+/// gives the header part to the sections of a two-paragraph body.
+fn first_header_box(rel: bool, fixed: f32, page: usize, place: impl Fn(&mut Document, u32)) -> (f32, usize) {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past the first little box. ".repeat(12);
+    let mut d = Document::from_text(
+        "one
+two",
+    );
+    d.last_section.margin_left = 36.0;
+    d.last_section.margin_right = 108.0;
+    let w = if rel { 72.0 } else { fixed };
+    let rel_w = rel.then_some(RelSize { from: SizeFrom::InsideMargin, pct: 100_000 });
+    let a = text_box_with(&mut d, 0, &text, w, 60.0, TextBody::default(), Float { rel_w, ..super::page_float(0.0, 72.0) });
+    let b = text_box_with(&mut d, 1, "", 144.0, 400.0, TextBody::default(), super::page_float(200.0, 300.0));
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let blocks = std::mem::replace(
+        &mut d.body,
+        Document::from_text(
+            "body
+more",
+        )
+        .body,
+    );
+    let hid = d.add_part(PartKind::Header, blocks);
+    place(&mut d, hid);
+    let l = lay(&d);
+    let header = &l.pages[page].header;
+    let w = header
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Object { rect, text_box: Some(s), .. } if *s == a => Some(*rect),
+            _ => None,
+        })
+        .min_by(|p, q| (p.y, p.x).partial_cmp(&(q.y, q.x)).unwrap())
+        .unwrap()
+        .w;
+    let shown: usize = header
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Part(s), l0, l1, .. } if *s == a => Some(l1 - l0),
+            _ => None,
+        })
+        .sum();
+    (w, shown)
+}
+
+/// Ends the first section of `d` after its first paragraph, with the last section's props changed
+/// by `f`.
+fn split_section(d: &mut Document, f: impl Fn(&mut wordcraft_doc::section::SectionProps)) {
+    let mut s = d.last_section.clone();
+    f(&mut s);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(s));
+}
+
+/// #9786 review: a linked box in a section's first-page header, sized as a share of the inside
+/// margin, takes its part of the text at its size on that page when the section's numbers start
+/// at 2: the inside margin is then the left one, 36 pt (108 pt on an odd page).
+#[test]
+fn a_linked_box_in_a_first_page_header_numbered_even_splits_the_text_at_its_size_there() {
+    let place = |d: &mut Document, hid: u32| {
+        d.last_section.title_page = true;
+        d.last_section.page_num_start = Some(2);
+        d.last_section.headers.first = Some(hid);
+    };
+    let (drawn_w, drawn) = first_header_box(true, 0.0, 0, place);
+    let (own_w, own) = first_header_box(false, 36.0, 0, place);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at on page 2");
+}
+
+/// #10411 review: an odd-page section whose numbers are set to start at 2 starts at 3, so a
+/// linked box in its first-page header, sized by the inside margin, splits the text at its size
+/// on an odd page (108 pt).
+#[test]
+fn a_linked_box_in_a_first_page_header_of_an_odd_page_section_numbered_from_2_splits_at_its_odd_size() {
+    let place = |d: &mut Document, hid: u32| {
+        split_section(d, |_| {});
+        d.last_section.start = SectionStart::OddPage;
+        d.last_section.title_page = true;
+        d.last_section.page_num_start = Some(2);
+        d.last_section.headers.first = Some(hid);
+    };
+    let (drawn_w, drawn) = first_header_box(true, 0.0, 1, place);
+    let (own_w, own) = first_header_box(false, 108.0, 1, place);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at on page 3");
+}
+
+/// #10411 review: an even-page section with a different first page and no restart of its numbers
+/// begins on an even page, so a linked box in its first-page header, sized by the inside margin,
+/// splits the text at its size there (36 pt).
+#[test]
+fn a_linked_box_in_a_first_page_header_of_an_even_page_section_without_restart_splits_at_its_even_size() {
+    let place = |d: &mut Document, hid: u32| {
+        split_section(d, |_| {});
+        d.last_section.start = SectionStart::EvenPage;
+        d.last_section.title_page = true;
+        d.last_section.headers.first = Some(hid);
+    };
+    let (drawn_w, drawn) = first_header_box(true, 0.0, 1, place);
+    let (own_w, own) = first_header_box(false, 36.0, 1, place);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at on page 2");
+}
+
+/// #10411 review: a first-page header named by a section without a different first page, so not
+/// shown there, takes its size from the later section that inherits it and shows it: there
+/// numbered from 1, an odd page (108 pt), not from 2 as the section naming it.
+#[test]
+fn a_linked_box_in_an_inherited_first_page_header_splits_at_its_size_where_it_shows() {
+    let place = |d: &mut Document, hid: u32| {
+        split_section(d, |s| {
+            s.page_num_start = Some(2);
+            s.headers.first = Some(hid);
+        });
+        d.last_section.title_page = true;
+        d.last_section.page_num_start = Some(1);
+    };
+    let (drawn_w, drawn) = first_header_box(true, 0.0, 1, place);
+    let (own_w, own) = first_header_box(false, 108.0, 1, place);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at in the section showing it");
+}
+
+/// #10411 review: a section with a different first page that starts continuously on the page
+/// before shows no first-page header, so the header it inherits takes its size from the later
+/// section that starts a page and shows it: numbered from 1 there, an odd page (108 pt), not
+/// from 2 as the continuous section.
+#[test]
+fn a_linked_box_in_a_first_page_header_skips_a_continuous_section_that_does_not_show_it() {
+    let place = |d: &mut Document, hid: u32| {
+        d.body = Document::from_text("body\nmore\nend").body;
+        split_section(d, |s| s.headers.first = Some(hid));
+        let mut b = d.last_section.clone();
+        b.start = SectionStart::Continuous;
+        b.title_page = true;
+        b.page_num_start = Some(2);
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Box::new(b));
+        d.last_section.start = SectionStart::NextPage;
+        d.last_section.title_page = true;
+        d.last_section.page_num_start = Some(1);
+    };
+    let (drawn_w, drawn) = first_header_box(true, 0.0, 1, place);
+    let (own_w, own) = first_header_box(false, 108.0, 1, place);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at in the section showing it");
+}
+
+/// A shared first-page part is first shown by a section that starts on a page despite its
+/// continuous/next-column break. Return the drawn width and the end of the first box's text.
+fn shared_first_part_box(start: SectionStart, footer: bool, relative: bool, fixed: f32) -> (f32, usize) {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let mut d = Document::from_text("one\ntwo");
+    let text = "Words that run on well past the first little box. ".repeat(12);
+    let rel_w = relative.then_some(RelSize { from: SizeFrom::InsideMargin, pct: 100_000 });
+    let a = text_box_with(
+        &mut d,
+        0,
+        &text,
+        if relative { 72.0 } else { fixed },
+        60.0,
+        TextBody::default(),
+        Float { rel_w, ..super::page_float(0.0, 72.0) },
+    );
+    let b = text_box_with(&mut d, 1, "", 144.0, 400.0, TextBody::default(), super::page_float(200.0, 300.0));
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let blocks = std::mem::replace(&mut d.body, Document::from_text("before\nmiddle\nafter").body);
+    let part = d.add_part(if footer { PartKind::Footer } else { PartKind::Header }, blocks);
+    let mut first = d.last_section.clone();
+    if footer {
+        first.footers.first = Some(part);
+    } else {
+        first.headers.first = Some(part);
+    }
+    let mut middle = d.last_section.clone();
+    middle.start = start;
+    middle.title_page = true;
+    middle.margin_left = 48.0;
+    middle.margin_right = 120.0;
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(first));
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Box::new(middle));
+    if start == SectionStart::Continuous {
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+    }
+    d.last_section.start = SectionStart::NextPage;
+    d.last_section.title_page = true;
+    d.last_section.margin_left = 72.0;
+    d.last_section.margin_right = 180.0;
+    let l = lay(&d);
+    let page = l.pages.iter().find(|p| p.section == 1 && p.hf_slot == HfSlot::First).expect("middle section begins a page");
+    assert!(page.number.is_multiple_of(2), "the inside margin is on the left on this page");
+    assert_eq!(if footer { page.footer_story } else { page.header_story }, Some(part));
+    let later = l.pages.iter().find(|p| p.section == 2 && p.hf_slot == HfSlot::First).expect("last section begins a page");
+    assert!(!later.number.is_multiple_of(2), "the later inside margin is on the right");
+    assert_eq!(if footer { later.footer_story } else { later.header_story }, Some(part));
+    let items = if footer { &page.footer } else { &page.header };
+    let width = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Object { rect, text_box: Some(s), .. } if *s == a => Some(rect.w),
+            _ => None,
+        })
+        .expect("first linked box is drawn");
+    let end = items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Part(s), para, l1, .. } if *s == a => {
+                l1.checked_sub(1).and_then(|k| para.lines.get(k)).map(|line| line.stop)
+            }
+            _ => None,
+        })
+        .max()
+        .expect("first box shows text");
+    (width, end)
+}
+
+#[test]
+fn linked_boxes_in_shared_first_parts_split_at_the_first_rendered_sections_width() {
+    for start in [SectionStart::Continuous, SectionStart::NextColumn] {
+        for footer in [false, true] {
+            let (drawn_w, drawn) = shared_first_part_box(start, footer, true, 0.0);
+            let (own_w, own) = shared_first_part_box(start, footer, false, 48.0);
+            let (_, later) = shared_first_part_box(start, footer, false, 180.0);
+            assert!((drawn_w - own_w).abs() < 0.01 && (own_w - 48.0).abs() < 0.01, "{drawn_w} {own_w}");
+            assert_ne!(own, later, "the later section's width must split the text differently");
+            assert_eq!(drawn, own, "the first rendered part uses its page's section");
+        }
+    }
+}
+
+/// #6770 review: a text box that fits its text keeps the height of its text whatever share of a
+/// height it holds (Word for Windows: five lines 120.95 pt high where half the margin is 346.9 pt).
+#[test]
+fn a_fitted_box_keeps_its_text_height_over_a_share_of_a_height() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past a narrow box. ".repeat(3);
+    let fitted = |rel: bool| {
+        let mut d = Document::from_text("one");
+        let rel_h = rel.then_some(RelSize { from: SizeFrom::Margin, pct: 50_000 });
+        let body = TextBody { auto_fit: true, ..Default::default() };
+        let id = text_box_with(&mut d, 0, &text, 144.0, 20.0, body, Float { rel_h, ..super::page_float(72.0, 72.0) });
+        frame_of(&lay(&d), id).h
+    };
+    let (shared, own) = (fitted(true), fitted(false));
+    assert!((shared - own).abs() < 0.01 && own < 200.0, "{shared}, not {own}");
 }

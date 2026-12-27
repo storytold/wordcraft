@@ -57,6 +57,15 @@ pub struct Style {
     /// the default character, table and list styles something other than the English ids.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
+    /// The style's list came from a based-on style's level-only numbering at read time; rejecting
+    /// a change in that style recomputes it. Native JSON keeps it; DOCX writes the style with
+    /// level-only numbering, and the reader derives it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub numbering_from_base: bool,
+    /// The old side of the style's paragraph change named only a level; rejecting keeps that
+    /// list inherited from the based-on style, while an explicit old list stays explicit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_numbering_from_base: bool,
     /// Table style: conditional formatting for header row, banding etc.
     pub table: Option<TableStyleParts>,
 }
@@ -430,7 +439,19 @@ impl TableStyleParts {
     }
 }
 
+/// Whether a table style named `name` is Word's built-in Normal Table (see
+/// [`Style::is_normal_table`]).
+pub fn is_normal_table_name(name: &str) -> bool {
+    ["Normal Table", "Table Normal"].iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
 impl Style {
+    /// Whether this is Word's built-in Normal Table. Word goes by the name, in either order and
+    /// any case, not by the id or `w:default`; `TableNormal` in one word is just another style
+    /// (measured in Word for Windows).
+    pub fn is_normal_table(&self) -> bool {
+        self.kind == StyleKind::Table && is_normal_table_name(&self.name)
+    }
     /// Table style part `p` as this style alone sets it (the whole table's text formatting and
     /// paragraph alignment are the style's own).
     pub fn table_part(&self, p: TablePart) -> PartFormat {
@@ -498,9 +519,31 @@ impl Default for StyleSheet {
 
 /// The default heading colour.
 pub const HEADING_BLUE: Rgb = Rgb(0x0F, 0x47, 0x61);
-/// Default body/heading fonts (theme minor/major). Substituted by layout when not installed.
-pub const BODY_FONT: &str = "Aptos";
-pub const HEADING_FONT: &str = "Aptos Display";
+/// Default body/heading fonts (theme minor/major): Inter, which is bundled, so a new document never
+/// names a missing font. Both constants name the same family.
+pub const BODY_FONT: &str = "Inter";
+pub const HEADING_FONT: &str = "Inter";
+
+/// Font families for a new built-in style sheet. These are local to the
+/// sheet and don't change the defaults for other documents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontTheme {
+    /// Document defaults and Heading 3 through Heading 9.
+    pub body: String,
+    /// Title, Heading 1 and Heading 2.
+    pub heading: String,
+}
+
+impl Default for FontTheme {
+    fn default() -> Self {
+        Self { body: BODY_FONT.into(), heading: HEADING_FONT.into() }
+    }
+}
+
+/// The font of text that no run, style or document default names a font for: Word draws it in
+/// Times New Roman, so a file that names no font anywhere opens as it does in Word (#10367). New
+/// documents name [`BODY_FONT`] in their defaults, so they never fall back to it.
+pub const UNNAMED_FONT: &str = "Times New Roman";
 
 fn chr() -> CharProps {
     CharProps::default()
@@ -525,8 +568,16 @@ impl StyleSheet {
 
     /// The built-in style set used for new documents.
     pub fn builtin() -> Self {
+        Self::builtin_with_theme(&FontTheme::default())
+    }
+
+    /// Build the same styles with a host's choice of body and heading families.
+    /// The family names become ordinary font properties in the returned sheet.
+    pub fn builtin_with_theme(theme: &FontTheme) -> Self {
+        let body = theme.body.as_str();
+        let heading = theme.heading.as_str();
         let mut s = StyleSheet {
-            default_chr: CharProps { font: Some(BODY_FONT.into()), size: Some(12.0), kern: Some(1.0), lang: Some("en-US".into()), ..chr() },
+            default_chr: CharProps { font: Some(body.into()), size: Some(12.0), kern: Some(1.0), lang: Some("en-US".into()), ..chr() },
             default_para: ParaProps {
                 space_after: Some(8.0),
                 space_before: Some(0.0),
@@ -559,15 +610,15 @@ impl StyleSheet {
             ..p_style()
         });
         let heads: [(f32, f32, f32, Option<bool>, Rgb, &str); 9] = [
-            (20.0, 18.0, 4.0, None, HEADING_BLUE, HEADING_FONT),
-            (16.0, 8.0, 4.0, None, HEADING_BLUE, HEADING_FONT),
-            (14.0, 8.0, 4.0, None, HEADING_BLUE, BODY_FONT),
-            (12.0, 4.0, 2.0, Some(true), HEADING_BLUE, BODY_FONT),
-            (12.0, 4.0, 2.0, None, HEADING_BLUE, BODY_FONT),
-            (12.0, 2.0, 0.0, Some(true), Rgb(0x59, 0x59, 0x59), BODY_FONT),
-            (12.0, 2.0, 0.0, None, Rgb(0x59, 0x59, 0x59), BODY_FONT),
-            (12.0, 0.0, 0.0, Some(true), Rgb(0x27, 0x27, 0x27), BODY_FONT),
-            (12.0, 0.0, 0.0, None, Rgb(0x27, 0x27, 0x27), BODY_FONT),
+            (20.0, 18.0, 4.0, None, HEADING_BLUE, heading),
+            (16.0, 8.0, 4.0, None, HEADING_BLUE, heading),
+            (14.0, 8.0, 4.0, None, HEADING_BLUE, body),
+            (12.0, 4.0, 2.0, Some(true), HEADING_BLUE, body),
+            (12.0, 4.0, 2.0, None, HEADING_BLUE, body),
+            (12.0, 2.0, 0.0, Some(true), Rgb(0x59, 0x59, 0x59), body),
+            (12.0, 2.0, 0.0, None, Rgb(0x59, 0x59, 0x59), body),
+            (12.0, 0.0, 0.0, Some(true), Rgb(0x27, 0x27, 0x27), body),
+            (12.0, 0.0, 0.0, None, Rgb(0x27, 0x27, 0x27), body),
         ];
         for (i, (size, before, after, italic, c, font)) in heads.into_iter().enumerate() {
             let n = i + 1;
@@ -597,7 +648,7 @@ impl StyleSheet {
             based_on: Some("Normal".into()),
             next: Some("Normal".into()),
             para: ParaProps { space_after: Some(4.0), contextual_spacing: Some(true), line_spacing: Some(LineSpacing::Multiple(1.0)), ..para() },
-            chr: CharProps { font: Some(HEADING_FONT.into()), size: Some(28.0), spacing: Some(-0.5), kern: Some(14.0), ..chr() },
+            chr: CharProps { font: Some(heading.into()), size: Some(28.0), spacing: Some(-0.5), kern: Some(14.0), ..chr() },
             priority: Some(10),
             quick: true,
             ..p_style()
@@ -772,6 +823,8 @@ impl StyleSheet {
             id: "TableGrid".into(),
             name: "Table Grid".into(),
             kind: StyleKind::Table,
+            // Without this base Word gives a saved table no cell margins.
+            based_on: Some("TableNormal".into()),
             para: ParaProps { space_after: Some(0.0), line_spacing: Some(LineSpacing::Multiple(1.0)), ..para() },
             priority: Some(59),
             builtin: true,
@@ -791,6 +844,12 @@ impl StyleSheet {
     /// Find by display name (case-insensitive) or id.
     pub fn find(&self, name_or_id: &str) -> Option<&Style> {
         self.get(name_or_id).or_else(|| self.styles.iter().find(|s| s.name.eq_ignore_ascii_case(name_or_id)))
+    }
+    /// Would naming the style `id` `name` give it another style's name (in any case) or id? Not when
+    /// it only keeps its own name.
+    pub fn name_taken(&self, id: &str, name: &str) -> bool {
+        !self.get(id).is_some_and(|s| s.name.eq_ignore_ascii_case(name))
+            && self.styles.iter().any(|s| s.id != id && (s.id == name || s.name.eq_ignore_ascii_case(name)))
     }
     /// The Quick Styles gallery, in priority order.
     pub fn gallery(&self) -> Vec<&Style> {
@@ -834,6 +893,14 @@ impl StyleSheet {
         }
         let mut out = TableStyleProps::default();
         for s in chain {
+            // Word gives a table nothing from Normal Table, whatever the file's definition of it
+            // says, whether the table names it or a style based on it: no paragraph or text
+            // formatting, lines, margins or shading, and no conditional parts (measured in Word
+            // for Windows). The styles based on it add theirs to that.
+            if s.is_normal_table() {
+                out = TableStyleProps::default();
+                continue;
+            }
             out.para.overlay(&s.para);
             out.chr.overlay(&s.chr);
             if let Some(t) = &s.table {
@@ -842,7 +909,12 @@ impl StyleSheet {
         }
         out.para.style = None;
         out.chr.style = None;
+        out.chr.fmt_change = None;
         Some(out)
+    }
+    /// Whether table style `id` is Normal Table or based on it.
+    pub fn table_style_has_normal_table(&self, id: &str) -> bool {
+        self.chain(id).into_iter().any(Style::is_normal_table)
     }
     /// Add or replace a style.
     pub fn upsert(&mut self, st: Style) {
@@ -991,6 +1063,15 @@ mod tests {
     use crate::resolve::ResolvedPara;
 
     #[test]
+    fn inherited_numbering_flag_survives_json() {
+        let st = Style { id: "Mid".into(), numbering_from_base: true, ..Default::default() };
+        let json = serde_json::to_string(&st).unwrap_or_default();
+        assert!(json.contains("\"numberingFromBase\":true"), "{json}");
+        let back: Style = serde_json::from_str(&json).unwrap_or_default();
+        assert!(back.numbering_from_base, "the inheritance flag is persisted in native JSON");
+    }
+
+    #[test]
     fn adjust_right_indent_inherits_and_can_be_overridden() {
         let resolved = StyleSheet::empty().resolve_para(&ParaProps::default());
         assert!(resolved.adjust_right_indent);
@@ -1012,6 +1093,25 @@ mod tests {
         let json = serde_json::to_value(ParaProps { adjust_right_indent: Some(false), ..Default::default() }).unwrap();
         assert_eq!(json["adjustRightIndent"], false);
         assert_eq!(serde_json::from_value::<ParaProps>(json).unwrap().adjust_right_indent, Some(false));
+    }
+
+    /// #7104: a host can choose the families for one sheet without changing
+    /// the defaults of the next document it creates.
+    #[test]
+    fn builtin_font_theme_separates_body_and_heading_styles() {
+        let theme = FontTheme { body: "Body face".into(), heading: "Heading face".into() };
+        let sheet = StyleSheet::builtin_with_theme(&theme);
+        let font = |style: &str| sheet.resolve_char(Some(style), &CharProps::default()).font;
+        assert_eq!(font("Normal"), theme.body);
+        assert_eq!(font("Title"), theme.heading);
+        for level in 1..=9 {
+            let expected = if level <= 2 { &theme.heading } else { &theme.body };
+            assert_eq!(&font(&format!("Heading{level}")), expected);
+        }
+        let defaults = StyleSheet::builtin();
+        assert_eq!(defaults.default_chr.font.as_deref(), Some(BODY_FONT));
+        assert_eq!(defaults.resolve_char(Some("Heading1"), &CharProps::default()).font, HEADING_FONT);
+        assert_eq!(defaults, StyleSheet::builtin_with_theme(&FontTheme::default()));
     }
 
     #[test]
@@ -1091,6 +1191,69 @@ mod tests {
         let s = StyleSheet::builtin();
         let t = s.table_style("GridTable4AccentBlue").map(|t| t.parts);
         assert_eq!(t.map(|t| (t.band_size, t.col_band_size)), Some((Some(1), Some(1))));
+    }
+
+    /// Word gives a table nothing from Normal Table, whatever the file says, and goes by the name:
+    /// measured in Word for Windows with each set in the style, the table naming it or a style
+    /// based on it.
+    #[test]
+    fn normal_table_gives_a_table_nothing() {
+        let mut s = StyleSheet::builtin();
+        let parts = || TableStyleParts {
+            borders: Some(Borders::all(Border::single(2.0))),
+            fill: Some(Rgb(0xFF, 0, 0)),
+            cell_margins: Some([0.0, 10.0, 0.0, 10.0]),
+            header_fill: Some(Rgb(0xFF, 0, 0)),
+            ..Default::default()
+        };
+        let table = |id: &str, name: &str, based_on: Option<&str>, table: Option<TableStyleParts>| Style {
+            id: id.into(),
+            name: name.into(),
+            kind: StyleKind::Table,
+            based_on: based_on.map(Into::into),
+            para: ParaProps { align: table.as_ref().map(|_| Align::Center), ..Default::default() },
+            chr: CharProps { size: table.as_ref().map(|_| 24.0), ..Default::default() },
+            table,
+            ..Default::default()
+        };
+        // Nor from Normal Table's own base: measured with Normal Table based on a style that sets a
+        // centred paragraph, larger text and cell margins, which a table naming that style gets.
+        s.upsert(Style {
+            id: "Base".into(),
+            name: "Base".into(),
+            kind: StyleKind::Table,
+            para: ParaProps { space_after: Some(7.0), ..Default::default() },
+            chr: CharProps { bold: Some(true), ..Default::default() },
+            table: Some(TableStyleParts { band_fill: Some(Rgb(0, 0, 0xFF)), first_col_fill: Some(Rgb(0, 0xFF, 0)), ..Default::default() }),
+            ..Default::default()
+        });
+        let base = s.table_style("Base").unwrap();
+        assert_eq!((base.para.space_after, base.chr.bold, base.parts.band_fill), (Some(7.0), Some(true), Some(Rgb(0, 0, 0xFF))));
+        s.upsert(table("TableNormal", "Normal Table", Some("Base"), Some(parts())));
+        s.upsert(table("Child", "Child", Some("TableNormal"), None));
+        s.upsert(table("Own", "Own", Some("TableNormal"), Some(parts())));
+        s.upsert(table("Grandchild", "Grandchild", Some("Own"), None));
+        s.upsert(table("Alone", "Alone", None, None));
+        for id in ["TableNormal", "Child"] {
+            assert_eq!(s.table_style(id).unwrap(), TableStyleProps::default(), "{id}");
+            assert!(s.table_style_has_normal_table(id), "{id}");
+        }
+        for id in ["Own", "Grandchild"] {
+            let st = s.table_style(id).unwrap();
+            assert_eq!((st.parts, st.para.align, st.chr.size), (parts(), Some(Align::Center), Some(24.0)), "{id}");
+            assert_eq!((st.para.space_after, st.chr.bold), (None, None), "{id}: nothing from Normal Table's base");
+            assert!(s.table_style_has_normal_table(id), "{id}");
+        }
+        assert!(!s.table_style_has_normal_table("Alone"));
+        assert!(!s.table_style_has_normal_table("Gone"));
+        let named = |name: &str| table("X", name, None, None).is_normal_table();
+        assert!(named("Normal Table") && named("normal table") && named("Table Normal"));
+        assert!(!named("TableNormal") && !named("Foo"), "one word, or another name");
+        let not_a_table = Style { name: "Normal Table".into(), kind: StyleKind::Paragraph, ..Default::default() };
+        assert!(!not_a_table.is_normal_table());
+        // Table Grid has Normal Table as its base as in Word's files, or Word gives a saved table
+        // no cell margins.
+        assert!(StyleSheet::builtin().table_style_has_normal_table("TableGrid"));
     }
 
     /// A table style based on another inherits what it doesn't set itself; borders merge edge by

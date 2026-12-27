@@ -48,11 +48,14 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                 page.set(Some(readouts(&mut a, ui)));
             }
         });
-    if let (Some(page), Some(group), Ok(mut a)) = (page.get(), group.get(), app.try_borrow_mut()) {
+    if let (Some((page, whole)), Some(group), Ok(mut a)) = (page.get(), group.get(), app.try_borrow_mut()) {
         // The texts scroll under the controls, and one shown only in part isn't drawn; the page is always shown, so
-        // the controls have the bar less the page and the bar's pads and gaps.
-        let room = bar.output.response.rect.width() - page.width() - STATUS_FIT_GAP;
-        if a.chrome.status_fit.note(step, group.width(), room) {
+        // the controls have the bar less the whole page and the bar's pads and gaps.
+        let room = bar.output.response.rect.width() - whole - STATUS_FIT_GAP;
+        // When the readouts after the page fit at their least, the bar narrows them instead of scrolling them, the
+        // page last: a page it cut means this step leaves the readouts too little room, whatever the room says.
+        let width = if page.width() + 0.5 < whole { group.width().max(room + 1.0) } else { group.width() };
+        if a.chrome.status_fit.note(step, width, room) {
             ui.ctx().request_repaint();
         }
     }
@@ -85,13 +88,21 @@ fn page_in_view(app: &mut WordApp) -> (usize, usize) {
     (page, l.pages.len())
 }
 
-/// The members before the controls: what the document is and where the caret is. Returns the page item's rect.
-fn readouts(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
+/// The members before the controls: what the document is and where the caret is. Returns the page item's rect and
+/// the width it takes whole.
+fn readouts(app: &mut WordApp, ui: &mut Ui) -> (egui::Rect, f32) {
     let (page, pages) = page_in_view(app);
     let text = crate::i18n::fmt(tl!("Page {page} of {pages}"), &[("page", &page.to_string()), ("pages", &pages.to_string())]);
     // Bound to Go To, which opens its tab: the tooltip ends with Go To's key as this platform writes it
     // ("Go To (Ctrl+Alt+G)", "Go To (⌘⌥G)" on macOS, #3172).
-    let page = Button::command(CommandRef::new("edit.goto")).label(text).variant(Variant::GHOST).tooltip(tl!("Go To").to_string()).show(ui);
+    let page = |ui: &mut Ui| {
+        Button::command(CommandRef::new("edit.goto")).label(text.clone()).variant(Variant::GHOST).tooltip(tl!("Go To").to_string()).show(ui)
+    };
+    let whole = craft::ui::layout::measure_slot(ui, f32::INFINITY, |ui| {
+        page(ui);
+    })
+    .x;
+    let page = page(ui);
     count(app, ui);
     if app.session.sel.focus.story != StoryRef::Body && !crate::canvas::in_text_box(app) {
         let label = match crate::canvas::part_kind(app, app.session.sel.focus.story) {
@@ -114,7 +125,7 @@ fn readouts(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
         let text = message.text.clone();
         message.tooltip(text).show(ui);
     }
-    page.response.rect
+    (page.response.rect, whole)
 }
 
 /// The transient status message, or the kept comment-draft notice shown in its place.

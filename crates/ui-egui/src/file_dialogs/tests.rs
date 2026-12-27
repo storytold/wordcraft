@@ -78,6 +78,69 @@ fn status_text(a: &WordApp) -> String {
     a.status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
 }
 
+#[test]
+fn insert_object_picks_a_file_and_inserts_its_contents() {
+    let dir = scratch("insert-object");
+    let path = dir.join("quote.txt");
+    std::fs::write(&path, "Imported quotation").unwrap();
+    let (mut a, files) = async_app();
+
+    a.run("insert.object", json!({})).unwrap();
+    assert_eq!(request(&files, 0).purpose, "object");
+    answer(&files, None);
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(!a.session.dirty);
+
+    a.run("insert.object", json!({})).unwrap();
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Imported quotation"));
+    assert!(a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn object_picker_result_does_not_insert_into_a_replacement_document() {
+    let dir = scratch("object-replaced-document");
+    let path = dir.join("object.txt");
+    std::fs::write(&path, "Text from the picked file").unwrap();
+    let (mut a, files) = async_app();
+    let original = a.session.document_id();
+    a.run("insert.object", json!({})).unwrap();
+    a.execute("file.closeDocument", json!({"force": true})).unwrap();
+    assert_ne!(a.session.document_id(), original);
+
+    answer(&files, Some(&path.to_string_lossy()));
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert_eq!(status_text(&a), error);
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty());
+    assert!(!a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn browse_in_wordcraft_keeps_the_pending_object_insertion() {
+    let dir = scratch("object-fallback");
+    let path = dir.join("object.txt");
+    std::fs::write(&path, "Text from the picked file").unwrap();
+    let (mut a, files) = async_app();
+    let original = a.session.document_id();
+    a.run("insert.object", json!({})).unwrap();
+    a.run("ui.backstage", json!({"value": true, "page": "open"})).unwrap();
+    assert!(a.ui.backstage);
+    a.run("ui.fileBrowser", json!({"folder": dir})).unwrap();
+    assert!(!a.ui.backstage);
+    let fallback = request(&files, 1);
+    assert!(fallback.fallback);
+    assert_eq!(fallback.purpose, "object");
+
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(a.session.document_id(), original);
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Text from the picked file"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// #2445: Save on an imported binary Word file asks for DOCX, preserving the import on Cancel.
 #[test]
 fn imported_word_save_asks_for_docx_and_preserves_the_original() {
@@ -436,7 +499,7 @@ fn a_second_dialog_while_one_is_open_is_ignored() {
 #[test]
 fn failed_web_saves_restore_the_save_stamps() {
     for id in ["file.save", "file.saveAs"] {
-        for (name, dirty) in [("draft.unsupported", true), ("draft.docx", true), ("draft.docx", false)] {
+        for (name, dirty) in [("draft.unsupported", true), ("draft.docx", true), ("draft.docx", false), ("draft.pdf", true)] {
             // PLAN(shell-w6): the web save is a `Files::save` ticket answered `Picked::Failed`.
             let files = Arc::new(ScriptedFiles::answering([Picked::Failed("host refused".into())]).in_browser());
             let mut a = app_over(&files, wordcraft_doc::Document::from_text(UNSAVED));
@@ -461,6 +524,7 @@ fn failed_web_saves_restore_the_save_stamps() {
                 a.settle_saves();
                 assert!(status_text(&a).contains("host refused"), "{id}: {name}: {}", status_text(&a));
             }
+            assert!(a.export_error.is_empty(), "{id}: {name} is a save, even when the format leaves the document dirty");
             assert_eq!(a.session.doc.core, core_before, "{id}: {name}");
             assert_eq!(a.session.doc.settings.zoom, zoom_before, "{id}: {name}");
             assert_eq!(a.session.undo_depth(), undo_before, "{id}: {name}");
@@ -479,6 +543,24 @@ fn failed_web_saves_restore_the_save_stamps() {
         assert!(!a.session.doc.core.created.is_empty() && !a.session.doc.core.modified.is_empty());
         assert!(!a.session.dirty);
     }
+}
+
+/// #7593: a web save to a format that can't be encrypted is refused while Encrypt with Password
+/// is set, so no download hands the browser the document in the clear.
+#[test]
+fn a_web_save_that_cannot_keep_the_password_downloads_nothing() {
+    let files = Arc::new(ScriptedFiles::new().in_browser());
+    let mut a = app_over(&files, wordcraft_doc::Document::from_text(UNSAVED));
+    a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
+    for id in ["file.save", "file.saveAs"] {
+        for name in ["memo.rtf", "memo.txt"] {
+            let result = a.run(id, json!({"path": name}));
+            assert!(result.as_ref().is_err_and(|e| e.contains("password")), "{id}: {name}: {result:?}");
+            assert!(status_text(&a).contains("password"), "{id}: {name}: the refusal is shown: {}", status_text(&a));
+        }
+    }
+    assert!(files.requests().is_empty(), "nothing was handed to the browser");
+    assert!(a.session.dirty && a.session.password.is_some());
 }
 
 /// An explicit web PDF export keeps an existing PDF suffix regardless of ASCII case.
@@ -633,6 +715,48 @@ fn browse_in_wordcraft_keeps_a_pending_exports_format() {
     assert!(again.fallback);
     assert!(again.file_name.as_deref().is_some_and(|n| n.ends_with(".rtf")), "{:?}", again.file_name);
     assert!(again.filters.iter().any(|f| f.extensions.iter().any(|e| e == "rtf")));
+}
+
+/// The save picker chooses a destination. A separate affirmative answer authorizes radio loss.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn word_radio_export_requires_confirmation_for_the_picked_document() {
+    use wordcraft_doc::{StoryRef, control::RadioState};
+
+    let dir = scratch("radio-export-dialog");
+    let output = dir.join("copy.docx");
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.run("developer.checkBox", json!({"title": "Direction"})).unwrap();
+    let start = a.session.doc.control_ranges(StoryRef::Body)[0].start.clone();
+    a.session.doc.control_mut(&start).unwrap().radio = Some(RadioState { form: 1, group: "Direction".into(), default_selected: false });
+
+    let ask = |app: &mut WordApp| {
+        let result = app.finish_pick(AfterPick::Export { ext: "docx".into() }, Some(output.to_string_lossy().into_owned())).unwrap();
+        assert_eq!(result["pending"], "exportRadioChoices");
+        assert!(!output.exists());
+        app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportRadioChoices")).unwrap().id
+    };
+    let ctx = egui::Context::default();
+    let cancelled = ask(&mut a);
+    assert!(a.dialog_host.cancel_by_id(&ctx, cancelled));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(!output.exists());
+
+    let stale = ask(&mut a);
+    let revision = a.session.rev();
+    a.run("text.insert", json!({"text": "Changed after the question opened"})).unwrap();
+    assert_ne!(a.session.rev(), revision);
+    assert!(a.dialog_host.confirm_by_id(&ctx, stale));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(!output.exists(), "approval for an earlier document revision writes nothing");
+
+    let approved = ask(&mut a);
+    assert!(a.dialog_host.confirm_by_id(&ctx, approved));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(output.is_file());
+    assert!(a.session.path.is_none(), "the lossy copy must not become the current document");
+    assert!(a.session.doc.has_radio_controls());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Word XML chosen as the export type wins over a Word 2003 XML file already at that path,
@@ -793,6 +917,8 @@ fn an_imported_sources_file_adds_its_sources() {
 /// A workbook with several sheets (#334) shows Select Table; its answer loads that sheet.
 #[test]
 fn a_workbook_with_several_sheets_asks_which_one() {
+    use egui_kittest::kittest::Queryable;
+
     let dir = scratch("workbook");
     let book = dir.join("people.ods");
     let table = |name: &str, cells: &[&str]| {
@@ -823,7 +949,14 @@ fn a_workbook_with_several_sheets_asks_which_one() {
     assert_eq!(fields["sheets"], json!(["Notes", "Guests"]));
     assert_eq!(fields["headers"], json!(true));
     assert!(a.session.merge.headers.is_empty(), "nothing loads before a sheet is chosen");
-    a.load_recipients(json!({"path": book.to_string_lossy(), "headers": true, "sheet": 2})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1000.0, 750.0)).build_eframe(|_| a);
+    h.run_steps(4);
+    h.get_by_label("Guests").click();
+    h.run_steps(4);
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    let a = h.state();
+    assert!(a.dialog_host.open_dialogs().is_empty(), "choosing a worksheet closes Select Table");
     assert_eq!(a.session.merge.headers, vec!["Name"]);
     assert_eq!(a.session.merge.rows.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -865,6 +998,9 @@ fn add_font_imports_every_selected_file() {
     std::fs::write(&bravo, renamed_font("JetBrainsMono-Regular.ttf", "JetBrains Mono", BRAVO)).unwrap();
 
     let (mut a, files) = async_app();
+    let refreshes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = refreshes.clone();
+    a.services.refresh_user_fonts = Some(Box::new(move || seen.set(seen.get() + 1)));
     a.pick_font();
     assert_eq!(request(&files, 0).kind, PickKind::OpenMany, "Add Font is multi-select");
     let paths: Vec<String> = [&alpha, &junk, &bravo].iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -878,6 +1014,7 @@ fn add_font_imports_every_selected_file() {
     for f in [ALPHA, BRAVO] {
         a.run("font.remove", json!({"family": f})).unwrap();
     }
+    assert_eq!(refreshes.get(), 0, "memory-only imports and removals never refresh a persistent catalog");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -935,6 +1072,143 @@ fn many_failed_fonts_end_with_a_count() {
     let fonts: Vec<(String, Value)> = (0..5).map(|i| format!("/nonexistent/f{i}.ttf")).map(|p| (p.clone(), json!({"path": p}))).collect();
     a.add_fonts(fonts).unwrap();
     assert_eq!(status_text(&a), "Added 0 fonts; 5 couldn't be read: f0.ttf, f1.ttf, f2.ttf and 2 more");
+}
+
+/// #6721: the default local file location is the fallback for document Open and for saving or
+/// exporting an unsaved document. A remembered folder can take priority. Pictures, saved
+/// documents' Save As requests, and unusable default locations keep their existing behavior.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn open_and_save_as_start_in_the_default_local_file_location() {
+    let dir = scratch("default-location");
+    let own = dir.join("Letters");
+    std::fs::create_dir_all(&own).unwrap();
+    let want = Some(own.as_path());
+    let (mut a, files) = async_app();
+    let asked = || files.requests().last().cloned().unwrap();
+    let finish = |a: &mut WordApp| {
+        answer(&files, None);
+        a.poll_file_dialog();
+    };
+
+    a.open_dialog();
+    assert_eq!(asked().default_directory, None, "no folder set: the system's choice");
+    finish(&mut a);
+
+    a.run("file.options", json!({"defaultFileLocation": own.to_string_lossy()})).unwrap();
+    a.open_dialog();
+    assert_eq!(asked().directory, None, "a remembered folder can still take priority");
+    assert_eq!(asked().default_directory.as_deref(), want);
+    finish(&mut a);
+
+    typed(&mut a);
+    a.save_as_dialog();
+    assert_eq!(asked().default_directory.as_deref(), want, "a new document saves there");
+    finish(&mut a);
+    a.export_dialog("pdf");
+    assert_eq!(asked().default_directory.as_deref(), want, "so does Export");
+    finish(&mut a);
+
+    a.print_pdf_dialog();
+    assert_eq!(asked().default_directory.as_deref(), want, "so does Save these pages as PDF");
+    finish(&mut a);
+
+    a.fallback_chooser = true;
+    a.open_dialog();
+    assert!(asked().fallback);
+    assert_eq!(asked().default_directory.as_deref(), want, "the fallback chooser starts there too");
+    finish(&mut a);
+
+    a.pick_picture();
+    assert_eq!(asked().default_directory, None, "pictures are not documents");
+    finish(&mut a);
+
+    a.session.path = Some(dir.join("saved.docx"));
+    a.save_as_dialog();
+    assert_eq!(asked().directory.as_deref(), Some(dir.as_path()), "a saved document starts in its own folder");
+    assert_eq!(asked().default_directory, None);
+    finish(&mut a);
+    a.session.path = None;
+
+    a.session.prefs.default_file_location = Some(r"\\host\share\docs".into());
+    a.open_dialog();
+    assert_eq!(asked().default_directory, None, "a network folder is never offered");
+    finish(&mut a);
+
+    a.session.prefs.default_file_location = Some(own.to_string_lossy().into_owned());
+    std::fs::remove_dir_all(&own).unwrap();
+    a.open_dialog();
+    assert_eq!(asked().default_directory, None, "a folder that is gone is skipped");
+    finish(&mut a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pdf_export_choosers_start_beside_the_open_document() {
+    let dir = scratch("pdf-export-location");
+    let project = dir.join("Project");
+    std::fs::create_dir_all(&project).unwrap();
+    let (mut app, files) = async_app();
+    app.session.path = Some(project.join("Report.docx"));
+
+    app.export_dialog("pdf");
+    let native = request(&files, 0);
+    assert_eq!(native.directory.as_deref(), Some(project.as_path()));
+    assert_eq!(native.file_name.as_deref(), Some("Report.pdf"));
+
+    app.run("ui.fileBrowser", json!({"purpose": "export"})).unwrap();
+    let built_in = request(&files, 1);
+    assert!(built_in.fallback);
+    assert_eq!(built_in.directory, native.directory);
+    assert_eq!(built_in.file_name, native.file_name);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The choice of the starting folder, on its own: what a request becomes with a default folder.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_default_folder_fills_only_what_names_no_folder() {
+    let dir = scratch("default-request");
+    let f = dir.to_str();
+    let open = PickRequest::open("document");
+    assert_eq!(with_default_folder(open.clone(), f, true), open.clone().default_directory(&dir), "Open ignores the open file");
+    let preset = open.clone().default_directory("starter");
+    assert_eq!(with_default_folder(preset.clone(), f, false), preset);
+    let explicit = open.directory("elsewhere");
+    assert_eq!(with_default_folder(explicit.clone(), f, false), explicit);
+    for unrelated in [PickRequest::open("recipients"), PickRequest::open_many("font"), PickRequest::save("template")] {
+        assert_eq!(with_default_folder(unrelated.clone(), f, false), unrelated);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The saved folder is checked again at use: only a full local path to a folder that exists.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_saved_default_folder_is_used_only_while_it_is_usable() {
+    let dir = scratch("usable-default");
+    let own = dir.to_string_lossy().into_owned();
+    assert_eq!(usable_default_location(Some(&own)), Some(dir.clone()));
+    assert_eq!(usable_default_location(Some(&format!("  {own}  "))), Some(dir.clone()), "trimmed");
+    let junk = [
+        None,
+        Some(""),
+        Some("   "),
+        Some("relative/folder"),
+        Some(r"\\host\share"),
+        Some("//host/share"),
+        Some("/no/such/folder/6721"),
+        Some("bad\u{0}path"),
+    ];
+    for saved in junk {
+        assert_eq!(usable_default_location(saved), None, "{saved:?}");
+    }
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "x").unwrap();
+    assert_eq!(usable_default_location(Some(&file.to_string_lossy())), None, "a file is not a folder");
+    assert_eq!(usable_default_location(Some(&"x".repeat(10_000))), None);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Drawn entries have names and selection state, and choosing one still picks its path (#576, #6790).
@@ -1057,27 +1331,367 @@ fn export_writes_a_copy_and_keeps_the_documents_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #6131, browser: exporting a DOCX, ODT or RTF copy downloads it and leaves the document's
-/// unsaved changes and save stamps alone.
+/// #10291: the format buttons deliver copies through the browser's save service, even when
+/// the export has the same format as the open document.
 #[test]
-fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
-    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+fn web_export_buttons_save_copies_and_keep_unsaved_changes() {
+    let files = Arc::new(ScriptedFiles::new().in_browser().hosted().saving_suggested().with_file("draft.docx", b"original".to_vec()));
     let mut a = app_over(&files, wordcraft_doc::Document::new());
     typed(&mut a);
-    for ext in ["docx", "odt", "rtf"] {
-        let revision = a.session.doc.core.revision;
-        let name = format!("copy.{ext}");
-        let result = a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(name.clone())).unwrap();
-        assert_eq!(result["downloaded"], name, "{ext}");
-        let request = files.requests().pop().unwrap();
-        assert_eq!(request.file_name.as_deref(), Some(name.as_str()), "{ext}");
+    a.session.path = Some("draft.docx".into());
+    let core = a.session.doc.core.clone();
+    for ext in ["docx", "odt", "rtf", "xml", crate::print_page::EXPORT_WORD_2003, "pdf", "png"] {
+        a.export_dialog(ext);
+        let request = files.requests().pop().expect("the browser received an export");
+        let name = request.file_name.as_deref().unwrap();
+        assert!(name.ends_with(&format!(".{}", crate::print_page::export_file_ext(ext))), "{name}");
+        assert_ne!(name, "draft.docx");
         assert!(!request.save_as, "{ext}: a copy is never Save As");
-        let bytes = files.file(std::path::Path::new(&name)).unwrap();
-        let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
-        assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED, "{ext}: the copy has the text");
+        let bytes = files.file(std::path::Path::new(name)).expect("the save service received the bytes");
+        match ext {
+            "pdf" => assert!(bytes.starts_with(b"%PDF-")),
+            "png" => assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
+            _ => {
+                let back = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
+                assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED, "{ext}: the copy has the text");
+            }
+        }
         a.settle_saves();
         assert!(a.session.dirty, "{ext}: the document keeps its unsaved changes");
-        assert!(a.session.path.is_none(), "{ext}: the document keeps no file of its own");
-        assert_eq!(a.session.doc.core.revision, revision, "{ext}: the document's save stamps are untouched");
+        assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("draft.docx")), "{ext}: the original path is kept");
+        assert_eq!(a.session.doc.core, core, "{ext}: the document's save stamps are untouched");
     }
+    assert_eq!(files.file(std::path::Path::new("draft.docx")).as_deref(), Some(b"original".as_slice()));
+}
+
+/// An embedded object holding the workbook stored at `part` (#8823).
+fn embedded_workbook(part: &str) -> wordcraft_doc::InlineObject {
+    use wordcraft_doc::graphic::{Embedded, EmbeddedRef};
+    let ole = Embedded {
+        xml: "<w:object/>".into(),
+        refs: vec![EmbeddedRef {
+            id: "rId2".into(),
+            kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package".into(),
+            target: part.into(),
+            external: false,
+        }],
+    };
+    wordcraft_doc::InlineObject::Image {
+        media: String::new(),
+        w: 72.0,
+        h: 36.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: Some(Arc::new(ole)),
+    }
+}
+
+/// A document whose first paragraph holds one embedded workbook per `(part, bytes)`, in order.
+fn with_embedded_workbooks(workbooks: &[(&str, &[u8])]) -> wordcraft_doc::Document {
+    let mut d = wordcraft_doc::Document::new();
+    for (i, (part, bytes)) in workbooks.iter().enumerate() {
+        d.passthrough.insert((*part).into(), Arc::new(bytes.to_vec()));
+        let at = wordcraft_doc::Pos { off: i * wordcraft_doc::para::OBJ.len_utf8(), ..wordcraft_doc::Pos::body(0, 0) };
+        d.insert_object(&at, embedded_workbook(part), &Default::default()).unwrap();
+    }
+    d
+}
+
+/// Select the `n`th object of the first paragraph.
+fn select_object(a: &mut WordApp, n: usize) {
+    let len = wordcraft_doc::para::OBJ.len_utf8();
+    let anchor = wordcraft_doc::Pos { off: n * len, ..wordcraft_doc::Pos::body(0, 0) };
+    let focus = wordcraft_doc::Pos { off: (n + 1) * len, ..anchor.clone() };
+    a.session.set_selection(wordcraft_engine::Selection { anchor, focus });
+}
+
+/// #8823: Save Embedded File As offers the file's own name and writes the bytes the document
+/// holds to the path picked; the document itself is untouched.
+#[test]
+fn save_embedded_file_offers_its_name_and_writes_its_bytes() {
+    let workbook = b"PK\x03\x04 stand-in workbook";
+    let files = Arc::new(ScriptedFiles::held());
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", workbook)]));
+    select_object(&mut a, 0);
+
+    a.run("object.saveEmbedded", json!({})).unwrap();
+    let asked = request(&files, 0);
+    assert_eq!(asked.kind, PickKind::Save);
+    assert_eq!(asked.file_name.as_deref(), Some("oleObject1.xlsx"));
+    let dir = scratch("save-embedded");
+    let path = dir.join("Budget.xlsx");
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), workbook);
+    assert!(!a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// #8823 review: Save Embedded File As never writes over the open document's own file, even when
+/// the dialog's answer spells its path another way; another file still saves.
+#[test]
+fn an_embedded_file_is_never_saved_over_the_open_document() {
+    let files = Arc::new(ScriptedFiles::held());
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", b"workbook")]));
+    let dir = scratch("embedded-over-document");
+    let document = dir.join("Report.docx");
+    std::fs::write(&document, b"the document").unwrap();
+    a.session.path = Some(document.clone());
+    select_object(&mut a, 0);
+
+    a.run("object.saveEmbedded", json!({})).unwrap();
+    // `sub/..`, not `.`: path comparison ignores `.`, so only a spelling like this one reaches the
+    // check by file identity, on every system CI runs.
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    answer(&files, Some(&dir.join("sub").join("..").join("Report.docx").to_string_lossy()));
+    assert!(a.poll_file_dialog().unwrap().is_err(), "the open document is refused");
+    assert_eq!(std::fs::read(&document).unwrap(), b"the document");
+
+    a.run("object.saveEmbedded", json!({})).unwrap();
+    let other = dir.join("Budget.xlsx");
+    answer(&files, Some(&other.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"workbook");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// #8823: the file saved is the one the dialog was opened for, even if another embedded object is
+/// selected while the dialog is open.
+#[test]
+fn save_embedded_file_saves_the_object_the_dialog_was_opened_for() {
+    let (first, second) = (b"first workbook".as_slice(), b"second workbook".as_slice());
+    let files = Arc::new(ScriptedFiles::held());
+    let doc = with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", first), ("word/embeddings/oleObject2.xlsx", second)]);
+    let mut a = app_over(&files, doc);
+    select_object(&mut a, 0);
+    a.run("object.saveEmbedded", json!({})).unwrap();
+    select_object(&mut a, 1);
+
+    let dir = scratch("save-embedded-moved");
+    let path = dir.join("First.xlsx");
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// #8823: Save As from the double-click question saves the object the question was asked about,
+/// even if another embedded object is selected while it is open.
+#[test]
+fn the_embedded_file_question_saves_the_object_it_asked_about() {
+    let (first, second) = (b"first workbook".as_slice(), b"second workbook".as_slice());
+    let files = Arc::new(ScriptedFiles::held());
+    let doc = with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", first), ("word/embeddings/oleObject2.xlsx", second)]);
+    let mut a = app_over(&files, doc);
+    let ctx = crate::test_harness::context();
+    a.ctx = Some(ctx.clone());
+    select_object(&mut a, 0);
+    let asked = a.run("ui.embeddedFile", json!({})).unwrap();
+    assert_eq!(asked["name"], "oleObject1.xlsx");
+    select_object(&mut a, 1);
+
+    a.run("ui.embeddedFile", json!({"answer": "saveAs"})).unwrap();
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert_eq!(request(&files, 0).file_name.as_deref(), Some("oleObject1.xlsx"));
+    let dir = scratch("embedded-question");
+    let path = dir.join("First.xlsx");
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// #8823: a program (or any file that isn't a document) an object holds is never handed to an app
+/// chooser: the question offers only Save As, and Open With is refused.
+#[test]
+fn an_embedded_program_is_only_saved() {
+    let files = Arc::new(ScriptedFiles::held());
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/setup.exe", b"MZ")]));
+    let ctx = crate::test_harness::context();
+    a.ctx = Some(ctx.clone());
+    select_object(&mut a, 0);
+    assert!(a.run("ui.openEmbeddedWith", json!({})).is_err());
+    let asked = a.run("ui.embeddedFile", json!({})).unwrap();
+    assert_eq!(asked["openWith"], false);
+    assert!(a.run("ui.embeddedFile", json!({"answer": "openWith"})).is_err());
+    assert!(a.open_with.is_empty(), "no chooser was started");
+    a.run("ui.embeddedFile", json!({"answer": "cancel"})).unwrap();
+}
+
+/// #8823 review: Open With writes a copy, so an agent confined to its folders can't use it to write
+/// to the temp folder outside them. (Elsewhere Open With is refused for every file.)
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn an_agent_can_open_an_embedded_file_only_inside_its_folders() {
+    use wordcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = scratch("agent-open-with");
+    let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", &crate::open_with::tests::package("xlsx", &[]))]));
+    select_object(&mut a, 0);
+    let refused = confine(roots.as_ref(), || a.run("ui.openEmbeddedWith", json!({})));
+    let why = refused.expect_err("the temp folder is outside the agent's folders").to_string();
+    assert!(why.contains("write root"), "refused by the agent's folders: {why}");
+    assert!(a.open_with.is_empty(), "no copy was handed to a chooser");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// #8823 review: an agent answering the embedded-file question with Open With learns in that
+/// request's result that its folders don't allow it, and no copy is made later either; the
+/// question says Open With isn't offered to it and stays open for another answer.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn an_agent_answering_open_with_is_refused_in_the_result() {
+    use wordcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = scratch("agent-answer-open-with");
+    let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", &crate::open_with::tests::package("xlsx", &[]))]));
+    select_object(&mut a, 0);
+    let ctx = crate::test_harness::context();
+    a.ctx = Some(ctx.clone());
+    let asked = confine(roots.as_ref(), || a.run("ui.embeddedFile", json!({}))).unwrap();
+    assert_eq!(asked["openWith"], false, "Open With isn't offered to this agent");
+    let answered = confine(roots.as_ref(), || a.run("ui.embeddedFile", json!({"answer": "openWith"})));
+    let why = answered.expect_err("refused in the result").to_string();
+    assert!(why.contains("write root"), "{why}");
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(a.open_with.is_empty(), "no copy was handed to a chooser");
+    assert!(crate::dialogs::prompts::pending_embedded_file(&a).is_some(), "the question is still open");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// #8823 review: each chooser reports to the window that started it, even while another
+/// window is shown or another chooser is still open.
+#[test]
+fn each_chooser_reports_to_the_window_that_started_it() {
+    let files = Arc::new(ScriptedFiles::held());
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", b"workbook")]));
+    let (first_tx, first) = std::sync::mpsc::channel();
+    let (second_tx, second) = std::sync::mpsc::channel::<Result<(), String>>();
+    a.open_with.push(first);
+    a.open_with.push(second);
+    // Window B is drawn when the first chooser fails: B says nothing about it.
+    let mut b = crate::window_ui::WindowUi::new(a.session.document_id());
+    a.swap_window(&mut b);
+    first_tx.send(Err("no portal".into())).unwrap();
+    a.poll_open_with();
+    assert!(a.status.as_ref().is_none_or(|s| !s.text.contains("no portal")), "B doesn't report A's chooser");
+    // Back in window A: it reports the failure and keeps waiting on the second chooser.
+    a.swap_window(&mut b);
+    a.poll_open_with();
+    assert!(a.status.as_ref().is_some_and(|s| s.text.contains("no portal")), "A reports its chooser's failure");
+    assert_eq!(a.open_with.len(), 1, "the second chooser is still open");
+    drop(second_tx);
+    a.poll_open_with();
+    assert!(a.open_with.is_empty(), "a finished chooser is forgotten");
+}
+
+/// #8823 review: choosers that fail before the window next looks are all reported, not only the last.
+#[test]
+fn choosers_that_fail_together_are_all_reported() {
+    let files = Arc::new(ScriptedFiles::held());
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", b"workbook")]));
+    for error in ["first failure", "second failure"] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err(error.to_string())).unwrap();
+        a.open_with.push(rx);
+    }
+    a.poll_open_with();
+    let shown = a.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(shown.contains("first failure") && shown.contains("second failure"), "{shown}");
+}
+
+/// #8823 review: a save request handled later (by a window that draws after the request was made)
+/// saves the object it was made for, or nothing: never an object selected since.
+#[test]
+fn a_late_save_request_never_offers_another_objects_file() {
+    let files = Arc::new(ScriptedFiles::held());
+    let doc = with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", b"first"), ("word/embeddings/oleObject2.xlsx", b"second")]);
+    let mut a = app_over(&files, doc);
+    select_object(&mut a, 0);
+    let first = wordcraft_engine::cmd::objects::embedded_file(&a.session).unwrap().part;
+    let late = json!({"open": "saveEmbedded", "part": first});
+    select_object(&mut a, 1);
+    a.handle_request(&late);
+    assert!(!a.file_dialog_open(), "no dialog for the object selected since");
+    assert!(a.status.as_ref().is_some_and(|s| s.text.contains("selection changed")));
+    select_object(&mut a, 0);
+    a.handle_request(&late);
+    assert_eq!(request(&files, 0).file_name.as_deref(), Some("oleObject1.xlsx"));
+}
+
+/// #8823 review: in the browser, Save As downloads the embedded file under its own name, and the
+/// document keeps its file and saved state.
+#[test]
+fn in_the_browser_an_embedded_file_is_downloaded() {
+    // The scripted host keeps a save's bytes when it is answered `Saved`, under that name.
+    let files = Arc::new(ScriptedFiles::answering([Picked::Saved { path: PathBuf::from("oleObject1.xlsx"), file_type: None }]).in_browser());
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", b"workbook")]));
+    a.session.path = Some("report.docx".into());
+    select_object(&mut a, 0);
+    let dirty = a.session.dirty;
+    a.run("ui.embeddedFile", json!({})).unwrap();
+    let ctx = crate::test_harness::context();
+    a.ctx = Some(ctx.clone());
+    a.run("ui.embeddedFile", json!({"answer": "saveAs"})).unwrap();
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert_eq!(files.file(std::path::Path::new("oleObject1.xlsx")).as_deref(), Some(b"workbook".as_slice()));
+    let req = request(&files, 0);
+    assert!(!req.save_as, "a download, not the document's new file");
+    a.settle_saves();
+    assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("report.docx")), "the document keeps its file");
+    assert_eq!(a.session.dirty, dirty);
+}
+
+/// #8823 review: a host page takes a copy sent under the document's own name as a Save of the
+/// document, so an embedded file named like the document goes out under another name.
+#[test]
+fn in_the_browser_an_embedded_file_never_goes_out_under_the_documents_name() {
+    let files = Arc::new(ScriptedFiles::answering([Picked::Downloaded("ignored".into())]).in_browser());
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/Report.docx", b"inner")]));
+    a.session.path = Some("report.DOCX".into());
+    select_object(&mut a, 0);
+    a.run("ui.embeddedFile", json!({})).unwrap();
+    let ctx = crate::test_harness::context();
+    a.ctx = Some(ctx.clone());
+    a.run("ui.embeddedFile", json!({"answer": "saveAs"})).unwrap();
+    crate::dialogs::host::settle(&mut a, &ctx);
+    let sent = request(&files, 0).file_name.unwrap_or_default();
+    assert!(!sent.eq_ignore_ascii_case("report.docx"), "sent as {sent}");
+    assert!(sent.ends_with(".docx"), "keeps its type: {sent}");
+}
+
+/// #8823 review: in the browser, an embedded file's download that finishes while Close waits on
+/// the document's own save neither asks Save Changes again nor holds up the Close.
+#[test]
+fn in_the_browser_an_embedded_download_never_holds_up_closing_the_document() {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", b"workbook")]));
+    let after_object = wordcraft_doc::Pos::body(0, wordcraft_doc::para::OBJ.len_utf8());
+    a.session.set_selection(wordcraft_engine::Selection { anchor: after_object.clone(), focus: after_object });
+    a.run("text.insert", json!({"text": "Unsaved words."})).unwrap();
+    select_object(&mut a, 0);
+    a.run("ui.embeddedFile", json!({})).unwrap();
+    let ctx = crate::test_harness::context();
+    a.ctx = Some(ctx.clone());
+    a.run("ui.embeddedFile", json!({"answer": "saveAs"})).unwrap();
+    crate::dialogs::host::settle(&mut a, &ctx);
+    let download = craft::host::PickId(files.requests().len() as u64);
+
+    a.run("file.close", json!({})).unwrap();
+    a.run("ui.saveChanges", json!({"answer": "save"})).unwrap();
+    let save = craft::host::PickId(files.requests().len() as u64);
+    assert_ne!(download, save);
+    assert!(files.answer_to(download, Picked::Downloaded("oleObject1.xlsx".into())));
+    a.settle_saves();
+    assert!(a.closing.as_ref().is_some_and(|c| c.prompt.is_none()), "Save Changes isn't asked again");
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Unsaved words."), "the Close still waits on the save");
+
+    assert!(files.answer_to(save, Picked::Saved { path: PathBuf::from("report.docx"), file_type: None }));
+    a.settle_saves();
+    assert!(a.closing.is_none(), "the Close ran once the document's save finished");
+    assert!(!a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Unsaved words."));
 }

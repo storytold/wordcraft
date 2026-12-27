@@ -223,7 +223,7 @@ impl<'a> Exempt<'a> {
         note_global_names();
         let mut names: std::collections::HashSet<String> = GLOBAL_NAMES.with_borrow(Clone::clone);
         names.extend(app.session.doc.styles.styles.iter().map(|s| s.name.clone()));
-        // Fonts a document asks for, installed or not (Aptos is drawn with a substitute).
+        // Fonts a document asks for, installed or not (the default fonts, whether bundled or not).
         names.extend([wordcraft_doc::styles::BODY_FONT, wordcraft_doc::styles::HEADING_FONT].map(str::to_string));
         // The selected SmartArt graphic's items (the Text Pane): document content.
         if let Some(g) = wordcraft_engine::cmd::smart_art::selected_smart_art(&app.session) {
@@ -331,7 +331,6 @@ impl<'a> Exempt<'a> {
             || plain == "CONFIDENTIAL" // the watermark dialog's text: document content, kept as typed
             || plain == "Figure 1" // the caption dialog's sample: the label goes into the document as is
             || clock_text(plain) // the Date and Time preview: formatted from the clock
-            || plain.starts_with("egui PERF WARNING:") // framework diagnostic, not application interface text
             || is_url(plain) // a link is data, not wording
     }
 }
@@ -392,7 +391,9 @@ fn runtime_data_is_exempt_and_wording_is_not() {
     }
     assert!(exempt.allows(&app, "https://github.com/storytold/wordcraft/releases"));
     assert!(!exempt.allows(&app, "Download the newest release"), "an unwrapped sentence is reported");
-    assert!(exempt.allows(&app, "egui PERF WARNING: request_discard has been called 3 frames in a row"));
+    // Only a raw diagnostic is filtered during collection. Removing a translated label can
+    // expose the same prefix in application text that still needs translation.
+    assert!(!exempt.allows(&app, "⟦Details⟧ egui PERF WARNING: Try again"));
     assert!(!exempt.allows(&app, "Performance warnings should be translated"));
     assert!(!exempt.allows(&app, "See https://example.com now"), "a sentence with a link is not a link");
     assert!(!exempt.allows(&app, "11/22/1999 5:28:50 PM"), "a time before the audit began is not the preview");
@@ -417,7 +418,8 @@ fn runtime_data_is_exempt_and_wording_is_not() {
 /// prints the missing-translation report (`report_catalog_gaps`). `cargo xtask i18n-report` runs it
 /// with `--nocapture`; `cargo xtask test` and `ci` run it that way instead of in the main test run.
 /// It can also run with the other tests: input is synthetic and timed by `TIME`, Read Aloud never
-/// starts a speech thread, and process-wide names other tests change are gathered every frame.
+/// starts a speech thread, process-wide names other tests change are gathered every frame, and the
+/// tests that set Language packs wait while it checks the page that lists them.
 #[test]
 fn untranslated_interface_text() {
     let ctx = crate::test_harness::context();
@@ -445,6 +447,11 @@ fn untranslated_interface_text() {
     }
     for pane in wordcraft_engine::cmd::options::PANES {
         let _ = app.run("ui.backstage", json!({"value": true, "page": "options", "pane": pane}));
+        // Options › Language lists the installed Language packs, which belong to the process, by their
+        // own names, and the check leaves out the names of the packs that it finds. The tests that set
+        // packs must not take them away in between (#11881).
+        let _turn =
+            (pane == "language").then(|| crate::language_packs::tests::BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let drawn = frame(&ctx, &mut app);
         record(&app, &format!("File › Options › {pane}"), drawn);
     }
@@ -781,6 +788,7 @@ fn frame_at(ctx: &egui::Context, app: &mut WordApp, width: f32) -> Vec<(String, 
             egui::Shape::Text(t) if egui_debug_text(t.galley.text()) => {}
             egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos.x)),
             egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| collect(&c.shape, out)),
             _ => {}
         }
     }

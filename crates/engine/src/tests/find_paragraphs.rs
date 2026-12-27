@@ -1,0 +1,146 @@
+use super::{run, s, text};
+use serde_json::json;
+use std::sync::Arc;
+use wordcraft_doc::{Block, Document, PartKind, Path, Pos, SectionProps, StoryRef, Table};
+
+#[test]
+fn regex_find_and_selected_replace_cross_paragraphs() {
+    let mut s = s();
+    let original = "Harbor report ends cobalt\nmarigold starts next report\nControl pairing: cobalt marigold";
+    run(&mut s, "document.setText", json!({"text": original}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "para.style", json!({"style": "Heading1"}));
+
+    let exact = json!([{"start": Pos::body(0, 19), "end": Pos::body(1, 8)}]);
+    let result = run(&mut s, "edit.find", json!({"text": "cobalt^pmarigold", "regex": false}));
+    assert_eq!(result["matches"], exact);
+    for pattern in [r"cobalt\s+marigold", r"(?s)cobalt.marigold"] {
+        let result = run(&mut s, "edit.find", json!({"text": pattern, "regex": true}));
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["matches"][0], exact[0]);
+        assert_eq!(result["matches"][1], json!({"start": Pos::body(2, 17), "end": Pos::body(2, 32)}));
+    }
+    let pattern = r"cobalt\nmarigold";
+    assert_eq!(run(&mut s, "edit.find", json!({"text": pattern, "regex": true}))["matches"], exact);
+    assert_eq!(run(&mut s, "edit.replace", json!({"text": pattern, "with": "shore", "regex": true}))["replaced"], 1);
+    assert_eq!(text(&s), "Harbor report ends shore starts next report\nControl pairing: cobalt marigold");
+    assert_eq!(s.doc.body[0].as_para().unwrap().props.style.as_deref(), Some("Heading1"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), original);
+    assert_eq!(s.doc.body[0].as_para().unwrap().props.style.as_deref(), Some("Heading1"));
+}
+
+#[test]
+fn regex_replace_all_keeps_paragraph_and_soft_breaks_in_captures() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "áasoft\nmiddle\ntail z"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "text.lineBreak", json!({}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "para.bullets", json!({}));
+    let original = s.doc.body.clone();
+    let list = original[0].as_para().unwrap().props.numbering;
+    assert!(list.is_some());
+
+    for pattern in [r"(?m)^middle$", r"^middle$"] {
+        let result = run(&mut s, "edit.find", json!({"text": pattern, "regex": true}));
+        assert_eq!(result["matches"], json!([{"start": Pos::body(1, 0), "end": Pos::body(1, 6)}]));
+    }
+    let soft = run(&mut s, "edit.find", json!({"text": r"^soft$", "regex": true}));
+    assert_eq!(soft["matches"], json!([{"start": Pos::body(0, 4), "end": Pos::body(0, 8)}]));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": r"(?-m)^soft$", "regex": true}))["count"], 0);
+    assert_eq!(run(&mut s, "edit.find", json!({"text": r"(?-m)^middle$", "regex": true}))["count"], 0);
+
+    let pattern = r"(?<first>a\nsoft\nmiddle)\n(tail)";
+    let result = run(&mut s, "edit.find", json!({"text": pattern, "regex": true}));
+    assert_eq!(result["matches"], json!([{"start": Pos::body(0, 2), "end": Pos::body(2, 4)}]));
+    let depth = s.undo_depth();
+    let result = run(&mut s, "edit.replaceAll", json!({"text": pattern, "with": r"<${first}>\n$2", "regex": true}));
+    assert_eq!(result["replaced"], 1);
+    assert_eq!(s.undo_depth(), depth + 1);
+    let paragraphs: Vec<_> = s.doc.body.iter().map(|b| b.as_para().unwrap().text.as_str()).collect();
+    assert_eq!(paragraphs, ["á<a\nsoft", "middle>", "tail z"]);
+    assert_eq!(s.doc.body[0].as_para().unwrap().props.numbering, list);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body, original);
+}
+
+#[test]
+fn regex_paragraph_matches_stop_at_cell_story_and_section_edges() {
+    let mut doc = Document::from_text("sectionEnd\nsectionStart\nbodyEnd");
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(SectionProps::default()));
+    let header = doc.add_part(PartKind::Header, Document::from_text("headerStart\nheaderEnd").body);
+    doc.last_section.headers.default = Some(header);
+    let mut table = Table::new(1, 2, 144.0);
+    let cells = &mut table.rows[0].cells;
+    cells[0].blocks = Document::from_text("one\ntwo").body;
+    cells[1].blocks = Document::from_text("three\nfour").body;
+    doc.body.insert(0, Arc::new(Block::Table(table)));
+    let mut s = crate::Session::new(doc);
+
+    let found = run(&mut s, "edit.find", json!({"text": r"one\ntwo", "regex": true}));
+    assert_eq!(
+        found["matches"],
+        json!([{"start": {"story": "body", "path": [0, 0, 0, 0], "off": 0},
+                "end": {"story": "body", "path": [0, 0, 0, 1], "off": 3}}])
+    );
+    for pattern in [r"two\nthree", r"four\nsectionEnd", r"(?s)sectionEnd.sectionStart", r"bodyEnd\nheaderStart"] {
+        assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": pattern, "with": "X", "regex": true}))["replaced"], 0, "{pattern}");
+    }
+    assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": r"headerStart\nheaderEnd", "with": "header", "regex": true}))["replaced"], 1);
+    assert_eq!(s.doc.para_paths(StoryRef::Part(header)).len(), 1);
+}
+
+#[test]
+fn regex_paragraph_matches_do_not_cross_tracked_deleted_text() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "First end\nXnext"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(1, 0), "focus": Pos::body(1, 1)}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(s.doc.body[1].as_para().unwrap().text, "Xnext");
+    let result = run(&mut s, "edit.find", json!({"text": "next", "regex": true}));
+    assert_eq!(result["matches"], json!([{"start": Pos::body(1, 1), "end": Pos::body(1, 5)}]));
+    for pattern in [r"end\nXnext", r"end\nnext"] {
+        assert_eq!(run(&mut s, "edit.find", json!({"text": pattern, "regex": true}))["count"], 0, "{pattern}");
+    }
+}
+
+#[test]
+fn regex_paragraph_matches_do_not_cross_a_tracked_deleted_mark() {
+    let mut s = s();
+    let original = "end\nnext end\nnext";
+    run(&mut s, "document.setText", json!({"text": original}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(s.doc.body.len(), 3);
+    let first = s.doc.body[0].as_para().unwrap();
+    assert!(first.mark.del.is_some());
+    assert_eq!(first.text, "end");
+    assert_eq!(s.doc.body[1].as_para().unwrap().text, "next end");
+    assert!(s.doc.body[1].as_para().unwrap().mark.del.is_none());
+
+    let first_match = json!({"start": Pos::body(0, 0), "end": Pos::body(1, 4)});
+    let live_match = json!({"start": Pos::body(1, 5), "end": Pos::body(2, 4)});
+    let pattern = r"end\nnext";
+    let result = run(&mut s, "edit.find", json!({"text": pattern, "regex": true}));
+    assert_eq!(result["matches"], json!([live_match.clone()]));
+    let plain = run(&mut s, "edit.find", json!({"text": "end^pnext", "regex": false}));
+    assert_eq!(plain["matches"], json!([first_match.clone(), live_match.clone()]));
+
+    let tracked = s.doc.body.clone();
+    let depth = s.undo_depth();
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 4)}));
+    let blocked = json!({"text": r"^end\nnext", "with": "replacement", "regex": true});
+    assert_eq!(run(&mut s, "edit.replace", blocked.clone())["replaced"], 0);
+    assert_eq!(run(&mut s, "edit.replaceAll", blocked)["replaced"], 0);
+    assert_eq!(s.doc.body, tracked);
+    assert_eq!(s.undo_depth(), depth);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), original);
+    assert!(s.doc.body[0].as_para().unwrap().mark.del.is_none());
+    let result = run(&mut s, "edit.find", json!({"text": pattern, "regex": true}));
+    assert_eq!(result["matches"], json!([first_match, live_match]));
+}

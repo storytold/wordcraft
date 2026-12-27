@@ -81,7 +81,7 @@ impl WordPages {
         };
         let (smoothing, screen_text) = (app.session.prefs.text_smoothing, crate::screen_text::current());
         let options = page_render_options(app, dim_body);
-        let doc = if let Some((_, preview, _, _)) = &app.canvas.table_preview_layout {
+        let doc = if let Some((preview, _, _)) = app.canvas.shown_preview() {
             Arc::new(preview.clone())
         } else {
             let key = (app.session.document_id(), app.session.rev());
@@ -125,9 +125,9 @@ pub(super) struct RasterPlan {
 
 impl WordPages {
     /// What of page `index` a picture for `request` shows and how large it is made: whether it is the whole page,
-    /// the area in document points, the pixels per point, whether that is the screen's own scale, and the picture's
-    /// size in pixels where it is made to fill its place exactly. `None` for a page the layout doesn't have.
-    fn geometry(&self, index: usize, request: &ThumbRequest) -> Option<(bool, wordcraft_geom::Rect, f32, bool, Option<(u32, u32)>)> {
+    /// the area in document points, the pixels per point, and the picture's size in pixels where it is made to
+    /// fill its place exactly. `None` for a page the layout doesn't have.
+    fn geometry(&self, index: usize, request: &ThumbRequest) -> Option<(bool, wordcraft_geom::Rect, f32, Option<(u32, u32)>)> {
         let p = self.layout.pages.get(index)?;
         let (pw, ph) = (dim(p.w, 1e5) as f32, dim(p.h, 1e6) as f32);
         let whole = request.region.is_none();
@@ -138,8 +138,8 @@ impl WordPages {
         let area = wordcraft_geom::Rect::new(x0 * pw, y0 * ph, ((x1 - x0) * pw).max(0.01), ((y1 - y0) * ph).max(0.01));
         let longest = area.w.max(area.h);
         let cap = wordcraft_render::MAX_SIDE as f32 / longest;
-        // At the screen's own scale where the view's zoom accounts for the side asked for, so no glyph is resampled
-        // on its way to the screen; else at the side asked for.
+        // Use the display scale when it accounts for the side asked for. The placement below supplies
+        // the exact rounded pixel dimensions when available.
         let (scale, own) = raster_scale(request.side, SIDE_STEP, longest, self.view_scale.map(|s| s * request.pixels_per_point));
         let own = own && scale <= cap;
         let scale = if scale.is_finite() { scale.clamp(0.01, cap.max(0.01)) } else { 1.0 };
@@ -151,16 +151,18 @@ impl WordPages {
             .and_then(|place| picture_pixels(place, request.region, request.pixels_per_point, (area.w * scale, area.h * scale)))
             // A place can round to a pixel more than the largest texture, and a larger picture is halved.
             .filter(|(w, h)| *w.max(h) <= MAX_TEXTURE);
-        Some((whole, area, scale, own, pixels))
+        Some((whole, area, scale, pixels))
     }
 
     /// How page `index` is rasterised for `request`; `None` for a page the layout doesn't have.
     pub(super) fn plan(&self, index: usize, request: &ThumbRequest) -> Option<RasterPlan> {
-        let (whole, area, scale, own, pixels) = self.geometry(index, request)?;
+        let (whole, area, scale, pixels) = self.geometry(index, request)?;
         let mut options = self.options.clone();
         options.display.hide_object = self.hidden.as_ref().filter(|(hidden, _)| *hidden == index).map(|(_, pos)| pos.clone());
-        // Subpixel text only on a picture that is the screen's own: scaled, each colour's edge would miss its stripe.
-        options.lcd = lcd_for(self.smoothing, self.screen_text.subpixel, self.screen_text.stripes, request.pixels_per_point).filter(|_| own);
+        // LCD text needs the exact settled raster size. Even at the screen's scale an unplaced
+        // picture rounds its size up, and resampling it into its eventual place can shift colour stripes.
+        options.lcd =
+            lcd_for(self.smoothing, self.screen_text.subpixel, self.screen_text.stripes, request.pixels_per_point).filter(|_| pixels.is_some());
         Some(RasterPlan { whole, area, scale, pixels, options })
     }
 }

@@ -349,7 +349,7 @@ fn collect(s: &mut Session, lang: Option<&str>) -> BTreeMap<Vec<SortKey>, Node> 
         }
     }
     let formats = page_formats(s);
-    let l = s.layout();
+    let l = s.page_layout();
     // A page's index in the layout and its number as its footer shows it (`ii`).
     let page = |pos: &Pos| page_at(&l, &formats, pos).map_or_else(|| (0, "1".to_string()), |(i, n, fmt)| (i, page_text(n, fmt)));
     let bookmark_end = |name: &str| {

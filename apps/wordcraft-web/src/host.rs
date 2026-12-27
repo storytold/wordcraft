@@ -17,12 +17,13 @@
 //!   the file becomes the document's file:
 //!   - Save: `false`. It writes the opened file under its own name and format, as the desktop
 //!     app does. A name the parent never sent (an untitled document, an imported .doc saved as
-//!     .docx) is a new file: `true`, as for Save As.
-//!   - Save As, and File › Export to another document format (which runs Save As): `true` for a
-//!     format that keeps everything (.docx and the other Word packages, .odt, .rtf). The document
-//!     is now that file; the next Save sends its name with `false`.
-//!   - Save As or Export to a format that doesn't (PDF, Markdown, plain text), Export as PDF and
-//!     Export Page as PNG: `false`. They are copies; the document's file stays the same.
+//!     .docx) is a new file: `true`, as for Save As. So is Save of a file in a format that
+//!     doesn't keep everything (.md, .txt, .html): it goes to a new `.docx`, never over the
+//!     opened file.
+//!   - Save As to a format that keeps everything (.docx and the other Word packages, .odt, .rtf):
+//!     `true`. The document is now that file; the next Save sends its name with `false`.
+//!   - The format lists on File › Export and File › Print, Export as PDF, Export Page as PNG,
+//!     and Save As to a format that only exports part of the document: `false`. They save copies.
 //! - `wordcraft:dirty` whenever unsaved changes appear or go away, `wordcraft:failed` when the
 //!   app couldn't start.
 //!
@@ -130,7 +131,7 @@ fn deliver_open(intake: &IntakeSender, name: &str, data: &FileData) {
         log::warn!("host file is {} bytes, over the {} MiB host open limit; not opened", data.size(), MAX_OPEN_BYTES >> 20);
         return;
     }
-    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(array.to_vec())) };
+    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(array.to_vec())), handle: None };
     intake.dropped(vec![file]);
 }
 

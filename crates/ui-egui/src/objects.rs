@@ -25,6 +25,7 @@
 //! its own; a press in a text box member's text puts the caret there. The canvas itself is
 //! picked where no member is.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use craft::behavior::geometry::{BoxAllow, BoxRules, BoxState, ScaleRule, SnapKind, SnapOptions, SnapSuspend, SnapTarget};
@@ -36,7 +37,7 @@ use craft::pages::ui::{PageBody, PageSnap, PlacedPage};
 use craft::ui::canvas::{ToolContext, ToolPointer};
 use craft::ui::canvas_controls::SelectionOutline;
 use craft::ui::contract::{Bind, Common, Component, Cx, MeasureCx, PaintUi, Props, Role, Show as _};
-use craft::ui::primitives::{Draw, PaintShape, StrokeWidth, TextureCache};
+use craft::ui::primitives::{Draw, PaintShape, StrokeWidth};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
 use egui::{Color32, CornerRadius, Pos2, Rect, Ui};
@@ -68,11 +69,22 @@ struct Drop {
     caret: wordcraft_geom::Rect,
 }
 
-/// The object drawn alone over its rotated bounds, made once a move starts.
+/// The object drawn alone over its rotated bounds, made once a move or turn starts.
 struct Preview {
-    /// The bits of the pixels-per-page-point it was drawn at, which with the object names its texture.
+    /// The bits of the pixels-per-page-point it was drawn at.
+    #[cfg(test)]
     scale_bits: u32,
     image: Arc<egui::ColorImage>,
+    /// The preview's own texture, loaded on the first paint and freed with the gesture or turn, so
+    /// turned objects (whose pixels differ at each start) leave nothing in the shared cache.
+    texture: RefCell<Option<egui::TextureHandle>>,
+}
+
+impl Preview {
+    /// Loads this preview's texture on first paint and returns its id.
+    fn texture_id(&self, ctx: &egui::Context, name: &str) -> egui::TextureId {
+        self.texture.borrow_mut().get_or_insert_with(|| ctx.load_texture(name, (*self.image).clone(), egui::TextureOptions::LINEAR)).id()
+    }
 }
 
 /// The object the frame's turn handle is turning: its pixels, drawn once, turned live by the box's angle.
@@ -266,7 +278,7 @@ fn show_turning(app: &mut WordApp, _ui: &mut Ui, layout: &DocLayout, body: &Page
 /// Paints the pixels of the turning object, if the frame is turning one.
 fn paint_turning(app: &WordApp, ui: &mut Ui, body: &PageBody, pp: &PlacedPage, o: &ObjectHit) {
     let (Some(t), Some(ctx)) = (app.canvas.turning.as_ref().filter(|t| t.pos == o.pos()), app.ctx.as_ref()) else { return };
-    let tex = TextureCache::texture(ctx, ("object-turn", t.pos.clone(), t.preview.scale_bits), || (*t.preview.image).clone());
+    let tex = t.preview.texture_id(ctx, "object-turn");
     let s = screen_rect(pp, preview_bounds(o));
     // The cached pixels already hold the object's own turn and flips: only the turn beyond it is added, about the
     // centre of the bounds.
@@ -539,6 +551,12 @@ impl ObjectGesture {
             let _ = app.run("smartArt.textPane", json!({"value": true}));
             return Some(Self::inert());
         }
+        // Double-click an embedded object (selected by the first click) to open the file it holds,
+        // such as a workbook, in an app the user picks, or save a copy (#8823).
+        if p.clicks >= 2 && on_selected && wordcraft_engine::cmd::objects::embedded_file(&app.session).is_ok() {
+            let _ = app.run("ui.embeddedFile", json!({}));
+            return Some(Self::inert());
+        }
         // Ctrl/⌘+click on a linked picture or shape follows its link, as on linked text (#5267).
         if hit
             && mods.cmd
@@ -705,7 +723,7 @@ impl ObjectGesture {
         if let (Some(pv), Some(ctx)) = (&self.preview, app.ctx.as_ref())
             && let Some(pp) = placed(body, self.to_page)
         {
-            let tex = TextureCache::texture(ctx, ("object-drag", object.pos(), pv.scale_bits), || (*pv.image).clone());
+            let tex = pv.texture_id(ctx, "object-drag");
             // A turned object's pixels fill its rotated bounds, which move with it.
             let r = preview_bounds(object);
             let moved = wordcraft_geom::Rect::new(r.x + self.rect.x - self.start.x, r.y + self.rect.y - self.start.y, r.w, r.h);
@@ -889,10 +907,8 @@ fn snap_targets(pg: &wordcraft_layout::Page, me: Option<&ObjectHit>) -> Vec<Snap
 /// either way, linking is over.
 fn link_click(app: &mut WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) {
     let Some(from) = app.canvas.link_from.take() else { return };
-    let target = page_at(body, layout, at).and_then(|(pp, x, y)| {
-        let page = pp.page;
-        layout.find_object(page, |o| o.page == page && o.text_box.is_some() && o.rect.contains(wordcraft_geom::Point::new(x, y)))
-    });
+    let target = page_at(body, layout, at)
+        .and_then(|(pp, x, y)| layout.find_object_on_page(pp.page, |o| o.text_box.is_some() && o.rect.contains(wordcraft_geom::Point::new(x, y))));
     let Some(target) = target else {
         app.status(tl!("Not linked: click a text box"));
         return;
@@ -964,12 +980,15 @@ fn grab_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Opti
         .filter(|(_, obj)| behind_body_drag(obj))
         .and_then(|(pos, _)| layout.object(&pos, app.session.page_hint))
         .filter(|o| o.behind() && o.page == page && movable(app, o) && o.rect.expand(edge).contains(o.unspin(x, y)));
-    if selected_picture.is_some() {
-        return selected_picture;
-    }
     // Selectable: body objects (table cells too) or the header/footer's own objects;
     // notes' objects aren't yet. Inside a canvas, the member there.
-    let o = layout.object_at_in(page, x, y, edge, story)?;
+    let o = layout.object_at_in(page, x, y, edge, story);
+    // An object in front of the text or in line with it is drawn over every object behind the
+    // text, so it keeps its click over the selected picture.
+    if selected_picture.is_some() && o.as_ref().is_none_or(|o| o.behind()) {
+        return selected_picture;
+    }
+    let o = o?;
     Some(member_at(app, &o, x, y, edge).unwrap_or(o))
 }
 
@@ -999,14 +1018,12 @@ fn behind_draggable(app: &WordApp, o: &ObjectHit) -> bool {
 fn behind_drag_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Option<ObjectHit> {
     let story = active_story(app, layout);
     let (pp, x, y) = page_at(body, layout, at)?;
-    let (page, edge) = (pp.page, edge_of(pp));
-    layout.find_object(page, |o| {
-        o.page == page
-            && o.story == story
-            && o.behind()
-            && movable(app, o)
-            && behind_draggable(app, o)
-            && o.rect.expand(edge).contains(o.unspin(x, y))
+    behind_drag_on_page(app, layout, story, pp.page, (x, y), edge_of(pp))
+}
+
+fn behind_drag_on_page(app: &WordApp, layout: &DocLayout, story: StoryRef, page: usize, (x, y): (f32, f32), edge: f32) -> Option<ObjectHit> {
+    layout.find_object_on_page(page, |o| {
+        o.story == story && o.behind() && movable(app, o) && behind_draggable(app, o) && o.rect.expand(edge).contains(o.unspin(x, y))
     })
 }
 
@@ -1047,8 +1064,14 @@ fn preview(app: &WordApp, layout: &DocLayout, o: &ObjectHit, scale: f32, body: &
         return None;
     }
     let size = [img.width as usize, img.height as usize];
-    let image = egui::ColorImage::from_rgba_unmultiplied(size, &img.to_straight());
-    Some(Preview { scale_bits: px.to_bits(), image: Arc::new(image) })
+    let pixels = img.to_straight();
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+    Some(Preview {
+        #[cfg(test)]
+        scale_bits: px.to_bits(),
+        image: Arc::new(image),
+        texture: RefCell::new(None),
+    })
 }
 
 /// Commit a finished move as one command.

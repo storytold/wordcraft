@@ -437,6 +437,63 @@ fn paste_formatting_on_f4_alongside_mod_shift_v_leaves_later_paste_alone() {
     assert_eq!(body(h.state()), "source !", "a standalone paste right after F4 is not swallowed");
 }
 
+/// #8547: another Mod+Shift chord (Mod+Shift+F) bound alongside Mod+Shift+V does not fall back to
+/// plain-text paste when nothing is copied, while Mod+Shift+V itself still does.
+#[test]
+fn mod_shift_f_alongside_mod_shift_v_with_nothing_copied_does_not_paste_text() {
+    let mut h = alt_frame_app();
+    h.state_mut()
+        .session
+        .keymap_mut()
+        .insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "Mod+Shift+F".to_string()]);
+    offer(&h, vec![ClipItem::Text("zzz".into())]);
+    let chord = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, chord, vec![key_event(Key::F, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "", "Mod+Shift+F does not fall back to pasting text");
+
+    mods_frame(&mut h, chord, vec![key_event(Key::V, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "zzz", "Mod+Shift+V still falls back to pasting text");
+}
+
+/// #8547: another Mod+Shift chord (Mod+Shift+F) bound alongside Mod+Shift+V pastes formatting
+/// without arming browser paste suppression.
+#[test]
+fn mod_shift_f_alongside_mod_shift_v_with_copied_format_leaves_later_paste_alone() {
+    let mut app = copied_bold_app();
+    app.session
+        .keymap_mut()
+        .insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "Mod+Shift+F".to_string()]);
+    let mut h = app_harness(app);
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    let chord = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, chord, vec![key_event(Key::F, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F, false, Modifiers::NONE)]);
+    assert!(is_bold(&mut h), "Mod+Shift+F pasted formatting");
+    assert!(!h.state().canvas.ignore_next_paste, "Mod+Shift+F does not arm browser paste suppression even while Mod+Shift+V is bound");
+    offer(&h, vec![ClipItem::Text("!".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("!".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source !", "a standalone paste right after Mod+Shift+F is not swallowed");
+}
+
+/// #10994: another `edit.pasteFormat` shortcut (F4) firing before `Mod+Shift+V` in the same
+/// batch must not consume `mod_shift_v_pressed` before the `Mod+Shift+V` command runs.
+#[test]
+fn f4_and_mod_shift_v_in_same_frame_keeps_mod_shift_v_text_fallback() {
+    let mut h = alt_frame_app();
+    h.state_mut()
+        .session
+        .keymap_mut()
+        .insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "F4".to_string()]);
+    offer(&h, vec![ClipItem::Text("zzz".into())]);
+    let chord = Modifiers { shift: true, ..mod_held() };
+    batch_frame(&mut h, vec![key_event(Key::F4, true, Modifiers::NONE), key_event(Key::F4, false, Modifiers::NONE), key_event(Key::V, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "zzz", "Mod+Shift+V still falls back to pasting text after F4 in the same batch");
+}
+
 /// A delayed browser paste followed immediately by typing in the same frame after Mod+Shift+V
 /// still suppresses the paired paste before typing runs.
 #[test]
@@ -1065,6 +1122,24 @@ fn a_refused_second_delete_surrounding_rolls_the_request_back() {
     assert_eq!(h.state().session.goal_x, Some(123.0), "the Up/Down goal column is restored");
 }
 
+#[test]
+fn a_refused_second_delete_surrounding_restores_scoped_find_state() {
+    let mut h = alt_frame_app();
+    run(&mut h, "document.setText", json!({"text": "ab"}));
+    h.state_mut().session.sel = wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(0, 1), focus: wordcraft_doc::Pos::body(0, 2) };
+    run(&mut h, "developer.richText", json!({"tag": "locked"}));
+    run(&mut h, "developer.properties", json!({"control": "locked", "lockEdit": true}));
+    run(&mut h, "select.range", json!({"anchor": wordcraft_doc::Pos::body(0, 0), "focus": wordcraft_doc::Pos::body(0, 1)}));
+    run(&mut h, "edit.advancedFind", json!({"text": "a", "in": "selection"}));
+    assert_eq!(h.state_mut().session.find_results().len(), 1);
+    caret(&mut h, 1);
+    alt_frame(&mut h, vec![surround(1, 1)]);
+    assert_eq!(body(h.state()), "ab");
+    assert_eq!(h.state().session.find.results_selection, Some((wordcraft_doc::Pos::body(0, 0), wordcraft_doc::Pos::body(0, 1))));
+    assert!(h.state().session.find.results_revision.is_some());
+    assert_eq!(h.state_mut().session.find_results().len(), 1);
+}
+
 /// A successful body `DeleteSurrounding` followed in the same raw batch by a commit refused
 /// by the locked content at the caret must leave no trace but the deletion: the replacement's
 /// pending formatting is rolled back, the composition is interrupted, no undo step or
@@ -1520,4 +1595,198 @@ fn typing_with_smart_art_selected_types_into_an_item() {
     run(&mut h, "edit.undo", json!({}));
     let g = wordcraft_engine::cmd::smart_art::selected_smart_art(&h.state().session).expect("still there");
     assert_eq!(g.items[0].text, "Ada", "one undo step for the typing");
+}
+
+/// #9875: Shift+Enter breaks the line inside the paragraph; Enter alone starts a new one. In a
+/// table cell too.
+#[test]
+fn shift_enter_breaks_the_line_and_enter_starts_a_paragraph() {
+    for in_table in [false, true] {
+        let mut h = app_harness(new_app());
+        if in_table {
+            run(&mut h, "insert.table", json!({"rows": 1, "cols": 1}));
+        }
+        let story = h.state().session.sel.focus.story;
+        let paragraphs = |h: &H| h.state().session.doc.para_paths(story).len();
+        let start = paragraphs(&h);
+        batch_frame(&mut h, vec![egui::Event::Text("one".into())]);
+        batch_frame(&mut h, vec![key_event(Key::Enter, true, Modifiers::SHIFT), key_event(Key::Enter, false, Modifiers::SHIFT)]);
+        batch_frame(&mut h, vec![egui::Event::Text("two".into())]);
+        assert_eq!(paragraphs(&h), start, "table {in_table}: Shift+Enter stays in the paragraph");
+        let at = h.state().session.sel.focus.clone();
+        let text = h.state().session.doc.para(at.story, &at.path).unwrap().plain_text();
+        assert!(text.starts_with("one") && text.ends_with("two") && text.len() > "onetwo".len(), "a break between the two: {text:?}");
+        batch_frame(&mut h, vec![key_event(Key::Enter, true, Modifiers::NONE), key_event(Key::Enter, false, Modifiers::NONE)]);
+        assert_eq!(paragraphs(&h), start + 1, "table {in_table}: Enter starts a paragraph");
+    }
+}
+
+/// #10307: Ctrl+Space clears direct character formatting on Windows instead of being swallowed by
+/// the canvas's momentary Zoom In (`Cmd+Space`).
+#[test]
+fn ctrl_space_clears_formatting_on_windows() {
+    let mut h = app_harness(new_app());
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    crate::test_harness::frames(&mut h, 2);
+    batch_frame(&mut h, vec![egui::Event::Text("hello".into())]);
+    run(&mut h, "select.all", json!({}));
+    run(&mut h, "format.bold", json!({}));
+    assert!(is_bold(&mut h), "bold before Ctrl+Space");
+    let mods = Modifiers::CTRL | Modifiers::COMMAND;
+    batch_frame(&mut h, vec![key_event(Key::Space, true, mods), key_event(Key::Space, false, mods)]);
+    crate::test_harness::frames(&mut h, 2);
+    assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
+}
+
+/// #11908: Find Next, Change Case and Word Count (on macOS Find Previous) run from their keys, not the steps of the
+/// framework's find bar, which has the same default keys and no place in WordCraft.
+#[test]
+fn find_next_change_case_and_word_count_run_from_their_keys() {
+    use craft::host::target::Os;
+    for os in [Os::Windows, Os::Mac] {
+        let mut h = alt_frame_app();
+        craft::ui::testing::windows::set_os(&h.ctx, os);
+        crate::test_harness::frame(&mut h);
+        run(&mut h, "text.insert", json!({"text": "one word, a word"}));
+        run(&mut h, "edit.find", json!({"text": "word"}));
+        caret(&mut h, 0);
+        let press = |h: &mut H, chord: &str| {
+            let (key, held) = craft::keymap::Chord::parse(chord).unwrap().to_egui_input(os);
+            mods_frame(h, held, vec![key_event(key, true, held)]);
+            mods_frame(h, Modifiers::NONE, vec![key_event(key, false, Modifiers::NONE)]);
+        };
+        let selected = |h: &H| {
+            let (start, end) = h.state().session.sel.ordered();
+            (start.off, end.off)
+        };
+        press(&mut h, "F3");
+        assert_eq!(selected(&h), (4, 8), "{os:?}: F3 goes to the first match");
+        press(&mut h, "Mod+G");
+        assert_eq!(selected(&h), (12, 16), "{os:?}: Mod+G goes to the next one");
+        press(&mut h, "Shift+F3");
+        assert_eq!(body(h.state()), "one word, a WORD", "{os:?}: Shift+F3 changes the case");
+        press(&mut h, "Mod+Shift+G");
+        if cfg!(target_os = "macos") {
+            assert_eq!(selected(&h), (4, 8), "{os:?}: Mod+Shift+G goes back to the first match");
+        } else {
+            let open = h.state().dialog_host.open_dialogs();
+            assert!(open.iter().any(|dialog| dialog.key.as_deref() == Some("wordCount")), "{os:?}: Mod+Shift+G counts the words");
+        }
+    }
+}
+
+/// #11908: no key pressed on the page ends at a framework command that WordCraft doesn't have. The keymap holds every
+/// command set of the libraries that are linked in, ahead of the app's own commands, so a new set can take a shortcut
+/// from WordCraft, or a character that Option types on macOS.
+#[test]
+fn no_key_on_the_page_ends_at_a_command_wordcraft_lacks() {
+    use craft::host::target::Os;
+    use craft::keymap::{Active, Lookup};
+    for os in [Os::Windows, Os::Mac] {
+        let mut h = alt_frame_app();
+        craft::ui::testing::windows::set_os(&h.ctx, os);
+        crate::test_harness::frame(&mut h);
+        let keymap = craft::ui::runtime::commands::keymap(&h.ctx).expect("the board has a keymap");
+        // The engine's commands, the app's interface commands and those that the framework runs itself.
+        let runs = |id: &str| h.state().session.registry.get(id).is_some() || id.starts_with("ui.") || id.starts_with("window.");
+        let page = Active { typing: true, ..Active::NONE };
+        let mut lost = Vec::new();
+        for def in keymap.catalog().iter().filter(|def| def.scope.is_app() && !runs(&def.command.id)) {
+            for chord in keymap.bindings(&def.command).iter().map(|binding| binding.trigger.chord) {
+                if keymap.lookup(&chord, false, &page) == Lookup::Run(def.command.clone()) {
+                    let holders: Vec<_> = keymap.holders(&chord).into_iter().map(|command| command.id).collect();
+                    lost.push(format!("{}: {}", chord.display(os), holders.join(" before ")));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{os:?}: drop the defaults of these framework commands in `with_word_chords`: {lost:#?}");
+    }
+}
+
+/// #6940: the native paste event's text reaches `fill`, so a clipboard that no longer matches it
+/// (restored by an external tool) contributes no stale rich formats.
+#[test]
+fn the_paste_event_text_guards_against_a_stale_clipboard() {
+    let mut h = app_harness(copied_bold_app());
+    run(&mut h, "select.text", json!({"text": "target"}));
+    offer(&h, vec![ClipItem::Html("<p><b>stale</b></p>".into()), ClipItem::Text("stale".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("dictated".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source dictated");
+    let state = run(&mut h, "format.state", json!({}));
+    assert_ne!(state.get("bold").and_then(serde_json::Value::as_bool), Some(true), "{state}");
+}
+
+/// A browser image copy (URL as text, an `<img>` fragment and a bitmap) pasted with Ctrl+V: the paste
+/// event carries the clipboard's own text, which only detects a stale clipboard, so the picture still
+/// wins over the URL.
+#[test]
+fn ctrl_v_with_text_beside_an_image_pastes_the_picture() {
+    let url = "https://example.test/picture.png";
+    let mut h = alt_frame_app();
+    offer(
+        &h,
+        vec![
+            ClipItem::Image(std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied([4, 4], &[200u8; 4 * 4 * 4]))),
+            ClipItem::Html(format!(r#"<img src="{url}">"#).into()),
+            ClipItem::Text(url.into()),
+        ],
+    );
+    batch_frame(&mut h, vec![egui::Event::Paste(url.into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(pictures(h.state_mut()), 1, "the bitmap is pasted");
+    assert!(!body(h.state()).contains(url), "the URL is not inserted as text");
+}
+
+/// #10977: `craft`'s input filter caps `Event::Paste` at `INPUT_TEXT_LIMIT` characters, while the
+/// live clipboard holds the full text and markup; Ctrl+V still pastes the full text and formatting.
+#[test]
+fn ctrl_v_above_input_text_limit_pastes_full_text_and_formatting() {
+    let len = craft::ui::runtime::egui::input::INPUT_TEXT_LIMIT + 10;
+    let full = "a".repeat(len);
+    let mut h = alt_frame_app();
+    offer(&h, vec![ClipItem::Html(format!("<p><b>{full}</b></p>").into()), ClipItem::Text(full.clone().into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste(full.clone())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()).chars().count(), len);
+    let state = run(&mut h, "format.state", json!({}));
+    assert_eq!(state.get("bold").and_then(serde_json::Value::as_bool), Some(true), "{state}");
+}
+
+/// #10991: pasting inside an equation uses the paste event's text when present, ignoring a stale
+/// live clipboard (e.g., after an external tool restores the clipboard).
+#[test]
+fn equation_paste_uses_event_text_over_stale_clipboard() {
+    let mut h = app_harness(new_app());
+    run(&mut h, "insert.equation", json!({"linear": "a+"}));
+    offer(&h, vec![ClipItem::Html("<p><b>stale</b></p>".into()), ClipItem::Text("stale".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("x".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(linear(&mut h), "a+x");
+}
+
+/// #11180: right after Ctrl+Enter the caret is at the start of the new page, so the first
+/// typed text goes there with no extra Enter. In the middle of a paragraph the text after the
+/// break stays after what is typed, not overwritten.
+#[test]
+fn typing_right_after_ctrl_enter_goes_on_the_new_page() {
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    for (at, expect) in [(None, format!("Short paragraph.\n{brk}\nPage two")), (Some(5), format!("Short\n{brk}\nPage two paragraph."))] {
+        let mut h = alt_frame_app();
+        run(&mut h, "text.insert", json!({"text": "Short paragraph."}));
+        if let Some(off) = at {
+            caret(&mut h, off);
+        }
+        let m = mod_held();
+        mods_frame(&mut h, m, vec![key_event(Key::Enter, true, m)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::Enter, false, Modifiers::NONE)]);
+        let focus = h.state().session.sel.focus.clone();
+        assert_eq!(focus, wordcraft_doc::Pos::body(2, 0), "{at:?}: the caret starts the paragraph after the break");
+        let caret = h.state_mut().session.layout().caret(&focus).map(|c| c.page);
+        assert_eq!(caret, Some(1), "{at:?}: the caret is drawn on the new page");
+        mods_frame(&mut h, Modifiers::NONE, vec![egui::Event::Text("Page two".into())]);
+        assert_eq!(body(h.state()), expect, "{at:?}");
+        let focus = h.state().session.sel.focus.clone();
+        assert_eq!(h.state_mut().session.layout().page_of(&focus), Some(1), "{at:?}");
+    }
 }

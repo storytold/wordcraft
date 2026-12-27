@@ -1,7 +1,5 @@
 use std::ops::RangeInclusive;
 
-use craft::behavior::cursor::{Cursor, CursorPriority, PaintedCursor};
-use craft::host::target::{Os, Runtime};
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button};
@@ -14,7 +12,7 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, MenuOutput};
 use craft::ui::primitives::{FacePaint, IconSpec};
-use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::env::Label;
 use craft::ui::text::NumberField;
 
 use serde_json::Value;
@@ -71,17 +69,6 @@ pub(crate) fn labelled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     )
 }
 
-/// On Windows the system I-beam is the legacy white XOR cursor over the GPU surface; the page
-/// replaces it with the framework's painted beam. Do the same over a ribbon or mini-toolbar text
-/// field on hover.
-pub(crate) fn painted_ibeam_over(ui: &Ui, response: &egui::Response) {
-    let env = Env::of(ui);
-    let shell = env.view().shell();
-    if shell.os == Os::Windows && shell.runtime == Runtime::Native && response.hovered() {
-        craft::ui::runtime::cursor::request(ui.ctx(), Cursor::Painted(PaintedCursor::IBeam), CursorPriority::Hover);
-    }
-}
-
 /// Two rows of small controls spread over the ribbon's body, `row(ui, 0)` above `row(ui, 1)`, with as much room above
 /// the first, between them and under the second, so a two-row group fills the height of the three rows beside it and
 /// leaves no empty band over its title.
@@ -134,21 +121,6 @@ pub(crate) fn gallery_rows<R>(ui: &mut Ui, mut show: impl FnMut(&mut Ui) -> R) -
             )
         })
         .inner
-}
-
-/// Shows a ribbon gallery whose tiles take any height (captioned tiles keep their picture at the top and their name
-/// under it) with its column of three scroll buttons as tall as the ribbon's body, so the gallery fills the body as
-/// the three small rows beside it do.
-pub(crate) fn body_gallery<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {
-    let body = 3.0 * f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui);
-    let row = (body / 3.0).floor() as u8;
-    craft::ui::runtime::env::with_env(
-        ui,
-        |overrides| {
-            overrides.values.set(super::RIBBON_LOOK.row(row));
-        },
-        show,
-    )
 }
 
 /// Custom groups (Customize Ribbon, #379): up to three commands as stacked buttons, more as inline

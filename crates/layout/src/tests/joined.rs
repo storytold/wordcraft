@@ -58,6 +58,7 @@ fn a_joined_first_line_below_the_shared_line_does_not_cut_the_line_above() {
     // "Omega"'s first word does not fit after "Alpha", so its first line goes below; its indent
     // (inside "Alpha"'s text) must not cut "Alpha"'s hit extent.
     let mut d = Document::from_text(&format!("Alpha\n{} tail", "W".repeat(48)));
+    super::in_wrap_test_font(&mut d);
     d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
     d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.indent_left = Some(20.0);
     let l = lay(&d);
@@ -130,6 +131,47 @@ fn a_text_frame_after_a_hidden_mark_is_not_joined() {
             _ => None,
         });
         assert_eq!(label, Some(true), "the framed paragraph keeps its number (frame from the table style: {from_style})");
+    }
+}
+
+#[test]
+fn a_chain_of_hidden_marks_keeps_the_first_paragraphs_bottom() {
+    for cell in [false, true] {
+        for bordered in [false, true] {
+            let mut d = Document::from_text("Heading\na\nb\nAfter");
+            let heading = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            heading.mark.hidden = Some(true);
+            if bordered {
+                heading.props.borders = Some(Borders { bottom: Some(Border { space: 6.0, ..Border::single(1.5) }), ..Default::default() });
+            } else {
+                d.format_range(&Pos::body(0, 0), &Pos::body(0, 7), &|c| c.size = Some(40.0)).unwrap();
+            }
+            d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().mark.hidden = Some(true);
+            if cell {
+                in_cell(&mut d);
+            }
+            let l = lay(&d);
+            let page = &l.pages[0];
+            let lines = hit::page_lines(page, StoryRef::Body);
+            let line = |i| lines.iter().find(|h| h.path.0.last() == Some(&i)).unwrap();
+            let floor = if bordered {
+                page.items
+                    .iter()
+                    .find_map(|it| match it {
+                        Placed::Rule { y0, y1, border, .. } if y0 == y1 && border.width == 1.5 => Some(*y0),
+                        _ => None,
+                    })
+                    .expect("heading bottom border")
+            } else {
+                line(0).bottom
+            };
+            assert!(line(2).top < line(0).bottom, "the third paragraph shares the heading line");
+            assert!(
+                line(3).top >= floor - 0.01,
+                "cell {cell}, border {bordered}: next line at {} overlaps the heading ending at {floor}",
+                line(3).top
+            );
+        }
     }
 }
 

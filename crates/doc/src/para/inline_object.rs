@@ -305,12 +305,26 @@ impl InlineObject {
     /// The text box stories this object shows: a text box's, or its group members' (nested groups
     /// included, in member order).
     pub fn text_boxes(&self) -> Vec<u32> {
+        self.text_boxes_including_hidden(true)
+    }
+
+    pub(crate) fn visible_text_boxes(&self) -> Vec<u32> {
+        self.text_boxes_including_hidden(false)
+    }
+
+    fn text_boxes_including_hidden(&self, include_hidden: bool) -> Vec<u32> {
+        if !include_hidden && self.frame().is_some_and(|(_, _, f)| f.hidden) {
+            return Vec::new();
+        }
         match self {
             InlineObject::Shape { story: Some(id), .. } => vec![*id],
             InlineObject::Group { children, .. } => {
                 let mut out = Vec::new();
                 let mut todo: Vec<&InlineObject> = children.iter().rev().map(|c| &c.obj).collect();
                 while let Some(obj) = todo.pop() {
+                    if !include_hidden && obj.frame().is_some_and(|(_, _, f)| f.hidden) {
+                        continue;
+                    }
                     match obj {
                         InlineObject::Shape { story: Some(id), .. } => out.push(*id),
                         InlineObject::Group { children, .. } => {
@@ -363,7 +377,12 @@ impl InlineObject {
             .enumerate()
             .filter_map(|(i, c)| {
                 let (cw, chh, _) = c.obj.frame()?;
-                let r = [x + fin(c.x) * sx, y + fin(c.y) * sy, (fin(cw) * sx).clamp(0.0, 4000.0), (fin(chh) * sy).clamp(0.0, 4000.0)];
+                let r = [
+                    x + fin(c.x) * sx,
+                    y + fin(c.y) * sy,
+                    (fin(cw) * sx).clamp(0.0, super::MAX_SHARE_LEN),
+                    (fin(chh) * sy).clamp(0.0, super::MAX_SHARE_LEN),
+                ];
                 (!matches!(c.obj, InlineObject::Group { .. })).then_some((i, r))
             })
             .collect()
