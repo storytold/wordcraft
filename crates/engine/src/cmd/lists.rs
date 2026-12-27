@@ -21,6 +21,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("list.define", "Define New Multilevel List", "Home › Paragraph › Multilevel List", define).params(
             r#"{"levels": [{"format"?: "decimal|lowerLetter|upperLetter|lowerRoman|upperRoman|decimalZero|ordinal|bullet|none", "text"?: "%1.%2." (%n = level n's number; the bullet character for bullet), "start"?: n, "restartAfter"?: 0-8 (0 = never; omit = the level above), "style"?: paragraph style linked to the level | null, "align"?: "left|center|right", "alignedAt"?: pt, "indentAt"?: pt, "follow"?: "tab|space|nothing", "tabAt"?: pt | null, "font"?: string | null, "bold"?: bool, "italic"?: bool, "color"?: "RRGGBB" | null, "legal"?: bool}, …] (index = level, up to 9; fields left out keep the base list's), "num"?: non-negative 32-bit JSON integer list id to change in place (default: a new list), "apply"?: bool (default true: number the selected paragraphs), "name"?: string}"#,
         ),
+        CommandSpec::new("list.apply", "Continue Document List", "Home › Paragraph › Multilevel List", apply)
+           .params(r#"{"num": existing list id from list.get or list.define} — continue the document list on the selected paragraphs"#),
         CommandSpec::new("list.get", "List Definition", "Home › Paragraph › Multilevel List", get)
             .params(r#"{"num"?: non-negative 32-bit JSON integer list id (default: the caret's list)} → {"num", "levels": [as list.define]}"#)
             .pure(),
@@ -270,6 +272,39 @@ fn get(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"num": num, "levels": levels.iter().map(level_json).collect::<Vec<_>>()}))
 }
 
+/// Continue an existing list without redefining any levels, overrides or styles.
+fn apply(s: &mut Session, v: &Value) -> CmdResult {
+    p::only_keys(v, &["num"])?;
+    let num = list_id(v)?
+        .filter(|&id| id != 0 && s.doc.numbering.abstract_of(id).is_some())
+        .ok_or_else(|| CmdError::Params("Expected an existing list id in `num`.".into()))?;
+    let levels: [bool; LEVELS] = std::array::from_fn(|i| s.doc.numbering.level(num, i as u8).is_some());
+    if !levels[0] {
+        return Err(CmdError::Params("The list has no first level.".into()));
+    }
+    super::para::fmt_list(s, &|pp| {
+        assign_list(pp, num);
+        if let Some(n) = &mut pp.numbering
+            && !levels.get(usize::from(n.level)).copied().unwrap_or(false)
+        {
+            n.level = 0;
+        }
+    })
+}
+
+fn assign_list(pp: &mut wordcraft_doc::ParaProps, num: u32) {
+    // Paragraphs already in a list keep their level.
+    let level = pp.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
+    pp.numbering = Some(NumRef { num, level });
+    pp.indent_left = None;
+    pp.indent_first = None;
+    pp.indent_left_chars = None;
+    pp.indent_first_chars = None;
+    if pp.style.is_none() || pp.style.as_deref() == Some("Normal") {
+        pp.style = Some("ListParagraph".into());
+    }
+}
+
 fn define(s: &mut Session, v: &Value) -> CmdResult {
     let given = v.get("levels").and_then(Value::as_array).ok_or_else(|| CmdError::Params("`levels` (array) is required".into()))?;
     let target = list_id(v)?;
@@ -347,18 +382,7 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
             .collect()
     };
     if apply {
-        super::para::apply_to_list_targets(s, &list_paths, &blank_paths, &|pp| {
-            // Paragraphs already in a list keep their level.
-            let level = pp.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
-            pp.numbering = Some(NumRef { num, level });
-            pp.indent_left = None;
-            pp.indent_first = None;
-            pp.indent_left_chars = None;
-            pp.indent_first_chars = None;
-            if pp.style.is_none() || pp.style.as_deref() == Some("Normal") {
-                pp.style = Some("ListParagraph".into());
-            }
-        })?;
+        super::para::apply_to_list_targets(s, &list_paths, &blank_paths, &|pp| assign_list(pp, num))?;
     }
     let mut r = sel_result(s)?;
     r["num"] = json!(num);
@@ -510,6 +534,26 @@ mod tests {
     use wordcraft_layout::Placed;
 
     use crate::Session;
+
+    #[test]
+    fn applying_a_document_list_preserves_overrides_and_rejects_stale_ids() {
+        let mut s = Session::new(Document::from_text("Item"));
+        let num = s.run("list.define", &json!({"levels":[{"text":"Part %1."}], "apply":false})).unwrap()["num"].clone();
+        std::sync::Arc::make_mut(&mut s.doc.numbering).nums.last_mut().unwrap().start_overrides.push((0, 7));
+        let before = s.doc.clone();
+        assert!(s.run("list.apply", &json!({"num":0})).is_err());
+        assert!(s.run("list.apply", &json!({"num":u32::MAX})).is_err());
+        assert_eq!(s.doc, before);
+        s.run("list.apply", &json!({"num":num})).unwrap();
+        assert_eq!(s.doc.numbering, before.numbering);
+        assert!(
+            s.layout()
+                .pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .any(|item| matches!(item, Placed::Lines { para, .. } if para.label.as_ref().is_some_and(|label| label.text == "Part 7.")))
+        );
+    }
 
     /// Explicit list IDs are identifiers, not numeric settings: malformed values must neither
     /// select the caret's list nor create and apply a replacement list.
