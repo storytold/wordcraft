@@ -16,6 +16,7 @@ use wordcraft_layout::DocLayout;
 
 use crate::WordApp;
 use crate::ink::{page_under, page_xy, placed};
+use crate::table_resize::reach_on;
 
 /// Which table tool is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,7 +144,7 @@ impl CanvasTool for TablePenCanvasTool<'_> {
                 }
                 json!({"page": st.page, "x0": st.from.0, "y0": st.from.1, "x1": st.to.0, "y1": st.to.1})
             }
-            TableTool::Erase => json!({"page": st.page, "x": st.to.0, "y": st.to.1}),
+            TableTool::Erase => json!({"page": st.page, "x": st.to.0, "y": st.to.1, "reach":reach_on(self.body.pages, st.page)}),
         };
         if let Err(e) = self.app.run(tool.id(), params) {
             self.app.status(e);
@@ -194,7 +195,7 @@ impl CanvasTool for TablePenCanvasTool<'_> {
                     && let Some(pg) = page_under(self.body.pages, p)
                 {
                     let [x, y] = page_xy(pg, p);
-                    if let Some(e) = table_draw::erase_target(layout, pg.page, x, y) {
+                    if let Some(e) = table_draw::erase_target_with_reach(layout, pg.page, x, y, reach_on(self.body.pages, pg.page)) {
                         line(
                             screen(pg.page, e.from.0, e.from.1),
                             screen(pg.page, e.to.0, e.to.1),
@@ -223,6 +224,36 @@ impl CanvasTool for TablePenCanvasTool<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eraser_click_reach_stays_the_same_on_screen_at_different_zooms() {
+        use crate::table_resize::tests::{button, cell, screen, steps, table_window};
+        for zoom in [50, 200] {
+            let mut h = table_window();
+            h.state_mut().run("view.zoom", json!({"value":zoom})).unwrap();
+            // Zoom centers the viewport. Bring the first row back below the ribbon.
+            steps(&mut h, 5);
+            h.state_mut().canvas.scroll_to_caret = true;
+            h.state_mut().run("table.eraser", json!({"on":true})).unwrap();
+            steps(&mut h, 5);
+            let first = cell(&mut h, 0, 0);
+            let edge = screen(&mut h, first.right(), first.y + first.h / 2.0);
+            let before = h.state().session.undo_depth();
+            let radius = crate::table_resize::REACH_PX;
+            for (multiple, hit) in [(1.4, false), (0.8, true)] {
+                let at = edge + egui::vec2(radius * multiple, 0.0);
+                h.event(egui::Event::PointerMoved(at));
+                steps(&mut h, 1);
+                for pressed in [true, false] {
+                    button(&h, at, pressed);
+                    steps(&mut h, 1);
+                }
+                steps(&mut h, 2);
+                assert_eq!(cell(&mut h, 0, 0).w > first.w, hit, "{zoom}% at {multiple} times the screen reach");
+            }
+            assert_eq!(h.state().session.undo_depth(), before + 1);
+        }
+    }
 
     /// Deleting a table or removing its last cells turns off the eraser.
     #[test]
