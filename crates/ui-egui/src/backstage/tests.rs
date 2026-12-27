@@ -1424,3 +1424,40 @@ fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
         assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
     }
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn open_a_copy_uses_the_recent_menu_target_on_home_and_open() {
+    let dir = personal_dir("recent-copy");
+    let path = dir.join("Meeting notes.txt");
+    std::fs::write(&path, "Friday").unwrap();
+    for page in ["home", "open"] {
+        let mut app = new_app();
+        app.start_screen();
+        app.ui.recent = vec![dir.join("Other.txt").to_string_lossy().into_owned(), path.to_string_lossy().into_owned()];
+        let mut h = file_page(app, page);
+        let keyboard = page == "open";
+        recent_row(&h, if keyboard { "Meeting notes.txt" } else { "Other.txt" }).unwrap().focus();
+        h.run_steps(2);
+        if keyboard {
+            h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+        } else {
+            recent_row(&h, "Meeting notes.txt").unwrap().click_secondary();
+        }
+        h.run_steps(3);
+        let item = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "Open a copy");
+        if keyboard {
+            item.focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+        } else {
+            item.click();
+        }
+        h.run_steps(4);
+        let app = h.state();
+        assert!(!app.ui.backstage && app.has_document(), "{page}");
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Friday");
+        assert!(app.session.path.is_none() && app.session.dirty);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

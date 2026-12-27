@@ -559,3 +559,34 @@ fn the_pen_gallery_follows_window_switches_but_the_tool_stays_with_its_window() 
     assert!(s.view.draw.pens.is_empty(), "returning to the drawing window must not bring the pen back");
     assert_ne!(s.view.draw.mode, original_mode);
 }
+
+#[test]
+fn open_a_copy_reads_the_saved_file_and_keeps_unsaved_edits_separate() {
+    let dir = temp_dir("open-copy");
+    let path = dir.join("source.txt");
+    std::fs::write(&path, "Saved").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path}));
+    let original = s.document_id();
+    run(&mut s, "text.insert", json!({"text": "Edited "}));
+    let edited = text(&s);
+
+    // A bad copy request must not fall through to a normal open.
+    assert!(s.run("file.open", &json!({"path": path, "copy": "true"})).is_err());
+    assert!(s.run("file.open", &json!({"path": dir.join("missing.txt"), "copy": true})).is_err());
+    assert_eq!(ids(&s), [original]);
+
+    let result = run(&mut s, "file.open", json!({"path": path, "copy": true}));
+    assert_ne!(s.document_id(), original);
+    assert_eq!(text(&s), "Saved");
+    assert!(s.path.is_none() && result["path"].is_null() && s.dirty);
+    assert_eq!(s.find_open(&path), Some(original));
+    run(&mut s, "text.insert", json!({"text": "Copy "}));
+    assert_eq!(run(&mut s, "file.save", json!({}))["saved"], false);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "Saved");
+    s.activate(original).unwrap();
+    assert_eq!(text(&s), edited);
+    assert!(s.undo());
+    assert_eq!(text(&s), "Saved");
+    let _ = std::fs::remove_dir_all(dir);
+}
