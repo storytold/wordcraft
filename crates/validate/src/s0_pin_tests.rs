@@ -1862,6 +1862,76 @@ fn s0_a8_d6_case_twin_exemptions_notes_and_fact_limits() {
     }
 }
 
+fn assert_a8_positive_content_part_order(first: &str, second: &str) {
+    let hdr_with_content_part = |rid: &str| {
+        format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:p><w:r><w:contentPart r:id="{rid}"/></w:r></w:p></w:hdr>"#)
+    };
+    let hdr_empty = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#);
+    let build_pair = |body1: &str, body2: &str| {
+        let mut d = common::Doc::minimal();
+        d.add_with_override(first, common::CT_HEADER, body1.as_bytes().to_vec());
+        d.add_with_override(second, common::CT_HEADER, body2.as_bytes().to_vec());
+        d.link_main("header", "header1.xml");
+        d.add_with_override("word/data.xml", "application/xml", b"<root/>".to_vec());
+        d.set(
+            "word/_rels/header1.xml.rels",
+            common::rels_xml(concat!(
+                r#"<Relationship Id="rA" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="data.xml"/>"#,
+                r#"<Relationship Id="rB" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="data.xml"/>"#,
+            )),
+        );
+        d.build()
+    };
+
+    // Both twins carry active `w:contentPart` IDs (`rA` in `first`, `rB` in `second`):
+    // last nonempty list wins, so `CONTENTPART-TYPE` names `second` and cites `rB`.
+    let both = validate_bytes(&build_pair(&hdr_with_content_part("rA"), &hdr_with_content_part("rB")));
+    let both_cp: Vec<_> = both
+        .findings
+        .iter()
+        .filter(|f| f.rule == "CONTENTPART-TYPE")
+        .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+        .collect();
+    let expected_rb =
+        format!("w:contentPart in {second} references word/data.xml (relationship rB), whose content type is application/xml, not text/xml");
+    assert_eq!(
+        both_cp,
+        vec![(Severity::Error, Evidence::ByConstruction, Some(second), expected_rb.as_str())],
+        "both active: first={first} second={second}"
+    );
+    assert!(both.coverage_notes.is_empty(), "both active: first={first} second={second}: {:?}", both.coverage_notes);
+    assert!(both.checks_run.contains(&"CONTENTPART-TYPE"));
+
+    // First-only active `w:contentPart` (`rA` in `first`, empty `second`):
+    // empty `second` does not clear `rA`, still attributed to `second`'s spelling.
+    let first_only = validate_bytes(&build_pair(&hdr_with_content_part("rA"), &hdr_empty));
+    let fo_cp: Vec<_> = first_only
+        .findings
+        .iter()
+        .filter(|f| f.rule == "CONTENTPART-TYPE")
+        .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+        .collect();
+    let expected_ra =
+        format!("w:contentPart in {second} references word/data.xml (relationship rA), whose content type is application/xml, not text/xml");
+    assert_eq!(
+        fo_cp,
+        vec![(Severity::Error, Evidence::ByConstruction, Some(second), expected_ra.as_str())],
+        "first-only active: first={first} second={second}"
+    );
+    assert!(first_only.coverage_notes.is_empty(), "first-only active: first={first} second={second}: {:?}", first_only.coverage_notes);
+    assert!(first_only.checks_run.contains(&"CONTENTPART-TYPE"));
+}
+
+/// A8 / D6 (part 3): positive `w:contentPart` IDs across case-variant header twins in both
+/// physical spelling orders keep the last nonempty list (`store_relationship_observations`),
+/// so `CONTENTPART-TYPE` names the second header and cites its `r:id`.
+#[test]
+fn s0_a8_d6_case_twin_positive_content_part_ids() {
+    for (first, second) in [("word/header1.xml", "word/HEADER1.xml"), ("word/HEADER1.xml", "word/header1.xml")] {
+        assert_a8_positive_content_part_order(first, second);
+    }
+}
+
 fn assert_a10_doc_rels_order(first_name: &str, second_name: &str) {
     let styles_xml = format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"/>"#);
     let hdr_xml = header_xml("<w:p/>");
