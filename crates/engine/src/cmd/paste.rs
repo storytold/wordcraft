@@ -192,12 +192,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
-        "formatted" => {
-            let mut f = s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?;
-            let revs = Arc::clone(&s.clipboard_revisions);
-            prepare_clipboard_fragment(s, &mut f, &revs)?;
-            f
-        }
+        "formatted" => copied_fragment(s, s.clipboard.as_ref().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?)?,
         "html" => {
             // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
             let text = p::str(v, "html").and(p::str(v, "text"));
@@ -365,6 +360,12 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
     Ok(pasted)
 }
 
+fn copied_fragment(s: &Session, source: &Fragment) -> Result<Fragment, CmdError> {
+    let mut fragment = source.clone();
+    s.remap_pasted_radio_forms(&mut fragment)?;
+    Ok(fragment)
+}
+
 /// The blocks of `frag` and of its text box stories.
 fn fragment_blocks(frag: &Fragment) -> impl Iterator<Item = &Block> {
     frag.blocks.iter().chain(frag.parts.values().flat_map(|p| p.blocks.iter().map(|b| &**b)))
@@ -436,12 +437,16 @@ pub(crate) fn resolve_blocks_revisions(
         return;
     }
     let mut remap: Vec<Option<u32>> = vec![None; order.iter().copied().max().map_or(0, |k| k as usize + 1)];
-    let mut move_names: BTreeMap<String, String> = BTreeMap::new();
+    // Which records are in the document already. Their moves keep their names, so an end that has
+    // to be imported stays paired with the one that is here.
+    let is_kept = |doc: &Document, r: u32| same_doc && src_revs.get(&r).is_some_and(|rev| doc.revisions.get(r as usize) == Some(rev));
+    let mut move_names: BTreeMap<String, String> =
+        order.iter().filter(|&&r| is_kept(doc, r)).filter_map(|r| src_revs.get(r)?.move_name.clone()).map(|name| (name.clone(), name)).collect();
     let mut used_moves: Option<BTreeSet<String>> = None;
     let mut needs_rewrite = has_unknown;
     let mut resolve_one = |r: u32| -> Option<u32> {
         let src_rev = src_revs.get(&r)?;
-        if same_doc && doc.revisions.get(r as usize) == Some(src_rev) {
+        if is_kept(doc, r) {
             return Some(r);
         }
         let next = u32::try_from(doc.revisions.len()).ok()?;
@@ -485,21 +490,6 @@ pub(crate) fn resolve_blocks_revisions(
     }
 }
 
-/// Make a copied fragment ready for this document: its radio forms, and its source revision
-/// records (`source_revisions`) attached for resolution at placement time. Keeping revision
-/// resolution at placement ensures unused preparation (or failed/aborted insertion) never writes
-/// to `s.doc.revisions`, and placement paths that drop properties (tracked paste, Merge Formatting,
-/// existing-table placement) do not import unreferenced records.
-pub(crate) fn prepare_clipboard_fragment(
-    s: &Session,
-    f: &mut Fragment,
-    source_revisions: &Arc<BTreeMap<u32, wordcraft_doc::Revision>>,
-) -> Result<(), CmdError> {
-    s.remap_pasted_radio_forms(f)?;
-    f.set_pending_revisions(f.source, Arc::clone(source_revisions));
-    Ok(())
-}
-
 /// What a tracked paste does to the pasted text: every run becomes an insertion by `ins` with no
 /// formatting change of its own, and the paragraph marks carry no insertion or deletion. Text
 /// deleted in the source stays deleted.
@@ -518,12 +508,10 @@ fn overwrite_tracked_refs(frag: &mut Fragment, ins: Option<u32>) {
 
 fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
     if matches_session_clipboard(s, v)
-        && let Some(mut f) = s.clipboard.clone()
+        && let Some(f) = &s.clipboard
     {
-        let revs = Arc::clone(&s.clipboard_revisions);
-        prepare_clipboard_fragment(s, &mut f, &revs)?;
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
-        return Ok((Pasted::Fragment(f), styles));
+        return Ok((Pasted::Fragment(copied_fragment(s, f)?), styles));
     }
     if let Some(doc) = rich_document(v) {
         let styles = doc.styles.clone();
@@ -899,23 +887,29 @@ pub fn insert_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
 pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
-    insert_fragment(s, frag, false)
+    insert_fragment(s, frag, false, false)
 }
 
 /// [`insert_as_is`] for a paste that may need the space after sentence punctuation (see [`wants_space`]).
 pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
-    insert_fragment(s, frag, true)
+    insert_fragment(s, frag, true, false)
+}
+
+/// [`insert_as_is_spaced`] for Merge Formatting: the paragraph the text lands in keeps its formatting,
+/// and with it the tracked changes of that formatting.
+pub(super) fn insert_merged(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    insert_fragment(s, frag, true, true)
 }
 
 /// [`insert_as_is`]; `spaced` = add the space a paste right after sentence punctuation is missing.
 /// The space is added once the control placeholder is gone and the selection deleted, and gets the
 /// revision of the pasted text (also when that is a tracked move), so it is rejected, accepted and
 /// undone with it.
-fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool, merged: bool) -> Result<(), CmdError> {
     // Repaired once the new content is in, not by the deletion: a copy of a linked text box
     // pasted over that box takes its place in the chain (#11477).
     let before = super::anchored_text_boxes_before_delete(s);
-    replace_with_fragment(s, frag, spaced)?;
+    replace_with_fragment(s, frag, spaced, merged)?;
     if let Some(before) = before {
         super::repair_deleted_text_boxes(s, &before);
     }
@@ -923,7 +917,7 @@ fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), 
 }
 
 /// [`insert_fragment`], leaving the chains of the linked text boxes it removes to its caller.
-fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool, merged: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
@@ -935,8 +929,8 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
         // Text deleted in the source stays deleted: inserted, then deleted.
         overwrite_tracked_refs(&mut frag, None);
     }
-    if let Some((source, revs)) = frag.take_pending_revisions() {
-        resolve_blocks_revisions(s.document_id(), &mut s.doc, &mut frag.blocks, Some(&mut frag.parts), source, &revs);
+    if let Some(revs) = frag.revisions.take() {
+        resolve_blocks_revisions(s.document_id(), &mut s.doc, &mut frag.blocks, Some(&mut frag.parts), frag.source, &revs);
     }
     if track {
         // What the last command cut, pasted again: the two ends of a move.
@@ -951,7 +945,7 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
         super::paste_text_in(s, " ", rid)?;
         at = s.sel.focus.clone();
     }
-    let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
+    let before_props = (track || merged).then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
     let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
     // The first of several pasted paragraphs brings its paragraph mark and formatting.
@@ -961,10 +955,20 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
         let p = s.doc.para_mut(at.story, &at.path)?;
         p.props = first.props.clone();
         if let Some(before) = &before_props {
-            // Tracked: the destination's own revisions stay, and the change below records the rest.
+            // The destination's own revisions stay; tracked, the change below records the rest.
             p.props.fmt_change = before.fmt_change.clone();
             p.props.num_change = before.num_change.clone();
         }
+        p.touch();
+    }
+    // The last pasted paragraph ends with the destination's own mark.
+    if merged
+        && frag.blocks.len() > 1
+        && let Some(before) = &before_props
+        && let Ok(p) = s.doc.para_mut(end.story, &end.path)
+    {
+        p.props.fmt_change = before.fmt_change.clone();
+        p.props.num_change = before.num_change.clone();
         p.touch();
     }
     if track && let Some(before) = before_props {

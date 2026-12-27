@@ -20131,3 +20131,118 @@ fn paste_content_and_fragment_do_not_write_revisions_until_inserted() {
     let inserted = s.doc.body[0].as_para().unwrap();
     assert_eq!(inserted.runs[0].props.ins, Some(0));
 }
+
+/// #10999: Merge Formatting with Track Changes off leaves the destination paragraph's own tracked
+/// formatting and numbering changes in place, on both halves when the paste splits it.
+#[test]
+fn merge_formatting_paste_keeps_the_destination_paragraph_changes() {
+    use wordcraft_doc::props::{NumChange, ParaProps, PropChange};
+    use wordcraft_doc::{Document, Paragraph, Revision, RevisionKind, para_block};
+
+    let mut src = Document::new();
+    src.body = ["one", "two", "three"].into_iter().map(|t| para_block(Paragraph::with_text(t, Default::default()))).collect();
+    let mut s = Session::new(src);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+
+    for (off, tracked) in [(2, false), (4, false), (4, true)] {
+        run(&mut s, "file.new", json!({}));
+        s.doc.revisions = vec![Revision::new(RevisionKind::Format, "Dest", ""), Revision::new(RevisionKind::Format, "DestNum", "")];
+        let mut p = Paragraph::with_text("dest", Default::default());
+        p.props.fmt_change = PropChange::boxed(0, ParaProps::default());
+        p.props.num_change = Some(Box::new(NumChange { rev: 1, original: "1.".into() }));
+        let before = p.props.clone();
+        s.doc.body = vec![para_block(p)];
+        s.doc.settings.track_changes = tracked;
+        s.sel = crate::Selection::caret(Pos::body(0, off));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let paras: Vec<_> = s.doc.body.iter().filter_map(|b| b.as_para()).collect();
+        assert_eq!(paras.len(), 3, "off {off}");
+        for i in [0, 2] {
+            assert_eq!(paras[i].props.fmt_change, before.fmt_change, "off {off}, tracked {tracked}, paragraph {i}");
+            assert_eq!(paras[i].props.num_change, before.num_change, "off {off}, tracked {tracked}, paragraph {i}");
+        }
+        assert!(paras[1].props.fmt_change.is_none(), "a pasted paragraph has no change of its own");
+        assert_eq!(&s.doc.revisions[0].author, "Dest");
+    }
+}
+
+/// #10999: a move end whose record is still in the document and a partner that has to be imported
+/// again stay one move.
+#[test]
+fn same_document_paste_keeps_a_half_imported_move_paired() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, Revision, RevisionKind, para_block};
+
+    let end = |kind| Revision { move_name: Some("move1".into()), ..Revision::new(kind, "Alice", "") };
+    // Either end may be the one met first.
+    for (del, ins) in [(0, 1), (1, 0)] {
+        let mut doc = Document::new();
+        doc.revisions = vec![end(RevisionKind::Delete), end(RevisionKind::Insert)];
+        let mut p = Paragraph::new();
+        p.insert_text(0, "from", &CharProps { del: Some(del), ..Default::default() }).unwrap();
+        p.insert_text(4, "to", &CharProps { ins: Some(ins), ..Default::default() }).unwrap();
+        doc.body = vec![para_block(p)];
+        let mut s = Session::new(doc);
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "edit.copy", json!({}));
+
+        // The document keeps only the first record, as after a review that used up the other.
+        s.doc.body = vec![para_block(Paragraph::new())];
+        s.doc.revisions.truncate(1);
+        s.sel = crate::Selection::caret(Pos::body(0, 0));
+        run(&mut s, "edit.paste", json!({}));
+
+        let names: Vec<_> = s.doc.revisions.iter().map(|r| r.move_name.as_deref()).collect();
+        assert_eq!(names, [Some("move1"), Some("move1")], "del {del}, ins {ins}");
+    }
+}
+
+/// #10999: the revision records travel with the fragment, so a fragment put on the clipboard
+/// without any does not take those of the copy before it.
+#[test]
+fn a_replaced_clipboard_fragment_does_not_use_the_last_copys_revisions() {
+    use wordcraft_doc::edit::Fragment;
+    use wordcraft_doc::{CharProps, Paragraph, Revision, RevisionKind, para_block};
+
+    let mut s = Session::new(doc_with_tracked_runs());
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "file.new", json!({}));
+    s.doc.revisions = vec![Revision::new(RevisionKind::Insert, "Unused", ""), Revision::new(RevisionKind::Insert, "Dest", "")];
+    let mut p = Paragraph::new();
+    p.insert_text(0, "new", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    s.clipboard = Some(Fragment::new(vec![Arc::unwrap_or_clone(para_block(p))], Default::default(), Default::default()));
+    run(&mut s, "edit.paste", json!({}));
+
+    assert_eq!(s.doc.revisions.len(), 2, "nothing is imported from the earlier copy");
+    assert_eq!(s.doc.body[0].as_para().unwrap().runs[0].props.ins, Some(1));
+}
+
+/// #10999: Merge Formatting drops the source's run formatting changes in an existing table too, as
+/// it does in a paragraph.
+#[test]
+fn merge_formatting_into_a_table_skips_run_formatting_revisions() {
+    use wordcraft_doc::{Block, Cell, Document, Path, Table};
+
+    let mut t = Table::new(1, 2, 200.0);
+    let src = doc_with_tracked_runs();
+    t.rows[0].cells[0].blocks = src.body.clone();
+    t.rows[0].cells[1].blocks = Cell::with_text("b").blocks;
+    let mut doc = Document::new();
+    doc.revisions = src.revisions;
+    doc.body.insert(0, Arc::new(Block::Table(t)));
+    let mut s = Session::new(doc);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+
+    run(&mut s, "file.new", json!({}));
+    s.doc.body.insert(0, Arc::new(Block::Table(Table::new(2, 2, 200.0))));
+    s.sel = crate::Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0));
+    run(&mut s, "edit.pasteMerge", json!({}));
+
+    assert_eq!(s.doc.body[0].as_table().unwrap().rows.len(), 3, "the row went into the table");
+    let mut authors: Vec<&str> = s.doc.revisions.iter().map(|r| r.author.as_str()).collect();
+    authors.sort_unstable();
+    assert_eq!(authors, ["Bob", "Carol"]);
+}

@@ -214,7 +214,7 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
     let text = f.clipboard_text();
     let r = copy_result(s, f, text)?;
     if let Some(f) = &s.clipboard {
-        s.clip_history.push(f, &s.clipboard_text, &s.clipboard_revisions);
+        s.clip_history.push(f, &s.clipboard_text);
     }
     Ok(r)
 }
@@ -254,7 +254,7 @@ pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> Cmd
     // The copy is on the clipboard now: its text, its fragment and its HTML and RTF flavours,
     // all at once.
     f.record_radio_origin(s.document_id());
-    s.clipboard_revisions = super::paste::collect_fragment_revisions(&f, &s.doc.revisions);
+    f.revisions = Some(super::paste::collect_fragment_revisions(&f, &s.doc.revisions));
     s.clipboard_text = text;
     s.clipboard = Some(f);
     s.clipboard_styles = Some(d.styles);
@@ -362,7 +362,7 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
     let frag = super::paste::merge_fragment(s, v)?;
     if !super::paste_cells::paste_cells_merging_formatting(s, &frag)? {
-        super::paste::insert_as_is_spaced(s, frag)?;
+        super::paste::insert_merged(s, frag)?;
     }
     sel_result(s)
 }
@@ -384,7 +384,6 @@ pub struct ClipItem {
     pub text: String,
     /// Rough memory use.
     bytes: usize,
-    revisions: std::sync::Arc<std::collections::BTreeMap<u32, wordcraft_doc::Revision>>,
 }
 
 impl ClipItem {
@@ -429,12 +428,14 @@ impl ClipHistory {
         self.items.is_empty()
     }
 
-    pub(crate) fn push(&mut self, f: &Fragment, text: &str, revisions: &std::sync::Arc<std::collections::BTreeMap<u32, wordcraft_doc::Revision>>) {
+    pub(crate) fn push(&mut self, f: &Fragment, text: &str) {
         // Text plus per-paragraph overhead, plus the picture and referenced revision bytes.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);
         let media = f.media.values().map(|m| m.len()).fold(0, usize::saturating_add);
-        let rev_bytes = revisions
-            .values()
+        let rev_bytes = f
+            .revisions
+            .iter()
+            .flat_map(|revs| revs.values())
             .map(|r| {
                 std::mem::size_of::<(u32, wordcraft_doc::Revision)>()
                     .saturating_add(r.author.len())
@@ -448,10 +449,10 @@ impl ClipHistory {
             return;
         }
         // Copying the same thing again doesn't add a second item.
-        if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f && i.revisions == *revisions) {
+        if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f) {
             return;
         }
-        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes, revisions: std::sync::Arc::clone(revisions) });
+        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes });
         self.items.truncate(CLIP_MAX_ITEMS);
         while self.items.len() > 1 && self.items.iter().map(|i| i.bytes).sum::<usize>() > CLIP_TOTAL_BYTES {
             self.items.pop();
@@ -490,35 +491,35 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 }
 
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
-fn paste_clip(s: &mut Session, mut item: ClipItem) -> CmdResult {
-    super::paste::prepare_clipboard_fragment(s, &mut item.fragment, &item.revisions)?;
+fn paste_clip(s: &mut Session, mut f: Fragment) -> CmdResult {
+    s.remap_pasted_radio_forms(&mut f)?;
     s.forget_carried();
-    insert_pasted(s, super::paste::Pasted::Fragment(item.fragment))
+    insert_pasted(s, super::paste::Pasted::Fragment(f))
 }
 
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
     let i = clip_index(s, v)?;
-    let item = s.clip_history.items.get(i).cloned().ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
-    paste_clip(s, item)
+    let f = s.clip_history.items.get(i).map(|x| x.fragment.clone()).ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
+    paste_clip(s, f)
 }
 
 /// Every collected item, in the order they were copied (one undo step).
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
-    let all: Vec<ClipItem> = s.clip_history.items.iter().rev().cloned().collect();
+    let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
     let multiple = all.len() > 1;
-    for (i, mut item) in all.into_iter().enumerate() {
+    for (i, mut f) in all.into_iter().enumerate() {
         if multiple {
-            super::paste::prepare_clipboard_fragment(s, &mut item.fragment, &item.revisions)?;
+            s.remap_pasted_radio_forms(&mut f)?;
             // Insert each item at the end of the last one. Cell paste can overwrite a
             // previous item or insert rows ahead of it. Only the first item meets the text
             // already there (and gets the space it may need); the rest follow each other as copied.
             if i == 0 {
-                super::paste::insert_as_is_spaced(s, item.fragment)?;
+                super::paste::insert_as_is_spaced(s, f)?;
             } else {
-                super::paste::insert_as_is(s, item.fragment)?;
+                super::paste::insert_as_is(s, f)?;
             }
         } else {
-            return paste_clip(s, item);
+            return paste_clip(s, f);
         }
     }
     sel_result(s)

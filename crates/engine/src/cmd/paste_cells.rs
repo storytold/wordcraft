@@ -311,7 +311,7 @@ fn apply_plan(
     // The clipboard may outlive its source document. Resolve media keys before moving the cells.
     let blocks = s.doc.adopt_fragment(frag);
     let mut src = take_lone_table(blocks).ok_or_else(|| CmdError::Failed("the copied table is missing".into()))?;
-    if let Some((source, revs)) = frag.pending_revisions() {
+    if let Some(revs) = &frag.revisions {
         // Existing-table placement keeps only cell blocks from `src`, dropping table/row/cell
         // tracked properties; clear them before resolving so unreferenced records are skipped.
         src.props.fmt_change = None;
@@ -330,7 +330,7 @@ fn apply_plan(
             }
         }
         let mut table_blocks = [Block::Table(src)];
-        super::paste::resolve_blocks_revisions(s.document_id(), &mut s.doc, &mut table_blocks, None, source, revs);
+        super::paste::resolve_blocks_revisions(s.document_id(), &mut s.doc, &mut table_blocks, None, frag.source, revs);
         let [Block::Table(resolved)] = table_blocks else {
             return Err(CmdError::Failed("the copied table is missing".into()));
         };
