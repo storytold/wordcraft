@@ -482,7 +482,7 @@ fn pasting_a_cut_column_links_the_table_text_not_an_earlier_cut() {
         }
         caret_in(&mut s, 1, 1, 0);
         run(&mut s, "table.selectColumn", json!({}));
-        let pending = s.pending_move.as_ref().map(|m| m.text.clone());
+        let pending = s.pending_move.as_ref().map(|_| s.clipboard_text.clone());
         let before = s.doc.clone();
         run(&mut s, "edit.cut", json!({}));
         if earlier {
