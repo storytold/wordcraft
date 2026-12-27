@@ -847,45 +847,54 @@ impl Here<'_> {
     /// just as they are for a cell reference. A bookmark in the formula's own cell is ignored.
     fn bookmark_number(&self, name: &str) -> Result<Option<f64>, CmdError> {
         self.visit(1)?;
-        Ok(self.bookmark_value(name))
+        self.bookmark_value(name)
     }
 
-    fn bookmark_value(&self, name: &str) -> Option<f64> {
-        let doc = self.doc?;
-        let (name, path) = self.bookmarks.find(doc, name)?;
-        let (table_path, r, c) = path.cell()?;
-        let table = doc.table(StoryRef::Body, &table_path)?;
+    /// `Ok(None)` when the bookmark is missing or holds no single number; an error only
+    /// when the scan of its cell exceeds the visit budget.
+    fn bookmark_value(&self, name: &str) -> Result<Option<f64>, CmdError> {
+        let Some(doc) = self.doc else { return Ok(None) };
+        let Some((name, path)) = self.bookmarks.find(doc, name) else { return Ok(None) };
+        let Some((table_path, r, c)) = path.cell() else { return Ok(None) };
+        let Some(table) = doc.table(StoryRef::Body, &table_path) else { return Ok(None) };
         if self.r == r && self.c == c && std::ptr::eq(table, self.t) {
-            return None;
+            return Ok(None);
         }
-        let para = doc.para(StoryRef::Body, path)?;
-        let start = para
+        let Some(para) = doc.para(StoryRef::Body, path) else { return Ok(None) };
+        let Some(start) = para
             .objects_with_offsets()
-            .find_map(|(off, obj)| matches!(obj, InlineObject::BookmarkStart { name: found } if found == name).then_some(off))?;
+            .find_map(|(off, obj)| matches!(obj, InlineObject::BookmarkStart { name: found } if found == name).then_some(off))
+        else {
+            return Ok(None);
+        };
         // A whole-cell bookmark can include empty paragraphs around the value.
         // Stop at the cell boundary or a nested table, even if the end lies beyond it.
-        let blocks = doc.container(StoryRef::Body, path)?;
+        // Each block examined is charged to the budget, which also bounds the span copied below.
+        let Some(blocks) = doc.container(StoryRef::Body, path) else { return Ok(None) };
         let mut to = None;
         for (i, block) in blocks.iter().enumerate().skip(path.last()) {
+            self.visit(1)?;
+            let Some(para) = block.as_para() else { break };
             let after = (i == path.last()).then_some(start);
-            if let Some(end) = super::insert::bookmark_end_in_paragraph(block.as_para()?, name, after) {
+            if let Some(end) = super::insert::bookmark_end_in_paragraph(para, name, after) {
                 to = Some(Pos::new(StoryRef::Body, path.with_last(i), end));
                 break;
             }
         }
+        let Some(to) = to else { return Ok(None) };
         let from = Pos::new(StoryRef::Body, path.clone(), start + wordcraft_doc::para::OBJ.len_utf8());
-        let marked = doc.copy_range(&from, &to?);
+        let marked = doc.copy_range(&from, &to);
         let mut values = marked.blocks.iter().filter_map(|b| {
             let p = b.as_para()?;
             let text = p.plain_text();
             (!text.trim().is_empty()).then_some((p, text))
         });
-        let (p, text) = values.next()?;
+        let Some((p, text)) = values.next() else { return Ok(None) };
         if values.next().is_some() {
-            return None;
+            return Ok(None);
         }
         let lang = bookmark_operand_lang(doc, p);
-        parse_number(&text, lang.as_deref().or(self.default_lang))
+        Ok(parse_number(&text, lang.as_deref().or(self.default_lang)))
     }
 
     /// The number in the cell covering grid column `g` of row `r`, counted against the budget.
