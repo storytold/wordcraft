@@ -90,7 +90,10 @@ pub fn accessibility(app: &mut WordApp, ui: &mut Ui) {
 /// Select the object an issue is about, or put the caret where it is, and give the document focus.
 fn go_to(app: &mut WordApp, ctx: &egui::Context, issue: &Value) {
     if let Some(sel) = issue.get("select").filter(|s| s.is_object()) {
-        let _ = app.run("select.range", sel.clone());
+        // Also when the text is selected already: the same issue picked again.
+        if app.run("select.range", sel.clone()).is_ok() {
+            crate::mini_toolbar::put_away(app);
+        }
     } else if let Some(pos) = issue.get("pos").filter(|p| p.is_object()) {
         let _ = app.run("caret.set", json!({"pos": pos}));
     }
@@ -175,6 +178,18 @@ mod tests {
         h
     }
 
+    /// An issue's text is selected to show it: no mini toolbar covers it (#5017).
+    #[test]
+    fn going_to_an_issue_brings_up_no_mini_toolbar() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Some text")), crate::Services::default());
+        let issue = json!({"select": {"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}});
+        for pick in ["first", "again"] {
+            go_to(&mut app, &egui::Context::default(), &issue);
+            assert_eq!(app.session.selected_text(), "Some");
+            assert!(!crate::mini_toolbar::visible(&app), "picked {pick}");
+        }
+    }
+
     #[test]
     fn table_title_and_description_are_named_and_commit_independently() {
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
@@ -196,6 +211,33 @@ mod tests {
         let table = app.session.doc.table(focus.story, &path).unwrap();
         assert_eq!(table.props.caption.as_deref(), Some("Prices"));
         assert_eq!(table.props.description.as_deref(), Some("Prices by year"));
+    }
+
+    #[test]
+    fn checker_action_selects_and_marks_a_header_object() {
+        use wordcraft_doc::{Document, PartKind, StoryRef};
+
+        let mut doc = Document::from_text("Body");
+        doc.core.title = "T".into();
+        let header = doc.add_part(PartKind::Header, vec![]);
+        doc.last_section.headers.default = Some(header);
+        let mut app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+        app.run("insert.shape", json!({"kind": "ellipse"})).unwrap();
+        app.run("object.altText", json!({"text": "Described body shape"})).unwrap();
+        app.run("caret.set", json!({"pos": app.session.doc.start_of(StoryRef::Part(header))})).unwrap();
+        app.run("insert.shape", json!({"kind": "ellipse"})).unwrap();
+        app.run("caret.set", json!({"pos": Pos::body(0, 0)})).unwrap();
+        app.run("file.accessibility", json!({})).unwrap();
+
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(frame, app);
+        h.run_steps(6);
+        h.get_by_role_and_label(Role::Button, "Mark as decorative").click();
+        h.run_steps(2);
+        let session = &h.state().session;
+        let (pos, object) = wordcraft_engine::cmd::objects::selected(session).unwrap();
+        assert_eq!(pos.story, StoryRef::Part(header));
+        assert!(object.is_decorative());
+        assert!(!session.doc.body[0].as_para().unwrap().objects[0].is_decorative());
     }
 
     #[test]

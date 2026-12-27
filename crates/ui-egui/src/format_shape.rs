@@ -13,7 +13,7 @@ use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Entry, Outcome as _, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, Entry, Outcome as _, Props as _, Show as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::form::{Field, SliderField};
 use craft::ui::layout_components::Stack;
 use craft::ui::menu::Menu;
@@ -28,6 +28,7 @@ use craft::ui::text::NumberField;
 use egui::{Ui, pos2};
 use serde_json::json;
 use wordcraft_doc::Rgb;
+use wordcraft_doc::effects::{MAX_BLUR, MAX_DISTANCE, MAX_GLOW, ShapeEffects};
 use wordcraft_doc::fill::{Fill, Gradient, GradientKind, PathShape};
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::wordart::GradStop;
@@ -295,6 +296,93 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     if let Some(layout) = current_layout(app) {
         Section::fixed(tl!("Layout & Properties")).show(ui, |ui, _| layout_section(app, ui, &layout));
     }
+    let (positions, effects): (Vec<_>, Vec<_>) = shapes
+        .iter()
+        .filter_map(|(pos, o)| match o {
+            InlineObject::Shape { effects, .. } => Some((pos, *effects)),
+            _ => None,
+        })
+        .unzip();
+    if !effects.is_empty() {
+        let target = egui::Id::unique((app.session.document_id(), positions));
+        Section::fixed(tl!("Effects")).show(ui, |ui, _| effects_section(app, ui, target, &effects));
+    }
+}
+
+/// Display a mixed selection without choosing one shape's value for the others.
+fn common_value<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Mixed<T> {
+    match values.next() {
+        Some(first) if values.all(|v| v == first) => Mixed::Same(first),
+        _ => Mixed::Mixed,
+    }
+}
+
+fn effect_toggle(app: &mut WordApp, ui: &mut Ui, label: &str, key: &str, enabled: Mixed<bool>) -> bool {
+    let active = enabled.same() == Some(&true);
+    let out = Checkbox::new(Bind::given(enabled)).label(label.to_owned()).id_salt(key).show(ui);
+    if let Some(on) = out.events.committed().copied() {
+        let value = if on { json!({}) } else { serde_json::Value::Null };
+        let _ = app.run("shape.effects", json!({"merge": true, key: value}));
+        return false;
+    }
+    active
+}
+
+/// The number field and slider share a gesture. A pending typed edit belongs to
+/// this selection only. The document stores transparency, the pane shows opacity.
+fn effect_slider(
+    app: &mut WordApp,
+    ui: &mut Ui,
+    target: egui::Id,
+    label: &str,
+    (effect, field): (&str, &str),
+    values: impl Iterator<Item = f32>,
+    (unit, max): (UnitKind, f32),
+) {
+    let opacity = field == "transparency";
+    let shown = common_value(values.map(|v| f64::from(if opacity { 100.0 - v } else { v })));
+    let min = if effect == "glow" && field == "size" { 0.1 } else { 0.0 };
+    let out = SliderField::new(label.to_owned(), Bind::given(shown), min..=f64::from(max))
+        .id_salt((effect, field))
+        .edit_target(target)
+        .unit_kind(unit)
+        .step(0.1)
+        .show(ui);
+    crate::undo_marks::apply_edits(app, out.events.clone(), |app, value| {
+        let value = if opacity { 100.0 - value } else { value };
+        let _ = app.run("shape.effects", json!({"merge": true, effect: {field: value}}));
+    });
+}
+
+fn effects_section(app: &mut WordApp, ui: &mut Ui, target: egui::Id, effects: &[ShapeEffects]) {
+    let shadows = || effects.iter().filter_map(|e| e.shadow);
+    let glows = || effects.iter().filter_map(|e| e.glow);
+    if effect_toggle(app, ui, tl!("Shadow"), "shadow", common_value(effects.iter().map(|e| e.shadow.is_some()))) {
+        effect_slider(app, ui, target, tl!("Shadow angle"), ("shadow", "angle"), shadows().map(|s| s.angle), (UnitKind::Degrees, 360.0));
+        effect_slider(
+            app,
+            ui,
+            target,
+            tl!("Shadow distance"),
+            ("shadow", "distance"),
+            shadows().map(|s| s.distance),
+            (UnitKind::Points, MAX_DISTANCE),
+        );
+        effect_slider(app, ui, target, tl!("Shadow blur"), ("shadow", "blur"), shadows().map(|s| s.blur), (UnitKind::Points, MAX_BLUR));
+        effect_slider(
+            app,
+            ui,
+            target,
+            tl!("Shadow opacity"),
+            ("shadow", "transparency"),
+            shadows().map(|s| s.transparency),
+            (UnitKind::Percent, 100.0),
+        );
+    }
+    if effect_toggle(app, ui, tl!("Glow"), "glow", common_value(effects.iter().map(|e| e.glow.is_some()))) {
+        effect_slider(app, ui, target, tl!("Glow size"), ("glow", "size"), glows().map(|g| g.size), (UnitKind::Points, MAX_GLOW));
+        effect_slider(app, ui, target, tl!("Glow opacity"), ("glow", "transparency"), glows().map(|g| g.transparency), (UnitKind::Percent, 100.0));
+    }
 }
 
 /// Draws a labelled preset Select for an optional current choice (`None` when mixed or custom)
@@ -509,7 +597,9 @@ fn solid(app: &mut WordApp, ui: &mut Ui, theme: &[Rgb], color: Rgb, transparency
     let mut hex = color.hex();
     let label: Label = tl!("Color").into();
     let picked = color_field(ui, &label, &mut hex, &ColorFieldEmpty::NoColor, &palette);
-    if picked.changed
+    if picked.more_colors {
+        colors::open_for(app, &Target::cmd("shape.fill"), Some(color), craft::color_ui::ui::ColorPickerTab::Standard);
+    } else if picked.changed
         && let Some(n) = Rgb::parse(&hex)
     {
         let _ = app.run("shape.fill", json!({"color": n.hex()}));
@@ -677,17 +767,22 @@ fn gradient(app: &mut WordApp, ui: &mut Ui, g: &Gradient) {
     // PLAN: the framework has no public kept-value write; the open flag goes through the saved value
     let was: bool = saved_value(&ctx, &key);
     let mut open = was || editor.color_requested.is_some();
-    let mut chosen = None;
-    Popover::new(tl!("Stop color"), Bind::bound(&mut open)).opened_by(editor.response()).show(ui, |ui, _| {
-        // PLAN: assumed colors::palette(ui, app, Target::Pick) -> ColorPick (ribbon-w11, rb.A4)
-        chosen = colors::palette(ui, app, Target::Pick).picked;
+    let stop_at = editor.color_requested.as_ref().map(|c| c.index).or(match editor.selected {
+        Some(StopRef::Color(at)) => Some(at),
+        _ => None,
     });
-    if let (Some(color), Some(StopRef::Color(at))) = (chosen, editor.selected) {
-        let mut stops = stops_of(g);
-        if let Some(stop) = stops.color.get_mut(at) {
-            stop.color = srgba(color, stop.color.a);
-            apply(app, Some(&with_stops(g, &stops)));
+    let stop_target = match stop_at.filter(|&at| at < g.stops.len()) {
+        Some(at) => Target::at("shape.fill", shape_fill::params(Some(&Fill::Gradient(Arc::new(g.clone())))), &format!("/gradient/stops/{at}/color")),
+        None => Target::Pick,
+    };
+    let mut close_popover = false;
+    Popover::new(tl!("Stop color"), Bind::bound(&mut open)).opened_by(editor.response()).show(ui, |ui, _| {
+        let pick = colors::palette(ui, app, stop_target.clone());
+        if pick.picked.is_some() || clicked(&pick.response) {
+            close_popover = true;
         }
+    });
+    if close_popover {
         open = false;
     }
     if open != was {
@@ -724,6 +819,56 @@ mod tests {
             },
             a,
         )
+    }
+
+    /// #6644: edit the distance with the keyboard while the other effects stay
+    /// in place. The accessible slider and the document must agree after Undo.
+    #[test]
+    fn format_shape_edits_shadow_and_glow_with_the_keyboard() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::NodeT;
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+        a.run("shape.effects", json!({"shadow": {"color": "aabbcc", "distance": 8, "angle": 35}, "glow": {"size": 6}})).unwrap();
+        a.run("view.formatShapePane", json!({"value": true})).unwrap();
+        let effects = |app: &WordApp| {
+            let Some((_, InlineObject::Shape { effects, .. })) = super::current_object(app) else { panic!("expected a shape") };
+            effects
+        };
+        let original = effects(&a);
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 1300.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        h.run_steps(3);
+        let before = h.state().session.undo_depth();
+        for label in ["Shadow angle", "Shadow distance", "Shadow blur", "Shadow opacity", "Glow size", "Glow opacity"] {
+            assert!(h.get_by_role_and_label(Role::Slider, label).accesskit_node().numeric_value().is_some(), "{label}");
+            assert!(h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().numeric_value().is_some(), "{label}");
+        }
+        h.get_by_role_and_label(Role::Slider, "Shadow distance").focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::ArrowRight);
+        h.run_steps(3);
+        let changed = effects(h.state());
+        let distance = changed.shadow.unwrap().distance;
+        assert!(distance > original.shadow.unwrap().distance);
+        let mut expected = original;
+        expected.shadow.as_mut().unwrap().distance = distance;
+        assert_eq!(changed, expected);
+        assert_eq!(h.state().session.undo_depth(), before + 1);
+        assert!(h.state_mut().session.undo());
+        h.run_steps(3);
+        assert_eq!(effects(h.state()), original);
+        assert_eq!(h.get_by_role_and_label(Role::Slider, "Shadow distance").accesskit_node().numeric_value(), Some(8.0));
+        h.get_by_role_and_label(Role::CheckBox, "Glow").click();
+        h.run_steps(3);
+        assert!(effects(h.state()).glow.is_none());
+        assert_eq!(effects(h.state()).shadow, original.shadow);
     }
 
     /// The Format Shape pane switches a gradient fill to solid and back to no fill, each one undo
@@ -1064,6 +1209,64 @@ mod tests {
         assert!(h.state_mut().dialog_host.confirm::<craft::color_ui::ui::ColorPickerDialog>(&ctx));
         crate::dialogs::host::settle(h.state_mut(), &ctx);
         assert_eq!(stroke(h.state()), Some(wordcraft_doc::Rgb(255, 0, 0)));
+    }
+
+    /// Selecting More Colors… in the Solid fill color picker applies the custom color via `shape.fill`
+    /// while preserving transparency.
+    #[test]
+    fn format_shape_pane_solid_more_colors_applies_fill() {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+        a.run("shape.fill", json!({"color": "112233", "transparency": 35})).unwrap();
+        a.run("view.formatShapePane", json!({"value": true})).unwrap();
+        let mut h = harness(a);
+        h.run_steps(4);
+
+        h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Color #112233").last().expect("solid fill color field").click();
+        h.run_steps(3);
+        h.get_by_label("More Colors…").click();
+        h.run_steps(3);
+
+        let dialog = h.state_mut().dialog_host.get_mut::<craft::color_ui::ui::ColorPickerDialog>().expect("Colors dialog opened");
+        assert_eq!(dialog.opening().map(|p| super::rgb_of(p.color)), Some(wordcraft_doc::Rgb(0x11, 0x22, 0x33)));
+        dialog.set_color(craft::color_ui::ui::PickedColor::rgb(craft::theme::Srgba::rgb(0.0, 1.0, 0.0)));
+        let ctx = h.ctx.clone();
+        assert!(h.state_mut().dialog_host.confirm::<craft::color_ui::ui::ColorPickerDialog>(&ctx));
+        crate::dialogs::host::settle(h.state_mut(), &ctx);
+        assert_eq!(fill(h.state()), Some(Fill::Solid { color: wordcraft_doc::Rgb(0, 255, 0), transparency: 35.0 }));
+    }
+
+    /// Selecting More Colors… from a gradient stop's color popover applies the custom color to that
+    /// stop while keeping the other stops and gradient settings intact.
+    #[test]
+    fn format_shape_pane_gradient_stop_more_colors_applies_stop_color() {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+        let stops = json!([{"pos": 0, "color": "FFFFFF", "transparency": 20}, {"pos": 100, "color": "156082", "transparency": 50}]);
+        a.run("shape.fill", json!({"gradient": {"stops": stops, "angle": 90}})).unwrap();
+        a.run("view.formatShapePane", json!({"value": true})).unwrap();
+        let mut h = harness(a);
+        h.run_steps(4);
+
+        h.get_by_label("Color stop 2 of 2").click();
+        h.run_steps(3);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        h.get_by_label("More Colors…").click();
+        h.run_steps(3);
+
+        let dialog = h.state_mut().dialog_host.get_mut::<craft::color_ui::ui::ColorPickerDialog>().expect("Colors dialog opened");
+        assert_eq!(dialog.opening().map(|p| super::rgb_of(p.color)), Some(wordcraft_doc::Rgb(0x15, 0x60, 0x82)));
+        dialog.set_color(craft::color_ui::ui::PickedColor::rgb(craft::theme::Srgba::rgb(1.0, 0.0, 0.0)));
+        let ctx = h.ctx.clone();
+        assert!(h.state_mut().dialog_host.confirm::<craft::color_ui::ui::ColorPickerDialog>(&ctx));
+        crate::dialogs::host::settle(h.state_mut(), &ctx);
+
+        let Some(Fill::Gradient(g)) = fill(h.state()) else { panic!("expected gradient fill, got {:?}", fill(h.state())) };
+        assert_eq!(g.stops.len(), 2);
+        assert_eq!(g.stops[0].color, wordcraft_doc::Rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(g.stops[1].color, wordcraft_doc::Rgb(255, 0, 0));
+        assert_eq!(g.stops[1].transparency, 50.0);
     }
 
     fn png_data() -> String {

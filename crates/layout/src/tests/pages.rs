@@ -261,7 +261,8 @@ fn caret_in_a_continued_footnote_is_found_on_its_page() {
         let c = l.caret_on(&cont, hint).unwrap_or_else(|| panic!("no caret with hint {hint}"));
         assert_eq!(c.page, 1, "hint {hint}");
         // Up goes to the line above, not to the note's start.
-        let (up, _) = l.vertical(&cont, None, -1, hint).unwrap();
+        let (up, _, page) = l.vertical(&cont, None, -1, hint).unwrap();
+        assert_eq!(page, 1, "hint {hint}");
         assert_eq!(para.line_of(up.off), k, "hint {hint}: {up:?}");
     }
 }
@@ -607,7 +608,7 @@ fn outputs_first_pass_shows_stored_page_references() {
         &d,
         &mut LayoutCache::new(),
         &output,
-        (&std::collections::HashMap::new(), None),
+        &Default::default(),
         &totals,
         true,
         (&crate::floats::EarlyFloats::new(), true),
@@ -1166,4 +1167,154 @@ fn a_page_reference_into_nested_text_boxes_stops_where_layout_does() {
     }
     let output = layout(&d, &mut LayoutCache::new(), &LayoutOptions { output_page_refs: true, ..Default::default() });
     assert_eq!(shown_in(&output, 0, StoryRef::Body), ["2", "2", "9"]);
+}
+
+/// Word's exact margins: a negative top (bottom) margin starts (ends) the body at its size from
+/// the page edge even when the header (footer) is taller, and the two overlap (ECMA-376
+/// §17.6.11, `w:pgMar` below zero; DOC `dyaTop` / `dyaBottom`), so the same text fits on fewer
+/// pages. Positive margins stay "at least": a taller header or footer pushes the body.
+#[test]
+fn negative_margins_are_exact_and_let_the_header_and_footer_overlap_the_body() {
+    crate::test_fonts();
+    let make = |top: f32, bottom: f32| {
+        let mut d = Document::from_text(&"Body line\n".repeat(100));
+        d.last_section.page_w = 595.3;
+        d.last_section.page_h = 841.9;
+        d.last_section.margin_top = top;
+        d.last_section.margin_bottom = bottom;
+        d.last_section.header = 36.0;
+        d.last_section.footer = 36.0;
+        let head = d.add_part(PartKind::Header, paras("Header line", 6));
+        let foot = d.add_part(PartKind::Footer, paras("Footer line", 6));
+        d.last_section.headers.default = Some(head);
+        d.last_section.footers.default = Some(foot);
+        let l = lay(&d);
+        let body = extent(&l.pages[0].items, StoryRef::Body).unwrap();
+        let header = extent(&l.pages[0].header, StoryRef::Part(head)).unwrap();
+        let footer = extent(&l.pages[0].footer, StoryRef::Part(foot)).unwrap();
+        (l.pages.len(), body, header, footer)
+    };
+    let (pages, body, header, footer) = make(-60.0, -60.0);
+    assert!(header.1 > 60.0 && footer.0 < 841.9 - 60.0, "the bands reach past the margins: {header:?} {footer:?}");
+    assert!((body.0 - 60.0).abs() < 0.5, "the body starts at the exact top margin, over the header: {body:?}");
+    assert!(
+        body.1 <= 841.9 - 60.0 + 0.01 && body.1 > footer.0,
+        "the body runs down to the exact bottom margin, over the footer: {body:?} {footer:?}"
+    );
+    let (at_least_pages, at_least_body, at_least_header, at_least_footer) = make(60.0, 60.0);
+    assert!(at_least_body.0 >= at_least_header.1 - 0.01 && at_least_body.1 <= at_least_footer.0 + 0.01, "{at_least_body:?}");
+    assert!(pages < at_least_pages, "exact margins: {pages} pages, at least: {at_least_pages}");
+}
+
+#[test]
+fn a_page_keeps_a_multiple_spaced_picture_line_while_the_picture_fits() {
+    // A paragraph holding only a picture, at 1.15 spacing, as the page's last line stays on the
+    // page while the picture itself ends above the bottom margin; the font's descent and the
+    // spacing's leading below it may run into the margin. Only the picture's own extent counts:
+    // ending 1 pt above the margin it stays, reaching past the margin it moves on.
+    crate::test_fonts();
+    use wordcraft_doc::props::LineSpacing;
+    let make = |h: f32| {
+        let mut d = Document::from_text("A line of text\n");
+        for b in &mut d.body {
+            if let wordcraft_doc::Block::Para(p) = Arc::make_mut(b) {
+                p.props.line_spacing = Some(LineSpacing::Multiple(1.15));
+                p.props.space_after = Some(0.0);
+                p.props.space_before = Some(0.0);
+            }
+        }
+        d.insert_object(&Pos::body(1, 0), super::rect_shape(200.0, h, Default::default()), &Default::default()).unwrap();
+        lay(&d)
+    };
+    let bottom = {
+        let s = &Document::from_text("").last_section;
+        s.page_h - s.margin_bottom
+    };
+    // Where the picture's line starts: below the text line, whatever the test font's height.
+    let control = make(10.0);
+    assert_eq!(control.pages.len(), 1);
+    let pic_top = control.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, y, para, l0, .. } if para.lines.get(*l0).is_some() => Some(*y),
+            _ => None,
+        })
+        .fold(f32::MIN, f32::max);
+    let room = bottom - pic_top;
+    assert!(room > 500.0, "{room}");
+    let fits = make(room - 1.0);
+    assert_eq!(fits.pages.len(), 1, "a picture ending 1 pt above the margin stays on the page ({room})");
+    let too_tall = make(room + 0.5);
+    assert_eq!(too_tall.pages.len(), 2, "a picture reaching past the margin moves on ({room})");
+}
+
+/// #12284: the table is measured before we know which rows will move.
+#[test]
+fn table_page_fields_follow_their_rows_past_repeated_headings() {
+    for repeat in [false, true] {
+        let mut d = Document::from_text("after");
+        d.last_section.page_num_start = Some(9);
+        let mut table = wordcraft_doc::Table::new(60, 1, 200.0);
+        for (i, row) in table.rows.iter_mut().enumerate() {
+            if repeat && i == 0 {
+                row.props.header = true;
+                row.cells[0].blocks = paras("Heading", 1);
+                continue;
+            }
+            if i % 2 == 0 {
+                row.props.height_rule = HeightRule::Exact;
+                row.props.height = Some(32.0);
+            } else {
+                row.props.cant_split = true;
+            }
+            let mut p = Paragraph::default();
+            p.insert_object(0, pageref("PAGE", "stale"), &Default::default()).unwrap();
+            row.cells[0].blocks = vec![para_block(p)];
+        }
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(table)).unwrap();
+        let layout = lay(&d);
+        let mut count = 0;
+        for (i, page) in layout.pages.iter().enumerate() {
+            let shown = shown_in(&layout, i, StoryRef::Body);
+            if i < 2 {
+                assert!(!shown.is_empty());
+            }
+            for number in shown {
+                assert_eq!(number, page.number.to_string(), "repeat={repeat} on page {i}");
+                count += 1;
+            }
+        }
+        assert_eq!(count, 60 - usize::from(repeat));
+    }
+}
+
+#[test]
+fn page_fields_in_one_split_table_cell_use_the_pages_of_their_lines() {
+    let mut d = Document::from_text("after");
+    let mut table = wordcraft_doc::Table::new(1, 1, 200.0);
+    let mut p = Paragraph::default();
+    let props = CharProps::default();
+    p.insert_object(0, pageref("PAGE", ""), &props).unwrap();
+    p.insert_text(p.len(), &" Kilns and clay ".repeat(200), &props).unwrap();
+    p.insert_object(p.len(), pageref("PAGE", ""), &props).unwrap();
+    table.rows[0].cells[0].blocks = vec![para_block(p)];
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(table)).unwrap();
+    let layout = lay(&d);
+    let mut fields = Vec::new();
+    for page in &layout.pages {
+        for item in &page.items {
+            let Placed::Lines { para, l0, l1, .. } = item else { continue };
+            for line in &para.lines[*l0..*l1] {
+                for (cluster, text, _) in &para.shown {
+                    if (line.c0..line.c1).contains(cluster) {
+                        assert_eq!(text, &page.number.to_string());
+                        fields.push(page.number);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(fields.len(), 2);
+    assert!(fields[0] < fields[1]);
 }

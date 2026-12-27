@@ -6,19 +6,20 @@
 //! outside the engine are written directly by [`OptionsModel::set`].
 
 use craft::behavior::{EditEvent, MotionMode, keyed};
+use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Props as _, Show, ShowCollection, ShowContainer};
+use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show, ShowCollection, ShowContainer};
 use craft::ui::display::{Elide, Shade, Text};
-use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PrefValue, PreferencesModel, PreferencesPage, RowKind, RowSpec};
 use craft::ui::runtime::env::{LengthUnits, UnitKind, Units};
 use craft::ui::runtime::memory::Remember;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::style::TypeRole;
-use craft::ui::text::TextField;
+use craft::ui::text::{NamedOr, NumberField, NumberName, NumberPick, TextField};
 use egui::Ui;
 use serde_json::{Value, json};
 use wordcraft_engine::cmd::options::{MAX_INITIALS_CHARS, MAX_WORD_CHARS, PANES};
@@ -116,8 +117,11 @@ fn page_of<'a>(id: &'a str, title: &'a str, groups: Vec<GroupSpec<'a>>) -> PageS
 
 /// Labels and ids built from the session for one pass; a row borrows them.
 struct Strings {
-    sizes: Vec<(String, String)>,
-    size_id: String,
+    /// Interface size's Auto entry label (`"Auto (200%)"`).
+    auto_size: String,
+    auto_percent: u16,
+    zoom_choices: Vec<(String, String)>,
+    zoom_id: String,
     languages: Vec<(String, String)>,
     units: Vec<(String, String)>,
     unit_id: String,
@@ -125,6 +129,8 @@ struct Strings {
     region_id: String,
     paper: Vec<(String, String)>,
     paper_id: String,
+    smoothing: Vec<(String, String)>,
+    smoothing_id: String,
     numerals: Vec<(String, String)>,
     numeral_id: String,
     proofing_language: String,
@@ -143,10 +149,37 @@ impl Strings {
         let drawn = InterfaceSize::AUTO.drawn_percent_within(native, app.auto_scale_limit);
         // The template keeps the percent sign outside its placeholder, so `fmt` isolates the number
         // without it and a right-to-left line draws "(%200)": the sign goes inside the isolate.
-        let auto = crate::i18n::fmt(tl!("Auto ({percent}%)"), &[("percent", &drawn.to_string())]).replace("\u{2069}%", "%\u{2069}");
-        let mut sizes = vec![("auto".to_string(), auto)];
-        sizes.extend(InterfaceSize::PRESETS.iter().map(|p| (p.to_string(), format!("{p}%"))));
-        let size_id = app.ui.interface_size.percent().map_or_else(|| "auto".to_string(), |p| p.to_string());
+        let auto_size = crate::i18n::fmt(tl!("Auto ({percent}%)"), &[("percent", &drawn.to_string())]).replace("\u{2069}%", "%\u{2069}");
+
+        use wordcraft_doc::ZoomFit;
+
+        let mut zoom_choices: Vec<_> = [
+            ("document", tl!("Use document zoom")),
+            ("onePage", tl!("One Page")),
+            ("pageWidth", tl!("Page Width")),
+            ("textWidth", tl!("Text Width")),
+        ]
+        .into_iter()
+        .map(|(id, label)| (id.to_string(), label.to_string()))
+        .collect();
+        let zoom_presets = [75, 90, 100, 125, 150, 200];
+        zoom_choices.extend(zoom_presets.map(|percent| (percent.to_string(), format!("{percent}%"))));
+        let zoom_id = match app.session.prefs.default_zoom {
+            None => "document".to_string(),
+            Some(zoom) => match zoom.fit {
+                Some(ZoomFit::OnePage) => "onePage".to_string(),
+                Some(ZoomFit::PageWidth) => "pageWidth".to_string(),
+                Some(ZoomFit::TextWidth) => "textWidth".to_string(),
+                None => {
+                    let percent = zoom.percent;
+                    let key = percent.to_string();
+                    if !zoom_presets.contains(&percent) {
+                        zoom_choices.push((key.clone(), format!("{percent}%")));
+                    }
+                    key
+                }
+            },
+        };
 
         let system = crate::i18n::system_lang();
         let mut languages = vec![(AUTO.to_string(), crate::i18n::fmt(tl!("Automatic ({language})"), &[("language", system.name())]))];
@@ -171,6 +204,8 @@ impl Strings {
 
         let paper = PaperColor::ALL.iter().map(|c| (id_of(c), tl!(c.label()).to_string())).collect();
         let paper_id = id_of(&app.session.prefs.paper_color);
+        let smoothing = wordcraft_engine::cmd::view::TextSmoothing::ALL.iter().map(|c| (id_of(c), tl!(c.label()).to_string())).collect();
+        let smoothing_id = id_of(&app.session.prefs.text_smoothing);
         let numerals = [NumeralMode::Arabic, NumeralMode::Hindi, NumeralMode::Context, NumeralMode::System]
             .iter()
             .map(|m| (id_of(m), tl!(m.label()).to_string()))
@@ -188,8 +223,10 @@ impl Strings {
                 .unwrap_or_else(|| crate::i18n::fmt(tl!("Spelling and grammar are checked in {language}."), &[("language", &lang)]))
         };
         Strings {
-            sizes,
-            size_id,
+            auto_size,
+            auto_percent: drawn,
+            zoom_choices,
+            zoom_id,
             languages,
             units,
             unit_id,
@@ -197,6 +234,8 @@ impl Strings {
             region_id,
             paper,
             paper_id,
+            smoothing,
+            smoothing_id,
             numerals,
             numeral_id,
             proofing_language,
@@ -246,6 +285,7 @@ impl<'a> OptionsModel<'a> {
                 ("general.theme", Choice(ui.theme.code().to_string())),
                 ("general.interfaceSize", Choice(size)),
                 ("general.paperColor", Choice(id_of(&prefs.paper_color))),
+                ("general.textSmoothing", Choice(id_of(&prefs.text_smoothing))),
                 ("general.miniToolbar", Bool(ui.mini_toolbar)),
                 ("general.darkPage", Bool(view.dark_mode)),
                 ("general.showCommunity", Bool(ui.show_discord)),
@@ -273,7 +313,11 @@ impl<'a> OptionsModel<'a> {
                 ("proofing.markGrammar", Bool(prefs.mark_grammar)),
                 ("proofing.customDictionaryFile", Text(String::new())),
             ],
-            "save" => vec![("save.removePersonalInfo", Bool(false)), ("save.removeDateTime", Bool(false))],
+            "save" => vec![
+                ("save.removePersonalInfo", Bool(false)),
+                ("save.removeDateTime", Bool(false)),
+                ("save.defaultFileLocation", Text(String::new())),
+            ],
             "language" => vec![("language.interface", Choice(crate::i18n::AUTO.to_string())), ("language.dictionariesFolder", Text(String::new()))],
             "accessibility" => vec![
                 ("accessibility.animations", Choice(ui.animations.code().to_string())),
@@ -282,9 +326,12 @@ impl<'a> OptionsModel<'a> {
             ],
             "advanced" => vec![
                 ("advanced.typingReplacesSelection", Bool(prefs.typing_replaces_selection)),
+                ("advanced.pasteAdjustsSpacing", Bool(prefs.paste_adjusts_spacing)),
                 ("advanced.insertKeyOvertype", Bool(prefs.insert_key_overtype)),
                 ("advanced.overtype", Bool(prefs.overtype)),
                 ("advanced.alignmentGuides", Bool(ui.alignment_guides)),
+                ("advanced.defaultZoom", Choice("document".to_string())),
+                ("advanced.overrideDocumentZoom", Bool(false)),
                 ("advanced.recentCount", Int(ui.recent_shown() as i64)),
                 ("advanced.units", Choice("auto".to_string())),
                 ("advanced.region", Choice("auto".to_string())),
@@ -331,11 +378,14 @@ impl PreferencesModel for OptionsModel<'_> {
                             tl!("Interface theme:"),
                             RowKind::choice(app.ui.theme.code(), entries(Appearance::ALL.iter().map(|a| (a.code(), tl!(a.label()))))),
                         ),
-                        RowSpec::new("general.interfaceSize", tl!("Interface size:"), RowKind::choice(&s.size_id, owned(&s.sizes))).help(tl!(
+                        RowSpec::new("general.interfaceSize", tl!("Interface size:"), RowKind::Custom).help(tl!(
                             "Makes the ribbon, menus and dialogs larger or smaller. Auto follows your system's display scaling; 100% is one screen pixel per point. Document zoom is separate."
                         )),
                         RowSpec::new("general.paperColor", tl!("Screen paper color:"), RowKind::choice(&s.paper_id, owned(&s.paper))).help(tl!(
                             "Screen only. Document backgrounds, printing and exports keep their colours. Dark page and explicit Read Mode colours take precedence."
+                        )),
+                        RowSpec::new("general.textSmoothing", tl!("Screen text smoothing:"), RowKind::choice(&s.smoothing_id, owned(&s.smoothing))).help(tl!(
+                            "Screen only. Subpixel smoothing makes the edges of page text finer sideways, with faint colour in them, and takes longer to draw. Printing and exports are unchanged."
                         )),
                         b("general.miniToolbar", tl!("Show the mini toolbar when text is selected"), app.ui.mini_toolbar),
                         b("general.darkPage", tl!("Dark page (white text on black)"), app.session.view.dark_mode)
@@ -439,16 +489,19 @@ impl PreferencesModel for OptionsModel<'_> {
                         custom("proofing.customDictionary", tl!("Custom dictionary")),
                     ],
                 ),
+                GroupSpec::new(
+                    Some(tl!("Your languages")),
+                    vec![custom("proofing.yourLanguages", tl!("Your languages")).keywords(tl!("Proofing language"))],
+                ),
             ],
         );
 
-        let save = page_of(
-            "save",
-            tl!("Save"),
-            vec![
+        let save = page_of("save", tl!("Save"), {
+            let mut groups = vec![
                 GroupSpec::new(Some(tl!("Save documents")), {
                     // The browser can't write to the user's files, so AutoSave can't be turned on there (#176).
-                    let row = b("save.autosave", tl!("AutoSave documents you have saved in WordCraft"), app.autosave && !browser).enabled(!browser);
+                    let autosaving = !browser && app.autosave && app.autosave_choice != Some(false);
+                    let row = b("save.autosave", tl!("AutoSave documents you have saved in WordCraft"), autosaving).enabled(!browser);
                     vec![row.help(if browser {
                         &s.autosave_reason
                     } else {
@@ -472,8 +525,18 @@ impl PreferencesModel for OptionsModel<'_> {
                         .help(tl!("The document you are editing keeps the names and dates; only the saved file leaves them out.")),
                     ],
                 ),
-            ],
-        );
+            ];
+            if !cfg!(target_arch = "wasm32") {
+                groups.push(GroupSpec::new(
+                    Some(tl!("File locations")),
+                    vec![
+                        RowSpec::new("save.defaultFileLocation", tl!("Default local file location:"), RowKind::Custom)
+                            .help(tl!("Open, and Save As for a document you have not saved yet, start in this folder.")),
+                    ],
+                ));
+            }
+            groups
+        });
 
         let language = page_of(
             "language",
@@ -536,7 +599,18 @@ impl PreferencesModel for OptionsModel<'_> {
             ],
         );
 
-        let display_group = vec![
+        let mut display_group = vec![
+            RowSpec::new("advanced.defaultZoom", tl!("Default document zoom:"), RowKind::choice(&s.zoom_id, owned(&s.zoom_choices)))
+                .help(tl!("Applies to new and opened documents. Saved document zoom takes priority unless you override it.")),
+        ];
+        if let Some(zoom) = prefs.default_zoom.filter(|zoom| zoom.fit.is_none()) {
+            display_group.push(RowSpec::new("advanced.zoomPercent", tl!("Zoom"), RowKind::int(i64::from(zoom.percent), 10..=500).unit_text("%")));
+        }
+        display_group.push(
+            b("advanced.overrideDocumentZoom", tl!("Override zoom saved in documents"), prefs.override_document_zoom)
+                .enabled(prefs.default_zoom.is_some()),
+        );
+        display_group.extend([
             RowSpec::new(
                 "advanced.recentCount",
                 tl!("Recent documents to show:"),
@@ -545,13 +619,16 @@ impl PreferencesModel for OptionsModel<'_> {
             RowSpec::new("advanced.units", tl!("Measurement units:"), RowKind::choice(&s.unit_id, owned(&s.units))),
             RowSpec::new("advanced.region", tl!("Region:"), RowKind::choice(&s.region_id, owned(&s.regions))),
             b("advanced.keytips", tl!("Show KeyTips (Alt or F10)"), app.ui.keytips_enabled),
-        ];
+        ]);
 
         let mut groups = vec![
             GroupSpec::new(
                 Some(tl!("Editing")),
                 vec![
                     b("advanced.typingReplacesSelection", tl!("Typing replaces selected text"), prefs.typing_replaces_selection),
+                    b("advanced.pasteAdjustsSpacing", tl!("Adjust spaces when pasting after punctuation"), prefs.paste_adjusts_spacing).help(tl!(
+                        "On: words pasted right after . ! or ? get the missing space in front of them. Turn it off to paste code, addresses or data exactly as copied."
+                    )),
                     b("advanced.insertKeyOvertype", tl!("Use the Insert key to switch overtype on and off"), prefs.insert_key_overtype),
                     b("advanced.overtype", tl!("Overtype (typing replaces the characters after the caret)"), prefs.overtype),
                     b("advanced.alignmentGuides", tl!("Show alignment guides when moving pictures and shapes"), app.ui.alignment_guides).help(tl!(
@@ -593,6 +670,12 @@ impl PreferencesModel for OptionsModel<'_> {
             ));
         }
 
+        // The Normal template (#4237): Set As Default for all new documents saves into it.
+        groups.push(GroupSpec::new(
+            Some(tl!("Default formatting")),
+            vec![custom("advanced.resetDefaults", tl!("Formatting saved for new documents:"))],
+        ));
+
         let mut scrolling = vec![RowSpec::new(
             "advanced.scrollSpeed",
             tl!("Mouse wheel scroll speed:"),
@@ -633,6 +716,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 Err(_) => self.run("ui.interfaceSize", json!({"value": "auto"})),
             },
             ("general.paperColor", Choice(c)) => self.run("view.paperColor", json!({"value": c})),
+            ("general.textSmoothing", Choice(c)) => self.run("view.textSmoothing", json!({"value": c})),
             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
             ("general.showCommunity", Bool(v)) => self.app.ui.show_discord = v,
             ("general.fontDownloadNotice", Bool(v)) => self.app.ui.font_download_notice = v,
@@ -666,10 +750,16 @@ impl PreferencesModel for OptionsModel<'_> {
                 if self.app.autosave_block() != Some(crate::AutoSaveBlock::Browser) {
                     self.app.autosave = v;
                     self.app.session.autosave = v;
+                    // The Options row clears a document opt-out so ticking it re-enables saved
+                    // documents; an opened-only file's switch approval (`Some(true)`) is kept.
+                    if v && self.app.autosave_choice == Some(false) {
+                        self.app.autosave_choice = None;
+                    }
                 }
             }
             ("save.removePersonalInfo", Bool(v)) => self.run("file.privacyOptions", json!({"removePersonalInfo": v})),
             ("save.removeDateTime", Bool(v)) => self.run("file.privacyOptions", json!({"removeDateTime": v})),
+            ("save.defaultFileLocation", Text(t)) => self.options(json!({"defaultFileLocation": t.trim()})),
             ("language.interface", Choice(c)) => self.run("ui.language", json!({"value": c})),
             ("proofing.customDictionaryFile", Text(t)) => {
                 let t = t.trim();
@@ -683,9 +773,16 @@ impl PreferencesModel for OptionsModel<'_> {
             ("accessibility.readAloudSpeed", Float(v)) => self.run("readAloud.speed", json!({"value": v})),
             ("accessibility.skipCitations", Bool(v)) => self.run("readAloud.skipCitations", json!({"value": v})),
             ("advanced.typingReplacesSelection", Bool(v)) => self.options(json!({"typingReplacesSelection": v})),
+            ("advanced.pasteAdjustsSpacing", Bool(v)) => self.options(json!({"pasteAdjustsSpacing": v})),
             ("advanced.insertKeyOvertype", Bool(v)) => self.options(json!({"insertKeyOvertype": v})),
             ("advanced.overtype", Bool(v)) => self.options(json!({"overtype": v})),
             ("advanced.alignmentGuides", Bool(v)) => self.run("ui.alignmentGuides", json!({"value": v})),
+            ("advanced.defaultZoom", Choice(c)) => {
+                let zoom = c.parse::<u32>().map_or_else(|_| json!(c), |percent| json!(percent));
+                self.options(json!({"defaultZoom": zoom}));
+            }
+            ("advanced.zoomPercent", Int(percent)) => self.options(json!({"defaultZoom": percent})),
+            ("advanced.overrideDocumentZoom", Bool(v)) => self.options(json!({"overrideDocumentZoom": v})),
             ("advanced.recentCount", Int(n)) => self.app.ui.recent_count = n.clamp(0, crate::MAX_RECENT as i64) as _,
             ("advanced.units", Choice(c)) => self.options(json!({"units": c})),
             ("advanced.region", Choice(c)) => self.options(json!({"region": c})),
@@ -704,9 +801,11 @@ impl PreferencesModel for OptionsModel<'_> {
 
     fn custom_row(&mut self, ui: &mut Ui, key: &str) -> bool {
         match key {
+            "general.interfaceSize" => self.interface_size_row(ui),
             "general.defaultApp" => default_app_row(self.app, ui),
             "proofing.autoCorrect" => self.command_button(ui, tl!("AutoCorrect Options"), "tools.autocorrect"),
             "proofing.customDictionaryFile" => self.custom_dictionary_file(ui),
+            "save.defaultFileLocation" => self.default_file_location(ui),
             "language.dictionariesFolder" => {
                 let saved = self.app.session.prefs.dictionaries_folder.clone().unwrap_or_default();
                 self.folder_row(ui, key, tl!("Dictionaries folder:"), saved, tl!("Not set: the system's usual places").to_string())
@@ -722,8 +821,12 @@ impl PreferencesModel for OptionsModel<'_> {
                 false
             }
             // PLAN: assumed `your_languages(app: &mut WordApp, ui: &mut Ui)` (chrome-w12)
-            "language.yourLanguages" => {
-                crate::language_packs::your_languages(self.app, ui);
+            "proofing.yourLanguages" | "language.yourLanguages" => {
+                if key == "proofing.yourLanguages" {
+                    built_in_proofing(ui);
+                }
+                // A search can show both pages' controls in one pass.
+                ui.push_id(key, |ui| crate::language_packs::your_languages(self.app, ui));
                 false
             }
             "language.dictionaryFiles" => {
@@ -731,6 +834,13 @@ impl PreferencesModel for OptionsModel<'_> {
                 false
             }
             "accessibility.readAloudSpeed" => self.read_aloud_speed(ui),
+            "advanced.resetDefaults" => {
+                let clicked = Button::new(tl!("Reset…")).enabled(self.app.session.normal_store.is_some()).show(ui).clicked();
+                if clicked {
+                    crate::dialogs::open(self.app, "resetDefaults", &json!({}));
+                }
+                clicked
+            }
             "advanced.customizeKeyboard" => self.command_button(ui, tl!("Customize…"), "tools.customizeKeyboard"),
             "advanced.customizeRibbon" => self.command_button(ui, tl!("Customize…"), "tools.customizeRibbon"),
             _ => false,
@@ -738,11 +848,20 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
-        if page == "agents" {
+        if page != "agents" {
+            return false;
+        }
+        // Without the suite's AI-MCP flag, Let AI agents use this window and where the link stands;
+        // then the framework's Agents page, as in every Craft app (with the flag also the
+        // launcher's switch, the agent folders and the closed-app choice).
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::agents::page(self.app, ui);
+        #[cfg(target_arch = "wasm32")]
+        {
             Text::new(tl!("Every command is available to scripts and AI agents: run `wordcraft-cli mcp` for an MCP server, or start the app with `--control <port>` for the JSON control channel."))
                 .show(ui);
+            false
         }
-        false
     }
 
     fn reset_page(&mut self, page: &str) {
@@ -760,7 +879,67 @@ const CUSTOM_WORDS_SHOWN: u16 = 8;
 #[derive(Clone, Default)]
 struct NewWord(String);
 
+#[derive(Clone, Default)]
+struct DefaultFileLocation {
+    saved: String,
+    draft: String,
+    /// The rejected draft and its validation message, shown while that draft is unchanged.
+    rejected: Option<(String, String)>,
+}
+
 impl OptionsModel<'_> {
+    /// The default local file location field; whether the setting changed.
+    fn default_file_location(&mut self, ui: &mut Ui) -> bool {
+        let mut applied = false;
+        Stack::new().show(ui, |ui, cx| {
+            let location = &mut *cx.keep::<DefaultFileLocation>();
+            let saved = self.app.session.prefs.default_file_location.clone().unwrap_or_default();
+            if location.saved != saved {
+                location.draft.clone_from(&saved);
+                location.saved = saved;
+                location.rejected = None;
+            }
+            Row::new().show(ui, |ui, _| {
+                let field = TextField::new(tl!("Default local file location:"), Bind::bound(&mut location.draft))
+                    .limit(None)
+                    .placeholder(tl!("Not set: the system's choice"))
+                    .submits()
+                    .show(ui);
+                if location.rejected.as_ref().is_some_and(|(draft, _)| *draft != location.draft) {
+                    location.rejected = None;
+                }
+                let changed = location.draft.trim() != location.saved;
+                let apply = Button::new(tl!("Apply")).enabled(changed).show(ui).clicked();
+                let clear = Button::new(tl!("Clear")).enabled(!location.saved.is_empty()).show(ui).clicked();
+                let value = if clear {
+                    Some("")
+                } else if changed && (apply || field.submitted) {
+                    Some(location.draft.trim())
+                } else {
+                    None
+                };
+                if let Some(value) = value {
+                    match self.app.run("file.options", json!({"defaultFileLocation": value})) {
+                        Ok(_) => {
+                            location.saved = self.app.session.prefs.default_file_location.clone().unwrap_or_default();
+                            location.draft.clone_from(&location.saved);
+                            location.rejected = None;
+                            applied = true;
+                        }
+                        Err(error) => {
+                            self.app.status(error.clone());
+                            location.rejected = Some((location.draft.clone(), error));
+                        }
+                    }
+                }
+            });
+            if let Some((_, error)) = &location.rejected {
+                Notice::new(Tone::Bad, error.clone()).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+            }
+        });
+        applied
+    }
+
     /// The Dictionary file field. A text row reports every typed draft, and each would bind (and
     /// later write to) whatever file the half-typed path names, so the path is committed only on
     /// Enter or focus loss. The field is given the saved path and never writes it: the framework
@@ -775,19 +954,73 @@ impl OptionsModel<'_> {
         clicked
     }
 
+    /// Interface size: a free percentage (50–300%) with `Auto` and preset percentages in its
+    /// presets list.
+    fn interface_size_row(&mut self, ui: &mut Ui) -> bool {
+        use crate::theme::InterfaceSize;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum InterfaceAuto {
+            Auto,
+        }
+        impl NumberName for InterfaceAuto {
+            fn id(self) -> u32 {
+                0
+            }
+            fn from_id(id: u32) -> Option<Self> {
+                (id == 0).then_some(InterfaceAuto::Auto)
+            }
+        }
+
+        let current = match self.app.ui.interface_size.percent() {
+            None => NamedOr::Named(InterfaceAuto::Auto),
+            Some(pct) => NamedOr::Number(f64::from(pct)),
+        };
+        let mut presets = vec![
+            Entry::new(NumberPick::Choice(InterfaceAuto::Auto.id()), self.strings.auto_size.clone()).checked(self.app.ui.interface_size.is_auto()),
+        ];
+        presets.extend(InterfaceSize::PRESETS.iter().map(|&p| Entry::new(NumberPick::Number(f64::from(p)), format!("{p}%"))));
+
+        let is_auto = self.app.ui.interface_size.is_auto();
+        let auto_pct = f64::from(self.strings.auto_percent);
+
+        let out = craft::ui::runtime::env::with_env(
+            ui,
+            |o| {
+                o.values.set(craft::ui::text::NumberLook::Inline);
+                o.values.set(craft::ui::text::NumberPrecision::Measured);
+            },
+            |ui| {
+                NumberField::named(tl!("Interface size:"), Bind::given(current))
+                    .range(f64::from(InterfaceSize::MIN)..=f64::from(InterfaceSize::MAX))
+                    .step(1.0)
+                    .stepper(move |from, notches, scale| {
+                        let base = if is_auto { auto_pct } else { from };
+                        base + f64::from(notches) * scale
+                    })
+                    .unit_kind(UnitKind::Percent)
+                    .presets(&presets)
+                    .show(ui)
+            },
+        );
+
+        let committed = out.edit.events.committed().copied();
+        if let Some(next) = committed {
+            match next {
+                NamedOr::Named(InterfaceAuto::Auto) => self.set("general.interfaceSize", PrefValue::Choice("auto".into())),
+                NamedOr::Number(n) => {
+                    let pct = n.round().clamp(f64::from(InterfaceSize::MIN), f64::from(InterfaceSize::MAX)) as u16;
+                    self.set("general.interfaceSize", PrefValue::Choice(pct.to_string()));
+                }
+                _ => {}
+            }
+        }
+        committed.is_some()
+    }
+
     /// The Read Aloud speed: a slider with its number, as the player's.
     fn read_aloud_speed(&mut self, ui: &mut Ui) -> bool {
-        use wordcraft_engine::speech::{MAX_RATE, MIN_RATE};
-        let rate = f64::from(self.app.session.read_aloud.rate());
-        let out = SliderField::new(tl!("Speed"), Bind::given(rate), f64::from(MIN_RATE)..=f64::from(MAX_RATE))
-            .step(0.05)
-            .field_decimals(FieldDecimals::Fixed(2))
-            .layout(SliderFieldLayout::Inline)
-            .short(true)
-            .unit(tl!("×"))
-            .show(ui);
-        // Committed, not live, so a drag doesn't restart the sentence on every frame.
-        let committed = out.edit.events.committed().copied();
+        let committed = crate::read_aloud::speed_control(ui, self.app.session.read_aloud.rate());
         if let Some(v) = committed {
             self.set("accessibility.readAloudSpeed", PrefValue::Float(v));
         }
@@ -879,6 +1112,24 @@ impl OptionsModel<'_> {
         });
         changed
     }
+}
+
+/// #8053: the language table follows the default, document and installed
+/// packs. Also show the built-in data, including English variants not in use.
+fn built_in_proofing(ui: &mut Ui) {
+    use wordcraft_engine::proof::{ProofLang, packs::embedded_locales};
+    let mut names: Vec<_> = crate::ribbon::PROOFING_LANGUAGES
+        .iter()
+        .filter(|(tag, _)| ProofLang::from_tag(Some(tag)).is_english())
+        .map(|(tag, _)| crate::ribbon::display_name(Some(tag)))
+        .collect();
+    for locale in embedded_locales() {
+        if !ProofLang::from_tag(Some(locale)).is_english() {
+            names.push(crate::ribbon::display_name(Some(locale)));
+        }
+    }
+    let line = crate::i18n::fmt(tl!("Built-in language data: {languages}"), &[("languages", &names.join(", "))]);
+    Text::new(line).show(ui);
 }
 
 /// The dictionary each language found (#1063): its file, "no dictionary found", or why the file

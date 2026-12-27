@@ -368,11 +368,16 @@ fn cause_key(app: &WordApp) -> u64 {
     h.finish()
 }
 
+/// Whether the caret glides and fades: only when the option is on and motion is full.
+pub(crate) fn animates(app: &WordApp, motion: MotionMode) -> bool {
+    app.ui.caret_animation && matches!(motion, MotionMode::Full)
+}
+
 /// Steps `glide` for this pass: where and how strongly to draw the caret. With the caret
 /// animation off, or any motion mode but the full one, the caret jumps and blinks on and off.
 pub fn look(glide: &mut CaretGlide, app: &WordApp, request: LookRequest) -> Look {
     let LookRequest { content_origin, target, shown, since_ms, on, now, frame_nr, viewport, keys, pointer, motion, view } = request;
-    if !app.ui.caret_animation || !matches!(motion, MotionMode::Full) {
+    if !animates(app, motion) {
         glide.reset();
         return Look { bar: target, opacity: if on { 1.0 } else { 0.0 }, moving: false };
     }

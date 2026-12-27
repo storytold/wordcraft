@@ -7,6 +7,7 @@ use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContaine
 use craft::ui::controls::disclosure::DisclosureGlyph;
 use craft::ui::display::Divider;
 use craft::ui::form::Field;
+use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, MenuOutput};
@@ -31,17 +32,20 @@ pub(crate) fn menu_button(
     name: impl Into<Label>,
     about: Option<&str>,
     body: impl FnMut(&mut Ui, &mut BodyCx<'_>),
-) -> MenuOutput {
+) -> Option<MenuOutput> {
     let resolved = about.filter(|id| !id.is_empty()).map(|id| craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new(id)));
     let enabled = resolved.as_ref().is_none_or(|cmd| cmd.enabled);
     if !enabled && let Some(hint) = resolved.as_ref().and_then(|cmd| cmd.hint.clone()) {
         face = face.tooltip(TooltipSpec::new(hint.clone()).disabled_text(hint));
     }
     let opener = face.trailing_icon(IconSpec::glyph(&MENU_ARROW)).enabled(enabled).show(ui);
-    if !ui.is_sizing_pass() {
-        crate::keytips::note_menu_button(ui.ctx(), opener.response.id, about.filter(|id| !id.is_empty()));
+    // Measuring a ribbon group only needs the opener. Running the popup here replaces the
+    // visible rows with measuring rows before the menu can follow the pointer.
+    if ui.is_sizing_pass() {
+        return None;
     }
-    Menu::new(name).opened_by(&opener.response, Trigger::Click).show(ui, body).output
+    crate::keytips::note_menu_button(ui.ctx(), opener.response.id, about.filter(|id| !id.is_empty()));
+    Some(Menu::new(name).opened_by(&opener.response, Trigger::Click).show(ui, body).output)
 }
 
 /// Shows `add` with its inline buttons as icons alone (the compact group level): buttons the old
@@ -71,13 +75,25 @@ pub(crate) fn labelled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 /// Two rows of small controls spread over the ribbon's body, `row(ui, 0)` above `row(ui, 1)`, with as much room above
 /// the first, between them and under the second, so a two-row group fills the height of the three rows beside it and
 /// leaves no empty band over its title.
-pub(super) fn two_rows(ui: &mut Ui, mut row: impl FnMut(&mut Ui, usize)) {
+pub(super) fn two_rows(ui: &mut Ui, row: impl FnMut(&mut Ui, usize)) {
+    two_rows_aligned(ui, false, row);
+}
+
+/// The same vertical row grid, with each row's controls centred across the widest row's width.
+/// The controls keep their natural sizes and gap; only the shorter row's edge space is shared.
+pub(super) fn centred_two_rows(ui: &mut Ui, row: impl FnMut(&mut Ui, usize)) {
+    two_rows_aligned(ui, true, row);
+}
+
+fn two_rows_aligned(ui: &mut Ui, centred: bool, mut row: impl FnMut(&mut Ui, usize)) {
     // The third row's height and the two gaps of three rows, shared out three ways.
     let air = (f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui)) / 3.0;
     Stack::new().gap(Gap::None).show(ui, |ui, _| {
         for at in 0..2 {
             ui.add_space(air);
-            Row::new().gap(Gap::None).show(ui, |ui, _| row(ui, at));
+            let line = Row::new().gap(Gap::None);
+            let line = if centred { line.fill_width().align(RowAlign::Center) } else { line };
+            line.show(ui, |ui, _| row(ui, at));
         }
         ui.add_space(air);
     });
@@ -108,21 +124,6 @@ pub(crate) fn gallery_rows<R>(ui: &mut Ui, mut show: impl FnMut(&mut Ui) -> R) -
             )
         })
         .inner
-}
-
-/// Shows a ribbon gallery whose tiles take any height (captioned tiles keep their picture at the top and their name
-/// under it) with its column of three scroll buttons as tall as the ribbon's body, so the gallery fills the body as
-/// the three small rows beside it do.
-pub(crate) fn body_gallery<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {
-    let body = 3.0 * f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui);
-    let row = (body / 3.0).floor() as u8;
-    craft::ui::runtime::env::with_env(
-        ui,
-        |overrides| {
-            overrides.values.set(super::RIBBON_LOOK.row(row));
-        },
-        show,
-    )
 }
 
 /// Custom groups (Customize Ribbon, #379): up to three commands as stacked buttons, more as inline

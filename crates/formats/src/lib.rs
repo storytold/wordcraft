@@ -22,23 +22,91 @@ pub mod rtf;
 pub mod sheet;
 pub mod txt;
 
+use std::sync::Arc;
+
 use wordcraft_doc::Document;
 
 /// Most entries an ODT or spreadsheet package may declare, as many as a Word package
 /// (`wordcraft_docx::package::MAX_ENTRIES`); checked before `zip` parses them (#3660).
 pub const MAX_ZIP_ENTRIES: u64 = 20_000;
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// `(skip, repeat, message)`: when `Some`, lets `skip` calls to `to_shared` / `from_shared`
+    /// run normally, then fails the next call with `message` (and every subsequent call when
+    /// `repeat` is `true`).
+    static SHARED_ERROR: std::cell::Cell<Option<(usize, bool, &'static str)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn take_shared_error() -> Option<String> {
+    SHARED_ERROR.with(|slot| {
+        let (skip, repeat, msg) = slot.get()?;
+        if skip > 0 {
+            slot.set(Some((skip - 1, repeat, msg)));
+            None
+        } else {
+            if !repeat {
+                slot.set(None);
+            }
+            Some(msg.to_string())
+        }
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn with_shared_error_state<T>(state: Option<(usize, bool, &'static str)>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<(usize, bool, &'static str)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SHARED_ERROR.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = SHARED_ERROR.with(|slot| slot.replace(state));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Simulates a `to_shared` / `from_shared` conversion failure for every call inside `f`.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_shared_conversion_error<T>(msg: &'static str, f: impl FnOnce() -> T) -> T {
+    with_shared_error_state(Some((0, true, msg)), f)
+}
+
+/// Lets `skip` `to_shared` / `from_shared` conversions run normally, then fails the next one once.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_shared_conversion_error_after<T>(skip: usize, msg: &'static str, f: impl FnOnce() -> T) -> T {
+    with_shared_error_state(Some((skip, false, msg)), f)
+}
+
 /// The document as the shared model the format crates read and write.
 ///
 /// A conversion that fails is an error, never an empty document or an empty file: the caller
 /// says so instead of writing a file with nothing in it.
 pub(crate) fn to_shared(doc: &Document) -> Result<craft_wordmodel::Document, String> {
-    wordcraft_docx::to_shared_model(doc).map_err(|e| e.to_string())
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(err) = take_shared_error() {
+        return Err(err);
+    }
+    let mut shared = wordcraft_docx::to_shared_model(doc).map_err(|e| e.to_string())?;
+    // A document that names no default font resolves to UNNAMED_FONT (Times New Roman) in
+    // WordCraft (#10367); fill it before the shared writers fall back to craft_wordmodel's
+    // BODY_FONT (Aptos) (#10452).
+    if shared.styles.default_chr.font.is_none() {
+        Arc::make_mut(&mut shared.styles).default_chr.font = Some(wordcraft_doc::styles::UNNAMED_FONT.to_string());
+    }
+    Ok(shared)
 }
 
 /// The shared model as the app's document model. A conversion that fails is an error, never
 /// an empty document.
 pub(crate) fn from_shared(shared: craft_wordmodel::Document) -> Result<Document, String> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(err) = take_shared_error() {
+        return Err(err);
+    }
     wordcraft_docx::from_shared_model(shared).map_err(|e| e.to_string())
 }
 

@@ -47,7 +47,7 @@ pub struct ViewState {
     #[serde(default)]
     pub format_shape_pane: bool,
     pub multi_page: bool,
-    /// One Page or Page Width was chosen last: keep one page per row when a typed or wheel zoom replaces the fit mode.
+    /// Keep one page per row after choosing Vertical, One Page or Page Width, including after a zoom change.
     #[serde(default)]
     pub single_column: bool,
     /// Zoom to fit: "pageWidth", "onePage", "multiplePages", or empty.
@@ -183,7 +183,7 @@ impl Default for ViewState {
             marks: false,
             ruler: true,
             gridlines: false,
-            table_gridlines: true,
+            table_gridlines: false,
             nav_pane: false,
             styles_pane: false,
             styles_pane_dock: StylesPaneDock::Right,

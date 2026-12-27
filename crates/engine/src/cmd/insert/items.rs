@@ -1,5 +1,5 @@
 use super::PartKind;
-use super::header_footer::hf_part;
+use super::header_footer::shown_or_create_hf_part;
 use super::{
     Align, Block, CharProps, CmdError, CmdResult, InlineObject, Paragraph, Rgb, Selection, Session, StoryRef, TabAlign, TabStop, TextColor, Value,
     delete_selection, json, p, para_block, sel_result, type_text, type_text_with_lang,
@@ -68,6 +68,16 @@ fn copy_page_number_results(to: &mut Paragraph, from: &Paragraph) {
     }
 }
 
+/// Insert one field at the caret, tracking its object marker separately from any text it replaces.
+fn insert_inline_field(s: &mut Session, field: InlineObject, mut props: CharProps) -> Result<(), CmdError> {
+    let at = delete_selection(s)?;
+    props.ins = s.doc.settings.track_changes.then(|| crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Insert));
+    props.del = None;
+    props.fmt_change = None;
+    s.sel = Selection::caret(s.doc.insert_object(&at, field, &props)?);
+    Ok(())
+}
+
 pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     let position = p::str(v, "position").unwrap_or("bottom");
     let align = match p::str(v, "align").unwrap_or("center") {
@@ -78,14 +88,11 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     let x_of_y = p::str(v, "format").is_some_and(|f| f.contains("of"));
     let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
     if position == "current" {
-        let props = s.typing_props();
-        let at = delete_selection(s)?;
-        let end = s.doc.insert_object(&at, field, &props)?;
-        s.sel = Selection::caret(end);
+        insert_inline_field(s, field, s.typing_props())?;
         return sel_result(s);
     }
     let header = position == "top";
-    let id = hf_part(s, header);
+    let id = shown_or_create_hf_part(s, header);
     let story = StoryRef::Part(id);
     let style = if header { "Header" } else { "Footer" };
     let mut para = page_number_paragraph(style, align, x_of_y)?;
@@ -161,22 +168,25 @@ pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
     // A missing picture follows the selected or inherited language, just like a DATE field
     // without a \\@ switch; an explicitly supplied picture is never overridden.
     let fmt = p::str(v, "format").unwrap_or_else(|| default_date_picture(effective_language.as_deref()));
-    if fmt.is_empty() || fmt.len() > 120 || fmt.contains('"') || fmt.contains('\\') {
+    if !valid_date_picture(fmt) {
         return Err(CmdError::Params("invalid date picture".into()));
     }
     let text = format_date_in(fmt, effective_language.as_deref());
     if p::bool(v, "update").unwrap_or(false) {
-        let at = delete_selection(s)?;
-        let end = s.doc.insert_object(
-            &at,
+        insert_inline_field(
+            s,
             InlineObject::Field { instr: format!("DATE \\@ \"{fmt}\""), result: text, locked: false, dirty: false, code: false, form: String::new() },
-            &props,
+            props,
         )?;
-        s.sel = Selection::caret(end);
     } else {
         type_text_with_lang(s, &text, language)?;
     }
     sel_result(s)
+}
+
+/// Whether a nonempty Word date picture is within the bounds accepted by `insert.dateTime`.
+pub fn valid_date_picture(fmt: &str) -> bool {
+    !fmt.is_empty() && fmt.len() <= 120 && !fmt.contains('"') && !fmt.contains('\\')
 }
 
 /// Format today's date with a Word picture (`M/d/yyyy`, `MMMM d, yyyy`, `yyyy-MM-dd`, `dddd`…),
@@ -218,6 +228,8 @@ struct DateNames {
     days_short: [&'static str; 7],
     /// The picture of a `DATE` field without `\@`.
     default: &'static str,
+    /// The picture of a `TIME` field without `\@`.
+    default_time: &'static str,
 }
 
 const ENGLISH: DateNames = DateNames {
@@ -226,6 +238,7 @@ const ENGLISH: DateNames = DateNames {
     days: ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"],
     days_short: ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"],
     default: "M/d/yyyy",
+    default_time: "h:mm am/pm",
 };
 
 /// Portuguese (observed in Word for Mac with a pt-BR document): lower-case names, `MMM` = `out`,
@@ -236,6 +249,7 @@ const PORTUGUESE: DateNames = DateNames {
     days: ["quinta-feira", "sexta-feira", "sábado", "domingo", "segunda-feira", "terça-feira", "quarta-feira"],
     days_short: ["qui", "sex", "sáb", "dom", "seg", "ter", "qua"],
     default: "dd/MM/yyyy",
+    default_time: "h:mm am/pm",
 };
 
 /// German (Word's Windows NLS forms): `MMMM` = `März`, `MMM` = `Mrz`, `ddd` = `Fr` (two
@@ -246,6 +260,7 @@ const GERMAN: DateNames = DateNames {
     days: ["Donnerstag", "Freitag", "Samstag", "Sonntag", "Montag", "Dienstag", "Mittwoch"],
     days_short: ["Do", "Fr", "Sa", "So", "Mo", "Di", "Mi"],
     default: "dd.MM.yyyy",
+    default_time: "HH:mm",
 };
 
 /// Austrian Standard German: January is `Jänner`, abbreviated `Jän` (Österreichisches
@@ -256,6 +271,7 @@ const GERMAN_AUSTRIA: DateNames = DateNames {
     days: ["Donnerstag", "Freitag", "Samstag", "Sonntag", "Montag", "Dienstag", "Mittwoch"],
     days_short: ["Do", "Fr", "Sa", "So", "Mo", "Di", "Mi"],
     default: "dd.MM.yyyy",
+    default_time: "HH:mm",
 };
 
 /// Choose month and weekday names from the language tag: the primary subtag picks the language,
@@ -277,6 +293,12 @@ fn date_names(lang: Option<&str>) -> &'static DateNames {
 /// The picture Word gives a `DATE` field that has no `\@` switch, in the field's language.
 pub fn default_date_picture(lang: Option<&str>) -> &'static str {
     date_names(lang).default
+}
+
+/// The picture Word gives a `TIME` field that has no `\@` switch, in the field's language: German
+/// shows the 24-hour clock (#8562).
+pub fn default_time_picture(lang: Option<&str>) -> &'static str {
+    date_names(lang).default_time
 }
 
 /// Format a date and time with a Word picture; `days_since` (days since 1970-01-01) gives the weekday.
@@ -328,6 +350,13 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
             i += 5;
             continue;
         }
+        // `A/P` or `a/p` (any case) is the same day-period token as `am/pm`: Word displays the
+        // Windows default, usually AM or PM, not a single letter.
+        if chars.get(i..i + 3).is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("a/p")) {
+            out.push_str(if hh < 12 { "AM" } else { "PM" });
+            i += 3;
+            continue;
+        }
         let mut n = 1;
         while chars.get(i + n) == Some(&c) {
             n += 1;
@@ -351,7 +380,7 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
             ('m', _) => out.push_str(&mm.to_string()),
             ('s', 2..) => out.push_str(&format!("{ss:02}")),
             ('s', _) => out.push_str(&ss.to_string()),
-            // Bare `a`/`A` is literal; AM/PM is the `am/pm` token (#3488).
+            // Bare `a`/`A` is literal; AM/PM is the `am/pm` or `A/P` token (#3488, #8384).
             _ => {
                 for _ in 0..n {
                     out.push(c);
@@ -412,11 +441,8 @@ pub(super) fn field(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("bad field code".into()));
     }
     let result = p::str(v, "result").unwrap_or("").to_string();
-    let props = s.typing_props();
-    let at = delete_selection(s)?;
-    let end =
-        s.doc.insert_object(&at, InlineObject::Field { instr, result, locked: false, dirty: false, code: false, form: String::new() }, &props)?;
-    s.sel = Selection::caret(end);
+    let field = InlineObject::Field { instr, result, locked: false, dirty: false, code: false, form: String::new() };
+    insert_inline_field(s, field, s.typing_props())?;
     let _ = crate::cmd::references::update_fields(s);
     sel_result(s)
 }
@@ -446,7 +472,7 @@ pub(super) fn cover_page(s: &mut Session, v: &Value) -> CmdResult {
     let mut date = Paragraph::with_text(&format_date("MMMM d, yyyy"), CharProps::default());
     date.insert_text(date.len(), "\u{000C}", &CharProps::default())?;
     blocks.push(Block::Para(date));
-    let frag = wordcraft_doc::edit::Fragment { blocks, ..Default::default() };
+    let frag = wordcraft_doc::edit::Fragment::new(blocks, Default::default(), Default::default());
     let start = s.doc.start_of(StoryRef::Body);
     let at = s.doc.split_paragraph(&start)?;
     let _ = at;
@@ -507,13 +533,26 @@ pub(super) fn drop_cap(s: &mut Session, v: &Value) -> CmdResult {
     // lines, distance and font unless given here.
     let keep = !none && v.get("keep").and_then(Value::as_bool) == Some(true);
     let (distance_given, font_given) = (p::f32(v, "distance").is_some(), v.get("font").is_some());
+    let styles = s.doc.styles.clone();
     crate::cmd::para::fmt(s, &|p| {
-        let own = keep && p.drop_cap.is_some();
-        p.drop_cap = (!none).then(|| if own && !lines_given { p.drop_cap.unwrap_or(lines) } else { lines });
-        p.drop_cap_margin = (!none && margin).then_some(true);
-        let d = if own && !distance_given { p.drop_cap_distance.unwrap_or(0.0) } else { distance };
-        p.drop_cap_distance = (!none && d > 0.0).then_some(d);
-        if !(own && !font_given) {
+        if keep {
+            let cap = styles.resolve_para(p);
+            let (inherited, _) = styles.para_style_props(p.style.as_deref().unwrap_or("Normal"));
+            let has_cap = cap.drop_cap > 0;
+            p.drop_cap = Some(if has_cap && !lines_given { cap.drop_cap } else { lines });
+            // Unset properties inherit. Set explicit defaults when choosing an option that
+            // must override the value supplied by the paragraph's style.
+            p.drop_cap_margin = (margin || inherited.drop_cap_margin == Some(true)).then_some(margin);
+            let d = if has_cap && !distance_given { cap.drop_cap_distance } else { distance };
+            p.drop_cap_distance = (d > 0.0 || inherited.drop_cap_distance.is_some_and(|d| d > 0.0)).then_some(d);
+            p.drop_cap_font = if has_cap && !font_given { cap.drop_cap_font } else { font.clone() };
+            if p.drop_cap_font.is_none() && inherited.drop_cap_font.is_some_and(|f| !f.trim().is_empty()) {
+                p.drop_cap_font = Some(String::new());
+            }
+        } else {
+            p.drop_cap = (!none).then_some(lines);
+            p.drop_cap_margin = (!none && margin).then_some(true);
+            p.drop_cap_distance = (!none && distance > 0.0).then_some(distance);
             p.drop_cap_font = font.clone().filter(|_| !none);
         }
     })
@@ -620,6 +659,28 @@ mod date_time_locale_tests {
     fn german_date_names_render_for_de() {
         assert_eq!(format_date_parts_in("dddd, d. MMMM yyyy", Some("de-DE"), 2026, 11, 21, (12, 0, 0), 2), "Samstag, 21. November 2026");
         assert_eq!(default_date_picture(Some("de-CH")), "dd.MM.yyyy");
+    }
+
+    /// A `TIME` field without `\@` shows the 24-hour clock in a German document and the 12-hour
+    /// clock in an English one (#8562).
+    #[test]
+    fn bare_time_field_follows_the_document_language() {
+        let refreshed = |lang: &str| {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            s.run("review.language", &json!({"lang": lang, "default": true})).unwrap();
+            s.run("insert.field", &json!({"instr": "TIME", "result": "stale"})).unwrap();
+            crate::cmd::references::refresh_date_fields(&mut s.doc);
+            let path = s.doc.para_paths(StoryRef::Body).remove(0);
+            let p = s.doc.para(StoryRef::Body, &path).unwrap();
+            let result = p.objects.iter().find_map(|o| if let InlineObject::Field { result, .. } = o { Some(result.clone()) } else { None });
+            result.expect("a TIME field")
+        };
+        for lang in ["de-DE", "de-AT", "de-CH"] {
+            let time = refreshed(lang);
+            assert!(time != "stale" && !time.contains("AM") && !time.contains("PM"), "{lang}: {time}");
+        }
+        let time = refreshed("en-US");
+        assert!(time.contains("AM") || time.contains("PM"), "en-US: {time}");
     }
 
     /// Windows NLS short forms: two-letter weekdays (`Mo`, `Di`…) and `Mrz` for March, with no

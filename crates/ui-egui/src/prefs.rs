@@ -110,6 +110,11 @@ pub struct Prefs {
     /// View › Switch Modes: show pages dark (white text on black), kept between runs. Only the
     /// pages: the interface follows [`Prefs::theme`] (#312).
     pub dark_page: bool,
+    /// File › Options › Advanced › Numerals: which digits numbers are shown with, kept between
+    /// runs (#8812). The session owns it while running (see [`crate::WordApp::prefs`]). A saved
+    /// value that is not a mode reads as the default.
+    #[serde(deserialize_with = "crate::lenient_numerals")]
+    pub numerals: wordcraft_layout::NumeralMode,
     /// File › Options › Proofing › Check spelling as you type, kept between runs (#1792).
     pub check_spelling: bool,
     /// File › Options › Advanced › Animation: the caret glides to its new place and its blink
@@ -126,6 +131,9 @@ pub struct Prefs {
     pub caption_labels: Vec<String>,
     /// The label of the last caption inserted, picked again next time (#3120).
     pub last_caption_label: String,
+    /// The Bullet Library's bullets (#11245); `None` (never changed) is the built-in library.
+    #[serde(deserialize_with = "crate::bullet_library::lenient", skip_serializing_if = "Option::is_none")]
+    pub bullet_library: Option<Vec<crate::dialogs_bullet::DefineBulletForm>>,
     /// Draw › Add Pen: the pens added to the pen gallery; the session owns them while running.
     /// Entries that aren't pens are dropped on reading.
     #[serde(deserialize_with = "wordcraft_engine::cmd::draw::lenient_pens")]
@@ -167,6 +175,27 @@ pub struct Prefs {
     /// How far a touchpad swipe the system reports in points (Wayland, macOS) scrolls (#6146).
     #[serde(default, alias = "touchpadScrollSpeed")]
     pub touchpad_scroll_speed: ScrollSpeed,
+    /// File › Options › Agents: whether agents may use the open window, the port they connect on,
+    /// the folders they may open from and save to, and what `wordcraft-cli mcp` does while the app
+    /// is closed ([`crate::agents`]). Saved as the `integrations` section, which `wordcraft-cli mcp`
+    /// reads too. Agents can't change it.
+    pub integrations: Integrations,
+}
+
+/// File › Options › Agents: the framework's agent settings, saved flat in the `integrations` section
+/// (`allowAgentControl`, `controlPort`, `readRoot`, `writeRoot`, `whenAppClosed`), and the person's
+/// own consent (`connectAgents`), as PhotoCraft saves them. `wordcraft-cli mcp` reads the same keys
+/// (`wordcraft_mcp::live`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Integrations {
+    #[serde(flatten)]
+    pub agents: craft::automation::agents::AgentSettings,
+    /// Without the suite's `AI-MCP` flag, agents may use the open window: the agent link serves on
+    /// loopback with a token and publishes where, so plain `wordcraft-cli mcp` finds it. Off by
+    /// default; File › Options › Agents turns it on. With the flag the ArtCraft Launcher's switch
+    /// decides instead.
+    pub connect_agents: bool,
 }
 
 impl Default for Prefs {
@@ -207,12 +236,14 @@ impl Default for Prefs {
             read_aloud_skip_citations: true,
             keytips_enabled: true,
             dark_page: false,
+            numerals: wordcraft_layout::NumeralMode::default(),
             check_spelling: true,
             caret_animation: true,
             keyboard: Shortcuts::default(),
             ribbon: wordcraft_engine::RibbonLayout::default(),
             caption_labels: Vec::new(),
             last_caption_label: String::new(),
+            bullet_library: None,
             ink_pens: Vec::new(),
             initials: String::new(),
             options_pane: "general".into(),
@@ -228,6 +259,7 @@ impl Default for Prefs {
             font_download_notice: true,
             scroll_speed: ScrollSpeed::default(),
             touchpad_scroll_speed: ScrollSpeed::default(),
+            integrations: Integrations::default(),
         }
     }
 }
@@ -252,6 +284,12 @@ impl Settings for Prefs {
             ["recentSymbols"] => MergeRule::Recent { cap: dialogs_insert::RECENT_SYMBOLS, key: text_key },
             ["recentColors"] => MergeRule::Recent { cap: crate::colors::RECENT_MAX, key: text_key },
             ["fontPicker", "recent"] => MergeRule::Recent { cap: MAX_RECENT_FONTS, key: font_key },
+            // Most recently defined first: a bullet defined again here stays even if the other process's full
+            // library dropped it. The merge cannot tell a bullet the limit pushed out of this process's list
+            // from one removed on purpose, so in the other order (the process whose full library dropped a
+            // bullet saves after the one that defined it again) the bullet is lost until it is defined again;
+            // only a change in the settings crate could avoid that.
+            ["bulletLibrary"] => MergeRule::Recent { cap: crate::bullet_library::MAX_ENTRIES, key: whole_entry },
             ["editing", "autocorrect", "entries"] => MergeRule::Entries { key: replaced_text },
             ["ribbon", "tabs"] => MergeRule::Entries { key: tab_name },
             ["editing", "autocorrect", "removed" | "exceptions" | "exceptionsRemoved" | "initialCapsExceptions"]
@@ -463,11 +501,12 @@ pub fn import_legacy_window(bytes: &[u8], store: &mut craft::window::restore::St
 mod tests;
 
 /// Returns the user's home directory from `HOME` or `USERPROFILE`, if set and non-empty.
+/// Windows checks `USERPROFILE` first: there `HOME` is often a mapped network drive or
+/// Git for Windows' home, not the profile folder.
 fn home_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
-        .map(std::path::PathBuf::from)
+    let var = |key: &str| std::env::var_os(key).filter(|h| !h.is_empty());
+    let (first, second) = if cfg!(windows) { ("USERPROFILE", "HOME") } else { ("HOME", "USERPROFILE") };
+    var(first).or_else(|| var(second)).map(std::path::PathBuf::from)
 }
 
 fn strip_tilde_prefix(path: &str) -> Option<&str> {

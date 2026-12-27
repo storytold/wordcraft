@@ -2,6 +2,8 @@
 //! window or focus), opens a document (or generates a `--synthetic` workload), and times the frames
 //! that handle idle rendering, typing, edit/undo bursts, scrolling, zooming, ribbon tabs, and
 //! window resizes. Prints numbers only (JSON), never document text.
+//! File runs report `open_ms` for opening the input. Synthetic runs report `generate_ms`
+//! for building the workload in memory, including encoding its pictures.
 //!
 //! `cargo run --release -p wordcraft-ui-egui --example perf_probe -- [--synthetic | doc.docx] [block]`
 //!
@@ -86,7 +88,7 @@ fn synthetic_session() -> Session {
     }
     let mut doc = Document::from_text(&text);
     for i in (0..1156).step_by(20) {
-        let _ = doc.format_paragraphs(&Pos::body(i, 0), &Pos::body(i, 0), &|p| p.style = Some("Heading1".into()));
+        doc.format_paragraphs(&Pos::body(i, 0), &Pos::body(i, 0), &|p| p.style = Some("Heading1".into())).expect("synthetic: heading style");
     }
 
     let mut table = Table::new(250, 8, 468.0);
@@ -97,7 +99,7 @@ fn synthetic_session() -> Session {
             cell.props.width = w;
         }
     }
-    let _ = doc.insert_block(StoryRef::Body, &Path::top(50), Block::Table(table));
+    doc.insert_block(StoryRef::Body, &Path::top(50), Block::Table(table)).expect("synthetic: table");
 
     for img_idx in 0..16_u8 {
         let mut rgba = image::RgbaImage::new(256, 256);
@@ -109,31 +111,32 @@ fn synthetic_session() -> Session {
                 255,
             ]);
         }
-        if let Ok(png) = wordcraft_geom::picture::encode_png(&image::DynamicImage::ImageRgba8(rgba)) {
-            let key = doc.add_media(png, "png");
-            let block_idx = 2 + usize::from(img_idx) * 2;
-            let _ = doc.insert_object(
-                &Pos::body(block_idx, 0),
-                InlineObject::Image {
-                    media: key,
-                    w: 144.0,
-                    h: 144.0,
-                    alt: format!("Synthetic image {img_idx}"),
-                    float: Default::default(),
-                    crop: [0.0; 4],
-                    fx: Default::default(),
-                    ole: None,
-                },
-                &Default::default(),
-            );
-        }
+        let png = wordcraft_geom::picture::encode_png(&image::DynamicImage::ImageRgba8(rgba)).expect("synthetic: image encoding");
+        let key = doc.add_media(png, "png");
+        let block_idx = 2 + usize::from(img_idx) * 2;
+        doc.insert_object(
+            &Pos::body(block_idx, 0),
+            InlineObject::Image {
+                media: key,
+                w: 144.0,
+                h: 144.0,
+                alt: format!("Synthetic image {img_idx}"),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &Default::default(),
+        )
+        .expect("synthetic: image");
     }
 
     let mut session = Session::new(doc);
-    let _ = session.run("review.trackChanges", &json!({"enabled": true}));
-    let _ = session.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 0}}));
-    let _ = session.run("text.insert", &json!({"text": "Tracked prefix "}));
-    let _ = session.run("review.trackChanges", &json!({"enabled": false}));
+    session.run("review.trackChanges", &json!({"value": true})).expect("synthetic: track changes on");
+    session.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 0}})).expect("synthetic: caret");
+    session.run("text.insert", &json!({"text": "Tracked prefix "})).expect("synthetic: tracked insertion");
+    assert!(!session.doc.revisions.is_empty(), "synthetic: tracked insertion created no revision");
+    session.run("review.trackChanges", &json!({"value": false})).expect("synthetic: track changes off");
     session
 }
 
@@ -180,7 +183,7 @@ fn main() {
         s.run("file.open", &json!({"path": path})).expect("open");
         s
     };
-    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    let setup_ms = t_open.elapsed().as_secs_f64() * 1000.0;
     let mem_after_open = memory_mb();
     let (tx, rx) = std::sync::mpsc::channel::<ControlRequest>();
     let app = WordApp::new(session, Services::default()).with_control(ControlChannel::new(rx));
@@ -217,7 +220,7 @@ fn main() {
 
     let mut out = json!({
         "source": if path == "--synthetic" { "synthetic" } else { "file" },
-        "open_ms": round1(open_ms),
+        (if path == "--synthetic" { "generate_ms" } else { "open_ms" }): round1(setup_ms),
         "pages": h.state_mut().session.layout().pages.len(),
         "first_frames_ms": first.iter().map(|x| round1(*x)).collect::<Vec<_>>(),
         "idle_60_frames_ms": stats(&idle),
@@ -266,7 +269,9 @@ fn main() {
     }
     let mem_after_typing = memory_mb();
 
-    // Edit/Undo burst: 40 discrete paragraph insertions followed by 40 undos.
+    // Edit/Undo burst: 40 discrete short-text insertions (" {k}") at the current caret (the first
+    // table cell when the document has a table, otherwise the target paragraph), each in its own
+    // undo group, followed by 40 undos.
     let mut edit_burst = Vec::new();
     let mut undo_burst = Vec::new();
     for k in 0..40 {
