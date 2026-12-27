@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use wordcraft_doc::Document;
 
-/// Bytes of the document in one request.
+/// The most bytes of one paragraph in a request; a longer paragraph is sent in stretches.
 const PART: usize = 3000;
 /// The most of a model's answer that is read, and the places in it tried for the JSON.
 const MAX_ANSWER: usize = 1 << 20;
@@ -170,22 +170,15 @@ pub(crate) struct Piece {
     text: String,
 }
 
-/// `paras` in parts small enough for one request each. A paragraph longer than that is cut between sentences, or else
-/// between words.
+/// `paras` as parts of one paragraph each, so a request is a single paragraph, whichever model answers it, and a model
+/// that reads as it goes has little to lose by a cut-off answer. A paragraph longer than [`PART`] is cut between
+/// sentences, or else between words, and each stretch is a part of its own.
 pub(crate) fn parts(paras: Vec<Para>) -> Vec<Vec<Piece>> {
     let mut parts: Vec<Vec<Piece>> = Vec::new();
-    let mut size = PART;
     for para in paras {
         let para = Arc::new(para);
         for text in stretches(&para.text) {
-            if size + text.len() > PART || parts.is_empty() {
-                parts.push(Vec::new());
-                size = 0;
-            }
-            size += text.len();
-            if let Some(part) = parts.last_mut() {
-                part.push(Piece { para: Arc::clone(&para), text: text.to_string() });
-            }
+            parts.push(vec![Piece { para: Arc::clone(&para), text: text.to_string() }]);
         }
     }
     parts
@@ -336,6 +329,21 @@ mod tests {
         assert_eq!(para.find("Zoë went"), None, "a deletion is between them");
         assert_eq!(para.find("went"), None, "twice");
         assert_eq!(para.find(""), None);
+    }
+
+    /// Each paragraph is a request of its own, however short.
+    #[test]
+    fn a_part_is_one_paragraph() {
+        let para =
+            |index: usize, text: &str| Para { index, level: None, text: text.into(), pieces: vec![(0, 0, text.len())], rev: 0, near: (None, None) };
+        let long = "A sentence that goes on. ".repeat(300);
+        let made = parts(vec![para(1, "Short."), para(2, "Also short."), para(3, &long), para(4, "Last.")]);
+        assert!(made.iter().all(|part| part.len() == 1), "no part holds two stretches");
+        let owners: Vec<usize> = made.iter().map(|part| part[0].para.index).collect();
+        assert_eq!(owners.iter().filter(|i| **i == 1).count(), 1);
+        assert!(owners.iter().filter(|i| **i == 3).count() > 1, "a long paragraph is cut");
+        assert!(owners.windows(2).all(|w| w[0] <= w[1]), "in reading order");
+        assert!(made.iter().flatten().all(|p| p.text.len() <= PART));
     }
 
     /// Only fixes that match the text become cards, whatever the model wrote around them.
