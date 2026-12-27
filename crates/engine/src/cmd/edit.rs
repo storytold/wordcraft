@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"tab"?: "find|replace|goto" (default replace)}"#)
         .pure(),
         CommandSpec::new("edit.replaceAll", "Replace All", "Home › Editing › Replace", |s, v| replace_all(s, v, MAX_MATCHES))
-            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed."#),
+            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), "preserveCase"?: bool (this call only, default false: for case-insensitive plain text, adapt the replacement to each upper, lower, title or sentence case match. Other mixtures keep the typed case. No regex, wildcards, ^& or ^c), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed."#),
         CommandSpec::new("edit.goto", "Go To", "Home › Editing › Find", goto)
             .key("Mod+Alt+G / F5")
             .params(r#"{"page"?: n, "pageBy"?: int (pages forward, negative back, from the caret's page), "bookmark"?: string (selects its text), "paragraph"?: n}; none opens Find and Replace on its Go To tab"#)
@@ -592,7 +592,7 @@ fn regex_capture<'a>(hay: &'a str, segs: &[Seg], range: std::ops::Range<usize>) 
 /// boundaries and anchors see the neighbouring live text, not the deleted text.
 /// Otherwise Replace would find its own deleted text again.
 pub(crate) fn search(s: &Session, story: StoryRef) -> Result<Vec<(Pos, Pos)>, CmdError> {
-    Ok(search_full(s, story, false)?.into_iter().map(|f| (f.a, f.b)).collect())
+    Ok(search_matches(s, story, SearchMode::Find, false)?.into_iter().map(|f| (f.a, f.b)).collect())
 }
 
 fn find_opts(f: &crate::session::FindState) -> find_pattern::Opts {
@@ -609,11 +609,15 @@ fn find_opts(f: &crate::session::FindState) -> find_pattern::Opts {
     }
 }
 
-/// [`search`], with the Replace with text of each match when `with_rep` (special codes, `^&`,
-/// wildcard groups). A pattern that can match a paragraph mark (`^p`) reads runs of sibling
-/// paragraphs as one text with a mark between them; otherwise each paragraph is read alone.
-pub(crate) fn search_full(s: &Session, story: StoryRef, with_rep: bool) -> Result<Vec<Found>, CmdError> {
-    search_matches(s, story, if with_rep { SearchMode::Replace } else { SearchMode::Find })
+/// Preserve ordinary case patterns, leaving mixed spellings such as product names alone.
+fn matching_case(found: &str, replacement: String) -> String {
+    match (found.chars().any(char::is_uppercase), found.chars().any(char::is_lowercase)) {
+        (true, false) => replacement.to_uppercase(),
+        (false, true) => replacement.to_lowercase(),
+        (true, true) if super::format::convert(found, "title", true) == found => super::format::convert(&replacement, "title", true),
+        (true, true) if super::format::convert(found, "sentence", true) == found => super::format::convert(&replacement, "sentence", true),
+        _ => replacement,
+    }
 }
 
 const MAX_MATCHES: usize = 100_000;
@@ -633,7 +637,7 @@ fn in_editable_region(ranges: &mut std::iter::Peekable<std::slice::Iter<'_, (Pos
 
 /// Replace All curls a typed quote by the previous replacement when two matches touch.
 /// Single Replace uses the text as it is, since it changes only the selected match (#7307).
-fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<Vec<Found>, CmdError> {
+fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>, preserve_case: bool) -> Result<Vec<Found>, CmdError> {
     use regex_automata::{Input, meta, util::syntax};
     let with_rep = !matches!(mode, SearchMode::Find);
     let f = &s.find;
@@ -775,7 +779,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                         if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
                     };
                     let group = |n: usize| caps.get_group(n).map(|g| captured(g.range()).into_owned());
-                    find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes)
+                    let expanded = find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes);
+                    if preserve_case { matching_case(found, expanded) } else { expanded }
                 });
                 let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
@@ -937,7 +942,7 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     validate_search_params(s, v, true)?;
     read_opts(s, v);
     let story = s.sel.focus.story;
-    let results = search_full(s, story, true)?;
+    let results = search_matches(s, story, SearchMode::Replace, p::bool(v, "preserveCase").unwrap_or(false))?;
     let (a, b) = s.sel.ordered();
     // Replace the current match if selected, then move to the next. The result says which
     // happened (#6877): a first call that only selects a match reads as `replaced: 0`.
@@ -985,6 +990,7 @@ const SEARCH_BOOL_PARAMS: &[&str] =
 fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Result<(), CmdError> {
     let empty = serde_json::Map::new();
     let params = if v.is_null() { &empty } else { v.as_object().ok_or_else(|| CmdError::Params("parameters must be an object".into()))? };
+    let is_bool = |k: &str| SEARCH_BOOL_PARAMS.contains(&k) || (requires_query && k == "preserveCase");
     for (key, value) in params {
         if value.is_null() {
             continue;
@@ -993,7 +999,7 @@ fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Resul
             if !value.is_string() {
                 return Err(CmdError::Params(format!("`{key}` must be a string")));
             }
-        } else if SEARCH_BOOL_PARAMS.contains(&key.as_str()) && !value.is_boolean() {
+        } else if is_bool(key) && !value.is_boolean() {
             return Err(CmdError::Params(format!("`{key}` must be a boolean")));
         }
     }
@@ -1001,10 +1007,26 @@ fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Resul
     // for a missing query even when the caller supplied a misspelled field instead.
     if requires_query {
         need_query(s, v)?;
+        if p::bool(v, "preserveCase") == Some(true) {
+            let f = &s.find;
+            if p::bool(v, "matchCase").unwrap_or(f.match_case)
+                || p::bool(v, "regex").unwrap_or(f.regex)
+                || p::bool(v, "wildcards").unwrap_or(f.wildcards)
+            {
+                return Err(CmdError::Params("preserveCase requires a case-insensitive search without regex or wildcards".into()));
+            }
+            let opts = find_pattern::Opts { literal: !p::bool(v, "special").unwrap_or(!f.literal), ..Default::default() };
+            if find_pattern::parse_replace(p::str(v, "with").unwrap_or(&f.replace), &opts)
+                .iter()
+                .any(|piece| matches!(piece, find_pattern::Piece::Found | find_pattern::Piece::Clip))
+            {
+                return Err(CmdError::Params("preserveCase cannot change captured or clipboard text".into()));
+            }
+        }
     }
     if let Some(key) = params.keys().find(|key| {
         let k = key.as_str();
-        !SEARCH_STR_PARAMS.contains(&k) && !SEARCH_BOOL_PARAMS.contains(&k)
+        !SEARCH_STR_PARAMS.contains(&k) && !is_bool(k)
     }) {
         return Err(CmdError::Params(format!("unknown parameter `{key}`")));
     }
@@ -1027,7 +1049,7 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     }
     for story in replace_stories(s) {
         let regions = editable.as_deref().map(|ranges| &ranges[ranges.partition_point(|(start, _)| start.story < story)..]);
-        let results = search_matches(s, story, SearchMode::ReplaceAll { editable: regions, limit })?;
+        let results = search_matches(s, story, SearchMode::ReplaceAll { editable: regions, limit }, p::bool(v, "preserveCase").unwrap_or(false))?;
         if results.is_empty() {
             continue;
         }
@@ -1315,13 +1337,46 @@ mod replace_all_tests {
     use wordcraft_doc::Document;
 
     #[test]
+    fn preserve_case_follows_each_match_in_both_replacement_commands() {
+        let mut s = Session::new(Document::from_text("Test Case / TEST CASE / test case / Test case / tEst caSe"));
+        let args = json!({"text":"test case", "with":"New Word", "preserveCase":true});
+        assert_eq!(s.run("edit.replaceAll", &args).unwrap()["replaced"], 5);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "New Word / NEW WORD / new word / New word / New Word");
+        assert!(s.undo());
+
+        s.run("select.text", &json!({"text":"TEST CASE"})).unwrap();
+        assert_eq!(
+            s.run("edit.replace", &json!({"matchCase":false, "text":"test case", "with":"straße", "preserveCase":true})).unwrap()["replaced"],
+            1
+        );
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Test Case / STRASSE / test case / Test case / tEst caSe");
+        s.run("edit.replaceAll", &json!({"text":"test case", "with":"MiXeD"})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "MiXeD / STRASSE / MiXeD / MiXeD / MiXeD");
+    }
+
+    #[test]
+    fn incompatible_case_preservation_does_not_change_the_retained_search() {
+        let mut s = Session::new(Document::from_text("old NEW"));
+        s.run("edit.find", &json!({"text":"old","matchCase":true})).unwrap();
+        for args in [
+            json!({"text":"new","with":"a","preserveCase":true}),
+            json!({"text":"new","with":"^&","preserveCase":true,"matchCase":false}),
+            json!({"text":"new","with":"a","preserveCase":"true"}),
+        ] {
+            assert!(matches!(s.run("edit.replaceAll", &args), Err(CmdError::Params(_))));
+            assert_eq!(s.find.query, "old");
+            assert!(s.find.match_case);
+        }
+    }
+
+    #[test]
     fn skipped_matches_do_not_curl_the_next_replacement() {
         let mut s = Session::new(Document::from_text("xxxx"));
         s.find.query = "x".into();
         s.find.replace = "'".into();
         let regions = [(Pos::body(0, 1), Pos::body(0, 2)), (Pos::body(0, 3), Pos::body(0, 4))];
         let mode = SearchMode::ReplaceAll { editable: Some(&regions), limit: 2 };
-        let matches = search_matches(&s, StoryRef::Body, mode).unwrap();
+        let matches = search_matches(&s, StoryRef::Body, mode, false).unwrap();
         assert_eq!(matches.len(), 2);
         // Each editable x follows an unchanged x, so both apostrophes close.
         assert!(matches.iter().all(|m| m.rep.as_deref() == Some("’")));
