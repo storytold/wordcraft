@@ -40,7 +40,7 @@ def cache_large_text(function):
 @cache_large_text
 def mask(text):
     """Blank Rust comments and literals, preserving all byte offsets and newlines."""
-    pattern = r'//[^\n]*|/\*|r(#+)?"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\''
+    pattern = r'//[^\n]*|/\*|r(#+)?"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\.|[^\'\\])\''
     # Raw strings need a backreference with an empty group rather than an unmatched optional one.
     pattern = pattern.replace('(#+)?', '(#*)')
     # Rust block comments nest. Stopping at the first */ leaves comment tokens
@@ -1078,6 +1078,11 @@ def artifact_self_test():
                     raise AssertionError('missing or ambiguous Cargo artifact was accepted')
 
 
+def read_sources(root):
+    """Read the audited validator sources as raw UTF-8 bytes without newline translation."""
+    return {p.name: p.read_bytes().decode('utf-8') for p in (root/'src').glob('*.rs')}
+
+
 def case_pool(rows, mutations, controls, jobs, timings):
     # Fresh interpreters own their recognizer pipes and content-addressed caches.
     # Files prevent blocked children; stdin carries only the parent's verified rows.
@@ -1189,7 +1194,7 @@ def main():
     if args.no_verify != (args.shard is not None) or (args.shard is not None and (not args.self_test or args.check)):
         parser.error('--no-verify is only for --self-test --shard i/n workers without --check')
     root=Path(__file__).resolve().parents[1]
-    sources={p.name:p.read_text() for p in (root/'src').glob('*.rs')}
+    sources=read_sources(root)
     start=time.perf_counter()
     if args.shard is not None:
         index, count=args.shard
