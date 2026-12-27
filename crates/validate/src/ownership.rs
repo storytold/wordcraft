@@ -360,25 +360,37 @@ mod tests {
         assert!(!dup_g5.budget_exhausted());
         assert!(dup_g5.memberships_complete());
 
-        // Case-variant `.rels` twins: `PartGraph` follows the last twin in ZIP order (D1).
-        let mut twin = common::Doc::minimal();
-        twin.add_with_override("word/header1.xml", common::CT_HEADER, format!(r#"<w:hdr {}><w:p/></w:hdr>"#, common::NS));
-        twin.add_with_override("word/header2.xml", common::CT_HEADER, format!(r#"<w:hdr {}><w:p/></w:hdr>"#, common::NS));
-        twin.set_doc_rels(
-            r#"<Relationship Id="rH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
-        );
-        twin.set(
-            "WORD/_RELS/document.xml.rels",
-            common::rels_xml(
-                r#"<Relationship Id="rH2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>"#,
-            ),
-        );
-        let twin_pkg = package::load(&twin.build(), &mut Acc::default());
-        assert!(twin_pkg.is_some());
-        let Some(twin_pkg) = twin_pkg else { return };
-        let g_twin = PartGraph::new(&twin_pkg);
-        assert!(g_twin.owners("word/header1.xml").is_empty());
-        assert_eq!(g_twin.owners("word/header2.xml"), &[OwnerId(0)]);
+        // Case-variant `.rels` twins: `PartGraph` follows the last twin in ZIP order (D1) in
+        // both physical spelling orders (lower-first and upper-first).
+        for (first_rels, second_rels) in
+            [("word/_rels/document.xml.rels", "WORD/_RELS/document.xml.rels"), ("WORD/_RELS/document.xml.rels", "word/_rels/document.xml.rels")]
+        {
+            let mut twin = common::Doc::minimal();
+            twin.remove("word/_rels/document.xml.rels");
+            twin.add_with_override("word/header1.xml", common::CT_HEADER, format!(r#"<w:hdr {}><w:p/></w:hdr>"#, common::NS));
+            twin.add_with_override("word/header2.xml", common::CT_HEADER, format!(r#"<w:hdr {}><w:p/></w:hdr>"#, common::NS));
+            twin.set(
+                first_rels,
+                common::rels_xml(
+                    r#"<Relationship Id="rH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+                ),
+            );
+            twin.set(
+                second_rels,
+                common::rels_xml(
+                    r#"<Relationship Id="rH2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>"#,
+                ),
+            );
+            let twin_pkg = package::load(&twin.build(), &mut Acc::default());
+            assert!(twin_pkg.is_some());
+            let Some(twin_pkg) = twin_pkg else { return };
+            let rels_order: Vec<&str> =
+                twin_pkg.rels.iter().filter(|rp| rp.name.eq_ignore_ascii_case("word/_rels/document.xml.rels")).map(|rp| rp.name.as_str()).collect();
+            assert_eq!(rels_order, vec![first_rels, second_rels]);
+            let g_twin = PartGraph::new(&twin_pkg);
+            assert!(g_twin.owners("word/header1.xml").is_empty(), "first={first_rels}");
+            assert_eq!(g_twin.owners("word/header2.xml"), &[OwnerId(0)], "first={first_rels}");
+        }
 
         // Multiple roots: main traversal stops at a glossary root without absorbing it.
         let mut multi = common::Doc::minimal();

@@ -1662,69 +1662,132 @@ fn s0_a8_d6_case_twin_exemptions_notes_and_fact_limits() {
     }
 }
 
-/// A10 / D1 and §8.1 case-variant sidecar: when only one of two case-variant `.rels` parts
-/// carries the official edges, `package::rels_part` / `owner_rel_part` picks the FIRST twin
-/// while `reachability` and `PartGraph` follow the LAST twin; `_rels/.rels` seeds reachability
-/// from ALL twins; and the case-variant `.rels` pair triggers `PKG-CASE-COLLISION`.
+/// A10 / D1: case-variant `.rels` twins crossing edge placement with actual ZIP entry order.
+/// `package::rels_part` / `owner_rel_part` always selects the FIRST physical twin regardless of
+/// case spelling, while `reachability` and `PartGraph` follow the LAST physical twin; `_rels/.rels`
+/// seeds reachability from ALL twins in every spelling/body order.
 #[test]
 fn s0_a10_d1_case_variant_rels_twins_and_sidecar() {
     let styles_xml = format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"/>"#);
     let hdr_xml = header_xml("<w:p/>");
-    let edges_rels = common::rels_xml(concat!(
+    let edges_a = common::rels_xml(concat!(
         r#"<Relationship Id="rSt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
         r#"<Relationship Id="rHd" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
     ));
+    let edges_b = common::rels_xml(concat!(
+        r#"<Relationship Id="rSt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles2.xml"/>"#,
+        r#"<Relationship Id="rHd" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>"#,
+    ));
     let empty_rels = common::rels_xml("");
 
-    for edge_in_first in [true, false] {
-        let mut d = common::Doc::minimal();
-        d.add_with_override("word/styles.xml", common::CT_STYLES, styles_xml.as_bytes().to_vec());
-        d.add_with_override("word/header1.xml", common::CT_HEADER, hdr_xml.clone());
-        let (first_body, second_body) = if edge_in_first { (&edges_rels, &empty_rels) } else { (&empty_rels, &edges_rels) };
-        d.set("word/_rels/document.xml.rels", first_body.clone());
-        d.set("WORD/_RELS/document.xml.rels", second_body.clone());
-        let bytes = d.build();
+    // Cross actual ZIP entry order (`lower_first` vs `upper_first`) with edge placement.
+    for (first_name, second_name) in
+        [("word/_rels/document.xml.rels", "WORD/_RELS/document.xml.rels"), ("WORD/_RELS/document.xml.rels", "word/_rels/document.xml.rels")]
+    {
+        // 1. Populated vs empty in both edge placements.
+        for edge_in_first in [true, false] {
+            let mut d = common::Doc::minimal();
+            d.remove("word/_rels/document.xml.rels");
+            d.add_with_override("word/styles.xml", common::CT_STYLES, styles_xml.as_bytes().to_vec());
+            d.add_with_override("word/header1.xml", common::CT_HEADER, hdr_xml.clone());
+            let (first_body, second_body) = if edge_in_first { (&edges_a, &empty_rels) } else { (&empty_rels, &edges_a) };
+            d.set(first_name, first_body.clone());
+            d.set(second_name, second_body.clone());
+            let bytes = d.build();
 
-        let pkg = load_pkg(&bytes, Limits::default());
-        assert!(pkg.is_some());
-        let Some(pkg) = pkg else { return };
-        let graph = PartGraph::new(&pkg);
+            let pkg = load_pkg(&bytes, Limits::default());
+            assert!(pkg.is_some());
+            let Some(pkg) = pkg else { return };
+            let rels_order: Vec<&str> =
+                pkg.rels.iter().filter(|rp| rp.name.eq_ignore_ascii_case("word/_rels/document.xml.rels")).map(|rp| rp.name.as_str()).collect();
+            assert_eq!(rels_order, vec![first_name, second_name]);
 
-        // `rels_part` always returns the first twin.
-        assert_eq!(package::rels_part(&pkg, "word/_rels/document.xml.rels").map(|rp| rp.name.as_str()), Some("word/_rels/document.xml.rels"));
+            // Selected path always follows FIRST physical entry, never exact-case preference.
+            assert_eq!(
+                package::rels_part(&pkg, "word/_rels/document.xml.rels").map(|rp| rp.name.as_str()),
+                Some(first_name),
+                "first={first_name} edge_in_first={edge_in_first}"
+            );
 
-        if edge_in_first {
-            assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::One(e) if e.name == "word/styles.xml"));
-            assert!(!part_reached(&pkg, "word/header1.xml"), "reachability uses last .rels twin (empty)");
-            assert!(graph.owners("word/header1.xml").is_empty(), "PartGraph uses last .rels twin (empty)");
-        } else {
-            assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::Absent));
-            assert!(part_reached(&pkg, "word/header1.xml"), "reachability uses last .rels twin (populated)");
-            assert_eq!(graph.owners("word/header1.xml"), &[OwnerId(0)], "PartGraph uses last .rels twin (populated)");
+            // Role answer (`owner_rel_part`) follows FIRST physical entry.
+            if edge_in_first {
+                assert!(
+                    matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::One(e) if e.name == "word/styles.xml"),
+                    "first={first_name}"
+                );
+            } else {
+                assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::Absent), "first={first_name}");
+            }
+
+            // Reachability follows LAST physical entry independently.
+            assert_eq!(part_reached(&pkg, "word/header1.xml"), !edge_in_first, "first={first_name} edge_in_first={edge_in_first}");
+            assert_eq!(part_reached(&pkg, "word/styles.xml"), !edge_in_first, "first={first_name} edge_in_first={edge_in_first}");
+
+            // Graph membership follows LAST physical entry independently.
+            let graph = PartGraph::new(&pkg);
+            assert!(!graph.unknown("word/header1.xml"));
+            assert!(!graph.unknown("word/styles.xml"));
+            if edge_in_first {
+                assert!(graph.owners("word/header1.xml").is_empty(), "first={first_name}");
+                assert!(graph.owners("word/styles.xml").is_empty(), "first={first_name}");
+            } else {
+                assert_eq!(graph.owners("word/header1.xml"), &[OwnerId(0)], "first={first_name}");
+                assert_eq!(graph.owners("word/styles.xml"), &[OwnerId(0)], "first={first_name}");
+            }
+
+            let report = validate_bytes(&bytes);
+            assert!(report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "first={first_name} edge_in_first={edge_in_first}: {report:?}");
         }
 
-        // Case-variant `.rels` sidecar emits `PKG-CASE-COLLISION`.
-        let report = validate_bytes(&bytes);
-        assert!(report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "edge_in_first={edge_in_first}: {report:?}");
+        // 2. Distinct edges in BOTH twins: first twin supplies role selection (`styles.xml`),
+        // last twin supplies reachability and graph membership (`styles2.xml` + `header2.xml`).
+        let mut distinct = common::Doc::minimal();
+        distinct.remove("word/_rels/document.xml.rels");
+        distinct.add_with_override("word/styles.xml", common::CT_STYLES, styles_xml.as_bytes().to_vec());
+        distinct.add_with_override("word/styles2.xml", common::CT_STYLES, styles_xml.as_bytes().to_vec());
+        distinct.add_with_override("word/header1.xml", common::CT_HEADER, hdr_xml.clone());
+        distinct.add_with_override("word/header2.xml", common::CT_HEADER, hdr_xml.clone());
+        distinct.set(first_name, edges_a.clone());
+        distinct.set(second_name, edges_b.clone());
+        let d_pkg = load_pkg(&distinct.build(), Limits::default());
+        assert!(d_pkg.is_some());
+        let Some(d_pkg) = d_pkg else { return };
+        let d_graph = PartGraph::new(&d_pkg);
+        assert_eq!(package::rels_part(&d_pkg, "word/_rels/document.xml.rels").map(|rp| rp.name.as_str()), Some(first_name));
+        assert!(matches!(owner_rel_part(&d_pkg, "word/document.xml", "styles"), Resolution::One(e) if e.name == "word/styles.xml"));
+        assert!(!part_reached(&d_pkg, "word/header1.xml"));
+        assert!(part_reached(&d_pkg, "word/header2.xml"));
+        assert!(!part_reached(&d_pkg, "word/styles.xml"));
+        assert!(part_reached(&d_pkg, "word/styles2.xml"));
+        assert!(d_graph.owners("word/header1.xml").is_empty());
+        assert_eq!(d_graph.owners("word/header2.xml"), &[OwnerId(0)]);
+        assert!(d_graph.owners("word/styles.xml").is_empty());
+        assert_eq!(d_graph.owners("word/styles2.xml"), &[OwnerId(0)]);
     }
 
-    // `_rels/.rels` twins: `reachability` seeds from ALL `_rels/.rels` twins in both orders.
+    // All-root-twins control: `_rels/.rels` seeds reachability from ALL twins across every
+    // combination of spelling order and body placement.
     let extra_rel = common::rels_xml(r#"<Relationship Id="rExtra" Type="urn:custom/root" Target="word/extra.xml"/>"#);
-    for main_first in [true, false] {
-        let mut d = common::Doc::minimal();
-        d.add_with_override("word/extra.xml", "application/xml", b"<x/>".to_vec());
-        if main_first {
-            d.set("_rels/.rels", common::package_rels_xml());
-            d.set("_RELS/.rels", extra_rel.clone());
-        } else {
-            d.set("_rels/.rels", extra_rel.clone());
-            d.set("_RELS/.rels", common::package_rels_xml());
+    for (first_root, second_root) in [("_rels/.rels", "_RELS/.rels"), ("_RELS/.rels", "_rels/.rels")] {
+        for main_first in [true, false] {
+            let mut d = common::Doc::minimal();
+            d.remove("_rels/.rels");
+            d.add_with_override("word/extra.xml", "application/xml", b"<x/>".to_vec());
+            if main_first {
+                d.set(first_root, common::package_rels_xml());
+                d.set(second_root, extra_rel.clone());
+            } else {
+                d.set(first_root, extra_rel.clone());
+                d.set(second_root, common::package_rels_xml());
+            }
+            let pkg = load_pkg(&d.build(), Limits::default());
+            assert!(pkg.is_some());
+            let Some(pkg) = pkg else { return };
+            let root_order: Vec<&str> = pkg.rels.iter().filter(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels")).map(|rp| rp.name.as_str()).collect();
+            assert_eq!(root_order, vec![first_root, second_root]);
+            assert!(part_reached(&pkg, "word/document.xml"), "first_root={first_root} main_first={main_first}");
+            assert!(part_reached(&pkg, "word/extra.xml"), "first_root={first_root} main_first={main_first}");
         }
-        let pkg = load_pkg(&d.build(), Limits::default());
-        assert!(pkg.is_some());
-        let Some(pkg) = pkg else { return };
-        assert!(part_reached(&pkg, "word/document.xml"), "main_first={main_first}");
-        assert!(part_reached(&pkg, "word/extra.xml"), "main_first={main_first}");
     }
 }
 
