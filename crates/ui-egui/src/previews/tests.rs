@@ -73,3 +73,16 @@ fn symbol_thumbnails_read_in_the_strips_real_tiles() {
         assert!(lo > 0 && hi + 1 < w, "{c} touches the picture's edge ({lo}..{hi} of {w})");
     }
 }
+
+#[test]
+fn style_tiles_follow_styles_and_palette_even_at_the_same_revision() {
+    let mut doc = Document::new();
+    let mut cache = Previews::default();
+    let original = cache.styles_key(&doc);
+    let mut other = doc.clone();
+    other.settings.theme_colors.push(wordcraft_doc::Rgb(7, 42, 84));
+    assert_ne!(cache.styles_key(&other), original, "a different palette changes the preview");
+    assert_eq!(cache.styles_key(&doc), original);
+    Arc::make_mut(&mut doc.styles).get_mut("Normal").unwrap().chr.size = Some(27.0);
+    assert_ne!(cache.styles_key(&doc), original, "a change to the shared style sheet changes the preview");
+}
