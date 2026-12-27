@@ -322,12 +322,19 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
             Block::Para(p) => {
                 // A paragraph after one whose mark is hidden goes on from that one's last line
                 // (Word, #3986; see `Joint`); one that shows nothing passes the place on.
-                let (mark_hidden, shows_nothing, taken) = Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame);
+                // A cell's fields show the pages the pass before found for its lines: the probe of a
+                // paragraph going on from a shared line sees them too.
+                let paged = in_cell && story == StoryRef::Body && !ctx.cell_pages.is_empty();
+                let (mark_hidden, shows_nothing, taken) = if paged {
+                    crate::table_flow::with_cell_pages(ctx, &path, |ctx| Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame))
+                } else {
+                    Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame)
+                };
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
                 let layout = |ctx: &mut Ctx, width, exclusions: &[para::Exclusion], before, label| {
-                    if in_cell && story == StoryRef::Body && !ctx.cell_pages.is_empty() {
+                    if paged {
                         crate::table_flow::with_cell_pages(ctx, &path, |ctx| ctx.para_labelled(p, width, table, exclusions, before, label))
                     } else {
                         ctx.para_labelled(p, width, table, exclusions, before, label)
