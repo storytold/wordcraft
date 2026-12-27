@@ -163,6 +163,9 @@ pub fn specs() -> Vec<CommandSpec> {
         .key(super::mac_or("Mod+H / Ctrl+H", "Mod+H"))
         .params(r#"{"tab"?: "find|replace|goto" (default replace)}"#)
         .pure(),
+        CommandSpec::new("edit.previewReplaceAll", "Preview Replace All", "Home › Editing › Replace", preview_replace_all)
+            .params("Same options as edit.replaceAll. Counts candidate replacements before editing. Returns {total, stories: [{story, kind, count}]} for matching parts in document order.")
+            .pure(),
         CommandSpec::new("edit.replaceAll", "Replace All", "Home › Editing › Replace", |s, v| replace_all(s, v, MAX_MATCHES))
             .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed."#),
         CommandSpec::new("edit.goto", "Go To", "Home › Editing › Find", goto)
@@ -1011,10 +1014,31 @@ fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Resul
     Ok(())
 }
 
-/// Every match in every story replaced (wherever the caret is), last first so earlier positions
-/// stay valid (one undo step). A `\r` in the replacement (`^p`) splits the paragraph. Locked
-/// content in any story stops it before anything changes.
-fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
+/// Count the matches Replace All would attempt without replacing the active Find query,
+/// its navigation results or the highlighted text, including when a later story refuses.
+fn preview_replace_all(s: &mut Session, v: &Value) -> CmdResult {
+    super::protect::check_before(s, "edit.replaceAll", v)?;
+    let saved = s.find.clone();
+    let found = replacement_matches(s, v, MAX_MATCHES);
+    s.find = saved;
+    let mut total = 0;
+    let mut stories = Vec::new();
+    for results in found? {
+        let Some(first) = results.first() else { continue };
+        let story = first.a.story;
+        let kind = match story {
+            StoryRef::Body => json!("body"),
+            StoryRef::Part(id) => json!(s.doc.parts.get(&id).map(|p| p.kind)),
+        };
+        total += results.len();
+        stories.push(json!({"story":story, "kind":kind, "count":results.len()}));
+    }
+    Ok(json!({"total":total, "stories":stories}))
+}
+
+/// Resolve the same options, editable ranges, control locks and per-story limits for
+/// both the preview and the edit.
+fn replacement_matches(s: &mut Session, v: &Value, limit: usize) -> Result<Vec<Vec<Found>>, CmdError> {
     validate_search_params(s, v, true)?;
     read_opts(s, v);
     let mut found = Vec::new();
@@ -1034,6 +1058,14 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
         super::controls::check_deletions(s, story, results.iter().map(|f| (&f.a, &f.b)))?;
         found.push(results);
     }
+    Ok(found)
+}
+
+/// Every match in every story replaced (wherever the caret is), last first so earlier positions
+/// stay valid (one undo step). A `\r` in the replacement (`^p`) splits the paragraph. Locked
+/// content in any story stops it before anything changes.
+fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
+    let found = replacement_matches(s, v, limit)?;
     let n: usize = found.iter().map(Vec::len).sum();
     let saved_sel = s.sel.clone();
     // Formatting that waits at the caret is for typing there: the replacements go in without it.

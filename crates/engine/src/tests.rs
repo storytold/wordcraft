@@ -18636,7 +18636,20 @@ fn replace_all_replaces_in_every_story() {
         (t, ids)
     };
     let (mut t, ids) = build();
-    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    run(&mut t, "edit.find", json!({"text":"Body"}));
+    let before = (t.doc.clone(), t.sel.clone(), t.find.query.clone(), t.find.results.clone(), t.undo_depth());
+    let params = json!({"text": "[NAME]", "with": "Jane"});
+    let preview = run(&mut t, "edit.previewReplaceAll", params.clone());
+    let stories = preview["stories"].as_array().unwrap();
+    assert_eq!(stories.len(), 6, "comments are outside Replace All");
+    assert_eq!(stories[0], json!({"story": StoryRef::Body, "kind":"body", "count":2}));
+    for (&id, kind) in ids.iter().zip(["header", "footer", "footnote", "endnote", "textBox"]) {
+        assert!(stories.contains(&json!({"story": StoryRef::Part(id), "kind":kind, "count":1})), "{preview}");
+    }
+    assert!(t.run("edit.previewReplaceAll", &json!({"text":"(","regex":true})).is_err());
+    assert_eq!((t.doc.clone(), t.sel.clone(), t.find.query.clone(), t.find.results.clone(), t.undo_depth()), before);
+    let r = run(&mut t, "edit.replaceAll", params);
+    assert_eq!(preview["total"], r["replaced"]);
     assert_eq!(r["replaced"], 7, "{r}");
     assert_eq!(story_text(&t, StoryRef::Body).replace(wordcraft_doc::para::OBJ, ""), "Body: Jane and Jane.");
     let texts: Vec<String> = ids.iter().map(|id| story_text(&t, StoryRef::Part(*id)).replace(wordcraft_doc::para::OBJ, "")).collect();
