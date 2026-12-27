@@ -938,7 +938,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         app.session.page_hint = c.page;
     }
     let dim_body = dims_body(app, layout);
-    let hidden = crate::objects::dragged_off_page(app.canvas.object_gesture.as_ref());
+    let hidden =
+        crate::objects::dragged_off_page(app.canvas.object_gesture.as_ref()).or_else(|| crate::objects::turned_off_page(app.canvas.turning.as_ref()));
     let selected = selection_page_rects(app, layout);
     let areas = mark_areas(app, layout, &selected);
     let bodies = app.canvas.cached_page_bodies(layout);
