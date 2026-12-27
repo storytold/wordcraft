@@ -144,6 +144,13 @@ fn replacement_text_drops_symbol_font() {
 }
 
 #[test]
+fn replacement_text_drops_inherited_fmt_change() {
+    let change = wordcraft_doc::props::PropChange::boxed(7, Default::default());
+    let props = replace_around_note(wordcraft_doc::CharProps { fmt_change: change, ..Default::default() });
+    assert!(props.fmt_change.is_none());
+}
+
+#[test]
 fn tracked_identity_keeps_waiting_format() {
     let mut s = mixed();
     s.doc.settings.track_changes = true;

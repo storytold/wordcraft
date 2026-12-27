@@ -770,6 +770,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                         for (i, _) in text.match_indices(OBJ) {
                             let source = range.start + i;
                             in_place &= source - m.start() == offset + i;
+                            // If `pos_of` ever failed here, the `?` would silently drop this
+                            // capture group from the replacement expansion; today it cannot fail.
                             objects.push((offset + i, pos_of(source, false)?));
                         }
                         Some(text.into_owned())
@@ -1155,6 +1157,7 @@ fn paste_replacement(s: &mut Session, f: &Found) -> Result<(), CmdError> {
     let mut props = s.typing_props().without_symbol();
     props.ins = None;
     props.del = None;
+    props.fmt_change = None;
     let fragment = replacement_fragment(s, f, &props)?;
     super::paste::insert_as_is(s, fragment)
 }
