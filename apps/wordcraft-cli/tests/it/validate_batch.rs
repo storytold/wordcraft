@@ -1230,3 +1230,148 @@ fn batch_walk_ignores_dangling_and_looping_non_docx_symlinks_end_to_end() {
         (Some(2), Some(1), Some(1))
     );
 }
+
+/// End-to-end check for review §7 (shape 1): a valid `.txt` link (`long-link.txt -> a`) inside a
+/// 1,015-byte relative parent (macOS, scaled on larger-PATH_MAX hosts) must produce one prefixed
+/// metadata error row (`ENAMETOOLONG` / OS error 63 on macOS) and exit 1 across jobs, cache,
+/// output format, and quiet settings.
+#[cfg(unix)]
+#[test]
+fn batch_walk_preserves_overlong_error_on_valid_non_docx_symlink() {
+    let scratch = Scratch::new("non-docx-long-parent");
+    let target_parent_len: usize = if cfg!(target_vendor = "apple") { 1015 } else { 4087 };
+    let mut rel_parent = PathBuf::from("root");
+    let mut segs: Vec<String> = Vec::new();
+    while rel_parent.as_os_str().len() < target_parent_len {
+        let rem = target_parent_len - rel_parent.as_os_str().len();
+        if rem <= 1 {
+            break;
+        }
+        let seg_len = (rem - 1).min(180);
+        let seg = "d".repeat(seg_len);
+        rel_parent.push(&seg);
+        segs.push(seg);
+    }
+    assert_eq!(rel_parent.as_os_str().len(), target_parent_len);
+
+    let mut create_script = String::from("mkdir root && cd root");
+    for seg in &segs {
+        create_script.push_str(&format!(" && mkdir {seg} && cd {seg}"));
+    }
+    create_script.push_str(" && : > a && ln -s a long-link.txt");
+    assert!(Command::new("/bin/sh").args(["-c", &create_script]).current_dir(&scratch.0).status().unwrap().success());
+
+    struct RelCleanup {
+        base: PathBuf,
+        segs: Vec<String>,
+    }
+    impl Drop for RelCleanup {
+        fn drop(&mut self) {
+            let mut script = String::from("cd root");
+            for seg in &self.segs {
+                script.push_str(&format!(" && mv {seg} x && cd x"));
+            }
+            let _ = Command::new("/bin/sh").args(["-c", &script]).current_dir(&self.base).status();
+        }
+    }
+    let _cleanup = RelCleanup { base: scratch.0.clone(), segs };
+
+    let rel_link = rel_parent.join("long-link.txt");
+    let enamed = std::fs::metadata(scratch.0.join(&rel_link)).unwrap_err().to_string();
+    let want_msg = format!("cannot read file metadata: {enamed}");
+
+    for (jobs, cache, quiet) in [("1", "off", false), ("4", "on", false), ("4", "on", true)] {
+        let mut text_args = vec!["validate", "root", "--jobs", jobs];
+        if quiet {
+            text_args.push("--quiet");
+        }
+        let text_out = cli().args(&text_args).current_dir(&scratch.0).env("WORDCRAFT_VALIDATE_PART_CACHE", cache).output().unwrap();
+        assert_eq!(text_out.status.code(), Some(1), "shape 1 text jobs={jobs} cache={cache} quiet={quiet}");
+        assert!(text_out.stderr.is_empty(), "{}", String::from_utf8_lossy(&text_out.stderr));
+        let text = String::from_utf8(text_out.stdout).unwrap();
+        let tlines: Vec<&str> = text.lines().collect();
+        assert_eq!(tlines.len(), 2, "shape 1 text: {text}");
+        assert_eq!(tlines[0], format!("{}: ERROR {want_msg}", rel_link.display()));
+        assert!(tlines[1].starts_with("1 files: 0 passed, 0 failed, 0 incomplete, 1 errors"), "{text}");
+
+        let mut json_args = vec!["validate", "root", "--json", "--jobs", jobs];
+        if quiet {
+            json_args.push("--quiet");
+        }
+        let json_out = cli().args(&json_args).current_dir(&scratch.0).env("WORDCRAFT_VALIDATE_PART_CACHE", cache).output().unwrap();
+        assert_eq!(json_out.status.code(), Some(1), "shape 1 json jobs={jobs} cache={cache} quiet={quiet}");
+        assert!(json_out.stderr.is_empty());
+        let jsonl = String::from_utf8(json_out.stdout).unwrap();
+        let jlines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(jlines.len(), 2, "shape 1 json: {jsonl}");
+        let row: serde_json::Value = serde_json::from_str(jlines[0]).unwrap();
+        assert_eq!(row["path"], rel_link.to_string_lossy().as_ref());
+        assert_eq!(row["error"], want_msg);
+        let summary: serde_json::Value = serde_json::from_str(jlines[1]).unwrap();
+        assert_eq!((summary["summary"]["files"].as_u64(), summary["summary"]["errors"].as_u64()), (Some(1), Some(1)));
+    }
+}
+
+/// End-to-end check for review §7 (shape 2): a valid `.txt` link targeting a real file through a
+/// directory without search permission (OS error 13 / `EACCES`) must produce one prefixed metadata
+/// error row and exit 1 across jobs, cache, output format, and quiet settings.
+#[cfg(unix)]
+#[test]
+fn batch_walk_preserves_permission_error_on_valid_non_docx_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("non-docx-no-search");
+    let tree = scratch.0.join("tree");
+    let locked = scratch.0.join("locked");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("real.txt"), b"ok").unwrap();
+    let link = tree.join("blocked.txt");
+    std::os::unix::fs::symlink("../locked/real.txt", &link).unwrap();
+
+    let original = std::fs::metadata(&locked).unwrap().permissions();
+    struct RestorePerms {
+        path: PathBuf,
+        original: std::fs::Permissions,
+    }
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, self.original.clone());
+        }
+    }
+    let _restore = RestorePerms { path: locked.clone(), original };
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    if let Err(os_err) = std::fs::metadata(&link) {
+        let want_msg = format!("cannot read file metadata: {os_err}");
+        let tree_s = tree.to_string_lossy().into_owned();
+        for (jobs, cache, quiet) in [("1", "off", false), ("4", "on", false), ("4", "on", true)] {
+            let mut text_args = vec![tree_s.as_str(), "--jobs", jobs];
+            if quiet {
+                text_args.push("--quiet");
+            }
+            let (text_bytes, text_err, text_code) = run_batch(&text_args, cache);
+            assert_eq!((text_code, text_err.as_str()), (Some(1), ""), "shape 2 text jobs={jobs} cache={cache} quiet={quiet}");
+            let text = String::from_utf8(text_bytes).unwrap();
+            let tlines: Vec<&str> = text.lines().collect();
+            assert_eq!(tlines.len(), 2, "shape 2 text: {text}");
+            assert_eq!(tlines[0], format!("{}: ERROR {want_msg}", link.display()));
+            assert!(tlines[1].starts_with("1 files: 0 passed, 0 failed, 0 incomplete, 1 errors"), "{text}");
+
+            let mut json_args = vec![tree_s.as_str(), "--json", "--jobs", jobs];
+            if quiet {
+                json_args.push("--quiet");
+            }
+            let (json_bytes, json_err, json_code) = run_batch(&json_args, cache);
+            assert_eq!((json_code, json_err.as_str()), (Some(1), ""), "shape 2 json jobs={jobs} cache={cache} quiet={quiet}");
+            let jsonl = String::from_utf8(json_bytes).unwrap();
+            let jlines: Vec<&str> = jsonl.lines().collect();
+            assert_eq!(jlines.len(), 2, "shape 2 json: {jsonl}");
+            let row: serde_json::Value = serde_json::from_str(jlines[0]).unwrap();
+            assert_eq!(row["path"], link.to_string_lossy().as_ref());
+            assert_eq!(row["error"], want_msg);
+            let summary: serde_json::Value = serde_json::from_str(jlines[1]).unwrap();
+            assert_eq!((summary["summary"]["files"].as_u64(), summary["summary"]["errors"].as_u64()), (Some(1), Some(1)));
+        }
+    }
+}

@@ -349,6 +349,29 @@ pub(crate) mod windows_compat {
         })
     }
 
+    /// Whether a Windows symlink target-lookup error represents a dangling (not found) or looping
+    /// symlink (`ERROR_CANT_RESOLVE_FILENAME`, 1921). Other metadata failures (such as permission
+    /// denied or pathname too long) keep the pushed head's error row.
+    pub(crate) fn is_windows_dangling_or_loop(kind: std::io::ErrorKind, raw_os_error: Option<i32>) -> bool {
+        const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+        kind == std::io::ErrorKind::NotFound || raw_os_error == Some(ERROR_CANT_RESOLVE_FILENAME)
+    }
+
+    fn is_dangling_or_loop_io_error(err: &std::io::Error) -> bool {
+        #[cfg(windows)]
+        {
+            is_windows_dangling_or_loop(err.kind(), err.raw_os_error())
+        }
+        #[cfg(unix)]
+        {
+            err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            err.kind() == std::io::ErrorKind::NotFound
+        }
+    }
+
     pub(crate) fn collect_docx(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut Vec<BatchError>) {
         if depth > MAX_DIR_DEPTH {
             errors.push((dir.to_path_buf(), "directory nesting limit exceeded".to_string()));
@@ -380,12 +403,11 @@ pub(crate) mod windows_compat {
             if kind.is_dir() {
                 collect_docx(&path, depth + 1, out, errors);
             } else if kind.is_symlink() {
-                if is_docx_path(&path) {
-                    match std::fs::metadata(&path) {
-                        Ok(md) if md.is_file() => out.push(path),
-                        Ok(_) => {}
-                        Err(e) => errors.push((path, format!("cannot read file metadata: {e}"))),
-                    }
+                match std::fs::metadata(&path) {
+                    Ok(md) if md.is_file() && is_docx_path(&path) => out.push(path),
+                    Ok(_) => {}
+                    Err(e) if !is_docx_path(&path) && is_dangling_or_loop_io_error(&e) => {}
+                    Err(e) => errors.push((path, format!("cannot read file metadata: {e}"))),
                 }
             } else if kind.is_file() && is_docx_path(&path) {
                 out.push(path);
@@ -491,17 +513,28 @@ pub(crate) struct BatchFile {
     pub(crate) identity: FileIdentity,
 }
 
-/// Render a Windows UTF-16 path as a UTF-8 string with real single-backslash separators.
+/// Render a Windows UTF-16 path as a UTF-8 identifier with real single-backslash separators for
+/// valid paths and an unambiguous tagged encoding for ill-formed UTF-16 names.
 ///
-/// Valid UTF-16 paths are preserved verbatim (so text rows print single backslashes and decoded
-/// JSONL `path` values are real Windows paths); any unpaired UTF-16 surrogate code unit is
-/// formatted as `\u{HHHH}` so distinct invalid UTF-16 paths stay distinguishable.
+/// - Valid UTF-16 paths are returned verbatim (so text rows print single backslashes and decoded
+///   JSONL `path` values equal the Windows path).
+/// - Ill-formed UTF-16 paths (containing one or more unpaired UTF-16 surrogates) are prefixed with
+///   `<utf16>:` (using characters forbidden in Windows paths so no valid path can collide with it),
+///   with every literal `\` escaped as `\\` and every unpaired surrogate code unit rendered as
+///   `\u{HHHH}`. This keeps every ill-formed path distinct from every valid path and from every
+///   different ill-formed path in both text and decoded JSONL output.
 #[cfg(any(windows, test))]
 pub(crate) fn format_windows_wide_path(wide: &[u16]) -> String {
+    if let Ok(valid) = String::from_utf16(wide) {
+        return valid;
+    }
     use std::fmt::Write as _;
-    let mut out = String::with_capacity(wide.len());
+    const TAG: &str = "<utf16>:";
+    let mut out = String::with_capacity(TAG.len() + wide.len());
+    out.push_str(TAG);
     for decoded in std::char::decode_utf16(wide.iter().copied()) {
         match decoded {
+            Ok('\\') => out.push_str("\\\\"),
             Ok(c) => out.push(c),
             Err(unpaired) => {
                 let _ = write!(out, "\\u{{{:04x}}}", unpaired.unpaired_surrogate());
@@ -514,9 +547,10 @@ pub(crate) fn format_windows_wide_path(wide: &[u16]) -> String {
 /// Render a native filesystem path as a UTF-8 identifier for batch text and JSONL rows:
 /// - On Unix, literal `\` in a filename is escaped as `\\` and each invalid UTF-8 byte is escaped
 ///   as `\xHH`, keeping the identifier injective across valid UTF-8 and raw-byte filenames.
-/// - On Windows, paths keep real single-backslash separators (preserving valid UTF-16 paths
-///   verbatim so text rows show single backslashes and JSONL `path` strings decode to real
-///   Windows paths), with any unpaired UTF-16 surrogate rendered as `\u{HHHH}`.
+/// - On Windows, valid UTF-16 paths keep real single-backslash separators verbatim (so text rows
+///   show single backslashes and JSONL `path` strings decode to real Windows paths), while
+///   ill-formed UTF-16 paths (unpaired surrogates) render through [`format_windows_wide_path`]'s
+///   `<utf16>:` tagged encoding with `\` doubled and unpaired surrogates rendered as `\u{HHHH}`.
 pub(crate) fn format_native_path(path: &Path) -> String {
     #[cfg(unix)]
     {
@@ -593,12 +627,13 @@ struct TestDiscoveryControls<'a> {
 ///   supplied ancestor components undergo normal OS resolution).
 /// - Explicit regular-file operands and explicit symlinks to regular files are admitted regardless
 ///   of where the target lives.
-/// - During a walk, symlinks whose name is not a `*.docx` candidate (including dangling or looping
-///   links) are ignored silently. Eligible `*.docx` symlinks undergo a metadata check (so broken
-///   `.docx` links emit metadata errors and directory symlinks named `*.docx` skip silently); on
-///   Unix, regular-file `*.docx` links additionally require containment proof and identity
-///   derivation bound to the selected root directory handle (escaping links skip silently;
-///   unverified links fail closed).
+/// - During a walk, non-`*.docx` symlinks are ignored only when their target lookup succeeds or
+///   fails as dangling (not found) or looping; other metadata failures (such as permission denied
+///   or pathname too long) emit per-path metadata errors. Eligible `*.docx` symlinks undergo a
+///   metadata check (so broken `.docx` links emit metadata errors and directory symlinks named
+///   `*.docx` skip silently); on Unix, regular-file `*.docx` links additionally require
+///   containment proof and identity derivation bound to the selected root directory handle
+///   (escaping links skip silently; unverified links fail closed).
 /// - Unreadable, broken-`.docx`-symlink, missing, or unidentifiable entries become error entries
 ///   that never abort the batch.
 pub(crate) fn collect_batch_files(operands: &[PathBuf]) -> (Vec<BatchFile>, Vec<BatchError>) {
@@ -903,7 +938,7 @@ mod unix_walk {
                     Err(e) => ctx.errors.push((path, format!("cannot read directory: {e}"))),
                 }
             }
-            FileType::Symlink if is_docx_path(&path) => admit_walked_symlink(frame, raw_name, path, ctx),
+            FileType::Symlink => admit_walked_symlink(frame, raw_name, path, ctx),
             FileType::RegularFile if is_docx_path(&path) => admit_walked_file(frame.fd, raw_name, preloaded, path, ctx),
             _ => {}
         }
@@ -938,26 +973,34 @@ mod unix_walk {
         }
     }
 
-    /// Admit a walk-discovered `*.docx` candidate symlink iff its target is a regular file reached
-    /// strictly inside the selected directory handle. Non-`.docx` symlinks (including dangling or
-    /// looping ones) are filtered out before entering here; dangling/looping `.docx` symlinks keep
-    /// the pushed head's metadata error, and directory symlinks named `*.docx` are skipped.
+    /// Admit a walk-discovered symlink iff it is a `*.docx` candidate whose target is a regular
+    /// file reached strictly inside the selected directory handle.
+    ///
+    /// Non-`.docx` symlinks are ignored only when their target lookup succeeds or fails as
+    /// dangling (`ENOENT`) or looping (`ELOOP`); other metadata failures (such as `ENAMETOOLONG`
+    /// or `EACCES`) retain the pushed head's metadata error. Dangling/looping `.docx` symlinks
+    /// keep the pushed head's metadata error, and directory symlinks named `*.docx` are skipped.
     fn admit_walked_symlink(frame: &DirFrame<'_>, raw_name: &CStr, path: PathBuf, ctx: &mut WalkCtx<'_, '_>) {
+        let is_candidate = is_docx_path(&path);
         if let Some(e) = path_name_too_long(&path) {
             ctx.errors.push((path, format!("cannot read file metadata: {e}")));
             return;
         }
-        // Step 0: preserve base's metadata check for broken `.docx` links and non-regular targets
-        // (such as directory symlinks named `*.docx`) without canonicalizing the root or target.
-        // This metadata is used only for eligibility, never for `FileIdentity`.
+        // Step 0: preserve base's metadata check for broken links and non-regular / non-`.docx`
+        // targets without canonicalizing the root or target. Non-candidate symlinks ignore only
+        // dangling (`ENOENT`) or looping (`ELOOP`) target lookups; other failures stay per-path
+        // metadata errors. This metadata is used only for eligibility, never for `FileIdentity`.
         let probe = match statat(frame.fd, raw_name, AtFlags::empty()) {
             Ok(st) => st,
             Err(e) => {
+                if !is_candidate && matches!(e, Errno::NOENT | Errno::LOOP) {
+                    return;
+                }
                 ctx.errors.push((path, format!("cannot read file metadata: {}", std::io::Error::from(e))));
                 return;
             }
         };
-        if FileType::from_raw_mode(probe.st_mode) != FileType::RegularFile {
+        if FileType::from_raw_mode(probe.st_mode) != FileType::RegularFile || !is_candidate {
             return;
         }
         match resolve_walked_symlink(frame, raw_name, &path, ctx) {

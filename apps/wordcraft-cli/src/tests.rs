@@ -1496,67 +1496,48 @@ fn format_native_path_and_render_batch_escape_windows_and_backslash_paths() {
     assert_eq!(json_lines[2], exp_err_json);
 }
 
-/// Finding 7 abstraction-boundary coverage (runs on macOS and Windows): Windows UTF-16 path
-/// rendering keeps single backslashes in both text rows and decoded JSONL `path` strings across
-/// drive, UNC, extended-prefix, relative, control-character, and unpaired-surrogate paths.
+/// Finding 7 abstraction-boundary coverage (runs on macOS and Windows): valid Windows UTF-16
+/// paths (drive, UNC, extended drive, extended UNC, relative, control-character, and literal
+/// U+FFFD) render verbatim with single backslashes through both production row renderers (text and
+/// decoded JSONL, including recursive `Report` field order).
 #[test]
 fn windows_path_rendering_seam_preserves_single_backslashes_in_text_and_jsonl() {
     use crate::validate_batch::{format_windows_wide_path, render_batch_with_path_ids};
 
     let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
-
-    for raw in [
-        r"C:\Users\alice\report.docx",
-        r"\\server\share\dir\doc.docx",
-        r"\\?\C:\Users\alice\long\report.docx",
-        r"\\?\UNC\server\share\tree\doc.docx",
-        r"relative\sub\doc.docx",
-    ] {
-        assert_eq!(format_windows_wide_path(&to_wide(raw)), raw, "Windows path must keep single backslashes for `{raw}`");
-    }
-
-    // Unpaired UTF-16 surrogates keep single `\` path separators and remain distinct from each
-    // other and from U+FFFD.
-    let mut bad_d800 = to_wide(r"C:\dir\bad-");
-    bad_d800.push(0xD800);
-    bad_d800.extend_from_slice(&to_wide(".docx"));
-    let mut bad_d801 = to_wide(r"C:\dir\bad-");
-    bad_d801.push(0xD801);
-    bad_d801.extend_from_slice(&to_wide(".docx"));
-    let valid_fffd = to_wide("C:\\dir\\bad-\u{FFFD}.docx");
-    let s_d800 = format_windows_wide_path(&bad_d800);
-    let s_d801 = format_windows_wide_path(&bad_d801);
-    let s_fffd = format_windows_wide_path(&valid_fffd);
-    assert_eq!(s_d800, r"C:\dir\bad-\u{d800}.docx");
-    assert_eq!(s_d801, r"C:\dir\bad-\u{d801}.docx");
-    assert_eq!(s_fffd, "C:\\dir\\bad-\u{FFFD}.docx");
-    assert_ne!(s_d800, s_d801);
-    assert_ne!(s_d800, s_fffd);
-
     let pass_report = wordcraft_validate::validate_bytes(&validate_fixture_zip(&[]));
     let fail_report = wordcraft_validate::validate_bytes(&validate_fixture_zip(&[("word/a.bin", b"x"), ("word/b.bin", b"y")]));
     let pass_compact = serde_json::to_string(&pass_report).unwrap();
     let fail_compact = serde_json::to_string(&fail_report).unwrap();
 
-    let p_local = format_windows_wide_path(&to_wide(r"C:\Users\alice\pass.docx"));
-    let p_unc = format_windows_wide_path(&to_wide(r"\\server\share\dir\fail.docx"));
-    let p_ext = format_windows_wide_path(&to_wide(r"\\?\C:\Users\alice\missing.docx"));
-    let p_ctrl = format_windows_wide_path(&to_wide("C:\\Users\\alice\\bad\nname.docx"));
-
-    let outcomes =
-        vec![(p_local, Ok(pass_report)), (p_unc, Ok(fail_report)), (p_ext, Err("not found".to_string())), (p_ctrl, Err("bad name".to_string()))];
+    let cases: [(&str, std::result::Result<wordcraft_validate::Report, String>, &str); 7] = [
+        (r"C:\Users\alice\pass.docx", Ok(pass_report.clone()), r"C:\Users\alice\pass.docx: PASS (0 findings)"),
+        (r"\\server\share\dir\fail.docx", Ok(fail_report), r"\\server\share\dir\fail.docx: FAIL (2 findings)"),
+        (r"\\?\C:\Users\alice\missing.docx", Err("not found".to_string()), r"\\?\C:\Users\alice\missing.docx: ERROR not found"),
+        (r"\\?\UNC\server\share\tree\doc.docx", Ok(pass_report.clone()), r"\\?\UNC\server\share\tree\doc.docx: PASS (0 findings)"),
+        (r"relative\sub\doc.docx", Ok(pass_report.clone()), r"relative\sub\doc.docx: PASS (0 findings)"),
+        ("C:\\Users\\alice\\bad\nname.docx", Err("bad name".to_string()), r"C:\Users\alice\bad\nname.docx: ERROR bad name"),
+        ("C:\\dir\\bad-\u{FFFD}.docx", Ok(pass_report), "C:\\dir\\bad-\u{FFFD}.docx: PASS (0 findings)"),
+    ];
+    let outcomes: Vec<(String, std::result::Result<wordcraft_validate::Report, String>)> = cases
+        .iter()
+        .map(|(raw, outcome, _)| {
+            let rendered = format_windows_wide_path(&to_wide(raw));
+            assert_eq!(rendered, *raw, "valid Windows path must render verbatim for `{raw}`");
+            (rendered, outcome.clone())
+        })
+        .collect();
 
     let text = render_batch_with_path_ids(&outcomes, false, false, 0.5);
     let tlines: Vec<&str> = text.lines().collect();
-    assert_eq!(tlines.len(), 5, "{text}");
-    assert_eq!(tlines[0], r"C:\Users\alice\pass.docx: PASS (0 findings)");
-    assert_eq!(tlines[1], r"\\server\share\dir\fail.docx: FAIL (2 findings)");
-    assert_eq!(tlines[2], r"\\?\C:\Users\alice\missing.docx: ERROR not found");
-    assert_eq!(tlines[3], r"C:\Users\alice\bad\nname.docx: ERROR bad name");
+    assert_eq!(tlines.len(), cases.len() + 1, "{text}");
+    for (idx, (_, _, expected_text)) in cases.iter().enumerate() {
+        assert_eq!(tlines[idx], *expected_text, "text row {idx}");
+    }
 
     let jsonl = render_batch_with_path_ids(&outcomes, false, true, 0.25);
     let jlines: Vec<&str> = jsonl.lines().collect();
-    assert_eq!(jlines.len(), 5, "{jsonl}");
+    assert_eq!(jlines.len(), cases.len() + 1, "{jsonl}");
     let pass_prefix = r#"{"path":"C:\\Users\\alice\\pass.docx","#;
     let fail_prefix = r#"{"path":"\\\\server\\share\\dir\\fail.docx","#;
     assert!(jlines[0].starts_with(pass_prefix), "row 0: {}", jlines[0]);
@@ -1564,14 +1545,123 @@ fn windows_path_rendering_seam_preserves_single_backslashes_in_text_and_jsonl() 
     assert!(jlines[1].starts_with(fail_prefix), "row 1: {}", jlines[1]);
     assert_eq!(format!("{{{}", &jlines[1][fail_prefix.len()..]), fail_compact);
 
-    let r0: Value = serde_json::from_str(jlines[0]).unwrap();
-    let r1: Value = serde_json::from_str(jlines[1]).unwrap();
-    let r2: Value = serde_json::from_str(jlines[2]).unwrap();
-    let r3: Value = serde_json::from_str(jlines[3]).unwrap();
-    assert_eq!(r0["path"], r"C:\Users\alice\pass.docx");
-    assert_eq!(r1["path"], r"\\server\share\dir\fail.docx");
-    assert_eq!(r2["path"], r"\\?\C:\Users\alice\missing.docx");
-    assert_eq!(r3["path"], "C:\\Users\\alice\\bad\nname.docx");
+    for (idx, (raw, _, _)) in cases.iter().enumerate() {
+        let row: Value = serde_json::from_str(jlines[idx]).unwrap();
+        assert_eq!(row["path"], *raw, "decoded JSONL path row {idx}");
+    }
+}
+
+/// Review §4 abstraction-boundary coverage (runs on macOS and Windows): ill-formed Windows UTF-16
+/// names (unpaired surrogates) render through the `<utf16>:` tagged encoding with doubled `\` and
+/// `\u{HHHH}` escapes so they cannot collide with any valid path or with a different ill-formed
+/// path across both production row renderers (text and decoded JSONL, for both report and error
+/// rows). Covers both review §4 collision pairs: (a) `bad-` + U+D800 + `.docx` under `C:\dir` vs
+/// valid nested `C:\dir\bad-\u{d800}.docx`, and (b) exchanged escape/separator ill-formed pairs.
+#[test]
+fn windows_ill_formed_utf16_path_encoding_prevents_collisions_in_text_and_jsonl() {
+    use crate::validate_batch::{format_windows_wide_path, render_batch_with_path_ids};
+
+    enum WidePart<'a> {
+        Text(&'a str),
+        Unit(u16),
+    }
+    let encode = |parts: &[WidePart<'_>]| -> String {
+        let mut wide = Vec::new();
+        for part in parts {
+            match part {
+                WidePart::Text(s) => wide.extend(s.encode_utf16()),
+                WidePart::Unit(u) => wide.push(*u),
+            }
+        }
+        format_windows_wide_path(&wide)
+    };
+
+    let pass_report = wordcraft_validate::validate_bytes(&validate_fixture_zip(&[]));
+
+    // Every entry below represents a distinct Windows UTF-16 path; all expected rendered IDs and
+    // text prefixes must be pairwise distinct.
+    let expected: [(String, &str, &str); 9] = [
+        // Pair (a): ill-formed filename `bad-<0xD800>.docx` under `C:\dir` vs valid nested path.
+        (
+            encode(&[WidePart::Text(r"C:\dir\bad-"), WidePart::Unit(0xD800), WidePart::Text(".docx")]),
+            r"<utf16>:C:\\dir\\bad-\u{d800}.docx",
+            r"<utf16>:C:\\dir\\bad-\u{d800}.docx",
+        ),
+        (encode(&[WidePart::Text(r"C:\dir\bad-\u{d800}.docx")]), r"C:\dir\bad-\u{d800}.docx", r"C:\dir\bad-\u{d800}.docx"),
+        // Pair (b): exchanged escape/separator ill-formed paths (with prefix and adjacent).
+        (
+            encode(&[WidePart::Text(r"C:\dir\bad-"), WidePart::Unit(0xD800), WidePart::Text(r"\u{d801}.docx")]),
+            r"<utf16>:C:\\dir\\bad-\u{d800}\\u{d801}.docx",
+            r"<utf16>:C:\\dir\\bad-\u{d800}\\u{d801}.docx",
+        ),
+        (
+            encode(&[WidePart::Text(r"C:\dir\bad-\u{d800}"), WidePart::Unit(0xD801), WidePart::Text(".docx")]),
+            r"<utf16>:C:\\dir\\bad-\\u{d800}\u{d801}.docx",
+            r"<utf16>:C:\\dir\\bad-\\u{d800}\u{d801}.docx",
+        ),
+        (
+            encode(&[WidePart::Text(r"C:\dir\"), WidePart::Unit(0xD800), WidePart::Text(r"\u{d801}.docx")]),
+            r"<utf16>:C:\\dir\\\u{d800}\\u{d801}.docx",
+            r"<utf16>:C:\\dir\\\u{d800}\\u{d801}.docx",
+        ),
+        (
+            encode(&[WidePart::Text(r"C:\dir\u{d800}"), WidePart::Unit(0xD801), WidePart::Text(".docx")]),
+            r"<utf16>:C:\\dir\\u{d800}\u{d801}.docx",
+            r"<utf16>:C:\\dir\\u{d800}\u{d801}.docx",
+        ),
+        // Distinct unpaired surrogate + control-char vs literal `\n` in ill-formed paths.
+        (
+            encode(&[WidePart::Text(r"C:\dir\bad-"), WidePart::Unit(0xD801), WidePart::Text(".docx")]),
+            r"<utf16>:C:\\dir\\bad-\u{d801}.docx",
+            r"<utf16>:C:\\dir\\bad-\u{d801}.docx",
+        ),
+        (
+            encode(&[WidePart::Text(r"C:\dir\"), WidePart::Unit(0xD800), WidePart::Text("\n.docx")]),
+            "<utf16>:C:\\\\dir\\\\\\u{d800}\n.docx",
+            r"<utf16>:C:\\dir\\\u{d800}\n.docx",
+        ),
+        (
+            encode(&[WidePart::Text(r"C:\dir\"), WidePart::Unit(0xD800), WidePart::Text(r"\n.docx")]),
+            r"<utf16>:C:\\dir\\\u{d800}\\n.docx",
+            r"<utf16>:C:\\dir\\\u{d800}\\n.docx",
+        ),
+    ];
+
+    for (idx, (actual, want_id, _)) in expected.iter().enumerate() {
+        assert_eq!(actual, *want_id, "helper encoding mismatch at index {idx}");
+    }
+
+    // Check every entry through BOTH report-row and error-row renderers in BOTH text and JSONL.
+    for is_error in [false, true] {
+        let outcomes: Vec<(String, std::result::Result<wordcraft_validate::Report, String>)> =
+            expected.iter().map(|(id, _, _)| (id.clone(), if is_error { Err("cannot open".to_string()) } else { Ok(pass_report.clone()) })).collect();
+
+        let text = render_batch_with_path_ids(&outcomes, false, false, 0.2);
+        let tlines: Vec<&str> = text.lines().collect();
+        assert_eq!(tlines.len(), expected.len() + 1, "is_error={is_error}: {text}");
+        let suffix = if is_error { ": ERROR cannot open" } else { ": PASS (0 findings)" };
+        for (idx, (_, _, want_text_id)) in expected.iter().enumerate() {
+            assert_eq!(tlines[idx], format!("{want_text_id}{suffix}"), "is_error={is_error} text row {idx}");
+        }
+        let unique_text: std::collections::HashSet<&str> = tlines[..expected.len()].iter().copied().collect();
+        assert_eq!(unique_text.len(), expected.len(), "text rows collided (is_error={is_error}): {tlines:?}");
+
+        let jsonl = render_batch_with_path_ids(&outcomes, false, true, 0.2);
+        let jlines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(jlines.len(), expected.len() + 1, "is_error={is_error}: {jsonl}");
+        let decoded: Vec<String> = jlines[..expected.len()]
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                let path = row["path"].as_str().unwrap().to_string();
+                assert_eq!(path, expected[idx].1, "decoded JSONL path mismatch at index {idx} (is_error={is_error})");
+                path
+            })
+            .collect();
+        let unique_json: std::collections::HashSet<&str> = decoded.iter().map(String::as_str).collect();
+        assert_eq!(unique_json.len(), expected.len(), "decoded JSONL paths collided (is_error={is_error}): {decoded:?}");
+    }
 }
 
 /// Native path formatting is injective over all native paths.
@@ -2267,7 +2357,15 @@ fn validate_help_documents_symlink_policy_split() {
 /// candidates keep the pushed head's metadata error.
 #[test]
 fn windows_compat_discovery_and_validation_matches_pushed_head_and_ignores_non_docx_dangling_symlinks() {
-    use crate::validate_batch::windows_compat::{RawPathKind, classify_path, collect_docx, validate_path};
+    use crate::validate_batch::windows_compat::{RawPathKind, classify_path, collect_docx, is_windows_dangling_or_loop, validate_path};
+
+    // Windows symlink error predicate: ignore only NotFound and ERROR_CANT_RESOLVE_FILENAME (1921);
+    // preserve permission denied (5) and filename-too-long (206).
+    assert!(is_windows_dangling_or_loop(std::io::ErrorKind::NotFound, Some(2)));
+    assert!(is_windows_dangling_or_loop(std::io::ErrorKind::NotFound, Some(3)));
+    assert!(is_windows_dangling_or_loop(std::io::ErrorKind::Other, Some(1921)));
+    assert!(!is_windows_dangling_or_loop(std::io::ErrorKind::PermissionDenied, Some(5)));
+    assert!(!is_windows_dangling_or_loop(std::io::ErrorKind::Other, Some(206)));
 
     let scratch = BatchScratch::new("win-compat");
     let tree = scratch.0.join("tree");
@@ -2311,23 +2409,47 @@ fn windows_compat_discovery_and_validation_matches_pushed_head_and_ignores_non_d
         assert_eq!(validate_path(path, Some(&cache)).unwrap().verdict, wordcraft_validate::Verdict::Pass);
     }
 
-    // Dangling and looping `.docx` candidates keep the pushed head's metadata error.
+    // Dangling and looping `.docx` candidates keep the pushed head's metadata error, and valid
+    // non-`.docx` symlinks whose metadata lookup fails for non-dangling/non-looping reasons (such
+    // as traversing a directory without search permission) ALSO keep the pushed head's error.
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+
         let broken_docx = tree.join("broken.docx");
         let loop_docx = tree.join("loop.docx");
         std::os::unix::fs::symlink("missing", &broken_docx).unwrap();
         std::os::unix::fs::symlink("loop.docx", &loop_docx).unwrap();
 
+        let locked_dir = scratch.0.join("locked");
+        std::fs::create_dir(&locked_dir).unwrap();
+        let locked_target = locked_dir.join("target.txt");
+        std::fs::write(&locked_target, b"ok").unwrap();
+        let blocked_txt = tree.join("blocked.txt");
+        std::os::unix::fs::symlink(&locked_target, &blocked_txt).unwrap();
+        let orig_perms = std::fs::metadata(&locked_dir).unwrap().permissions();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let probe = std::fs::metadata(&blocked_txt);
+
         let mut files2 = Vec::new();
         let mut errors2 = Vec::new();
         collect_docx(&tree, 0, &mut files2, &mut errors2);
+        std::fs::set_permissions(&locked_dir, orig_perms).unwrap();
+
         files2.sort();
         errors2.sort();
         assert_eq!(files2, vec![doc_a, doc_b]);
-        assert_eq!(errors2.len(), 2, "{errors2:?}");
         assert!(errors2.iter().any(|(p, msg)| p == &broken_docx && msg.starts_with("cannot read file metadata:")), "{errors2:?}");
         assert!(errors2.iter().any(|(p, msg)| p == &loop_docx && msg.starts_with("cannot read file metadata:")), "{errors2:?}");
+        if let Err(os_err) = probe {
+            assert_eq!(errors2.len(), 3, "{errors2:?}");
+            assert!(
+                errors2.iter().any(|(p, msg)| p == &blocked_txt && msg == &format!("cannot read file metadata: {os_err}")),
+                "windows_compat must preserve non-dangling permission error on valid .txt symlink: {errors2:?}"
+            );
+        } else {
+            assert_eq!(errors2.len(), 2, "{errors2:?}");
+        }
     }
 
     // Depth > 64 reports `directory nesting limit exceeded` before `read_dir`.
@@ -2427,6 +2549,162 @@ fn batch_walk_ignores_dangling_and_looping_non_docx_symlinks_but_errors_on_docx_
     assert_eq!(run_batch_to(&[good, explicit_broken], cfg, &mut out).unwrap(), 1);
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("explicit-broken.txt") && text.contains("\"error\":"), "{text}");
+}
+
+/// Review §7 regression (unit): non-candidate symlinks are ignored ONLY when their target lookup
+/// fails as dangling (`ENOENT`) or looping (`ELOOP`); valid `.txt` symlinks that hit other
+/// metadata errors — (1) inside a parent pushing the symlink path past `PATH_MAX` (OS error 63 on
+/// macOS) and (2) targeting through a directory without search permission (OS error 13) — must
+/// still produce one prefixed metadata error row and exit 1.
+#[cfg(unix)]
+#[test]
+fn batch_walk_preserves_non_dangling_metadata_errors_for_non_docx_symlinks() {
+    use crate::validate_batch::{BatchConfig, run_batch_to};
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Shape 1: valid `.txt` link (`long-link.txt -> a`) inside a parent whose accumulated path
+    // leaves `parent` (< PATH_MAX) readable while `parent/long-link.txt` crosses PATH_MAX.
+    {
+        let scratch = BatchScratch::new("non-docx-nametoolong");
+        let root = scratch.0.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let target_parent_len: usize = if cfg!(target_vendor = "apple") { 1015 } else { 4087 };
+        let mut parent = root.clone();
+        let mut segs: Vec<String> = Vec::new();
+        while parent.as_os_str().len() < target_parent_len {
+            let rem = target_parent_len - parent.as_os_str().len();
+            if rem <= 1 {
+                break;
+            }
+            let seg_len = (rem - 1).min(180);
+            let seg = "p".repeat(seg_len);
+            parent.push(&seg);
+            std::fs::create_dir(&parent).unwrap();
+            segs.push(seg);
+        }
+        assert!(std::fs::read_dir(&parent).is_ok(), "parent must stay readable below PATH_MAX: len={}", parent.as_os_str().len());
+        let parent_fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            &parent,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let a_fd = rustix::fs::openat(
+            parent_fd.as_fd(),
+            "a",
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        drop(a_fd);
+        rustix::fs::symlinkat("a", parent_fd.as_fd(), "long-link.txt").unwrap();
+
+        struct ParentCleanup {
+            root: PathBuf,
+            segs: Vec<String>,
+        }
+        impl Drop for ParentCleanup {
+            fn drop(&mut self) {
+                let Ok(mut cur) = rustix::fs::openat(
+                    rustix::fs::CWD,
+                    &self.root,
+                    rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                ) else {
+                    return;
+                };
+                for seg in &self.segs {
+                    if rustix::fs::renameat(&cur, seg.as_str(), &cur, "x").is_err() {
+                        break;
+                    }
+                    match rustix::fs::openat(
+                        &cur,
+                        "x",
+                        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    ) {
+                        Ok(next) => cur = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        let _cleanup = ParentCleanup { root: root.clone(), segs };
+
+        let link_path = parent.join("long-link.txt");
+        let expected_err = std::fs::metadata(&link_path).unwrap_err().to_string();
+        let want_msg = format!("cannot read file metadata: {expected_err}");
+
+        for json in [false, true] {
+            let cfg = BatchConfig { jobs: 1, quiet: false, json, use_cache: false, spawn_error_at: None };
+            let mut out = Vec::new();
+            assert_eq!(run_batch_to(std::slice::from_ref(&root), cfg, &mut out).unwrap(), 1, "json={json}");
+            let rendered = String::from_utf8(out).unwrap();
+            let lines: Vec<&str> = rendered.lines().collect();
+            assert_eq!(lines.len(), 2, "expected 1 prefixed error row + summary (json={json}): {rendered}");
+            if json {
+                let row: Value = serde_json::from_str(lines[0]).unwrap();
+                assert_eq!(row["path"], link_path.to_string_lossy().as_ref());
+                assert_eq!(row["error"], want_msg);
+                let summary: Value = serde_json::from_str(lines[1]).unwrap();
+                assert_eq!((summary["summary"]["files"].as_u64(), summary["summary"]["errors"].as_u64()), (Some(1), Some(1)));
+            } else {
+                assert_eq!(lines[0], format!("{}: ERROR {want_msg}", link_path.display()));
+                assert!(lines[1].starts_with("1 files: 0 passed, 0 failed, 0 incomplete, 1 errors"), "{rendered}");
+            }
+        }
+    }
+
+    // Shape 2: valid `.txt` link targeting a real file through a directory without search
+    // permission (OS error 13 / EACCES).
+    {
+        let scratch = BatchScratch::new("non-docx-eacces");
+        let tree = scratch.0.join("tree");
+        let locked = scratch.0.join("locked");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        let target = locked.join("real.txt");
+        std::fs::write(&target, b"hello").unwrap();
+        let link = tree.join("blocked.txt");
+        std::os::unix::fs::symlink("../locked/real.txt", &link).unwrap();
+
+        let original = std::fs::metadata(&locked).unwrap().permissions();
+        struct RestorePerms {
+            path: PathBuf,
+            original: std::fs::Permissions,
+        }
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.path, self.original.clone());
+            }
+        }
+        let _restore = RestorePerms { path: locked.clone(), original };
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        if let Err(os_err) = std::fs::metadata(&link) {
+            let want_msg = format!("cannot read file metadata: {os_err}");
+            for json in [false, true] {
+                let cfg = BatchConfig { jobs: 1, quiet: false, json, use_cache: false, spawn_error_at: None };
+                let mut out = Vec::new();
+                assert_eq!(run_batch_to(std::slice::from_ref(&tree), cfg, &mut out).unwrap(), 1, "json={json}");
+                let rendered = String::from_utf8(out).unwrap();
+                let lines: Vec<&str> = rendered.lines().collect();
+                assert_eq!(lines.len(), 2, "expected 1 prefixed error row + summary (json={json}): {rendered}");
+                if json {
+                    let row: Value = serde_json::from_str(lines[0]).unwrap();
+                    assert_eq!(row["path"], link.to_string_lossy().as_ref());
+                    assert_eq!(row["error"], want_msg);
+                    let summary: Value = serde_json::from_str(lines[1]).unwrap();
+                    assert_eq!((summary["summary"]["files"].as_u64(), summary["summary"]["errors"].as_u64()), (Some(1), Some(1)));
+                } else {
+                    assert_eq!(lines[0], format!("{}: ERROR {want_msg}", link.display()));
+                    assert!(lines[1].starts_with("1 files: 0 passed, 0 failed, 0 incomplete, 1 errors"), "{rendered}");
+                }
+            }
+        }
+    }
 }
 
 /// Finding 8 regression: a non-`BrokenPipe` stdout write or flush error aborts remaining workers
