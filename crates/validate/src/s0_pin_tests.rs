@@ -496,18 +496,20 @@ fn raw_zip_disagreement(real: &[(&str, &[u8])], decoy_rename: (&str, &str)) -> V
     out
 }
 
-/// A14(c) stop before inspecting bodies: when the central directory disagrees with the ZIP reader,
-/// `package::load` stops and returns `None` before any body-level finding (DOCTYPE, malformed XML)
-/// can be emitted, preserving the exact loader coverage-note order.
+/// A14(c) stop before inspecting bodies or parsing relationships: when the central directory
+/// disagrees with the ZIP reader or cannot be parsed, `package::load` stops and returns `None`
+/// before `load_rels` or any body-level finding (DOCTYPE, malformed XML) can emit, preserving
+/// the exact loader coverage-note order.
 #[test]
 fn s0_a14_stop_before_inspecting_bodies_on_directory_disagreement() {
     let ct = common::content_types_xml(&[], &[]);
     let pkg_rels = common::package_rels_xml();
     let bad_doc = format!(r#"<?xml version="1.0"?><!DOCTYPE document [<!ENTITY x "y">]><w:document xmlns:w="{NS_W}"><w:body><broken"#).into_bytes();
     let empty_rels = common::rels_xml("");
+    let unreadable_rels = vec![0xffu8];
     let pad = b"<pad/>".to_vec();
 
-    // Control without disagreement: both XML-DOCTYPE and XML-MALFORMED fire.
+    // Document control without disagreement: both XML-DOCTYPE and XML-MALFORMED fire.
     let mut ctrl = common::Doc::minimal();
     ctrl.set("word/document.xml", bad_doc.clone());
     let ctrl_report = validate_bytes(&ctrl.build());
@@ -515,43 +517,61 @@ fn s0_a14_stop_before_inspecting_bodies_on_directory_disagreement() {
     assert!(ctrl_report.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "{ctrl_report:?}");
     assert!(ctrl_report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{ctrl_report:?}");
 
-    // Disagreement archive: reader sees `word/pad.xml`, nested directory renames it to `word/zad.xml`.
-    let disputed = raw_zip_disagreement(
-        &[
-            ("[Content_Types].xml", ct.as_slice()),
-            ("_rels/.rels", pkg_rels.as_slice()),
-            ("word/document.xml", bad_doc.as_slice()),
-            ("word/_rels/document.xml.rels", empty_rels.as_slice()),
-            ("word/pad.xml", pad.as_slice()),
-        ],
-        ("word/pad.xml", "word/zad.xml"),
-    );
-    assert!(load_pkg(&disputed, Limits::default()).is_none(), "disagreement must return None from package::load");
-    let report = validate_bytes(&disputed);
-    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
-    assert!(report.findings.is_empty(), "no body findings may appear on directory disagreement: {report:?}");
-    assert_eq!(
-        report.coverage_notes,
-        vec![
-            "the zip central directory's selection or decoded names disagree with the reader; entry identities are unknown and dependent absence checks were skipped",
-            "the selected entry bodies were not checked because their directory identities could not be established",
-        ]
+    // Sidecar control without disagreement: `load_rels` emits the unreadable-sidecar note.
+    let mut rels_ctrl = common::Doc::minimal();
+    rels_ctrl.set("word/document.xml", bad_doc.clone());
+    rels_ctrl.set("word/_rels/document.xml.rels", unreadable_rels.clone());
+    let rels_ctrl_report = validate_bytes(&rels_ctrl.build());
+    assert!(
+        rels_ctrl_report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/_rels/document.xml.rels declarations could not be read; dependent absence checks were skipped"),
+        "{:?}",
+        rels_ctrl_report.coverage_notes
     );
 
-    // Prepended-stub unparseable directory also stops before inspecting bodies, with exact note order.
-    let mut stubbed = vec![b'X'; 64];
-    stubbed.extend_from_slice(&ctrl.build());
-    assert!(load_pkg(&stubbed, Limits::default()).is_none());
-    let stub_report = validate_bytes(&stubbed);
-    assert_eq!(stub_report.verdict, Verdict::Incomplete, "{stub_report:?}");
-    assert!(stub_report.findings.is_empty(), "{stub_report:?}");
-    assert_eq!(
-        stub_report.coverage_notes,
-        vec![
-            "the zip central directory could not be parsed; duplicate entry names were not checked",
-            "the selected entry bodies were not checked because their directory identities could not be established",
-        ]
-    );
+    let expected_disagreement_notes = vec![
+        "the zip central directory's selection or decoded names disagree with the reader; entry identities are unknown and dependent absence checks were skipped",
+        "the selected entry bodies were not checked because their directory identities could not be established",
+    ];
+
+    // Disagreement archives: reader sees `word/pad.xml`, nested directory renames it to
+    // `word/zad.xml`. Both the readable-sidecar fixture and the unreadable-sidecar witness
+    // (`vec![0xffu8]`) stop before `load_rels` and before any body check.
+    for (label, doc_rels) in [("readable_rels", empty_rels.as_slice()), ("unreadable_rels", unreadable_rels.as_slice())] {
+        let disputed = raw_zip_disagreement(
+            &[
+                ("[Content_Types].xml", ct.as_slice()),
+                ("_rels/.rels", pkg_rels.as_slice()),
+                ("word/document.xml", bad_doc.as_slice()),
+                ("word/_rels/document.xml.rels", doc_rels),
+                ("word/pad.xml", pad.as_slice()),
+            ],
+            ("word/pad.xml", "word/zad.xml"),
+        );
+        assert!(load_pkg(&disputed, Limits::default()).is_none(), "{label}: disagreement must return None from package::load");
+        let report = validate_bytes(&disputed);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        assert!(report.findings.is_empty(), "{label}: no body findings may appear on directory disagreement: {report:?}");
+        assert_eq!(report.coverage_notes, expected_disagreement_notes, "{label}");
+    }
+
+    let expected_unparseable_notes = vec![
+        "the zip central directory could not be parsed; duplicate entry names were not checked",
+        "the selected entry bodies were not checked because their directory identities could not be established",
+    ];
+
+    // Prepended-stub unparseable directory also stops before `load_rels` and body inspection.
+    for (label, inner) in [("readable_rels", ctrl.build()), ("unreadable_rels", rels_ctrl.build())] {
+        let mut stubbed = vec![b'X'; 64];
+        stubbed.extend_from_slice(&inner);
+        assert!(load_pkg(&stubbed, Limits::default()).is_none(), "{label}");
+        let stub_report = validate_bytes(&stubbed);
+        assert_eq!(stub_report.verdict, Verdict::Incomplete, "{label}: {stub_report:?}");
+        assert!(stub_report.findings.is_empty(), "{label}: {stub_report:?}");
+        assert_eq!(stub_report.coverage_notes, expected_unparseable_notes, "{label}");
+    }
 }
 
 // ---------- S0-T3: A1-A5, E6 permission rows, and unsupported-root notes ----------
