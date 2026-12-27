@@ -289,6 +289,9 @@ impl<'a> OptionsModel<'a> {
                 ("general.miniToolbar", Bool(ui.mini_toolbar)),
                 ("general.darkPage", Bool(view.dark_mode)),
                 ("general.showCommunity", Bool(ui.show_discord)),
+                ("general.showComments", Bool(ui.ribbon_buttons.comments)),
+                ("general.showEditing", Bool(ui.ribbon_buttons.editing)),
+                ("general.showShare", Bool(ui.ribbon_buttons.share)),
                 ("general.fontDownloadNotice", Bool(ui.font_download_notice)),
                 ("general.startScreen", Bool(ui.start_screen)),
                 ("general.initials", Text(String::new())),
@@ -399,6 +402,14 @@ impl PreferencesModel for OptionsModel<'_> {
                         RowSpec::new("general.defaultApp", "", RowKind::CustomRows)
                             .keywords(tl!("Make WordCraft the default for Word documents…"))
                             .visible(can_default),
+                    ],
+                ),
+                GroupSpec::new(
+                    Some(tl!("Ribbon buttons")),
+                    vec![
+                        b("general.showComments", tl!("Show the Comments button"), app.ui.ribbon_buttons.comments),
+                        b("general.showEditing", tl!("Show the Editing or Reviewing button"), app.ui.ribbon_buttons.editing),
+                        b("general.showShare", tl!("Show the Share button"), app.ui.ribbon_buttons.share),
                     ],
                 ),
                 GroupSpec::new(
@@ -719,6 +730,9 @@ impl PreferencesModel for OptionsModel<'_> {
             ("general.textSmoothing", Choice(c)) => self.run("view.textSmoothing", json!({"value": c})),
             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
             ("general.showCommunity", Bool(v)) => self.app.ui.show_discord = v,
+            ("general.showComments", Bool(v)) => self.run("ui.ribbonButtons", json!({"comments": v})),
+            ("general.showEditing", Bool(v)) => self.run("ui.ribbonButtons", json!({"editing": v})),
+            ("general.showShare", Bool(v)) => self.run("ui.ribbonButtons", json!({"share": v})),
             ("general.fontDownloadNotice", Bool(v)) => self.app.ui.font_download_notice = v,
             ("general.darkPage", Bool(v)) => self.run("view.darkMode", json!({"value": v})),
             ("general.startScreen", Bool(v)) => self.run("ui.startScreen", json!({"value": v})),

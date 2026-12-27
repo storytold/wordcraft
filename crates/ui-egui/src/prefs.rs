@@ -23,6 +23,21 @@ impl PartialEq for Shortcuts {
     }
 }
 
+/// Buttons at the end of the ribbon tab strip. Older settings show all three.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RibbonButtons {
+    pub comments: bool,
+    pub editing: bool,
+    pub share: bool,
+}
+
+impl Default for RibbonButtons {
+    fn default() -> Self {
+        Self { comments: true, editing: true, share: true }
+    }
+}
+
 /// UI state that persists between runs (and that agents can read and set).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -36,6 +51,7 @@ pub struct Prefs {
     #[serde(skip)]
     pub print: print_page::PrintSettings,
     pub ribbon_collapsed: bool,
+    pub ribbon_buttons: RibbonButtons,
     /// The Quick Access Toolbar shows in the title bar (#1945). Its menu's Hide Quick Access
     /// Toolbar takes it away; Show Quick Access Toolbar (the ribbon's right-click menu, Customize
     /// Ribbon › Quick Access Toolbar) brings it back. Kept between runs.
@@ -207,6 +223,7 @@ impl Default for Prefs {
             backstage_page: "home".into(),
             print: print_page::PrintSettings::default(),
             ribbon_collapsed: false,
+            ribbon_buttons: RibbonButtons::default(),
             quick_access_toolbar: true,
             recent: Vec::new(),
             recent_symbols: Vec::new(),

@@ -512,6 +512,7 @@ impl WordApp {
         self.ui.nav_tab.hash(&mut h);
         std::mem::discriminant(&self.ui.theme).hash(&mut h);
         self.ui.ribbon_collapsed.hash(&mut h);
+        self.ui.ribbon_buttons.hash(&mut h);
         self.ui.quick_access_toolbar.hash(&mut h);
         self.ui.language.hash(&mut h);
         self.ui.recent_colors.hash(&mut h);

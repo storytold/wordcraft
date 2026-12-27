@@ -156,18 +156,24 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         Entry::new(CommandRef::with_params("review.trackChanges", json!({"value": true})), tl!("Reviewing — edits become suggestions").to_string())
             .checked(track),
     ];
-    let ends = [
-        // The strip lays these out start to end, so Share, the old strip's outermost button, comes last. Comments and
-        // Editing are plain (ghost) buttons, as in v0.18.1; Share is a filled accent button.
-        StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane")),
-        StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes),
-        StripEnd::command(
-            tl!("Share").to_string(),
-            IconSpec::svg(IconId::new("share")),
-            CommandRef::with_params("ui.backstage", json!({"value": true, "page": "export"})),
-        )
-        .variant(Variant::PRIMARY),
-    ];
+    // Keep Share outermost. Omitting a button also frees its space for tabs.
+    let mut ends = Vec::with_capacity(3);
+    if app.ui.ribbon_buttons.comments {
+        ends.push(StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane")));
+    }
+    if app.ui.ribbon_buttons.editing {
+        ends.push(StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes));
+    }
+    if app.ui.ribbon_buttons.share {
+        ends.push(
+            StripEnd::command(
+                tl!("Share").to_string(),
+                IconSpec::svg(IconId::new("share")),
+                CommandRef::with_params("ui.backstage", json!({"value": true, "page": "export"})),
+            )
+            .variant(Variant::PRIMARY),
+        );
+    }
     // The context menu's body captures these, never `app`, which the row body borrows.
     let qat: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
     let qat_shown = app.ui.quick_access_toolbar;

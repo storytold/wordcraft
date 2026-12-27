@@ -200,6 +200,14 @@ language… or Refresh buttons. An install or a refresh runs in the background
 (`"started": true`); `proof.packs` reports its progress, then the result.
 `ui.dialog {"name": "languageData"}` opens About › Language data.
 
+### Ribbon buttons
+
+Call `engine.execute` with `{"command":"ui.ribbonButtons","params":{"share":false}}`
+to hide Share at the end of the ribbon. The optional Boolean settings `comments`, `editing`
+and `share` control the three buttons independently. The `editing` setting also covers
+Reviewing while tracking changes. The command returns all three saved settings. Use
+`"params":{}` to read them without changing them.
+
 ### Open documents
 
 Several documents can be open at once. Each has an id, a whole number that stays the same while

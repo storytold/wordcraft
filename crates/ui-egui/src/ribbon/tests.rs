@@ -3234,3 +3234,35 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
 }
+
+#[test]
+fn ribbon_buttons_can_be_hidden_independently_and_restored() {
+    use egui::accesskit::Role;
+
+    let app = || WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    let mut h = app_harness(a, vec2(1600.0, 1200.0));
+    h.get_by_role_and_label(Role::CheckBox, "Show the Share button").click();
+    crate::test_harness::frames(&mut h, 3);
+
+    let mut restored = app();
+    restored.apply_prefs(serde_json::from_value(serde_json::to_value(h.state().prefs()).unwrap()).unwrap());
+    let mut h = app_harness(restored, vec2(1600.0, 900.0));
+    let visible = |h: &Harness, name| h.query(By::new().role(Role::Button).label(name)).is_some();
+    assert!(!visible(&h, "Share"));
+    assert!(visible(&h, "Comments"));
+    assert!(visible(&h, "Editing"));
+    h.state_mut().run("ui.ribbonButtons", json!({"comments":false, "editing":false, "share":true})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(!visible(&h, "Comments"));
+    assert!(!visible(&h, "Editing"));
+    assert!(visible(&h, "Share"));
+    h.state_mut().run("review.trackChanges", json!({"value": true})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(!visible(&h, "Reviewing"));
+    h.state_mut().run("ui.ribbonButtons", json!({"editing":true})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(visible(&h, "Reviewing"));
+    assert!(!visible(&h, "Comments"));
+}
