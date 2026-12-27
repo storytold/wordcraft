@@ -1159,6 +1159,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-11-04 | trivial | Explicit list IDs must be non-negative 32-bit JSON integers; malformed IDs no longer select, create or change another list (#5517). Omitted defaults, valid IDs and readiness estimates unchanged |
 | 2026-11-27 | trivial | Progress log: a quote typed in Replace with goes in curly when smart quotes are on (#7307) |
 | 2026-11-27 | trivial | Progress log: in older documents, tabs behind a float keep their text on the row |
+| 2026-11-27 | trivial | Home and Open show a File not found note beside a recent document when a background check confirms its path is missing (#3314). The entry remains available to open or remove, and the note clears if the file returns. |
 | 2026-11-20 | trivial | Progress log: tracked text in revision colours keeps its legacy font effects under WordArt (#2534) |
 | 2026-11-18 | trivial | DOCX validation reports undeclared binary tombstones in coverage notes when relationship discovery establishes that no relationship targets the part. |
 | 2026-11-18 | trivial | DOCX validation excludes the content-type manifest from main-part cardinality and reports untargeted ordinary document parts in coverage when one ordinary main is established. |
@@ -1250,6 +1251,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-11-22 | trivial | Progress log: a new TOC's numbered entries get a number tab stop (#4185) |
 | 2026-11-03 | trivial | Progress log: Replace and Remove Table of Contents with Word's title above a section break (#4041) |
 | 2026-11-03 | trivial | Progress log: language-packs-2 published and pinned, 75 Language packs |
+| 2026-11-02 | trivial | Default document zoom (#2080): preferences, saved-zoom precedence and independent views; readiness unchanged. |
 | 2026-11-02 | trivial | Progress log: footnotes keep their position below an empty paragraph closing a section, kept on a full page (#3974) |
 | 2026-11-02 | trivial | Progress log: a linked picture shows and follows its link; DOCX `a:hlinkClick` (#5267) |
 | 2026-11-02 | trivial | Progress log: alternative format chunks and MHT open |

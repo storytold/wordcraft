@@ -38,6 +38,8 @@
 
 > **Tagged PDF update:** 2026-12-11 · Margin line numbers are artifacts in tagged PDFs. Footnote continuation notices stay in the reading order (#7439).
 
+> **Compare Documents** · 2026-12-16 · Gap 5 narrowed. A formatting change pending in both copies stays reviewable without increasing the difference count (#11010).
+
 > **2026-12-06 tracked changes update:** Pasting keeps tracked cell merge authors in earlier formatting (#9867).
 > **Printing update:** 2026-12-11 · Native printing looks up paper in the layout for the chosen Print Markup setting (#8443).
 
@@ -279,6 +281,8 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
+Options > Advanced > Display offers a default document zoom (#2080): 10–500%, One Page, Page Width or Text Width. New and opened documents use the preference; saved document zoom wins unless the explicit override is enabled. Use document zoom restores the existing behavior. Editing the preference does not change the current view or dirty a document. Closing the last document applies the preference to its blank replacement; independent open views retain their own zoom. Translations are proposed separately in craft-i18n#38. Keyboard shortcuts are outside this PR (#1237).
+
 ## Revision history
 
 > 2026-12-25 · Document the separate AutoFit and wrap gap thresholds (#9142).
@@ -366,6 +370,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-20 | trivial | Gap #14 narrowed: Word 6.0/95 files open with their text, tables, styles and formatting instead of being refused; sections, headers and footers, notes and pictures remain (#6307); ranking unchanged |
 | 2026-11-19 | trivial | Pagination gap #4: strict widow/orphan control releases the wrap area of a float whose anchor moves to another column during balancing (#6821). Readiness estimates unchanged |
 | 2026-11-19 | trivial | #4 narrowed: a narrow Square, Tight or Through logo leaves legacy header lines in place at mode 14. The same lines flow beside the logo at mode 15. Measured in Word for Windows with a synthetic document (#6805). |
+| 2026-11-27 | trivial | Home and Open show a File not found note beside a recent document when a background check confirms its path is missing (#3314). The entry remains available to open or remove, and the note clears if the file returns. |
 | 2026-11-18 | trivial | DOCX validation reports undeclared binary tombstones in coverage notes when relationship discovery establishes that no relationship targets the part. |
 | 2026-11-18 | trivial | DOCX validation excludes the content-type manifest from main-part cardinality and reports untargeted ordinary document parts in coverage when one ordinary main is established. |
 | 2026-12-11 | trivial | For a mismatched image signature, `MEDIA-MAGIC` reports a WebP decoder refusal only when the codec reports an unsupported layout (#8187). |
@@ -452,6 +457,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-03 | trivial | #8: language-packs-2 published and pinned, 75 packs; Danish, German, Dutch, Swedish, Norwegian, Hungarian, Estonian, Croatian, Persian and Esperanto available as Language packs |
 | 2026-11-02 | trivial | Footnotes stay where they would be without an empty paragraph closing a section before a new page that stays on a full page without room above them, with regression tests checking the laid-out footnote lines against the bottom margin (#3974); the measured PDF text box extends 0.14 pt past the margin; no ranked gap changed; readiness estimates unchanged |
 | 2026-11-03 | trivial | #19 narrowed: an ODT saved without edits keeps what WordCraft doesn't model (unedited paragraphs, tables, named sections, indexes, forms, style definitions, page layouts, document properties written back as read). Over the 133-file corpus 95 files round-trip pixel-identical, and the element kinds a save loses fall from 77 to 19 |
+| 2026-11-02 | trivial | Default document zoom (#2080): preferences, saved-zoom precedence and independent views; readiness unchanged. |
 | 2026-11-02 | trivial | Picture hyperlinks show on hover, follow on Ctrl/⌘+click and round-trip as Word stores them (#5267); no ranked gap changed; readiness estimates unchanged |
 | 2026-11-02 | trivial | #26 narrowed: MHT opens and `w:altChunk` content is brought in on open; saving MHT remains |
 | 2026-11-02 | trivial | In Print Layout the horizontal ruler shades the spaces between the caret section's text columns, and their edges drag the spacing (#5197); no ranked gap changed; readiness estimates unchanged |
@@ -704,6 +710,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-11 | trivial | #13 narrowed: Insert › SmartArt with eight layouts, Text Pane and SmartArt Design landed (#497); 25–40 h left for charts |
 | 2026-10-11 | trivial | File › Options panes landed (#485); removed from the dialog-depth list |
 | 2026-10-11 | trivial | #18: the document canvas describes its text, structure and caret to screen readers through AccessKit (#488); real screen-reader testing remains |
+| 2026-12-16 | trivial | Compare counts genuine formatting differences even when paragraphs share a single revision ID (#11010). |
 | 2026-10-11 | trivial | Compare / Combine Documents and AutoCorrect Options dialogs and the Restrict Editing pane landed (#412); removed from the dialog-depth list; duplicate #7 rows merged |
 | 2026-10-11 | trivial | #10: WordArt text effects and Transform warps, connectors glued to shapes (#416) |
 | 2026-10-11 | trivial | #5 narrowed: content controls kept, shown and edited (#381); move tracking remains |

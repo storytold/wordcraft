@@ -2476,6 +2476,29 @@ fn bullet_tiles_name_the_character_in_the_tip() {
     assert!(tip.contains("U+27A2") && tip.contains("Dingbats"), "{tip}");
 }
 
+/// #11245: a full first row of the Bullet Library goes on in a second one, and the menu is as high as its rows: the
+/// room below its last row is the same with and without a defined bullet.
+#[test]
+fn the_bullets_menu_fits_a_library_of_two_rows() {
+    use egui::accesskit::Role;
+    let below_last_row = |defined: bool| {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+        if defined {
+            crate::bullet_library::add(&mut app.ui.bullet_library, &crate::dialogs_bullet::DefineBulletForm::plain("†"));
+        }
+        let mut h = tab_harness(app, "Home");
+        h.query_all(By::new().role(Role::Button).label("Bullets options")).next().expect("Bullets menu arrow").click();
+        crate::test_harness::frames(&mut h, 30);
+        let last = h.get_by_role_and_label(Role::ListItem, "–").rect();
+        let menu = h.get_by_role_and_label(Role::Menu, "Bullets").rect();
+        assert!(menu.contains_rect(last) && last.bottom() <= h.get_by_label("None").rect().top(), "{last} is not between {menu} and None");
+        (last.top() > h.get_by_role_and_label(Role::ListItem, "•").rect().top(), menu.bottom() - h.get_by_label("Define New Bullet…").rect().bottom())
+    };
+    let (one_row, two_rows) = (below_last_row(false), below_last_row(true));
+    assert!(!one_row.0 && two_rows.0, "the eighth bullet starts a second row");
+    assert!((one_row.1 - two_rows.1).abs() < 1.0, "room below the last row: {} and {}", one_row.1, two_rows.1);
+}
+
 /// Characters outside the common list still say what they are: code point and block.
 #[test]
 fn symbol_tip_names_known_characters_and_falls_back_to_the_code_point() {
@@ -2583,6 +2606,130 @@ fn picture_ribbon_shows_drawn_size_and_locks_its_proportions() {
     crate::test_harness::frames(&mut h, 2);
     assert_eq!(ribbon_drawing_state(&mut h), before);
     assert_ribbon_drawing_size(&h, before.0);
+}
+
+/// #11920: Chart Design › Chart Title › Edit Title… opens a one-field dialog on the title as it is, with the keyboard
+/// in the field. Enter sets the text through `chart.title` as one undo step; an emptied field takes the title away,
+/// and typing one into a chart without a title gives it one.
+#[test]
+fn chart_title_menu_edits_the_title_text() {
+    use egui::accesskit::Role;
+    let title = |h: &Harness| wordcraft_engine::cmd::chart::selected_chart(&h.state().session).and_then(|c| c.title.clone());
+    let is_open = |h: &Harness| h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("chartTitle"));
+    // Opens the dialog from the ribbon and returns what its focused field shows.
+    let open = |h: &mut Harness| {
+        click_button(h, "Chart Title");
+        click_row(h, "Edit Title…");
+        assert!(is_open(h), "Edit Chart Title is open");
+        let field = h.query_all(By::new().role(Role::TextInput)).find(|n| n.accesskit_node().is_focused()).expect("the title field has the focus");
+        assert!(field.accesskit_node().label().is_some_and(|l| l.starts_with("Title")), "the field is named for its label");
+        field.value().unwrap_or_default()
+    };
+    // Selects the field's text, types `text` over it (nothing: deletes it) and presses `end`.
+    let retype = |h: &mut Harness, text: &str, end: egui::Key| {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        if text.is_empty() {
+            h.key_press(egui::Key::Backspace);
+        } else {
+            h.event(egui::Event::Text(text.into()));
+        }
+        h.step();
+        h.key_press(end);
+        crate::test_harness::frames(h, 3);
+        assert!(!is_open(h), "{end:?} closes the dialog");
+    };
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Anchor")), crate::Services::default());
+    app.run("insert.chart", json!({"type": "pie", "title": "Sales"})).unwrap();
+    let mut h = tab_harness(app, "Chart Design");
+    let undo = h.state().session.undo_depth();
+    assert_eq!(open(&mut h), "Sales", "the field opens on the chart's title");
+    retype(&mut h, "Ventes par région", egui::Key::Enter);
+    assert_eq!(title(&h).as_deref(), Some("Ventes par région"));
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one undo step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(title(&h).as_deref(), Some("Sales"), "Undo brings the old title back");
+
+    // Enter on the title as it is adds no undo step, and Escape drops what was typed.
+    let undo = h.state().session.undo_depth();
+    assert_eq!(open(&mut h), "Sales");
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(!is_open(&h), "Enter closes the dialog");
+    assert_eq!(open(&mut h), "Sales");
+    retype(&mut h, "Dropped", egui::Key::Escape);
+    assert_eq!((title(&h).as_deref(), h.state().session.undo_depth()), (Some("Sales"), undo));
+
+    // Emptied: no title. Then a title typed into the chart that has none.
+    open(&mut h);
+    retype(&mut h, "", egui::Key::Enter);
+    assert_eq!(title(&h), None, "an empty field takes the title away");
+    assert_eq!(open(&mut h), "", "a chart without a title opens an empty field");
+    retype(&mut h, "Regions", egui::Key::Enter);
+    assert_eq!(title(&h).as_deref(), Some("Regions"));
+}
+
+/// #11920: Edit Chart Title belongs to the chart and the title it opened on. With the selection moved to another
+/// chart while it is open, OK is refused and neither chart changes; OK on the field as it opened changes nothing,
+/// whatever the title has become since and however a file spelled it.
+#[test]
+fn chart_title_dialog_keeps_to_the_chart_and_title_it_opened_on() {
+    let title = |h: &Harness| wordcraft_engine::cmd::chart::selected_chart(&h.state().session).and_then(|c| c.title.clone());
+    let is_open = |h: &Harness| h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("chartTitle"));
+    let open = |h: &mut Harness| {
+        click_button(h, "Chart Title");
+        click_row(h, "Edit Title…");
+        assert!(is_open(h), "Edit Chart Title is open");
+    };
+    let press = |h: &mut Harness, key: egui::Key| {
+        h.key_press(key);
+        crate::test_harness::frames(h, 3);
+    };
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Anchor")), crate::Services::default());
+    app.run("insert.chart", json!({"type": "pie", "title": "First"})).unwrap();
+    let first = app.session.sel.clone();
+    app.session.sel.anchor = first.focus.clone();
+    app.run("insert.chart", json!({"type": "pie", "title": "Second"})).unwrap();
+    let second = app.session.sel.clone();
+    app.session.sel = first.clone();
+    let mut h = tab_harness(app, "Chart Design");
+    let undo = h.state().session.undo_depth();
+
+    // The selection moves to the second chart, as a control client's request moves it, before OK.
+    open(&mut h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("Typed".into()));
+    h.step();
+    h.state_mut().session.sel = second.clone();
+    press(&mut h, egui::Key::Enter);
+    assert_eq!(title(&h).as_deref(), Some("Second"), "the other chart keeps its title");
+    assert!(is_open(&h), "the refused OK leaves the dialog open");
+    h.state_mut().session.sel = first.clone();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!((title(&h).as_deref(), h.state().session.undo_depth()), (Some("First"), undo), "nothing was edited");
+    press(&mut h, egui::Key::Escape);
+    assert!(!is_open(&h), "Escape closes the dialog");
+
+    // The title changes under the open dialog: OK on the untouched field does not put the old one back.
+    open(&mut h);
+    h.state_mut().run("chart.title", json!({"text": "Agent"})).unwrap();
+    let undo = h.state().session.undo_depth();
+    press(&mut h, egui::Key::Enter);
+    assert!(!is_open(&h), "Enter closes the dialog");
+    assert_eq!((title(&h).as_deref(), h.state().session.undo_depth()), (Some("Agent"), undo));
+
+    // A native file may spell a title with spaces at its ends: OK on it as shown leaves it and the undo stack alone.
+    let file = serde_json::to_string(&h.state().session.doc).unwrap().replace("\"Agent\"", "\" Agent \"");
+    let mut app = WordApp::new(Session::new(wordcraft_engine::io::open_bytes("charts.json", file.as_bytes()).unwrap()), crate::Services::default());
+    app.session.sel = first;
+    let mut h = tab_harness(app, "Chart Design");
+    let before = (title(&h), h.state().session.undo_depth());
+    open(&mut h);
+    press(&mut h, egui::Key::Enter);
+    assert!(!is_open(&h), "Enter closes the dialog");
+    assert_eq!((title(&h), h.state().session.undo_depth()), before);
 }
 
 #[test]
@@ -3086,4 +3233,43 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     crate::test_harness::frames(&mut h, 2);
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
+}
+
+/// #3943: showing a ribbon tab only shows its fields. A value outside a field's range (a −1000 pt
+/// indent, a column wider than 22 mm) stays as it is: no edit, no undo step, until the person changes it.
+#[test]
+fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
+    let show = |a: crate::WordApp| app_harness(a, vec2(2560.0, 900.0));
+    // Layout › Paragraph: a −1000 pt left indent (the field's range starts at −792 pt).
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("text.insert", json!({"text": "Indented"})).unwrap();
+    a.run("para.indents", json!({"left": -1000.0, "right": -900.0})).unwrap();
+    // Spacing above the field's 1584 pt limit, as a file can hold it (set on the document, as a command would clamp it).
+    let at = a.session.sel.focus.clone();
+    let props = &mut a.session.doc.para_mut(at.story, &at.path).expect("paragraph").props;
+    (props.space_before, props.space_after) = (Some(2000.0), Some(3000.0));
+    a.run("ui.tab", json!({"tab": "Layout"})).unwrap();
+    let (undo, rev) = (a.session.undo_depth(), a.session.rev());
+    let h = show(a);
+    let para = h.state().session.doc.para_at(&h.state().session.sel.focus).map(|p| (p.props.indent_left, p.props.indent_right));
+    assert_eq!(para, Some((Some(-1000.0), Some(-900.0))), "the indents are as they were");
+    let spacing = h.state().session.doc.para_at(&h.state().session.sel.focus).map(|p| (p.props.space_before, p.props.space_after));
+    assert_eq!(spacing, Some((Some(2000.0), Some(3000.0))), "the spacing is as it was");
+    assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
+
+    // Table Layout › Cell Size: a column wider than 22 mm, with millimetres as the unit.
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("file.options", json!({"units": "millimeters"})).unwrap();
+    a.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    a.run("table.columnWidth", json!({"width": 100.0})).unwrap();
+    a.run("ui.tab", json!({"tab": "Table Layout"})).unwrap();
+    let widths = |a: &crate::WordApp| {
+        let story = a.session.sel.focus.story;
+        a.session.sel.focus.path.cell().and_then(|(tp, _, _)| a.session.doc.table(story, &tp).map(|t| t.grid.clone()))
+    };
+    let (before, undo, rev) = (widths(&a), a.session.undo_depth(), a.session.rev());
+    assert!(before.as_ref().is_some_and(|g| g.iter().any(|w| *w > 70.0)), "a column wider than 22 mm: {before:?}");
+    let h = show(a);
+    assert_eq!(widths(h.state()), before, "the column keeps its width");
+    assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 }
