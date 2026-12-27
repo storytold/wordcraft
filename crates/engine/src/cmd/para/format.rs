@@ -166,7 +166,9 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     let story = s.sel.focus.story;
     for path in crate::cmd::selected_paths(s) {
         let Some(para) = s.doc.para(story, &path) else { continue };
-        let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
+        // The direction the paragraph is laid out with, its table style's included: the same one the
+        // Paragraph dialog shows its alignment and indents in.
+        let rtl = resolve_at(&s.doc, story, &path, &para.props.clone().overlaid(&props)).bidi;
         let anchor_lock = props
             .frame
             .as_ref()
@@ -198,7 +200,7 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
             points(props.indent_first.is_some(), props.indent_first_chars),
         ];
         let Some(para) = s.doc.para(story, &path) else { continue };
-        let chars = s.doc.styles.resolve_para(&para.props).indent_chars;
+        let chars = resolve_at(&s.doc, story, &path, &para.props).indent_chars;
         let [l, r, f] = [0, 1, 2].map(|i| set[i] && chars[i] != 0.0);
         if l || r || f {
             s.doc.para_mut(story, &path)?.props.cancel_char_indents(l, r, f);

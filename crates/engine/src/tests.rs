@@ -10249,6 +10249,31 @@ fn para_set_indents_in_points_win_over_indents_in_characters() {
     assert_eq!(own(&s, 1).indent_first_chars, Some(2.0));
 }
 
+/// In a table cell, `para.set` reads direction and indents in characters as layout does, with the
+/// table style's paragraph formatting, as the Paragraph dialog shows them: a table style that reads
+/// right to left makes physical Left the end edge, and an indent in points cancels the characters
+/// the table style gives.
+#[test]
+fn para_set_in_a_table_cell_uses_the_table_styles_direction_and_indent_characters() {
+    use wordcraft_doc::props::Align;
+    let in_cell = |edit: &dyn Fn(&mut wordcraft_doc::ParaProps)| {
+        let mut s = s();
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        let cell = s.sel.focus.clone();
+        assert!(cell.path.cell().is_some(), "the caret is in the new table's cell");
+        edit(&mut Arc::make_mut(&mut s.doc.styles).get_mut("TableGrid").expect("the table's style").para);
+        (s, cell)
+    };
+    let (mut s, cell) = in_cell(&|p| p.bidi = Some(true));
+    run(&mut s, "para.set", json!({"props": {}, "onPage": {"align": "left"}}));
+    let own = s.doc.para_at(&cell).unwrap().props.clone();
+    assert_eq!(own.align, Some(Align::Right), "Left on the page is the end edge in a right-to-left cell");
+    let (mut s, cell) = in_cell(&|p| p.indent_left_chars = Some(2.0));
+    run(&mut s, "para.set", json!({"props": {}, "onPage": {"left": 0.0}}));
+    let own = s.doc.para_at(&cell).unwrap().props.clone();
+    assert_eq!((own.indent_left, own.indent_left_chars), (Some(0.0), Some(0.0)), "the table style's characters give way");
+}
+
 #[test]
 fn para_set_frame_geometry_keeps_anchor_lock_unless_replaced() {
     use wordcraft_doc::props::TextFrame;
