@@ -1122,11 +1122,12 @@ fn main() -> eframe::Result {
         #[cfg(target_os = "linux")]
         let app = if x11 { app.with_window_file_panels() } else { app };
         // A stable start names the next comment after the system account (#2209), unless a name is
-        // already chosen or this run keeps no preferences. The lookup can take up to its
-        // two-second deadline on a machine whose directory service does not answer, so it runs on a
-        // worker thread; `App::logic_pass` applies the answer once the window is up.
+        // already chosen or this run keeps no preferences - a machine with a saved name is not
+        // asked at all ([`system_user_name_wanted`]). The lookup can take up to its two-second
+        // deadline on a machine whose directory service does not answer, so it runs on a worker
+        // thread; `App::logic_pass` applies the answer once the window is up.
         let author_prefs_on = !nightly && prefs::enabled();
-        let system_user_name = author_prefs_on.then(spawn_system_user_name);
+        let system_user_name = system_user_name_wanted(author_prefs_on, &app.session.author).then(spawn_system_user_name);
         Ok(Box::new(App {
             #[cfg(target_os = "macos")]
             native_menu: native_menu::install(&ctx, &app),
@@ -1159,6 +1160,15 @@ fn main() -> eframe::Result {
     result
 }
 
+/// Whether this run asks the operating system for the account's name at all: only a run with
+/// preferences whose saved author is still the default. A name kept in File › Options (whatever
+/// its string) and a nightly or preference-disabled run are never asked, so a settled machine
+/// makes no account query; [`use_system_user_name`] rechecks the same state for an answer that
+/// was already in flight when the name was saved.
+fn system_user_name_wanted(prefs_on: bool, author: &str) -> bool {
+    prefs_on && author == DEFAULT_AUTHOR
+}
+
 /// The system account's name ([`user_name`], #2209) while the user name is still the default: on
 /// the first start, or with preferences saved before there was a name to keep (they hold the
 /// default). A name set in File › Options always wins, and the system is asked only until one is
@@ -1173,7 +1183,7 @@ fn main() -> eframe::Result {
 /// it must not hold up the window, so it runs on its own thread and this only applies what that
 /// thread found.
 fn use_system_user_name(app: &mut WordApp, prefs_on: bool, system: Option<String>) {
-    if !prefs_on || app.session.author != DEFAULT_AUTHOR {
+    if !system_user_name_wanted(prefs_on, &app.session.author) {
         return;
     }
     if let Some(name) = system
@@ -1736,6 +1746,22 @@ mod user_name_tests {
         a.apply_prefs(serde_json::from_str(r#"{"author": ""}"#).unwrap());
         use_system_user_name(&mut a, true, Some("Ada Lovelace".into()));
         assert_eq!(a.session.author, "", "the cleared name stays cleared");
+    }
+
+    #[test]
+    fn a_saved_name_is_not_asked_for_at_all() {
+        // The lookup itself is gated on the first-use state, not only the answer: a machine whose
+        // name is already saved (or a run without preferences) makes no account query.
+        assert!(system_user_name_wanted(true, DEFAULT_AUTHOR), "the unfilled default is what asks");
+        // The exact default stays a look-up case in this app: the saved author has no
+        // provenance flag, so a deliberate "WordCraft User" is indistinguishable from the
+        // unfilled default (documented on #6286).
+        for saved in ["Ada Lovelace", ""] {
+            let mut a = app();
+            a.apply_prefs(serde_json::from_str(&format!(r#"{{"author": "{saved}"}}"#)).unwrap());
+            assert!(!system_user_name_wanted(true, &a.session.author), "{saved:?}: saved, no lookup call");
+        }
+        assert!(!system_user_name_wanted(false, DEFAULT_AUTHOR), "a run without preferences never asks");
     }
 
     #[test]
