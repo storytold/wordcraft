@@ -44,6 +44,16 @@ pub struct Fragment {
     /// copied: by the id of the box linked to, the linking box's id and its stamps then.
     #[serde(skip)]
     link_in: BTreeMap<u32, (u32, Vec<u64>)>,
+    /// Revision records from the source document waiting to be resolved into the destination
+    /// when this fragment is placed (`None` when no remapping is needed).
+    #[serde(skip)]
+    pending_revisions: Option<PendingRevisions>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PendingRevisions {
+    source: Option<u64>,
+    revs: Arc<BTreeMap<u32, crate::Revision>>,
 }
 
 impl Fragment {
@@ -58,7 +68,24 @@ impl Fragment {
             source: None,
             link_marks: BTreeMap::new(),
             link_in: BTreeMap::new(),
+            pending_revisions: None,
         }
+    }
+
+    /// Attach the source document's referenced revision records so placement imports or rebases
+    /// only the revisions that survive in the pasted result.
+    pub fn set_pending_revisions(&mut self, source: Option<u64>, revs: Arc<BTreeMap<u32, crate::Revision>>) {
+        self.pending_revisions = Some(PendingRevisions { source, revs });
+    }
+
+    /// The pending revision records attached by preparation, if any.
+    pub fn pending_revisions(&self) -> Option<(Option<u64>, &Arc<BTreeMap<u32, crate::Revision>>)> {
+        self.pending_revisions.as_ref().map(|p| (p.source, &p.revs))
+    }
+
+    /// Take the pending revision records attached by preparation, if any.
+    pub fn take_pending_revisions(&mut self) -> Option<(Option<u64>, Arc<BTreeMap<u32, crate::Revision>>)> {
+        self.pending_revisions.take().map(|p| (p.source, p.revs))
     }
 
     fn radio_forms(&self) -> BTreeSet<u32> {

@@ -40,6 +40,18 @@ fn lone_table(blocks: &[Block]) -> Option<&Table> {
     table
 }
 
+fn take_lone_table(blocks: Vec<Block>) -> Option<Table> {
+    let mut table = None;
+    for b in blocks {
+        match b {
+            Block::Table(t) if table.is_none() => table = Some(t),
+            Block::Para(p) if p.is_empty() && p.objects.is_empty() => {}
+            _ => return None,
+        }
+    }
+    table
+}
+
 /// What a copied table looks like for pasting: its width in grid columns, and whether it is
 /// plain (one cell per column, no merges).
 struct SourceShape {
@@ -293,13 +305,41 @@ fn apply_plan(
     plan: Plan,
     formatting: CellFormatting,
 ) -> Result<(), CmdError> {
+    if s.doc.table(story, tp).is_none() {
+        return Err(CmdError::Failed("the destination table is missing".into()));
+    }
     // The clipboard may outlive its source document. Resolve media keys before moving the cells.
     let blocks = s.doc.adopt_fragment(frag);
-    let src = lone_table(&blocks).ok_or_else(|| CmdError::Failed("the copied table is missing".into()))?;
+    let mut src = take_lone_table(blocks).ok_or_else(|| CmdError::Failed("the copied table is missing".into()))?;
+    if let Some((source, revs)) = frag.pending_revisions() {
+        // Existing-table placement keeps only cell blocks from `src`, dropping table/row/cell
+        // tracked properties; clear them before resolving so unreferenced records are skipped.
+        src.props.fmt_change = None;
+        for sr in &mut src.rows {
+            sr.props.fmt_change = None;
+            for sc in &mut sr.cells {
+                sc.props.fmt_change = None;
+                sc.props.merge_change = None;
+            }
+        }
+        if matches!(plan, Plan::Overwrite) {
+            src.rows.truncate(MAX_ROWS.saturating_sub(row0));
+            let cols = MAX_COLS.saturating_sub(col0);
+            for sr in &mut src.rows {
+                sr.cells.truncate(cols);
+            }
+        }
+        let mut table_blocks = [Block::Table(src)];
+        super::paste::resolve_blocks_revisions(s.document_id(), &mut s.doc, &mut table_blocks, None, source, revs);
+        let [Block::Table(resolved)] = table_blocks else {
+            return Err(CmdError::Failed("the copied table is missing".into()));
+        };
+        src = resolved;
+    }
     let t = s.doc.table_mut(story, tp)?;
     let first = match plan {
-        Plan::InsertRows => insert_source_rows(t, src, row0, formatting),
-        Plan::Overwrite => overwrite_cells(t, src, row0, col0, formatting),
+        Plan::InsertRows => insert_source_rows(t, &src, row0, formatting),
+        Plan::Overwrite => overwrite_cells(t, &src, row0, col0, formatting),
     };
     super::table::touch_cells(s, tp)?;
     let mut path = tp.0.clone();

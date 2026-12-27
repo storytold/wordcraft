@@ -19967,3 +19967,167 @@ fn paste_all_across_documents_remaps_each_item_revisions() {
     // The first item's formatting change by Alice came along with it.
     assert!(s.doc.revisions.iter().any(|r| r.kind == RevisionKind::Format && r.author == "Alice"));
 }
+
+/// #10999: cross-document paste into an existing table drops table/row/cell tracked formatting
+/// and merge properties during placement, so those unreferenced revisions are not imported.
+#[test]
+fn cross_document_existing_table_paste_drops_table_and_cell_fmt_revisions() {
+    use crate::Selection;
+    use wordcraft_doc::props::{CellMergeChange, CellProps, MergeMark, PropChange, RowProps, TableProps};
+    use wordcraft_doc::{Block, Cell, CharProps, Document, Paragraph, Path, Revision, RevisionKind, Table, para_block};
+
+    let mut src_doc = Document::new();
+    src_doc.revisions = vec![
+        Revision::new(RevisionKind::Format, "TableFmt", ""),
+        Revision::new(RevisionKind::Format, "RowFmt", ""),
+        Revision::new(RevisionKind::Format, "CellFmt", ""),
+        Revision::new(RevisionKind::Format, "CellMerge", ""),
+        Revision::new(RevisionKind::Delete, "CellDel", ""),
+        Revision::new(RevisionKind::Insert, "CellIns", ""),
+    ];
+    let mut src_table = Table::new(2, 2, 400.0);
+    src_table.props.fmt_change = PropChange::boxed(0, TableProps::default());
+    src_table.rows[0].props.fmt_change = PropChange::boxed(1, RowProps::default());
+    src_table.rows[0].cells[0].props.fmt_change = PropChange::boxed(2, CellProps::default());
+    src_table.rows[0].cells[0].props.merge_change = Some(CellMergeChange { rev: 3, v_merge: Some(MergeMark::Restart), v_merge_orig: None });
+    let mut p = Paragraph::new();
+    p.insert_text(0, "kept", &CharProps { ins: Some(5), ..Default::default() }).unwrap();
+    p.insert_text(4, "gone", &CharProps { del: Some(4), ..Default::default() }).unwrap();
+    src_table.rows[0].cells[0].blocks = vec![para_block(p)];
+    src_table.rows[0].cells[1].blocks = Cell::with_text("r0c1").blocks;
+    src_table.rows[1].cells[0].blocks = Cell::with_text("r1c0").blocks;
+    src_table.rows[1].cells[1].blocks = Cell::with_text("r1c1").blocks;
+    src_doc.body.insert(0, Arc::new(Block::Table(src_table)));
+
+    let mut s = Session::new(src_doc);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+
+    run(&mut s, "file.new", json!({}));
+    let dest_table = Table::new(3, 2, 400.0);
+    s.doc.body.insert(0, Arc::new(Block::Table(dest_table)));
+
+    // 1. Insert rows (caret in col 0) + 2. Merge Formatting row insertion + 3. Overwrite (col 1).
+    for (col, cmd) in [(0, "edit.paste"), (0, "edit.pasteMerge"), (1, "edit.paste")] {
+        s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 1, col, 0]), 0));
+        run(&mut s, cmd, json!({}));
+
+        let authors: Vec<&str> = s.doc.revisions.iter().map(|r| r.author.as_str()).collect();
+        assert_eq!(authors.len(), 2, "{cmd} col {col}: {authors:?}");
+        assert!(authors.contains(&"CellDel") && authors.contains(&"CellIns"), "{cmd} col {col}: {authors:?}");
+
+        let t = s.doc.body[0].as_table().unwrap();
+        let pasted_cell = &t.rows[1].cells[col as usize];
+        assert!(pasted_cell.props.fmt_change.is_none());
+        assert!(pasted_cell.props.merge_change.is_none());
+        let pasted_p = pasted_cell.blocks[0].as_para().unwrap();
+        let ins_author = s.doc.revisions[pasted_p.runs[0].props.ins.unwrap() as usize].author.as_str();
+        let del_author = s.doc.revisions[pasted_p.runs[1].props.del.unwrap() as usize].author.as_str();
+        assert_eq!((ins_author, del_author), ("CellIns", "CellDel"));
+
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.revisions.is_empty());
+    }
+
+    // 4. Overwrite over an explicit cell selection (`paste_over_selection`).
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 1, 1, 0]), 0));
+    crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0));
+    assert!(s.cell_range().is_some());
+    run(&mut s, "edit.paste", json!({}));
+    let authors: Vec<&str> = s.doc.revisions.iter().map(|r| r.author.as_str()).collect();
+    assert_eq!(authors.len(), 2, "cell selection: {authors:?}");
+    assert!(authors.contains(&"CellDel") && authors.contains(&"CellIns"), "cell selection: {authors:?}");
+}
+
+/// #10999: Paste All after Accept All keeps local revision references valid instead of letting an
+/// earlier foreign import reuse slot 0 with a different author, while ordinary same-document paste
+/// preserves matching slots without duplicating revisions.
+#[test]
+fn paste_all_keeps_local_revisions_valid_when_foreign_paste_reuses_slots() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, Revision, RevisionKind};
+
+    let mut foreign = Document::new();
+    foreign.revisions = vec![Revision::new(RevisionKind::Insert, "Alice", "2026-01-01")];
+    let mut fp = Paragraph::new();
+    fp.insert_text(0, "foreign", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+    foreign.body = vec![wordcraft_doc::para_block(fp)];
+
+    let mut s = Session::new(foreign);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+
+    run(&mut s, "file.new", json!({}));
+    s.author = "Bob".into();
+    s.doc.settings.track_changes = true;
+    run(&mut s, "text.insert", json!({"text": "local"}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clip_history.len(), 2);
+
+    // Ordinary same-document paste preserves matching slot 0 without importing a duplicate.
+    s.doc.settings.track_changes = false;
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    assert_eq!(s.doc.revisions.len(), 1);
+    assert_eq!(s.doc.revisions[0].author, "Bob");
+
+    // Accept All clears the local revision table; Paste All imports foreign Alice into slot 0,
+    // so the local Bob item must remap to slot 1 instead of aliasing Alice at slot 0.
+    run(&mut s, "review.acceptAll", json!({}));
+    assert!(s.doc.revisions.is_empty());
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.pasteAllClipboard", json!({}));
+
+    assert_eq!(s.doc.revisions.len(), 2);
+    let mut run_authors: Vec<(String, String)> = Vec::new();
+    for p in s.doc.body.iter().filter_map(|b| b.as_para()) {
+        let mut off = 0;
+        for r in &p.runs {
+            let text = &p.text[off..off + r.len];
+            off += r.len;
+            if let Some(id) = r.props.ins {
+                run_authors.push((text.to_string(), s.doc.revisions[id as usize].author.clone()));
+            }
+        }
+    }
+    assert!(run_authors.contains(&("foreign".into(), "Alice".into())), "{run_authors:?}");
+    assert!(run_authors.contains(&("local".into(), "Bob".into())), "{run_authors:?}");
+}
+
+/// #10999: direct Rust callers of `paste_content` / `paste_fragment` do not write revision
+/// records until placement, and a retained fragment still imports cleanly after `restore`.
+#[test]
+fn paste_content_and_fragment_do_not_write_revisions_until_inserted() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, Revision, RevisionKind};
+
+    let mut src = Document::new();
+    src.revisions = vec![Revision::new(RevisionKind::Insert, "Alice", "2026-01-01")];
+    let mut p = Paragraph::new();
+    p.insert_text(0, "tracked", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+    src.body = vec![wordcraft_doc::para_block(p)];
+
+    let mut s = Session::new(src);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+
+    run(&mut s, "file.new", json!({}));
+    let snap = s.edit_snapshot();
+
+    let discarded = crate::cmd::paste::paste_content(&mut s, &json!({})).unwrap();
+    assert!(matches!(discarded, crate::cmd::paste::Pasted::Fragment(_)));
+    assert!(s.doc.revisions.is_empty(), "paste_content must not write revisions before placement");
+
+    let retained = crate::cmd::paste::paste_fragment(&mut s, &json!({})).unwrap();
+    assert!(s.doc.revisions.is_empty(), "paste_fragment must not write revisions before placement");
+
+    // Mutate and restore before placing the retained fragment.
+    s.doc.revisions.push(Revision::new(RevisionKind::Delete, "Other", ""));
+    s.restore(snap);
+    assert!(s.doc.revisions.is_empty());
+
+    crate::cmd::paste::insert(&mut s, retained).unwrap();
+    assert_eq!(s.doc.revisions.len(), 1);
+    assert_eq!(s.doc.revisions[0].author, "Alice");
+    let inserted = s.doc.body[0].as_para().unwrap();
+    assert_eq!(inserted.runs[0].props.ins, Some(0));
+}

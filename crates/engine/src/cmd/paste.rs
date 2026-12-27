@@ -195,7 +195,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         "formatted" => {
             let mut f = s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?;
             let revs = Arc::clone(&s.clipboard_revisions);
-            prepare_clipboard_fragment(s, &mut f, &revs, false)?;
+            prepare_clipboard_fragment(s, &mut f, &revs)?;
             f
         }
         "html" => {
@@ -358,7 +358,7 @@ impl Pasted {
 /// that knows another program owns the clipboard passes `privateClipboard: false`, which keeps
 /// the fragment out even when the text matches.
 pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
-    let (pasted, _) = clipboard_content(s, v, false)?;
+    let (pasted, _) = clipboard_content(s, v)?;
     // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
     // clipboard pastes nothing, so it stays.
     s.forget_carried();
@@ -391,25 +391,59 @@ pub(crate) fn collect_fragment_revisions(frag: &Fragment, src: &[wordcraft_doc::
     Arc::new(used)
 }
 
-fn remap_fragment_revisions(doc: &mut Document, frag: &mut Fragment, src_revs: &BTreeMap<u32, wordcraft_doc::Revision>) {
+/// Resolve revision references on `blocks` (and any `parts`) against `doc.revisions` right
+/// before placement.
+///
+/// Same-document references whose destination slot still holds the matching record are kept as-is
+/// to avoid importing duplicates on ordinary pastes; stale or overwritten same-document slots and
+/// all cross-document references import their record into `doc.revisions` (assigning fresh `moveN`
+/// names) and rewrite the block indices. References missing from `src_revs` are dropped.
+pub(crate) fn resolve_blocks_revisions(
+    doc_id: u64,
+    doc: &mut Document,
+    blocks: &mut [Block],
+    parts: Option<&mut BTreeMap<u32, wordcraft_doc::Part>>,
+    source: Option<u64>,
+    src_revs: &BTreeMap<u32, wordcraft_doc::Revision>,
+) {
+    let same_doc = source == Some(doc_id);
     // The source revisions the fragment references, in the order the walk meets them.
     let mut order: Vec<u32> = Vec::new();
     let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut has_unknown = false;
     let mut note = |k: u32| -> bool {
         let known = src_revs.contains_key(&k);
-        if known && seen.insert(k) {
-            order.push(k);
+        if known {
+            if seen.insert(k) {
+                order.push(k);
+            }
+        } else {
+            has_unknown = true;
         }
         known
     };
-    for b in fragment_blocks(frag) {
+    for b in blocks.iter() {
         super::review::collect_block(b, &mut note);
     }
-    let mut remap: Vec<Option<u32>> = vec![None; src_revs.keys().next_back().map_or(0, |&k| k as usize + 1)];
+    if let Some(parts) = parts.as_deref() {
+        for part in parts.values() {
+            for b in &part.blocks {
+                super::review::collect_block(b, &mut note);
+            }
+        }
+    }
+    if order.is_empty() && !has_unknown {
+        return;
+    }
+    let mut remap: Vec<Option<u32>> = vec![None; order.iter().copied().max().map_or(0, |k| k as usize + 1)];
     let mut move_names: BTreeMap<String, String> = BTreeMap::new();
     let mut used_moves: Option<BTreeSet<String>> = None;
-    let mut import = |r: u32| -> Option<u32> {
+    let mut needs_rewrite = has_unknown;
+    let mut resolve_one = |r: u32| -> Option<u32> {
         let src_rev = src_revs.get(&r)?;
+        if same_doc && doc.revisions.get(r as usize) == Some(src_rev) {
+            return Some(r);
+        }
         let next = u32::try_from(doc.revisions.len()).ok()?;
         let mut imported = src_rev.clone();
         if let Some(src_name) = &src_rev.move_name {
@@ -429,42 +463,40 @@ fn remap_fragment_revisions(doc: &mut Document, frag: &mut Fragment, src_revs: &
         Some(next)
     };
     for r in order {
-        remap[r as usize] = import(r);
+        let mapped = resolve_one(r);
+        if mapped != Some(r) {
+            needs_rewrite = true;
+        }
+        remap[r as usize] = mapped;
+    }
+    if !needs_rewrite {
+        return;
     }
     // A reference the source table does not hold, or that could not be imported, is dropped.
-    for b in &mut frag.blocks {
+    for b in blocks {
         super::review::remap_block(b, &remap);
     }
-    for part in frag.parts.values_mut() {
-        for b in &mut part.blocks {
-            super::review::remap_block(Arc::make_mut(b), &remap);
+    if let Some(parts) = parts {
+        for part in parts.values_mut() {
+            for b in &mut part.blocks {
+                super::review::remap_block(Arc::make_mut(b), &remap);
+            }
         }
     }
 }
 
-/// Make a copied fragment ready for this document: its radio forms, and, when it comes from another
-/// open document, its revision references (`source_revisions` holds the records they point at).
-/// `merging`: the paste is a Merge Formatting one (see [`merge_formatting_from`]).
-///
-/// References the paste overwrites anyway (a tracked paste's own insertion, a Merge Formatting
-/// paste's formatting changes) are dropped before the records are imported, so the destination's
-/// revision table gets no entries nothing points at.
+/// Make a copied fragment ready for this document: its radio forms, and its source revision
+/// records (`source_revisions`) attached for resolution at placement time. Keeping revision
+/// resolution at placement ensures unused preparation (or failed/aborted insertion) never writes
+/// to `s.doc.revisions`, and placement paths that drop properties (tracked paste, Merge Formatting,
+/// existing-table placement) do not import unreferenced records.
 pub(crate) fn prepare_clipboard_fragment(
-    s: &mut Session,
+    s: &Session,
     f: &mut Fragment,
-    source_revisions: &BTreeMap<u32, wordcraft_doc::Revision>,
-    merging: bool,
+    source_revisions: &Arc<BTreeMap<u32, wordcraft_doc::Revision>>,
 ) -> Result<(), CmdError> {
     s.remap_pasted_radio_forms(f)?;
-    if f.source.is_some_and(|src| src != s.document_id()) {
-        if s.doc.settings.track_changes {
-            overwrite_tracked_refs(f, None);
-        }
-        if merging {
-            drop_merged_refs(f);
-        }
-        remap_fragment_revisions(&mut s.doc, f, source_revisions);
-    }
+    f.set_pending_revisions(f.source, Arc::clone(source_revisions));
     Ok(())
 }
 
@@ -484,26 +516,12 @@ fn overwrite_tracked_refs(frag: &mut Fragment, ins: Option<u32>) {
     }
 }
 
-/// The tracked formatting and numbering changes Merge Formatting leaves out of the pasted text (it
-/// takes the paragraph's properties and the runs' formatting from where it lands).
-fn drop_merged_refs(frag: &mut Fragment) {
-    for b in &mut frag.blocks {
-        each_para(b, 0, &mut |p| {
-            for run in &mut p.runs {
-                run.props.fmt_change = None;
-            }
-            p.props.fmt_change = None;
-            p.props.num_change = None;
-        });
-    }
-}
-
-fn clipboard_content(s: &mut Session, v: &Value, merging: bool) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
+fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
     if matches_session_clipboard(s, v)
         && let Some(mut f) = s.clipboard.clone()
     {
         let revs = Arc::clone(&s.clipboard_revisions);
-        prepare_clipboard_fragment(s, &mut f, &revs, merging)?;
+        prepare_clipboard_fragment(s, &mut f, &revs)?;
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
         return Ok((Pasted::Fragment(f), styles));
     }
@@ -524,7 +542,7 @@ pub fn paste_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> 
 }
 
 pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
-    let (pasted, source_styles) = clipboard_content(s, v, true)?;
+    let (pasted, source_styles) = clipboard_content(s, v)?;
     s.forget_carried();
     let mut fragment = pasted.into_fragment();
     merge_formatting_from(s, &mut fragment, &source_styles);
@@ -553,7 +571,9 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
     base.del = None;
     base.fmt_change = None;
     let (start, _) = s.sel.ordered();
-    let para = s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default();
+    let mut para = s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default();
+    para.fmt_change = None;
+    para.num_change = None;
     let (filename, filepath) = s.resolved_filenames();
     let fields = FieldCtx {
         title: s.doc.core.title.as_str().into(),
@@ -912,13 +932,19 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> R
     let track = s.doc.settings.track_changes;
     let mut rid = None;
     if track {
+        // Text deleted in the source stays deleted: inserted, then deleted.
+        overwrite_tracked_refs(&mut frag, None);
+    }
+    if let Some((source, revs)) = frag.take_pending_revisions() {
+        resolve_blocks_revisions(s.document_id(), &mut s.doc, &mut frag.blocks, Some(&mut frag.parts), source, &revs);
+    }
+    if track {
         // What the last command cut, pasted again: the two ends of a move.
         let r = match super::moves::take_paste(s, &frag) {
             Some(r) => r,
             None => super::new_revision(s, wordcraft_doc::RevisionKind::Insert),
         };
         rid = Some(r);
-        // Text deleted in the source stays deleted: inserted, then deleted.
         overwrite_tracked_refs(&mut frag, Some(r));
     }
     if space {
