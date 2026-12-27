@@ -9,7 +9,7 @@ same for a headless screenshot or a launch while the preference is `auto`. The c
 the other interface settings. Document text, command ids, CLI/MCP/control responses and file paths
 do not change.
 
-craft-i18n's `locales/sv/wordcraft.tsv` (storytold/craft-i18n; it was `crates/ui-egui/src/i18n/sv.tsv`) has 2,695 entries at `craft-i18n.rev` `2ec83380`. It started with every key of the Spanish reference catalog and
+craft-i18n's `locales/sv/wordcraft.tsv` (storytold/craft-i18n; it was `crates/ui-egui/src/i18n/sv.tsv`) has 2,695 entries at `craft-i18n.rev` `78b1108e`. It started with every key of the Spanish reference catalog and
 of the Bulgarian one (built-in style names, equation gallery labels, paper sizes, watermarks and
 citation styles included), plus 44 newer strings no other catalog had then: 23 that the interface
 audit finds and 21 that the code sends through translation outside the audit's reach (native print
