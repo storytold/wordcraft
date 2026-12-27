@@ -756,8 +756,23 @@ impl DocLayout {
         self.caret_on(pos, 0)
     }
 
+    /// Repeated table headings share a body path and line numbers. Look on the page
+    /// that was clicked or paged to first. Keep the other pieces for split paragraphs
+    /// and stale hints, and leave the document order used by range selections alone.
+    fn caret_pieces(&self, pos: &Pos, page_hint: usize) -> Vec<(usize, &Placed)> {
+        let mut pieces = self.pieces(pos.story, &pos.path, page_hint);
+        if pos.story == StoryRef::Body
+            && pos.path.depth() > 0
+            && pieces.len() > 1
+            && let Some(i) = pieces.iter().position(|(page, _)| *page == page_hint)
+        {
+            pieces.rotate_left(i);
+        }
+        pieces
+    }
+
     pub fn caret_on(&self, pos: &Pos, page_hint: usize) -> Option<Caret> {
-        for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (pi, it) in self.caret_pieces(pos, page_hint) {
             let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { continue };
             let li = para.line_of(pos.off);
             if li < *l0 || li >= *l1 {
@@ -785,7 +800,7 @@ impl DocLayout {
     /// composition is drawn with them, as Word draws it in the text's own font and size. `None` in
     /// turned text, whose lines aren't horizontal.
     pub fn typing_style(&self, pos: &Pos, page_hint: usize) -> Option<(StyleRun, f32)> {
-        for (_, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (_, it) in self.caret_pieces(pos, page_hint) {
             let Placed::Lines { para, l0, l1, y, turn, .. } = it else { continue };
             let li = para.line_of(pos.off);
             if li < *l0 || li >= *l1 {
@@ -1132,7 +1147,7 @@ impl DocLayout {
     /// The box around the equation at `pos` (its U+FFFC): its own width, and the height of its
     /// line (Word frames the equation the caret is in this way), in page coordinates.
     pub fn equation_box(&self, pos: &Pos, page_hint: usize) -> Option<EquationBox> {
-        for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (pi, it) in self.caret_pieces(pos, page_hint) {
             // Equations in turned text aren't edited in place.
             let Placed::Lines { para, l0, l1, x, y, turn: TextDirection::Horizontal, .. } = it else { continue };
             let li = para.line_of(pos.off);

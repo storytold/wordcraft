@@ -81,7 +81,11 @@ fn place_para_joined(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, (block,
     q.props.space_before_lines = Some(0.0);
     q.props.space_before_auto = Some(false);
     let outer = ctx.joined.replace(Joining::new(q.rev, 0.0));
-    let (gap, areas) = j.fit(ctx, &q, pb.col_w(), None);
+    let Some((gap, areas)) = j.fit(ctx, &q, pb.col_w(), None) else {
+        ctx.joined = outer;
+        place_para_alone(ctx, pb, p, block, body_top);
+        return;
+    };
     if gap > 0.0 {
         q.props.space_before = Some(gap);
         ctx.joined = Some(Joining::new(q.rev, gap));

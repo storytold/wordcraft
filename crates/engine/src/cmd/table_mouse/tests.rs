@@ -354,6 +354,39 @@ fn typing_after_the_insert_button_inside_a_vertical_merge_shows() {
     }
 }
 
+/// Typing or pasting over whole rows whose first cell a merge covers empties the cells one by one:
+/// a locked content control in any of them refuses it, with everything left as it was.
+#[test]
+fn replacing_rows_that_begin_in_a_merge_keeps_a_locked_control() {
+    let mut s = table_session(3, 3);
+    let tp = table_path(&s);
+    fill(&mut s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().merge(0, 2, 0, 0);
+    let locked = cell_pos(&s, 1, 1);
+    s.run("caret.set", &json!({"pos": crate::cmd::pos_json(&locked)})).unwrap();
+    s.run("developer.checkBox", &json!({"tag": "keep"})).unwrap();
+    let edits = [("text.insert", json!({"text": "x"})), ("edit.paste", json!({"text": "x"})), ("edit.pasteText", json!({"text": "x"}))];
+    for (track, lock) in [(false, true), (true, true), (false, false), (true, false)] {
+        s.run("developer.properties", &json!({"control": "keep", "lockDelete": lock})).unwrap();
+        s.doc.settings.track_changes = track;
+        for (id, params) in &edits {
+            crate::cmd::table::select_range(&mut s, StoryRef::Body, &tp, (1, 2), (0, usize::MAX)).unwrap();
+            let before = s.doc.clone();
+            let r = s.run(id, params);
+            if lock {
+                assert!(r.is_err(), "{id}, tracked: {track}");
+                assert!(s.status.contains("can't be deleted"), "{}", s.status);
+                assert_eq!(s.doc, before, "{id}, tracked: {track}");
+            } else {
+                r.unwrap();
+                assert!(para(&s, 1, 1).plain_text().contains('x'), "{id}, tracked: {track}: in the first cell that shows");
+                s.run("edit.undo", &json!({})).unwrap();
+                assert_eq!(s.doc, before, "{id}, tracked: {track}");
+            }
+        }
+    }
+}
+
 /// The insert buttons add a row or column at their border, one undo step, and select it (as
 /// Word does); typing then goes into its first cell.
 #[test]

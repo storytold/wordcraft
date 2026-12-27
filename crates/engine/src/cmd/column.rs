@@ -178,19 +178,12 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     {
         return r;
     }
-    // Text put in the place of whole rows goes into their first cell that shows.
-    if mutates
-        && (id == "text.insert" || (id.starts_with("edit.paste") && id != "edit.pasteFormat"))
-        && s.cell_range().is_some_and(|c| c.stream)
-        && let Some(segs) = s.column.as_ref().map(|c| c.segments.clone())
-    {
-        let at = block_start(s, &segs);
-        if segs.first().is_some_and(|(first, _)| first.path != at.path) {
-            delete(s, &segs)?;
-            s.sel = Selection::caret(s.doc.clamp(&at));
-        }
+    // Text put in the place of whole rows goes into their first cell that shows. (Paste looks at
+    // the selected cells first: a copied table goes over them.)
+    if mutates && (id == "text.insert" || (id.starts_with("edit.paste") && !matches!(id, "edit.paste" | "edit.pasteFormat"))) {
+        clear_rows_from_covered_cell(s)?;
     }
-    let Some(segs) = s.column_segments().map(<[(Pos, Pos)]>::to_vec) else { return run(s, v) };
+    let Some(mut segs) = s.column_segments().map(<[(Pos, Pos)]>::to_vec) else { return run(s, v) };
     let cells = s.cell_range().is_some();
     match id {
         // Whole cells: table commands take the rectangle between the corners, and Tab moves on
@@ -203,6 +196,12 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         "edit.paste" if cells => run(s, v),
         "edit.copy" => copy(s, &segs),
         "edit.cut" => {
+            // What the deletion takes goes to the clipboard too.
+            for (a, b) in &mut segs {
+                s.sel = Selection { anchor: a.clone(), focus: b.clone() };
+                super::controls::take_whole_check_box(s);
+                (*a, *b) = s.sel.ordered();
+            }
             let r = copy(s, &segs)?;
             delete(s, &segs)?;
             Ok(r)
@@ -246,6 +245,18 @@ pub(super) fn delete_cell_segments(s: &mut Session) -> Result<(), CmdError> {
         && let Some(segments) = s.column_segments().map(<[(Pos, Pos)]>::to_vec)
     {
         delete(s, &segments)?;
+    }
+    clear_rows_from_covered_cell(s)
+}
+
+/// Whole rows are replaced from their first cell on. When a vertical merge covers that one, nothing
+/// put there would show: empty the cells and put the caret in the first that does.
+fn clear_rows_from_covered_cell(s: &mut Session) -> Result<(), CmdError> {
+    if s.cell_range().is_some_and(|c| c.stream)
+        && let Some(segs) = s.column.as_ref().map(|c| c.segments.clone())
+        && segs.first().is_some_and(|(first, _)| first.path != block_start(s, &segs).path)
+    {
+        delete(s, &segs)?;
     }
     Ok(())
 }
@@ -304,19 +315,18 @@ fn block_start(s: &Session, segs: &[(Pos, Pos)]) -> Pos {
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at
 /// the block's top-left corner.
 fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
+    // Found before the selection moves from piece to piece: it is what tells whole cells.
+    let at = block_start(s, segs);
     for (a, b) in segs.iter().rev() {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
         if a == b || a.path != b.path || a.story != b.story {
             continue;
         }
-        if s.doc.settings.track_changes {
-            super::track_delete(s, &a, &b)?;
-        } else {
-            s.doc.delete_range(&a, &b)?;
-        }
+        // Like any selection, so that a content control in it can refuse.
+        s.sel = Selection { anchor: a, focus: b };
+        super::delete_selection_effect(s)?;
     }
-    let at = block_start(s, segs);
-    s.sel = Selection::caret(at);
+    s.sel = Selection::caret(s.doc.clamp(&at));
     s.column = None;
     s.column_mode = false;
     s.goal_x = None;
