@@ -162,6 +162,33 @@ fn default_read_zoom() -> f32 {
 }
 
 impl ViewState {
+    pub(crate) fn opening_view(&self) -> wordcraft_doc::OpeningView {
+        use wordcraft_doc::OpeningView;
+        if self.read_mode {
+            return OpeningView::Read;
+        }
+        match self.mode {
+            ViewMode::Print => OpeningView::Print,
+            ViewMode::Draft => OpeningView::Draft,
+            ViewMode::Web => OpeningView::Web,
+            ViewMode::Outline => OpeningView::Outline,
+            ViewMode::Read => OpeningView::Read,
+        }
+    }
+
+    pub(crate) fn restore_opening_view(&mut self, doc: &wordcraft_doc::Document) {
+        use wordcraft_doc::OpeningView;
+        let Some(view) = doc.settings.opening_view else { return };
+        // As in view.readMode, the reader overlays Print Layout.
+        self.read_mode = view == OpeningView::Read;
+        self.mode = match view {
+            OpeningView::Print | OpeningView::Read => ViewMode::Print,
+            OpeningView::Draft => ViewMode::Draft,
+            OpeningView::Web => ViewMode::Web,
+            OpeningView::Outline => ViewMode::Outline,
+        };
+    }
+
     /// Take the app-wide settings a view keeps a copy of from the saved preferences: Read Mode's
     /// page colour and Check spelling as you type (#5740). A view made active goes through this
     /// (a document switched to, opened or made, a window's view put back), so a change made while

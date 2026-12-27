@@ -61,6 +61,8 @@ pub fn is_word_package(ext: &str) -> bool {
 /// How a copy in another format is written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportOptions {
+    /// A native JSON save from a window or session records its view. Conversions keep the source's.
+    pub opening_view: Option<wordcraft_doc::OpeningView>,
     /// Print Markup: PDFs show tracked changes marked up and, with `comments`, each page scaled
     /// down beside a markup area with the comments in balloons (page images get the area too);
     /// HTML, Markdown and text copies end with the comments.
@@ -568,7 +570,18 @@ pub fn save_bytes_opts(name: &str, doc: &Document, opts: &ExportOptions) -> Resu
             let bytes = wordcraft_formats::txt::export(doc);
             Ok(if opts.markup && opts.comments { wordcraft_formats::comments::append("txt", doc, bytes) } else { bytes })
         }
-        "json" => serde_json::to_vec_pretty(doc).map_err(|e| e.to_string()),
+        "json" => {
+            // Stamp only the output. A copy or a failed save must leave the session untouched.
+            let mut output;
+            let doc = if opts.opening_view.is_some() && opts.opening_view != doc.settings.opening_view {
+                output = doc.clone();
+                output.settings.opening_view = opts.opening_view;
+                &output
+            } else {
+                doc
+            };
+            serde_json::to_vec_pretty(doc).map_err(|e| e.to_string())
+        }
         other => match crate::io_ext::save(other, doc, opts) {
             Some(r) => r,
             None => Err(format!("{name}: can't save as `.{other}`")),
