@@ -93,6 +93,15 @@ fn cli_text_includes_marked_stories_only_when_requested() {
     assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
     assert!(marked.status.success(), "{}", String::from_utf8_lossy(&marked.stderr));
     assert_eq!(plain.stdout, b"1.\tBody item\n");
+    let output = dir.0.join("report.TXT");
+    let convert = |flags: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("convert").arg(&path).arg(&output).args(flags).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        std::fs::read_to_string(&output).unwrap()
+    };
+    assert_eq!(convert(&[]).trim_end(), String::from_utf8_lossy(&plain.stdout).trim_end());
+    let saved = convert(&["--include-stories"]);
+    assert_eq!(saved, String::from_utf8_lossy(&marked.stdout).strip_suffix('\n').unwrap().replace('\n', "\r\n"));
     let marked = String::from_utf8(marked.stdout).unwrap();
     let lines: Vec<_> = marked.lines().collect();
     assert_eq!(lines.len(), 14, "{marked}");
@@ -108,6 +117,42 @@ fn cli_text_includes_marked_stories_only_when_requested() {
     ] {
         assert!(lines[pair].starts_with(&format!("[{kind} ")) && lines[pair].ends_with(']'), "{marked}");
         assert_eq!(lines[pair + 1], contents);
+    }
+}
+
+#[test]
+fn convert_keeps_page_breaks_and_refuses_to_label_the_input_in_place() {
+    let dir = Scratch::new();
+    let input = dir.0.join("original.txt");
+    let output = dir.0.join("labelled.txt");
+    let body = "first\u{c}second";
+    std::fs::write(&input, body).unwrap();
+    let convert =
+        |to: &PathBuf| Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).args(["convert", "--include-stories"]).arg(&input).arg(to).output().unwrap();
+    let result = convert(&output);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(std::fs::read_to_string(output).unwrap().contains(body));
+    assert!(!convert(&input).status.success());
+    assert_eq!(std::fs::read_to_string(input).unwrap(), body);
+}
+
+#[test]
+fn convert_rejects_incompatible_story_options_before_opening_the_input() {
+    let dir = Scratch::new();
+    let missing = dir.0.join("missing.docx");
+    for (name, flags, reason) in [("report.md", vec![], ".txt"), ("report.txt", vec!["--markup"], "--markup")] {
+        let output = dir.0.join(name);
+        let result = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"))
+            .args(["convert", "--include-stories"])
+            .arg(&missing)
+            .arg(&output)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{}", String::from_utf8_lossy(&result.stderr));
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("--include-stories") && error.contains(reason), "{error}");
+        assert!(!output.exists());
     }
 }
 
