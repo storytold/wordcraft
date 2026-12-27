@@ -1053,8 +1053,13 @@ impl BatchScratch {
     }
 
     #[cfg(unix)]
-    fn new_compact() -> Self {
-        Self(overlong_fixture::create_scratch_dir(&std::env::temp_dir()))
+    fn new_compact(
+        root_candidates: &[&'static str],
+        child_candidates: &[&'static str],
+    ) -> (Self, overlong_fixture::DeepDirCleanup, &'static str, Option<&'static str>) {
+        let (dir, cleanup, root_name, child_name) =
+            overlong_fixture::create_compact_scratch(&std::env::temp_dir(), root_candidates, true, child_candidates);
+        (Self(dir), cleanup, root_name, child_name)
     }
 }
 
@@ -2566,6 +2571,7 @@ mod overlong_fixture {
     use std::io::Write;
     use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
 
     use rustix::fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, statat, symlinkat, unlinkat};
     use rustix::io::Errno;
@@ -2574,6 +2580,11 @@ mod overlong_fixture {
     // and reports `ENAMETOOLONG` on a depth-64 child directory or symlink before hitting depth 65.
     const MAX_DIR_DEPTH: usize = 64;
     const INITIAL_SEG_LEN: usize = 180;
+    const MAX_SCRATCH_COLLISION_ATTEMPTS: u64 = 4_096;
+    // Resource budget for upward component probing so a hypothetical host with neither a component
+    // limit nor a pathname limit cannot drive unbounded allocation. This is an explicit resource
+    // safeguard, never reported as a measured host limit.
+    const UPWARD_PROBE_BYTE_BUDGET: usize = 16 << 20;
 
     fn encode_base36(mut value: u64) -> String {
         const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -2607,50 +2618,234 @@ mod overlong_fixture {
         encode_fixed_base36(slot, len)
     }
 
-    fn assert_cap_not_exhausted(base: &Path, len: usize, attempts: u64) {
-        if let Some(space) = 36u64.checked_pow(u32::try_from(len).unwrap_or(u32::MAX)) {
-            assert!(attempts < space, "exhausted all {space} {len}-byte scratch directory names in {}", base.display());
+    fn collision_limit_for_len(len: usize) -> u64 {
+        match 36u64.checked_pow(u32::try_from(len).unwrap_or(u32::MAX)) {
+            Some(space) => space.min(MAX_SCRATCH_COLLISION_ATTEMPTS),
+            None => MAX_SCRATCH_COLLISION_ATTEMPTS,
         }
     }
 
-    /// Create a compact unique scratch directory inside `base`, retrying on `EEXIST` and shrinking
-    /// the component name on `ENAMETOOLONG` until it fits the host's per-component and pathname
-    /// limits.
-    pub(super) fn create_scratch_dir(base: &Path) -> PathBuf {
+    fn assert_collision_budget(base: &Path, cap: Option<usize>, attempts: u64) {
+        match cap {
+            None => assert!(
+                attempts < MAX_SCRATCH_COLLISION_ATTEMPTS,
+                "exceeded {MAX_SCRATCH_COLLISION_ATTEMPTS} EEXIST collision retries creating scratch directory in {}",
+                base.display()
+            ),
+            Some(len) => {
+                let limit = collision_limit_for_len(len);
+                if Some(limit) == 36u64.checked_pow(u32::try_from(len).unwrap_or(u32::MAX)) {
+                    assert!(attempts < limit, "exhausted all {limit} {len}-byte scratch directory names in {}", base.display());
+                } else {
+                    assert!(
+                        attempts < limit,
+                        "exceeded {limit} EEXIST collision retries creating {len}-byte scratch directory in {}",
+                        base.display()
+                    );
+                }
+            }
+        }
+    }
+
+    struct TempDirGuard(Option<PathBuf>);
+
+    impl TempDirGuard {
+        fn new(dir: PathBuf) -> Self {
+            Self(Some(dir))
+        }
+
+        fn path(&self) -> &Path {
+            self.0.as_deref().expect("TempDirGuard already disarmed")
+        }
+
+        fn disarm(&mut self) -> PathBuf {
+            self.0.take().expect("TempDirGuard already disarmed")
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = &self.0 {
+                let _ = unlinkat(CWD, dir, AtFlags::REMOVEDIR);
+            }
+        }
+    }
+
+    enum RootFit {
+        Fit { root_name: &'static str, child_name: Option<&'static str> },
+        PathTooLong,
+        ComponentTooLong,
+    }
+
+    fn probe_child_fit(cleanup: &mut DeepDirCleanup, root_fd: BorrowedFd<'_>, root_path: &Path, child_name: &str) -> Result<bool, Errno> {
+        match cleanup.mkdir_at(&[], root_fd, child_name) {
+            Ok(()) => {
+                let fits = dir_path_within_host_limit(CWD, &root_path.join(child_name));
+                cleanup.rmdir_last_at(root_fd, child_name).unwrap();
+                Ok(fits)
+            }
+            Err(Errno::NAMETOOLONG) => Err(Errno::NAMETOOLONG),
+            Err(other) => panic!("unexpected mkdirat error probing {child_name:?}: {}", std::io::Error::from(other)),
+        }
+    }
+
+    fn try_fit_absolute_root_with_child(
+        cleanup: &mut DeepDirCleanup,
+        scratch_dir: &Path,
+        root_candidates: &[&'static str],
+        child_candidates: &[&'static str],
+        allow_fallback_on_path_limit: bool,
+    ) -> RootFit {
+        let mut saw_path_too_long = false;
+        for &child_name in child_candidates {
+            for &root_name in root_candidates {
+                match cleanup.try_create_root(root_name) {
+                    Ok(()) => {}
+                    Err(Errno::NAMETOOLONG) => continue,
+                    Err(other) => panic!("create root {root_name} in {}: {}", scratch_dir.display(), std::io::Error::from(other)),
+                }
+                let root_path = scratch_dir.join(root_name);
+                if !dir_path_within_host_limit(CWD, &root_path) {
+                    cleanup.remove_root().unwrap();
+                    saw_path_too_long = true;
+                    if !allow_fallback_on_path_limit {
+                        return RootFit::PathTooLong;
+                    }
+                    continue;
+                }
+                let root_fd = cleanup.open_root_fd().unwrap();
+                match probe_child_fit(cleanup, root_fd.as_fd(), &root_path, child_name) {
+                    Ok(true) => return RootFit::Fit { root_name, child_name: Some(child_name) },
+                    Ok(false) => {
+                        drop(root_fd);
+                        cleanup.remove_root().unwrap();
+                        saw_path_too_long = true;
+                        if !allow_fallback_on_path_limit {
+                            return RootFit::PathTooLong;
+                        }
+                    }
+                    Err(Errno::NAMETOOLONG) => {
+                        drop(root_fd);
+                        cleanup.remove_root().unwrap();
+                        break;
+                    }
+                    Err(other) => panic!("unexpected error probing {child_name:?}: {}", std::io::Error::from(other)),
+                }
+            }
+        }
+        if saw_path_too_long { RootFit::PathTooLong } else { RootFit::ComponentTooLong }
+    }
+
+    fn try_fit_root_in_scratch(
+        cleanup: &mut DeepDirCleanup,
+        scratch_dir: &Path,
+        root_candidates: &[&'static str],
+        probe_absolute_root: bool,
+        absolute_child_candidates: &[&'static str],
+        allow_fallback_on_path_limit: bool,
+    ) -> RootFit {
+        if !probe_absolute_root {
+            return match cleanup.create_root_from(root_candidates) {
+                Ok(root_name) => RootFit::Fit { root_name, child_name: None },
+                Err(e) if e.raw_os_error() == Some(Errno::NAMETOOLONG.raw_os_error()) => RootFit::ComponentTooLong,
+                Err(other) => panic!("create root in {}: {other}", scratch_dir.display()),
+            };
+        }
+        if !absolute_child_candidates.is_empty() {
+            return try_fit_absolute_root_with_child(cleanup, scratch_dir, root_candidates, absolute_child_candidates, allow_fallback_on_path_limit);
+        }
+        let mut saw_path_too_long = false;
+        for &root_name in root_candidates {
+            match cleanup.try_create_root(root_name) {
+                Ok(()) => {}
+                Err(Errno::NAMETOOLONG) => continue,
+                Err(other) => panic!("create root {root_name} in {}: {}", scratch_dir.display(), std::io::Error::from(other)),
+            }
+            if dir_path_within_host_limit(CWD, &scratch_dir.join(root_name)) {
+                return RootFit::Fit { root_name, child_name: None };
+            }
+            cleanup.remove_root().unwrap();
+            saw_path_too_long = true;
+            if !allow_fallback_on_path_limit {
+                return RootFit::PathTooLong;
+            }
+        }
+        if saw_path_too_long { RootFit::PathTooLong } else { RootFit::ComponentTooLong }
+    }
+
+    /// Create a compact unique scratch directory inside `base` and its root directory relative to
+    /// the scratch descriptor. Retries on `EEXIST` with a strict retry budget on every branch,
+    /// shrinks the scratch name on `ENAMETOOLONG`, and when `probe_absolute_root` is true ensures
+    /// the complete root (and optional immediate child) path fits from `CWD`.
+    pub(super) fn create_compact_scratch(
+        base: &Path,
+        root_candidates: &[&'static str],
+        probe_absolute_root: bool,
+        absolute_child_candidates: &[&'static str],
+    ) -> (PathBuf, DeepDirCleanup, &'static str, Option<&'static str>) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        assert!(!root_candidates.is_empty(), "at least one root candidate is required");
         let pid = std::process::id();
         let pid36 = encode_base36(u64::from(pid));
         // Spread initial shortened names across concurrent processes while preserving a full-period
         // step (+1 per retry) so collision retries visit every candidate before exhausting the space.
         let seed = u64::from(pid).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut cap: Option<(usize, u64)> = None;
-        let mut attempts_at_cap: u64 = 0;
+        let mut attempts: u64 = 0;
         loop {
             let name = match cap {
                 None => {
                     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u64;
                     format!("w{pid36}-{}", encode_base36(n))
                 }
-                Some((len, start_n)) => fixed_base36_name(seed, start_n, attempts_at_cap, len),
+                Some((len, start_n)) => fixed_base36_name(seed, start_n, attempts, len),
             };
+            let tried_len = name.len();
             let dir = base.join(&name);
             match mkdirat(CWD, &dir, Mode::RWXU) {
-                Ok(()) => return dir,
-                Err(Errno::EXIST) => {
-                    if let Some((len, _)) = cap {
-                        attempts_at_cap += 1;
-                        assert_cap_not_exhausted(base, len, attempts_at_cap);
+                Ok(()) => {
+                    let mut guard = TempDirGuard::new(dir);
+                    let mut cleanup = DeepDirCleanup::new(guard.path().to_path_buf());
+                    let allow_fallback = tried_len == 1;
+                    match try_fit_root_in_scratch(
+                        &mut cleanup,
+                        guard.path(),
+                        root_candidates,
+                        probe_absolute_root,
+                        absolute_child_candidates,
+                        allow_fallback,
+                    ) {
+                        RootFit::Fit { root_name, child_name } => return (guard.disarm(), cleanup, root_name, child_name),
+                        RootFit::PathTooLong => {
+                            assert!(
+                                tried_len > 1,
+                                "temporary directory {} leaves no pathname room for scratch + root ({root_candidates:?}) and child ({absolute_child_candidates:?}) within host pathname limit",
+                                base.display()
+                            );
+                            let start_n = match cap {
+                                Some((_, start_n)) => start_n,
+                                None => NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u64,
+                            };
+                            cap = Some((tried_len - 1, start_n));
+                            attempts = 0;
+                        }
+                        RootFit::ComponentTooLong => panic!(
+                            "host component name limit rejected all root/child candidates ({root_candidates:?}, {absolute_child_candidates:?})"
+                        ),
                     }
                 }
+                Err(Errno::EXIST) => {
+                    attempts += 1;
+                    assert_collision_budget(base, cap.map(|(len, _)| len), attempts);
+                }
                 Err(Errno::NAMETOOLONG) => {
-                    let tried_len = name.len();
                     assert!(tried_len > 1, "temporary directory {} rejected even a 1-byte scratch directory name with ENAMETOOLONG", base.display());
                     let start_n = match cap {
                         Some((_, start_n)) => start_n,
                         None => NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u64,
                     };
                     cap = Some((tried_len - 1, start_n));
-                    attempts_at_cap = 0;
+                    attempts = 0;
                 }
                 Err(other) => panic!("scratch dir {}: {}", dir.display(), std::io::Error::from(other)),
             }
@@ -2664,96 +2859,179 @@ mod overlong_fixture {
     }
 
     struct CreatedEntry {
-        components: Vec<String>,
+        components: Vec<Rc<str>>,
         kind: EntryKind,
     }
 
     pub(super) struct DeepDirCleanup {
-        root: PathBuf,
-        root_created: bool,
+        scratch: PathBuf,
+        root_name: Option<String>,
         entries: Vec<CreatedEntry>,
     }
 
     impl DeepDirCleanup {
-        pub(super) fn new(root: PathBuf) -> Self {
-            Self { root, root_created: false, entries: Vec::new() }
+        pub(super) fn new(scratch: PathBuf) -> Self {
+            Self { scratch, root_name: None, entries: Vec::new() }
         }
 
-        pub(super) fn create_root(&mut self) -> std::io::Result<()> {
-            mkdirat(CWD, &self.root, Mode::RWXU).map_err(std::io::Error::from)?;
-            self.root_created = true;
+        fn try_create_root(&mut self, name: &str) -> rustix::io::Result<()> {
+            assert!(self.root_name.is_none(), "DeepDirCleanup root already created");
+            let scratch_fd = open_dir_fd(CWD, &self.scratch)?;
+            mkdirat(&scratch_fd, name, Mode::RWXU)?;
+            self.root_name = Some(name.to_owned());
             Ok(())
         }
 
-        fn record(&mut self, parent_components: &[String], name: &str, kind: EntryKind) {
+        pub(super) fn create_root_from<'a>(&mut self, candidates: &[&'a str]) -> std::io::Result<&'a str> {
+            for &candidate in candidates {
+                match self.try_create_root(candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(Errno::NAMETOOLONG) => continue,
+                    Err(other) => return Err(std::io::Error::from(other)),
+                }
+            }
+            Err(std::io::Error::from(Errno::NAMETOOLONG))
+        }
+
+        fn remove_root(&mut self) -> rustix::io::Result<()> {
+            self.clear_entries();
+            if let Some(root_name) = self.root_name.as_deref() {
+                let scratch_fd = open_dir_fd(CWD, &self.scratch)?;
+                unlinkat(&scratch_fd, root_name, AtFlags::REMOVEDIR)?;
+                self.root_name = None;
+            }
+            Ok(())
+        }
+
+        pub(super) fn open_root_fd(&self) -> rustix::io::Result<OwnedFd> {
+            let root_name = self.root_name.as_deref().expect("DeepDirCleanup root not created");
+            let scratch_fd = open_dir_fd(CWD, &self.scratch)?;
+            open_dir_fd(&scratch_fd, root_name)
+        }
+
+        fn record(&mut self, parent_components: &[Rc<str>], name: Rc<str>, kind: EntryKind) {
             let mut components = Vec::with_capacity(parent_components.len() + 1);
             components.extend(parent_components.iter().cloned());
-            components.push(name.to_owned());
+            components.push(name);
             self.entries.push(CreatedEntry { components, kind });
         }
 
-        fn mkdir_at(&mut self, parent_components: &[String], parent_fd: BorrowedFd<'_>, name: &str) -> rustix::io::Result<()> {
+        fn mkdir_at(&mut self, parent_components: &[Rc<str>], parent_fd: BorrowedFd<'_>, name: &str) -> rustix::io::Result<()> {
             mkdirat(parent_fd, name, Mode::RWXU)?;
-            self.record(parent_components, name, EntryKind::Dir);
+            self.record(parent_components, Rc::from(name), EntryKind::Dir);
+            Ok(())
+        }
+
+        fn mkdir_rc_at(&mut self, parent_components: &[Rc<str>], parent_fd: BorrowedFd<'_>, name: &Rc<str>) -> rustix::io::Result<()> {
+            mkdirat(parent_fd, name.as_ref(), Mode::RWXU)?;
+            self.record(parent_components, Rc::clone(name), EntryKind::Dir);
             Ok(())
         }
 
         fn rmdir_last_at(&mut self, parent_fd: BorrowedFd<'_>, name: &str) -> rustix::io::Result<()> {
             unlinkat(parent_fd, name, AtFlags::REMOVEDIR)?;
             let popped = self.entries.pop();
-            debug_assert!(popped.as_ref().is_some_and(|e| matches!(e.kind, EntryKind::Dir) && e.components.last().map(String::as_str) == Some(name)));
+            debug_assert!(popped.as_ref().is_some_and(|e| matches!(e.kind, EntryKind::Dir) && e.components.last().map(Rc::as_ref) == Some(name)));
             Ok(())
         }
 
         fn clear_entries(&mut self) {
-            while let Some(entry) = self.entries.last() {
-                remove_recorded_entry(&self.root, entry).unwrap();
-                self.entries.pop();
+            if let Some(root_name) = self.root_name.as_deref() {
+                while let Some(entry) = self.entries.last() {
+                    remove_recorded_entry(&self.scratch, root_name, entry).unwrap();
+                    self.entries.pop();
+                }
             }
         }
 
-        pub(super) fn write_file_at(&mut self, parent_components: &[String], dir_fd: BorrowedFd<'_>, name: &str, bytes: &[u8]) {
-            let fd = openat(dir_fd, name, OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR).unwrap();
-            self.record(parent_components, name, EntryKind::NonDir);
+        pub(super) fn try_write_file_at(
+            &mut self,
+            parent_components: &[Rc<str>],
+            dir_fd: BorrowedFd<'_>,
+            name: &str,
+            bytes: &[u8],
+        ) -> rustix::io::Result<()> {
+            let fd = openat(dir_fd, name, OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)?;
+            self.record(parent_components, Rc::from(name), EntryKind::NonDir);
             let mut file = std::fs::File::from(fd);
             file.write_all(bytes).unwrap();
+            Ok(())
         }
 
-        pub(super) fn symlink_at(&mut self, parent_components: &[String], dir_fd: BorrowedFd<'_>, target: &str, link_name: &str) {
+        pub(super) fn write_file_at(&mut self, parent_components: &[Rc<str>], dir_fd: BorrowedFd<'_>, name: &str, bytes: &[u8]) {
+            self.try_write_file_at(parent_components, dir_fd, name, bytes).unwrap();
+        }
+
+        pub(super) fn symlink_at(&mut self, parent_components: &[Rc<str>], dir_fd: BorrowedFd<'_>, target: &str, link_name: &str) {
             symlinkat(target, dir_fd, link_name).unwrap();
-            self.record(parent_components, link_name, EntryKind::NonDir);
+            self.record(parent_components, Rc::from(link_name), EntryKind::NonDir);
         }
     }
 
     impl Drop for DeepDirCleanup {
         fn drop(&mut self) {
-            for entry in self.entries.iter().rev() {
-                let _ = remove_recorded_entry(&self.root, entry);
-            }
-            if self.root_created {
-                let _ = unlinkat(CWD, &self.root, AtFlags::REMOVEDIR);
+            if let Some(root_name) = self.root_name.as_deref() {
+                for entry in self.entries.iter().rev() {
+                    let _ = remove_recorded_entry(&self.scratch, root_name, entry);
+                }
+                if let Ok(scratch_fd) = open_dir_fd(CWD, &self.scratch) {
+                    let _ = unlinkat(&scratch_fd, root_name, AtFlags::REMOVEDIR);
+                }
             }
         }
     }
 
-    fn remove_recorded_entry(root: &Path, entry: &CreatedEntry) -> rustix::io::Result<()> {
+    fn remove_recorded_entry(scratch: &Path, root_name: &str, entry: &CreatedEntry) -> rustix::io::Result<()> {
         let Some((leaf, parents)) = entry.components.split_last() else {
             return Ok(());
         };
-        let mut dir_fd = open_dir_fd(CWD, root)?;
+        let mut dir_fd = open_dir_fd(CWD, scratch)?;
+        let root_fd = open_dir_fd(&dir_fd, root_name)?;
+        dir_fd = root_fd;
         for parent in parents {
-            let next_fd = open_dir_fd(&dir_fd, parent.as_str())?;
+            let next_fd = open_dir_fd(&dir_fd, parent.as_ref())?;
             dir_fd = next_fd;
         }
         let flags = match entry.kind {
             EntryKind::Dir => AtFlags::REMOVEDIR,
             EntryKind::NonDir => AtFlags::empty(),
         };
-        unlinkat(&dir_fd, leaf.as_str(), flags)
+        unlinkat(&dir_fd, leaf.as_ref(), flags)
     }
 
     pub(super) fn open_dir_fd<P: rustix::path::Arg, Fd: AsFd>(dir_fd: Fd, path: P) -> rustix::io::Result<OwnedFd> {
         openat(dir_fd, path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+    }
+
+    fn choose_fitting_name(max_component_len: usize, candidates: &[&'static str], kind: &str) -> &'static str {
+        candidates
+            .iter()
+            .copied()
+            .find(|name| name.len() <= max_component_len)
+            .unwrap_or_else(|| panic!("host component name limit ({max_component_len}) cannot fit any {kind} candidate ({candidates:?})"))
+    }
+
+    pub(super) struct PopulatedTailNames {
+        pub(super) doc_one: &'static str,
+        pub(super) doc_two: &'static str,
+        pub(super) dangling_target: &'static str,
+        pub(super) dangling_link: &'static str,
+    }
+
+    /// Choose populated-tail entry names that fit the probed host component limit while preserving
+    /// file types (two `.docx` documents and a dangling non-`.docx` symlink). A host whose
+    /// component limit is below 6 bytes cannot represent any `.docx` filename (`1.docx`).
+    pub(super) fn choose_populated_tail_names(max_component_len: usize) -> PopulatedTailNames {
+        let (doc_one, doc_two) = if max_component_len >= "one.docx".len() {
+            ("one.docx", "two.docx")
+        } else if max_component_len >= "1.docx".len() {
+            ("1.docx", "2.docx")
+        } else {
+            panic!("host component name limit ({max_component_len}) cannot represent a .docx filename (minimum 6 bytes)");
+        };
+        let dangling_link = choose_fitting_name(max_component_len, &["dangling.txt", "d.txt", "d"], "dangling symlink");
+        let dangling_target = choose_fitting_name(max_component_len, &["missing-target", "missing", "m"], "dangling target");
+        PopulatedTailNames { doc_one, doc_two, dangling_target, dangling_link }
     }
 
     /// Probe the largest usable single-component directory name length in `1..=max_len` relative
@@ -2761,16 +3039,17 @@ mod overlong_fixture {
     /// first `mkdirat`.
     fn probe_max_component_len(
         cleanup: &mut DeepDirCleanup,
-        parent_components: &[String],
+        parent_components: &[Rc<str>],
         dir_fd: BorrowedFd<'_>,
         seg_byte: &str,
         max_len: usize,
     ) -> usize {
+        let probe_buf = seg_byte.repeat(max_len);
         let mut try_len = |len: usize| -> bool {
-            let probe = seg_byte.repeat(len);
-            match cleanup.mkdir_at(parent_components, dir_fd, &probe) {
+            let probe = &probe_buf[..len];
+            match cleanup.mkdir_at(parent_components, dir_fd, probe) {
                 Ok(()) => {
-                    cleanup.rmdir_last_at(dir_fd, &probe).unwrap();
+                    cleanup.rmdir_last_at(dir_fd, probe).unwrap();
                     true
                 }
                 Err(Errno::NAMETOOLONG) => false,
@@ -2797,10 +3076,19 @@ mod overlong_fixture {
         best
     }
 
+    enum UpwardProbe {
+        /// Host rejected `len + 1` on `mkdirat` with `ENAMETOOLONG`.
+        ComponentLimit(usize),
+        /// A single `len`-byte component already crosses the host pathname limit.
+        ExceedsPath(usize),
+        /// Upward probing exhausted its resource budget before observing either host limit.
+        BudgetExhausted { largest_probed: usize, budget: usize },
+    }
+
     /// Probe upward beyond `known_ok` when `MAX_DIR_DEPTH` levels of `known_ok`-byte segments did
-    /// not cross the host's pathname limit. Stops as soon as a single component already crosses the
-    /// pathname limit relative to `probe_base_fd` or once the host's `ENAMETOOLONG` component
-    /// boundary is found.
+    /// not cross the host's pathname limit. Stops on the host's response (single component crossing
+    /// the pathname limit or `ENAMETOOLONG` component boundary) or reports `BudgetExhausted` if
+    /// the resource budget is reached before either host limit is observed.
     fn probe_longer_component_len(
         cleanup: &mut DeepDirCleanup,
         probe_base_fd: BorrowedFd<'_>,
@@ -2808,23 +3096,45 @@ mod overlong_fixture {
         dir_path: &Path,
         seg_byte: &str,
         known_ok: usize,
-    ) -> usize {
-        // Safety cap against a hypothetical host with neither a component limit nor a pathname
-        // limit (64 levels of 1 MiB would already cover a 64 MiB path limit).
-        const MAX_UPWARD_LEN: usize = 1 << 20;
+    ) -> UpwardProbe {
+        probe_longer_component_len_with_budget(cleanup, probe_base_fd, dir_fd, dir_path, seg_byte, known_ok, UPWARD_PROBE_BYTE_BUDGET)
+    }
 
+    fn probe_longer_component_len_with_budget(
+        cleanup: &mut DeepDirCleanup,
+        probe_base_fd: BorrowedFd<'_>,
+        dir_fd: BorrowedFd<'_>,
+        dir_path: &Path,
+        seg_byte: &str,
+        known_ok: usize,
+        budget: usize,
+    ) -> UpwardProbe {
         enum ProbeOutcome {
             FitsPath,
             ExceedsPath,
             NameTooLong,
+            OutOfBudget,
         }
 
+        assert_eq!(seg_byte.len(), 1, "segment byte must be a 1-byte ASCII string");
+        let fill = seg_byte.as_bytes()[0];
+        let mut buf: Vec<u8> = Vec::new();
+
         let mut probe_len = |len: usize| -> ProbeOutcome {
-            let probe = seg_byte.repeat(len);
-            match cleanup.mkdir_at(&[], dir_fd, &probe) {
+            if len > budget {
+                return ProbeOutcome::OutOfBudget;
+            }
+            if buf.len() < len {
+                if buf.try_reserve(len - buf.len()).is_err() {
+                    return ProbeOutcome::OutOfBudget;
+                }
+                buf.resize(len, fill);
+            }
+            let probe = std::str::from_utf8(&buf[..len]).unwrap();
+            match cleanup.mkdir_at(&[], dir_fd, probe) {
                 Ok(()) => {
-                    let fits_path = dir_path_within_host_limit(probe_base_fd, &dir_path.join(&probe));
-                    cleanup.rmdir_last_at(dir_fd, &probe).unwrap();
+                    let fits_path = dir_path_within_host_limit(probe_base_fd, &dir_path.join(probe));
+                    cleanup.rmdir_last_at(dir_fd, probe).unwrap();
                     if fits_path { ProbeOutcome::FitsPath } else { ProbeOutcome::ExceedsPath }
                 }
                 Err(Errno::NAMETOOLONG) => ProbeOutcome::NameTooLong,
@@ -2832,44 +3142,42 @@ mod overlong_fixture {
             }
         };
 
-        if known_ok >= MAX_UPWARD_LEN {
-            return known_ok;
+        if known_ok >= budget {
+            return UpwardProbe::BudgetExhausted { largest_probed: known_ok, budget };
         }
         match probe_len(known_ok + 1) {
-            ProbeOutcome::NameTooLong => return known_ok,
-            ProbeOutcome::ExceedsPath => return known_ok + 1,
+            ProbeOutcome::NameTooLong => return UpwardProbe::ComponentLimit(known_ok),
+            ProbeOutcome::ExceedsPath => return UpwardProbe::ExceedsPath(known_ok + 1),
+            ProbeOutcome::OutOfBudget => return UpwardProbe::BudgetExhausted { largest_probed: known_ok, budget },
             ProbeOutcome::FitsPath => {}
         }
 
         let mut lo = known_ok + 1;
-        let mut hi = None;
-        let mut step = known_ok.saturating_mul(2).max(lo + 1).min(MAX_UPWARD_LEN);
-        loop {
+        if lo == budget {
+            return UpwardProbe::BudgetExhausted { largest_probed: lo, budget };
+        }
+        let mut step = known_ok.saturating_mul(2).max(lo + 1).min(budget);
+        let mut hi = loop {
             match probe_len(step) {
-                ProbeOutcome::ExceedsPath => return step,
-                ProbeOutcome::NameTooLong => {
-                    hi = Some(step - 1);
-                    break;
-                }
+                ProbeOutcome::ExceedsPath => return UpwardProbe::ExceedsPath(step),
+                ProbeOutcome::NameTooLong => break step - 1,
+                ProbeOutcome::OutOfBudget => return UpwardProbe::BudgetExhausted { largest_probed: lo, budget },
                 ProbeOutcome::FitsPath => {
                     lo = step;
-                    if step == MAX_UPWARD_LEN {
-                        break;
+                    if step == budget {
+                        return UpwardProbe::BudgetExhausted { largest_probed: lo, budget };
                     }
-                    step = step.saturating_mul(2).min(MAX_UPWARD_LEN);
+                    step = step.saturating_mul(2).min(budget);
                 }
             }
-        }
-
-        let Some(mut hi) = hi else {
-            return lo;
         };
+
         let mut best = lo;
         let mut search_lo = lo + 1;
         while search_lo <= hi {
             let mid = search_lo + (hi - search_lo) / 2;
             match probe_len(mid) {
-                ProbeOutcome::ExceedsPath => return mid,
+                ProbeOutcome::ExceedsPath => return UpwardProbe::ExceedsPath(mid),
                 ProbeOutcome::FitsPath => {
                     best = mid;
                     search_lo = mid + 1;
@@ -2877,16 +3185,18 @@ mod overlong_fixture {
                 ProbeOutcome::NameTooLong => {
                     hi = mid - 1;
                 }
+                ProbeOutcome::OutOfBudget => return UpwardProbe::BudgetExhausted { largest_probed: best, budget },
             }
         }
-        best
+        UpwardProbe::ComponentLimit(best)
     }
 
     pub(super) struct OverlongDescendant {
         pub(super) err_path: PathBuf,
         pub(super) tail_fd: OwnedFd,
-        pub(super) tail_components: Vec<String>,
+        pub(super) tail_components: Vec<Rc<str>>,
         pub(super) enamed: String,
+        pub(super) max_component_len: usize,
     }
 
     fn try_build_overlong_descendant_chain(
@@ -2896,20 +3206,26 @@ mod overlong_fixture {
         mut walk_path: PathBuf,
         seg_len: usize,
     ) -> Result<OverlongDescendant, usize> {
-        let seg = "a".repeat(seg_len);
+        let seg: Rc<str> = Rc::from("a".repeat(seg_len));
         let mut components = Vec::new();
         for _ in 0..MAX_DIR_DEPTH {
-            cleanup.mkdir_at(&components, cur_fd.as_fd(), seg.as_str()).unwrap();
-            cur_fd = open_dir_fd(&cur_fd, seg.as_str()).unwrap();
-            components.push(seg.clone());
-            walk_path.push(&seg);
+            cleanup.mkdir_rc_at(&components, cur_fd.as_fd(), &seg).unwrap();
+            cur_fd = open_dir_fd(&cur_fd, seg.as_ref()).unwrap();
+            components.push(Rc::clone(&seg));
+            walk_path.push(seg.as_ref());
             match statat(probe_base_fd, &walk_path, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(_) => continue,
                 Err(Errno::NAMETOOLONG) => {
                     let open_err = open_dir_fd(probe_base_fd, &walk_path).unwrap_err();
                     assert_eq!(open_err, Errno::NAMETOOLONG, "openat({}) should also fail with ENAMETOOLONG", walk_path.display());
                     let enamed = std::io::Error::from(open_err).to_string();
-                    return Ok(OverlongDescendant { err_path: walk_path, tail_fd: cur_fd, tail_components: components, enamed });
+                    return Ok(OverlongDescendant {
+                        err_path: walk_path,
+                        tail_fd: cur_fd,
+                        tail_components: components,
+                        enamed,
+                        max_component_len: seg_len,
+                    });
                 }
                 Err(other) => panic!("unexpected statat error probing {}: {}", walk_path.display(), std::io::Error::from(other)),
             }
@@ -2931,16 +3247,21 @@ mod overlong_fixture {
         };
         if seg_len == INITIAL_SEG_LEN {
             cleanup.clear_entries();
-            let root_fd = open_dir_fd(probe_base_fd, &initial_path).unwrap();
-            let longer_len = probe_longer_component_len(cleanup, probe_base_fd, root_fd.as_fd(), &initial_path, "a", seg_len);
-            if longer_len > seg_len {
-                seg_len = longer_len;
-                match try_build_overlong_descendant_chain(cleanup, probe_base_fd, root_fd, initial_path, seg_len) {
-                    Ok(desc) => return desc,
-                    Err(retry_reached) => panic!(
-                        "host pathname limit was not reached within {MAX_DIR_DEPTH} levels of {seg_len}-byte segments (reached {retry_reached} bytes)"
-                    ),
+            let root_fd = cleanup.open_root_fd().unwrap();
+            match probe_longer_component_len(cleanup, probe_base_fd, root_fd.as_fd(), &initial_path, "a", seg_len) {
+                UpwardProbe::ComponentLimit(longer_len) | UpwardProbe::ExceedsPath(longer_len) if longer_len > seg_len => {
+                    seg_len = longer_len;
+                    match try_build_overlong_descendant_chain(cleanup, probe_base_fd, root_fd, initial_path, seg_len) {
+                        Ok(desc) => return desc,
+                        Err(retry_reached) => panic!(
+                            "host pathname limit was not reached within {MAX_DIR_DEPTH} levels of {seg_len}-byte segments (reached {retry_reached} bytes)"
+                        ),
+                    }
                 }
+                UpwardProbe::ComponentLimit(_) | UpwardProbe::ExceedsPath(_) => {}
+                UpwardProbe::BudgetExhausted { largest_probed, budget } => panic!(
+                    "upward component probe exhausted its {budget}-byte resource budget at {largest_probed}-byte segments without observing a host component or pathname limit"
+                ),
             }
         }
         panic!("host pathname limit was not reached within {MAX_DIR_DEPTH} levels of {seg_len}-byte segments (reached {reached} bytes)");
@@ -2949,18 +3270,19 @@ mod overlong_fixture {
     pub(super) struct NearLimitParent {
         pub(super) parent_path: PathBuf,
         pub(super) parent_fd: OwnedFd,
-        pub(super) parent_components: Vec<String>,
+        pub(super) parent_components: Vec<Rc<str>>,
+        pub(super) child_name: &'static str,
     }
 
     struct ParentDir<'a> {
         probe_base_fd: BorrowedFd<'a>,
         fd: BorrowedFd<'a>,
         path: &'a Path,
-        components: &'a [String],
+        components: &'a [Rc<str>],
     }
 
     struct ParentProbeSpec<'a> {
-        child_name: &'a str,
+        child_name: &'static str,
         seg_byte: &'a str,
         coarse_len: usize,
     }
@@ -2979,15 +3301,19 @@ mod overlong_fixture {
     }
 
     fn probe_max_fitting_segment_len(cleanup: &mut DeepDirCleanup, parent: &ParentDir<'_>, max_len: usize, seg_byte: &str) -> usize {
+        if max_len == 0 {
+            return 0;
+        }
+        let probe_buf = seg_byte.repeat(max_len);
         let mut lo = 1usize;
         let mut hi = max_len;
         let mut best = 0usize;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            let seg = seg_byte.repeat(mid);
-            cleanup.mkdir_at(parent.components, parent.fd, seg.as_str()).unwrap();
-            let fits = dir_path_within_host_limit(parent.probe_base_fd, &parent.path.join(&seg));
-            cleanup.rmdir_last_at(parent.fd, seg.as_str()).unwrap();
+            let seg = &probe_buf[..mid];
+            cleanup.mkdir_at(parent.components, parent.fd, seg).unwrap();
+            let fits = dir_path_within_host_limit(parent.probe_base_fd, &parent.path.join(seg));
+            cleanup.rmdir_last_at(parent.fd, seg).unwrap();
             if fits {
                 best = mid;
                 lo = mid + 1;
@@ -3017,18 +3343,18 @@ mod overlong_fixture {
         mut parent_path: PathBuf,
         spec: &ParentProbeSpec<'_>,
     ) -> Result<NearLimitParent, usize> {
-        let coarse_seg = spec.seg_byte.repeat(spec.coarse_len);
+        let coarse_seg: Rc<str> = Rc::from(spec.seg_byte.repeat(spec.coarse_len));
         let mut components = Vec::new();
         let mut hit_limit = false;
         for _ in 0..MAX_DIR_DEPTH {
-            cleanup.mkdir_at(&components, cur_fd.as_fd(), coarse_seg.as_str()).unwrap();
-            let next_path = parent_path.join(&coarse_seg);
+            cleanup.mkdir_rc_at(&components, cur_fd.as_fd(), &coarse_seg).unwrap();
+            let next_path = parent_path.join(coarse_seg.as_ref());
             if dir_path_within_host_limit(probe_base_fd, &next_path) {
-                cur_fd = open_dir_fd(&cur_fd, coarse_seg.as_str()).unwrap();
-                components.push(coarse_seg.clone());
+                cur_fd = open_dir_fd(&cur_fd, coarse_seg.as_ref()).unwrap();
+                components.push(Rc::clone(&coarse_seg));
                 parent_path = next_path;
             } else {
-                cleanup.rmdir_last_at(cur_fd.as_fd(), coarse_seg.as_str()).unwrap();
+                cleanup.rmdir_last_at(cur_fd.as_fd(), coarse_seg.as_ref()).unwrap();
                 hit_limit = true;
                 break;
             }
@@ -3041,12 +3367,19 @@ mod overlong_fixture {
             };
             let headroom = 4usize.min(spec.child_name.len().saturating_sub(1));
             if best > headroom {
-                let final_seg = spec.seg_byte.repeat(best - headroom);
-                cleanup.mkdir_at(&components, cur_fd.as_fd(), final_seg.as_str()).unwrap();
-                cur_fd = open_dir_fd(&cur_fd, final_seg.as_str()).unwrap();
-                components.push(final_seg.clone());
-                parent_path.push(&final_seg);
+                let final_seg: Rc<str> = Rc::from(spec.seg_byte.repeat(best - headroom));
+                cleanup.mkdir_rc_at(&components, cur_fd.as_fd(), &final_seg).unwrap();
+                cur_fd = open_dir_fd(&cur_fd, final_seg.as_ref()).unwrap();
+                components.push(Rc::clone(&final_seg));
+                parent_path.push(final_seg.as_ref());
             }
+            let parent = ParentDir { probe_base_fd, fd: cur_fd.as_fd(), path: &parent_path, components: &components };
+            assert!(
+                probe_child_exceeds_host_limit(cleanup, &parent, spec.child_name),
+                "derived parent {} + {:?} must exceed host pathname limit",
+                parent_path.display(),
+                spec.child_name
+            );
         } else {
             let parent = ParentDir { probe_base_fd, fd: cur_fd.as_fd(), path: &parent_path, components: &components };
             if !probe_child_exceeds_host_limit(cleanup, &parent, spec.child_name) {
@@ -3059,7 +3392,7 @@ mod overlong_fixture {
             "derived parent {} must remain readable below host pathname limit",
             parent_path.display()
         );
-        Ok(NearLimitParent { parent_path, parent_fd: cur_fd, parent_components: components })
+        Ok(NearLimitParent { parent_path, parent_fd: cur_fd, parent_components: components, child_name: spec.child_name })
     }
 
     pub(super) fn create_parent_just_below_path_limit(
@@ -3067,18 +3400,14 @@ mod overlong_fixture {
         probe_base_fd: BorrowedFd<'_>,
         cur_fd: OwnedFd,
         parent_path: PathBuf,
-        child_name: &str,
+        child_candidates: &[&'static str],
         seg_byte: &str,
     ) -> NearLimitParent {
         assert!(dir_path_within_host_limit(probe_base_fd, &parent_path), "root {} already exceeds host pathname limit", parent_path.display());
 
         let initial_path = parent_path.clone();
         let mut coarse_len = probe_max_component_len(cleanup, &[], cur_fd.as_fd(), seg_byte, INITIAL_SEG_LEN);
-        assert!(
-            coarse_len >= child_name.len(),
-            "host component name limit ({coarse_len}) is smaller than child_name {child_name:?} ({} bytes)",
-            child_name.len()
-        );
+        let child_name = choose_fitting_name(coarse_len, child_candidates, "symlink");
         let initial_spec = ParentProbeSpec { child_name, seg_byte, coarse_len };
         let reached = match try_build_parent_just_below_path_limit(cleanup, probe_base_fd, cur_fd, parent_path, &initial_spec) {
             Ok(near) => return near,
@@ -3086,17 +3415,22 @@ mod overlong_fixture {
         };
         if coarse_len == INITIAL_SEG_LEN {
             cleanup.clear_entries();
-            let root_fd = open_dir_fd(probe_base_fd, &initial_path).unwrap();
-            let longer_len = probe_longer_component_len(cleanup, probe_base_fd, root_fd.as_fd(), &initial_path, seg_byte, coarse_len);
-            if longer_len > coarse_len {
-                coarse_len = longer_len;
-                let retry_spec = ParentProbeSpec { child_name, seg_byte, coarse_len };
-                match try_build_parent_just_below_path_limit(cleanup, probe_base_fd, root_fd, initial_path, &retry_spec) {
-                    Ok(near) => return near,
-                    Err(retry_reached) => panic!(
-                        "host pathname limit was not reached within {MAX_DIR_DEPTH} levels of {coarse_len}-byte segments (reached {retry_reached} bytes)"
-                    ),
+            let root_fd = cleanup.open_root_fd().unwrap();
+            match probe_longer_component_len(cleanup, probe_base_fd, root_fd.as_fd(), &initial_path, seg_byte, coarse_len) {
+                UpwardProbe::ComponentLimit(longer_len) | UpwardProbe::ExceedsPath(longer_len) if longer_len > coarse_len => {
+                    coarse_len = longer_len;
+                    let retry_spec = ParentProbeSpec { child_name, seg_byte, coarse_len };
+                    match try_build_parent_just_below_path_limit(cleanup, probe_base_fd, root_fd, initial_path, &retry_spec) {
+                        Ok(near) => return near,
+                        Err(retry_reached) => panic!(
+                            "host pathname limit was not reached within {MAX_DIR_DEPTH} levels of {coarse_len}-byte segments (reached {retry_reached} bytes)"
+                        ),
+                    }
                 }
+                UpwardProbe::ComponentLimit(_) | UpwardProbe::ExceedsPath(_) => {}
+                UpwardProbe::BudgetExhausted { largest_probed, budget } => panic!(
+                    "upward component probe exhausted its {budget}-byte resource budget at {largest_probed}-byte segments without observing a host component or pathname limit"
+                ),
             }
         }
         panic!("host pathname limit was not reached within {MAX_DIR_DEPTH} levels of {coarse_len}-byte segments (reached {reached} bytes)");
@@ -3113,28 +3447,33 @@ mod overlong_fixture {
 fn batch_walk_preserves_non_dangling_metadata_errors_for_non_docx_symlinks() {
     use crate::validate_batch::{BatchConfig, run_batch_to};
     use std::os::fd::AsFd;
-    use std::os::unix::fs::PermissionsExt;
 
-    // Shape 1: valid `.txt` link (`long-link.txt -> a`) inside a parent whose accumulated path
-    // stays readable below the host pathname limit while `parent/long-link.txt` crosses it.
+    // Shape 1: valid non-`.docx` link (`long-link.txt` / `l.txt` / `l` -> `a`) inside a parent
+    // whose accumulated path stays readable below the host pathname limit while `parent/<link>`
+    // crosses it.
     {
-        let scratch = BatchScratch::new_compact();
-        let root = scratch.0.join("root");
-        let mut cleanup = overlong_fixture::DeepDirCleanup::new(root.clone());
-        cleanup.create_root().unwrap();
-
-        let root_fd = overlong_fixture::open_dir_fd(rustix::fs::CWD, &root).unwrap();
-        let near = overlong_fixture::create_parent_just_below_path_limit(&mut cleanup, rustix::fs::CWD, root_fd, root.clone(), "long-link.txt", "p");
+        let (scratch, mut cleanup, root_name, _) = BatchScratch::new_compact(&["root", "r"], &[]);
+        let root = scratch.0.join(root_name);
+        let root_fd = cleanup.open_root_fd().unwrap();
+        let near = overlong_fixture::create_parent_just_below_path_limit(
+            &mut cleanup,
+            rustix::fs::CWD,
+            root_fd,
+            root.clone(),
+            &["long-link.txt", "l.txt", "l"],
+            "p",
+        );
+        let link_name = near.child_name;
         let parent = &near.parent_path;
         assert!(std::fs::read_dir(parent).is_ok(), "parent must stay readable below host pathname limit: len={}", parent.as_os_str().len());
         cleanup.write_file_at(&near.parent_components, near.parent_fd.as_fd(), "a", b"");
-        cleanup.symlink_at(&near.parent_components, near.parent_fd.as_fd(), "a", "long-link.txt");
+        cleanup.symlink_at(&near.parent_components, near.parent_fd.as_fd(), "a", link_name);
         assert!(
-            rustix::fs::statat(near.parent_fd.as_fd(), "long-link.txt", rustix::fs::AtFlags::empty()).is_ok(),
-            "long-link.txt must be a valid non-dangling symlink"
+            rustix::fs::statat(near.parent_fd.as_fd(), link_name, rustix::fs::AtFlags::empty()).is_ok(),
+            "{link_name} must be a valid non-dangling symlink"
         );
 
-        let link_path = parent.join("long-link.txt");
+        let link_path = parent.join(link_name);
         let link_err = std::fs::metadata(&link_path).unwrap_err();
         assert_eq!(link_err.raw_os_error(), Some(rustix::io::Errno::NAMETOOLONG.raw_os_error()));
         let expected_err = link_err.to_string();
@@ -3160,33 +3499,56 @@ fn batch_walk_preserves_non_dangling_metadata_errors_for_non_docx_symlinks() {
         }
     }
 
-    // Shape 2: valid `.txt` link targeting a real file through a directory without search
+    // Shape 2: valid non-`.docx` link targeting a real file through a directory without search
     // permission (OS error 13 / EACCES).
     {
-        let scratch = BatchScratch::new("non-docx-eacces");
-        let tree = scratch.0.join("tree");
-        let locked = scratch.0.join("locked");
-        std::fs::create_dir(&tree).unwrap();
-        std::fs::create_dir(&locked).unwrap();
-        let target = locked.join("real.txt");
-        std::fs::write(&target, b"hello").unwrap();
-        let link = tree.join("blocked.txt");
-        std::os::unix::fs::symlink("../locked/real.txt", &link).unwrap();
+        let (scratch, mut tree_cleanup, tree_name, link_name) = BatchScratch::new_compact(&["tree", "t"], &["blocked.txt", "b.txt", "b"]);
+        let link_name = link_name.expect("child candidate selected for permission fixture");
+        let tree = scratch.0.join(tree_name);
+        let tree_fd = tree_cleanup.open_root_fd().unwrap();
 
-        let original = std::fs::metadata(&locked).unwrap().permissions();
-        struct RestorePerms {
-            path: PathBuf,
-            original: std::fs::Permissions,
+        let mut locked_cleanup = overlong_fixture::DeepDirCleanup::new(scratch.0.clone());
+        let locked_name = locked_cleanup.create_root_from(&["locked", "l"]).unwrap();
+        let locked_fd = locked_cleanup.open_root_fd().unwrap();
+        let target_name = ["real.txt", "r.txt", "r"]
+            .into_iter()
+            .find(|name| match locked_cleanup.try_write_file_at(&[], locked_fd.as_fd(), name, b"hello") {
+                Ok(()) => true,
+                Err(rustix::io::Errno::NAMETOOLONG) => false,
+                Err(other) => panic!("write {name}: {}", std::io::Error::from(other)),
+            })
+            .expect("host rejected even a 1-byte target filename");
+
+        let rel_target = format!("../{locked_name}/{target_name}");
+        tree_cleanup.symlink_at(&[], tree_fd.as_fd(), &rel_target, link_name);
+        let link = tree.join(link_name);
+        assert!(
+            rustix::fs::statat(rustix::fs::CWD, &link, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok(),
+            "permission-test link path {} must stay below host pathname limit",
+            link.display()
+        );
+        assert!(
+            rustix::fs::statat(tree_fd.as_fd(), link_name, rustix::fs::AtFlags::empty()).is_ok(),
+            "{link_name} must be a valid non-dangling symlink before locking {locked_name}"
+        );
+
+        let original_mode = rustix::fs::Mode::from_raw_mode(rustix::fs::fstat(&locked_fd).unwrap().st_mode);
+        struct RestoreMode {
+            fd: std::os::fd::OwnedFd,
+            original: rustix::fs::Mode,
         }
-        impl Drop for RestorePerms {
+        impl Drop for RestoreMode {
             fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.path, self.original.clone());
+                let _ = rustix::fs::fchmod(&self.fd, self.original);
             }
         }
-        let _restore = RestorePerms { path: locked.clone(), original };
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let locked_no_search = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR | rustix::fs::Mode::RGRP | rustix::fs::Mode::ROTH;
+        let _restore = RestoreMode { fd: locked_fd, original: original_mode };
+        rustix::fs::fchmod(&_restore.fd, locked_no_search).unwrap();
 
-        if let Err(os_err) = std::fs::metadata(&link) {
+        if let Err(os_errno) = rustix::fs::statat(tree_fd.as_fd(), link_name, rustix::fs::AtFlags::empty()) {
+            assert_ne!(os_errno, rustix::io::Errno::NAMETOOLONG, "permission test must hit permission error, not ENAMETOOLONG");
+            let os_err = std::io::Error::from(os_errno);
             let want_msg = format!("cannot read file metadata: {os_err}");
             for json in [false, true] {
                 let cfg = BatchConfig { jobs: 1, quiet: false, json, use_cache: false, spawn_error_at: None };
@@ -3449,14 +3811,12 @@ fn batch_overlong_descendant_reports_single_directory_error_matching_base() {
     use crate::validate_batch::{BatchConfig, run_batch_to};
     use std::os::fd::AsFd;
 
-    let scratch = BatchScratch::new_compact();
-    let root = scratch.0.join("long");
-    let mut cleanup = overlong_fixture::DeepDirCleanup::new(root.clone());
-    cleanup.create_root().unwrap();
+    let (scratch, mut cleanup, root_name, _) = BatchScratch::new_compact(&["long", "l"], &[]);
+    let root = scratch.0.join(root_name);
 
     // Probe nested directories via `openat` + `mkdirat` (deriving both component and pathname
     // limits from the host) until the host rejects the accumulated pathname with `ENAMETOOLONG`.
-    let root_fd = overlong_fixture::open_dir_fd(rustix::fs::CWD, &root).unwrap();
+    let root_fd = cleanup.open_root_fd().unwrap();
     let chain = overlong_fixture::create_overlong_descendant_chain(&mut cleanup, rustix::fs::CWD, root_fd, root.clone());
     let err_dir = &chain.err_path;
     let base_io_err = std::fs::read_dir(err_dir).unwrap_err();
@@ -3492,11 +3852,12 @@ fn batch_overlong_descendant_reports_single_directory_error_matching_base() {
 
     // Variant 2: populate the tail directory with two documents and a dangling text symlink;
     // head must STILL emit the exact same single directory error (not three errors).
+    let tail = overlong_fixture::choose_populated_tail_names(chain.max_component_len);
     let pass_bytes = validate_fixture_zip(&[]);
-    for doc_name in ["one.docx", "two.docx"] {
+    for doc_name in [tail.doc_one, tail.doc_two] {
         cleanup.write_file_at(&chain.tail_components, chain.tail_fd.as_fd(), doc_name, &pass_bytes);
     }
-    cleanup.symlink_at(&chain.tail_components, chain.tail_fd.as_fd(), "missing-target", "dangling.txt");
+    cleanup.symlink_at(&chain.tail_components, chain.tail_fd.as_fd(), tail.dangling_target, tail.dangling_link);
     assert_single_dir_error("populated tail");
 }
 
