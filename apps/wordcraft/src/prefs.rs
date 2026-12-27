@@ -249,8 +249,8 @@ mod tests {
 
         const CHILD: &str = "WORDCRAFT_TEST_BACKGROUND_FONT_COMMANDS";
         const TEST: &str = "prefs::tests::background_font_commands_refresh_the_profile_picker";
-        // The engine and the real font picker both use process-wide catalogs. Only this test's
-        // process should ever see its temporary profile as their user-font source.
+        // The engine uses a process-wide font database. Only the child should see
+        // this temporary profile as its user-font source.
         if std::env::var_os(CHILD).is_none() {
             let output =
                 std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", TEST, "--nocapture"]).env(CHILD, "1").output().unwrap();
@@ -273,7 +273,9 @@ mod tests {
 
         let db = FontDb::global();
         assert!(db.user_font_dir().is_none());
-        let catalog = Catalog::global().clone();
+        // Exercise the real rescan worker on just the profile. A system catalog also
+        // walks the host's font folders and Windows registry on every refresh (#12190).
+        let catalog = std::sync::Arc::new(Catalog::of_files(Vec::new()));
         catalog.set_confined_dirs(vec![fonts.clone()]);
         catalog.set_app_dirs(vec![fonts.clone()]);
         catalog.rescan();

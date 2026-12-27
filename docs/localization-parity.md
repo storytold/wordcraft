@@ -26,7 +26,7 @@ native-speaker review (human).
 - **30 interface languages**: English plus `zh-hans`, `zh-hant`, `ja`, Korean `ko` (#1216), `uk`, `es`, `pt-br`,
   Serbian `sr`/`sr-latn` (#250), Estonian `et`, Turkish `tr`, Russian `ru`, Italian `it` (#594), German `de` (#574), Polish `pl`, Czech `cs`, Hungarian `hu`, French `fr`, Bulgarian `bg`, Vietnamese `vi` (#1434), Swedish `sv` (#1219), Croatian `hr` (#1271), Romanian `ro`, Slovenian `sl`, Dutch `nl`, Danish `da` (#2722) Arabic `ar` (#1195), Bosnian `bs` and Hindi `hi`. Catalogs have 2,061–2,800 entries
   each; Polish has every key of every other catalog, including the built-in style names and the equation gallery, except the citation style names only Hungarian, Bulgarian, Swedish, Romanian and Slovenian translate so far. A missing translation falls back to English and never fails a test or
-  build. `cargo xtask i18n-report`, part of `cargo xtask ci`, prints per language the interface
+  build. `cargo xtask i18n-report` prints, as `cargo xtask ci` does, per language the interface
   strings its catalog lacks: everything the interface audit saw looked up, the ribbon tabs, command
   labels and ribbon locations, the File › Home greetings, disabled-control reasons and the equation
   gallery. The catalogs are embedded at build time from craft-i18n (`CRAFT_I18N_DIR`, the commit
@@ -116,8 +116,8 @@ A Spanish interface writes them in the region's Spanish: `es-` plus the system r
 region's language is Spanish (`es-UY` on a Uruguayan system, `es-MX` on a Mexican one), else
 Spain's `es-ES` (#3360).
 
-**Interface audit (runs in CI).** `cargo xtask i18n-report` runs `untranslated_interface_text`,
-which lays the app out in a pseudo-language (every tab, File page, dialog, pane, the right-click
+**Interface audit (runs in CI).** `untranslated_interface_text` runs with the other tests in
+`cargo xtask ci`, where it starts first, and alone with `cargo xtask i18n-report`. It lays the app out in a pseudo-language (every tab, File page, dialog, pane, the right-click
 menu, and a hover and a click on every ribbon control) and fails on visible text that skipped the
 catalog. It then prints the missing-translation report described above, which never fails. Proper names (citation styles such as APA or
 GOST, LaTeX, Unicode) and `bad parameters:` errors, which name a command's JSON parameters for
@@ -257,18 +257,19 @@ choice still wins; its Automatic entry follows the region again.
 Where the region comes from:
 - **File › Options › Advanced › Region** (saved; agents: `file.options {"region": "pl-PL"}`, `auto`
   returns to the system's);
-- else `WORDCRAFT_REGION` or `LC_ALL`;
-- else, on Unix, each convention from its own locale: numbers from `LC_NUMERIC` (else `LANG`),
-  paper from `LC_PAPER`, measurement from `LC_MEASUREMENT`;
-- else the platform's preferred locale: the macOS preferred locale (`en-PL`), the browser's
-  language on the web, and on Windows the home location (Settings › Time & language › Region)
-  with the display language. Word follows Windows' regional format instead, so an en-US format
-  set by someone living in Germany gives A4 and a decimal comma here; reading the regional format
-  needs Win32 calls that are `unsafe` in Rust, which WordCraft forbids.
+- else `WORDCRAFT_REGION`;
+- else, on Linux and the BSDs (and for the command line and headless agent sessions on every
+  platform), `LC_ALL`, then each convention from its own locale: numbers from `LC_NUMERIC` (else
+  `LANG`), paper from `LC_PAPER`, measurement from `LC_MEASUREMENT`;
+- else the platform's own region: in the window, on Windows the regional format (Settings › Time &
+  language › Region), on macOS the current locale (its Region setting), on the web the browser's
+  language; the command line and headless agent sessions take the platform's preferred locale.
 
-Runs without preferences (`WORDCRAFT_NO_PREFS`) stay `en-US` unless `WORDCRAFT_REGION` is set, so
-agents and screenshots give the same result on every machine. The decimal separator belongs to
-the language's own number format (CLDR): a decimal-comma language uses a comma everywhere except
+Window runs without preferences (`WORDCRAFT_NO_PREFS`) stay `en-US` unless `WORDCRAFT_REGION` is
+set, so screenshots give the same result on every machine. When the platform's region is used, the
+decimal mark of the Windows or macOS regional format (customised or not) is the one lengths are written
+with, in the window and in headless sessions alike (#11597, #11602). Otherwise the decimal separator
+belongs to the language's own number format (CLDR): a decimal-comma language uses a comma everywhere except
 where CLDR says otherwise (`de-CH`), and English, whose `en-XX` locales follow the territory, uses a
 comma in decimal-comma territories (`en-DE`, `en-PL`). Other decimal-point languages keep the point
 in any territory (`ja-PL` is `2.54 cm`), as CLDR's fallback to the language gives.
@@ -316,7 +317,7 @@ WordCraft keeps 2,54 cm).
 | 2026-10-24 | minor | Preserved “Delete Around Caret in Equation” in all 27 shared WordCraft catalogs; the native/release pin and Flatpak source advance together. |
 | 2026-10-23 | minor | Interface catalogs moved to storytold/craft-i18n (`locales/<locale>/wordcraft.tsv`), looked up through craft-libs' `craft-i18n` crate and embedded from the pinned commit (`craft-i18n.rev`); strings other Crafting Apps already translate in the shared catalog now show translated; the "Open" paragraph-spacing preset no longer shows the file verb |
 | 2026-10-23 | trivial | Lookup, context, template, style-name and command-search tests use inline fixture catalogs or the pseudo-language; tests that asserted one language's catalog wording removed |
-| 2026-10-23 | trivial | Interface-language tests: a missing translation falls back to English and never fails a test; `cargo xtask i18n-report` (part of `cargo xtask ci`) prints the strings each language lacks; single-language coverage tests removed |
+| 2026-10-23 | trivial | Interface-language tests: a missing translation falls back to English and never fails a test; `cargo xtask i18n-report` prints the strings each language lacks, as `cargo xtask ci` does; single-language coverage tests removed |
 | 2026-10-23 | trivial | Interface audit: strings a catalog lacks are printed per language, for every language, instead of failing for Russian, Hungarian, Turkish and Bulgarian |
 | 2026-10-22 | minor | Spanish proofing (#3360, #3553): es-ES, es-MX, es-419 and es-UY each read their installed Hunspell dictionary (RLA-ES, not bundled), Czech's dictionary-driven suggestions, Uruguayan `vos` forms (imperatives included), repeated-word, spacing and opening-mark checks with Spanish messages; Review › Language, the status bar, Set Proofing Language and File › Options › Proofing list the four varieties, and a Spanish interface writes new documents in the region's Spanish; estimates unchanged |
 | 2026-10-21 | trivial | Japanese row: ruby (Phonetic Guide) is supported over its base text and HTML export/import keeps it (#1681); the row had listed ruby as missing |

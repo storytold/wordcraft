@@ -25,8 +25,10 @@ impl FontDb {
         v
     }
 
-    /// [`FontDb::families`] lowercased, kept until the generation, the loaded face count or the
-    /// font folder scan changes, so a lookup against a private database doesn't rebuild it.
+    /// Every name [`FontDb::has_family`] accepts, lowercased: [`FontDb::families`] plus the
+    /// localized family names and the full and PostScript face names of loaded and cataloged
+    /// faces. Kept until the generation, the loaded face count or the font folder scan changes,
+    /// so a fallback-list lookup doesn't rebuild it or scan the catalog per candidate (#11435).
     pub(crate) fn family_set(&self) -> Arc<std::collections::HashSet<String>> {
         #[cfg(not(target_arch = "wasm32"))]
         let scans = self.catalog_gen.load(Ordering::Acquire);
@@ -38,7 +40,18 @@ impl FontDb {
         if let Some(m) = memo.as_ref().filter(|m| m.key == key) {
             return Arc::clone(&m.set);
         }
-        let set: Arc<std::collections::HashSet<String>> = Arc::new(self.families().into_iter().map(|f| f.to_ascii_lowercase()).collect());
+        let mut set: std::collections::HashSet<String> = self.families().into_iter().map(|f| f.to_ascii_lowercase()).collect();
+        let mut add_aliases = |full: &Option<String>, postscript: &Option<String>, local: &[LocalName]| {
+            set.extend(full.iter().chain(postscript).chain(local.iter().map(|n| &n.name)).map(|n| n.to_ascii_lowercase()));
+        };
+        for f in self.read_faces().iter() {
+            add_aliases(&f.full_name, &f.postscript, &f.local_names);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        for c in self.read_catalog().iter() {
+            add_aliases(&c.full_name, &c.postscript, &c.local);
+        }
+        let set = Arc::new(set);
         *memo = Some(FamilySetMemo { key, set: Arc::clone(&set) });
         set
     }

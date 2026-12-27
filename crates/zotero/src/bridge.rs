@@ -235,14 +235,11 @@ impl Bridge {
                 let snapped = collapsed.then(|| s.doc.past_field_ends(&s.sel.focus));
                 let at = snapped.as_ref().unwrap_or(&from);
                 let list = self.fields(s);
-                // The innermost field holding the caret: the last one starting before it.
-                let hit = list.iter().enumerate().rfind(|(_, f)| f.contains(at)).or_else(|| {
-                    if collapsed {
-                        None
-                    } else {
-                        list.iter().enumerate().rfind(|(_, f)| f.content_start() < f.end && from == f.start && (to == f.end || to == f.after()))
-                    }
-                });
+                // A selection spanning exactly one field, markers included, means that field, even
+                // when another field encloses it. Otherwise the innermost field holding the caret:
+                // the last one starting before it.
+                let spanned = |f: &ZField| !collapsed && f.content_start() < f.end && from == f.start && (to == f.end || to == f.after());
+                let hit = list.iter().enumerate().rfind(|(_, f)| spanned(f)).or_else(|| list.iter().enumerate().rfind(|(_, f)| f.contains(at)));
                 Ok(match hit {
                     Some((k, f)) => json!([self.ids.get(k).copied().unwrap_or(0), f.code, f.note_index]),
                     None => Value::Null,

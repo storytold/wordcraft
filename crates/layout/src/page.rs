@@ -685,7 +685,7 @@ pub(crate) fn foot_top_for(ctx: &mut Ctx, sect: &SectionProps, footer: Option<u3
             }
             _ => None,
         })
-        .fold(top, f32::min)
+        .fold(top - laid.reach_above, f32::min)
 }
 
 /// Where a box of laid-out items sits on its page, for floating objects positioned relative to

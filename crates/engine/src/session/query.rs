@@ -1,7 +1,77 @@
 use super::doc_state::{CellRange, EDIT_MARKS, Selection};
 use super::{CharProps, Document, PartKind, Path, Pos, Session, StoryRef, ViewMode, untitled_name};
 
+use std::sync::{Arc, Mutex, PoisonError};
+
+#[derive(Default)]
+pub(super) struct TextBoxAnchorReads {
+    last: Option<((u64, u64, u32, u64), Pos)>,
+    mutating_command: bool,
+}
+
+struct TextBoxAnchorScope {
+    reads: Arc<Mutex<Option<TextBoxAnchorReads>>>,
+    previous: Option<TextBoxAnchorReads>,
+}
+
+impl Drop for TextBoxAnchorScope {
+    fn drop(&mut self) {
+        *self.reads.lock().unwrap_or_else(PoisonError::into_inner) = self.previous.take();
+    }
+}
+
+struct TextBoxAnchorCommand {
+    reads: Arc<Mutex<Option<TextBoxAnchorReads>>>,
+    previous: bool,
+}
+
+impl Drop for TextBoxAnchorCommand {
+    fn drop(&mut self) {
+        if let Some(reads) = self.reads.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            reads.mutating_command = self.previous;
+        }
+    }
+}
+
 impl Session {
+    /// Share successful anchor reads during one UI pass. Commands bypass these reads while they
+    /// mutate so an edit followed by another query in the same dispatch sees the live document.
+    pub fn reuse_text_box_anchors(&self) -> impl Drop + use<> {
+        let reads = Arc::clone(&self.text_box_anchor_reads);
+        let previous = reads.lock().unwrap_or_else(PoisonError::into_inner).replace(TextBoxAnchorReads::default());
+        TextBoxAnchorScope { reads, previous }
+    }
+
+    pub(super) fn suspend_text_box_anchor_reuse_for_command(&self) -> impl Drop + use<> {
+        let reads = Arc::clone(&self.text_box_anchor_reads);
+        let previous = reads.lock().unwrap_or_else(PoisonError::into_inner).as_mut().is_some_and(|cache| {
+            let previous = cache.mutating_command;
+            cache.mutating_command = true;
+            previous
+        });
+        TextBoxAnchorCommand { reads, previous }
+    }
+
+    pub(crate) fn text_box_anchor(&self, part: u32) -> Option<Pos> {
+        let mut reads = self.text_box_anchor_reads.lock().unwrap_or_else(PoisonError::into_inner);
+        let (Some(epoch), Some(cache)) = (self.text_box_anchor_epoch, reads.as_mut()) else {
+            drop(reads);
+            return self.doc.text_box_anchor(part);
+        };
+        if cache.mutating_command {
+            drop(reads);
+            return self.doc.text_box_anchor(part);
+        }
+        let key = (self.document_id(), self.rev(), part, epoch);
+        if let Some((cached, pos)) = &cache.last
+            && *cached == key
+        {
+            return Some(pos.clone());
+        }
+        let pos = self.doc.text_box_anchor(part)?;
+        cache.last = Some((key, pos.clone()));
+        Some(pos)
+    }
     /// Remember the caret as the place of an edit, for Go Back. Edits in the same paragraph as
     /// the last one (typing on) update that place rather than adding one.
     pub(super) fn note_edit(&mut self) {
@@ -699,4 +769,75 @@ fn adjust_offset(before: &str, after: &str, off: usize, is_end: bool, hint_off: 
         ta_start
     };
     Some(mapped)
+}
+
+#[cfg(test)]
+mod text_box_anchor_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mutating_command_reads_anchor_again_after_body_edit_before_touch() {
+        let mut session = Session::new(Document::from_text("Body"));
+        let result = session.run("insert.textBox", &json!({"text": "Box"})).unwrap();
+        let part = u32::try_from(result["story"].as_u64().unwrap()).unwrap();
+        let _ribbon = session.reuse_text_box_anchors();
+        let before = session.text_box_anchor(part).unwrap();
+        let rev = session.rev();
+        session.registry = Arc::new(crate::Registry::new(vec![crate::CommandSpec::new(
+            "test.editAndQueryTextBoxAnchor",
+            "Edit and query text box anchor",
+            "Test",
+            |session, params| {
+                let part = u32::try_from(params["part"].as_u64().unwrap()).unwrap();
+                let before = session.text_box_anchor(part).unwrap();
+                let rev = session.rev();
+                session.doc.insert_text(&Pos::body(0, 0), "changed ", &CharProps::default()).unwrap();
+                let after = session.text_box_anchor(part).unwrap();
+                assert_ne!(after, before);
+                assert_eq!(session.rev(), rev);
+                Ok(json!({"anchor": after}))
+            },
+        )]));
+        let result = session.run("test.editAndQueryTextBoxAnchor", &json!({"part": part})).unwrap();
+        assert_ne!(result["anchor"], serde_json::to_value(&before).unwrap());
+        assert_ne!(session.rev(), rev);
+        let after = session.text_box_anchor(part).unwrap();
+        assert_ne!(after, before);
+        assert_eq!(result["anchor"], serde_json::to_value(&after).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod text_box_anchor_rollback_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scoped_text_box_anchors_refresh_after_rollback_and_revision_reuse() {
+        let mut session = Session::new(Document::from_text("Body"));
+        let info = session.run("insert.textBox", &json!({"text": "Box"})).unwrap();
+        let part = u32::try_from(info["story"].as_u64().unwrap()).unwrap();
+        let saved_doc = session.doc.clone();
+        let saved_rev = session.rev();
+        let start = Pos::body(0, 0);
+        let props = CharProps::default();
+        let _outer = session.reuse_text_box_anchors();
+        session.doc.insert_text(&start, "discarded ", &props).unwrap();
+        session.touch();
+        let temporary_rev = session.rev();
+        let stale = session.text_box_anchor(part).unwrap();
+        let inner = session.reuse_text_box_anchors();
+        assert_eq!(session.text_box_anchor(part).as_ref(), Some(&stale));
+        session.doc = saved_doc;
+        session.restore_rev(saved_rev);
+        session.doc.insert_text(&start, "kept ", &props).unwrap();
+        session.touch();
+        assert_eq!(session.rev(), temporary_rev);
+        let fresh = session.doc.text_box_anchor(part).unwrap();
+        assert_ne!(fresh, stale);
+        assert_eq!(session.text_box_anchor(part).as_ref(), Some(&fresh));
+        drop(inner);
+        assert_eq!(session.text_box_anchor(part), Some(fresh));
+    }
 }

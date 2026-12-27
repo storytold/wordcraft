@@ -633,6 +633,23 @@ fn typed_multi_letter_scripts_stay_whole() {
 }
 
 #[test]
+fn typed_stacked_scripts_nest_to_the_right() {
+    // #6074, Word for Windows (build 16.0.20527): `a^b^c` + Space builds a^(b^c).
+    use wordcraft_doc::math::ScriptKind;
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "a^b^c "})).unwrap();
+    let nodes = nodes_of(&s, &s.math.as_ref().unwrap().at).unwrap();
+    let [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }] = &nodes[..] else { panic!("{nodes:#?}") };
+    assert!(matches!(base.as_slice(), [MNode::Run(r)] if r.text == "a"), "{nodes:#?}");
+    assert!(
+        matches!(sup.as_slice(), [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }]
+            if matches!(base.as_slice(), [MNode::Run(r)] if r.text == "b") && matches!(sup.as_slice(), [MNode::Run(r)] if r.text == "c")),
+        "{nodes:#?}"
+    );
+}
+
+#[test]
 fn a_built_script_keeps_the_letter_typed_after_it() {
     // #1609 review: `x_i y ` built x_{iy}: the letter after a script is its own item.
     let mut s = session();
@@ -795,6 +812,7 @@ fn equation_delete_surrounding_refuses_partial_progress() {
     let session_token = s.math.as_ref().unwrap().session;
     let at = s.math.as_ref().unwrap().at.clone();
     let depth = s.undo_depth();
+    let repeat = s.last_command.clone();
     let err = s.run("equation.deleteSurrounding", &json!({"before": 3, "after": 0})).unwrap_err();
     assert!(err.to_string().contains("cannot delete"), "{err}");
     assert_eq!(linear(&s), "ab", "the whole request is refused, no prefix applied");
@@ -803,7 +821,7 @@ fn equation_delete_surrounding_refuses_partial_progress() {
     assert_eq!(m.session, session_token);
     assert_eq!(m.at, at);
     assert!(!s.ime_edit_outcome().classified, "a refusal has no outcome");
-    assert_eq!(s.last_command.as_ref().map(|(id, _)| id.as_str()), Some("equation.deleteSurrounding"), "only the pre-dispatch Repeat record remains");
+    assert_eq!(s.last_command, repeat, "Repeat still names the last successful command");
 }
 
 /// Zero or oversized counts and deletions from an empty equation are refused without mutation;

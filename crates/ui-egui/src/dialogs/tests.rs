@@ -2310,6 +2310,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         "enclose",
         "phonetic",
         "asianTypography",
+        "paragraphSort",
         "tabs",
         "borders",
         "pageBorders",
@@ -2359,7 +2360,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         assert!(is_open(&a, "find"), "{name} opens the one Find and Replace dialog");
     }
     // Needs a selected chart: nothing opens without one.
-    for name in ["changeChartType", "chartData", "nonsense"] {
+    for name in ["changeChartType", "chartData", "chartTitle", "nonsense"] {
         let mut a = app_with("x");
         assert!(super::open(&mut a, name, &json!({})).is_none(), "{name}: no dialog");
         assert!(open_keys(&a).is_empty(), "{name}: nothing is open");
@@ -3801,4 +3802,22 @@ fn modify_style_for_new_documents_with_a_read_only_template() {
     assert!(is_open(h.state(), "modifyStyle"), "the dialog stays open");
     let fields = fields_of(h.state(), "modifyStyle");
     assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
+}
+
+#[test]
+fn special_characters_uses_the_dialog_width_for_names_and_shortcuts() {
+    let mut h = app_harness(app_with("Text"));
+    h.run_steps(3);
+    super::open(h.state_mut(), "specialCharacters", &json!({})).unwrap();
+    h.run_steps(5);
+    use egui::accesskit::Role;
+    let dialog = h.get_by_role_and_label(Role::Dialog, "Symbol").rect();
+    let table = h.get_by_role_and_label(Role::Table, "Special Characters").rect();
+    let names = h.get_by_role_and_label(Role::ColumnHeader, "Special Characters").rect();
+    let shortcuts = h.get_by_role_and_label(Role::ColumnHeader, "Shortcut key:").rect();
+    assert!(dialog.contains_rect(table) && table.contains_rect(shortcuts));
+    assert!(names.right() <= shortcuts.left());
+    let left = table.left() - dialog.left();
+    let right = dialog.right() - table.right();
+    assert!(right <= left * 2.0, "table {table:?} leaves unused space in {dialog:?}");
 }

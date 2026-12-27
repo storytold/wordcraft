@@ -1,4 +1,5 @@
 use craft::behavior::{EditEvent, IconId, Selection};
+use craft::keymap::{Chord, Key, Mods};
 use craft::review::ThreadId;
 use craft::review::ui::CommentsPanelState;
 use craft::ui::buttons::Button;
@@ -58,7 +59,7 @@ fn card(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, c: &Value, kept_
     }
     let is_new_unsaved = !resolved && saved_empty && app.canvas.new_comments.contains(&(document, id));
     comment_field(app, ui, id, resolved, kept_draft.is_some(), is_new_unsaved);
-    let open_key = egui::Id::unique(("comment_reply_open", document, id));
+    let open_key = reply_open_key(document, id);
     let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
         if !is_new_unsaved && Button::new(tl!("Go to").to_owned()).show(ui).clicked() {
@@ -236,7 +237,6 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, id: u32, resolved: bool, draft_
         app.canvas.focus_pending = false;
     }
     let has_focus = ui.memory(|m| m.has_focus(field));
-    let save_shortcut = editable && has_focus && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
     // Read-only cards still take focus so the user can select and copy their text.
     let out = TextField::new(tl!("Comment").to_owned(), Bind::given(shown.clone()))
         .id(field)
@@ -249,6 +249,8 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, id: u32, resolved: bool, draft_
     // A click or Tab into the card's text picks its comment, so its range is outlined on the page (#10108).
     pick_while_focused(app, ui, field, id);
     if !editable {
+        // A read-only card takes the keyboard too, so it holds Ctrl+Enter as well, with nothing to send.
+        command_enter(ui.ctx(), field);
         return;
     }
     let mut cancelled = false;
@@ -265,7 +267,7 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, id: u32, resolved: bool, draft_
     }
     let is_editing = draft_of(app, id).is_some() || has_focus || is_new_unsaved;
     let latest = draft_of(app, id).unwrap_or(shown);
-    let mut saved = save_shortcut;
+    let mut saved = command_enter(ui.ctx(), field);
     if editable && is_editing {
         let can_save = !latest.trim().is_empty();
         Row::new().wrap(true).show(ui, |ui, _| {
@@ -295,6 +297,16 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, id: u32, resolved: bool, draft_
             let _ = app.run("review.deleteComment", json!({"id": id}));
         }
     }
+}
+
+/// Holds Ctrl+Enter (Cmd+Enter on a Mac) for the pane's comment or reply field `field` while it has the keyboard, and
+/// says whether it was pressed in this pass: it sends the field's text, as a comment box does. The document binds the
+/// chord to Page Break, and a chord the app binds runs even while a field is typed in, so without the hold it would
+/// also put a page break in the body (#7907).
+fn command_enter(ctx: &egui::Context, field: egui::Id) -> bool {
+    let chord = Chord::new(Mods::CMD, Key::Enter);
+    craft::ui::runtime::keys::claim(ctx, field, chord);
+    craft::ui::runtime::keys::take_claimed(ctx, field, chord)
 }
 
 /// Picks comment `id` while its card's `field` has the focus. Each arrival of the focus announces it again, though the
@@ -368,9 +380,25 @@ fn reply_id(document: u64, id: u32) -> egui::Id {
     egui::Id::unique(("comment_reply", document, id))
 }
 
-/// A field for replying to a comment. When its value lands a non-empty reply is posted with
-/// `review.reply`; returns true when the field is done (posted, left empty or abandoned). A refused reply
-/// keeps the field open with its text.
+/// Where comment `id`'s card notes that it shows its reply field.
+fn reply_open_key(document: u64, id: u32) -> egui::Id {
+    egui::Id::unique(("comment_reply_open", document, id))
+}
+
+/// Whether a reply field of the open Comments pane in the thread rooted at `root` has the keyboard. The reply typed
+/// there is the selected thread's draft, and the pane posts it when the field is done with it, so the balloons leave it
+/// alone. A reply field still open from before the pane was closed doesn't count: the balloons then write back what was
+/// typed in their own fields of that thread, as when the pane opens over a selected balloon.
+pub(crate) fn replying_in_pane(app: &WordApp, ctx: &egui::Context, root: u32) -> bool {
+    let document = app.session.document_id();
+    let open = |id: u32| ctx.data(|d| d.get_temp::<bool>(reply_open_key(document, id))).unwrap_or(false);
+    let typing = |id: u32| open(id) && focus::has(ctx, reply_id(document, id));
+    app.session.view.comments_pane && app.session.doc.comments.keys().any(|&id| thread_root(&app.session.doc, id) == root && typing(id))
+}
+
+/// A field for replying to a comment. Enter starts a new line in it. A non-empty reply is posted with `review.reply`
+/// when the field's value lands (focus leaves it) or on Ctrl+Enter (Cmd+Enter on a Mac); returns true when the field is
+/// done (posted, left empty or abandoned). A refused reply keeps the field open with its text.
 fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
     let thread = thread_of(app, id);
     let selected = app.canvas.comments.selected.lead.as_ref().is_some_and(|t| t.0 == thread.0);
@@ -409,6 +437,9 @@ fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
             }
             _ => {}
         }
+    }
+    if command_enter(ui.ctx(), field) {
+        done = commit_reply(app, id).is_ok();
     }
     done
 }

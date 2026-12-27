@@ -329,6 +329,22 @@ fn recovery_page_keeps_dismissed_copies_and_confirms_discard() {
 
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
+fn reclaiming_save_backups_is_confirmed_first() {
+    let (app, root) = recovery_app();
+    let mut h = recovery_harness(app);
+    settle_recovery(&mut h);
+    h.state_mut().run("ui.recoveryReclaim", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("reclaimBackups")), "reclaiming is confirmed first");
+    h.state_mut().run("ui.recoveryReclaim", json!({"answer": "cancel"})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().dialog_host.open_dialogs().iter().all(|d| d.key.as_deref() != Some("reclaimBackups")));
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
 fn recovery_restore_opens_beside_unsaved_work_without_autosave_permission() {
     let (app, root) = recovery_app();
     let mut h = recovery_harness(app);
@@ -533,6 +549,38 @@ fn an_unusable_saved_folder_falls_back_to_the_apps_own() {
     a.session.prefs.user_templates_folder = Some(own.to_string_lossy().into_owned());
     assert_eq!(a.user_templates_dir(), Some(own.clone()));
     let _ = std::fs::remove_dir_all(&own);
+}
+
+/// #4913: the context menu acts on the row it was opened for, even when another
+/// document was previously focused. The full path is plain text, not a document copy.
+#[test]
+fn recent_menu_copies_the_right_clicked_path_on_home_and_open() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::ClipboardHandle;
+
+    for page in ["home", "open"] {
+        let mut a = new_app();
+        a.start_screen();
+        a.ui.recent = vec!["/tmp/first.docx".into(), "/tmp/Reports/Quarterly plan.docx".into()];
+        let list = a.ui.recent.clone();
+        a.run("ui.backstage", json!({"value": true, "page": page})).unwrap();
+        let mut h = crate::test_harness::builder_with(|| crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default())))
+            .with_size(egui::vec2(1440.0, 900.0))
+            .build_eframe(move |_| a);
+        h.run_steps(4);
+        recent_row(&h, "first.docx").unwrap().focus();
+        h.run_steps(2);
+        recent_row(&h, "Quarterly plan.docx").unwrap().click_secondary();
+        h.run_steps(3);
+        h.get_by_label("Copy path").click();
+        h.run_steps(4);
+        let clip = ClipboardHandle::of(&h.ctx);
+        assert_eq!(clip.read_text().unwrap().as_deref(), Some(list[1].as_str()), "{page}");
+        assert_eq!(h.state().ui.recent, list);
+        assert!(h.state().ui.backstage && !h.state().has_document(), "{page}: copying does not open a file");
+        assert!(h.state_mut().run("ui.recentCopyPath", json!({"path": "/tmp/unlisted.docx"})).is_err());
+        assert_eq!(clip.read_text().unwrap().as_deref(), Some(list[1].as_str()), "an unlisted path cannot overwrite the clipboard");
+    }
 }
 
 /// A recent row's Remove (the Delete key on the focused row) and Clear Recent Files (the row's

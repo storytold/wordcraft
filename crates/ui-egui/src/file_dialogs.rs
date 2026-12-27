@@ -128,7 +128,7 @@ pub(crate) enum AfterPick {
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
     Export { ext: String },
     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
-    PrintPdf { settings: Value },
+    PrintPdf { document: u64, settings: Value },
     /// Save this embedded object's file there (#8823), if the window still shows `document`. The
     /// bytes are taken when the dialog opens, so a selection change meanwhile can't swap the file.
     Embedded { document: u64, bytes: std::sync::Arc<Vec<u8>> },
@@ -532,6 +532,12 @@ impl WordApp {
                     // An export is a copy: the document keeps its own file and changes (#6131).
                     self.run("file.saveAs", json!({"path": path, "format": format, "copy": true}))
                 } else {
+                    let suffix = std::path::Path::new(&path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+                    if wordcraft_engine::io::is_word_package(&suffix.to_ascii_lowercase()) && self.session.doc.has_radio_controls() {
+                        self.clear_export_error();
+                        crate::dialogs::prompts::open_radio_export(self, path);
+                        return Ok(json!({"pending": "exportRadioChoices"}));
+                    }
                     // An export is a copy: the document keeps its own file and changes (#6131).
                     self.run("file.saveAs", json!({"path": path, "copy": true}))
                 };
@@ -544,8 +550,13 @@ impl WordApp {
                 }
                 r
             }
-            AfterPick::PrintPdf { settings } => {
+            AfterPick::PrintPdf { document, settings } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if document != self.session.document_id() {
+                    let error = tl!("The document changed while the file dialog was open.").to_string();
+                    self.status(error.clone());
+                    return Err(error);
+                }
                 let mut params = settings;
                 params["path"] = json!(path);
                 let r = self.run("file.printPdf", params);
@@ -623,6 +634,25 @@ impl WordApp {
     fn fail_save_as(&mut self, error: &str) {
         self.status(error.to_string());
         self.backstage_state.save_as_error = Some(error.to_string());
+    }
+
+    /// Finish a radio export only for the document and revision shown in the confirmation.
+    pub(crate) fn finish_radio_export(&mut self, document: u64, revision: u64, path: String) {
+        if (self.session.document_id(), self.session.rev()) != (document, revision) {
+            self.fail_export(tl!("The document changed. Choose Export again to confirm the current document.").to_string());
+            return;
+        }
+        match self.run("file.saveAs", json!({"path": path, "copy": true, "flattenRadioControls": true})) {
+            Ok(result) => {
+                self.clear_export_error();
+                if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+                    self.status_long(tl!(warning));
+                }
+            }
+            Err(error) => {
+                self.fail_export(error);
+            }
+        }
     }
 
     /// An export failed or was refused: say so on the status bar and, for the Export page,
@@ -809,16 +839,27 @@ impl WordApp {
     /// File › Print › Save these pages as PDF: ask where, then write the pages the print
     /// settings choose.
     pub(crate) fn print_pdf_dialog(&mut self) {
+        let _ = self.pick_print_pdf();
+    }
+
+    pub(crate) fn pick_print_pdf(&mut self) -> Result<Value, String> {
         let name = format!("{}.pdf", self.title_stem());
-        let settings = match self.print.pdf_params(crate::printing::printer_name(&self.printing.settings)) {
+        let mut settings = match self.print.pdf_params(crate::printing::printer_name(&self.printing.settings)) {
             Ok(settings) => settings,
             Err(error) => {
-                self.status(error);
-                return;
+                self.status(error.clone());
+                return Err(error);
             }
         };
+        // Print Markup is a print setting too: keep the choice the dialog opened with, so a
+        // later change can't put tracked changes or comments into a copy asked for without them.
+        settings["markup"] = json!(self.session.prefs.print_markup);
         let req = PickRequest::save("export").file_name(name).suggested_extension("pdf").filter(tl!("PDF"), &["pdf"]);
-        let _ = self.ask_file(req, AfterPick::PrintPdf { settings });
+        match self.ask_file(req, AfterPick::PrintPdf { document: self.session.document_id(), settings }) {
+            Asked::Pending => Ok(json!({"pending": "printPdf"})),
+            Asked::Done(result) => result,
+            Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
+        }
     }
 
     pub(crate) fn open_dialog(&mut self) {
