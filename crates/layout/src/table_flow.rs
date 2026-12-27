@@ -405,19 +405,18 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let mut advances_left = pb.cols.len().max(1);
         loop {
             pb.advance(block, body_top);
-            let top = pb.y;
             let ((first, leading), header_bottom) = first_painted_row(row, headers);
             let (x, bottom) =
                 if inline { inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading), false) } else { None }
                     .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
             let room = pb.bottom.min(bottom) - pb.y - headers;
-            // At an unobstructed region's top, retain the ordinary oversized-row fallback.
-            // If a drawing shortened or moved the band, check the content and repeated headers.
-            let unobstructed_top = bottom >= pb.bottom && pb.y <= top;
+            // A continuous section can leave every column on this page short (#12250).
+            // Only a full-height column can take the oversized-row fallback unconditionally.
+            let unobstructed_top = bottom >= pb.bottom && pb.at_page_top();
             let fits_band = || {
                 header_bottom <= headers + room + 0.01
-                    && t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - top - headers, true))
-                    && !kept_next_cannot_start(ri, room, pb.bottom - top - headers, true)
+                    && t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - body_top - headers, true))
+                    && !kept_next_cannot_start(ri, room, pb.bottom - body_top - headers, true)
             };
             if advances_left == 0 || unobstructed_top || fits_band() {
                 return (x, bottom);
@@ -518,7 +517,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let first = header_rows.len();
     if !header_rows.is_empty()
         && ctx.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT
-        && (!pb.at_top() || fragment_bottom < pb.bottom)
+        && (!pb.at_page_top() || fragment_bottom < pb.bottom)
         && let Some(row) = tl.rows.get(first)
     {
         let room = pb.bottom.min(fragment_bottom) - pb.y - repeated_height;
@@ -549,7 +548,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         }
     }
     // For the move-on rule, the table's own header rows at the top of a page leave it empty.
-    let table_at_top = pb.at_top();
+    let table_at_top = pb.at_page_top();
     // The room a merge starting in row `ri` has on a page with `room` left: down to the bottom of
     // the last of its rows placed there (#8529), or to the page's bottom where a row splits. The
     // rows placed are those that fit whole and stay with the rows they are kept with, up to a row
@@ -608,7 +607,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
             let defer_kept = pb.y + cur.height <= bottom + 0.01
                 && !pb.web
-                && (obstructed || (!pb.at_top() && !fresh))
+                && (obstructed || (!pb.at_page_top() && !fresh))
                 && rest.is_none()
                 && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed);
             // A row another row follows needs room for the border below it too (measured in Word).
@@ -620,7 +619,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let room = bottom - pb.y;
             // Its first part on a page that already holds something leaves no cell empty
             // (#4272): moving on can give the cell room there.
-            let first_part = rest.is_none() && (obstructed || (!pb.at_top() && !fresh && !under_top_headers));
+            let first_part = rest.is_none() && (obstructed || (!pb.at_page_top() && !fresh && !under_top_headers));
             let moves_on = first_part && short_of_min(ri, room);
             // A row that fits the room but for the border below it is still placed whole.
             let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
@@ -639,7 +638,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 // Like Word, a row that does not fit on an empty page, or under the header rows
                 // repeated there, can run into the bottom margin. A drawing boundary requires
                 // another fragment before the rest of the row can be placed.
-                None if !obstructed && (pb.at_top() || fresh) => break,
+                None if !obstructed && (pb.at_page_top() || fresh) => break,
                 None => {}
             }
             let next = rest.as_ref().unwrap_or(row);

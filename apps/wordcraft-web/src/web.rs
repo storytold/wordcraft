@@ -312,11 +312,6 @@ fn services(host: &Host, ctx: egui::Context, dirty: Rc<Cell<bool>>, messages: Rc
     }
 }
 
-/// Most local fonts one Load System Installed Fonts installs (a designer's machine has thousands).
-const MAX_SYSTEM_FONTS: usize = 500;
-/// Most font bytes one Load System Installed Fonts reads into memory (wasm memory is small).
-const MAX_SYSTEM_FONT_BYTES: usize = 256 << 20;
-
 /// Most failed local fonts named (index and reason) in the one summary warning.
 const MAX_SKIPPED_FONT_EXAMPLES: usize = 3;
 
@@ -343,7 +338,7 @@ impl SkippedFonts {
 }
 
 /// Query the browser's Local Font Access API (`window.queryLocalFonts()`) and install the faces
-/// into the global font database, up to [`MAX_SYSTEM_FONTS`] faces and [`MAX_SYSTEM_FONT_BYTES`].
+/// into the global font database, as far as [`crate::font_order::FontBudget`] lets it.
 fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, preferred: BTreeSet<String>) {
     wasm_bindgen_futures::spawn_local(async move {
         let Some(window) = web_sys::window() else {
@@ -380,16 +375,15 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
         let order = crate::font_order::prioritized_indices(font_list.length(), &preferred, |i| {
             js_sys::Reflect::get(&font_list.get(i), &family_property).ok().and_then(|family| family.as_string())
         });
-        let mut loaded = 0usize;
-        let mut total_bytes = 0usize;
+        let mut budget = crate::font_order::FontBudget::default();
         let mut skipped = SkippedFonts::default();
         // Fonts read but left out by a byte limit or refused by the font database (not duplicates).
         let mut left_out = 0usize;
         // Fonts looked at: a limit can stop the scan before the end of the list.
         let mut examined = 0u32;
         for i in order {
-            if loaded >= MAX_SYSTEM_FONTS || total_bytes >= MAX_SYSTEM_FONT_BYTES {
-                log::warn!("local fonts: stopped after {loaded} fonts ({total_bytes} bytes)");
+            if budget.is_spent() {
+                log::warn!("local fonts: stopped after {} fonts ({} bytes)", budget.fonts, budget.bytes);
                 break;
             }
             examined += 1;
@@ -428,7 +422,7 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
             };
             // Skip a face too big on its own or for what is left of the budget, before reading it.
             let size = blob.size().clamp(0.0, usize::MAX as f64) as usize;
-            if size > wordcraft_fonts::MAX_FONT_FILE_BYTES || total_bytes.saturating_add(size) > MAX_SYSTEM_FONT_BYTES {
+            if size > wordcraft_fonts::MAX_FONT_FILE_BYTES || !budget.has_room_for(size) {
                 left_out += 1;
                 continue;
             }
@@ -444,15 +438,15 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
                 left_out += 1;
                 continue;
             }
-            total_bytes = total_bytes.saturating_add(bytes.len());
             let ps_name = js_sys::Reflect::get(&font_data, &wasm_bindgen::JsValue::from_str("postscriptName"))
                 .ok()
                 .and_then(|v| v.as_string())
                 .unwrap_or_else(|| format!("local-font-{i}"));
             let name = format!("{ps_name}.ttf");
-            match wordcraft_fonts::FontDb::global().install_font(&name, &bytes) {
-                Ok(_) => loaded += 1,
-                Err(wordcraft_fonts::UserFontError::AlreadyAvailable(_)) => {}
+            let result = wordcraft_fonts::FontDb::global().install_font(&name, &bytes);
+            budget.record(bytes.len(), &result);
+            match result {
+                Ok(_) | Err(wordcraft_fonts::UserFontError::AlreadyAvailable(_)) => {}
                 Err(e) => {
                     left_out += 1;
                     log::warn!("local font {name} skipped: {e}");
@@ -461,7 +455,7 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
         }
         skipped.warn();
         // "Already available" only when the browser listed fonts and every one was looked at and was a duplicate.
-        let msg = match local_font_status::local_font_status(font_list.length(), examined, loaded, skipped.count.saturating_add(left_out)) {
+        let msg = match local_font_status::local_font_status(font_list.length(), examined, budget.fonts, skipped.count.saturating_add(left_out)) {
             local_font_status::LocalFontStatus::Loaded(count) => {
                 wordcraft_ui_egui::i18n::fmt(wordcraft_ui_egui::i18n::t("Loaded {count} system fonts."), &[("count", &count.to_string())])
             }
