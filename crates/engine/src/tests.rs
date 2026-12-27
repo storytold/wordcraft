@@ -3810,6 +3810,46 @@ fn cut_clears_the_cells_a_merged_cell_widens_the_copy_to() {
     assert_eq!(cells[4..], ["C2", "A3", "B3", "C3"], "the rest stays");
 }
 
+/// A column with a cell merged across the table is not the whole table: Backspace and Delete Columns take that column alone,
+/// as without a merged cell, and Cut leaves the table.
+#[test]
+fn a_column_with_a_cell_merged_across_is_not_the_whole_table() {
+    let cells = |s: &Session| body_table_cells(s).concat();
+    for merged in [None, Some(0), Some(1), Some(2)] {
+        let mut s = table3_doc();
+        if let Some(row) = merged {
+            select_table_cells(&mut s, (row, row), (0, 2));
+            run(&mut s, "table.merge", json!({}));
+        }
+        let before = cells(&s);
+        for (col, letter) in ["A", "B", "C"].into_iter().enumerate() {
+            // The merged cell holds the text of its three cells.
+            let is_merged = |cell: &String| cell.len() > 2;
+            let kept: Vec<String> = before.iter().filter(|cell| is_merged(cell) || !cell.starts_with(letter)).cloned().collect();
+            let emptied: Vec<String> =
+                before.iter().map(|cell| if is_merged(cell) || cell.starts_with(letter) { String::new() } else { cell.clone() }).collect();
+            // The merged cell widens what Cut takes to every column.
+            let cut = if merged.is_some() { vec![String::new(); before.len()] } else { emptied.clone() };
+            for (command, left) in [("text.backspace", &kept), ("table.deleteColumn", &kept), ("text.delete", &emptied), ("edit.cut", &cut)] {
+                select_table_cells(&mut s, (0, 2), (col, col));
+                run(&mut s, command, json!({}));
+                assert_eq!(cells(&s), *left, "{command}, column {letter}, merged row {merged:?}");
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(cells(&s), before, "one undo step: {command}, column {letter}, merged row {merged:?}");
+            }
+        }
+    }
+    // Every row one cell: the selected column has every cell, and is the table.
+    let mut s = table3_doc();
+    for row in 0..3 {
+        select_table_cells(&mut s, (row, row), (0, 2));
+        run(&mut s, "table.merge", json!({}));
+    }
+    select_table_cells(&mut s, (0, 2), (0, 0));
+    run(&mut s, "edit.cut", json!({}));
+    assert_eq!(body_table_cells(&s), Vec::<Vec<String>>::new());
+}
+
 /// #1744 review: an empty cell's selection enables Cut but not the Spike, which takes text only.
 #[test]
 fn spike_stays_disabled_on_an_empty_cell_selection() {
@@ -3930,6 +3970,78 @@ fn cut_and_copy_are_disabled_without_a_selection() {
     run(&mut s, "select.text", json!({"text": "Hello"}));
     for id in ["edit.cut", "edit.copy"] {
         assert!(s.why_disabled(id).is_none(), "{id} with a selection");
+    }
+}
+
+/// Merge A1 and B1, then remove C3 without shrinking the grid. Start in B3.
+fn table_with_a_short_last_row() -> Session {
+    let mut s = table3_doc();
+    select_table_cells(&mut s, (0, 0), (0, 1));
+    run(&mut s, "table.merge", json!({}));
+    select_table_cells(&mut s, (2, 2), (2, 2));
+    run(&mut s, "table.deleteCells", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 2, 1, 0], "off": 0}}));
+    s
+}
+
+#[test]
+fn deleting_columns_from_a_short_row_keeps_the_column_beyond_it() {
+    let mut s = table_with_a_short_last_row();
+    run(&mut s, "table.selectRow", json!({}));
+    let before = s.doc.clone();
+    run(&mut s, "table.deleteColumn", json!({}));
+    assert_eq!(table_texts(&s), [["C1"], ["C2"]]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn cutting_the_column_ending_in_a_short_row_clears_every_cell_it_copies() {
+    let mut s = table_with_a_short_last_row();
+    run(&mut s, "table.selectColumn", json!({}));
+    let before = s.doc.clone();
+    let copied = body_table_cells(&s).remove(0);
+    let cleared = vec![String::new(); copied.len()];
+    run(&mut s, "edit.cut", json!({}));
+    let cut = s.doc.clone();
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    // The endpoints take the whole table, including C1 and C2 outside the widened slice.
+    assert_eq!(body_table_cells(&s), [copied, cleared]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, cut);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn cutting_a_column_checks_the_lock_beyond_the_merged_cells() {
+    let mut s = table_with_a_short_last_row();
+    let b3 = s.sel.focus.clone();
+    // The merge widens B to A and B. Only the whole-table copy takes C2.
+    let c2 = Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![1, 1, 2, 0]), 0);
+    run(&mut s, "caret.set", json!({"pos": c2}));
+    run(&mut s, "developer.checkBox", json!({"tag": "keep"}));
+    assert!(s.doc.control_ranges(StoryRef::Body).iter().any(|r| r.start == c2 && !r.control.block));
+    for locked in [true, false] {
+        run(&mut s, "developer.properties", json!({"control": "keep", "lockDelete": locked}));
+        run(&mut s, "caret.set", json!({"pos": b3}));
+        run(&mut s, "table.selectColumn", json!({}));
+        let before = s.doc.clone();
+        let cut = s.run("edit.cut", &json!({}));
+        let clip = s.clipboard.as_ref().unwrap();
+        assert_eq!(clip.blocks.as_slice(), std::slice::from_ref(before.body[1].as_ref()));
+        if locked {
+            assert!(cut.is_err());
+            assert!(s.status.contains("can't be deleted"), "{}", s.status);
+            assert_eq!(s.doc, before);
+            assert_eq!(cells(&s), Some(((0, 2), (1, 1))));
+        } else {
+            cut.unwrap();
+            assert!(s.doc.para_at(&c2).is_some_and(|p| p.is_empty()), "C2 stays but its contents go");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, before);
+        }
     }
 }
 
