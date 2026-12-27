@@ -6593,20 +6593,27 @@ fn word_caret_skips_hidden_tracked_deletions() {
         assert_eq!(s.sel.focus, *expected, "Ctrl+Left keeps the same visible word stops across formatted runs and far-away/adjacent deletions");
     }
 
-    // Word boundaries at paragraph edges preserve step_to_neighbor (do not skip a wholly deleted neighbor paragraph).
+    // #9031: the middle paragraph has caret stops only while its deletion is visible.
     let mut s = self::s();
     run(&mut s, "document.setText", json!({"text": "AB\nCD\nEF"}));
     run(&mut s, "review.trackChanges", json!({"value": true}));
     run(&mut s, "select.range", json!({"anchor": Pos::body(0, 1), "focus": Pos::body(2, 1)}));
     run(&mut s, "text.delete", json!({}));
-    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    s.sel = crate::Selection::caret(Pos::body(0, "AB".len()));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, 0), "Ctrl+Right enters the visible deletion");
+    s.sel = crate::Selection::caret(Pos::body(2, 0));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, "CD".len()), "Ctrl+Left enters the visible deletion");
 
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
     s.sel = crate::Selection::caret(Pos::body(0, 1));
     run(&mut s, "caret.wordRight", json!({}));
-    assert_eq!(s.sel.focus, Pos::body(1, 0), "Ctrl+Right at paragraph edge uses step_to_neighbor(skip_deleted=false)");
+    assert_eq!(s.sel.focus, Pos::body(2, 0), "Ctrl+Right skips the collapsed paragraph");
     s.sel = crate::Selection::caret(Pos::body(2, 1));
-    run(&mut s, "caret.wordLeft", json!({}));
-    assert_eq!(s.sel.focus, Pos::body(1, "CD".len()), "Ctrl+Left at paragraph edge uses step_to_neighbor(skip_deleted=false)");
+    run(&mut s, "caret.wordLeft", json!({"extend": true}));
+    assert_eq!(s.sel.anchor, Pos::body(2, 1));
+    assert_eq!(s.sel.focus, Pos::body(0, "AB".len()), "Ctrl+Shift+Left selects across the collapsed paragraph");
 }
 
 #[test]
