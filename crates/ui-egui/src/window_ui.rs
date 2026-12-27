@@ -295,6 +295,7 @@ impl WordApp {
             caption_labels: _,
             bullet_library: _,
             last_caption_label: _,
+            caption_numbering: _,
             ink_pens: _,
             initials: _,
             options_pane: _,

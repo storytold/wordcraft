@@ -729,3 +729,32 @@ fn the_source_manager_imports_a_word_sources_file() {
     assert!(status.contains("Imported 2 sources"), "{status:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn caption_numbering_follows_the_label_after_reopening_and_switching() {
+    use crate::dialogs::host::ChildAnswer;
+    let mut a = app("A chart");
+    a.ui.caption_labels.push("Plate".into());
+    let mut plate = CaptionForm::read(&a);
+    plate.label = "Plate".into();
+    plate.format = "ROMAN".into();
+    plate.chapter = true;
+    plate.chapter_level = 2;
+    plate.separator = ".".into();
+    plate.text = "First chart".into();
+    let result = a.run("references.caption", plate.params()).unwrap();
+    plate.applied(&mut a, Filed::Ok, Ok(&[result]));
+
+    let mut b = app("A photo");
+    b.apply_prefs(serde_json::from_value(json!(a.prefs())).unwrap());
+    let mut f = CaptionForm::read(&b);
+    plate.text.clear();
+    assert_eq!(f.params(), plate.params());
+    f.answer(ChildAnswer::Form { key: "newLabel".into(), value: json!({"name":"Plan"}) });
+    assert_eq!(f.format, "ARABIC");
+    assert!(!f.chapter);
+    f.applied(&mut b, Filed::Ok, Err("insertion refused"));
+    assert_eq!(CaptionForm::read(&b).params(), plate.params());
+    f.answer(ChildAnswer::Form { key: "newLabel".into(), value: json!({"name":"Plate"}) });
+    assert_eq!(f.params(), plate.params());
+}

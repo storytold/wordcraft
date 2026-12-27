@@ -20,7 +20,8 @@ mod sample;
 mod sources;
 mod toc;
 
-pub use caption::CaptionForm;
+pub(crate) use caption::read_numbering;
+pub use caption::{CaptionForm, CaptionNumbering};
 pub use cross_ref::CrossRefForm;
 #[cfg(test)]
 use cross_ref::ref_types;

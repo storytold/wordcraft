@@ -131,6 +131,9 @@ pub struct Prefs {
     pub caption_labels: Vec<String>,
     /// The label of the last caption inserted, picked again next time (#3120).
     pub last_caption_label: String,
+    /// Number format and chapter options last used with each caption label.
+    #[serde(deserialize_with = "crate::dialogs_refs::read_numbering")]
+    pub caption_numbering: std::collections::BTreeMap<String, crate::dialogs_refs::CaptionNumbering>,
     /// The Bullet Library's bullets (#11245); `None` (never changed) is the built-in library.
     #[serde(deserialize_with = "crate::bullet_library::lenient", skip_serializing_if = "Option::is_none")]
     pub bullet_library: Option<Vec<crate::dialogs_bullet::DefineBulletForm>>,
@@ -243,6 +246,7 @@ impl Default for Prefs {
             ribbon: wordcraft_engine::RibbonLayout::default(),
             caption_labels: Vec::new(),
             last_caption_label: String::new(),
+            caption_numbering: Default::default(),
             bullet_library: None,
             ink_pens: Vec::new(),
             initials: String::new(),
@@ -279,7 +283,9 @@ impl Settings for Prefs {
     /// groups key by key, and every other setting as a whole: this process's value wins.
     fn merge_rule(path: &[&str]) -> MergeRule {
         match path {
-            [] | ["editing" | "keyboard" | "ribbon" | "panePlaces"] | ["editing", "markup" | "marks" | "autocorrect"] => MergeRule::ByKey,
+            [] | ["editing" | "keyboard" | "ribbon" | "panePlaces" | "captionNumbering"] | ["editing", "markup" | "marks" | "autocorrect"] => {
+                MergeRule::ByKey
+            }
             ["recent"] => MergeRule::Recent { cap: MAX_RECENT, key: text_key },
             ["recentSymbols"] => MergeRule::Recent { cap: dialogs_insert::RECENT_SYMBOLS, key: text_key },
             ["recentColors"] => MergeRule::Recent { cap: crate::colors::RECENT_MAX, key: text_key },
