@@ -546,3 +546,95 @@ fn numbering_below_a_numbered_heading_starts_its_own_list() {
     assert!(item.is_some());
     assert_ne!(item, heading, "the item does not take the next heading number");
 }
+
+#[test]
+fn defining_a_list_linked_to_a_style_leaves_blank_paragraphs_of_that_style_numbered_by_it() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
+    for path in s.doc.para_paths(StoryRef::Body) {
+        s.doc.para_mut(StoryRef::Body, &path).unwrap().props.style = Some("Heading1".into());
+    }
+    select_all(&mut s);
+    run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading1"}]}));
+    assert_eq!(listed(&s), [true; 3], "the style numbers every paragraph in it");
+    let blank = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(blank.props.numbering, None, "the blank paragraph gets no direct numbering that would override the style");
+}
+
+#[test]
+fn redefining_a_style_linked_list_in_place_leaves_blank_paragraphs_of_the_style_numbered_by_it() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
+    for path in s.doc.para_paths(StoryRef::Body) {
+        s.doc.para_mut(StoryRef::Body, &path).unwrap().props.style = Some("Heading1".into());
+    }
+    run(&mut s, "list.multilevelPreset", json!({"preset": "headings"}));
+    let blank = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    let num = s.doc.styles.resolve_para(&blank.props).numbering.map(|n| n.num).unwrap();
+    assert_ne!(num, 0, "Heading 1 is linked to the list");
+    select_all(&mut s);
+    run(&mut s, "list.define", json!({"num": num, "levels": [{"format": "upperRoman", "text": "%1."}]}));
+    assert_eq!(listed(&s), [true; 3]);
+    let blank = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(blank.props.numbering, None, "the blank paragraph keeps following its style");
+}
+
+#[test]
+fn defining_a_list_skips_blank_paragraphs_when_enabled() {
+    // Define New Bullet
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
+    select_all(&mut s);
+    run(&mut s, "para.defineBullet", json!({"char": "★"}));
+    assert_eq!(listed(&s), [true, false, true]);
+    let ids = list_ids(&s);
+    assert_eq!(ids[0], ids[2], "the new bullet list covers both text lines");
+    run(&mut s, "file.options", json!({"skipBlankListParagraphs": false}));
+    run(&mut s, "para.defineBullet", json!({"char": "◆"}));
+    assert_eq!(listed(&s), [true; 3]);
+    run(&mut s, "file.options", json!({"skipBlankListParagraphs": true}));
+    run(&mut s, "para.defineBullet", json!({"char": "★"}));
+    assert_eq!(listed(&s), [true, false, true]);
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).and_then(|p| p.props.style.clone()), None);
+
+    // Define New Bullet collects used levels from listed paragraphs only (blank level 0 excluded).
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
+    run(&mut s, "para.numbering", json!({}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(2, 0)}));
+    run(&mut s, "para.numbering", json!({}));
+    let num = list_ids(&s)[0].unwrap();
+    s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 1 });
+    s.doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 1 });
+    select_all(&mut s);
+    run(&mut s, "para.defineBullet", json!({"char": "★", "bold": true}));
+    let new_num = list_ids(&s)[0].unwrap();
+    assert_eq!(s.doc.numbering.level(new_num, 0).and_then(|l| l.chr.bold), None);
+    assert_eq!(s.doc.numbering.level(new_num, 1).and_then(|l| l.chr.bold), Some(true));
+
+    // Define New Multilevel List (list.define)
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
+    select_all(&mut s);
+    run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1."}]}));
+    assert_eq!(listed(&s), [true, false, true]);
+    let ids = list_ids(&s);
+    assert_eq!(ids[0], ids[2]);
+    run(&mut s, "file.options", json!({"skipBlankListParagraphs": false}));
+    run(&mut s, "list.define", json!({"levels": [{"format": "upperRoman", "text": "%1."}]}));
+    assert_eq!(listed(&s), [true; 3]);
+    run(&mut s, "file.options", json!({"skipBlankListParagraphs": true}));
+    run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1."}]}));
+    assert_eq!(listed(&s), [true, false, true]);
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).and_then(|p| p.props.style.clone()), None);
+
+    // Define New Number Format (para.defineNumber)
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one\n\ntwo"));
+    select_all(&mut s);
+    run(&mut s, "para.defineNumber", json!({"format": "lowerLetter", "text": "%1)"}));
+    assert_eq!(listed(&s), [true, false, true]);
+    let ids = list_ids(&s);
+    assert_eq!(ids[0], ids[2]);
+    run(&mut s, "file.options", json!({"skipBlankListParagraphs": false}));
+    run(&mut s, "para.defineNumber", json!({"format": "decimal", "text": "%1."}));
+    assert_eq!(listed(&s), [true; 3]);
+    run(&mut s, "file.options", json!({"skipBlankListParagraphs": true}));
+    run(&mut s, "para.defineNumber", json!({"format": "lowerLetter", "text": "%1)"}));
+    assert_eq!(listed(&s), [true, false, true]);
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).and_then(|p| p.props.style.clone()), None);
+}
