@@ -179,6 +179,26 @@ fn a_click_on_the_shown_tab_hides_the_ribbon() {
     assert!(h.state().ui.tab == "Home" && !h.state().ui.ribbon_collapsed, "a click on any tab brings it back");
 }
 
+/// Both presses of a double click are one request to toggle the ribbon.
+#[test]
+fn a_double_click_on_a_tab_toggles_the_ribbon_once() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    for (tab, hidden) in [("Home", false), ("Home", true), ("Insert", false), ("Insert", true)] {
+        let mut a = app();
+        a.ui.ribbon_collapsed = hidden;
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| a);
+        h.run_steps(4);
+        for click in 1..=2 {
+            h.get_by_role_and_label(Role::Tab, tab).click();
+            h.run_steps(3);
+            assert_eq!(h.state().ui.tab, tab);
+            let toggled = tab == "Home" || hidden || click == 2;
+            assert_eq!(h.state().ui.ribbon_collapsed, hidden != toggled, "{tab}, initially hidden = {hidden}, click {click}");
+        }
+    }
+}
+
 /// #6996: a press over a tab that belongs to what lies above it (a menu, or the backdrop of a modal dialog) leaves the
 /// ribbon as it is.
 #[test]
