@@ -44,7 +44,7 @@ struct BuiltIn {
 const BUILT_IN: [BuiltIn; 5] = [
     BuiltIn { id: "grammar", name: "Spelling and Grammar Only", instructions: include_str!("../skills/spelling-and-grammar.md") },
     BuiltIn { id: "corporate", name: "Corporate Communication", instructions: include_str!("../skills/corporate-communication.md") },
-    BuiltIn { id: "fantasy", name: "Fantasy Style Skill", instructions: include_str!("../skills/fantasy-style.md") },
+    BuiltIn { id: "cleanWriting", name: "Clean Writing Style Skill", instructions: include_str!("../skills/clean-writing.md") },
     BuiltIn { id: "academic", name: "Academic Writing", instructions: include_str!("../skills/academic-writing.md") },
     BuiltIn { id: "plain", name: "Plain Language", instructions: include_str!("../skills/plain-language.md") },
 ];
