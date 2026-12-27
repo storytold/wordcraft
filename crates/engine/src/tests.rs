@@ -10086,6 +10086,23 @@ fn props_reader_refuses_unknown_keys() {
     assert_eq!((read.auto_space_de, read.auto_space_dn), (Some(true), Some(false)));
 }
 
+#[test]
+fn styles_create_refuses_an_unknown_parent_without_applying_a_new_style() {
+    let mut s = s();
+    let before = s.doc.clone();
+    for parent in [json!("Heding 1"), json!(""), json!(42)] {
+        let result = s.run("styles.create", &json!({"name":"Callout","basedOn":parent}));
+        let Err(crate::CmdError::Params(message)) = result else { panic!("unexpected result for {parent}: {result:?}") };
+        if let Some(name) = parent.as_str().filter(|n| !n.is_empty()) {
+            assert!(message.contains(name), "{message}");
+        }
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), 0);
+    }
+    run(&mut s, "styles.create", json!({"name":"Callout","basedOn":"heading 1"}));
+    assert_eq!(s.doc.styles.find("Callout").unwrap().based_on.as_deref(), Some("Heading1"));
+}
+
 /// #12137: Enter follows the paragraph style ID, even when the command named it by its display name.
 #[test]
 fn styles_modify_resolves_the_next_paragraph_style_before_enter() {
