@@ -74,8 +74,10 @@ pub fn specs() -> Vec<CommandSpec> {
             set_levels(s, level)
         })
         .params(LEVEL),
-        CommandSpec::new("outline.moveUp", "Move Up", "Outlining › Outline Tools", |s, _| run_joined(s, "para.moveUp")),
-        CommandSpec::new("outline.moveDown", "Move Down", "Outlining › Outline Tools", |s, _| run_joined(s, "para.moveDown")),
+        CommandSpec::new("outline.moveUp", "Move Up", "Outlining › Outline Tools", |s, _| run_joined(s, "para.moveUp"))
+            .when(super::para::reorder_available),
+        CommandSpec::new("outline.moveDown", "Move Down", "Outlining › Outline Tools", |s, _| run_joined(s, "para.moveDown"))
+            .when(super::para::reorder_available),
         CommandSpec::new("outline.expand", "Expand", "Outlining › Outline Tools", |s, v| expand(s, v, false))
             .key("Alt+Shift+=")
             .params(BLOCK)

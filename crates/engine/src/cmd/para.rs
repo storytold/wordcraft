@@ -34,6 +34,13 @@ use tools::{
     trim_leading,
 };
 
+// Moving whole blocks cannot be undone by rejecting a text revision. Protection can
+// enforce tracking even when the document's ordinary tracking flag is off.
+pub(super) fn reorder_available(s: &Session) -> Option<&'static str> {
+    (s.doc.settings.track_changes || s.doc.settings.protection.as_deref() == Some("trackedChanges"))
+        .then_some("WordCraft cannot track paragraph reordering")
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("para.alignLeft", "Align Left", "Home › Paragraph", |s, _| align(s, Align::Left)).key("Mod+L"),
@@ -188,8 +195,10 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"level": 0-8}"#),
         CommandSpec::new("para.restartNumbering", "Restart at 1", "Home › Paragraph › Numbering", restart_numbering),
         CommandSpec::new("para.moveUp", "Move Paragraph Up", "Home › Paragraph", |s, _| move_paras(s, true))
+            .when(reorder_available)
             .key(if cfg!(target_os = "macos") { "Ctrl+Shift+Up" } else { "Alt+Shift+Up" }),
         CommandSpec::new("para.moveDown", "Move Paragraph Down", "Home › Paragraph", |s, _| move_paras(s, false))
+            .when(reorder_available)
             .key(if cfg!(target_os = "macos") { "Ctrl+Shift+Down" } else { "Alt+Shift+Down" }),
         CommandSpec::new("para.promote", "Promote", "Home › Paragraph", |s, _| outline_step(s, true))
             .key(if cfg!(target_os = "macos") { "Ctrl+Shift+Left" } else { "Alt+Shift+Left" }),
@@ -219,7 +228,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("para.borders", "Borders", "Home › Paragraph", borders).params(
             r#"{"kind": "bottom|top|left|right|none|all|outside|inside|horizontalLine", "width"?: pt, "color"?: "RRGGBB", "style"?: "single|double|dotted|dashed|thick|triple|dotDash|wave", "sides"?: Sides} where Sides = {"top"|"left"|"bottom"|"right"|"between": {"style"?, "width"?: pt, "color"?: "RRGGBB"} | null}: exactly these sides (others off), instead of `kind` (with whole table cells selected, `kind` borders the cells as a block instead of their paragraphs)"#,
         ),
-        CommandSpec::new("para.sort", "Sort", "Home › Paragraph", sort).params(r#"{"descending"?: bool}"#),
+        CommandSpec::new("para.sort", "Sort", "Home › Paragraph", sort)
+            .when(reorder_available)
+            .params(r#"{"descending"?: bool}"#),
         CommandSpec::new("para.keepNext", "Keep with Next", "Home › Paragraph › Line and Page Breaks", |s, v| tog(s, v, |p| p.keep_next, |p, b| p.keep_next = Some(b)))
             .params(r#"{"value"?: bool}"#),
         CommandSpec::new("para.keepLines", "Keep Lines Together", "Home › Paragraph › Line and Page Breaks", |s, v| tog(s, v, |p| p.keep_lines, |p, b| p.keep_lines = Some(b)))

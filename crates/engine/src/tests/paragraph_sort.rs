@@ -192,3 +192,28 @@ fn paragraph_sort_keeps_local_controls_and_enclosing_controls() {
         assert_eq!(text(&enclosing), "Outside\nAlpha\nZulu\nTail");
     }
 }
+
+#[test]
+fn paragraph_reordering_refuses_unrecorded_moves_when_tracking() {
+    for protected in [false, true] {
+        for id in ["para.sort", "para.moveUp", "para.moveDown", "outline.moveUp", "outline.moveDown"] {
+            let mut doc = Document::from_text("Zulu\nAlpha\nTail");
+            doc.settings.track_changes = !protected;
+            doc.settings.protection = protected.then(|| "trackedChanges".into());
+            let mut s = Session::new(doc);
+            if id == "para.sort" {
+                run(&mut s, "select.all", json!({}));
+            } else {
+                run(&mut s, "select.text", json!({"text": "Alpha"}));
+            }
+            let before = serde_json::to_value(&s.doc).unwrap();
+            let selection = s.sel.clone();
+            let error = s.run(id, &json!({})).unwrap_err();
+            let reason = s.why_disabled(id).unwrap();
+            assert!(reason.contains("track") && error.to_string().contains(reason), "{id}: {error}");
+            assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+            assert_eq!(s.sel, selection);
+            assert!(!s.dirty && !s.can_undo());
+        }
+    }
+}
