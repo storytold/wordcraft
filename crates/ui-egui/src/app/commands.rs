@@ -860,6 +860,39 @@ impl WordApp {
         Ok(json!({"answered": answer}))
     }
 
+    /// Percent is the size drawn on this display. Document zoom stays independent.
+    fn interface_size_command(&mut self, p: &Value) -> Result<Value, String> {
+        use theme::InterfaceSize;
+        let absolute = p.get("percent").or_else(|| p.get("value"));
+        let requested = if let Some(relative) = p.get("relativePercent") {
+            if absolute.is_some() {
+                return Err("Use relativePercent without percent or value".into());
+            }
+            Some(relative.as_f64().and_then(InterfaceSize::from_relative_percent).ok_or("relativePercent must be a finite number")?)
+        } else if let Some(v) = absolute {
+            let size = match v.as_str() {
+                Some(a) if a.trim().eq_ignore_ascii_case("auto") => Some(InterfaceSize::AUTO),
+                Some(t) => t.trim().trim_end_matches('%').trim().parse::<f64>().ok().and_then(InterfaceSize::from_percent),
+                None => v.as_f64().and_then(InterfaceSize::from_percent),
+            };
+            Some(size.ok_or_else(|| {
+                format!("`percent` must be \"auto\" or a finite number (clamped between {} and {})", InterfaceSize::MIN, InterfaceSize::MAX)
+            })?)
+        } else {
+            None
+        };
+        if let Some(size) = requested {
+            self.ui.interface_size = size;
+            self.legacy_interface_size = None;
+        }
+        let size = self.ui.interface_size;
+        let mut state = json!({"auto": size.is_auto(), "percent": size.drawn_percent_within(self.native_scale, self.auto_scale_limit)});
+        if size.is_relative() {
+            state["relativePercent"] = json!(size.percent());
+        }
+        Ok(state)
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -989,33 +1022,7 @@ impl WordApp {
             }
             // The chord Mod+Shift+0 is this command's default; the keymap decides a user's binding.
             "ui.resetInterfaceSize" => return self.ui_command("ui.interfaceSize", &json!({"value": "auto"})),
-            "ui.interfaceSize" => {
-                // `auto` (the display scale the system reports) or an absolute size in percent,
-                // 50–300 (clamped); no value reads it. `percent` in the result is the size the
-                // interface is drawn at. Document zoom is `view.zoom` and stays as it is.
-                if let Some(v) = p.get("percent").or_else(|| p.get("value")) {
-                    let size = match v.as_str() {
-                        Some(a) if a.trim().eq_ignore_ascii_case("auto") => Some(theme::InterfaceSize::AUTO),
-                        Some(t) => t.trim().trim_end_matches('%').trim().parse::<f64>().ok().and_then(theme::InterfaceSize::from_percent),
-                        None => v.as_f64().and_then(theme::InterfaceSize::from_percent),
-                    };
-                    match size {
-                        Some(size) => {
-                            self.ui.interface_size = size;
-                            self.legacy_interface_size = None;
-                        }
-                        None => {
-                            return Some(Err(format!(
-                                "`percent` must be \"auto\" or a finite number (clamped between {} and {})",
-                                theme::InterfaceSize::MIN,
-                                theme::InterfaceSize::MAX
-                            )));
-                        }
-                    }
-                }
-                let size = self.ui.interface_size;
-                json!({"auto": size.is_auto(), "percent": size.drawn_percent_within(self.native_scale, self.auto_scale_limit)})
-            }
+            "ui.interfaceSize" => return Some(self.interface_size_command(p)),
             "ui.animations" => {
                 // `system` (follow the system's animation setting), `on` or `off`; no value reads
                 // it. `enabled` is what that comes to now, `system` what the system reports.

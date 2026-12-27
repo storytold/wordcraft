@@ -4282,6 +4282,18 @@ fn interface_size_is_absolute_and_auto_keeps_the_system_scale() {
             assert_eq!(a.run("ui.interfaceSize", json!({})).unwrap()["percent"], pct, "{pct}% on a {native}× display");
         }
     }
+    a.run("ui.interfaceSize", json!({"relativePercent": 125})).unwrap();
+    let saved = serde_json::to_vec(&a.prefs()).unwrap();
+    a.run("ui.resetInterfaceSize", json!({})).unwrap();
+    a.apply_prefs(serde_json::from_slice(&saved).unwrap());
+    for native in [1.0, 2.0, 1.5] {
+        assert!((ppp(&mut a, native) - native * 1.25).abs() < 1e-4);
+        let state = a.run("ui.interfaceSize", json!({})).unwrap();
+        assert_eq!(state["relativePercent"], 125);
+        assert_eq!(state["percent"], (native * 125.0).round() as u16);
+    }
+    assert!(a.run("ui.interfaceSize", json!({"relativePercent": 125, "percent": 100})).is_err());
+    assert_eq!(ppp(&mut a, 2.0), 2.5);
     a.run("ui.interfaceSize", json!({"value": "auto"})).unwrap();
     assert_eq!(ppp(&mut a, 1.5), 1.5);
     assert_eq!(a.session.view.zoom, doc_zoom, "document zoom is a separate setting");

@@ -379,8 +379,10 @@ impl PreferencesModel for OptionsModel<'_> {
                             RowKind::choice(app.ui.theme.code(), entries(Appearance::ALL.iter().map(|a| (a.code(), tl!(a.label()))))),
                         ),
                         RowSpec::new("general.interfaceSize", tl!("Interface size:"), RowKind::Custom).help(tl!(
-                            "Makes the ribbon, menus and dialogs larger or smaller. Auto follows your system's display scaling; 100% is one screen pixel per point. Document zoom is separate."
+                            "Makes the ribbon, menus and dialogs larger or smaller. Auto follows your system's display scaling. By default, 100% is one screen pixel per point. Document zoom is separate."
                         )),
+                        b("general.relativeSize", tl!("Scale interface size with each display"), app.ui.interface_size.is_relative())
+                            .help(tl!("Apply the percentage to the display scale. At 100% the interface follows the display. Choosing Auto turns this off.")),
                         RowSpec::new("general.paperColor", tl!("Screen paper color:"), RowKind::choice(&s.paper_id, owned(&s.paper))).help(tl!(
                             "Screen only. Document backgrounds, printing and exports keep their colours. Dark page and explicit Read Mode colours take precedence."
                         )),
@@ -712,9 +714,14 @@ impl PreferencesModel for OptionsModel<'_> {
         match (key, value) {
             ("general.theme", Choice(c)) => self.run("ui.theme", json!({"value": c})),
             ("general.interfaceSize", Choice(c)) => match c.parse::<u16>() {
+                Ok(percent) if self.app.ui.interface_size.is_relative() => self.run("ui.interfaceSize", json!({"relativePercent": percent})),
                 Ok(percent) => self.run("ui.interfaceSize", json!({"percent": percent})),
                 Err(_) => self.run("ui.interfaceSize", json!({"value": "auto"})),
             },
+            ("general.relativeSize", Bool(relative)) => {
+                let percent = self.app.ui.interface_size.percent().unwrap_or(100);
+                self.run("ui.interfaceSize", if relative { json!({"relativePercent":percent}) } else { json!({"percent":percent}) });
+            }
             ("general.paperColor", Choice(c)) => self.run("view.paperColor", json!({"value": c})),
             ("general.textSmoothing", Choice(c)) => self.run("view.textSmoothing", json!({"value": c})),
             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
