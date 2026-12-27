@@ -359,8 +359,12 @@ fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
             if let InlineObject::Group { children, canvas: Some(_), .. } = o
                 && let Some(c) = children.get(index)
             {
+                let link = c.link.clone();
                 *o = c.obj.clone();
+                // The copied range is one object. Its run still carries the canvas link.
+                p.format(0, p.len(), &|props| props.link.clone_from(&link))?;
                 copied = true;
+                break;
             }
         }
     }
@@ -629,6 +633,30 @@ mod tests {
         s.run("edit.paste", &json!({})).unwrap();
         let para = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
         assert!(matches!(para.objects.last(), Some(InlineObject::Shape { kind: wordcraft_doc::para::ShapeKind::Ellipse, .. })), "{:?}", para.objects);
+    }
+
+    #[test]
+    fn copying_and_cutting_a_member_use_its_own_link_instead_of_the_canvas_link() {
+        for canvas_link in [None, Some("https://example.org/canvas")] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            s.run("insert.canvas", &json!({"width": 400, "height": 300})).unwrap();
+            s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 40})).unwrap();
+            s.run("insert.shape", &json!({"kind": "ellipse", "width": 50, "height": 50})).unwrap();
+            let pos = selected_canvas(&s).unwrap().0;
+            let url = "https://example.org/member";
+            edit_canvas(&mut s, &pos, |_, _, children| children[0].link = Some(url.into())).unwrap();
+            let p = s.doc.para_mut(pos.story, &pos.path).unwrap();
+            p.format(pos.off, pos.off + wordcraft_doc::para::OBJ.len_utf8(), &|props| props.link = canvas_link.map(str::to_owned)).unwrap();
+
+            for (index, command, expected) in [(1, "edit.copy", None), (0, "edit.copy", Some(url)), (0, "edit.cut", Some(url))] {
+                s.run("select.member", &json!({"index": index})).unwrap();
+                s.run(command, &json!({})).unwrap();
+                let clip = s.clipboard.as_ref().unwrap();
+                let member = clip.blocks.iter().find_map(|b| b.as_para()).unwrap();
+                assert_eq!(member.props_of_char(0).link.as_deref(), expected);
+            }
+            assert_eq!(members(&canvas_in_text(&s)).len(), 1);
+        }
     }
 
     #[test]
