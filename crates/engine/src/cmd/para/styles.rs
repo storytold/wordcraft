@@ -191,7 +191,11 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = s.doc.styles.new_id(&name);
     let based = match v.get("basedOn") {
         None | Some(Value::Null) => "Normal".into(),
-        Some(_) => style_id(s, p::req_str(v, "basedOn")?.trim())?,
+        Some(_) => {
+            // A style stored with padding in its name or ID is found as written; the trimmed text is the fallback.
+            let parent = p::req_str(v, "basedOn")?;
+            style_id(s, parent).or_else(|_| style_id(s, parent.trim()))?
+        }
     };
     let mut st = Style {
         id: id.clone(),
