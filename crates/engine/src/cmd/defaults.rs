@@ -194,9 +194,18 @@ impl Session {
     /// editing language). Every blank document comes from here: start-up (desktop and web), File
     /// › New › Blank, closing the last document, opening an empty file.
     pub fn normal_document(&mut self) -> Document {
+        self.blank_with_direction(self.interface_rtl)
+    }
+
+    pub(super) fn blank_with_direction(&mut self, rtl: bool) -> Document {
         let mut d = self.blank_document();
         if let Some(t) = load_template(self) {
             apply_guarded(self, &mut d, |d| nt::apply_to_blank(d, &t));
+        }
+        // Inherit direction through the paragraph defaults, including in an empty table.
+        // Leave an unset LTR document alone so typing its first strong letter can decide.
+        if rtl && d.styles.default_para.bidi.is_none() && d.styles.chain("Normal").iter().all(|style| style.para.bidi.is_none()) {
+            Arc::make_mut(&mut d.styles).default_para.bidi = Some(true);
         }
         if let Some(lang) = self.prefs.default_language.as_ref().or(self.editing_lang.as_ref()) {
             Arc::make_mut(&mut d.styles).default_chr.lang = Some(lang.clone());

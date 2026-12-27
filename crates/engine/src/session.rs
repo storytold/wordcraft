@@ -262,6 +262,8 @@ pub struct Session {
     /// `None` is WordCraft's default, US English. The front end sets it from the interface
     /// language with [`Session::set_editing_language`] (a Polish interface writes Polish).
     pub editing_lang: Option<String>,
+    /// Direction of the host interface for new blank documents. Independent of proofing language.
+    pub interface_rtl: bool,
     /// Editing inside an equation: which one and the caret in it.
     pub math: Option<MathEdit>,
     /// The running command left the equation being edited before it ran (see [`Session::run`]),

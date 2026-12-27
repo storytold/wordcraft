@@ -296,6 +296,7 @@ impl Session {
             findings: _,
             ribbon: _,
             editing_lang: _,
+            interface_rtl: _,
             math_left: _,
             math_latex: _,
             math_normal_text: _,

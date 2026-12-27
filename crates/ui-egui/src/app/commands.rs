@@ -1065,7 +1065,10 @@ impl WordApp {
                 if let Some(v) = s("value") {
                     match i18n::normalize_pref(v) {
                         // `frame_input` applies the preference at the next frame.
-                        Some(code) => self.ui.language = code.to_string(),
+                        Some(code) => {
+                            self.ui.language = code.to_string();
+                            self.session.interface_rtl = i18n::Lang::from_pref(&self.ui.language).rtl();
+                        }
                         None => {
                             let codes: Vec<&str> = i18n::Lang::all().map(i18n::Lang::code).collect();
                             return Some(Err(format!("unknown language `{v}`; use auto or one of {}", codes.join(", "))));

@@ -187,6 +187,11 @@ fn a_system_locale_and_a_saved_preference_pick_the_language_and_leave_the_docume
         let saved = serde_json::to_string(&app.ui).unwrap();
         let restored: crate::prefs::Prefs = serde_json::from_str(&saved).unwrap();
         assert_eq!(Lang::from_pref(&restored.language), l, "{code}: the saved preference restores it");
+        let blank_rtl = |app: &mut crate::WordApp| app.session.normal_document().styles.resolve_para(&Default::default()).bidi;
+        assert_eq!(blank_rtl(&mut app), l.rtl(), "{code}: a new document follows the chosen interface");
+        let mut startup = new_app(wordcraft_doc::Document::new());
+        startup.apply_prefs(restored);
+        assert_eq!(blank_rtl(&mut startup), l.rtl(), "{code}: the first blank follows the saved interface before a frame");
         assert!(app.run("ui.language", serde_json::json!({"value": format!("{code}-unknown")})).is_err());
         assert_eq!(app.ui.language, *code, "{code}: an invalid preference keeps the saved language");
     }

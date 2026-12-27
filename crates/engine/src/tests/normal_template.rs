@@ -611,3 +611,23 @@ fn font_default_colour_goes_back_to_automatic() {
     run(&mut s, "format.setDefault", json!({"props": {"color": "Auto"}}));
     assert_eq!(colour(&store), wordcraft_doc::TextColor::Auto);
 }
+
+#[test]
+fn blank_document_direction_reaches_tables_and_respects_the_normal_template() {
+    let store = MemoryStore::new();
+    let mut s = session(&store);
+    run(&mut s, "file.new", json!({"rtl": true}));
+    let paragraph = s.doc.para_at(&s.sel.focus).unwrap();
+    assert!(s.doc.styles.resolve_para(&paragraph.props).bidi);
+    assert!(paragraph.props.bidi.is_none(), "direction should be inherited");
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+    assert!(s.doc.body.iter().find_map(|b| b.as_table()).unwrap().props.bidi_visual);
+    let cell = s.doc.para_at(&s.sel.focus).unwrap();
+    assert!(s.doc.styles.resolve_para(&cell.props).bidi);
+
+    let mut author = session(&store);
+    run(&mut author, "para.setDefault", json!({"props":{"bidi":false}}));
+    run(&mut s, "file.new", json!({"rtl":true}));
+    let paragraph = s.doc.para_at(&s.sel.focus).unwrap();
+    assert!(!s.doc.styles.resolve_para(&paragraph.props).bidi, "a saved left-to-right default wins");
+}
