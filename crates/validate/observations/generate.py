@@ -190,6 +190,24 @@ def recognize(sources):
     return response['ok']
 
 
+class EditRefused(Exception):
+    """Typed disabled error returned by replace_in_fn.
+
+    Intentionally not a ValueError so a refusal can never be caught or counted
+    as an audit rejection. Carries no source text, diff or replacement proposal.
+    """
+
+    code = 'disabled'
+
+    def __init__(self):
+        super().__init__('replace_in_fn is disabled: function-targeted source edits are refused')
+
+
+def replace_in_fn(source, fn_name, needle, replacement, *, path=None, snapshot=None):
+    """Disabled: function-targeted source editing is refused and never returns changed text."""
+    raise EditRefused()
+
+
 def consumption(code, enum_variants=(), semantic=None):
     if semantic:
         for scalar in semantic.get('scalar_reads', []):
@@ -447,8 +465,27 @@ def outputs(rows):
     return md,rust
 
 
+R18_MISSING_UNKNOWN_FIXTURE = (
+    '\nfn r18_missing_unknown(value: Resolution<String>) -> bool {\n'
+    '    match value {\n'
+    '        Resolution::One(_) => false,\n'
+    '        Resolution::Absent => true,\n'
+    '        Resolution::Ambiguous(_) => false,\n'
+    '    }\n'
+    '}\n'
+)
+R18_RESTORED_UNKNOWN_CONTROL = R18_MISSING_UNKNOWN_FIXTURE.replace(
+    '        Resolution::Ambiguous(_) => false,\n',
+    '        Resolution::Unknown(_) => false,\n        Resolution::Ambiguous(_) => false,\n',
+    1,
+)
+
+
 def mutation_cases():
-    # Mutate in memory only. Neither repository source nor generated output is rewritten.
+    # Closed, named, in-memory audit fixtures asserting only an exact diagnostic
+    # (never an arbitrary function edit, caller-supplied replacement text, or
+    # certified modification of a production body). Neither repository source nor
+    # generated output is rewritten.
     mutations = {
       'undeclared consumer': ('lib.rs', lambda s:s+'\nfn invented_check(value: Observed<Vec<u8>>) { let _ = value.prefix(); }\n'),
       'undeclared array consumer': ('lib.rs', lambda s:s+'\nfn invented_array(v: &[Observed<Vec<u8>>; 2]) { let _ = v[0].prefix(); }\n'),
@@ -548,7 +585,10 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
       'R18 fabricated absence': ('package.rs', lambda s: s+'\nfn invented() -> Resolution<()> { Resolution::Absent }'),
       'R18 fabricated completeness': ('package.rs', lambda s: s.replace('Resolution::discovered(canonical_indexed(pkg, name), !pkg.entries_truncated && !pkg.identity_incomplete)', 'Resolution::discovered(canonical_indexed(pkg, name), true)', 1)),
       'R18 Unknown-or-Absent': ('lib.rs', lambda s: s.replace('Resolution::Absent => true,\n                Resolution::Unknown(_) => false,', 'Resolution::Absent | Resolution::Unknown(_) => true,', 1)),
-      'R18 missing Unknown': ('lib.rs', lambda s: s.replace('                Resolution::Unknown(_) => false,\n', '', 1)),
+      # In-memory appended probe for the missing-Unknown match rule on a
+      # Resolution<String> parameter; does not edit or claim to test the
+      # production match site in check_rels.
+      'R18 missing Unknown': ('lib.rs', lambda s: s + R18_MISSING_UNKNOWN_FIXTURE),
       'R18 direct state deletion': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', 'pkg.identity_incomplete', 1)),
       'R18 direct state negation': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', '!pkg.entries_truncated || pkg.identity_incomplete', 1)),
       'R18 discovery complete deletion': ('lib.rs', lambda s: s.replace('!pkg.entries_truncated\n        && !pkg.identity_incomplete', '!pkg.identity_incomplete', 1)),
@@ -923,7 +963,7 @@ EXPECTED_REJECTIONS = {
     'R18 fabricated absence': 'package.rs::invented: unauthorized literal Resolution::Absent construction; use discovered with package loss evidence',
     'R18 fabricated completeness': 'package.rs::canonical_entry: literal true is not package completeness evidence',
     'R18 Unknown-or-Absent': 'lib.rs::check_rels: absence polarity: package lookup Unknown must have an explicit separate unguarded arm; catch-all/Absent collapse is forbidden',
-    'R18 missing Unknown': 'lib.rs::check_rels: package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous',
+    'R18 missing Unknown': 'lib.rs::r18_missing_unknown: package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous',
     'R18 direct state deletion': 'lib.rs::has_unique_rels_owner: entry-loss predicate differs from its named conservative/lookup contract',
     'R18 direct state negation': 'lib.rs::has_unique_rels_owner: entry-loss predicate differs from its named conservative/lookup contract',
     'R18 discovery complete deletion': 'lib.rs::ownership_discovery_complete: entry-loss predicate differs from its named conservative/lookup contract',
@@ -1000,6 +1040,14 @@ def checked_mutations():
     if len(MUTATION_INVENTORY) != 140 or inventory_digest() != 'cb823adedb87fc9ba64516406abdf954635f7579ed2e695ae42599fcbd7f51d7':
         raise ValueError('pinned round-18 mutation inventory changed')
     return mutations
+
+
+def verify_r18_append_preflight(sources, rows):
+    """Run the R18 append rejection and restored-arm control against the clean baseline."""
+    reject_mutation(sources, 'R18 missing Unknown', checked_mutations()['R18 missing Unknown'])
+    restored = dict(sources)
+    restored['lib.rs'] = sources['lib.rs'] + R18_RESTORED_UNKNOWN_CONTROL
+    assert declarations(restored) == rows, 'R18 restored-arm control did not preserve baseline declaration rows'
 
 
 def reject_mutation(sources, label, case):
@@ -1083,6 +1131,57 @@ def read_sources(root):
     return {p.name: p.read_bytes().decode('utf-8') for p in (root/'src').glob('*.rs')}
 
 
+def replace_in_fn_self_test(sources):
+    needle = '                Resolution::Unknown(_) => false,\n'
+    match_head = '    match x {\n'
+    match_tail = '                Resolution::Absent => true,\n    }\n}\n'
+    nested_check_rels = (
+        'fn check_rels(x: Resolution) -> bool {\n'
+        + match_head
+        + needle
+        + match_tail
+    )
+    discarded = 'macro_rules! bad { ($($n:ident)*) => { $(fn $n() {})* }; }\n'
+    discarded_call_src = discarded + 'fn f() { if true { bad!(other); } }\n' + nested_check_rels
+
+    def assert_edit_refused(label, source, fn_name, needle_arg, replacement, *, path=None, snapshot=None):
+        try:
+            replace_in_fn(source, fn_name, needle_arg, replacement, path=path, snapshot=snapshot)
+        except EditRefused as error:
+            assert not isinstance(error, ValueError), f'{label}: EditRefused must not inherit from ValueError'
+            assert error.code == 'disabled', f'{label}: unexpected refusal code {error.code!r}'
+            text = str(error)
+            for forbidden in (source, fn_name, needle_arg, replacement, 'fn check_rels', 'Resolution::Unknown', 'Resolution::Absent'):
+                if forbidden:
+                    assert forbidden not in text, f'{label}: refusal leaked source/edit text {forbidden!r}'
+        else:
+            raise AssertionError(f'replace_in_fn did not refuse: {label}')
+
+    # Disabled helper: clean valid request, discarded-macro request,
+    # production lib.rs, empty needle, and non-ASCII targets all return the
+    # typed EditRefused error with no text.
+    assert not issubclass(EditRefused, ValueError)
+    assert_edit_refused('clean valid request', nested_check_rels, 'check_rels', needle, '')
+    assert_edit_refused('discarded-macro request', discarded_call_src, 'check_rels', needle, '')
+    assert_edit_refused('production lib.rs', sources['lib.rs'], 'check_rels', needle, '', path='src/lib.rs', snapshot={'src/lib.rs': sources['lib.rs']})
+    assert_edit_refused('empty needle', 'fn check_rels() { 1 }', 'check_rels', '', '')
+    assert_edit_refused('non-ASCII target', 'fn cafe\u0301() {\n    let a = 1;\n}\n', 'caf\u00e9', 'let a = 1;', 'let a = 2;')
+
+    # A refusal from replace_in_fn must never be caught or counted as an audit rejection.
+    before_lib = sources['lib.rs']
+    try:
+        reject_mutation(
+            sources,
+            'R18 missing Unknown',
+            ('lib.rs', lambda s: replace_in_fn(s, 'check_rels', needle, '')),
+        )
+    except EditRefused as error:
+        assert not isinstance(error, ValueError)
+    else:
+        raise AssertionError('refused replace_in_fn counted as an audit rejection')
+    assert sources['lib.rs'] == before_lib, 'refused operation mutated source bytes'
+
+
 def case_pool(rows, mutations, controls, jobs, timings):
     # Fresh interpreters own their recognizer pipes and content-addressed caches.
     # Files prevent blocked children; stdin carries only the parent's verified rows.
@@ -1138,6 +1237,7 @@ def case_pool(rows, mutations, controls, jobs, timings):
 def self_test(sources, rows, jobs=1, timings=False):
     artifact_self_test()
     mutations=checked_mutations()
+    replace_in_fn_self_test(sources)
     controls=checked_controls(sources)
     if jobs == 1:
         results={label: reject_mutation(sources, label, case) for label, case in mutations.items()}
@@ -1216,6 +1316,10 @@ def main():
         return
     print(f'observation gate: cores={os.cpu_count() or 1} jobs={args.jobs}', file=sys.stderr)
     rows=declarations(sources)
+    if args.check or args.self_test:
+        # --check must actually run the R18 append rejection and restored-arm
+        # control against the clean baseline; a bare string append is vacuous.
+        verify_r18_append_preflight(sources, rows)
     values=outputs(rows)
     files=[root/'observation-contracts.md',root/'src/contracts_generated.rs']
     # Verify currency before spending time on mutations, even on the default test path.
@@ -1231,5 +1335,5 @@ def main():
 
 if __name__=='__main__':
     try: main()
-    except (ValueError,AssertionError,OSError,subprocess.SubprocessError) as error:
+    except (EditRefused,ValueError,AssertionError,OSError,subprocess.SubprocessError) as error:
         print(error,file=sys.stderr);sys.exit(1)
