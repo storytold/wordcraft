@@ -543,7 +543,12 @@ impl WordApp {
                 };
                 match &r {
                     Ok(result) if result.get("pendingSave").is_some() => self.clear_export_error(),
-                    Ok(_) => self.export_finished(&path),
+                    Ok(result) => {
+                        self.export_finished(&path);
+                        if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+                            self.warn_export(tl!(warning).to_string());
+                        }
+                    }
                     Err(e) => {
                         self.fail_export(e.clone());
                     }
@@ -658,6 +663,13 @@ impl WordApp {
         self.export_error = error.clone();
         crate::announce::say(self, error.clone());
         error
+    }
+
+    /// The export is written, but something about it is worth knowing: said in the same places as a failure.
+    fn warn_export(&mut self, warning: String) {
+        self.status_long(warning.clone());
+        self.export_error = warning.clone();
+        crate::announce::say(self, warning);
     }
 
     fn clear_export_error(&mut self) {

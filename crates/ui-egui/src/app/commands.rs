@@ -309,6 +309,7 @@ impl WordApp {
             // its name and its save stamps, as for a PDF.
             let as_copy = self.copy_save(id, &name, &params)?;
             let radio_warning = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &name, &params)?;
+            let warning = radio_warning.or_else(|| wordcraft_engine::cmd::file::book_warning(&self.session.doc, &name));
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
@@ -415,7 +416,7 @@ impl WordApp {
                 embedded_file: false,
             });
             let mut result = json!({"downloaded": name, "bytes": len, "pendingSave": pending});
-            if let Some(warning) = radio_warning {
+            if let Some(warning) = warning {
                 result["warning"] = json!(warning);
             }
             return Ok(result);
@@ -458,6 +459,7 @@ impl WordApp {
         }
         if let Ok(v) = &r {
             self.note_file_on_disk(id, &params, v);
+            self.tell_save_warning(id, v);
         }
         // A Markdown file edited in the formatted view was written out again, not kept as it was.
         if let Ok(v) = &r
@@ -584,6 +586,15 @@ impl WordApp {
             self.ui.backstage = false;
         }
         r
+    }
+
+    /// What a save that worked says its reader should know (`warning` in its result).
+    fn tell_save_warning(&mut self, id: &str, result: &Value) {
+        if matches!(id, "file.save" | "file.saveAs")
+            && let Some(warning) = result.get("warning").and_then(Value::as_str)
+        {
+            self.status_long(tl!(warning));
+        }
     }
 
     /// Which file on disk the document is in, after `file.save`, `file.saveAs` or `file.open`.

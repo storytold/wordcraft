@@ -48,6 +48,9 @@ const JPEG_QUALITY: u8 = 92;
 /// Text size (points) of a document that names none.
 const DEFAULT_SIZE: f32 = 11.0;
 
+/// Bytes of body text (some 20,000 words) from which a book of one chapter looks like a mistake.
+const LONG: usize = 120_000;
+
 const XHTML: &str = "application/xhtml+xml";
 
 /// Write `doc` as an EPUB 3 package.
@@ -60,8 +63,7 @@ pub fn export(doc: &Document) -> Result<Vec<u8>, String> {
     let base = if base.is_finite() && base > 0.0 { base } else { DEFAULT_SIZE };
     apply_styles(&mut shared);
     crop_pictures(&mut shared);
-    let opts = FlowOpts { notes: true, boxes: true, lists: true, highlights: true, numbering: true, numbered_headings: true, ..Default::default() };
-    let mut flow = craft_flow::from_doc_with(&shared, opts);
+    let mut flow = craft_flow::from_doc_with(&shared, flow_opts());
     number_paragraphs(&mut flow.blocks, &shared.numbering, &mut Counters::default());
 
     let lang = shared.styles.default_chr.lang.as_deref().unwrap_or("en").replace('_', "-");
@@ -124,6 +126,22 @@ pub fn export(doc: &Document) -> Result<Vec<u8>, String> {
         ..Book::default()
     };
     craft_epub::write(&book).map_err(|e| e.to_string())
+}
+
+fn flow_opts() -> FlowOpts {
+    FlowOpts { notes: true, boxes: true, lists: true, highlights: true, numbering: true, numbered_headings: true, ..Default::default() }
+}
+
+/// Whether `doc` is long and its book is one chapter all the same, as when the chapters' titles have a style of the
+/// author's own that isn't a heading.
+pub fn is_one_long_chapter(doc: &Document) -> bool {
+    let text: usize = doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.len()).sum();
+    if text < LONG {
+        return false;
+    }
+    let Ok(mut shared) = to_shared(doc) else { return false };
+    apply_styles(&mut shared);
+    chapters(craft_flow::from_doc_with(&shared, flow_opts()).blocks).len() == 1
 }
 
 fn file_name(chapter: usize) -> String {
@@ -270,9 +288,21 @@ fn number_paragraphs(blocks: &mut [FBlock], numbering: &Numbering, counters: &mu
         let p = match block {
             FBlock::Para(p) => p,
             FBlock::Table(table) => {
-                // A cell a merged one covers isn't written.
-                for cell in table.rows.iter_mut().flatten().filter(|cell| !cell.covered) {
-                    number_paragraphs(&mut cell.blocks, numbering, counters);
+                // The HTML writer leaves out a cell that the one above it covers: one that continues a merge from a cell
+                // in the same columns. Any other it writes, whatever the cell says.
+                let mut above: Vec<(usize, u32)> = Vec::new();
+                for row in &mut table.rows {
+                    let mut at = 0usize;
+                    let mut places = Vec::with_capacity(row.len());
+                    for cell in row {
+                        let place = (at, cell.colspan.clamp(1, 63));
+                        at = at.saturating_add(place.1 as usize);
+                        places.push(place);
+                        if !cell.covered || cell.vmerge_restart || above.binary_search(&place).is_err() {
+                            number_paragraphs(&mut cell.blocks, numbering, counters);
+                        }
+                    }
+                    above = places;
                 }
                 continue;
             }

@@ -259,6 +259,17 @@ fn an_interrupted_list_goes_on_counting() {
     assert!(pages[1].contains("<ol start=\"3\">") && pages[1].contains("<ol start=\"4\">"), "{}", pages[1]);
 }
 
+/// A long book whose chapters' titles are plain paragraphs is one chapter; with headings, or when it is short, it isn't
+/// worth a word.
+#[test]
+fn a_long_book_of_one_chapter_is_noticed() {
+    let text = "It was a dark and stormy night. ".repeat(100);
+    let novel = |title: &str, chapters: usize| document((0..chapters).flat_map(|_| [para("Chapter", title), para(&text, "Normal")]).collect());
+    assert!(super::is_one_long_chapter(&novel("Normal", 60)));
+    assert!(!super::is_one_long_chapter(&novel("Heading1", 60)));
+    assert!(!super::is_one_long_chapter(&novel("Normal", 2)));
+}
+
 /// A list that goes on in a table's cells and after the table counts the items in the cells, but not one in a cell that
 /// a merged one covers: it isn't in the book.
 #[test]
@@ -267,6 +278,8 @@ fn list_items_in_table_cells_count() {
         crate::import("html", b"<ol><li>one</li><li>two</li><li>three</li><li>four</li></ol><table><tr><td>x</td></tr><tr><td>y</td></tr></table>")
             .unwrap()
             .unwrap();
+    // A cell that says it continues a merge with none above it is in the book.
+    let mut orphan = d.clone();
     let mut table = d.body.remove(4);
     let cell: Vec<_> = d.body.drain(1..3).collect();
     if let Block::Table(t) = Arc::make_mut(&mut table) {
@@ -279,6 +292,17 @@ fn list_items_in_table_cells_count() {
     let (_, pages) = book(&d);
     let (before, after) = pages[0].split_once("</table>").unwrap();
     assert!(before.contains("<ol start=\"2\">") && after.contains("<ol start=\"4\">"), "{}", pages[0]);
+
+    let mut table = orphan.body.remove(4);
+    let cell: Vec<_> = orphan.body.drain(1..3).collect();
+    if let Block::Table(t) = Arc::make_mut(&mut table) {
+        t.rows[0].cells[0].blocks = cell;
+        t.rows[0].cells[0].props.vmerge = VMerge::Continue;
+    }
+    orphan.body.insert(1, table);
+    let (_, pages) = book(&orphan);
+    let (before, after) = pages[0].split_once("</table>").unwrap();
+    assert!(before.contains("three") && after.contains("<ol start=\"4\">"), "{}", pages[0]);
 }
 
 /// Text that reads like a size in an address is left alone.

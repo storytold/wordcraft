@@ -485,6 +485,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let exact = super::md_source::text_to_save(s, &path, opts.markup);
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let doc = copy.as_ref().unwrap_or(&s.doc);
+    let warning = radio_warning.or_else(|| book_warning(doc, &path.to_string_lossy()));
     let mut metric_font_notices = None;
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
     // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
@@ -536,7 +537,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     let stamp = written.map_err(CmdError::Failed)?;
     let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
-    if let Some(warning) = radio_warning {
+    if let Some(warning) = warning {
         result["warning"] = json!(warning);
     }
     if let Some(notices) = metric_font_notices {
@@ -625,6 +626,13 @@ pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &
         return Err(format!("{what} cannot keep editable radio groups. {advice}"));
     }
     Ok(Some("Radio choices in the Word copy are locked labels. Save as ODT to keep editable groups."))
+}
+
+/// What to say about an e-book that is written, but not as its author will have meant it.
+pub fn book_warning(doc: &wordcraft_doc::Document, name: &str) -> Option<&'static str> {
+    (crate::io::ext_of(name) == "epub" && wordcraft_formats::epub::is_one_long_chapter(doc)).then_some(
+        "The e-book was written as one long chapter. To split it, give each chapter's title the Heading 1 style or start each chapter with a page break, then export again.",
+    )
 }
 
 /// How a copy is written: Print Markup from the command's `markup`, else the File › Print

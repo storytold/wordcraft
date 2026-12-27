@@ -1331,6 +1331,23 @@ fn export_writes_a_copy_and_keeps_the_documents_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A novel whose chapters have no headings is exported as one chapter, and the Export page says so until the next export.
+#[test]
+fn an_e_book_of_one_long_chapter_is_warned_about() {
+    let dir = scratch("export-one-chapter");
+    let (mut a, _) = async_app();
+    a.run("text.insert", json!({"text": "It was a dark and stormy night. ".repeat(5000)})).unwrap();
+    let mut export = |ext: &str| {
+        a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(dir.join(format!("novel.{ext}")).to_string_lossy().into_owned())).unwrap();
+        (a.export_error.clone(), a.status_message().unwrap().text.as_str().to_string())
+    };
+    let (page, status) = export("epub");
+    assert!(page.contains("one long chapter") && status == page, "{page} / {status}");
+    assert!(dir.join("novel.epub").exists());
+    assert_eq!(export("txt").0, "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #10291: the format buttons deliver copies through the browser's save service, even when
 /// the export has the same format as the open document.
 #[test]
