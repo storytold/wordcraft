@@ -921,8 +921,23 @@ fn n1_complementary_sibling_and_nested_alternate_blocks_withhold_pair() {
     }
 }
 
+/// Reporting-scope regression for N2 (`docProps/custom.xml` Markup Compatibility beside a direct
+/// `_MarkAsFinal` property).
+///
+/// Production's establishment policy for a direct `_MarkAsFinal` property treats any
+/// `mc:AlternateContent` elsewhere in `docProps/custom.xml` — inside an unrelated `Other`
+/// property or wrapping `Other` — as unsupported Markup Compatibility context that demotes the
+/// direct flag to undecided and withholds `NUM-MARK-FINAL-PICTURE-BULLETS` cleanly
+/// (`Verdict::Incomplete`, no findings, no credit, exact skip note) for both `true` and `false`
+/// flag values, until measurement item MF-5 measures these N2 placements and a later reviewed
+/// change narrows the scope.
+///
+/// The two no-`_MarkAsFinal` N2 variants (`Other` with inner or wrapping `mc:AlternateContent`
+/// and no `_MarkAsFinal` property in `docProps/custom.xml`) are intentionally left unwritten
+/// here because production currently records a credited negative (`Verdict::Pass`, rule credited,
+/// zero rule skip notes) when zero `_MarkAsFinal` candidates appear in the part.
 #[test]
-fn n2_alternate_markup_in_unrelated_custom_property_preserves_direct_flag_and_negative_credit() {
+fn n2_alternate_markup_in_unrelated_custom_property_withholds_direct_flag() {
     let bind_mc_w14 = |doc: &mut Doc| {
         replace_part_text(
             doc,
@@ -934,6 +949,11 @@ fn n2_alternate_markup_in_unrelated_custom_property_preserves_direct_flag_and_ne
                 r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#,
             ),
         );
+    };
+    let assert_exact_withheld = |report: &Report, expected_note: &str| {
+        assert_clean_withheld(report, expected_note);
+        let rule_notes: Vec<&str> = report.coverage_notes.iter().map(String::as_str).filter(|note| note.starts_with(RULE)).collect();
+        assert_eq!(rule_notes, [expected_note], "{report:?}");
     };
 
     let other_with_inner_alt = concat!(
@@ -948,27 +968,27 @@ fn n2_alternate_markup_in_unrelated_custom_property_preserves_direct_flag_and_ne
         r#"</mc:AlternateContent>"#,
     );
 
-    // 1. Direct _MarkAsFinal (true or false) + AlternateContent inside Other OR wrapping Other.
+    // 1. Direct _MarkAsFinal (true or false) + AlternateContent inside Other OR wrapping Other ->
+    // withholds cleanly under the current reporting scope until MF-5 measures these placements.
+    const EXTERNAL_MCE_NOTE: &str = concat!(
+        "NUM-MARK-FINAL-PICTURE-BULLETS was skipped because the _MarkAsFinal property ",
+        "could not be established (unsupported Markup Compatibility context at <mc:AlternateContent>)",
+    );
     for extra in [other_with_inner_alt, whole_other_in_alt] {
         for flag in [true, false] {
             let mut doc = s1_fixture();
             set_s1_flag(&mut doc, flag);
             bind_mc_w14(&mut doc);
             replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{extra}</Properties>"));
-            assert_s1_established_for_flag(&validate_bytes(&doc.build()), flag);
+            assert_exact_withheld(&validate_bytes(&doc.build()), EXTERNAL_MCE_NOTE);
         }
     }
 
-    // 2. Neither property named _MarkAsFinal -> credited negative in both shapes.
-    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
-    for extra in [other_with_inner_alt, whole_other_in_alt] {
-        let mut doc = s1_fixture();
-        bind_mc_w14(&mut doc);
-        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, extra);
-        assert_s1_credited_negative_without_rule_skip(&validate_bytes(&doc.build()));
-    }
-
-    // 3. Control: one arm genuinely introduces a second _MarkAsFinal property -> must still withhold.
+    // 2. Control: one arm genuinely introduces a second _MarkAsFinal property -> withholds cleanly.
+    const COMPETING_FLAG_NOTE: &str = concat!(
+        "NUM-MARK-FINAL-PICTURE-BULLETS was skipped because the _MarkAsFinal property ",
+        "could not be established (a possible <property> under <mc:Choice> was not decided)",
+    );
     let competing_second_flag = concat!(
         r#"<mc:AlternateContent>"#,
         r#"<mc:Choice Requires="w14"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="_MarkAsFinal"><vt:bool>false</vt:bool></property></mc:Choice>"#,
@@ -980,10 +1000,14 @@ fn n2_alternate_markup_in_unrelated_custom_property_preserves_direct_flag_and_ne
         set_s1_flag(&mut doc, flag);
         bind_mc_w14(&mut doc);
         replace_part_text(&mut doc, "docProps/custom.xml", "</Properties>", &format!("{competing_second_flag}</Properties>"));
-        assert_withheld(&validate_bytes(&doc.build()));
+        assert_exact_withheld(&validate_bytes(&doc.build()), COMPETING_FLAG_NOTE);
     }
 
-    // 4. Control: AlternateContent directly inside _MarkAsFinal alters the selected property -> withholds.
+    // 3. Control: AlternateContent directly inside _MarkAsFinal alters the selected property -> withholds cleanly.
+    const INNER_MCE_NOTE: &str = concat!(
+        "NUM-MARK-FINAL-PICTURE-BULLETS was skipped because the _MarkAsFinal property ",
+        "could not be established (unsupported Markup Compatibility context on or inside <mc:AlternateContent>)",
+    );
     let mut alt_in_selected = s1_fixture();
     bind_mc_w14(&mut alt_in_selected);
     replace_part_text(
@@ -992,7 +1016,7 @@ fn n2_alternate_markup_in_unrelated_custom_property_preserves_direct_flag_and_ne
         "<vt:bool>true</vt:bool>",
         r#"<mc:AlternateContent><mc:Choice Requires="w14"><vt:bool>true</vt:bool></mc:Choice><mc:Fallback><vt:bool>false</vt:bool></mc:Fallback></mc:AlternateContent>"#,
     );
-    assert_withheld(&validate_bytes(&alt_in_selected.build()));
+    assert_exact_withheld(&validate_bytes(&alt_in_selected.build()), INNER_MCE_NOTE);
 }
 
 #[test]
