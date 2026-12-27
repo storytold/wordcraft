@@ -175,6 +175,20 @@ with a warning, the default output includes one warning on stderr. With `--print
 paragraphs keeps its original text despite a supplied display label. Use the MCP server
 for framed JSON responses.
 
+### Replace selected words with their formatting
+
+Use `execute` with `text.insert` and `preserveFormatting: true` to replace a selection in one undo
+step. For example, with **Quiet** *harbour* selected, this gives **Still** *coastline*.
+
+```json
+{"name":"execute","arguments":{"command":"text.insert","params":{"text":"Still coastline","preserveFormatting":true}}}
+```
+
+The replacement is literal. Keep the same whitespace between words, including any leading and
+trailing whitespace. Each selected word must have one formatting run. The command refuses a
+different word count, mixed formatting within a word, links, deleted text, control placeholders,
+objects, breaks and block selections. Use one continuous selection in a single paragraph.
+
 ### AutoCorrect in headless typing
 
 New `wordcraft-cli run` and headless MCP sessions start with AutoCorrect enabled. A single space

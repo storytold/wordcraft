@@ -194,6 +194,99 @@ fn sample_text_preserves_typing_and_paragraph_formatting() {
 }
 
 #[test]
+fn preserving_replacement_formatting_maps_words_and_undoes_in_one_step() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Quiet harbour."));
+    for (word, command) in [("Quiet", "format.bold"), ("harbour", "format.italic")] {
+        run(&mut s, "select.text", json!({"text": word}));
+        run(&mut s, command, json!({}));
+    }
+    run(&mut s, "select.text", json!({"text": "Quiet harbour"}));
+    let before = s.doc.body[0].clone();
+    let selection = s.sel.clone();
+    run(&mut s, "text.insert", json!({"text": "Still coastline", "raw": true, "preserveFormatting": true}));
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.text, "Still coastline.");
+    let first = p.props_of_char(0);
+    let second = p.props_of_char("Still ".len());
+    assert_eq!(first.bold, Some(true));
+    assert_ne!(first.italic, Some(true));
+    assert_eq!(second.italic, Some(true));
+    assert_ne!(second.bold, Some(true));
+    assert_eq!(p.props_of_char("Still".len()), p.props_of_char("Still coastline".len()));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body[0], before);
+    assert_eq!(s.sel, selection);
+}
+
+#[test]
+fn preserving_replacement_formatting_refuses_ambiguous_mappings_before_editing() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Quiet harbour."));
+    run(&mut s, "select.text", json!({"text": "iet"}));
+    run(&mut s, "format.bold", json!({}));
+    for (selected, replacement) in [("Quiet", "Still"), ("harbour", "open sea")] {
+        run(&mut s, "select.text", json!({"text": selected}));
+        let before = s.doc.body[0].clone();
+        let selection = s.sel.clone();
+        let undo = s.undo_depth();
+        assert!(s.run("text.insert", &json!({"text": replacement, "raw": true, "preserveFormatting": true})).is_err());
+        assert_eq!(s.doc.body[0], before);
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.undo_depth(), undo);
+    }
+}
+
+#[test]
+fn preserving_replacement_formatting_allows_matching_tabs() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Quiet\tharbour."));
+    run(&mut s, "select.text", json!({"text": "harbour"}));
+    run(&mut s, "format.italic", json!({}));
+    run(&mut s, "select.text", json!({"text": "Quiet\tharbour"}));
+    run(&mut s, "text.insert", json!({"text": "Still\tcoastline", "raw": true, "preserveFormatting": true}));
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.text, "Still\tcoastline.");
+    assert_eq!(p.props_of_char("Still\t".len()).italic, Some(true));
+    assert_ne!(p.props_of_char(0).italic, Some(true));
+    run(&mut s, "select.text", json!({"text": "Still\tcoastline"}));
+    assert!(s.run("text.insert", &json!({"text": "Still\u{7}coastline", "raw": true, "preserveFormatting": true})).is_err());
+}
+
+#[test]
+fn preserving_replacement_refusal_keeps_column_mode() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abcdef\nabcdef\nabcdef"));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+    run(&mut s, "select.column", json!({}));
+    run(&mut s, "caret.right", json!({}));
+    run(&mut s, "caret.down", json!({}));
+    assert!(s.column_mode);
+    let selection = s.sel.clone();
+    assert!(s.run("text.insert", &json!({"text": "x", "raw": true, "preserveFormatting": true})).is_err());
+    assert!(s.column_mode);
+    assert_eq!(s.sel, selection);
+    let r = s.run("caret.down", &json!({})).unwrap();
+    assert_eq!(r["rows"], json!(["b", "b", "b"]));
+}
+
+#[test]
+fn preserving_replacement_formatting_keeps_tracked_changes_separate_from_styles() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Café bleu."));
+    run(&mut s, "select.text", json!({"text": "bleu"}));
+    run(&mut s, "format.italic", json!({}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "Café bleu"}));
+    run(&mut s, "text.insert", json!({"text": "Thé vert", "preserveFormatting": true}));
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.final_text(), "Thé vert.");
+    let first = p.props_of_char(0);
+    let second = p.props_of_char("Thé ".len());
+    assert!(first.ins.is_some());
+    assert_eq!(first.ins, second.ins);
+    assert_eq!(second.italic, Some(true));
+    assert_ne!(first.italic, Some(true));
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Café bleu.");
+}
+
+#[test]
 fn sample_text_replacement_tracks_changes() {
     let mut s = typed("=lorem(2,1)");
     run(&mut s, "review.trackChanges", json!({}));

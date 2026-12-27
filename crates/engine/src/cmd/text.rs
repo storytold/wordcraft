@@ -11,6 +11,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 mod autoformat;
 mod delete;
 mod enter_tab;
+mod replace;
 mod unicode;
 
 use autoformat::insert;
@@ -26,7 +27,7 @@ pub use unicode::{oem_code_page, system_code_pages, system_oem_code_page};
 /// The text-entry commands: typing, Enter, breaks, Tab, deleting and typed symbols.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::new("text.insert", "Type Text", "Editing", insert).params(r#"{"text": string, "raw"?: bool, "paragraphs"?: bool} (paragraphs: each line a paragraph, one undo step, at most 10000 lines)"#),
+        CommandSpec::new("text.insert", "Type Text", "Editing", insert).params(r#"{"text": string, "raw"?: bool, "paragraphs"?: bool, "preserveFormatting"?: bool} (paragraphs: each line a paragraph, one undo step, at most 10000 lines. preserveFormatting: replace selected text literally, keeping formatting word by word with the same whitespace)"#),
         CommandSpec::new("text.newParagraph", "New Paragraph", "Editing", new_paragraph).key("Enter"),
         CommandSpec::new("text.lineBreak", "Line Break", "Editing", line_break).key("Shift+Enter"),
         CommandSpec::new("text.pageBreak", "Page Break", "Insert › Pages", |s, _| page_break(s)).key("Mod+Enter"),

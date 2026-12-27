@@ -215,7 +215,8 @@ impl Session {
                 self.merge.preview,
             )
         });
-        let typing = spec.id == "text.insert" || spec.id == "equation.type";
+        // An explicit range replacement has its own undo step, even next to ordinary typing.
+        let typing = (spec.id == "text.insert" && crate::p::bool(params, "preserveFormatting") != Some(true)) || spec.id == "equation.type";
         if spec.mutates && !typing {
             self.typing_open = false;
         }
