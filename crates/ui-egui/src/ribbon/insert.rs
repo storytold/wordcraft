@@ -251,6 +251,10 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 crate::tl!("Quick Parts"),
                 Some("insert.quickParts"),
                 |ui, _| {
+                    MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name":"savePassage"})))
+                        .label(crate::tl!("Save Selected Text…"))
+                        .enabled(!app.session.sel.is_collapsed() && app.session.column_segments().is_none())
+                        .show(ui);
                     // This session's building blocks, then the document's own Quick Parts.
                     let mut parts: Vec<String> = app.session.building_blocks.keys().cloned().collect();
                     let mut seen: std::collections::HashSet<String> = parts.iter().cloned().collect();
