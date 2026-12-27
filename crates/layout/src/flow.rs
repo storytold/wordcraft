@@ -1815,6 +1815,10 @@ fn chain_meets_kept_lines(ctx: &mut Ctx, first: usize, width: f32, left: f32) ->
         let rp = ctx.doc.styles.resolve_para(&p.props);
         let label =
             p.props.numbering.or(rp.numbering).filter(|n| n.num != 0).and_then(|n| counters.next_label_indexed(&ctx.numbering, n.num, n.level));
+        // Lists that restart after a section do so for the paragraphs after this one.
+        if p.section.is_some() {
+            counters.section_break(&ctx.doc.numbering);
+        }
         if in_page_frame(ctx, p) {
             continue;
         }
