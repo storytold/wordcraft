@@ -740,19 +740,36 @@ fn s0_a3_e6_glossary_owners_permission_rows_and_unsupported_roots() {
         );
     }
 
-    // 2. E6 permission rows: exact checks_run across all four check_document paths.
-    let streaming_eight = [
-        "BOOKMARK-UNPAIRED",
-        "COMMENT-RANGE-UNPAIRED",
-        "PARAID-DUP",
-        "PARAID-VALUE",
-        "FLD-UNBALANCED",
-        "STRUCT-TC-NO-P",
-        "STRUCT-DELTEXT",
-        "STRUCT-MOVE-UNPAIRED",
-    ];
-
+    // 2. E6 permission rows: exact complete ordered `checks_run` vectors (including any duplicates)
+    // across all four `check_document` paths.
     let stopped_checks = ["PKG-NOT-ZIP", "PKG-DUP-ENTRY", "PKG-CASE-COLLISION", "PKG-NO-CONTENT-TYPES", "PKG-NO-MAIN", "XML-DOCTYPE"];
+
+    let pre_story_checks = [
+        "PKG-NOT-ZIP",
+        "PKG-DUP-ENTRY",
+        "PKG-CASE-COLLISION",
+        "PKG-NO-CONTENT-TYPES",
+        "PKG-NO-MAIN",
+        "XML-DOCTYPE",
+        "CT-UNDECLARED",
+        "CT-MAIN-TYPE",
+        "CT-DUP-MAIN",
+        "CT-DUP-DEFAULT",
+        "CT-DUP-OVERRIDE",
+        "XML-MALFORMED",
+        "XML-UNDECLARED-PREFIX",
+        "XML-INVALID-CHAR",
+        "STRUCT-END-P",
+        "MATH-PLACEMENT",
+        "PROTECTION-PASSWORD",
+        "HEADERSOURCE-PRESENT",
+        "REL-DUP-ID",
+        "REL-DANGLING",
+        "REL-TYPED",
+        "REL-REF-MISSING",
+        "CT-MISMATCH",
+        "CONTENTPART-TYPE",
+    ];
 
     // Row 1: Strict profile stops before package/story checks; only loader rules + XML-DOCTYPE run.
     let mut strict = common::Doc::minimal();
@@ -777,12 +794,9 @@ fn s0_a3_e6_glossary_owners_permission_rows_and_unsupported_roots() {
         )),
     );
     let ambig_report = validate_bytes(&ambig.build());
-    assert!(ambig_report.checks_run.contains(&"XML-MALFORMED"), "{:?}", ambig_report.checks_run);
-    assert!(ambig_report.checks_run.contains(&"MEDIA-MAGIC"), "{:?}", ambig_report.checks_run);
-    assert!(!ambig_report.checks_run.contains(&"BOOKMARK-COUNT"), "{:?}", ambig_report.checks_run);
-    for rule in streaming_eight {
-        assert!(!ambig_report.checks_run.contains(&rule), "roots_ambiguous must not credit {rule}: {:?}", ambig_report.checks_run);
-    }
+    let mut expected_ambig_checks: Vec<&'static str> = pre_story_checks.to_vec();
+    expected_ambig_checks.push("MEDIA-MAGIC");
+    assert_eq!(ambig_report.checks_run, expected_ambig_checks);
 
     // Row 3: directory_truncated uncertain profile withholds story checks but credits the 8 streaming rules.
     let mut unc = common::Doc::minimal();
@@ -790,23 +804,53 @@ fn s0_a3_e6_glossary_owners_permission_rows_and_unsupported_roots() {
     let unc_bytes = common::replace_all(&unc.build(), b"_rels/.xels", b"_rels/.rels");
     let unc_report = validate_bytes_limited(&unc_bytes, Limits { entries: 4, ..Limits::default() });
     assert_eq!(unc_report.verdict, Verdict::Incomplete);
-    assert!(unc_report.checks_run.contains(&"XML-MALFORMED"));
-    assert!(unc_report.checks_run.contains(&"MEDIA-MAGIC"));
-    assert!(!unc_report.checks_run.contains(&"BOOKMARK-COUNT"));
-    assert!(!unc_report.checks_run.contains(&"NOTE-PR-LISTING"));
-    for rule in streaming_eight {
-        assert!(unc_report.checks_run.contains(&rule), "uncertain profile must credit {rule}: {:?}", unc_report.checks_run);
-    }
+    let mut expected_unc_checks: Vec<&'static str> = pre_story_checks.to_vec();
+    expected_unc_checks.extend([
+        "BOOKMARK-UNPAIRED",
+        "COMMENT-RANGE-UNPAIRED",
+        "PARAID-DUP",
+        "PARAID-VALUE",
+        "FLD-UNBALANCED",
+        "STRUCT-TC-NO-P",
+        "STRUCT-DELTEXT",
+        "STRUCT-MOVE-UNPAIRED",
+        "MEDIA-MAGIC",
+    ]);
+    assert_eq!(unc_report.checks_run, expected_unc_checks);
 
     // Row 4: entries_truncated alone keeps Transitional profile and runs full story checks.
     let mut trunc = common::Doc::minimal();
     trunc.set("word/extra.xml", b"<extra/>".to_vec());
     let trunc_report = validate_bytes_limited(&trunc.build(), Limits { entries: 4, ..Limits::default() });
-    assert!(trunc_report.checks_run.contains(&"BOOKMARK-COUNT"), "{:?}", trunc_report.checks_run);
-    assert!(trunc_report.checks_run.contains(&"NOTE-PR-LISTING"), "{:?}", trunc_report.checks_run);
-    for rule in streaming_eight {
-        assert!(trunc_report.checks_run.contains(&rule), "{:?}", trunc_report.checks_run);
-    }
+    let mut expected_trunc_checks: Vec<&'static str> = pre_story_checks.to_vec();
+    expected_trunc_checks.extend([
+        "COMMENT-RANGE-COUNT",
+        "BOOKMARK-COUNT",
+        "PERM-COUNT",
+        "MOVE-RANGE-COUNT",
+        "ID-COMMENT-DUP",
+        "ID-DOCPR-DUP",
+        "ID-BOOKMARK-DUP",
+        "BOOKMARK-UNPAIRED",
+        "COMMENT-RANGE-UNPAIRED",
+        "PARAID-DUP",
+        "PARAID-VALUE",
+        "ID-REVISION-DUP",
+        "NOTE-DUP",
+        "REF-HEADER",
+        "REF-STYLE",
+        "NUM-DANGLING",
+        "COMMENTEX-LINK",
+        "FLD-UNBALANCED",
+        "STRUCT-TC-NO-P",
+        "STRUCT-DELTEXT",
+        "STRUCT-MOVE-UNPAIRED",
+        "CUSTOMXML-SCHEMA",
+        "NOTE-PR-LISTING",
+        "NOTE-PR-DANGLING",
+        "MEDIA-MAGIC",
+    ]);
+    assert_eq!(trunc_report.checks_run, expected_trunc_checks);
 
     // 3. §8.1 ordered unsupported-root notes in owner order, including under a tight note cap.
     // Link `word/glossary/a.xml` as the selected glossary so `roots_ambiguous == false` and
