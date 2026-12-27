@@ -158,6 +158,24 @@ fn an_svg_cover_is_a_picture() {
     assert_eq!(paras(&d).iter().map(|p| p.text.replace('\u{FFFC}', "")).collect::<String>().trim(), "Text");
 }
 
+/// A picture that is missing, damaged or of a kind WordCraft doesn't show says so in its place, unless its alt text
+/// does. One that is there keeps the alt text it had, or none.
+#[test]
+fn a_picture_that_cannot_be_shown_is_not_silent() {
+    let red = craft_flow::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC").unwrap();
+    let page = r#"<p>a<img src="img/gone%20one.png"/>b</p><p>c<img alt=" " src="bad.png"/>d</p><p>e<img alt="A map" src="bad.png"/>f</p>
+<svg><image href="bad.png"/></svg><p>g<img src="red.png"/><img alt="Red" src="red.png"/>h</p><p>i<img/>j</p>"#;
+    let d = open(&epub(&[("one.xhtml", page)], &[("Book/red.png", &red), ("Book/bad.png", b"not a picture")]));
+    let notice = |name: &str| format!("[This picture could not be shown: “{name}”]");
+    let texts: Vec<String> = paras(&d).iter().map(|p| p.text.replace('\u{FFFC}', "")).filter(|t| !t.trim().is_empty()).collect();
+    let bad = notice("bad.png");
+    assert_eq!(texts, [format!("a{}b", notice("gone one.png")), format!("c{bad}d"), "eA mapf".into(), bad, "gh".into(), "ij".into()]);
+    let alts = |p: &Paragraph| {
+        p.objects.iter().filter_map(|o| if let InlineObject::Image { alt, .. } = o { Some(alt.to_string()) } else { None }).collect::<Vec<_>>()
+    };
+    assert_eq!(paras(&d).into_iter().flat_map(alts).collect::<Vec<_>>(), ["", "Red"]);
+}
+
 /// A missing or damaged file says so where it belongs; a book with nothing readable, or one that
 /// is encrypted, doesn't open.
 #[test]

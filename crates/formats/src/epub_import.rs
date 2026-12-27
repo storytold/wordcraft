@@ -10,7 +10,8 @@
 //! - what `epub:type` or an ARIA role marks as a footnote or endnote becomes one, at its reference.
 //!
 //! Each file starts a new page, as in a reading system. A file that can't be read leaves a
-//! highlighted line saying so in its place, so a book is never silently shorter than it was.
+//! highlighted line saying so in its place, so a book is never silently shorter than it was. So does
+//! a picture that can't be shown, by its alt text or else a line with its file's name.
 //! Encrypted books are refused. A fixed-layout book opens as flowing text.
 
 use std::cell::RefCell;
@@ -34,6 +35,9 @@ const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "inpu
 
 /// Bookmarks that stand for a note until its text is put there.
 const NOTE: &str = "wordcraft-note-";
+
+/// How the alt text given to a picture without one starts: it is shown when the picture can't be.
+const NO_PICTURE: &str = "[This picture could not be shown: ";
 
 pub fn import(bytes: &[u8]) -> Result<Document, String> {
     let mut epub = Epub::open(bytes).map_err(|e| format!("EPUB: {e}"))?;
@@ -300,6 +304,14 @@ impl<'a> Book<'a> {
                 list.list = list.list.saturating_add(first);
                 self.lists = self.lists.max(list.list.saturating_add(1));
             }
+            // The picture is there, so its alt text stays as the book has it: none.
+            for i in &mut p.inlines {
+                if let Inline::Image(img) = i
+                    && img.alt.starts_with(NO_PICTURE)
+                {
+                    img.alt.clear();
+                }
+            }
         });
         blocks
     }
@@ -388,7 +400,8 @@ impl<'a> Book<'a> {
                         "image" if svg > 0 => {
                             if let Some(src) = tag.attr("xlink:href").or_else(|| tag.attr("href")) {
                                 anchors(&mut pending, &mut out.html);
-                                let _ = write!(out.html, "<img src=\"{}\">", craft_html::escape_dq(&src));
+                                let alt = no_picture(&src);
+                                let _ = write!(out.html, "<img src=\"{}\" alt=\"{}\">", craft_html::escape_dq(&src), craft_html::escape_dq(&alt));
                             }
                         }
                         _ if svg > 0 => {}
@@ -424,13 +437,18 @@ impl<'a> Book<'a> {
                                 // A file that isn't one of the book's pages can't be followed from a document.
                                 None => tag.attr("href").filter(|h| has_scheme(h)),
                             };
-                            start_tag(&tag, href, &mut out.html);
+                            // Links lead to its bookmark, not to a name of its own.
+                            start_tag(&tag, &["href", "id", "name"], href.map(|h| ("href", h)), &mut out.html);
+                        }
+                        "img" if tag.attr("alt").is_none_or(|alt| alt.trim().is_empty()) => {
+                            anchors(&mut pending, &mut out.html);
+                            start_tag(&tag, &["alt"], tag.attr("src").map(|src| ("alt", no_picture(&src))), &mut out.html);
                         }
                         name => {
                             if matches!(name, "img" | "math") {
                                 anchors(&mut pending, &mut out.html);
                             }
-                            start_tag(&tag, None, &mut out.html);
+                            start_tag(&tag, &[], None, &mut out.html);
                         }
                     }
                 }
@@ -488,18 +506,27 @@ fn anchors(pending: &mut Vec<String>, html: &mut String) {
     }
 }
 
-/// `tag` in HTML syntax: an element XHTML closes in its start tag gets an end tag. An `a` has
-/// `href` for its address and no name of its own.
-fn start_tag(tag: &Tag<'_>, href: Option<String>, html: &mut String) {
-    let link = tag.name == "a";
+/// What stands for a picture without alt text that can't be shown.
+fn no_picture(src: &str) -> String {
+    let src = src.trim();
+    if src.starts_with("data:") {
+        return format!("{NO_PICTURE}it is part of the page]");
+    }
+    let name: String = percent_decode(src.rsplit('/').next().unwrap_or(src)).chars().take(80).collect();
+    format!("{NO_PICTURE}“{name}”]")
+}
+
+/// `tag` in HTML syntax, without the attributes in `drop` and with `add`: an element XHTML closes in its start tag gets
+/// an end tag.
+fn start_tag(tag: &Tag<'_>, drop: &[&str], add: Option<(&str, String)>, html: &mut String) {
     let _ = write!(html, "<{}", tag.name);
     for (name, value) in &tag.attrs {
-        if !(link && matches!(*name, "href" | "id" | "name")) {
+        if !drop.contains(name) {
             let _ = write!(html, " {name}=\"{}\"", craft_html::escape_dq(&unescape_attr(value)));
         }
     }
-    if let Some(href) = href {
-        let _ = write!(html, " href=\"{}\"", craft_html::escape_dq(&href));
+    if let Some((name, value)) = add {
+        let _ = write!(html, " {name}=\"{}\"", craft_html::escape_dq(&value));
     }
     html.push('>');
     if tag.self_close && !VOID.contains(&tag.name.as_str()) {
