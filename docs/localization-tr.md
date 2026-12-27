@@ -8,8 +8,7 @@ selects it explicitly, and `WORDCRAFT_LANGUAGE=tr-TR` does the same for a headle
 launch while the preference is `auto`. The choice is saved with the other interface settings.
 Document text, command ids, CLI/MCP/control responses and file paths do not change.
 
-craft-i18n's `locales/tr/wordcraft.tsv` (storytold/craft-i18n; it was `crates/ui-egui/src/i18n/tr.tsv`) has all 2,325 entries of the Russian catalog (the same
-keys). It covers all ribbon commands, dialogs, built-in style names, equation and math gallery
+craft-i18n's `locales/tr/wordcraft.tsv` (storytold/craft-i18n; it was `crates/ui-egui/src/i18n/tr.tsv`) has 2,558 entries. It covers all ribbon commands, dialogs, built-in style names, equation and math gallery
 structures, watermark presets, paper sizes, and rendered preview tiles. It is written from the
 meaning of the English labels; no proprietary translation resources were consulted. The catalog
 format has no plural forms, and Turkish doesn't need them here: a noun after a number stays

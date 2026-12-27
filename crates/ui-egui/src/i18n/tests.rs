@@ -150,6 +150,7 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("sl", &["sl", "sl-SI", "SL-si"], Some("Slovenščina")),
     ("bs", &["bs", "bs-BA", "bs-Latn-BA"], Some("Bosanski")),
     ("hi", &["hi", "hi-IN", "hi_IN.UTF-8", "hi-Deva-IN"], Some("हिन्दी")),
+    ("gu", &["gu", "gu-IN", "gu_IN.UTF-8", "gu-Gujr-IN"], Some("ગુજરાતી")),
     ("bn", &["bn", "bn-IN", "bn-BD", "bn_IN.UTF-8", "bn-Beng-BD"], Some("বাংলা")),
     ("mr", &["mr", "mr-IN", "mr_IN.UTF-8", "mr-Deva-IN"], Some("मराठी")),
     ("te", &["te", "te-IN", "te_IN.UTF-8", "te-Telu-IN"], Some("తెలుగు")),
@@ -249,6 +250,27 @@ fn the_interface_language_sets_the_language_of_new_documents() {
 fn the_editing_languages_are_the_ones_wordcraft_can_proof() {
     let with: Vec<(&str, &str)> = LANGUAGES.iter().filter_map(|l| l.editing_lang.map(|e| (l.code, e))).collect();
     assert_eq!(with, [("pt-br", "pt-BR"), ("pl", "pl-PL"), ("cs", "cs-CZ"), ("tr", "tr-TR"), ("it", "it-IT")]);
+}
+
+/// The web build embeds no face for these scripts, so it must not start in one of them by itself:
+/// the next preferred language is used, or English when there is none.
+#[test]
+fn a_language_whose_script_has_no_face_does_not_start_by_itself() {
+    for code in ["ar", "ko", "hi", "gu", "bn", "mr", "te", "ml", "or"] {
+        assert!(!script_is_embedded(code, &[]), "{code}");
+    }
+    for code in ["en", "ja", "fr"] {
+        assert!(script_is_embedded(code, &[]), "{code}");
+    }
+    needs_catalogs!();
+    let web = |code: &str| script_is_embedded(code, &[]);
+    assert_eq!(first_starting(["ar-SA", "ko-KR", "en-US", "fr-FR"], web), Some(Lang::EN), "English keeps its place in the order");
+    for tag in ["gu-IN", "bn-BD", "mr-IN", "te-IN", "ml-IN", "or-IN"] {
+        assert_eq!(first_starting([tag, "hi-IN", "fr-FR", "ja-JP"], web), Some(lang("fr")), "{tag}: the next preferred language is used");
+        assert_eq!(first_starting([tag], web), None, "{tag}");
+    }
+    assert_eq!(first_starting(["xx-XX", "ar-EG", "ja-JP"], web), Some(lang("ja")), "an unsupported language is still passed over");
+    assert_eq!(first_starting(["gu-IN", "fr-FR"], |_| true), Some(lang("gu")), "a build with the face starts in it");
 }
 
 /// The framework's coverage check is each app's to run over its own catalogs: every shipped
@@ -356,26 +378,6 @@ fn the_languages_offered_are_the_embedded_ones_of_the_list() {
     let listed: Vec<&str> = LANGUAGES.iter().map(|l| l.code).collect();
     assert_eq!(all, listed, "every language WordCraft lists has its catalog in craft-i18n");
     assert!(Lang::from_code("pseudo").is_none(), "the pseudo locale is never a setting");
-}
-
-/// The web build embeds no face for Arabic, Korean or the Indian scripts, so it must not start in one
-/// of them by itself: the next preferred language is used.
-#[test]
-fn a_language_whose_script_has_no_face_does_not_start_by_itself() {
-    let drawn = |code: &str| script_is_embedded(code, &[]);
-    for code in ["ar", "ko", "hi", "bn", "mr", "te", "ml", "or"] {
-        assert!(!drawn(code), "{code}");
-    }
-    for code in ["en", "ja", "fr"] {
-        assert!(drawn(code), "{code}");
-    }
-    if CRAFT_I18N.is_empty() {
-        return;
-    }
-    let pick = |tags: &[&str]| first_supported_that(tags.iter().copied(), drawn).map(Lang::code);
-    assert_eq!(pick(&["hi-IN", "ko-KR", "fr-FR", "ja-JP"]), Some("fr"));
-    assert_eq!(pick(&["bn-BD"]), None);
-    assert_eq!(pick(&["xx-XX", "ar-EG", "ja-JP"]), Some("ja"), "an unsupported language is still passed over");
 }
 
 /// The flatpak manifest builds with the craft-i18n commit `craft-i18n.rev` pins (CI and releases

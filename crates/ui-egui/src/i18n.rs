@@ -77,7 +77,7 @@ pub struct LangInfo {
 
 /// The languages WordCraft offers, when their catalogs are embedded. English first: it is the
 /// fallback and the source language.
-pub static LANGUAGES: [LangInfo; 35] = [
+pub static LANGUAGES: [LangInfo; 36] = [
     LangInfo { code: "en", prefer_hans: false, editing_lang: None },
     // Simplified Chinese; `zh`, `zh-CN`, `zh-SG` and `zh-Hans-*` resolve here (the crate's matching).
     LangInfo { code: "zh-hans", prefer_hans: true, editing_lang: None },
@@ -142,6 +142,9 @@ pub static LANGUAGES: [LangInfo; 35] = [
     // Hindi, Devanagari script; `hi`, `hi-IN` and `hi_IN.UTF-8` resolve here. WordCraft doesn't proof
     // Hindi yet, so it doesn't set the language of new documents.
     LangInfo { code: "hi", prefer_hans: false, editing_lang: None },
+    // Gujarati; `gu`, `gu-IN` and `gu_IN.UTF-8` resolve here. WordCraft proofs Gujarati text
+    // (spelling needs an installed `gu_IN` dictionary); the interface doesn't set the language of new documents.
+    LangInfo { code: "gu", prefer_hans: false, editing_lang: None },
     // Bengali, Bengali script; `bn`, `bn-IN`, `bn-BD` and `bn_IN.UTF-8` resolve here. WordCraft
     // doesn't proof it or the Indian languages below yet, so none sets the language of new documents.
     LangInfo { code: "bn", prefer_hans: false, editing_lang: None },
@@ -327,12 +330,12 @@ fn detect_system_lang() -> Lang {
         return l;
     }
     let tags: Vec<String> = sys_locale::get_locales().take(16).collect();
-    first_supported_that(tags.iter().map(String::as_str), starts_by_itself).unwrap_or(Lang::EN)
+    first_starting(tags.iter().map(String::as_str), starts_by_itself).unwrap_or(Lang::EN)
 }
 
-/// [`first_supported`], passing over the languages whose code `may_start` refuses.
-fn first_supported_that<'a>(tags: impl IntoIterator<Item = &'a str>, may_start: impl Fn(&str) -> bool) -> Option<Lang> {
-    first_supported(tags.into_iter().filter(|tag| lang_from_tag(tag).is_none_or(|l| may_start(l.code()))))
+/// [`first_supported`], passing over the languages `starts` refuses by their code.
+fn first_starting<'a>(tags: impl IntoIterator<Item = &'a str>, starts: impl Fn(&str) -> bool) -> Option<Lang> {
+    tags.into_iter().filter_map(lang_from_tag).find(|l| starts(l.code()))
 }
 
 /// Whether the system language may pick `code` on this build. The web build embeds no face for
@@ -342,7 +345,8 @@ fn starts_by_itself(code: &str) -> bool {
     !cfg!(target_arch = "wasm32") || script_is_embedded(code, crate::app::fonts::CRAFT_FONTS)
 }
 
-/// Whether `faces` draw `code`'s script; true for a language in a script not listed here.
+/// Whether `faces` draw the script of `code`, for the languages whose script only an optional face
+/// draws; true for every other language.
 fn script_is_embedded(code: &str, faces: &[craft::ui::fonts::EmbeddedFace]) -> bool {
     let script = match code {
         "ar" => "Arab",
@@ -352,6 +356,7 @@ fn script_is_embedded(code: &str, faces: &[craft::ui::fonts::EmbeddedFace]) -> b
         "te" => "Telu",
         "ml" => "Mlym",
         "or" => "Orya",
+        "gu" => "Gujr",
         _ => return true,
     };
     faces.iter().any(|f| f.has_script(script))
