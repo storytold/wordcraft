@@ -537,6 +537,9 @@ fn the_bar_anchor_follows_the_selection_as_the_page_scrolls() {
     let anchored = h.state().canvas.mini_anchor.unwrap();
     wheel_over_page(&mut h, 120.0);
     assert_ne!(h.state().canvas.mini_anchor, Some(anchored), "the toolbar anchor follows the live selection as the viewport scrolls");
+    h.state_mut().run("select.collapse", json!({})).unwrap();
+    steps(&mut h);
+    assert!(h.state().canvas.mini_anchor.is_none(), "returning to a caret clears the old selection anchor");
 }
 
 /// #2959: formatting is available alongside the text's right-click menu, using the selection that

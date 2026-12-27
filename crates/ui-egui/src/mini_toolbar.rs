@@ -46,7 +46,9 @@ pub fn visible_anchor(selection_rects: impl IntoIterator<Item = Rect>, clip: Rec
         if first.is_none_or(|f| visible.min.y < f.min.y) {
             first = Some(visible);
         }
-        visible_rects.push(visible);
+        if rtl {
+            visible_rects.push(visible);
+        }
     }
     let top = first?;
     if !rtl {
@@ -121,7 +123,7 @@ pub(crate) fn put_away_if_moved(app: &mut WordApp, before: &wordcraft_engine::Se
 /// Shows the bar over the selection's anchor (`CanvasState::mini_anchor`, computed in this pass
 /// from this pass's selection rects). It runs inside the page view's body, because the task bar
 /// maps its anchor through the canvas view of its environment, and stays inside the view's rect.
-pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
+pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>, rtl: bool) {
     // A new selection brings the bar back, even one over the same text.
     if app.canvas.mini_dismissed.as_ref().is_some_and(|d| *d != app.session.sel) {
         app.canvas.mini_dismissed = None;
@@ -136,7 +138,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
     let Some(anchor) = app.canvas.mini_anchor else { return };
     // The bar centres over the selection's start rather than drifting to the centre of long selections (#7447);
     // a right-to-left paragraph at the start puts it at the right edge (#7464).
-    let start_x = start_x(anchor, starts_rtl(app));
+    let start_x = start_x(anchor, rtl);
     let anchor_box = Rect::from_min_max(pos2(start_x, anchor.min.y), pos2(start_x, anchor.max.y));
     let points: Vec<_> = [anchor_box.left_top(), anchor_box.right_top(), anchor_box.right_bottom(), anchor_box.left_bottom()]
         .into_iter()
