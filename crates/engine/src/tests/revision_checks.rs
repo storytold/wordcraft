@@ -583,6 +583,45 @@ fn pasting_a_table_omits_a_wrapper_id_that_an_inline_control_in_the_paste_uses()
     assert_eq!(ids, vec![None, Some(7)]);
 }
 
+#[test]
+fn pasting_a_table_keeps_a_wrapper_id_that_only_a_replaced_text_box_held() {
+    use wordcraft_doc::edit::Fragment;
+    use wordcraft_doc::{Block, CharProps, ContentControl, ControlWrap, Document, Paragraph, PartKind, para_block};
+
+    let mut field = Paragraph::with_text("entry", Default::default());
+    let control = ContentControl { id: Some(11), tag: "inside".into(), ..Default::default() };
+    field.insert_object(0, InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+    field.insert_object(field.len(), InlineObject::ControlEnd, &Default::default()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let story = s.doc.add_part(PartKind::TextBox, vec![para_block(field)]);
+    let shape = InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 50.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    s.doc.insert_object(&Pos::body(0, 0), shape, &CharProps::default()).unwrap();
+    let anchor_len = s.doc.para_at(&Pos::body(0, 0)).unwrap().len();
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, anchor_len) };
+
+    let wrap = ControlWrap { open: vec![ContentControl { id: Some(11), tag: "same".into(), ..Default::default() }], close: 1 };
+    let mut t = Table::new(1, 1, 100.0);
+    t.controls = wrap.clone();
+    s.clipboard = Some(Fragment::new(vec![Block::Table(t)], Default::default(), Default::default()));
+    run(&mut s, "edit.paste", json!({}));
+
+    assert!(s.doc.parts.is_empty(), "the replaced box's story is dropped");
+    assert_eq!(table(&s).unwrap().controls, wrap);
+}
+
 /// A column through the merged title copies all the text. A tracked Paste should link
 /// to this Cut, even if an earlier Cut put exactly the same text on the clipboard.
 #[test]

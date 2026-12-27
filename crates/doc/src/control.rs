@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::para::OBJ;
-use crate::{Block, Blocks, Document, InlineObject, Path, Pos, StoryRef};
+use crate::{Block, Blocks, Document, InlineObject, PartKind, Path, Pos, StoryRef};
 
 /// Deepest table nesting scanned (matches `walk` in the crate root).
 const MAX_DEPTH: usize = 16;
@@ -818,6 +818,7 @@ fn walk_controls_in<'a>(bl: &'a Blocks, f: &mut dyn FnMut(&ContentControl), deep
 
 /// A pasted table wrapper keeps its id on a move. Where the original is still in the
 /// document, or an inline control in the paste has it, omit the copy's id as Split Table does.
+/// A text box story no box shows any more is about to be dropped, so its ids don't count.
 /// `fit_tables` has bounded the nesting.
 pub(crate) fn omit_duplicate_wrapper_ids(doc: &Document, blocks: &mut [Block]) {
     fn visit(b: &mut Block, check: &mut dyn FnMut(&mut ControlWrap)) {
@@ -834,12 +835,19 @@ pub(crate) fn omit_duplicate_wrapper_ids(doc: &Document, blocks: &mut [Block]) {
         }
     }
 
+    // The text boxes the paste anchors: their stories are in `doc.parts` already.
+    let mut anchored = Vec::new();
+    for b in blocks.iter() {
+        crate::edit::each_para(b, 0, &mut |p| anchored.extend(p.objects.iter().flat_map(|o| o.text_boxes())));
+    }
     // Only scan the document if a wrapper brings an id. A file can open with
     // tables deeper than editing builds them, and their controls count too.
     let existing = || {
         let mut ids = BTreeSet::new();
+        // A text box no box shows is about to be dropped with its controls.
+        let live = doc.live_text_boxes(&anchored);
         let mut pending = vec![&doc.body];
-        pending.extend(doc.parts.values().map(|p| &p.blocks));
+        pending.extend(doc.parts.iter().filter(|(id, p)| p.kind != PartKind::TextBox || live.contains(id)).map(|(_, p)| &p.blocks));
         while let Some(story) = pending.pop() {
             walk_controls_in(story, &mut |c| ids.extend(c.id), &mut |cell| pending.push(cell));
         }

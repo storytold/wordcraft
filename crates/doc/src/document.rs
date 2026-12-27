@@ -643,10 +643,35 @@ impl Document {
         if !self.parts.values().any(|p| p.kind == PartKind::TextBox) {
             return 0;
         }
+        let live = self.live_text_boxes(&[]);
+        let before = self.parts.len();
+        self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(id));
+        let gone = before - self.parts.len();
+        if gone > 0 {
+            // A link to a box that went ends the chain there (its id may be reused).
+            let ids: std::collections::BTreeSet<u32> = self.parts.keys().copied().collect();
+            for p in self.parts.values_mut() {
+                if p.body.next.is_some_and(|n| !ids.contains(&n)) {
+                    p.body.next = None;
+                }
+            }
+        }
+        gone
+    }
+
+    /// The text box stories some box shows or links to, which [`Document::prune_text_boxes`]
+    /// keeps: those the body, the other parts and the footnote and endnote separators show, and
+    /// the boxes `extra` names (anchored in blocks about to join the document), with the boxes they link to.
+    pub(crate) fn live_text_boxes(&self, extra: &[u32]) -> std::collections::BTreeSet<u32> {
         let mut queue: Vec<StoryRef> = std::iter::once(StoryRef::Body)
             .chain(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)))
             .collect();
         let mut live: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for &id in extra {
+            if self.parts.get(&id).is_some_and(|part| part.kind == PartKind::TextBox) && live.insert(id) {
+                queue.push(StoryRef::Part(id));
+            }
+        }
         for sep in [&self.footnote_separators, &self.endnote_separators] {
             for blocks in [&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten() {
                 for b in blocks {
@@ -685,19 +710,7 @@ impl Document {
                 }
             }
         }
-        let before = self.parts.len();
-        self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(id));
-        let gone = before - self.parts.len();
-        if gone > 0 {
-            // A link to a box that went ends the chain there (its id may be reused).
-            let ids: std::collections::BTreeSet<u32> = self.parts.keys().copied().collect();
-            for p in self.parts.values_mut() {
-                if p.body.next.is_some_and(|n| !ids.contains(&n)) {
-                    p.body.next = None;
-                }
-            }
-        }
-        gone
+        live
     }
 
     /// The chains of linked text boxes (Create Link), each in order from the box holding the
