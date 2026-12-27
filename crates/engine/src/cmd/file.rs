@@ -326,21 +326,25 @@ pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::Fil
 /// in the editing language.
 fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
     let password = p::str(v, "password");
+    let mut blank = false;
     let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
         let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
         if bytes.is_empty() {
+            blank = true;
             (s.normal_document(), false)
         } else {
             crate::io::open_bytes_in(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
         }
     } else if crate::io::is_empty_file(std::path::Path::new(path)) {
+        blank = true;
         (s.normal_document(), false)
     } else {
         crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
     };
     let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-    // They also take the Normal template's formatting (#4237).
-    if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
+    // They also take the Normal template's formatting (#4237). An empty file's blank document
+    // already has it, with the interface direction; applying it again would clear that direction.
+    if !blank && matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
         s.apply_normal_to_import(&mut doc);
     }
     Ok((doc, encrypted))
