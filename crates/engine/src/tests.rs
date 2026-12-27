@@ -10100,9 +10100,11 @@ fn styles_create_refuses_an_unknown_parent_without_applying_a_new_style() {
         assert_eq!(s.undo_depth(), 0);
     }
     let result = s.run("styles.create", &json!({"name":"Callout","basedOn":"   "}));
-    assert!(matches!(result, Err(crate::CmdError::Params(_))), "{result:?}");
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
     assert_eq!(s.doc, before);
     assert_eq!(s.undo_depth(), 0);
+    let result = s.run("styles.create", &json!({"name":"Callout","basedOn":""}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
     run(&mut s, "styles.create", json!({"name":"Callout","basedOn":" heading 1 "}));
     assert_eq!(s.doc.styles.find("Callout").unwrap().based_on.as_deref(), Some("Heading1"));
 }
@@ -10119,6 +10121,12 @@ fn styles_create_finds_a_parent_whose_stored_name_has_padding_as_written() {
     });
     run(&mut s, "styles.create", json!({"name":"Callout","basedOn":" Heading 1 "}));
     assert_eq!(s.doc.styles.find("Callout").unwrap().based_on.as_deref(), Some("Padded"));
+    // A stored style with a blank name is not a parent a blank `basedOn` can pick.
+    Arc::make_mut(&mut s.doc.styles).upsert(Style { id: "Blank".into(), name: "  ".into(), kind: StyleKind::Paragraph, ..Default::default() });
+    let before = s.doc.clone();
+    let result = s.run("styles.create", &json!({"name":"Other","basedOn":"  "}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
+    assert_eq!(s.doc, before);
 }
 
 /// #12137: Enter follows the paragraph style ID, even when the command named it by its display name.

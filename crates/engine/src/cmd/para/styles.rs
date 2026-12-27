@@ -194,6 +194,9 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
         Some(_) => {
             // A style stored with padding in its name or ID is found as written; the trimmed text is the fallback.
             let parent = p::req_str(v, "basedOn")?;
+            if parent.trim().is_empty() {
+                return Err(CmdError::Params("`basedOn` must not be empty".into()));
+            }
             style_id(s, parent).or_else(|_| style_id(s, parent.trim()))?
         }
     };
