@@ -2133,3 +2133,48 @@ fn rejecting_one_reference_keeps_the_caret_in_a_still_referenced_note() {
     assert!(s.doc.shown_stories().contains(&caret.story));
     assert_eq!(s.sel.focus, caret);
 }
+
+#[test]
+fn protected_toc_rejects_manual_changes_but_can_be_updated_unlocked_and_removed() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nChapter\nBody"));
+    s.run("select.text", &json!({"text":"Chapter"})).unwrap();
+    s.run("styles.apply", &json!({"style":"Heading 1"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.toc", &json!({"title":"Outline","protected":true})).unwrap();
+    let mut s = Session::new(serde_json::from_slice(&serde_json::to_vec(&s.doc).unwrap()).unwrap());
+    let (_, entry) = toc_range(&s).unwrap();
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path::top(entry), 2));
+    for (id, params) in [
+        ("text.insert", json!({"text":"x"})),
+        ("edit.paste", json!({"text":"paste"})),
+        ("text.delete", json!({})),
+        ("edit.replaceAll", json!({"text":"Chapter","with":"New"})),
+    ] {
+        let before = s.doc.clone();
+        let sel = s.sel.clone();
+        let error = s.run(id, &params).unwrap_err();
+        assert!(error.to_string().contains("table of contents"), "{id}: {error}");
+        assert!(s.doc.same_content(&before), "{id}");
+        assert_eq!(s.sel, sel);
+        assert!(!s.dirty && !s.can_undo());
+    }
+    assert!(s.run("references.toc", &json!({"protected":"false"})).is_err());
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("select.text", &json!({"text":"Chapter"})).unwrap();
+    s.run("text.insert", &json!({"text":"Revised"})).unwrap();
+    s.run("references.updateToc", &json!({})).unwrap();
+    assert!(toc1(&s).iter().any(|e| e.contains("Revised")));
+    s.run("select.text", &json!({"text":"Outline"})).unwrap();
+    assert!(s.run("text.delete", &json!({})).is_err());
+    s.run("references.toc", &json!({"protected":false})).unwrap();
+    assert_eq!(s.selected_text(), "Outline");
+    s.run("text.insert", &json!({"text":"Custom title"})).unwrap();
+    s.run("references.toc", &json!({"protected":true})).unwrap();
+    s.run("references.removeToc", &json!({})).unwrap();
+    assert!(toc_range(&s).is_none());
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.toc", &json!({"title":"Fresh"})).unwrap();
+    s.run("select.text", &json!({"text":"Fresh"})).unwrap();
+    s.run("text.insert", &json!({"text":"Editable"})).unwrap();
+}
