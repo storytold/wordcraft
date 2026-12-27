@@ -1066,7 +1066,7 @@ fn replace_found(s: &mut Session, results: Vec<Found>, keep_return: bool) -> Res
                 // this author inserted. Find the surviving suffix by the blocks after it.
                 let now = s.doc.container(end.story, &end.path).map_or(0, Vec::len);
                 let tail = end.path.with_last((end.path.last() + now).saturating_sub(blocks));
-                keep_place(&s.doc, back, &start, &end, len, &s.sel.focus, &tail);
+                map_selection(&s.doc, back, &start, &end, len, &s.sel.focus, &tail);
             }
             continue;
         }
@@ -1082,8 +1082,7 @@ fn replace_found(s: &mut Session, results: Vec<Found>, keep_return: bool) -> Res
                 at = s.doc.insert_text(&at, part, &props)?;
             }
         }
-        let sel = if keep_return { s.hf_return.as_mut().unwrap_or(&mut s.sel) } else { &mut s.sel };
-        keep_place(&s.doc, sel, &a, &b, len, &at, &at.path);
+        keep_place(s, &a, &b, len, &at);
     }
     Ok(())
 }
@@ -1092,7 +1091,15 @@ fn replace_found(s: &mut Session, results: Vec<Found>, keep_return: bool) -> Res
 /// `b` has given way to new text that ends at `at`. An end that was inside it goes behind the new text.
 /// One that was behind it stays as far from the end of its paragraph, which was `len` long: counted from
 /// `at`, it would miss the marks of a content control that can remain there.
-fn keep_place(doc: &wordcraft_doc::Document, sel: &mut Selection, a: &Pos, b: &Pos, len: usize, at: &Pos, tail: &Path) {
+fn keep_place(s: &mut Session, a: &Pos, b: &Pos, len: usize, at: &Pos) {
+    // Untracked replacements leave the active story alone, so the selection to
+    // move can be chosen here, after the entire replacement has been applied.
+    let back = a.story == StoryRef::Body && s.in_header_footer();
+    let sel = if back { s.hf_return.as_mut().unwrap_or(&mut s.sel) } else { &mut s.sel };
+    map_selection(&s.doc, sel, a, b, len, at, &at.path);
+}
+
+fn map_selection(doc: &wordcraft_doc::Document, sel: &mut Selection, a: &Pos, b: &Pos, len: usize, at: &Pos, tail: &Path) {
     let new_len = doc.para(b.story, tail).map_or(0, |p| p.len());
     let container = b.path.parent();
     for end in [&mut sel.anchor, &mut sel.focus] {

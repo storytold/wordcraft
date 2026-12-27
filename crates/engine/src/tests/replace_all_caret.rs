@@ -120,6 +120,7 @@ fn closing_the_header_returns_to_the_replaced_body_text() {
 fn closing_the_footer_restores_both_ends_across_paragraph_edits() {
     for (tracked, before, find, with, after) in [
         (false, "one ]two[ three", "one ", "first^p", "first\n]two[ three"),
+        (false, "x\none ]two[ three", "x^pone", "first^pnew", "first\nnew ]two[ three"),
         (true, "one ]two[ three", "one ", "first^p", "first\none ]two[ three"),
         // A tracked paragraph mark stays until accepted. The text after the match is still
         // in the second paragraph, even though the replacement ends in the first.
