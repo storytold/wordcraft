@@ -105,11 +105,13 @@ pub enum BrkBinSub {
     PlusMinus,
 }
 
-/// Document-wide equation options (`m:mathPr` in the settings part) that layout uses: how long
-/// display equations wrap.
+/// Document-wide equation options for layout and wrapping.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MathProps {
+    /// Requested math family in native documents. The DOCX bridge only carries wrapping.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
     pub brk_bin: BrkBin,
     pub brk_bin_sub: BrkBinSub,
     /// Indent of a wrapped equation's continuation lines, points (`m:wrapIndent`).
@@ -121,9 +123,15 @@ pub struct MathProps {
 /// `m:wrapIndent`'s default: 1440 twips, one inch.
 pub const DEFAULT_WRAP_INDENT: f32 = 72.0;
 
+impl MathProps {
+    pub fn family(&self) -> &str {
+        self.font.as_deref().unwrap_or("Cambria Math")
+    }
+}
+
 impl Default for MathProps {
     fn default() -> Self {
-        MathProps { brk_bin: BrkBin::Before, brk_bin_sub: BrkBinSub::MinusMinus, wrap_indent: DEFAULT_WRAP_INDENT, wrap_right: false }
+        MathProps { font: None, brk_bin: BrkBin::Before, brk_bin_sub: BrkBinSub::MinusMinus, wrap_indent: DEFAULT_WRAP_INDENT, wrap_right: false }
     }
 }
 
