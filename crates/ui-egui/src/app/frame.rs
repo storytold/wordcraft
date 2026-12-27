@@ -103,7 +103,7 @@ impl WordApp {
             .window_title(self.window_title())
             .page(self.ui.backstage, crate::backstage::scope(), |_| None, crate::backstage::show)
             .title_bar_if(mode != craft::ui::shell::ScreenMode::Focus, WordApp::title_bar_slot_version, chrome::title_bar::show)
-            .top(Slot::new("screenBar").screen_bar(), WordApp::screen_bar_slot_version, chrome::screen_bar::show)
+            .top(chrome::screen_bar::slot(ui, self, mode, chrome_focus_live), WordApp::screen_bar_slot_version, chrome::screen_bar::show)
             // The ribbon is a tab strip over a group row: its slots are as tall as it is and stack it. A slot of the
             // default size is one options bar high and lays its content in one line, which put the groups beside the
             // tabs and collapsed every one of them.
@@ -207,6 +207,7 @@ impl WordApp {
             }
         };
         let screen_bar = out.regions.slots.iter().find(|(slot, _)| *slot == "screenBar").map(|(_, rect)| *rect);
+        self.chrome.focus_bar_rect = screen_bar;
         crate::keytips::show(ui, self, &ribbon, screen_bar);
         out.regions
     }

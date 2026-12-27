@@ -1339,3 +1339,35 @@ fn recent_list_edits_work_without_a_document() {
     assert_eq!(a.run("ui.recentRemove", json!({"path": "/tmp/alpha.docx"})).unwrap()["removed"], 1);
     assert_eq!(a.run("ui.recentClear", json!({})).unwrap()["removed"], 0);
 }
+
+/// #11834: Focus gets out of the way until the pointer returns to the top edge.
+/// A keyboard user on a revealed button must keep it long enough to act.
+#[test]
+fn focus_bar_hides_when_idle_and_keeps_keyboard_focus_after_reveal() {
+    let mut h = canvas_harness();
+    h.state_mut().run("view.focus", json!({})).unwrap();
+    let page = egui::Event::PointerMoved(egui::pos2(400.0, 360.0));
+    h.event(page.clone());
+    h.run_steps(3);
+    assert!(h.query_by_label("Exit Focus").is_some());
+    let idle = |h: &mut egui_kittest::Harness<WordApp>| {
+        for _ in 0..20 {
+            h.input_mut().predicted_dt = 0.25;
+            h.step();
+        }
+    };
+    idle(&mut h);
+    assert!(h.query_by_label("Exit Focus").is_none(), "the bar hides over an idle page");
+    assert!(h.state().session.view.focus_mode);
+    h.event(egui::Event::PointerMoved(egui::pos2(400.0, 2.0)));
+    h.run_steps(3);
+    assert!(h.query_by_label(SEARCH_NAME).is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Exit Focus").focus();
+    h.run_steps(2);
+    h.event(page);
+    idle(&mut h);
+    assert!(h.get_by_label("Exit Focus").is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(!h.state().session.view.focus_mode);
+}

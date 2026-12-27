@@ -14,6 +14,9 @@ pub(crate) mod title_bar;
 /// the window state so a popup stays open across passes.
 #[derive(Default)]
 pub(crate) struct ChromeOpen {
+    /// The Focus bar's idle deadline and its last visible bounds in this window.
+    pub(crate) focus_bar_hide_at: Option<f64>,
+    pub(crate) focus_bar_rect: Option<egui::Rect>,
     /// The Undo drop-down.
     pub(crate) undo: bool,
     /// The actions marked in the open Undo drop-down; back to none whenever the drop-down is closed.
