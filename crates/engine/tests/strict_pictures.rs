@@ -65,7 +65,34 @@ fn report(d: &Document, pages: Option<std::ops::RangeInclusive<usize>>) -> Vec<(
 
 #[test]
 fn a_header_picture_of_corrupt_bytes_is_reported_with_its_part_and_story() {
-    let d = wordcraft_docx::read(&docx(b"corrupt bytes, not a picture", &png())).unwrap();
+    let bytes = b"corrupt bytes, not a picture";
+    let d = wordcraft_docx::read(&docx(bytes, &png())).unwrap();
+    assert_eq!(report(&d, None), [("word/media/image2.bin".into(), "word/header2.xml".into(), MissingPictureReason::Corrupt)]);
+    let l = wordcraft_layout::layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let (list, _, _) = undecodable_pictures(&d, &l, None, &DisplayOptions::default(), StrictOutput::Pdf);
+    assert_eq!(list[0].bytes, Some(bytes.len() as u64));
+}
+
+#[test]
+fn an_unsupported_picture_format_is_reported_as_unsupported_format() {
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+    let d = wordcraft_docx::read(&docx(svg, &png())).unwrap();
+    assert_eq!(report(&d, None), [("word/media/image2.bin".into(), "word/header2.xml".into(), MissingPictureReason::UnsupportedFormat)]);
+}
+
+#[test]
+fn a_gzip_compressed_metafile_part_is_unsupported_format_not_corrupt() {
+    // An .emz part: gzip around an EMF header, in one stored deflate block.
+    let mut emf = vec![0u8; 88];
+    emf[0..4].copy_from_slice(&1u32.to_le_bytes());
+    emf[4..8].copy_from_slice(&88u32.to_le_bytes());
+    emf[40..44].copy_from_slice(&0x464D_4520u32.to_le_bytes());
+    let mut emz = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3, 0x01];
+    emz.extend_from_slice(&(emf.len() as u16).to_le_bytes());
+    emz.extend_from_slice(&(!(emf.len() as u16)).to_le_bytes());
+    emz.extend_from_slice(&emf);
+    emz.extend_from_slice(&[0; 8]);
+    let d = wordcraft_docx::read(&docx(&emz, &png())).unwrap();
     assert_eq!(report(&d, None), [("word/media/image2.bin".into(), "word/header2.xml".into(), MissingPictureReason::UnsupportedFormat)]);
 }
 
