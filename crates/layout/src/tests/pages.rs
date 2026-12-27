@@ -1318,3 +1318,157 @@ fn page_fields_in_one_split_table_cell_use_the_pages_of_their_lines() {
     assert_eq!(fields.len(), 2);
     assert!(fields[0] < fields[1]);
 }
+
+#[test]
+fn vertical_stays_within_repeated_parts_and_crosses_continued_footnotes() {
+    crate::test_fonts();
+    let textbox_shape = |story: u32| InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 144.0,
+        h: 72.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: Some(story),
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+
+    // 1. Linked two-line footer + header text box repeated across two pages.
+    let mut d = Document::from_text("Page 1 body\nPage 2 body");
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+    let footer_id = d.add_part(
+        PartKind::Footer,
+        vec![
+            para_block(Paragraph::with_text("Footer line 1", Default::default())),
+            para_block(Paragraph::with_text("Footer line 2", Default::default())),
+        ],
+    );
+    let hdr_tb_id = d.add_part(
+        PartKind::TextBox,
+        vec![
+            para_block(Paragraph::with_text("Header box 1", Default::default())),
+            para_block(Paragraph::with_text("Header box 2", Default::default())),
+        ],
+    );
+    let mut hdr_para = Paragraph::with_text("Header", Default::default());
+    let end = hdr_para.len();
+    hdr_para.insert_object(end, textbox_shape(hdr_tb_id), &Default::default()).unwrap();
+    let header_id = d.add_part(PartKind::Header, vec![para_block(hdr_para)]);
+    d.last_section.headers.default = Some(header_id);
+    d.last_section.footers.default = Some(footer_id);
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2);
+
+    let f0 = Pos { story: StoryRef::Part(footer_id), path: Path::top(0), off: 2 };
+    let f1 = Pos { story: StoryRef::Part(footer_id), path: Path::top(1), off: 2 };
+    let (step_down, _, p_down) = l.vertical(&f0, None, 1, 0).expect("footer line 0 -> line 1 on page 0");
+    assert_eq!((step_down.path, p_down), (Path::top(1), 0));
+    assert!(l.vertical(&f1, None, 1, 0).is_none(), "Down at bottom of repeated footer must not cross to page 1");
+    assert!(l.vertical(&f0, None, -1, 1).is_none(), "Up at top of repeated footer must not cross to page 0");
+    let (step_up, _, p_up) = l.vertical(&f1, None, -1, 1).expect("footer line 1 -> line 0 on page 1");
+    assert_eq!((step_up.path, p_up), (Path::top(0), 1));
+
+    let b0 = Pos { story: StoryRef::Part(hdr_tb_id), path: Path::top(0), off: 2 };
+    let b1 = Pos { story: StoryRef::Part(hdr_tb_id), path: Path::top(1), off: 2 };
+    let (tb_down, _, tb_p) = l.vertical(&b0, None, 1, 0).expect("header text box line 0 -> line 1 on page 0");
+    assert_eq!((tb_down.path, tb_p), (Path::top(1), 0));
+    assert!(l.vertical(&b1, None, 1, 0).is_none(), "Down at bottom of header text box must not cross to page 1");
+    assert!(l.vertical(&b0, None, -1, 1).is_none(), "Up at top of header text box must not cross to page 0");
+
+    // 2. Text box anchored inside a repeated body table heading row (placed in page.items on both pages).
+    let mut td = Document::new();
+    let tbl_tb_id = td.add_part(
+        PartKind::TextBox,
+        vec![
+            para_block(Paragraph::with_text("Table box 1", Default::default())),
+            para_block(Paragraph::with_text("Table box 2", Default::default())),
+        ],
+    );
+    let mut table = wordcraft_doc::Table::new(3, 1, 360.0);
+    table.rows[0].props.header = true;
+    let mut hp = Paragraph::with_text("H", Default::default());
+    let hend = hp.len();
+    hp.insert_object(hend, textbox_shape(tbl_tb_id), &Default::default()).unwrap();
+    table.rows[0].cells[0].blocks = vec![para_block(hp)];
+    for (i, row) in table.rows.iter_mut().skip(1).enumerate() {
+        row.props.height = Some(450.0);
+        row.props.height_rule = HeightRule::AtLeast;
+        row.cells[0].blocks = vec![para_block(Paragraph::with_text(&format!("Row {}", i + 1), Default::default()))];
+    }
+    td.body.insert(0, std::sync::Arc::new(Block::Table(table)));
+    let tl = lay(&td);
+    assert!(tl.pages.len() >= 2);
+    let tb0 = Pos { story: StoryRef::Part(tbl_tb_id), path: Path::top(0), off: 2 };
+    let tb1 = Pos { story: StoryRef::Part(tbl_tb_id), path: Path::top(1), off: 2 };
+    assert!(tl.vertical(&tb1, None, 1, 0).is_none(), "Down at bottom of repeated table-header text box must not cross to page 1");
+    assert!(tl.vertical(&tb0, None, -1, 1).is_none(), "Up at top of repeated table-header text box must not cross to page 0");
+
+    // 3. Positive control: a continued footnote in page.items must still cross pages both ways.
+    let mut fd = Document::from_text(&"Body text line.\n".repeat(16));
+    let fn_id = fd.add_part(
+        PartKind::Footnote,
+        vec![para_block(Paragraph::with_text(&"A long footnote that runs on and on. ".repeat(100), Default::default()))],
+    );
+    fd.insert_object(&Pos::body(4, 4), InlineObject::NoteRef { kind: NoteKind::Footnote, id: fn_id, custom: String::new() }, &Default::default())
+        .unwrap();
+    let fl = lay(&fd);
+    let (para, k) = fl.pages[1]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { story: StoryRef::Part(s), para, l0, .. } if *s == fn_id && *l0 > 0 => Some((para.clone(), *l0)),
+            _ => None,
+        })
+        .expect("footnote continues on page 2");
+    let last_p0 = Pos { story: StoryRef::Part(fn_id), path: Path::top(0), off: para.lines[k - 1].start };
+    let first_p1 = Pos { story: StoryRef::Part(fn_id), path: Path::top(0), off: para.lines[k].start };
+    let (crossed_down, _, down_page) = fl.vertical(&last_p0, None, 1, 0).expect("continued footnote crosses down to page 1");
+    assert_eq!((down_page, para.line_of(crossed_down.off)), (1, k));
+    let (crossed_up, _, up_page) = fl.vertical(&first_p1, None, -1, 1).expect("continued footnote crosses up to page 0");
+    assert_eq!((up_page, para.line_of(crossed_up.off)), (0, k - 1));
+
+    // 4. Positive control: linked text boxes of different widths across adjacent pages
+    //    (both narrow -> wide and wide -> narrow) must still cross in both directions.
+    let linked_text =
+        "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega. ".repeat(3);
+    for (label, w0, h0, w1, h1) in [("narrow->wide", 100.0, 96.0, 320.0, 200.0), ("wide->narrow", 320.0, 48.0, 100.0, 220.0)] {
+        let mut ld = Document::from_text("Page 1\nPage 2");
+        ld.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+        let a = ld.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(&linked_text, Default::default()))]);
+        let b = ld.add_part(PartKind::TextBox, vec![para_block(Paragraph::default())]);
+        ld.parts.get_mut(&a).unwrap().body.next = Some(b);
+        let mk_box = |story: u32, w: f32, h: f32| InlineObject::Shape {
+            kind: wordcraft_doc::para::ShapeKind::TextBox,
+            w,
+            h,
+            fill: None,
+            stroke: None,
+            stroke_width: 1.0,
+            float: Default::default(),
+            story: Some(story),
+            effects: Default::default(),
+            freeform: None,
+            extra: Default::default(),
+        };
+        ld.insert_object(&Pos::body(0, 6), mk_box(a, w0, h0), &Default::default()).unwrap();
+        ld.insert_object(&Pos::body(1, 6), mk_box(b, w1, h1), &Default::default()).unwrap();
+        let ll = lay(&ld);
+        assert!(ll.pages.len() >= 2, "{label}: expected >= 2 pages");
+        let p0_lines = crate::hit::page_lines(&ll.pages[0], StoryRef::Part(a));
+        let p1_lines = crate::hit::page_lines(&ll.pages[1], StoryRef::Part(a));
+        assert!(!p0_lines.is_empty() && !p1_lines.is_empty(), "{label}: linked box must flow onto page 1");
+        let last0 = p0_lines.iter().max_by(|x, y| x.top.total_cmp(&y.top)).unwrap();
+        let first1 = p1_lines.iter().min_by(|x, y| x.top.total_cmp(&y.top)).unwrap();
+        let from_p0 = Pos { story: StoryRef::Part(a), path: last0.path.clone(), off: last0.para.lines[last0.li].start };
+        let from_p1 = Pos { story: StoryRef::Part(a), path: first1.path.clone(), off: first1.para.lines[first1.li].start };
+        let (down_pos, _, dp) = ll.vertical(&from_p0, None, 1, 0).unwrap_or_else(|| panic!("{label}: Down should cross p0 -> p1"));
+        assert_eq!(dp, 1, "{label}: Down page");
+        assert_eq!(down_pos.path, first1.path.clone(), "{label}: Down path");
+        let (up_pos, _, up) = ll.vertical(&from_p1, None, -1, 1).unwrap_or_else(|| panic!("{label}: Up should cross p1 -> p0"));
+        assert_eq!(up, 0, "{label}: Up page");
+        assert_eq!(up_pos.path, last0.path.clone(), "{label}: Up path");
+    }
+}

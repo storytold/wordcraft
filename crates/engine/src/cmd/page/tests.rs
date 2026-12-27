@@ -925,3 +925,73 @@ fn exact_margins_survive_margins_and_orientation() {
     sides.sort_by(f32::total_cmp);
     assert_eq!(sides, [40.0, 60.0], "the exact margins' sizes go to the sides");
 }
+
+#[test]
+fn vertical_caret_at_linked_hf_edge_preserves_page_hint_and_hf_section() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("front\nbody"));
+    s.run("select.text", &json!({"text": "front"})).unwrap();
+    s.run("caret.end", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+
+    // Edit footer on page 0 (section 0); section 1 inherits the same linked footer.
+    s.run("insert.editFooter", &json!({"page": 0})).unwrap();
+    let footer_story = s.sel.focus.story;
+    s.run("text.insert", &json!({"text": "Shared line 1"})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Shared line 2"})).unwrap();
+    assert_eq!((s.page_hint, s.hf_section), (0, Some(0)));
+
+    // Move inside the footer on page 0: Up -> line 0, Down -> line 1.
+    s.run("caret.up", &json!({})).unwrap();
+    assert_eq!((s.sel.focus.path.0.as_slice(), s.page_hint, s.hf_section), (&[0][..], 0, Some(0)));
+    s.run("caret.down", &json!({})).unwrap();
+    assert_eq!((s.sel.focus.path.0.as_slice(), s.page_hint, s.hf_section), (&[1][..], 0, Some(0)));
+
+    // Down at the bottom edge of the linked footer on page 0 must go to the end of the footer
+    // on page 0 without jumping page_hint or mutating hf_section to section 1.
+    s.run("caret.home", &json!({})).unwrap();
+    s.run("caret.down", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, s.doc.end_of(footer_story));
+    assert_eq!((s.page_hint, s.hf_section), (0, Some(0)));
+    assert_eq!(section_index_of_focus(&s), 0);
+
+    // Shift+Down at the bottom edge extends forward to end_of on page 0 without switching sections.
+    s.run("caret.home", &json!({})).unwrap();
+    let anchor = s.sel.focus.clone();
+    s.run("caret.down", &json!({"extend": true})).unwrap();
+    assert_eq!(s.sel.anchor, anchor);
+    assert_eq!(s.sel.focus, s.doc.end_of(footer_story));
+    assert_eq!((s.page_hint, s.hf_section), (0, Some(0)));
+
+    // Consumer check: section formatting still targets section 0, leaving section 1 untouched.
+    s.run("layout.pageNumberFormat", &json!({"format": "lowerRoman", "start": 3})).unwrap();
+    let secs = s.doc.sections();
+    assert_eq!((secs[0].1.page_num_format, secs[0].1.page_num_start), (NumFormat::LowerRoman, Some(3)));
+    assert_eq!((secs[1].1.page_num_format, secs[1].1.page_num_start), (NumFormat::Decimal, None));
+
+    // Symmetric check on page 1 (section 1): Up at the top edge stays on page 1 / section 1.
+    s.run("insert.editFooter", &json!({"page": 1})).unwrap();
+    assert_eq!((s.page_hint, s.hf_section), (1, Some(1)));
+    s.run("caret.up", &json!({})).unwrap();
+    assert_eq!((s.sel.focus.path.0.as_slice(), s.page_hint, s.hf_section), (&[0][..], 1, Some(1)));
+    s.run("caret.up", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, s.doc.start_of(footer_story));
+    assert_eq!((s.page_hint, s.hf_section), (1, Some(1)));
+    assert_eq!(section_index_of_focus(&s), 1);
+
+    // Consumer check on section 1: updates section 1 only, leaving section 0 intact.
+    s.run("layout.pageNumberFormat", &json!({"format": "upperRoman", "start": 2})).unwrap();
+    let secs = s.doc.sections();
+    assert_eq!((secs[0].1.page_num_format, secs[0].1.page_num_start), (NumFormat::LowerRoman, Some(3)));
+    assert_eq!((secs[1].1.page_num_format, secs[1].1.page_num_start), (NumFormat::UpperRoman, Some(2)));
+
+    // Header text box on page 0: Down at the bottom edge keeps page_hint on page 0.
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    let tb = s.run("insert.textBox", &json!({"text": "Box text"})).unwrap()["story"].as_u64().unwrap() as u32;
+    let tb_story = wordcraft_doc::StoryRef::Part(tb);
+    s.sel = crate::Selection::caret(s.doc.start_of(tb_story));
+    s.set_page_hint(0);
+    s.run("caret.down", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, s.doc.end_of(tb_story));
+    assert_eq!(s.page_hint, 0);
+}
