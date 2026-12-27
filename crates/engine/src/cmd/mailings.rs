@@ -203,6 +203,10 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"ok": missing.is_empty(), "unknownFields": missing, "records": s.merge.rows.len()}))
         })
         .pure(),
+        CommandSpec::new("mailings.emailPreview", "Preview Merged Email", "Mailings › Preview Results", merge::email_preview)
+            .params(r#"{"toField": string, "subject": string, "record"?: n (1-based in filtered order, default current)} (emails only. Returns one plain-text body without headers or footers, or skipped. Never sends mail.)"#)
+            .when(|s| has_recipients(s).or((s.merge.kind != "emails").then_some("start an email merge first")))
+            .pure(),
         CommandSpec::new("mailings.finish", "Finish & Merge", "Mailings › Finish", finish)
             .params(r#"{"path"?: string (save the merged document; a protected document's merge is encrypted with its password, and a format that can't keep it is refused), "records"?: "all|current" (current: the previewed record; default all, or from/to), "from"?: n, "to"?: n (record numbers, 1 = the first)}"#)
             .key(super::non_mac("Alt+Shift+N"))
