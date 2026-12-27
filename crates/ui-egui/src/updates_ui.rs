@@ -5,7 +5,7 @@ use crate::WordApp;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::dialog::DialogResult;
 #[cfg(not(target_arch = "wasm32"))]
-use craft::update::stack_dialogs::{CheckChoice, UpdateCheckDialog};
+use craft::update::stack_dialogs::{CheckChoice, UpdateCheckDialog, UpdatePromptDialog};
 #[cfg(not(target_arch = "wasm32"))]
 use craft::update::updater::{Action, Status, Updater};
 
@@ -16,6 +16,10 @@ pub(crate) struct Runtime {
     /// The desktop app turns the check at start on; tests and the web build leave it off.
     #[cfg(not(target_arch = "wasm32"))]
     startup_check: bool,
+    /// An installed update closed its progress dialog: the calls of [`tick`] left before the app
+    /// asks to quit. Cancelling a quit meanwhile drops it ([`Runtime::drop_pending_quit`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    quit_in: Option<u8>,
     /// How many times the test stub answered a check (see `stub_update_check`).
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) stub_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -28,8 +32,21 @@ impl Default for Runtime {
             updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate),
             #[cfg(not(target_arch = "wasm32"))]
             startup_check: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            quit_in: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             stub_calls: Default::default(),
+        }
+    }
+}
+
+impl Runtime {
+    /// A cancelled quit also answers the one an installed update still waits to ask for, so the
+    /// same unsaved work is not asked about again.
+    pub(crate) fn drop_pending_quit(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.quit_in = None;
         }
     }
 }
@@ -119,7 +136,8 @@ pub(crate) fn check(app: &mut WordApp) {
     }
 }
 
-/// Once per frame, before the UI: the check at start, and the updater's own work.
+/// Once per frame, before the UI: the check at start, the updater's own work, and the quit an
+/// installed update waits to ask for.
 pub(crate) fn tick(app: &mut WordApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -128,6 +146,16 @@ pub(crate) fn tick(app: &mut WordApp, ctx: &egui::Context) {
             rt.updater.check_at_start();
         }
         rt.updater.tick(ctx);
+        match rt.quit_in.take() {
+            Some(left) if left > 1 => {
+                rt.quit_in = Some(left - 1);
+                ctx.request_repaint();
+            }
+            Some(_) => {
+                app.quit();
+            }
+            None => {}
+        }
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (app, ctx);
@@ -140,23 +168,50 @@ pub(crate) fn run(app: &mut WordApp) {
         // An update starts, and a ready one asks the app to close, only while no work is unsaved.
         let can_start = !(app.session.dirty || app.save_unconfirmed() || app.printing.busy() || crate::panes::has_comment_drafts(app));
         let action = app.updates_rt.updater.run(&mut app.dialog_host, can_start);
-        match action {
-            Action::OpenUrl(url) => {
-                if let Some(ctx) = &app.ctx {
-                    ctx.open_url(egui::OpenUrl::new_tab(url));
-                }
-            }
-            // The whole app quits, every window included, and first asks about each document with
-            // unsaved changes.
-            Action::Close => {
-                let _ = app.ask_before_quit();
-            }
-            _ => {}
-        }
+        handle_action(app, action);
         sync_check_dialog(app, can_start);
     }
     #[cfg(target_arch = "wasm32")]
     let _ = app;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn handle_action(app: &mut WordApp, action: Action) {
+    match action {
+        Action::OpenUrl(url) => {
+            if let Some(ctx) = &app.ctx {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+        Action::Close => {
+            // The updater returns Close before it withdraws the progress prompt. A modal
+            // still on the stack blocks the root close, including on a windowless root.
+            // The check-result dialog shows an install's progress too.
+            let ctx = app.ctx.clone().unwrap_or_default();
+            // The updater is shared. A second window can see Close first, even though
+            // the dialog belongs to another window.
+            let mut closed = false;
+            for (window, _, _) in app.switch_windows_entries() {
+                if let Some(host) = app.window_dialog_host_mut(window) {
+                    closed |= host.cancel::<UpdatePromptDialog>(&ctx);
+                    closed |= host.cancel::<UpdateCheckDialog>(&ctx);
+                }
+            }
+            if matches!(app.updates_rt.updater.status(), Status::Ready) {
+                app.updates_rt.updater.dismiss_status();
+            }
+            if closed {
+                // Every window draws once without the dialog before quitting can open Save
+                // Changes: opened at once, that would leave the dialog's window without the
+                // keyboard after Cancel. The first tick comes before that draw, the second after.
+                app.updates_rt.quit_in = Some(2);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            } else {
+                app.quit();
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Shows the check-result dialog while the updater has a status (a manual check, or what the last
@@ -204,8 +259,120 @@ fn sync_check_dialog(app: &mut WordApp, can_start: bool) {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use craft::update::stack_dialogs::UpdateCheckDialog;
+    use craft::update::stack_dialogs::{UpdateCheckDialog, UpdatePromptDialog};
     use craft::update::updater::Status;
+
+    fn ready_prompt() -> (crate::WordApp, egui::Context) {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let ctx = crate::test_harness::context();
+        let mut prompt = UpdatePromptDialog::new(craft::update::Release { tag: "v2.0.0".into(), ..Default::default() }, "1.0.0", true);
+        prompt.set_ready(true);
+        app.dialog_host.open(prompt);
+        frame(&ctx, &mut app);
+        assert!(app.modal_open(), "the finished update still has its progress prompt");
+        (app, ctx)
+    }
+
+    fn frame(ctx: &egui::Context, app: &mut crate::WordApp) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        crate::test_harness::pass(ctx, app, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+    }
+
+    #[test]
+    fn update_restart_releases_its_own_modal_before_quitting() {
+        let (mut app, ctx) = ready_prompt();
+        // The updater sends this action when installation finishes. No downloads or helpers run.
+        super::handle_action(&mut app, super::Action::Close);
+        frame(&ctx, &mut app);
+        assert!(!app.modal_open(), "the update prompt must not hold its own close request");
+        frame(&ctx, &mut app);
+        assert!(app.quit_requested);
+    }
+
+    #[test]
+    fn update_restart_in_another_window_keeps_the_save_question() {
+        let (mut app, ctx) = ready_prompt();
+        let owner = app.windows.shown();
+        app.new_window();
+        assert_ne!(app.windows.shown(), owner);
+        app.session.run("text.insert", &serde_json::json!({"text": "Unsaved"})).unwrap();
+        super::handle_action(&mut app, super::Action::Close);
+        assert!(!app.window_dialog_host_mut(owner).unwrap().is_open::<UpdatePromptDialog>());
+        frame(&ctx, &mut app);
+        frame(&ctx, &mut app);
+        assert!(!app.quit_requested, "wait for the save decision");
+        assert!(app.modal_open(), "the unsaved document has a question");
+        assert!(app.session.dirty);
+    }
+
+    #[test]
+    fn cancelling_the_save_question_after_update_restart_gives_the_document_the_keyboard() {
+        // The install's progress shows in the update prompt or in the check-result dialog.
+        for check_dialog in [false, true] {
+            let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+            let ctx = crate::test_harness::context();
+            frame(&ctx, &mut app);
+            app.session.run("text.insert", &serde_json::json!({"text": "Unsaved"})).unwrap();
+            if check_dialog {
+                // The dialog stays open while the updater has a status. A refused check gives it
+                // one without the network.
+                app.disable_self_update();
+                super::check(&mut app);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !matches!(app.updates_rt.updater.status(), Status::Failed(_)) {
+                    assert!(std::time::Instant::now() < deadline, "the check never ended");
+                    frame(&ctx, &mut app);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            } else {
+                let mut prompt = UpdatePromptDialog::new(craft::update::Release { tag: "v2.0.0".into(), ..Default::default() }, "1.0.0", true);
+                prompt.set_ready(true);
+                app.dialog_host.open(prompt);
+            }
+            frame(&ctx, &mut app);
+            assert!(app.modal_open(), "the progress dialog is on screen");
+            if check_dialog {
+                // A finished install's status is dismissed by the close itself; a failed check's is not.
+                app.updates_rt.updater.dismiss_status();
+            }
+            super::handle_action(&mut app, super::Action::Close);
+            for _ in 0..3 {
+                frame(&ctx, &mut app);
+            }
+            app.run("ui.saveChanges", serde_json::json!({"answer": "cancel"})).unwrap();
+            for _ in 0..3 {
+                frame(&ctx, &mut app);
+            }
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+            let events = vec![egui::Event::Text("Typed".into())];
+            crate::test_harness::pass(&ctx, &mut app, egui::RawInput { events, screen_rect: Some(screen), ..Default::default() });
+            frame(&ctx, &mut app);
+            let text = app.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+            assert!(text.contains("Typed"), "check_dialog={check_dialog}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_quit_is_not_asked_again_by_the_update_restart() {
+        // The other quit is already asking when the install finishes, or starts while the update waits.
+        for asking_first in [true, false] {
+            let (mut app, ctx) = ready_prompt();
+            app.session.run("text.insert", &serde_json::json!({"text": "Unsaved"})).unwrap();
+            if asking_first {
+                app.run("ui.quit", serde_json::json!({})).unwrap();
+            }
+            super::handle_action(&mut app, super::Action::Close);
+            if !asking_first {
+                app.run("ui.quit", serde_json::json!({})).unwrap();
+            }
+            app.run("ui.saveChanges", serde_json::json!({"answer": "cancel"})).unwrap();
+            for _ in 0..3 {
+                frame(&ctx, &mut app);
+            }
+            assert!(app.closing.is_none() && !app.modal_open(), "asking_first={asking_first}: asked again");
+            assert!(!app.quit_requested);
+        }
+    }
 
     /// With the self-update off, a startup check is never made, and Help ▸ Check for Updates (the
     /// command's own path) ends in the reason instead of a release to install (#5653).

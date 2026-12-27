@@ -239,9 +239,11 @@ impl WordApp {
 
     /// End the operation without running anything; its owning window's prompt closes with it.
     fn cancel_closing(&mut self) {
-        if let Some(closing) = self.closing.take()
-            && let Some(id) = closing.prompt
-        {
+        let Some(closing) = self.closing.take() else { return };
+        if closing.guard.scope() == CloseScope::Quit {
+            self.updates_rt.drop_pending_quit();
+        }
+        if let Some(id) = closing.prompt {
             self.close_prompt(closing.window, id);
         }
     }
