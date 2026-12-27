@@ -3234,3 +3234,23 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
 }
+
+#[test]
+fn multilevel_menu_continues_the_list_defined_in_this_document() {
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::from_text("First\nNext")), crate::Services::default());
+    let definition = a.run("list.define", json!({"levels":[{"format":"upperRoman","text":"Part %1."}]})).unwrap();
+    a.run("caret.docEnd", json!({})).unwrap();
+    let mut h = app_harness(a, vec2(1600.0, 1000.0));
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Multilevel List options").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.get(menu_row("Part I.")).click();
+    crate::test_harness::frames(&mut h, 3);
+    let s = &mut h.state_mut().session;
+    assert_eq!(s.run("list.get", &json!({})).unwrap()["num"], definition["num"]);
+    assert!(s.layout().pages.iter().flat_map(|p| &p.items).any(
+        |item| matches!(item, wordcraft_layout::Placed::Lines { para, .. } if para.label.as_ref().is_some_and(|label| label.text == "Part II."))
+    ));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.run("list.get", &json!({})).is_err(), "undo removes only the new paragraph's list");
+    assert!(s.run("list.get", &json!({"num":definition["num"]})).is_ok());
+}

@@ -208,6 +208,39 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     }
 }
 
+/// Recent lists in this document, newest first. Show the labels a fresh counter
+/// draws, including the list's own overrides. Picking a row continues that list.
+fn document_lists(ui: &mut Ui, app: &WordApp) {
+    use wordcraft_doc::numbering::{Counters, NumberingIndex};
+    let numbering = &app.session.doc.numbering;
+    let index = NumberingIndex::new(numbering);
+    let current = wordcraft_engine::cmd::lists::caret_list(&app.session);
+    let mut shown = 0;
+    for list in numbering.nums.iter().rev() {
+        let num = list.id;
+        if num == 0 || index.abstract_of(num).is_none() || index.level(num, 0).is_none() || index.level(num, 1).is_none() {
+            continue;
+        }
+        let mut counters = Counters::default();
+        let sample = (0..3)
+            .filter_map(|level| counters.next_label_indexed(&index, num, level))
+            .map(|(text, _)| text.chars().take(24).collect::<String>())
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let label = crate::i18n::fmt(tl!("Document list {id}"), &[("id", &num.to_string())]);
+        let label = if sample.is_empty() { label } else { format!("{label} — {sample}") };
+        MenuItem::command(CommandRef::with_params("list.apply", json!({"num":num}))).label(label).check(current == Some(num)).show(ui);
+        shown += 1;
+        if shown == 6 {
+            break;
+        }
+    }
+    if shown > 0 {
+        Divider::horizontal().show(ui);
+    }
+}
+
 /// Change List Level › and Define New Bullet… at the foot of the Bullets drop-down (#2786).
 /// Change List Level is for a paragraph in a list of its own numbering, the one `para.listLevel`
 /// changes (a style's numbering it leaves alone).
@@ -493,6 +526,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     SplitButton::<String>::command(
                         CommandRef::with_params("para.multilevel", json!({})),
                         SplitMenu::Body(Box::new(|ui, _| {
+                            document_lists(ui, app);
                             for (l, k) in [("1. 1.1. 1.1.1.", "legal"), ("I. A. 1. a.", "outline")] {
                                 MenuItem::command(CommandRef::with_params("para.multilevel", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
                             }
