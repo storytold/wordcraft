@@ -1166,7 +1166,7 @@ fn s0_a5_retained_hit_with_incomplete_discovery() {
     let doc_body = r#"<w:p><w:pPr><w:pStyle w:val="MissingStyle"/></w:pPr><w:r><w:t>Hello</w:t></w:r></w:p>"#;
     let mut d = common::Doc::minimal();
     d.set_document(doc_body);
-    d.add_with_override("word/styles.xml", common::CT_STYLES, styles_xml);
+    d.add_with_override("word/styles.xml", common::CT_STYLES, styles_xml.as_bytes().to_vec());
     d.set_doc_rels(
         r#"<Relationship Id="rSt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
     );
@@ -1196,6 +1196,88 @@ fn s0_a5_retained_hit_with_incomplete_discovery() {
     let cut_report = validate_bytes(&cut_bytes);
     assert!(cut_report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID"), "retained hit must still check vocabulary: {cut_report:?}");
     assert!(!cut_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "incomplete discovery must withhold REF-STYLE: {cut_report:?}");
+
+    assert_a5_directory_truncated_retained_hit(&styles_xml, doc_body);
+}
+
+fn assert_a5_directory_truncated_retained_hit(styles_xml: &str, doc_body: &str) {
+    // Raw central-directory truncation (`directory_truncated && !entries_truncated`): link a
+    // glossary owner directly from `_rels/.rels` (with no `officeDocument` entry point) so
+    // `word/glossary/document.xml` is reachable as a story part while `entry_point_profile`
+    // does not hit `ENTRY_POINT_PROFILE_UNCERTAIN` and skip `check_story`. The glossary owner
+    // stays established in `owner_scopes` and `PartGraph` with a valid, non-truncated owner
+    // `.rels`, so `REF-STYLE` is withheld solely by `directory_truncated` while the retained
+    // styles hit still emits `STYLE-DUP-ID`.
+    let glossary_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts><w:docPart><w:docPartBody>{doc_body}</w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#
+    );
+    let mut dir_doc = common::Doc::minimal();
+    dir_doc.set(
+        "_rels/.rels",
+        common::rels_xml(
+            r#"<Relationship Id="rGl" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument" Target="word/glossary/document.xml"/>"#,
+        ),
+    );
+    dir_doc.remove("word/document.xml");
+    dir_doc.remove("word/_rels/document.xml.rels");
+    dir_doc.add_with_override("word/glossary/document.xml", common::CT_GLOSSARY, glossary_xml);
+    dir_doc.add_with_override("word/glossary/styles.xml", common::CT_STYLES, styles_xml.as_bytes().to_vec());
+    dir_doc.set(
+        "word/glossary/_rels/document.xml.rels",
+        common::rels_xml(
+            r#"<Relationship Id="rSt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+        ),
+    );
+    dir_doc.set("word/pad.xml", b"<pad/>".to_vec());
+    dir_doc.set("word/xad.xml", b"<pad/>".to_vec());
+    let dir_bytes = common::replace_all(&dir_doc.build(), b"word/xad.xml", b"word/pad.xml");
+
+    // Complete-discovery control on the same bytes: both STYLE-DUP-ID and REF-STYLE fire.
+    let ctrl_pkg = load_pkg(&dir_bytes, Limits::default());
+    assert!(ctrl_pkg.is_some());
+    let Some(ctrl_pkg) = ctrl_pkg else { return };
+    assert!(!ctrl_pkg.directory_truncated && !ctrl_pkg.entries_truncated && !ctrl_pkg.identity_incomplete);
+    assert!(!discovery_unavailable(&ctrl_pkg, Some("word/glossary/document.xml")));
+    let ctrl_report = validate_bytes_limited(&dir_bytes, Limits::default());
+    assert!(
+        ctrl_report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID" && f.part.as_deref() == Some("word/glossary/styles.xml")),
+        "complete-discovery control must check vocabulary: {ctrl_report:?}"
+    );
+    assert!(
+        ctrl_report.findings.iter().any(|f| f.rule == "REF-STYLE" && f.part.as_deref() == Some("word/glossary/document.xml")),
+        "complete-discovery control must check missing styles: {ctrl_report:?}"
+    );
+
+    // Raw central-directory cap (`entries: 6` on 6 unique entries / 7 raw directory records):
+    // `directory_truncated` is set while `entries_truncated` and owner `.rels` stay clean.
+    let dir_limits = Limits { entries: 6, ..Limits::default() };
+    let dir_pkg = load_pkg(&dir_bytes, dir_limits);
+    assert!(dir_pkg.is_some());
+    let Some(dir_pkg) = dir_pkg else { return };
+    assert!(dir_pkg.directory_truncated && !dir_pkg.entries_truncated && !dir_pkg.identity_incomplete);
+    assert!(!package::relationships_incomplete(&dir_pkg, "word/glossary/document.xml"));
+    assert_eq!(owner_scopes(&dir_pkg), vec![OwnerContext::Glossary("word/glossary/document.xml".to_string())]);
+    assert_eq!(PartGraph::new(&dir_pkg).owners("word/glossary/document.xml"), &[OwnerId(0)]);
+    assert!(discovery_unavailable(&dir_pkg, Some("word/glossary/document.xml")));
+    let mut dir_acc = Acc::with_limits(dir_limits);
+    assert!(matches!(
+        supporting_part(&dir_pkg, Some("word/glossary/document.xml"), "styles", package::STYLES_CONTENT_TYPE, &mut dir_acc),
+        Resolution::One(e) if e.name == "word/glossary/styles.xml"
+    ));
+
+    let dir_report = validate_bytes_limited(&dir_bytes, dir_limits);
+    assert!(dir_report.checks_run.contains(&"STYLE-DUP-ID"), "vocabulary check must run: {dir_report:?}");
+    assert!(dir_report.checks_run.contains(&"REF-STYLE"), "style-ref check must run: {dir_report:?}");
+    assert!(
+        dir_report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID" && f.part.as_deref() == Some("word/glossary/styles.xml")),
+        "retained hit must still check vocabulary under directory_truncated: {dir_report:?}"
+    );
+    assert!(!dir_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "directory_truncated must withhold REF-STYLE: {dir_report:?}");
+    assert!(
+        dir_report.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+        "expected central-directory truncation note: {:?}",
+        dir_report.coverage_notes
+    );
 }
 
 // ---------- S0-T4: A6 core-properties selection precedence truth matrix ----------
