@@ -11,10 +11,10 @@ use craft::ui::display::{Picture, PictureSize, Text};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::FormCx;
-use craft::ui::runtime::env::{Label, UnitKind};
+use craft::ui::runtime::env::{Label, UnitKind, WheelScope, with_env};
 use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
 use craft::ui::style::SurfaceKind;
-use craft::ui::text::NumberField;
+use craft::ui::text::{NumberField, StepArrows};
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -452,6 +452,17 @@ fn tick(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
     }
 }
 
+/// Scrolling belongs to the dialog, even when a number has focus.
+fn font_number(ui: &mut Ui, field: NumberField<'_>) {
+    with_env(
+        ui,
+        |set| set.wheel = Some(WheelScope::Scroll),
+        |ui| {
+            field.step_arrows(StepArrows::Trailing).show(ui);
+        },
+    );
+}
+
 impl WordForm for FontForm {
     fn key(&self) -> &'static str {
         "font"
@@ -495,10 +506,12 @@ impl WordForm for FontForm {
                     asks.push(Asks::Color { field: "color", current: Rgb::parse(&self.color), tab: craft::color_ui::ui::ColorPickerTab::Standard });
                 }
                 Text::new(Label::from(tl!("Spacing (pt):"))).show(ui);
-                NumberField::new(Label::from(tl!("Spacing (pt):")), Bind::bound(&mut self.spacing))
-                    .unit_kind(UnitKind::Points)
-                    .range(-20.0..=20.0)
-                    .show(ui);
+                font_number(
+                    ui,
+                    NumberField::new(Label::from(tl!("Spacing (pt):")), Bind::bound(&mut self.spacing))
+                        .unit_kind(UnitKind::Points)
+                        .range(-20.0..=20.0),
+                );
                 // The check box takes the label column; its size and "Points and above" share the control column.
                 // Text that differs shows the box off until it is ticked; OK then sets kerning for every run.
                 let on = self.kern == Some(true);
@@ -506,11 +519,13 @@ impl WordForm for FontForm {
                     self.kern = Some(now);
                 }
                 Row::new().show(ui, |ui, _| {
-                    NumberField::new(Label::from(tl!("Points and above")), Bind::bound(&mut self.kern_at))
-                        .unit_kind(UnitKind::Points)
-                        .range(1.0..=1638.0)
-                        .enabled(on)
-                        .show(ui);
+                    font_number(
+                        ui,
+                        NumberField::new(Label::from(tl!("Points and above")), Bind::bound(&mut self.kern_at))
+                            .unit_kind(UnitKind::Points)
+                            .range(1.0..=1638.0)
+                            .enabled(on),
+                    );
                     Text::new(Label::from(tl!("Points and above"))).enabled(on).show(ui);
                 });
             });
