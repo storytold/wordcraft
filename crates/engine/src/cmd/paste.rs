@@ -402,13 +402,12 @@ pub(crate) fn revision_bytes(revisions: &CopiedRevisions) -> usize {
     revisions.values().map(|r| size_of::<(u32, Revision)>().saturating_add(text(r))).fold(0, usize::saturating_add)
 }
 
-/// `frag` as this document can take it. Copied from another open document, its tracked changes
-/// refer to that document's revisions: the ones it uses are added here and it is pointed at them.
+/// `frag` as this document can take it. Its tracked changes refer to revisions of the document it
+/// was copied from. The ones that are not at that place here are added, and it is pointed at them:
+/// those of another open document, and its own once they were resolved or undone since the copy.
 pub(crate) fn copied_fragment(s: &mut Session, mut frag: Fragment, revisions: &CopiedRevisions) -> Result<Fragment, CmdError> {
     s.remap_pasted_radio_forms(&mut frag)?;
-    if frag.source.is_none_or(|id| id == s.document_id()) {
-        return Ok(frag);
-    }
+    let Some(source) = frag.source else { return Ok(frag) };
     if s.doc.settings.track_changes {
         // The pasted text becomes an insertion of its own (see `replace_with_fragment`), so these are not used.
         for b in &mut frag.blocks {
@@ -422,11 +421,12 @@ pub(crate) fn copied_fragment(s: &mut Session, mut frag: Fragment, revisions: &C
             });
         }
     }
-    adopt_revisions(&mut s.doc, &mut frag, revisions);
+    let own = source == s.document_id();
+    adopt_revisions(&mut s.doc, &mut frag, revisions, own);
     Ok(frag)
 }
 
-fn adopt_revisions(doc: &mut Document, frag: &mut Fragment, revisions: &CopiedRevisions) {
+fn adopt_revisions(doc: &mut Document, frag: &mut Fragment, revisions: &CopiedRevisions, own: bool) {
     let mut map: Vec<Option<u32>> = Vec::new();
     let mut used = BTreeSet::new();
     for b in fragment_blocks(frag) {
@@ -437,12 +437,24 @@ fn adopt_revisions(doc: &mut Document, frag: &mut Fragment, revisions: &CopiedRe
     }
     let taken: BTreeSet<String> = doc.revisions.iter().filter_map(|r| r.move_name.clone()).collect();
     let mut free = (1u64..).map(|n| format!("move{n}")).filter(|n| !taken.contains(n));
-    let mut names: BTreeMap<String, String> = BTreeMap::new();
-    for (&i, r) in revisions.iter().filter(|(i, _)| used.contains(i)) {
+    let here: BTreeSet<u32> =
+        used.iter().copied().filter(|i| own && doc.revisions.get(*i as usize).is_some_and(|r| revisions.get(i).is_none_or(|c| c == r))).collect();
+    if here.len() == used.len() {
+        return;
+    }
+    // A move that is still here keeps its name, also for an end of it that has to be added again.
+    let mut names: BTreeMap<String, String> =
+        here.iter().filter_map(|i| doc.revisions.get(*i as usize)?.move_name.clone()).map(|n| (n.clone(), n)).collect();
+    for i in used {
+        map.resize(i as usize + 1, None);
+        if here.contains(&i) {
+            map[i as usize] = Some(i);
+            continue;
+        }
+        let Some(r) = revisions.get(&i) else { continue };
         let mut r = r.clone();
         // The two ends of a move share a name, which must not be that of a move already here.
         r.move_name = r.move_name.map(|old| names.entry(old).or_insert_with(|| free.next().unwrap_or_default()).clone());
-        map.resize(i as usize + 1, None);
         map[i as usize] = u32::try_from(doc.revisions.len()).ok();
         doc.revisions.push(r);
     }

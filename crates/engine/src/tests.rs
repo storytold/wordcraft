@@ -20319,6 +20319,8 @@ fn pasted_cells_and_ruby_text_keep_their_tracked_changes_in_another_document() {
     for tracked in [false, true] {
         let mut s = Session::new(doc.clone());
         copy_to_a_document_of_bob(&mut s);
+        // No revision gets the place it had in the document it comes from.
+        s.doc.revisions.extend([change(RevisionKind::Insert, "Bob"), change(RevisionKind::Insert, "Bob")]);
         s.doc.settings.track_changes = tracked;
         run(&mut s, "edit.paste", json!({}));
 
@@ -20331,4 +20333,25 @@ fn pasted_cells_and_ruby_text_keep_their_tracked_changes_in_another_document() {
         assert_eq!(p.runs[0].props.fmt_change.as_ref().map(|c| author(c.rev)), (!tracked).then_some("Alice"));
         assert!(s.doc.revisions.iter().all(|r| r.author != "Unused"));
     }
+}
+
+/// Paste All adds the revisions of the older item first, at the place the newer one's had here.
+#[test]
+fn paste_all_keeps_the_authors_apart_after_accept_all() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.author = "Alice".into();
+    s.doc.settings.track_changes = true;
+    run(&mut s, "text.insert", json!({"text": "from Alice"}));
+    copy_to_a_document_of_bob(&mut s);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    assert_eq!(s.doc.revisions.len(), 1, "a revision that is still here is not added again");
+    run(&mut s, "review.acceptAll", json!({}));
+    run(&mut s, "document.setText", json!({"text": ""}));
+    run(&mut s, "edit.pasteAllClipboard", json!({}));
+
+    let runs = s.doc.body.iter().filter_map(|b| b.as_para()).flat_map(|p| p.run_ranges().map(|(at, props)| (&p.text[at], props.ins)));
+    let authors: Vec<_> = runs.filter_map(|(text, ins)| Some((text, s.doc.revisions[ins? as usize].author.as_str()))).collect();
+    assert_eq!(authors, [("from Alice", "Alice"), ("Bob wrote this. ", "Bob")]);
 }
