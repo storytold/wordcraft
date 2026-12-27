@@ -4488,11 +4488,19 @@ fn compare_ignored_separator_change_survives_accept_and_reject() {
     let tmp = TempTestDir::new("wc-compare-separators");
     let path = tmp.path("revised.docx");
     for (before, after, case_changes) in [
+        ("start old \t same", "start new  same", true),
         ("start old same end", "start new same\t end", true),
         ("start old same\t end", "start new same end", true),
         ("start old same\tend", "start new same\t end", true),
         ("start old same\t end", "start new same\tend", true),
         ("start old same\u{a0} end", "start new same\t end", true),
+        ("start old same\tend", "start new same\t\tend", true),
+        ("start old same\t\tend", "start new same\tend", true),
+        ("start old same\u{a0}end", "start new same\tend", true),
+        ("start old \tsame end", "start new \t\tsame end", true),
+        ("start old same\tend", "start new \tsame\u{a0}end", true),
+        ("start old \tsame\tx\u{a0}end\t ", "start new same\t\tx\tend ", true),
+        ("start old \u{212a}same\tend", "start new ksame\u{a0}end", false),
         // Case is ignored too, so the word is the revised one on both resolutions.
         ("start old Same end", "start new same\t end", false),
         ("start old Same\t end", "start new same end", false),
@@ -4518,7 +4526,7 @@ fn compare_ignored_separator_change_survives_accept_and_reject() {
             .unwrap();
             // Without the space after a tab, the word tokenizer keeps "same\tend"
             // together. Only check the matched word when both sides split here.
-            if before.ends_with(" end") && after.ends_with(" end") {
+            if before.ends_with(" end") == after.ends_with(" end") {
                 let p = s.doc.body[0].as_para().unwrap();
                 let word = p.run_ranges().find(|(range, _)| p.text[range.clone()].contains("same")).unwrap().1;
                 assert!(word.ins.is_none() && word.del.is_none(), "{before:?} → {after:?}");
@@ -4528,6 +4536,24 @@ fn compare_ignored_separator_change_survives_accept_and_reject() {
             assert_eq!(p.plain_text(), expected, "{command}: {before:?} → {after:?}");
             assert!(p.run_ranges().all(|(_, props)| props.bold.unwrap_or(false) == bold), "{command}: {before:?} → {after:?}");
             assert_eq!(p.run_ranges().find(|(range, _)| p.text[range.clone()].contains("same")).unwrap().1.italic.unwrap_or(false), !bold);
+        }
+    }
+}
+
+/// #12189: A tab and a space match as individual characters when whitespace
+/// is ignored, including when Compare selects character level for CJK text.
+#[test]
+fn compare_ignored_separator_at_character_level() {
+    for (before, after, mut options) in
+        [("start old same\tend", "start new same end", json!({"level": "character"})), ("会议改到周三\t下午。", "会议改到周四 下午。", json!({}))]
+    {
+        options["text"] = json!(after);
+        options["whiteSpace"] = json!(false);
+        for (command, expected) in [("review.rejectAll", before), ("review.acceptAll", after)] {
+            let mut s = Session::new(Document::from_text(before));
+            s.run("review.compare", &options).unwrap();
+            s.run(command, &json!({})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "{command}: {before:?} → {after:?}");
         }
     }
 }

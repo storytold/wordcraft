@@ -2050,3 +2050,86 @@ fn one_update_gives_a_list_below_a_growing_contents_table_its_final_pages() {
     let page = page_label(&mut s, &Pos { story: StoryRef::Body, path: caption, off: 0 });
     assert_eq!(entry, format!("Figure 1: Kiln\t{page}"));
 }
+
+#[test]
+fn rejecting_a_new_note_leaves_its_story_and_restores_the_body() {
+    for command in ["references.footnote", "references.endnote"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("before after"));
+        let at = Pos::body(0, "before".len());
+        s.set_selection(Selection::caret(at.clone()));
+        s.run("review.trackChanges", &json!({"value":true})).unwrap();
+        s.run(command, &json!({"text":"new note"})).unwrap();
+        let note = s.sel.focus.story;
+        assert_ne!(note, StoryRef::Body);
+        let changes = s.run("review.changes", &json!({})).unwrap();
+        assert!(
+            changes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| { change["kind"] == "insert" && change["start"]["off"] == at.off && change["end"]["off"] == at.off + OBJ.len_utf8() }),
+            "{command}: {changes}"
+        );
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(s.sel.focus, at);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "before after");
+        assert!(!s.doc.shown_stories().contains(&note));
+        let saved = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        assert!(!saved.parts.values().any(|p| matches!(p.kind, PartKind::Footnote | PartKind::Endnote)));
+    }
+}
+
+#[test]
+fn a_protected_note_replacing_text_can_be_reviewed_after_reopening() {
+    for command in ["references.footnote", "references.endnote"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("before word after"));
+        s.run("review.restrict", &json!({"mode":"trackedChanges"})).unwrap();
+        s.run("select.text", &json!({"text":"word"})).unwrap();
+        s.run(command, &json!({"text":"new note", "mark":"*"})).unwrap();
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        for accept in [false, true] {
+            let mut reopened = Session::new(wordcraft_docx::read(&bytes).unwrap());
+            reopened.run("review.restrict", &json!({"stop":true})).unwrap();
+            reopened.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+            let para = reopened.doc.para_at(&Pos::body(0, 0)).unwrap();
+            if accept {
+                let [InlineObject::NoteRef { id, .. }] = para.objects.as_slice() else { panic!("missing {command}") };
+                assert!(reopened.doc.plain_text(StoryRef::Part(*id)).contains("new note"));
+                assert!(!para.text.contains("word"));
+            } else {
+                assert!(para.objects.is_empty(), "{command}");
+                assert_eq!(reopened.doc.plain_text(StoryRef::Body), "before word after");
+            }
+        }
+    }
+}
+
+#[test]
+fn rejecting_a_note_inserted_inside_a_new_note_returns_the_caret_to_the_body() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("before after"));
+    let at = Pos::body(0, "before".len());
+    s.set_selection(Selection::caret(at.clone()));
+    s.run("review.trackChanges", &json!({"value":true})).unwrap();
+    s.run("references.footnote", &json!({"text":"outer"})).unwrap();
+    s.run("references.footnote", &json!({"text":"inner"})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, at);
+    assert!(s.doc.shown_stories().contains(&s.sel.focus.story));
+    s.run("review.trackChanges", &json!({"value":false})).unwrap();
+    s.run("text.insert", &json!({"text":"X"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "beforeX after");
+}
+
+#[test]
+fn rejecting_one_reference_keeps_the_caret_in_a_still_referenced_note() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("before after"));
+    s.run("review.trackChanges", &json!({"value":true})).unwrap();
+    s.run("references.footnote", &json!({"text":"shared note"})).unwrap();
+    let caret = s.sel.focus.clone();
+    // Model a second reference from the same paragraph that predates tracking.
+    let reference = s.doc.para_at(&Pos::body(0, 0)).unwrap().objects[0].clone();
+    s.doc.insert_object(&s.doc.end_of(StoryRef::Body), reference, &CharProps::default()).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(s.doc.shown_stories().contains(&caret.story));
+    assert_eq!(s.sel.focus, caret);
+}

@@ -87,7 +87,7 @@ fn fake_tinos(db: &wordcraft_fonts::FontDb) -> &'static str {
     FAMILY
 }
 
-fn test_env<'a>(doc: &'a Document, fields: &'a FieldCtx) -> ParaEnv<'a> {
+pub(super) fn test_env<'a>(doc: &'a Document, fields: &'a FieldCtx) -> ParaEnv<'a> {
     ParaEnv {
         doc,
         width: 468.0,

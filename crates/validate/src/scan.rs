@@ -734,7 +734,7 @@ struct Frame {
     /// A direct child of unresolved namespace named like a block element was seen in this cell.
     tc_unresolved_candidate: bool,
     /// A direct-child unexamined named entity reference (`UnresolvedSubset` or `UncheckedReplacement`)
-    /// was seen in this cell; its unexpanded replacement text could deliver a block element.
+    /// was seen since the last known block in this cell. It could supply a later block.
     tc_unchecked_entity: bool,
     /// The cell's terminal outcome if none of the inherited unresolved bindings is
     /// WordprocessingML, folded with any locally declared candidates.
@@ -1009,16 +1009,15 @@ pub(crate) fn decode_strict(bytes: &[u8]) -> Result<String, DecodeError> {
     }
 }
 
-/// Determine the wire and declared encoding of `bytes`.
+/// Determine the wire encoding of `bytes` before reading the declaration.
 ///
 /// Recognized BOM signatures (`EF BB BF` UTF-8, `FF FE` UTF-16LE, `FE FF` UTF-16BE) run first and
 /// are never preempted by inference. For a BOM-less part (bytes not already carrying a recognized
 /// BOM signature), UTF-16 is claimed only when markup begins at byte 0 in an aligned UTF-16 view
 /// (`3C 00` for UTF-16LE or `00 3C` for UTF-16BE); every other BOM-less part takes the UTF-8
-/// fallback by construction. Declaration-anchored encoding handling runs after at-most-one
-/// residual BOM strip.
-fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
-    let (wire, rest) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+/// fallback by construction.
+fn wire_encoding(bytes: &[u8]) -> (WireEncoding, &[u8]) {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         (WireEncoding::Utf8, rest)
     } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         (WireEncoding::Utf16Le, rest)
@@ -1030,7 +1029,23 @@ fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
         (WireEncoding::Utf16Be, bytes)
     } else {
         (WireEncoding::Utf8, bytes)
-    };
+    }
+}
+
+/// A supported declaration can still contradict the bytes. Use the same BOM accounting
+/// and bounded declaration reader as decoding, without treating the disagreement as a
+/// decode failure or skipping the other checks.
+pub(crate) fn utf8_declares_utf16(bytes: &[u8]) -> bool {
+    let (wire, rest) = wire_encoding(bytes);
+    if !matches!(wire, WireEncoding::Utf8) {
+        return false;
+    }
+    let Declared::Encoding(enc) = declared_encoding(wire, strip_residual_bom(wire, rest)) else { return false };
+    matches!(enc.trim().to_ascii_lowercase().as_str(), "utf-16" | "utf-16le" | "utf-16be")
+}
+
+fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
+    let (wire, rest) = wire_encoding(bytes);
     let counted = strip_residual_bom(wire, rest);
     let encoding = match declared_encoding(wire, counted) {
         Declared::Unterminated => return Err(DecodeError::IncompleteDeclaration),
@@ -1903,11 +1918,11 @@ fn mark_alt_selection_unresolved_for_entity(state: &mut State) {
 /// does not set the flag.
 fn mark_tc_unchecked_entity(state: &mut State) {
     observation_contract! {
-        rules: "STRUCT-TC-NO-P";
+        rules: "STRUCT-END-P,STRUCT-TC-NO-P";
         collections: "field.frames*1";
         scope: "direct-child unexamined entity reference in an open w:tc frame";
         loss: "XML event/depth budget";
-        fallback: "mark the immediately enclosing w:tc frame so close_cell withholds STRUCT-TC-NO-P when no known block is present; leave non-direct-child entities and other frames unaffected";
+        fallback: "mark the immediately enclosing w:tc frame so close_cell withholds STRUCT-TC-NO-P when no known block is present and STRUCT-END-P when the reference could follow a terminal table";
         package_loss: "independent";
     }
     if let Some(f) = state.frames.last_mut()
@@ -2180,6 +2195,7 @@ fn enter_alt(
             f.tc_has_block = true;
             f.tc_known_block = true;
             // The skipped branch may end in a paragraph; do not infer its terminal kind.
+            f.tc_unchecked_entity = false;
             f.tc_end = TcEnd::NoKnownTable;
             f.tc_binding_ends.clear();
         }
@@ -2339,7 +2355,7 @@ fn frame_for(id: &ElemId) -> Frame {
 fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-END-P,STRUCT-TC-NO-P";
-        collections: "field.ends*1,field.withheld*2,field.withheld_entity*1";
+        collections: "field.ends*1,field.withheld*2,field.withheld_entity*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2357,6 +2373,11 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
         outcome = outcome.with_unresolved_block(end);
     }
     match outcome {
+        // The entity could expand to a paragraph after this table. Its replacement
+        // was not examined, so the table is only the last *known* block.
+        TcEnd::Table if f.tc_unchecked_entity => {
+            state.withheld_entity.insert("STRUCT-END-P");
+        }
         TcEnd::Table => acc.add(&crate::STRUCT_END_P, Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph")),
         TcEnd::PossibleTable => {
             state.withheld.insert("STRUCT-END-P");
@@ -2451,6 +2472,8 @@ fn mark_block_content(state: &mut State, id: &ElemId, attrs: &[Attribute], own_o
     {
         f.tc_has_block = true;
         f.tc_known_block = true;
+        // A known block after an entity settles the ending up to this point.
+        f.tc_unchecked_entity = false;
         f.tc_end = end;
         f.tc_binding_ends.clear();
     }
