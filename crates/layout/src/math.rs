@@ -199,16 +199,31 @@ fn split_number(row: &[MNode]) -> Option<(Arg, Arg, usize)> {
 /// The font size every run of the equation gives itself, `None` where one has none or they differ.
 /// What no run draws (brackets, fraction and root lines, big operators) is as large as the runs
 /// then, not as the text around the equation.
+///
+/// The check visits no more nodes than the layout does ([`state::MAX_NODES`]); an equation too
+/// large for that has no shared size, so it follows the text around it.
 fn shared_size(nodes: &Arg) -> Option<f32> {
-    fn runs_agree(a: &Arg, size: &mut Option<f32>, depth: usize) -> bool {
+    fn runs_agree(a: &Arg, size: &mut Option<f32>, left: &mut usize, depth: usize) -> bool {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
         depth > MAX_DEPTH
-            || a.iter().all(|n| match n {
-                MNode::Run(r) => r.size.is_some_and(|s| s.is_finite() && *size.get_or_insert(s) == s),
-                n => (0..child_count(n)).filter_map(|i| child(n, i)).all(|c| runs_agree(c, size, depth + 1)),
+            || a.iter().all(|n| {
+                if *left == 0 {
+                    return false;
+                }
+                *left -= 1;
+                match n {
+                    MNode::Run(r) => r.size.is_some_and(|s| s.is_finite() && *size.get_or_insert(s) == s),
+                    // Matrix cells in order, not by `child` (which counts from the first cell each time).
+                    MNode::Matrix { rows, .. } => rows.iter().flatten().all(|c| runs_agree(c, size, left, depth + 1)),
+                    n => (0..child_count(n)).filter_map(|i| child(n, i)).all(|c| runs_agree(c, size, left, depth + 1)),
+                }
             })
     }
-    let mut size = None;
-    if runs_agree(nodes, &mut size, 0) { size } else { None }
+    let (mut size, mut left) = (None, state::MAX_NODES);
+    if runs_agree(nodes, &mut size, &mut left, 0) { size } else { None }
 }
 
 /// Lay out an equation set at the size (unless its runs all have another: [`shared_size`]) and colour of `rc`. `display`: an equation on a line of
