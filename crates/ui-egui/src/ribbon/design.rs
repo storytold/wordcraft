@@ -8,7 +8,10 @@ use craft::ui::buttons::{Arrangement, Button};
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
+use craft::ui::list::ThumbAspect;
 use craft::ui::menu::MenuItem;
+use craft::ui::primitives::FacePaint;
+use craft::ui::style::DataColor;
 
 pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("Themes", crate::tl!("Themes"), IconId::new("themes").into()), |ui| {
@@ -18,8 +21,18 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             crate::tl!("Themes"),
             Some("design.theme"),
             |ui, _| {
-                for (name, ..) in wordcraft_engine::cmd::design::THEMES {
-                    MenuItem::command(CommandRef::with_params("design.theme", json!({"name": name}))).label(crate::tl!(name)).show(ui);
+                for (idx, &(name, heading, body, accents)) in wordcraft_engine::cmd::design::THEMES.iter().enumerate() {
+                    let fonts = if heading == body { heading.to_owned() } else { format!("{heading} / {body}") };
+                    MenuItem::command(CommandRef::with_params("design.theme", json!({"name": name})))
+                        .label(format!("{}: {fonts}", crate::tl!(name)))
+                        .sample(
+                            ThumbAspect::new(4, 1),
+                            FacePaint::new(idx as u64, move |cx, rect| {
+                                let colors = accents.into_iter().map(|c| DataColor::new(egui::Color32::from_rgb(c.0, c.1, c.2))).collect();
+                                crate::dialogs_smart_art::paint_strip(cx, rect, colors);
+                            }),
+                        )
+                        .show(ui);
                 }
             },
         );

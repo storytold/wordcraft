@@ -3234,3 +3234,37 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
 }
+
+#[test]
+fn theme_menu_previews_the_palette_and_fonts_it_applies() {
+    fn swatches(shape: &egui::Shape, row: egui::Rect, out: &mut Vec<egui::Color32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for child in shapes {
+                    swatches(child, row, out);
+                }
+            }
+            egui::Shape::Rect(r) if row.contains(r.rect.center()) => out.push(r.fill),
+            _ => {}
+        }
+    }
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    let mut h = tab_harness(app, "Design");
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Themes").rect().center();
+    pointer_click(&mut h, button);
+    let item = h.get(menu_row("Darkroom"));
+    let label = item.accesskit_node().label().unwrap();
+    let row = item.rect();
+    let mut colors = Vec::new();
+    for shape in &h.output().shapes {
+        swatches(&shape.shape, row, &mut colors);
+    }
+    pointer_click(&mut h, row.center());
+    let settings = &h.state().session.doc.settings;
+    assert_eq!(settings.theme_name, "Darkroom");
+    for rgb in &settings.theme_colors[4..10] {
+        assert!(colors.contains(&egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2)), "missing accent {rgb:?}");
+    }
+    assert!(label.contains(&settings.major_font) && label.contains(&settings.minor_font));
+}
