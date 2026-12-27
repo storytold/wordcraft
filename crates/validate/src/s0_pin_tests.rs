@@ -11,10 +11,10 @@ use crate::package::{self, Package};
 use crate::resolution::Resolution;
 use crate::resolution_tests::common;
 use crate::{
-    AlternateAssessment, Evidence, Limits, NS_DS, NS_R, NS_W, Report, Severity, Verdict, check_core_properties, check_custom_xml, check_doctypes,
-    check_owned_ids, check_xml, decode_alternate_image, discovery_incomplete, discovery_unavailable, find_by_type, find_core_properties,
-    has_unique_rels_owner, is_main_typed, owner_rel_part, owner_rel_selection, ownership_discovery_complete, part_reached, supporting_part,
-    validate_bytes, validate_bytes_limited, xml_source_complete,
+    AlternateAssessment, Evidence, Limits, NS_DS, NS_MC, NS_R, NS_W, Report, Severity, Verdict, check_core_properties, check_custom_xml,
+    check_doctypes, check_owned_ids, check_xml, decode_alternate_image, discovery_incomplete, discovery_unavailable, find_by_type,
+    find_core_properties, has_unique_rels_owner, is_main_typed, owner_rel_part, owner_rel_selection, ownership_discovery_complete, part_reached,
+    supporting_part, validate_bytes, validate_bytes_limited, xml_source_complete,
 };
 use craft_image_codecs::{self as codecs, Format};
 
@@ -1134,86 +1134,196 @@ fn s0_a6_core_properties_selection_precedence_matrix() {
 
 // ---------- S0-T5a: A8/D6 case-twin fold, A10/D1 .rels twins, and D2-D5 disagreements ----------
 
-/// A8 / D6: case-variant XML twins in both ZIP orders pin main's exact mixed-winner fold:
+/// A8 / D6 (part 1): case-variant XML twins in both physical spelling orders pin main's exact
+/// mixed-winner fold for styles and relationship references:
 /// - `entry_by_name` supplies the first entry's text while `xml.parts` stores the last scanned
-///   entry's syntax status (so `xml_source_complete` follows the last successfully scanned twin).
-/// - A later undecodable twin does not overwrite an earlier scanned twin's row.
-/// - Relationship references keep the last twin with a non-empty reference list.
+///   entry's name and syntax status (`xml_source_complete` follows the last successfully scanned twin).
+/// - Clean/malformed and clean/undecodable pairs in both body orders and both spelling orders.
+/// - References across first-only, second-only, both-distinct, and tight pooled fact limit (`facts: 1`),
+///   asserting exact affected findings (rule, severity, evidence, part, message), ordered notes, and credits.
 #[test]
 fn s0_a8_d6_case_twin_xml_fold_in_both_orders() {
-    let clean_styles = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Defined"/></w:styles>"#
-    );
+    let styles_defining = |id: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="{id}"/></w:styles>"#
+        )
+    };
+    let clean_styles = styles_defining("Defined");
     let malformed_styles = format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"><broken"#);
+    let undecodable_styles = format!(r#"<?xml version="1.0" encoding="EBCDIC-CP-US"?><w:styles xmlns:w="{NS_W}"/>"#);
     let doc_body = r#"<w:p><w:pPr><w:pStyle w:val="MissingStyle"/></w:pPr><w:r><w:t>Hello</w:t></w:r></w:p>"#;
-
-    // 1. Clean first + malformed second: first twin's text is selected, but last-scanned twin
-    // marks `xml_source_complete == false`, withholding REF-STYLE with the "not fully examined" note.
-    let mut clean_then_bad = common::Doc::minimal();
-    clean_then_bad.set_document(doc_body);
-    clean_then_bad.add_with_override("word/styles.xml", common::CT_STYLES, clean_styles.as_bytes().to_vec());
-    clean_then_bad.add_with_override("word/STYLES.xml", common::CT_STYLES, malformed_styles.as_bytes().to_vec());
-    clean_then_bad.link_main("styles", "styles.xml");
-    let ctb_bytes = clean_then_bad.build();
-    let ctb_pkg = load_pkg(&ctb_bytes, Limits::default());
-    assert!(ctb_pkg.is_some());
-    let Some(ctb_pkg) = ctb_pkg else { return };
-    let ctb_xml = check_xml(&ctb_pkg, &mut Acc::with_limits(Limits::default()));
-    let ctb_sel = package::entry_by_name(&ctb_pkg, "word/styles.xml");
-    assert!(matches!(ctb_sel, Resolution::One(e) if e.name == "word/styles.xml" && !xml_source_complete(&ctb_xml, e)));
-    let ctb_report = validate_bytes(&ctb_bytes);
-    assert!(!ctb_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{ctb_report:?}");
-    assert!(
-        ctb_report.coverage_notes.iter().any(|n| n == "word/styles.xml was not fully examined; style-reference absence was not checked"),
-        "{:?}",
-        ctb_report.coverage_notes
+    let both_styles_body = concat!(
+        r#"<w:p><w:pPr><w:pStyle w:val="StyleFirst"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:pStyle w:val="StyleSecond"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
     );
 
-    // 2. Malformed first + clean second: first twin (`word/STYLES.xml`) is selected, yet the
-    // second twin makes `xml_source_complete == true`; parsing the first twin's malformed text
-    // yields the "does not parse" note instead of "not fully examined".
-    let mut bad_then_clean = common::Doc::minimal();
-    bad_then_clean.set_document(doc_body);
-    bad_then_clean.add_with_override("word/STYLES.xml", common::CT_STYLES, malformed_styles.as_bytes().to_vec());
-    bad_then_clean.add_with_override("word/styles.xml", common::CT_STYLES, clean_styles.as_bytes().to_vec());
-    bad_then_clean.link_main("styles", "styles.xml");
-    let btc_bytes = bad_then_clean.build();
-    let btc_pkg = load_pkg(&btc_bytes, Limits::default());
-    assert!(btc_pkg.is_some());
-    let Some(btc_pkg) = btc_pkg else { return };
-    let btc_xml = check_xml(&btc_pkg, &mut Acc::with_limits(Limits::default()));
-    let btc_sel = package::entry_by_name(&btc_pkg, "word/styles.xml");
-    assert!(matches!(btc_sel, Resolution::One(e) if e.name == "word/STYLES.xml" && xml_source_complete(&btc_xml, e)));
-    let btc_report = validate_bytes(&btc_bytes);
-    assert!(!btc_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{btc_report:?}");
-    assert!(
-        btc_report.coverage_notes.iter().any(|n| n == "a styles part is present but does not parse; w:pStyle/w:rStyle references were not checked"),
-        "{:?}",
-        btc_report.coverage_notes
-    );
+    for (first, second) in [("word/styles.xml", "word/STYLES.xml"), ("word/STYLES.xml", "word/styles.xml")] {
+        // 0. Clean + clean with distinct definitions: first twin supplies definitions (`StyleFirst`
+        // passes, `StyleSecond` fires REF-STYLE).
+        let mut distinct_clean = common::Doc::minimal();
+        distinct_clean.set_document(both_styles_body);
+        distinct_clean.add_with_override(first, common::CT_STYLES, styles_defining("StyleFirst").into_bytes());
+        distinct_clean.add_with_override(second, common::CT_STYLES, styles_defining("StyleSecond").into_bytes());
+        distinct_clean.link_main("styles", "styles.xml");
+        let dc_report = validate_bytes(&distinct_clean.build());
+        let dc_ref_findings: Vec<_> = dc_report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "REF-STYLE")
+            .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+            .collect();
+        assert_eq!(
+            dc_ref_findings,
+            vec![(
+                Severity::Warning,
+                Evidence::Observed,
+                Some("word/document.xml"),
+                "style id StyleSecond in word/document.xml has no definition in the package",
+            )],
+            "first={first} second={second}"
+        );
+        assert!(dc_report.coverage_notes.is_empty(), "{:?}", dc_report.coverage_notes);
+        assert!(dc_report.checks_run.contains(&"REF-STYLE"));
+        assert!(dc_report.checks_run.contains(&"STYLE-DUP-ID"));
 
-    // 3. Clean first + later undecodable twin (unsupported encoding): decode error hits `continue`
-    // in `check_xml`, leaving the earlier clean scan row intact so REF-STYLE still fires.
-    let mut clean_then_undecodable = common::Doc::minimal();
-    clean_then_undecodable.set_document(doc_body);
-    clean_then_undecodable.add_with_override("word/styles.xml", common::CT_STYLES, clean_styles.as_bytes().to_vec());
-    clean_then_undecodable.add_with_override(
-        "word/STYLES.xml",
-        common::CT_STYLES,
-        format!(r#"<?xml version="1.0" encoding="EBCDIC-CP-US"?><w:styles xmlns:w="{NS_W}"/>"#),
-    );
-    clean_then_undecodable.link_main("styles", "styles.xml");
-    let ctu_bytes = clean_then_undecodable.build();
-    let ctu_report = validate_bytes(&ctu_bytes);
-    assert!(ctu_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "later undecodable twin must not overwrite clean scan: {ctu_report:?}");
-    assert!(
-        ctu_report.coverage_notes.iter().any(|n| n == "word/STYLES.xml declares the unsupported encoding ebcdic-cp-us; its checks were skipped"),
-        "{:?}",
-        ctu_report.coverage_notes
-    );
+        // 1. Clean first + malformed second: first twin's text is selected, but last-scanned twin
+        // marks `xml_source_complete == false`, withholding REF-STYLE with the "not fully examined"
+        // note while `check_styles_vocabulary` still credits `STYLE-DUP-ID` from the clean first twin.
+        let mut clean_then_bad = common::Doc::minimal();
+        clean_then_bad.set_document(doc_body);
+        clean_then_bad.add_with_override(first, common::CT_STYLES, clean_styles.as_bytes().to_vec());
+        clean_then_bad.add_with_override(second, common::CT_STYLES, malformed_styles.as_bytes().to_vec());
+        clean_then_bad.link_main("styles", "styles.xml");
+        let ctb_bytes = clean_then_bad.build();
+        let ctb_pkg = load_pkg(&ctb_bytes, Limits::default());
+        assert!(ctb_pkg.is_some());
+        let Some(ctb_pkg) = ctb_pkg else { return };
+        let ctb_xml = check_xml(&ctb_pkg, &mut Acc::with_limits(Limits::default()));
+        let ctb_sel = package::entry_by_name(&ctb_pkg, "word/styles.xml");
+        assert!(matches!(ctb_sel, Resolution::One(e) if e.name == first && !xml_source_complete(&ctb_xml, e)));
+        let ctb_report = validate_bytes(&ctb_bytes);
+        assert!(!ctb_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{ctb_report:?}");
+        let ctb_mal: Vec<_> =
+            ctb_report.findings.iter().filter(|f| f.rule == "XML-MALFORMED").map(|f| (f.severity, f.evidence, f.part.as_deref())).collect();
+        assert_eq!(ctb_mal, vec![(Severity::Error, Evidence::Inferred, Some(second))], "first={first} second={second}");
+        assert_eq!(
+            ctb_report.coverage_notes,
+            vec![
+                format!("{first} was not fully examined; style-reference absence was not checked"),
+                "a styles part is present but does not parse; w:pStyle/w:rStyle references were not checked".to_string(),
+            ],
+            "first={first} second={second}"
+        );
+        assert!(ctb_report.checks_run.contains(&"REF-STYLE"));
+        assert!(ctb_report.checks_run.contains(&"STYLE-DUP-ID"));
 
-    // 4. Case-twin references: first-only survives an empty second twin; when both twins carry
-    // references, the last non-empty reference list overwrites the first in `store_relationship_observations`.
+        // 2. Malformed first + clean second: first twin is selected, yet the second twin makes
+        // `xml_source_complete == true`; parsing the first twin's malformed text yields exact
+        // ordered "does not parse" notes and withholds vocabulary rule credits.
+        let mut bad_then_clean = common::Doc::minimal();
+        bad_then_clean.set_document(doc_body);
+        bad_then_clean.add_with_override(first, common::CT_STYLES, malformed_styles.as_bytes().to_vec());
+        bad_then_clean.add_with_override(second, common::CT_STYLES, clean_styles.as_bytes().to_vec());
+        bad_then_clean.link_main("styles", "styles.xml");
+        let btc_bytes = bad_then_clean.build();
+        let btc_pkg = load_pkg(&btc_bytes, Limits::default());
+        assert!(btc_pkg.is_some());
+        let Some(btc_pkg) = btc_pkg else { return };
+        let btc_xml = check_xml(&btc_pkg, &mut Acc::with_limits(Limits::default()));
+        let btc_sel = package::entry_by_name(&btc_pkg, "word/styles.xml");
+        assert!(matches!(btc_sel, Resolution::One(e) if e.name == first && xml_source_complete(&btc_xml, e)));
+        let btc_report = validate_bytes(&btc_bytes);
+        assert!(!btc_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{btc_report:?}");
+        let btc_mal: Vec<_> =
+            btc_report.findings.iter().filter(|f| f.rule == "XML-MALFORMED").map(|f| (f.severity, f.evidence, f.part.as_deref())).collect();
+        assert_eq!(btc_mal, vec![(Severity::Error, Evidence::Inferred, Some(first))], "first={first} second={second}");
+        assert_eq!(
+            btc_report.coverage_notes,
+            vec![
+                "a styles part is present but does not parse; w:pStyle/w:rStyle references were not checked".to_string(),
+                format!("{first} is present but does not parse; style vocabulary was not checked"),
+                format!("{first} does not parse; style numbering references were not checked"),
+            ],
+            "first={first} second={second}"
+        );
+        assert!(btc_report.checks_run.contains(&"REF-STYLE"));
+        assert!(!btc_report.checks_run.contains(&"STYLE-DUP-ID"));
+
+        // 3a. Clean first + later undecodable twin (unsupported encoding): decode error hits
+        // `continue` in `check_xml`, preserving the earlier clean scan row so REF-STYLE fires
+        // and vocabulary rules remain credited.
+        let mut clean_then_undecodable = common::Doc::minimal();
+        clean_then_undecodable.set_document(doc_body);
+        clean_then_undecodable.add_with_override(first, common::CT_STYLES, clean_styles.as_bytes().to_vec());
+        clean_then_undecodable.add_with_override(second, common::CT_STYLES, undecodable_styles.as_bytes().to_vec());
+        clean_then_undecodable.link_main("styles", "styles.xml");
+        let ctu_report = validate_bytes(&clean_then_undecodable.build());
+        let ctu_ref: Vec<_> = ctu_report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "REF-STYLE")
+            .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+            .collect();
+        assert_eq!(
+            ctu_ref,
+            vec![(
+                Severity::Warning,
+                Evidence::Observed,
+                Some("word/document.xml"),
+                "style id MissingStyle in word/document.xml has no definition in the package",
+            )],
+            "first={first} second={second}"
+        );
+        assert_eq!(
+            ctu_report.coverage_notes,
+            vec![format!("{second} declares the unsupported encoding ebcdic-cp-us; its checks were skipped")],
+            "first={first} second={second}"
+        );
+        assert!(ctu_report.checks_run.contains(&"REF-STYLE"));
+        assert!(ctu_report.checks_run.contains(&"STYLE-DUP-ID"));
+
+        // 3b. Reversed undecodable pair (undecodable first + clean second): `entry_by_name`
+        // selects the undecodable first twin (`content_unavailable == true`, `decoded == None`)
+        // while the second twin populates `xml.parts` with a complete scan row, so
+        // `xml_source_complete` is false via `content_unavailable`, REF-STYLE is withheld,
+        // vocabulary credits drop, and exact ordered notes fire.
+        let mut undecodable_then_clean = common::Doc::minimal();
+        undecodable_then_clean.set_document(doc_body);
+        undecodable_then_clean.add_with_override(first, common::CT_STYLES, undecodable_styles.as_bytes().to_vec());
+        undecodable_then_clean.add_with_override(second, common::CT_STYLES, clean_styles.as_bytes().to_vec());
+        undecodable_then_clean.link_main("styles", "styles.xml");
+        let utc_bytes = undecodable_then_clean.build();
+        let utc_pkg = load_pkg(&utc_bytes, Limits::default());
+        assert!(utc_pkg.is_some());
+        let Some(utc_pkg) = utc_pkg else { return };
+        let utc_xml = check_xml(&utc_pkg, &mut Acc::with_limits(Limits::default()));
+        let utc_sel = package::entry_by_name(&utc_pkg, "word/styles.xml");
+        assert!(matches!(
+            utc_sel,
+            Resolution::One(e) if e.name == first && e.content_unavailable && e.decoded.is_none() && !xml_source_complete(&utc_xml, e)
+        ));
+        assert!(utc_xml.parts.get(&PartId::new(first)).is_some_and(|p| p.name == second && p.syntax == Completeness::Complete));
+        let utc_report = validate_bytes(&utc_bytes);
+        assert!(!utc_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{utc_report:?}");
+        assert_eq!(
+            utc_report.coverage_notes,
+            vec![
+                format!("{first} declares the unsupported encoding ebcdic-cp-us; its checks were skipped"),
+                format!("{first} was not fully examined; style-reference absence was not checked"),
+                "a styles part is present but does not parse; w:pStyle/w:rStyle references were not checked".to_string(),
+                format!("{first} is present but does not parse; style vocabulary was not checked"),
+                format!("{first} could not be read; style numbering references were not checked"),
+            ],
+            "first={first} second={second}"
+        );
+        assert!(utc_report.checks_run.contains(&"REF-STYLE"));
+        assert!(!utc_report.checks_run.contains(&"STYLE-DUP-ID"));
+    }
+
+    // 4. Case-twin references in BOTH physical spelling orders across first-only, second-only,
+    // both-with-distinct-IDs, and tight pooled fact limit (`facts: 1`). Every finding pins exact
+    // `part` (the last-scanned twin's exact spelling!) and exact `message`, plus ordered notes
+    // and `REL-REF-MISSING` credits.
     let hdr_with_ref = |rid: &str| {
         format!(
             r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:p><w:hyperlink r:id="{rid}"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p></w:hdr>"#
@@ -1221,29 +1331,335 @@ fn s0_a8_d6_case_twin_xml_fold_in_both_orders() {
     };
     let hdr_empty = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#);
 
-    let mut first_only = common::Doc::minimal();
-    first_only.add_linked("word/header1.xml", common::CT_HEADER, hdr_with_ref("rMiss1"));
-    first_only.add_with_override("word/HEADER1.xml", common::CT_HEADER, hdr_empty.as_bytes().to_vec());
-    first_only.set("word/_rels/header1.xml.rels", common::rels_xml(""));
-    let fo_report = validate_bytes(&first_only.build());
-    assert!(
-        fo_report.findings.iter().any(|f| f.rule == "REL-REF-MISSING" && f.message.contains("rMiss1")),
-        "first-only reference must survive empty second twin: {fo_report:?}"
-    );
+    for (first, second) in [("word/header1.xml", "word/HEADER1.xml"), ("word/HEADER1.xml", "word/header1.xml")] {
+        let build_hdr_pair = |body1: &str, body2: &str| {
+            let mut d = common::Doc::minimal();
+            d.add_with_override(first, common::CT_HEADER, body1.as_bytes().to_vec());
+            d.add_with_override(second, common::CT_HEADER, body2.as_bytes().to_vec());
+            d.link_main("header", "header1.xml");
+            d.set("word/_rels/header1.xml.rels", common::rels_xml(""));
+            d.build()
+        };
 
-    let mut both_refs = common::Doc::minimal();
-    both_refs.add_linked("word/header1.xml", common::CT_HEADER, hdr_with_ref("rMiss1"));
-    both_refs.add_with_override("word/HEADER1.xml", common::CT_HEADER, hdr_with_ref("rMiss2"));
-    both_refs.set("word/_rels/header1.xml.rels", common::rels_xml(""));
-    let br_report = validate_bytes(&both_refs.build());
-    assert!(
-        br_report.findings.iter().any(|f| f.rule == "REL-REF-MISSING" && f.message.contains("rMiss2")),
-        "last non-empty twin reference must be retained: {br_report:?}"
-    );
-    assert!(
-        !br_report.findings.iter().any(|f| f.rule == "REL-REF-MISSING" && f.message.contains("rMiss1")),
-        "earlier twin reference is overwritten by second non-empty twin: {br_report:?}"
-    );
+        // 4a. First-only: `rMiss1` from `first` survives empty `second`, yet is attributed to
+        // `second` (the last-scanned twin's exact spelling in `xml.parts`).
+        let fo_report = validate_bytes(&build_hdr_pair(&hdr_with_ref("rMiss1"), &hdr_empty));
+        let fo_refs: Vec<_> = fo_report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "REL-REF-MISSING")
+            .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+            .collect();
+        let expected_fo_msg = format!("the r:id value rMiss1 in {second} does not resolve to a relationship in that part's .rels");
+        assert_eq!(
+            fo_refs,
+            vec![(Severity::Error, Evidence::Inferred, Some(second), expected_fo_msg.as_str())],
+            "first-only: first={first} second={second}"
+        );
+        assert!(fo_report.coverage_notes.is_empty(), "{:?}", fo_report.coverage_notes);
+        assert!(fo_report.checks_run.contains(&"REL-REF-MISSING"));
+
+        // 4b. Second-only: `rMiss2` from `second` is attributed to `second`.
+        let so_report = validate_bytes(&build_hdr_pair(&hdr_empty, &hdr_with_ref("rMiss2")));
+        let so_refs: Vec<_> = so_report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "REL-REF-MISSING")
+            .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+            .collect();
+        let expected_so_msg = format!("the r:id value rMiss2 in {second} does not resolve to a relationship in that part's .rels");
+        assert_eq!(
+            so_refs,
+            vec![(Severity::Error, Evidence::Inferred, Some(second), expected_so_msg.as_str())],
+            "second-only: first={first} second={second}"
+        );
+        assert!(so_report.coverage_notes.is_empty(), "{:?}", so_report.coverage_notes);
+        assert!(so_report.checks_run.contains(&"REL-REF-MISSING"));
+
+        // 4c. Both twins carry distinct refs: at sufficient limit (`facts: 2`), `second`'s `rMiss2`
+        // overwrites `first`'s `rMiss1`; at tight limit (`facts: 1`), `second` hits the pooled ref
+        // budget, invalidating `PartFacts.references` so zero REL-REF-MISSING findings emit and
+        // the exact pooled-refs note names `second`.
+        let both_bytes = build_hdr_pair(&hdr_with_ref("rMiss1"), &hdr_with_ref("rMiss2"));
+        let br_report = validate_bytes_limited(&both_bytes, Limits { facts: 2, ..Limits::default() });
+        let br_refs: Vec<_> = br_report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "REL-REF-MISSING")
+            .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+            .collect();
+        assert_eq!(
+            br_refs,
+            vec![(Severity::Error, Evidence::Inferred, Some(second), expected_so_msg.as_str())],
+            "both sufficient: first={first} second={second}"
+        );
+        assert!(br_report.coverage_notes.is_empty(), "{:?}", br_report.coverage_notes);
+        assert!(br_report.checks_run.contains(&"REL-REF-MISSING"));
+
+        let br_tight = validate_bytes_limited(&both_bytes, Limits { facts: 1, ..Limits::default() });
+        assert!(!br_tight.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "tight pooled ref limit must suppress REL-REF-MISSING: {br_tight:?}");
+        assert_eq!(
+            br_tight.coverage_notes,
+            vec![format!("the package's relationship references exceeded 1 entries at {second}; later ones were not recorded")],
+            "both tight: first={first} second={second}"
+        );
+        assert!(br_tight.checks_run.contains(&"REL-REF-MISSING"));
+    }
+}
+
+/// A8 / D6 (part 2): case-variant XML twin fold for merged `contentPart` exemptions, appended
+/// note listings (`settings.xml` twins), appended special notes (`footnotes.xml` twins), and
+/// tight pooled fact limits & pooled undecodable note loss in both physical spelling orders.
+#[test]
+fn s0_a8_d6_case_twin_exemptions_notes_and_fact_limits() {
+    // 1. Merged `contentPart` exemptions across case twins in both physical orders, plus tight
+    // fact limit (`facts: 1`) vs sufficient (`facts: 2`).
+    let hdr_with_exemption = |rid: &str| {
+        format!(
+            r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><w:p><mc:AlternateContent><mc:Fallback><w:contentPart r:id="{rid}"/></mc:Fallback></mc:AlternateContent></w:p></w:hdr>"#
+        )
+    };
+    for (first, second) in [("word/header1.xml", "word/HEADER1.xml"), ("word/HEADER1.xml", "word/header1.xml")] {
+        let mut d = common::Doc::minimal();
+        d.add_with_override(first, common::CT_HEADER, hdr_with_exemption("rEx1").into_bytes());
+        d.add_with_override(second, common::CT_HEADER, hdr_with_exemption("rEx2").into_bytes());
+        d.link_main("header", "header1.xml");
+        d.add_with_override("word/data1.xml", "text/xml", b"<root/>".to_vec());
+        d.add_with_override("word/data2.xml", "text/xml", b"<root/>".to_vec());
+        d.add_with_override("word/data_bad.xml", "text/xml", b"<root/>".to_vec());
+        d.set(
+            "word/_rels/header1.xml.rels",
+            common::rels_xml(concat!(
+                r#"<Relationship Id="rEx1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="data1.xml"/>"#,
+                r#"<Relationship Id="rEx2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="data2.xml"/>"#,
+                r#"<Relationship Id="rBad" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="data_bad.xml"/>"#,
+            )),
+        );
+        let bytes = d.build();
+
+        // Sufficient (`facts: 2`): BOTH `rEx1` and `rEx2` exemptions merge, so ONLY `rBad` fires CT-MISMATCH.
+        let suff = validate_bytes_limited(&bytes, Limits { facts: 2, ..Limits::default() });
+        let suff_ct: Vec<_> = suff
+            .findings
+            .iter()
+            .filter(|f| f.rule == "CT-MISMATCH")
+            .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+            .collect();
+        assert_eq!(
+            suff_ct,
+            vec![(
+                Severity::Error,
+                Evidence::MsDocumented,
+                Some("word/data_bad.xml"),
+                "relationship rBad (customXml) in word/_rels/header1.xml.rels targets word/data_bad.xml, whose content type text/xml is not the required application/xml",
+            )],
+            "merged exemptions sufficient: first={first} second={second}"
+        );
+        let mc_note = |part: &str| {
+            format!(
+                "{part} contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing"
+            )
+        };
+        assert_eq!(suff.coverage_notes, vec![mc_note(first), mc_note(second)], "first={first} second={second}");
+        assert!(suff.checks_run.contains(&"CT-MISMATCH"));
+
+        // Tight (`facts: 1`): second twin's exemption overflows pooled exemption cap, invalidating
+        // `part.exemptions` so CT-MISMATCH skips `customXml` pairing (even `rBad`) with exact ordered notes.
+        let tight = validate_bytes_limited(&bytes, Limits { facts: 1, ..Limits::default() });
+        assert!(!tight.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "tight exemption cap must skip customXml pairing: {tight:?}");
+        assert_eq!(
+            tight.coverage_notes,
+            vec![
+                mc_note(first),
+                mc_note(second),
+                format!("the fact budget stopped collection of contentPart pairing exemptions in {second}; its customXml pairing was not checked"),
+                "word/header1.xml was not fully examined as XML; contentPart pairing absence was not checked".to_string(),
+            ],
+            "merged exemptions tight: first={first} second={second}"
+        );
+        assert!(tight.checks_run.contains(&"CT-MISMATCH"));
+    }
+
+    // 2. Appended note listings (`settings.xml` twins) in both physical orders: sufficient limit
+    // appends listings from both twins, tight limit pools loss across twins, and an undecodable
+    // second twin pools `NOTE_ALL` loss onto the shared settings key.
+    let settings_listing = |ids: &[u32]| {
+        let items: String = ids.iter().map(|id| format!(r#"<w:footnote w:id="{id}"/>"#)).collect();
+        format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:footnotePr>{items}</w:footnotePr></w:settings>"#)
+    };
+    let footnotes_xml = |entries: &[(u32, &str)]| {
+        let items: String = entries.iter().map(|(id, ty)| format!(r#"<w:footnote w:type="{ty}" w:id="{id}"><w:p/></w:footnote>"#)).collect();
+        format!(r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}">{items}</w:footnotes>"#)
+    };
+
+    for (first, second) in [("word/settings.xml", "word/SETTINGS.xml"), ("word/SETTINGS.xml", "word/settings.xml")] {
+        // 2a. Appended listings from both twins (`0, 98` in `first` + `1, 99` in `second`):
+        // both `0` and `1` suppress NOTE-PR-LISTING (only unlisted `2` fires), while BOTH `98`
+        // and `99` fire NOTE-PR-DANGLING.
+        let mut d = common::Doc::minimal();
+        d.add_with_override(first, common::CT_SETTINGS, settings_listing(&[0, 98]).into_bytes());
+        d.add_with_override(second, common::CT_SETTINGS, settings_listing(&[1, 99]).into_bytes());
+        d.link_main("settings", "settings.xml");
+        d.add_linked(
+            "word/footnotes.xml",
+            common::CT_FOOTNOTES,
+            footnotes_xml(&[(0, "separator"), (1, "continuationSeparator"), (2, "continuationNotice")]).into_bytes(),
+        );
+        let rep = validate_bytes(&d.build());
+        let listing_f: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.rule == "NOTE-PR-LISTING")
+            .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+            .collect();
+        assert_eq!(
+            listing_f,
+            vec![(
+                Severity::Error,
+                Evidence::ByConstruction,
+                Some("word/footnotes.xml"),
+                "the footnote with id 2 in word/footnotes.xml has type continuationNotice but is not listed in its owner's footnotePr; ECMA-376 says such a note shall not be loaded",
+            )],
+            "appended listings: first={first} second={second}"
+        );
+        let dangling_f: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.rule == "NOTE-PR-DANGLING")
+            .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+            .collect();
+        assert_eq!(
+            dangling_f,
+            vec![
+                (
+                    Severity::Warning,
+                    Evidence::Inferred,
+                    None,
+                    "a footnotePr lists footnote id 98, but no footnote with that id is defined for its owner",
+                ),
+                (
+                    Severity::Warning,
+                    Evidence::Inferred,
+                    None,
+                    "a footnotePr lists footnote id 99, but no footnote with that id is defined for its owner",
+                ),
+            ],
+            "appended dangling listings: first={first} second={second}"
+        );
+        assert!(rep.coverage_notes.is_empty(), "{:?}", rep.coverage_notes);
+        assert!(rep.checks_run.contains(&"NOTE-PR-LISTING"));
+        assert!(rep.checks_run.contains(&"NOTE-PR-DANGLING"));
+
+        // 2b. Tight pooled listing limit (`facts: 1` vs `facts: 2`): `footnotes.xml` has 1 special
+        // footnote (never capped at `facts: 1`), while the two settings twins each declare 1
+        // listing (`98` and `99`). At `facts: 2` both dangling listings and unlisted `0` fire;
+        // at `facts: 1` pooled listing overflow marks the shared settings key incomplete and
+        // suppresses both NOTE-PR-LISTING and NOTE-PR-DANGLING.
+        let mut pooled_list = common::Doc::minimal();
+        pooled_list.add_with_override(first, common::CT_SETTINGS, settings_listing(&[98]).into_bytes());
+        pooled_list.add_with_override(second, common::CT_SETTINGS, settings_listing(&[99]).into_bytes());
+        pooled_list.link_main("settings", "settings.xml");
+        pooled_list.add_linked("word/footnotes.xml", common::CT_FOOTNOTES, footnotes_xml(&[(0, "separator")]).into_bytes());
+        let pl_bytes = pooled_list.build();
+
+        let pl_suff = validate_bytes_limited(&pl_bytes, Limits { facts: 2, ..Limits::default() });
+        assert_eq!(pl_suff.findings.iter().filter(|f| f.rule == "NOTE-PR-LISTING").count(), 1);
+        assert_eq!(pl_suff.findings.iter().filter(|f| f.rule == "NOTE-PR-DANGLING").count(), 2);
+        assert!(pl_suff.coverage_notes.is_empty(), "{:?}", pl_suff.coverage_notes);
+
+        let pl_tight = validate_bytes_limited(&pl_bytes, Limits { facts: 1, ..Limits::default() });
+        assert!(!pl_tight.findings.iter().any(|f| f.rule == "NOTE-PR-LISTING" || f.rule == "NOTE-PR-DANGLING"), "{pl_tight:?}");
+        assert_eq!(
+            pl_tight.coverage_notes,
+            vec![
+                "the footnotePr/endnotePr listings for word/document.xml could not be fully joined (ownership, declarations, or source facts were not fully examined)"
+            ],
+            "tight settings listing cap: first={first} second={second}"
+        );
+        assert!(pl_tight.checks_run.contains(&"NOTE-PR-LISTING"));
+        assert!(pl_tight.checks_run.contains(&"NOTE-PR-DANGLING"));
+
+        // 2c. Undecodable second settings twin pools `NOTE_ALL` loss onto the lowercased key even
+        // though decode error skips `parts.insert`.
+        let mut undec_settings = common::Doc::minimal();
+        undec_settings.add_with_override(first, common::CT_SETTINGS, format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"/>"#).into_bytes());
+        undec_settings.add_with_override(
+            second,
+            common::CT_SETTINGS,
+            format!(r#"<?xml version="1.0" encoding="EBCDIC-CP-US"?><w:settings xmlns:w="{NS_W}"/>"#).into_bytes(),
+        );
+        undec_settings.link_main("settings", "settings.xml");
+        undec_settings.add_linked("word/footnotes.xml", common::CT_FOOTNOTES, footnotes_xml(&[(0, "separator")]).into_bytes());
+        let us_report = validate_bytes(&undec_settings.build());
+        assert!(!us_report.findings.iter().any(|f| f.rule == "NOTE-PR-LISTING"), "{us_report:?}");
+        assert_eq!(
+            us_report.coverage_notes,
+            vec![
+                format!("{second} declares the unsupported encoding ebcdic-cp-us; its checks were skipped"),
+                "a settings part could not be read, so the Word 97-2003 compatibility limits on bookmarks, range permissions, and move ranges could not be applied".to_string(),
+                "the footnotePr/endnotePr listings for word/document.xml could not be fully joined (ownership, declarations, or source facts were not fully examined)".to_string(),
+            ],
+            "undecodable settings pooled note loss: first={first} second={second}"
+        );
+    }
+
+    // 3. Appended special notes (`footnotes.xml` twins) in both physical orders: both twins'
+    // unlisted special footnotes are appended with each twin's physical part spelling, while
+    // `footnote_defs` keeps only the last-scanned twin; tight `facts: 1` retains only `first`'s
+    // special note and records pooled loss.
+    for (first, second) in [("word/footnotes.xml", "word/FOOTNOTES.xml"), ("word/FOOTNOTES.xml", "word/footnotes.xml")] {
+        let mut d = common::Doc::minimal();
+        d.add_linked("word/settings.xml", common::CT_SETTINGS, format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"/>"#).into_bytes());
+        d.add_with_override(first, common::CT_FOOTNOTES, footnotes_xml(&[(0, "separator")]).into_bytes());
+        d.add_with_override(second, common::CT_FOOTNOTES, footnotes_xml(&[(1, "continuationSeparator")]).into_bytes());
+        d.link_main("footnotes", "footnotes.xml");
+        let bytes = d.build();
+
+        let suff = validate_bytes_limited(&bytes, Limits { facts: 2, ..Limits::default() });
+        let suff_listings: Vec<_> = suff
+            .findings
+            .iter()
+            .filter(|f| f.rule == "NOTE-PR-LISTING")
+            .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+            .collect();
+        let msg_first = format!(
+            "the footnote with id 0 in {first} has type separator but is not listed in its owner's footnotePr; ECMA-376 says such a note shall not be loaded"
+        );
+        let msg_second = format!(
+            "the footnote with id 1 in {second} has type continuationSeparator but is not listed in its owner's footnotePr; ECMA-376 says such a note shall not be loaded"
+        );
+        let mut expected_both = vec![
+            (Severity::Error, Evidence::ByConstruction, Some(first), msg_first.as_str()),
+            (Severity::Error, Evidence::ByConstruction, Some(second), msg_second.as_str()),
+        ];
+        expected_both.sort_by_key(|&(_, _, part, msg)| (part.unwrap_or(""), msg));
+        assert_eq!(suff_listings, expected_both, "appended special notes sufficient: first={first} second={second}");
+        assert!(suff.coverage_notes.is_empty(), "{:?}", suff.coverage_notes);
+        assert!(suff.checks_run.contains(&"NOTE-PR-LISTING"));
+
+        let tight = validate_bytes_limited(&bytes, Limits { facts: 1, ..Limits::default() });
+        let tight_listings: Vec<_> = tight
+            .findings
+            .iter()
+            .filter(|f| f.rule == "NOTE-PR-LISTING")
+            .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+            .collect();
+        assert_eq!(
+            tight_listings,
+            vec![(Severity::Error, Evidence::ByConstruction, Some(first), msg_first.as_str())],
+            "appended special notes tight: first={first} second={second}"
+        );
+        assert_eq!(
+            tight.coverage_notes,
+            vec![
+                format!("the pooled story facts exceeded 1 entries at {second}; later facts were not recorded"),
+                "the footnotePr/endnotePr listings for word/document.xml could not be fully joined (ownership, declarations, or source facts were not fully examined)".to_string(),
+            ],
+            "appended special notes tight notes: first={first} second={second}"
+        );
+        assert!(tight.checks_run.contains(&"NOTE-PR-LISTING"));
+        assert!(tight.checks_run.contains(&"NOTE-PR-DANGLING"));
+    }
 }
 
 /// A10 / D1 and §8.1 case-variant sidecar: when only one of two case-variant `.rels` parts
