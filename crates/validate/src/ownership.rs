@@ -311,4 +311,87 @@ mod tests {
         assert!(graph.owners("word/orphan.xml").is_empty());
         assert!(PackageRegistryContext::new(&graph).contexts("word/orphan.xml").is_empty());
     }
+
+    /// S0 A9: pin exact `PartGraph::with_budget` step charges (3 vs 4 steps for 1 root +
+    /// 1 external edge + 1 internal edge), duplicate edge charges, last-twin `.rels` selection
+    /// (D1), and stopping at another story root.
+    #[test]
+    fn s0_a9_owner_graph_budget_charges_and_twins() {
+        let mut doc = common::Doc::minimal();
+        doc.add_with_override("word/header1.xml", common::CT_HEADER, format!(r#"<w:hdr {}><w:p/></w:hdr>"#, common::NS));
+        doc.set_doc_rels(concat!(
+            r#"<Relationship Id="rExt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>"#,
+            r#"<Relationship Id="rHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+        ));
+        let pkg = package::load(&doc.build(), &mut Acc::default());
+        assert!(pkg.is_some());
+        let Some(pkg) = pkg else { return };
+
+        // 3 steps: pop root (1), external edge (2), internal edge (3) -> popping header1 exhausts.
+        let g3 = PartGraph::with_budget(&pkg, 3);
+        assert!(g3.budget_exhausted());
+        assert!(!g3.memberships_complete());
+        assert_eq!(g3.owners("word/document.xml"), &[OwnerId(0)]);
+        assert!(g3.unknown("word/header1.xml"));
+        assert!(g3.owners("word/header1.xml").is_empty());
+
+        // 4 steps: pop header1 succeeds and completes the graph.
+        let g4 = PartGraph::with_budget(&pkg, 4);
+        assert!(!g4.budget_exhausted());
+        assert!(g4.memberships_complete());
+        assert_eq!(g4.owners("word/document.xml"), &[OwnerId(0)]);
+        assert_eq!(g4.owners("word/header1.xml"), &[OwnerId(0)]);
+        assert!(!g4.unknown("word/header1.xml"));
+
+        // Duplicate edges each charge a declaration step plus their queued pop step (5 total).
+        let mut dup = common::Doc::minimal();
+        dup.add_with_override("word/header1.xml", common::CT_HEADER, format!(r#"<w:hdr {}><w:p/></w:hdr>"#, common::NS));
+        dup.set_doc_rels(concat!(
+            r#"<Relationship Id="rH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+            r#"<Relationship Id="rH2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+        ));
+        let dup_pkg = package::load(&dup.build(), &mut Acc::default());
+        assert!(dup_pkg.is_some());
+        let Some(dup_pkg) = dup_pkg else { return };
+        let dup_g4 = PartGraph::with_budget(&dup_pkg, 4);
+        assert!(dup_g4.budget_exhausted());
+        assert_eq!(dup_g4.owners("word/header1.xml"), &[OwnerId(0)]);
+        let dup_g5 = PartGraph::with_budget(&dup_pkg, 5);
+        assert!(!dup_g5.budget_exhausted());
+        assert!(dup_g5.memberships_complete());
+
+        // Case-variant `.rels` twins: `PartGraph` follows the last twin in ZIP order (D1).
+        let mut twin = common::Doc::minimal();
+        twin.add_with_override("word/header1.xml", common::CT_HEADER, format!(r#"<w:hdr {}><w:p/></w:hdr>"#, common::NS));
+        twin.add_with_override("word/header2.xml", common::CT_HEADER, format!(r#"<w:hdr {}><w:p/></w:hdr>"#, common::NS));
+        twin.set_doc_rels(
+            r#"<Relationship Id="rH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+        );
+        twin.set(
+            "WORD/_RELS/document.xml.rels",
+            common::rels_xml(
+                r#"<Relationship Id="rH2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>"#,
+            ),
+        );
+        let twin_pkg = package::load(&twin.build(), &mut Acc::default());
+        assert!(twin_pkg.is_some());
+        let Some(twin_pkg) = twin_pkg else { return };
+        let g_twin = PartGraph::new(&twin_pkg);
+        assert!(g_twin.owners("word/header1.xml").is_empty());
+        assert_eq!(g_twin.owners("word/header2.xml"), &[OwnerId(0)]);
+
+        // Multiple roots: main traversal stops at a glossary root without absorbing it.
+        let mut multi = common::Doc::minimal();
+        multi.add_linked(
+            "word/glossary/document.xml",
+            common::CT_GLOSSARY,
+            format!(r#"<w:glossaryDocument {}><w:docParts/></w:glossaryDocument>"#, common::NS),
+        );
+        let multi_pkg = package::load(&multi.build(), &mut Acc::default());
+        assert!(multi_pkg.is_some());
+        let Some(multi_pkg) = multi_pkg else { return };
+        let g_multi = PartGraph::new(&multi_pkg);
+        assert_eq!(g_multi.owners("word/document.xml"), &[OwnerId(0)]);
+        assert_eq!(g_multi.owners("word/glossary/document.xml"), &[OwnerId(1)]);
+    }
 }

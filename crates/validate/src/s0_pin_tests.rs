@@ -6,14 +6,14 @@
 
 use crate::grades::Acc;
 use crate::observed::Completeness;
-use crate::ownership::{OwnerContext, PartId, owner_scopes};
+use crate::ownership::{OwnerContext, OwnerId, PartGraph, PartId, owner_scopes};
 use crate::package::{self, Package};
 use crate::resolution::Resolution;
 use crate::resolution_tests::common;
 use crate::{
-    Evidence, Limits, NS_DS, NS_R, NS_W, Report, Severity, Verdict, check_core_properties, check_custom_xml, check_doctypes, check_xml,
-    discovery_incomplete, discovery_unavailable, find_core_properties, has_unique_rels_owner, owner_rel_part, owner_rel_selection,
-    ownership_discovery_complete, supporting_part, validate_bytes, validate_bytes_limited,
+    Evidence, Limits, NS_DS, NS_R, NS_W, Report, Severity, Verdict, check_core_properties, check_custom_xml, check_doctypes, check_owned_ids,
+    check_xml, discovery_incomplete, discovery_unavailable, find_by_type, find_core_properties, has_unique_rels_owner, is_main_typed, owner_rel_part,
+    owner_rel_selection, ownership_discovery_complete, part_reached, supporting_part, validate_bytes, validate_bytes_limited, xml_source_complete,
 };
 
 fn load_pkg(bytes: &[u8], limits: Limits) -> Option<Package> {
@@ -1108,4 +1108,281 @@ fn s0_a6_core_properties_selection_precedence_matrix() {
     pkg.directory_truncated = false;
     pkg.collapsed_names.insert("_rels/.rels".to_string());
     assert!(matches!(find_core_properties(&pkg, &xml), Resolution::Unknown("_rels/.rels is duplicated")));
+}
+
+// ---------- S0-T5a: A8/D6 case-twin fold, A10/D1 .rels twins, and D2-D5 disagreements ----------
+
+/// A8 / D6: case-variant XML twins in both ZIP orders pin main's exact mixed-winner fold:
+/// - `entry_by_name` supplies the first entry's text while `xml.parts` stores the last scanned
+///   entry's syntax status (so `xml_source_complete` follows the last successfully scanned twin).
+/// - A later undecodable twin does not overwrite an earlier scanned twin's row.
+/// - Relationship references keep the last twin with a non-empty reference list.
+#[test]
+fn s0_a8_d6_case_twin_xml_fold_in_both_orders() {
+    let clean_styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Defined"/></w:styles>"#
+    );
+    let malformed_styles = format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"><broken"#);
+    let doc_body = r#"<w:p><w:pPr><w:pStyle w:val="MissingStyle"/></w:pPr><w:r><w:t>Hello</w:t></w:r></w:p>"#;
+
+    // 1. Clean first + malformed second: first twin's text is selected, but last-scanned twin
+    // marks `xml_source_complete == false`, withholding REF-STYLE with the "not fully examined" note.
+    let mut clean_then_bad = common::Doc::minimal();
+    clean_then_bad.set_document(doc_body);
+    clean_then_bad.add_with_override("word/styles.xml", common::CT_STYLES, clean_styles.as_bytes().to_vec());
+    clean_then_bad.add_with_override("word/STYLES.xml", common::CT_STYLES, malformed_styles.as_bytes().to_vec());
+    clean_then_bad.link_main("styles", "styles.xml");
+    let ctb_bytes = clean_then_bad.build();
+    let ctb_pkg = load_pkg(&ctb_bytes, Limits::default());
+    assert!(ctb_pkg.is_some());
+    let Some(ctb_pkg) = ctb_pkg else { return };
+    let ctb_xml = check_xml(&ctb_pkg, &mut Acc::with_limits(Limits::default()));
+    let ctb_sel = package::entry_by_name(&ctb_pkg, "word/styles.xml");
+    assert!(matches!(ctb_sel, Resolution::One(e) if e.name == "word/styles.xml" && !xml_source_complete(&ctb_xml, e)));
+    let ctb_report = validate_bytes(&ctb_bytes);
+    assert!(!ctb_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{ctb_report:?}");
+    assert!(
+        ctb_report.coverage_notes.iter().any(|n| n == "word/styles.xml was not fully examined; style-reference absence was not checked"),
+        "{:?}",
+        ctb_report.coverage_notes
+    );
+
+    // 2. Malformed first + clean second: first twin (`word/STYLES.xml`) is selected, yet the
+    // second twin makes `xml_source_complete == true`; parsing the first twin's malformed text
+    // yields the "does not parse" note instead of "not fully examined".
+    let mut bad_then_clean = common::Doc::minimal();
+    bad_then_clean.set_document(doc_body);
+    bad_then_clean.add_with_override("word/STYLES.xml", common::CT_STYLES, malformed_styles.as_bytes().to_vec());
+    bad_then_clean.add_with_override("word/styles.xml", common::CT_STYLES, clean_styles.as_bytes().to_vec());
+    bad_then_clean.link_main("styles", "styles.xml");
+    let btc_bytes = bad_then_clean.build();
+    let btc_pkg = load_pkg(&btc_bytes, Limits::default());
+    assert!(btc_pkg.is_some());
+    let Some(btc_pkg) = btc_pkg else { return };
+    let btc_xml = check_xml(&btc_pkg, &mut Acc::with_limits(Limits::default()));
+    let btc_sel = package::entry_by_name(&btc_pkg, "word/styles.xml");
+    assert!(matches!(btc_sel, Resolution::One(e) if e.name == "word/STYLES.xml" && xml_source_complete(&btc_xml, e)));
+    let btc_report = validate_bytes(&btc_bytes);
+    assert!(!btc_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{btc_report:?}");
+    assert!(
+        btc_report.coverage_notes.iter().any(|n| n == "a styles part is present but does not parse; w:pStyle/w:rStyle references were not checked"),
+        "{:?}",
+        btc_report.coverage_notes
+    );
+
+    // 3. Clean first + later undecodable twin (unsupported encoding): decode error hits `continue`
+    // in `check_xml`, leaving the earlier clean scan row intact so REF-STYLE still fires.
+    let mut clean_then_undecodable = common::Doc::minimal();
+    clean_then_undecodable.set_document(doc_body);
+    clean_then_undecodable.add_with_override("word/styles.xml", common::CT_STYLES, clean_styles.as_bytes().to_vec());
+    clean_then_undecodable.add_with_override(
+        "word/STYLES.xml",
+        common::CT_STYLES,
+        format!(r#"<?xml version="1.0" encoding="EBCDIC-CP-US"?><w:styles xmlns:w="{NS_W}"/>"#),
+    );
+    clean_then_undecodable.link_main("styles", "styles.xml");
+    let ctu_bytes = clean_then_undecodable.build();
+    let ctu_report = validate_bytes(&ctu_bytes);
+    assert!(ctu_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "later undecodable twin must not overwrite clean scan: {ctu_report:?}");
+    assert!(
+        ctu_report.coverage_notes.iter().any(|n| n == "word/STYLES.xml declares the unsupported encoding ebcdic-cp-us; its checks were skipped"),
+        "{:?}",
+        ctu_report.coverage_notes
+    );
+
+    // 4. Case-twin references: first-only survives an empty second twin; when both twins carry
+    // references, the last non-empty reference list overwrites the first in `store_relationship_observations`.
+    let hdr_with_ref = |rid: &str| {
+        format!(
+            r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:p><w:hyperlink r:id="{rid}"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p></w:hdr>"#
+        )
+    };
+    let hdr_empty = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#);
+
+    let mut first_only = common::Doc::minimal();
+    first_only.add_linked("word/header1.xml", common::CT_HEADER, hdr_with_ref("rMiss1"));
+    first_only.add_with_override("word/HEADER1.xml", common::CT_HEADER, hdr_empty.as_bytes().to_vec());
+    first_only.set("word/_rels/header1.xml.rels", common::rels_xml(""));
+    let fo_report = validate_bytes(&first_only.build());
+    assert!(
+        fo_report.findings.iter().any(|f| f.rule == "REL-REF-MISSING" && f.message.contains("rMiss1")),
+        "first-only reference must survive empty second twin: {fo_report:?}"
+    );
+
+    let mut both_refs = common::Doc::minimal();
+    both_refs.add_linked("word/header1.xml", common::CT_HEADER, hdr_with_ref("rMiss1"));
+    both_refs.add_with_override("word/HEADER1.xml", common::CT_HEADER, hdr_with_ref("rMiss2"));
+    both_refs.set("word/_rels/header1.xml.rels", common::rels_xml(""));
+    let br_report = validate_bytes(&both_refs.build());
+    assert!(
+        br_report.findings.iter().any(|f| f.rule == "REL-REF-MISSING" && f.message.contains("rMiss2")),
+        "last non-empty twin reference must be retained: {br_report:?}"
+    );
+    assert!(
+        !br_report.findings.iter().any(|f| f.rule == "REL-REF-MISSING" && f.message.contains("rMiss1")),
+        "earlier twin reference is overwritten by second non-empty twin: {br_report:?}"
+    );
+}
+
+/// A10 / D1 and §8.1 case-variant sidecar: when only one of two case-variant `.rels` parts
+/// carries the official edges, `package::rels_part` / `owner_rel_part` picks the FIRST twin
+/// while `reachability` and `PartGraph` follow the LAST twin; `_rels/.rels` seeds reachability
+/// from ALL twins; and the case-variant `.rels` pair triggers `PKG-CASE-COLLISION`.
+#[test]
+fn s0_a10_d1_case_variant_rels_twins_and_sidecar() {
+    let styles_xml = format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"/>"#);
+    let hdr_xml = header_xml("<w:p/>");
+    let edges_rels = common::rels_xml(concat!(
+        r#"<Relationship Id="rSt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+        r#"<Relationship Id="rHd" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+    ));
+    let empty_rels = common::rels_xml("");
+
+    for edge_in_first in [true, false] {
+        let mut d = common::Doc::minimal();
+        d.add_with_override("word/styles.xml", common::CT_STYLES, styles_xml.as_bytes().to_vec());
+        d.add_with_override("word/header1.xml", common::CT_HEADER, hdr_xml.clone());
+        let (first_body, second_body) = if edge_in_first { (&edges_rels, &empty_rels) } else { (&empty_rels, &edges_rels) };
+        d.set("word/_rels/document.xml.rels", first_body.clone());
+        d.set("WORD/_RELS/document.xml.rels", second_body.clone());
+        let bytes = d.build();
+
+        let pkg = load_pkg(&bytes, Limits::default());
+        assert!(pkg.is_some());
+        let Some(pkg) = pkg else { return };
+        let graph = PartGraph::new(&pkg);
+
+        // `rels_part` always returns the first twin.
+        assert_eq!(package::rels_part(&pkg, "word/_rels/document.xml.rels").map(|rp| rp.name.as_str()), Some("word/_rels/document.xml.rels"));
+
+        if edge_in_first {
+            assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::One(e) if e.name == "word/styles.xml"));
+            assert!(!part_reached(&pkg, "word/header1.xml"), "reachability uses last .rels twin (empty)");
+            assert!(graph.owners("word/header1.xml").is_empty(), "PartGraph uses last .rels twin (empty)");
+        } else {
+            assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::Absent));
+            assert!(part_reached(&pkg, "word/header1.xml"), "reachability uses last .rels twin (populated)");
+            assert_eq!(graph.owners("word/header1.xml"), &[OwnerId(0)], "PartGraph uses last .rels twin (populated)");
+        }
+
+        // Case-variant `.rels` sidecar emits `PKG-CASE-COLLISION`.
+        let report = validate_bytes(&bytes);
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "edge_in_first={edge_in_first}: {report:?}");
+    }
+
+    // `_rels/.rels` twins: `reachability` seeds from ALL `_rels/.rels` twins in both orders.
+    let extra_rel = common::rels_xml(r#"<Relationship Id="rExtra" Type="urn:custom/root" Target="word/extra.xml"/>"#);
+    for main_first in [true, false] {
+        let mut d = common::Doc::minimal();
+        d.add_with_override("word/extra.xml", "application/xml", b"<x/>".to_vec());
+        if main_first {
+            d.set("_rels/.rels", common::package_rels_xml());
+            d.set("_RELS/.rels", extra_rel.clone());
+        } else {
+            d.set("_rels/.rels", extra_rel.clone());
+            d.set("_RELS/.rels", common::package_rels_xml());
+        }
+        let pkg = load_pkg(&d.build(), Limits::default());
+        assert!(pkg.is_some());
+        let Some(pkg) = pkg else { return };
+        assert!(part_reached(&pkg, "word/document.xml"), "main_first={main_first}");
+        assert!(part_reached(&pkg, "word/extra.xml"), "main_first={main_first}");
+    }
+}
+
+/// D2, D3, D4, D5: pin main's remaining four named disagreements unchanged.
+#[test]
+fn s0_d2_d3_d4_d5_existing_disagreements_pins() {
+    // D2: leading-slash target (`/%2Fword/custom.xml` -> `/word/custom.xml`) is seen by
+    // `part_reached` (`reachable_trimmed`), yet NOT in raw `pkg.reachable`, so `report_malformed`
+    // grades a malformed non-role XML part there as Warning (`XML_MALFORMED_UNUSED`) instead of Error.
+    let mut d2 = common::Doc::minimal();
+    d2.add_with_override("word/custom.xml", "application/xml", b"<broken".to_vec());
+    d2.set_doc_rels(r#"<Relationship Id="rC" Type="urn:custom/link" Target="/%2Fword/custom.xml"/>"#);
+    let d2_bytes = d2.build();
+    let d2_pkg = load_pkg(&d2_bytes, Limits::default());
+    assert!(d2_pkg.is_some());
+    let Some(d2_pkg) = d2_pkg else { return };
+    assert!(part_reached(&d2_pkg, "word/custom.xml"), "part_reached ignores leading slash");
+    assert!(!d2_pkg.reachable.contains("word/custom.xml"), "raw pkg.reachable keeps leading slash");
+    assert!(d2_pkg.reachable.contains("/word/custom.xml"));
+    let d2_report = validate_bytes(&d2_bytes);
+    let mal = d2_report.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/custom.xml"));
+    assert!(mal.is_some(), "{d2_report:?}");
+    let Some(mal) = mal else { return };
+    assert_eq!(mal.severity, Severity::Warning, "raw pkg.reachable miss keeps XML_MALFORMED_UNUSED Warning");
+
+    // D3: conflicting content types — `ContentTypes::of` takes the last declaration (so
+    // `owner_scopes` treats the part as a glossary root), while `established` returns false and
+    // `find_by_type` returns `Resolution::Unknown`.
+    let mut d3 = common::Doc::minimal();
+    let conflict_ct = format!(
+        concat!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="{main}"/>"#,
+            r#"<Override PartName="/word/glossary/conflict.xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/glossary/conflict.xml" ContentType="{gloss}"/>"#,
+            r#"</Types>"#,
+        ),
+        main = common::CT_MAIN,
+        gloss = common::CT_GLOSSARY
+    );
+    d3.set("[Content_Types].xml", conflict_ct);
+    d3.set("word/glossary/conflict.xml", format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts/></w:glossaryDocument>"#));
+    let d3_pkg = load_pkg(&d3.build(), Limits::default());
+    assert!(d3_pkg.is_some());
+    let Some(d3_pkg) = d3_pkg else { return };
+    assert_eq!(d3_pkg.content_types.of("word/glossary/conflict.xml"), Some(package::GLOSSARY_CONTENT_TYPE));
+    assert!(!d3_pkg.content_types.established("word/glossary/conflict.xml", package::GLOSSARY_CONTENT_TYPE));
+    assert!(d3_pkg.content_types.could_be("word/glossary/conflict.xml", package::GLOSSARY_CONTENT_TYPE));
+    assert!(owner_scopes(&d3_pkg).contains(&OwnerContext::Glossary("word/glossary/conflict.xml".to_string())));
+    assert!(matches!(find_by_type(&d3_pkg, package::GLOSSARY_CONTENT_TYPE), Resolution::Unknown(_)));
+
+    // D4: main content type with parameters (`...main+xml; charset=utf-8`) counts as XML
+    // (`of_is_xml == true`, `is_xml_part == true`), yet fails `is_main_typed` (`CT-MAIN-TYPE`).
+    let mut d4 = common::Doc::minimal();
+    let param_ct = format!("{}; charset=utf-8", common::CT_MAIN);
+    d4.set("[Content_Types].xml", common::content_types_xml(&[], &[("/word/document.xml", &param_ct)]));
+    let d4_bytes = d4.build();
+    let d4_pkg = load_pkg(&d4_bytes, Limits::default());
+    assert!(d4_pkg.is_some());
+    let Some(d4_pkg) = d4_pkg else { return };
+    assert!(d4_pkg.content_types.of_is_xml("word/document.xml"));
+    assert!(package::is_xml_part(&d4_pkg, "word/document.xml"));
+    assert!(!is_main_typed(&d4_pkg, "word/document.xml"));
+    let d4_report = validate_bytes(&d4_bytes);
+    assert!(d4_report.findings.iter().any(|f| f.rule == "CT-MAIN-TYPE" && f.part.as_deref() == Some("word/document.xml")), "{d4_report:?}");
+
+    // D5: `check_owned_ids` checks `pkg.collapsed_names.contains(&entry.name)` using EXACT case,
+    // whereas `has_unique_rels_owner` checks case-insensitive `has_collapsed_name`.
+    let mut d5 = common::Doc::minimal();
+    d5.set_document(r#"<w:p><w:r><w:footnoteReference w:id="99"/></w:r></w:p>"#);
+    d5.add_linked(
+        "word/footnotes.xml",
+        common::CT_FOOTNOTES,
+        format!(r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#),
+    );
+    let d5_bytes = d5.build();
+    let run_d5 = |collapsed_entry: &str| {
+        let pkg = load_pkg(&d5_bytes, Limits::default());
+        assert!(pkg.is_some());
+        let Some(mut pkg) = pkg else { return false };
+        pkg.collapsed_names.insert(collapsed_entry.to_string());
+        let mut acc = Acc::with_limits(Limits::default());
+        let xml = check_xml(&pkg, &mut acc);
+        let _ = check_owned_ids(&pkg, &xml, "footnotes", package::FOOTNOTES_CONTENT_TYPE, |f| &f.footnote_defs, |f| &f.footnote_refs, &mut acc);
+        acc.finish().findings.iter().any(|f| f.rule == "REF-NOTE")
+    };
+    assert!(run_d5("WORD/FOOTNOTES.XML"), "case-differing collapsed_names entry does not skip check_owned_ids");
+    assert!(!run_d5("word/footnotes.xml"), "exact-case collapsed_names entry skips check_owned_ids");
+
+    // Contrast: `has_collapsed_name` (used by `has_unique_rels_owner`) is ASCII case-insensitive.
+    let dup_bytes = build_unique_owner_fixture(true, false);
+    let dup_pkg = load_pkg(&dup_bytes, Limits::default());
+    assert!(dup_pkg.is_some());
+    let Some(dup_pkg) = dup_pkg else { return };
+    assert!(package::has_collapsed_name(&dup_pkg, "WORD/HEADER1.XML"));
+    assert!(!has_unique_rels_owner(&dup_pkg, "WORD/HEADER1.XML"));
 }
