@@ -700,10 +700,11 @@ impl<'a> Flow<'a> {
             } else {
                 0.0
             };
-        // A chain too long for any page starts on a new one (measured in Word for Mac), and from
-        // there breaks at the page bottom: past its first paragraph only keep lines together still
-        // moves one (#6593). A chain that needs more than a whole page from here is that long,
-        // without walking back to where it starts.
+        // A chain too long for any page breaks at the page bottom, and past its first paragraph
+        // only keep lines together still moves one (#6593). It starts on a new page first where
+        // this one would end at a paragraph of it that keeps its lines together, and where it is
+        // otherwise (both measured in Word for Mac). A chain that needs more than a whole page
+        // from here is that long, without walking back to where it starts.
         if kept_next
             && pb.y + need > pb.bottom + 0.01
             && !self.fresh(pb)
@@ -711,7 +712,11 @@ impl<'a> Flow<'a> {
         {
             // Not one at a page's top below nothing but its own space before: moving it would
             // leave that page empty (#7468).
-            if !pb.web && !self.fresh_start(pb) && chain_starts_at(ctx, self.block) {
+            if !pb.web
+                && !self.fresh_start(pb)
+                && chain_starts_at(ctx, self.block)
+                && chain_meets_kept_lines(ctx, self.block, self.laid_width, pb.bottom - pb.y + 0.01)
+            {
                 need = room;
             } else if rp.keep_lines {
                 need = height;
@@ -1771,8 +1776,8 @@ fn chain_room(
 }
 
 /// Whether the whole keep-with-next chain `block` is in, from the paragraph that starts it, needs
-/// more than `room`: then it cannot be kept on one page, and Word starts it on a new page and
-/// breaks it at the page bottom rather than carrying its tail over (#6593). The chain is
+/// more than `room`: then it cannot be kept on one page, and Word breaks it at the page bottom
+/// rather than carrying its tail over (#6593). The chain is
 /// measured with the list counters as they stood at its start ([`Ctx::chain_start`]), so its
 /// labels are the ones it was placed with.
 fn chain_overflows(ctx: &mut Ctx, block: usize, width: f32, new_page: bool, room: f32) -> bool {
@@ -1788,6 +1793,48 @@ fn chain_overflows(ctx: &mut Ctx, block: usize, width: f32, new_page: bool, room
         start -= 1;
     }
     true
+}
+
+/// Whether the first paragraph not to fit in `left`, of the keep-with-next chain starting at
+/// `first`, keeps its lines together: the page cannot end inside it, nor before it, as the one
+/// above is kept with it. Without keep lines together Word ends the page there and leaves the
+/// chain where it starts.
+fn chain_meets_kept_lines(ctx: &mut Ctx, first: usize, width: f32, left: f32) -> bool {
+    let mut counters = ctx.counters.clone();
+    let mut prev: Option<PrevGap> = None;
+    let mut used = 0.0;
+    for block in first..first.saturating_add(MAX_CHAIN) {
+        let Some(Block::Para(p)) = ctx.doc.body.get(block).map(|b| &**b) else { return false };
+        let rp = ctx.doc.styles.resolve_para(&p.props);
+        let label =
+            p.props.numbering.or(rp.numbering).filter(|n| n.num != 0).and_then(|n| counters.next_label_indexed(&ctx.numbering, n.num, n.level));
+        if in_page_frame(ctx, p) {
+            continue;
+        }
+        let listed = label.is_some();
+        let pl = para_ahead_or_lay(ctx, p, width, label);
+        // The first one's space before is above `left` already.
+        if let Some(prev) = &prev {
+            let (after, before) = settle_gap(prev, pl.rp.space_before, &pl.rp, listed, ctx.doc.settings.sum_paragraph_spacing);
+            used += after + before;
+        }
+        let own = Edges::own(&pl, 0, pl.lines.len());
+        if !joined(ctx.doc, &ctx.doc.body, block, block.checked_sub(1), None) {
+            used += own.top;
+        }
+        used += pl.height;
+        if !joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None) {
+            used += own.bottom;
+        }
+        if used > left {
+            return pl.rp.keep_lines;
+        }
+        if !pl.rp.keep_next {
+            return false;
+        }
+        prev = Some(PrevGap::of(&pl.rp, listed));
+    }
+    false
 }
 
 /// Whether a keep-with-next chain that body block `block` is in starts there: it starts a new
