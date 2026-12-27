@@ -8,9 +8,10 @@
 //! Word legs including before/at refusal, and ordinary-vs-instrumented comparison). Every uncertified
 //! row and every input outside the closed table is withheld with a named structured record and
 //! coverage note (no finding, no Pass credit, no `checks_run` credit). Callers requiring
-//! `PKG-ZIP-VERSION-NEEDED` assurance must inspect `header_withholdings` / `coverage_notes`: at 0/6
-//! certified rows no `#8233` fix or Word-open assurance is claimed, and `Verdict::Pass` covers the
-//! executed structural checks only.
+//! `PKG-ZIP-VERSION-NEEDED` assurance must inspect `header_withholdings` directly—it is the only
+//! reliable source, as `coverage_notes` may omit a withholding note after compaction under
+//! note-budget pressure. At 0/6 certified rows no `#8233` fix or Word-open assurance is claimed,
+//! and `Verdict::Pass` covers the executed structural checks only.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};

@@ -14724,13 +14724,42 @@ mod sol_b_tests {
 
     #[test]
     fn full_coverage_note_buffer_still_preserves_named_header_withholdings_and_incomplete() {
-        for note_cap in [0usize, 1] {
-            let report = validate_bytes_limited(&v1_bytes(), Limits { notes: note_cap, ..Limits::default() });
-            assert_eq!(report.verdict, Verdict::Incomplete, "notes={note_cap}: {report:?}");
-            assert_eq!(report.header_withholdings.len(), 1, "notes={note_cap}: {report:?}");
-            assert_eq!(report.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED");
-            assert_eq!(report.header_withholdings[0].row, Some("R4"));
-        }
+        // With notes=0, even the initial withholding note overflows -> Incomplete while preserving
+        // the structured R4 withholding record.
+        let zero = validate_bytes_limited(&v1_bytes(), Limits { notes: 0, ..Limits::default() });
+        assert_eq!(zero.verdict, Verdict::Incomplete, "notes=0: {zero:?}");
+        assert!(zero.coverage_notes.is_empty(), "notes=0: {zero:?}");
+        assert_eq!(zero.header_withholdings.len(), 1, "notes=0: {zero:?}");
+        assert_eq!(zero.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED");
+        assert_eq!(zero.header_withholdings[0].row, Some("R4"));
+
+        // With notes=1, V1 emits 1 withholding + 1 ordinary note: ordinary-note insertion reclaims
+        // the duplicate withholding slot, fitting the ordinary note without flipping Pass to
+        // Incomplete while preserving the structured R4 withholding record.
+        let exact = validate_bytes_limited(&v1_bytes(), Limits { notes: 1, ..Limits::default() });
+        assert_eq!(exact.verdict, Verdict::Pass, "notes=1 exact fit: {exact:?}");
+        assert_eq!(
+            exact.coverage_notes,
+            ["the main part word/document.xml has no relationships part; typed targets were not checked"],
+            "notes=1 exact fit: {exact:?}"
+        );
+        assert_eq!(exact.header_withholdings.len(), 1, "notes=1 exact fit: {exact:?}");
+        assert_eq!(exact.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED");
+        assert_eq!(exact.header_withholdings[0].row, Some("R4"));
+
+        // With notes=1 and a second ordinary note beyond the reclaimed slot, the note buffer still
+        // overflows to Incomplete with the exhaustion marker while preserving the R4 withholding.
+        let mut overflow_acc = Acc::with_limits(Limits { notes: 1, ..Limits::default() });
+        sol_b::evaluate_header_rules(&v1_bytes(), &SOL_B_TABLE, &mut overflow_acc);
+        overflow_acc.ran("PKG-NOT-ZIP");
+        overflow_acc.note("first ordinary note".into());
+        overflow_acc.note("second ordinary note".into());
+        let overflow = overflow_acc.finish();
+        assert_eq!(overflow.verdict, Verdict::Incomplete, "notes=1 overflow: {overflow:?}");
+        assert_eq!(overflow.coverage_notes, ["coverage-note budget exhausted; additional explanations omitted"]);
+        assert_eq!(overflow.header_withholdings.len(), 1, "notes=1 overflow: {overflow:?}");
+        assert_eq!(overflow.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED");
+        assert_eq!(overflow.header_withholdings[0].row, Some("R4"));
     }
 
     #[test]
