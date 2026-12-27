@@ -1248,3 +1248,52 @@ fn undo_keeps_waiting_bold_in_its_own_equation() {
     let runs = runs_bold(&s.doc, &b);
     assert!(runs.iter().any(|r| r.0.contains('y')) && runs.iter().all(|r| !r.1), "{runs:?}");
 }
+
+#[test]
+fn bold_range_formats_only_the_selected_math_units_and_survives_reopen() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear":"aπbc"})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    let before = runs_bold(&s.doc, &at);
+    let mut args = json!({"anchor":{"off":3}, "focus":{"off":1}, "value":true});
+    s.run("equation.boldRange", &args).unwrap();
+    let styled = runs_bold(&s.doc, &at);
+    let bold: String = styled.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
+    assert_eq!(bold, "πb");
+    assert_eq!(linear(&s), "aπbc");
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert_eq!(runs_bold(&back, &at), styled);
+    args["value"] = json!(false);
+    s.run("equation.boldRange", &args).unwrap();
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| !r.1));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(runs_bold(&s.doc, &at), styled);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(runs_bold(&s.doc, &at), before);
+}
+
+#[test]
+fn bold_range_respects_fraction_arguments_and_rejects_stale_positions() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear":"a/b"})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    let args = json!({"anchor":{"path":[[0,0]],"off":0},"focus":{"path":[[0,0]],"off":1},"value":true});
+    s.run("equation.boldRange", &args).unwrap();
+    let styled = runs_bold(&s.doc, &at);
+    assert_eq!(styled, [("a".into(), true), ("b".into(), false)]);
+    for invalid in [json!({"off":12}), json!({"path":[[0,2]],"off":0}), json!({}), args["anchor"].clone()] {
+        let mut bad = args.clone();
+        bad["focus"] = invalid;
+        bad["value"] = json!(false);
+        assert!(s.run("equation.boldRange", &bad).is_err());
+        assert_eq!(runs_bold(&s.doc, &at), styled);
+    }
+    s.doc.settings.track_changes = true;
+    assert!(s.run("equation.boldRange", &args).is_err());
+    assert_eq!(runs_bold(&s.doc, &at), styled);
+    s.doc.settings.track_changes = false;
+    let mut across = args;
+    across["focus"]["path"] = json!([[0, 1]]);
+    s.run("equation.boldRange", &across).unwrap();
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| r.1));
+}
