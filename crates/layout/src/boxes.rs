@@ -252,6 +252,65 @@ fn legacy_header_reach(text_bottom: f32, reach: &[(f32, f32)]) -> f32 {
     reach.iter().filter(|(top, _)| *top < text_bottom).map(|(_, bottom)| *bottom).fold(0.0, f32::max)
 }
 
+/// One paragraph of a text frame, measured at the box width until we know the frame's width.
+struct FramedPara<'a> {
+    p: &'a Paragraph,
+    path: Vec<u32>,
+    pl: Arc<ParaLayout>,
+    label: Option<(String, super::Level)>,
+    eq_start: u32,
+    top: f32,
+}
+
+/// Lay the paragraphs out at one width. Only the space *between* them contributes to the
+/// frame's height. The frame itself stays out of the surrounding text flow.
+fn frame_height(
+    ctx: &mut Ctx,
+    run: &mut [FramedPara<'_>],
+    widths: (f32, f32),
+    table: Option<&para::CellText>,
+    paged: bool,
+    allow_same_style_space: bool,
+) -> f32 {
+    let (width, fw) = widths;
+    let mut end = 0.0;
+    let mut previous = None;
+    let mut listed = false;
+    let mut auto = false;
+    let mut after = 0.0;
+    for (i, part) in run.iter_mut().enumerate() {
+        if (fw - width).abs() > 0.01 {
+            let label = part.label.take();
+            let layout = |ctx: &mut Ctx| ctx.para_labelled(part.p, fw, table, &[], 0.0, label);
+            part.pl = again(ctx, part.eq_start, |ctx| if paged { crate::table_flow::with_cell_pages(ctx, &part.path, layout) } else { layout(ctx) });
+        }
+        let rp = &part.pl.rp;
+        let mut y = end + after;
+        let (contextual, before) = paragraph_spacing(ParagraphSpacing {
+            index: i,
+            listed: part.pl.label.is_some(),
+            style: &rp.style,
+            contextual: rp.contextual_spacing,
+            before_auto: rp.before_auto,
+            space_before: rp.space_before,
+            allow_same_style_space,
+            previous_style: previous.as_ref(),
+            previous_listed: listed,
+            previous_after_auto: auto,
+            previous_after: &mut after,
+            y: &mut y,
+            sum_paragraph_spacing: ctx.doc.settings.sum_paragraph_spacing,
+        });
+        part.top = if i == 0 { 0.0 } else { y + before.max(0.0) };
+        end = part.top + part.pl.height;
+        previous = Some((rp.style.clone(), contextual));
+        listed = part.pl.label.is_some();
+        auto = rp.after_auto;
+        after = rp.space_after;
+    }
+    end
+}
+
 /// Lay out a block list into a free-standing box of `width` (no page breaks): table cells,
 /// headers, footers, notes, text boxes. Returns items relative to (0, 0) and the height. `frame`
 /// says where the box sits on its page, for floating objects positioned relative to the page or
@@ -309,6 +368,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let frames = !matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
     // Nor in a table cell for a frame placed on the page: Word keeps its text in the cell.
     let cell_frame = |fr: &wordcraft_doc::props::TextFrame| !in_cell || fr.v_anchor == "text";
+    let mut framed = Vec::new();
     // The bottom of the last paragraph's lines.
     let mut prev_end = 0.0f32;
     // And its shading, if it has no borders.
@@ -333,6 +393,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 } else {
                     Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame)
                 };
+                let original = p;
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
@@ -343,21 +404,36 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         ctx.para_labelled(p, width, table, exclusions, before, label)
                     }
                 };
+                let eq_start = ctx.eq_count;
                 let mut pl = layout(ctx, width, &[], 0.0, label.clone());
-                // A text frame (a footer's page number in a frame, say) is placed apart, like a
-                // floating object, and the text after it wraps around it; it takes no room in
-                // the flow.
+                // Adjacent paragraphs with the same framePr share one frame (ECMA-376 Part 1,
+                // §17.3.1.11). Position it once, with one wrap area, after its last paragraph.
                 if let Some(fr) = pl.rp.frame.clone().filter(|fr| frames && cell_frame(fr)) {
-                    let fw = fr.w.unwrap_or_else(|| natural_width(&pl)).clamp(1.0, 1584.0);
-                    let pf = if (fw - width).abs() > 0.01 { layout(ctx, fw, &[], 0.0, label) } else { pl };
-                    let h = match fr.h {
-                        Some(h) if fr.h_exact => h,
-                        Some(h) => h.max(pf.height),
-                        None => pf.height,
-                    };
+                    framed.push(FramedPara { p: original, path, pl, label, eq_start, top: 0.0 });
+                    if blocks
+                        .get(i + 1)
+                        .and_then(|b| b.as_para())
+                        .is_some_and(|next| ctx.doc.styles.resolve_para_in(&next.props, table.map(|t| &t.para)).frame.as_ref() == Some(&fr))
+                    {
+                        continue;
+                    }
+                    let fw = fr.w.unwrap_or_else(|| framed.iter().map(|p| natural_width(&p.pl)).fold(0.0, f32::max)).clamp(1.0, 1584.0);
+                    let text = frame_height(ctx, &mut framed, (width, fw), table, paged, allow_same_style_space);
+                    let h = fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
                     let float = frame_float(&fr);
                     let r = float_rect(frame, (0.0, width), y, fw, h, &float);
-                    push_para(&mut items, (story, &path), &pf, (0, pf.lines.len()), (r.x, r.y), fw, Edges::own(&pf, 0, pf.lines.len()));
+                    for part in framed.drain(..) {
+                        let pf = part.pl;
+                        push_para(
+                            &mut items,
+                            (story, &part.path),
+                            &pf,
+                            (0, pf.lines.len()),
+                            (r.x, r.y + part.top),
+                            fw,
+                            Edges::own(&pf, 0, pf.lines.len()),
+                        );
+                    }
                     excl.extend(wrap_area(r, &float, None));
                     float_tables.push(r);
                     continue;

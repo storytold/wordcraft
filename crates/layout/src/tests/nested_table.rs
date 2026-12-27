@@ -52,6 +52,52 @@ fn document(levels: usize) -> Document {
     d
 }
 
+/// #7723: identical text-anchored frames in a nested cell form one stack, not several
+/// paragraphs painted at the same offset. A different frame still starts at its own anchor.
+#[test]
+fn a_nested_cell_holds_all_the_paragraphs_of_a_shared_frame() {
+    use wordcraft_doc::props::{LineSpacing, TextFrame};
+    let framed = |text, x| {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.frame = Some(TextFrame {
+            h_anchor: "text".into(),
+            v_anchor: "text".into(),
+            wrap: "around".into(),
+            h_space: 9.0,
+            x,
+            y: 0.05,
+            ..Default::default()
+        });
+        p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+        para_block(p)
+    };
+    let mut d = document(1);
+    nested(&mut d).rows[0].cells[0].blocks = vec![framed("Name", 0.0), framed("Postal address", 0.0), framed("Town", 0.0), framed("Code", 180.0)];
+    let Block::Table(outer) = Arc::make_mut(&mut d.body[0]) else { panic!("outer table") };
+    outer.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let items = &l.pages[0].items;
+    let line = |i| {
+        items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { path, y, para, .. } if path.0 == [0, 0, 0, 0, 0, 0, i] => Some((*y, *y + para.height)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let cell = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { table, rect, .. } if table.0 == [0, 0, 0, 0] => Some(rect),
+            _ => None,
+        })
+        .unwrap();
+    assert!(line(1).0 >= line(0).1 - 0.01 && line(2).0 >= line(1).1 - 0.01, "the shared frame's paragraphs must not overlap");
+    assert!(cell.bottom() >= line(2).1 - 0.01, "the row must hold the whole frame");
+    assert!((line(3).0 - line(0).0).abs() < 0.01, "the other frame starts beside the first");
+}
+
 #[test]
 fn a_nested_table_keeps_its_edge_at_its_cells_text() {
     for levels in 1..=3 {
