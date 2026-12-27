@@ -11,6 +11,7 @@ use super::{
     Anchor, Arc, Block, Blocks, Border, Document, Float, FloatAlign, HashMap, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat, TextDirection,
     Wrap, WrapText, display, para, table,
 };
+use wordcraft_doc::props::Rgb;
 
 /// Cell identity is independent of optional table-style formatting.
 pub(crate) enum BoxContext<'a> {
@@ -310,6 +311,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let cell_frame = |fr: &wordcraft_doc::props::TextFrame| !in_cell || fr.v_anchor == "text";
     // The bottom of the last paragraph's lines.
     let mut prev_end = 0.0f32;
+    // And its shading, if it has no borders.
+    let mut prev_band: Option<Band> = None;
     // Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
     let mut joint: Option<Joint> = None;
     let outer_joined = ctx.joined;
@@ -432,11 +435,12 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 edges.joined = [above, below];
                 let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0)) + edges.top;
-                if above {
+                if above && Band::reaches_up(prev_band, &pl, 0.0, width) {
                     edges.up = (y + lead - prev_end).max(0.0);
                 }
                 let pushed = items.len();
                 prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                prev_band = Band::of(&pl, 0.0, width);
                 mark_top = mark_line_top(&pl, y + lead);
                 shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
                 joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom)
@@ -781,20 +785,20 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
     out
 }
 
-/// Word joins neighbouring paragraphs with the same borders and indents (or, with no borders,
-/// the same shading and indents) into one box: the top border goes above the first of them only,
-/// the bottom one below the last, and the shading and side borders run on through the space
-/// between them (`table`: the cell's paragraph properties).
+/// Word joins neighbouring paragraphs with the same borders and indents into one box: the top
+/// border goes above the first of them only, the bottom one below the last, and the shading and
+/// side borders run on through the space between them (`table`: the cell's paragraph properties).
+/// Paragraphs with no borders and the same shading are of one group too: their shading runs on
+/// when it is drawn with the same sides, which only their layouts tell ([`Band::reaches_up`]).
 fn border_group(doc: &Document, a: &Paragraph, b: &Paragraph, table: Option<&wordcraft_doc::props::ParaProps>) -> bool {
     // An empty paragraph that ends a section has no borders or shading (see `paragraph_props`), so it is no part of a group.
     if [a, b].iter().any(|p| p.section.is_some() && p.text.is_empty()) {
         return false;
     }
     let (a, b) = (doc.styles.resolve_para_in(&a.props, table), doc.styles.resolve_para_in(&b.props, table));
-    let same_box = a.indent_left == b.indent_left && a.indent_right == b.indent_right;
-    let same_borders = a.borders.is_some() && a.borders == b.borders;
+    let same_borders = a.borders.is_some() && a.borders == b.borders && a.indent_left == b.indent_left && a.indent_right == b.indent_right;
     let same_shading = a.borders.is_none() && b.borders.is_none() && a.shading.is_some() && a.shading == b.shading;
-    same_box && (same_borders || same_shading)
+    same_borders || same_shading
 }
 
 /// Whether paragraph `i` of `blocks` and the one at `j` are of one border group.
@@ -850,6 +854,42 @@ impl Edges {
             }
         }
         self
+    }
+}
+
+/// The left and right edges of paragraph `pl`'s text area, `width` wide at `x`: where its
+/// borders and shading go from.
+fn text_sides(pl: &ParaLayout, x: f32, width: f32) -> (f32, f32) {
+    // Indents are logical: a right-to-left paragraph's start indent (and hanging indent) is on the right.
+    let start = pl.rp.indent_left.min(pl.rp.indent_left + pl.rp.indent_first);
+    let (li, ri) = if pl.rp.bidi { (pl.rp.indent_right, start) } else { (start, pl.rp.indent_right) };
+    (x + li, x + width - ri)
+}
+
+/// The shading of a paragraph without borders: its colour and the sides it is drawn with.
+#[derive(Clone, Copy)]
+pub(crate) struct Band {
+    color: Rgb,
+    left: f32,
+    right: f32,
+}
+
+impl Band {
+    /// That of paragraph `pl`, `width` wide at `x`; `None` with borders or without shading.
+    pub(crate) fn of(pl: &ParaLayout, x: f32, width: f32) -> Option<Band> {
+        let color = pl.rp.shading.filter(|_| pl.rp.borders.is_none())?;
+        let (left, right) = text_sides(pl, x, width);
+        Some(Band { color, left, right })
+    }
+
+    /// Whether paragraph `pl`, `width` wide at `x` and of one group with the one above it
+    /// ([`joined`]), reaches up to that one, whose band is `above`: with borders it does;
+    /// without, only when both are shaded in the same colour between the same sides, as laid
+    /// out (indents in characters, a list level's, a hanging or mirrored one).
+    pub(crate) fn reaches_up(above: Option<Band>, pl: &ParaLayout, x: f32, width: f32) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        pl.rp.borders.is_some()
+            || matches!((above, Band::of(pl, x, width)), (Some(a), Some(b)) if a.color == b.color && near(a.left, b.left) && near(a.right, b.right))
     }
 }
 
@@ -1067,11 +1107,7 @@ pub(crate) fn push_para(
         return y + h;
     };
     let (y_own, e) = if shared { (y + own.top - first.top, Edges { top: 0.0, up: 0.0, ..e }) } else { (y, e) };
-    // Indents are logical: a right-to-left paragraph's start indent (and hanging indent) is on the right.
-    let start = pl.rp.indent_left.min(pl.rp.indent_left + pl.rp.indent_first);
-    let (li, ri) = if pl.rp.bidi { (pl.rp.indent_right, start) } else { (start, pl.rp.indent_right) };
-    let left = x + li;
-    let right = x + width - ri;
+    let (left, right) = text_sides(pl, x, width);
     let (top, bottom) = (y_own - e.top - e.up, y + h + e.bottom);
     // The outer edges of the side borders.
     let sides = pl.rp.borders.unwrap_or_default();

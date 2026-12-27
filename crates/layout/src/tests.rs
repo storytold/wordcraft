@@ -6395,6 +6395,58 @@ fn consecutive_unbordered_shaded_paragraphs_shade_the_space_between_them() {
 }
 
 #[test]
+fn unbordered_shading_joins_paragraphs_by_the_indents_they_are_laid_out_with() {
+    // #12243: the gap is shaded only between fills with the same sides, whatever the indents
+    // were given in.
+    let shade = wordcraft_doc::props::Rgb(0xED, 0xF1, 0xF4);
+    // The fills of two shaded paragraphs with space between them, `set` changing each.
+    let fills = |in_cell: bool, set: &dyn Fn(&mut Paragraph, usize)| {
+        let mut d = Document::from_text("first\nsecond");
+        for i in 0..2 {
+            let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+            p.props.shading = Some(shade);
+            (p.props.space_before, p.props.space_after) = (Some(0.0), Some(6.0));
+            set(p, i);
+        }
+        if in_cell {
+            let mut table = Table::new(1, 1, 300.0);
+            table.rows[0].cells[0].blocks = d.body.clone();
+            d.body = vec![Arc::new(Block::Table(table))];
+        }
+        let items = lay(&d).pages[0].items.clone();
+        items.iter().filter_map(|i| if let Placed::Fill { rect, color } = i { (*color == shade).then_some(*rect) } else { None }).collect::<Vec<_>>()
+    };
+    for in_cell in [false, true] {
+        // One character is the paragraph mark's size: different sizes, different indents.
+        let chars = |sizes: [f32; 2]| {
+            fills(in_cell, &|p, i| {
+                p.props.indent_left_chars = Some(1.0);
+                p.mark.size = Some(sizes[i]);
+            })
+        };
+        assert_eq!(chars([12.0, 12.0]).len(), 1, "cell {in_cell}");
+        let apart = chars([12.0, 24.0]);
+        assert!(apart.len() == 2 && apart[1].y - apart[0].bottom() > 5.9, "cell {in_cell}: {apart:?}");
+        // The same indent given in characters and in points.
+        let same = fills(in_cell, &|p, i| {
+            p.mark.size = Some(24.0);
+            if i == 0 {
+                p.props.indent_left_chars = Some(1.0);
+            } else {
+                p.props.indent_left = Some(24.0);
+            }
+        });
+        assert_eq!(same.len(), 1, "cell {in_cell}: {same:?}");
+        // A hanging indent moves the fill's side out.
+        let hanging = fills(in_cell, &|p, i| {
+            p.props.indent_left = Some(36.0);
+            p.props.indent_first = Some(if i == 0 { 0.0 } else { -18.0 });
+        });
+        assert!(hanging.len() == 2 && hanging[1].y - hanging[0].bottom() > 5.9, "cell {in_cell}: {hanging:?}");
+    }
+}
+
+#[test]
 fn a_long_shaded_run_on_one_web_page_keeps_its_reading_order() {
     // #10496 review: Web view's one page joins a long run of shaded paragraphs; a picture in front
     // of the text, anchored in the middle of the run, is still read just after its anchor.
