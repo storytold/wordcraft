@@ -6343,3 +6343,21 @@ fn undo_right_after_enter_undoes_only_the_autocorrect() {
     assert_eq!(exact(&s), ["hello", ""]);
     assert_eq!(s.sel.focus, Pos::body(1, 0));
 }
+
+#[test]
+fn arrows_between_adjacent_paragraphs_skip_unrelated_blocks() {
+    let measure = |extra| {
+        let doc = wordcraft_doc::Document::from_text(&format!("first\nsecond\n{}", "other\n".repeat(extra)));
+        let mut s = Session::new(doc);
+        let end = Pos::body(0, "first".len());
+        run(&mut s, "caret.set", json!({"pos": end}));
+        let _ = s.layout();
+        wordcraft_doc::work::count(|| {
+            run(&mut s, "caret.right", json!({}));
+            assert_eq!(s.sel.focus, Pos::body(1, 0));
+            run(&mut s, "caret.left", json!({}));
+            assert_eq!(s.sel.focus, end);
+        })
+    };
+    assert_eq!(measure(0), measure(1000), "crossing the same boundary should take the same traversal work");
+}
