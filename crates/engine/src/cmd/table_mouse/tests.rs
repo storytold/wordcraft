@@ -387,6 +387,63 @@ fn replacing_rows_that_begin_in_a_merge_keeps_a_locked_control() {
     }
 }
 
+/// Paste Special without a format only asks for one: the selected rows stay until it is picked.
+#[test]
+fn opening_paste_special_over_rows_that_begin_in_a_merge_changes_nothing() {
+    let mut s = table_session(3, 3);
+    let tp = table_path(&s);
+    fill(&mut s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().merge(0, 2, 0, 0);
+    crate::cmd::table::select_range(&mut s, StoryRef::Body, &tp, (1, 2), (0, usize::MAX)).unwrap();
+    let before = s.doc.clone();
+    s.run("edit.pasteSpecial", &json!({"text": "x"})).unwrap();
+    assert_eq!(s.doc, before);
+    s.run("edit.pasteSpecial", &json!({"text": "x", "as": "text"})).unwrap();
+    assert_eq!(para(&s, 1, 1).plain_text(), "x", "the rows were still selected");
+}
+
+/// A control locked against deletion that holds two paragraphs of a cell refuses the edit, though
+/// neither paragraph alone is all of it.
+#[test]
+fn replacing_rows_that_begin_in_a_merge_keeps_a_locked_control_of_two_paragraphs() {
+    let mut s = table_session(3, 3);
+    let tp = table_path(&s);
+    fill(&mut s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().merge(0, 2, 0, 0);
+    let start = cell_pos(&s, 1, 1);
+    s.run("caret.set", &json!({"pos": crate::cmd::pos_json(&start)})).unwrap();
+    s.run("text.insert", &json!({"text": "one"})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let end = Pos { off: s.doc.para(StoryRef::Body, &s.sel.focus.path).unwrap().len(), ..s.sel.focus.clone() };
+    assert_ne!(start.path, end.path);
+    s.sel = Selection { anchor: start, focus: end };
+    s.run("developer.richText", &json!({"tag": "keep"})).unwrap();
+    s.run("developer.properties", &json!({"control": "keep", "lockDelete": true})).unwrap();
+    for (id, params) in [("text.insert", json!({"text": "x"})), ("edit.pasteText", json!({"text": "x"}))] {
+        crate::cmd::table::select_range(&mut s, StoryRef::Body, &tp, (1, 2), (0, usize::MAX)).unwrap();
+        let before = s.doc.clone();
+        assert!(s.run(id, &params).is_err(), "{id}");
+        assert_eq!(s.doc, before, "{id}");
+    }
+}
+
+/// When the merges cover every selected cell and the merge's first cell begins with a nested table,
+/// the text goes into that cell's own paragraph.
+#[test]
+fn typing_over_covered_rows_stays_in_a_merge_that_begins_with_a_table() {
+    let mut s = table_session(3, 2);
+    let tp = table_path(&s);
+    let t = s.doc.table_mut(StoryRef::Body, &tp).unwrap();
+    t.rows[0].cells[0].blocks.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::Table::new(1, 1, 50.0))));
+    t.merge(0, 2, 0, 0);
+    t.merge(0, 2, 1, 1);
+    crate::cmd::table::select_range(&mut s, StoryRef::Body, &tp, (1, 2), (0, usize::MAX)).unwrap();
+    s.run("text.insert", &json!({"text": "x"})).unwrap();
+    let blocks = &first_table(&s).rows[0].cells[0].blocks;
+    assert!(blocks[0].as_table().is_some());
+    assert_eq!(blocks[1].as_para().unwrap().plain_text(), "x");
+}
+
 /// The insert buttons add a row or column at their border, one undo step, and select it (as
 /// Word does); typing then goes into its first cell.
 #[test]

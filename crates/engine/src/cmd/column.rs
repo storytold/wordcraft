@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::props::CharProps;
-use wordcraft_doc::{Block, Paragraph, Path, Pos};
+use wordcraft_doc::{Block, Paragraph, Pos};
 use wordcraft_layout::hit::ColumnSelection;
 
 use super::{parse_pos, pos_json};
@@ -178,6 +178,10 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     {
         return r;
     }
+    // Without a format Paste Special only opens its dialog: what is selected stays until one is picked.
+    if id == "edit.pasteSpecial" && p::str(v, "as").is_none() {
+        return run(s, v);
+    }
     // Text put in the place of whole rows goes into their first cell that shows. (Paste looks at
     // the selected cells first: a copied table goes over them.)
     if mutates && (id == "text.insert" || (id.starts_with("edit.paste") && !matches!(id, "edit.paste" | "edit.pasteFormat"))) {
@@ -254,8 +258,11 @@ pub(super) fn delete_cell_segments(s: &mut Session) -> Result<(), CmdError> {
 fn clear_rows_from_covered_cell(s: &mut Session) -> Result<(), CmdError> {
     if s.cell_range().is_some_and(|c| c.stream)
         && let Some(segs) = s.column.as_ref().map(|c| c.segments.clone())
-        && segs.first().is_some_and(|(first, _)| first.path != block_start(s, &segs).path)
+        && let (Some((first, _)), Some((_, last))) = (segs.first(), segs.last())
+        && first.path != block_start(s, &segs).path
     {
+        // Paragraph by paragraph no piece would hold all of a control that runs over several.
+        super::controls::check_delete(s, first, last)?;
         delete(s, &segs)?;
     }
     Ok(())
@@ -305,9 +312,11 @@ fn block_start(s: &Session, segs: &[(Pos, Pos)]) -> Pos {
         }
         let (r, c) = cell(first)?;
         let (r, c) = t.uncovered_cell(r, c);
-        let mut path = range.table.0.clone();
-        path.extend([r as u32, c as u32, 0]);
-        Some(Pos { story: range.story, path: Path(path), off: 0 })
+        let mut cell = range.table.0.clone();
+        cell.extend([r as u32, c as u32]);
+        // The cell can begin with a nested table: a paragraph of its own comes before one in there.
+        let path = s.doc.para_paths(range.story).into_iter().filter(|p| p.0.starts_with(&cell)).min_by_key(|p| p.0.len())?;
+        Some(Pos { story: range.story, path, off: 0 })
     });
     s.doc.clamp(at.as_ref().unwrap_or(first))
 }
