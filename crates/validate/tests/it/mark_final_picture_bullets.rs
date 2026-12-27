@@ -921,21 +921,23 @@ fn n1_complementary_sibling_and_nested_alternate_blocks_withhold_pair() {
     }
 }
 
-/// Reporting-scope regression for N2 (`docProps/custom.xml` Markup Compatibility beside a direct
-/// `_MarkAsFinal` property).
+/// Reporting-scope regression for N2 (`docProps/custom.xml` Markup Compatibility in an unrelated
+/// custom property).
 ///
-/// Production's establishment policy for a direct `_MarkAsFinal` property treats any
-/// `mc:AlternateContent` elsewhere in `docProps/custom.xml` — inside an unrelated `Other`
-/// property or wrapping `Other` — as unsupported Markup Compatibility context that demotes the
-/// direct flag to undecided and withholds `NUM-MARK-FINAL-PICTURE-BULLETS` cleanly
-/// (`Verdict::Incomplete`, no findings, no credit, exact skip note) for both `true` and `false`
-/// flag values, until measurement item MF-5 measures these N2 placements and a later reviewed
-/// change narrows the scope.
+/// Both halves of production's current reporting-scope decision for `docProps/custom.xml` are
+/// pinned here:
 ///
-/// The two no-`_MarkAsFinal` N2 variants (`Other` with inner or wrapping `mc:AlternateContent`
-/// and no `_MarkAsFinal` property in `docProps/custom.xml`) are intentionally left unwritten
-/// here because production currently records a credited negative (`Verdict::Pass`, rule credited,
-/// zero rule skip notes) when zero `_MarkAsFinal` candidates appear in the part.
+/// 1. Establishment of a present `_MarkAsFinal` flag (`true` or `false`) is scoped to the whole
+///    `docProps/custom.xml` part: any `mc:AlternateContent` anywhere in the part — inside an
+///    unrelated `Other` property or wrapping `Other` — demotes the direct flag to undecided and
+///    withholds `NUM-MARK-FINAL-PICTURE-BULLETS` cleanly (`Verdict::Incomplete`, no findings, no
+///    credit, exact skip note).
+/// 2. Where no `_MarkAsFinal` candidate exists anywhere in `docProps/custom.xml`, the negative is
+///    credited (`Verdict::Pass`, rule in `checks_run`, zero rule skip notes): Markup Compatibility
+///    content elsewhere in the part does not manufacture doubt about an absent flag.
+///
+/// Measurement item MF-5 stays queued as the item that can reopen this scope once these N2
+/// placements are measured.
 #[test]
 fn n2_alternate_markup_in_unrelated_custom_property_withholds_direct_flag() {
     let bind_mc_w14 = |doc: &mut Doc| {
@@ -984,7 +986,18 @@ fn n2_alternate_markup_in_unrelated_custom_property_withholds_direct_flag() {
         }
     }
 
-    // 2. Control: one arm genuinely introduces a second _MarkAsFinal property -> withholds cleanly.
+    // 2. Neither property named _MarkAsFinal (no _MarkAsFinal candidate anywhere in the part) ->
+    // credited negative in both shapes (Other with inner AlternateContent; whole Other wrapped in
+    // AlternateContent).
+    let direct_mark = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#;
+    for extra in [other_with_inner_alt, whole_other_in_alt] {
+        let mut doc = s1_fixture();
+        bind_mc_w14(&mut doc);
+        replace_part_text(&mut doc, "docProps/custom.xml", direct_mark, extra);
+        assert_s1_credited_negative_without_rule_skip(&validate_bytes(&doc.build()));
+    }
+
+    // 3. Control: one arm genuinely introduces a second _MarkAsFinal property -> withholds cleanly.
     const COMPETING_FLAG_NOTE: &str = concat!(
         "NUM-MARK-FINAL-PICTURE-BULLETS was skipped because the _MarkAsFinal property ",
         "could not be established (a possible <property> under <mc:Choice> was not decided)",
@@ -1003,7 +1016,7 @@ fn n2_alternate_markup_in_unrelated_custom_property_withholds_direct_flag() {
         assert_exact_withheld(&validate_bytes(&doc.build()), COMPETING_FLAG_NOTE);
     }
 
-    // 3. Control: AlternateContent directly inside _MarkAsFinal alters the selected property -> withholds cleanly.
+    // 4. Control: AlternateContent directly inside _MarkAsFinal alters the selected property -> withholds cleanly.
     const INNER_MCE_NOTE: &str = concat!(
         "NUM-MARK-FINAL-PICTURE-BULLETS was skipped because the _MarkAsFinal property ",
         "could not be established (unsupported Markup Compatibility context on or inside <mc:AlternateContent>)",
