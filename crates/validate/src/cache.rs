@@ -157,7 +157,7 @@ impl Fragment {
     /// Heap weight for the cache budget, charged by retained capacity (every vector's and string's
     /// allocation, at its element size). [`Fragment::compact`] runs first, so this is close to the
     /// fragment's live bytes.
-    fn weight(&self) -> usize {
+    pub(crate) fn weight(&self) -> usize {
         observation_contract! {
             rules: "-";
             collections: "field.journal*1,field.scan*1";
@@ -968,7 +968,7 @@ impl PartCache {
     /// claim was released without one (the caller then scans the part itself).
     ///
     /// Deadlock freedom: a validation waits only after it has fulfilled or dropped every claim
-    /// it holds (see `prepare_scans`), so no waiter is ever waited on.
+    /// it holds (see `ScanGroupPrep::prepare_group`), so no waiter is ever waited on.
     pub(crate) fn wait_for(&self, blob: &BlobId, name: &str, part_bytes: u64, key: &FragKey) -> Option<Arc<Fragment>> {
         let id = Identity { blob: blob.clone(), name: name.to_string(), part_bytes, key: *key };
         let mut state = self.state.lock().ok()?;

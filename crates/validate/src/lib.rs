@@ -1407,6 +1407,112 @@ pub(crate) fn scan_only_part(pkg: &Package, name: &str) -> bool {
     is_scan_only_part_indexed(pkg, name, &non_scan_only_targets)
 }
 
+/// Maximum number of package entries prepared together in one single-flight cache batch.
+const PREPARE_GROUP_PARTS: usize = 16;
+
+/// Maximum number of completed-but-unconsumed cache-rejected local fragments retained at once per
+/// validation. Paired with [`MAX_PENDING_LOCAL_WEIGHT`], this bounds simultaneous rejected-fragment
+/// retention by a small constant independent of how many parts a package contains or how many the
+/// shared cache rejects.
+const MAX_PENDING_LOCAL_FRAGMENTS: usize = 2;
+
+/// Soft byte ceiling on simultaneous live weight (sum of [`Fragment::weight`]) of pending
+/// cache-rejected local fragments in one prepared group. Once a group reaches either
+/// [`MAX_PENDING_LOCAL_FRAGMENTS`] or [`MAX_PENDING_LOCAL_WEIGHT`], the group stops immediately,
+/// drops all remaining unfulfilled claims before waiting, and merges its entries — so live local
+/// weight is always strictly `< MAX_PENDING_LOCAL_WEIGHT + max_single_fragment_weight` (and at most
+/// one single fragment whenever a single rejected fragment is already `>= MAX_PENDING_LOCAL_WEIGHT`).
+const MAX_PENDING_LOCAL_WEIGHT: usize = 256 << 10;
+
+#[cfg(test)]
+mod test_local_retention {
+    use std::cell::RefCell;
+
+    /// Thread-local live and peak retention counters for pending cache-rejected local fragments.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct LocalRetentionStats {
+        pub live_count: usize,
+        pub peak_count: usize,
+        pub live_weight: usize,
+        pub peak_weight: usize,
+        pub max_single_weight: usize,
+        pub total_local: usize,
+    }
+
+    thread_local! {
+        static STATS: RefCell<Option<LocalRetentionStats>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct LocalGuard {
+        weight: usize,
+    }
+
+    impl LocalGuard {
+        pub(crate) fn new(weight: usize) -> Self {
+            STATS.with(|cell| {
+                if let Some(stats) = cell.borrow_mut().as_mut() {
+                    stats.total_local += 1;
+                    stats.live_count += 1;
+                    stats.live_weight = stats.live_weight.saturating_add(weight);
+                    stats.peak_count = stats.peak_count.max(stats.live_count);
+                    stats.peak_weight = stats.peak_weight.max(stats.live_weight);
+                    stats.max_single_weight = stats.max_single_weight.max(weight);
+                }
+            });
+            Self { weight }
+        }
+    }
+
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            STATS.with(|cell| {
+                if let Some(stats) = cell.borrow_mut().as_mut() {
+                    stats.live_count = stats.live_count.saturating_sub(1);
+                    stats.live_weight = stats.live_weight.saturating_sub(self.weight);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn measure_during<R>(f: impl FnOnce() -> R) -> (R, LocalRetentionStats) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                STATS.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        STATS.with(|cell| *cell.borrow_mut() = Some(LocalRetentionStats::default()));
+        let _reset = Reset;
+        let out = f();
+        let stats = STATS.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
+        (out, stats)
+    }
+}
+
+/// Owned fragment produced when [`PartCache`] rejects admission of a claimed scan; held only until
+/// `check_xml` merges its entry within the current bounded group.
+struct LocalFragment {
+    fragment: Box<Fragment>,
+    #[cfg(test)]
+    _guard: test_local_retention::LocalGuard,
+}
+
+impl LocalFragment {
+    fn new(fragment: Fragment) -> Self {
+        #[cfg(test)]
+        let guard = test_local_retention::LocalGuard::new(fragment.weight());
+        Self {
+            fragment: Box::new(fragment),
+            #[cfg(test)]
+            _guard: guard,
+        }
+    }
+
+    fn into_fragment(self) -> Fragment {
+        *self.fragment
+    }
+}
+
 /// One prepared per-part scan ready for `check_xml`'s in-order merge.
 enum PreparedScan {
     /// Retained in and charged against [`PartCache`].
@@ -1414,89 +1520,185 @@ enum PreparedScan {
     /// Scanned locally while holding a claim whose admission [`PartCache`] rejected; owned
     /// exclusively by this validation so `take_scan` consumes it once without re-scanning and
     /// without retaining it in the cache.
-    Local(Box<Fragment>),
+    Local(LocalFragment),
 }
 
-/// Prepare cached/claimed fragments for `check_xml` before the in-order merge.
+/// Bounded-group single-flight scan preparer for `check_xml`.
 ///
-/// Every claim this validation takes is scanned and fulfilled before it waits on any in-flight
-/// claim held by another worker, so no wait cycle can form between batch workers.
-fn prepare_scans<'c>(
-    pkg: &Package,
-    roles: &HashMap<String, scan::PartRole>,
-    limits: Limits,
-    seed: bool,
-    cache: Option<&'c PartCache>,
-) -> Vec<Option<PreparedScan>> {
-    observation_contract! {
-        rules: "-";
-        collections: "field.bytes*1,field.entries*4,field.rels*1,type.HashMap*1,type.HashSet*1,type.Vec*5";
-        scope: "deadlock-free single-flight fragment preparation for PartCache";
-        loss: "cache budget rejection or abandoned peer claim";
-        fallback: "retains locally scanned fragment when cache rejects admission; leaves slot None only when bypassed or peer claim abandoned so check_xml scans uncached once";
-        package_loss: "independent";
+/// Claims and scans at most [`PREPARE_GROUP_PARTS`] entries per group, truncating the group once
+/// [`MAX_PENDING_LOCAL_FRAGMENTS`] cache-rejected fragment is pending and dropping all remaining
+/// unfulfilled claims before waiting on any peer's in-flight claim.
+struct ScanGroupPrep<'c> {
+    media_targets: Option<HashSet<String>>,
+    plans: Vec<Option<Lookup<'c>>>,
+    ready: Vec<Option<PreparedScan>>,
+    group_start: usize,
+    group_end: usize,
+    group_cap: usize,
+}
+
+impl<'c> ScanGroupPrep<'c> {
+    fn new() -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*2";
+            scope: "initializes reusable bounded-group scratch buffers for PartCache scan preparation";
+            loss: "none";
+            fallback: "empty scratch vectors reused across groups";
+            package_loss: "independent";
+        }
+
+        Self { media_targets: None, plans: Vec::new(), ready: Vec::new(), group_start: 0, group_end: 0, group_cap: PREPARE_GROUP_PARTS }
     }
 
-    let Some(cache) = cache else {
-        return Vec::new();
-    };
-    let mut media_targets: Option<HashSet<String>> = None;
-    let mut plans: Vec<Option<Lookup<'c>>> = pkg
-        .entries
-        .iter()
-        .map(|e| {
-            if e.is_dir || e.decode_error.is_some() || !package::is_xml_part(pkg, &e.name) {
-                return None;
-            }
-            if let Some(fragment) = &e.cached {
-                return Some(Lookup::Hit(std::sync::Arc::clone(fragment)));
-            }
-            let (blob, _) = e.blob.as_ref()?;
-            let _ = e.bytes.as_ref()?;
-            let text = e.decoded.as_ref()?;
-            let targets = media_targets.get_or_insert_with(|| package::media_rel_targets(&pkg.rels));
-            if package::is_media_part_indexed(pkg, &e.name, targets) {
-                return None;
-            }
-            let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
-            cache.lookup_or_claim(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed), text.len())
-        })
-        .collect();
-    let mut ready: Vec<Option<PreparedScan>> = Vec::new();
-    ready.resize_with(pkg.entries.len(), || None);
-    for (idx, plan) in plans.iter_mut().enumerate() {
-        let (Some(e), Some(slot)) = (pkg.entries.get(idx), ready.get_mut(idx)) else { continue };
-        match plan.take() {
-            Some(Lookup::Hit(fragment)) => *slot = Some(PreparedScan::Cached(fragment)),
-            Some(Lookup::Claimed(claim)) => {
-                let (Some(text), Some((_, len))) = (&e.decoded, &e.blob) else { continue };
-                let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
-                let (scanned, frag) = scan_fragment(e, text, role, limits, seed);
-                if let Some(fragment) = fragment_of(scanned, frag, text, limits.events) {
+    /// Return the prepared scan for `entry_idx`, preparing the next bounded group whenever
+    /// `entry_idx` reaches the end of the currently prepared window.
+    fn next_scan(
+        &mut self,
+        pkg: &Package,
+        entry_idx: usize,
+        roles: &HashMap<String, scan::PartRole>,
+        limits: Limits,
+        seed: bool,
+        cache: Option<&'c PartCache>,
+    ) -> Option<PreparedScan> {
+        observation_contract! {
+            rules: "-";
+            collections: "type.HashMap*1";
+            scope: "advances bounded-group scan preparation lazily as check_xml walks pkg.entries";
+            loss: "none";
+            fallback: "returns None when cache is disabled or entry was bypassed";
+            package_loss: "independent";
+        }
+
+        let cache = cache?;
+        if entry_idx >= self.group_end {
+            self.group_start = entry_idx;
+            self.group_end = self.prepare_group(pkg, entry_idx, roles, limits, seed, cache);
+        }
+        self.take_ready(entry_idx - self.group_start)
+    }
+
+    /// Prepare the next bounded group of entries starting at `start`, returning the exclusive end
+    /// index (`start < end <= pkg.entries.len()` when `start < pkg.entries.len()`).
+    ///
+    /// Every claim this validation takes in the group is either fulfilled or dropped before it
+    /// waits on any peer's in-flight claim, so no wait cycle can form between batch workers.
+    fn prepare_group(
+        &mut self,
+        pkg: &Package,
+        start: usize,
+        roles: &HashMap<String, scan::PartRole>,
+        limits: Limits,
+        seed: bool,
+        cache: &'c PartCache,
+    ) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.bytes*1,field.entries*4,field.media_targets*1,field.plans*9,field.ready*5,field.rels*1,type.HashMap*1";
+            scope: "deadlock-free bounded-group single-flight fragment preparation for PartCache";
+            loss: "cache budget rejection or abandoned peer claim";
+            fallback: "bounds pending locally scanned fragments by MAX_PENDING_LOCAL_FRAGMENTS and MAX_PENDING_LOCAL_WEIGHT, releases all remaining claims before waiting, and leaves bypassed or abandoned slots None so check_xml scans uncached once";
+            package_loss: "independent";
+        }
+
+        self.plans.clear();
+        self.ready.clear();
+        let end = start.saturating_add(self.group_cap).min(pkg.entries.len());
+        for e in &pkg.entries[start..end] {
+            let plan = if e.is_dir || e.decode_error.is_some() || !package::is_xml_part(pkg, &e.name) {
+                None
+            } else if let Some(fragment) = &e.cached {
+                Some(Lookup::Hit(std::sync::Arc::clone(fragment)))
+            } else if let (Some((blob, _)), Some(text)) = (&e.blob, &e.decoded)
+                && e.bytes.is_some()
+            {
+                let targets = self.media_targets.get_or_insert_with(|| package::media_rel_targets(&pkg.rels));
+                if package::is_media_part_indexed(pkg, &e.name, targets) {
+                    None
+                } else {
+                    let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
+                    cache.lookup_or_claim(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed), text.len())
+                }
+            } else {
+                None
+            };
+            self.plans.push(plan);
+        }
+        self.ready.resize_with(self.plans.len(), || None);
+
+        let mut group_len = self.plans.len();
+        let mut pending_local = 0usize;
+        let mut pending_local_weight = 0usize;
+        let mut saw_admit = false;
+        let mut saw_rejection = false;
+        for rel in 0..self.plans.len() {
+            let Some(plan) = self.plans.get_mut(rel) else { break };
+            let (Some(e), Some(slot)) = (pkg.entries.get(start + rel), self.ready.get_mut(rel)) else { continue };
+            match plan.take() {
+                Some(Lookup::Hit(fragment)) => *slot = Some(PreparedScan::Cached(fragment)),
+                Some(Lookup::Claimed(claim)) => {
+                    let (Some(text), Some((_, len))) = (&e.decoded, &e.blob) else { continue };
+                    let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
+                    let (scanned, frag) = scan_fragment(e, text, role, limits, seed);
+                    let Some(fragment) = fragment_of(scanned, frag, text, limits.events) else { continue };
                     let fragment = std::sync::Arc::new(fragment);
                     if claim.fulfil(*len, &fragment) {
+                        saw_admit = true;
                         *slot = Some(PreparedScan::Cached(fragment));
                     } else {
-                        *slot = Some(match std::sync::Arc::try_unwrap(fragment) {
-                            Ok(owned) => PreparedScan::Local(Box::new(owned)),
-                            Err(shared) => PreparedScan::Cached(shared),
-                        });
+                        saw_rejection = true;
+                        match std::sync::Arc::try_unwrap(fragment) {
+                            Ok(owned) => {
+                                pending_local += 1;
+                                pending_local_weight = pending_local_weight.saturating_add(owned.weight());
+                                *slot = Some(PreparedScan::Local(LocalFragment::new(owned)));
+                                if pending_local >= MAX_PENDING_LOCAL_FRAGMENTS || pending_local_weight >= MAX_PENDING_LOCAL_WEIGHT {
+                                    group_len = rel + 1;
+                                    break;
+                                }
+                            }
+                            Err(shared) => *slot = Some(PreparedScan::Cached(shared)),
+                        }
                     }
                 }
+                Some(Lookup::InFlight) => *plan = Some(Lookup::InFlight),
+                None => {}
             }
-            Some(Lookup::InFlight) => *plan = Some(Lookup::InFlight),
-            None => {}
         }
-    }
-    for (idx, plan) in plans.iter().enumerate() {
-        if let (Some(Lookup::InFlight), Some(e), Some(slot)) = (plan, pkg.entries.get(idx), ready.get_mut(idx))
-            && let Some((blob, _)) = &e.blob
-        {
-            let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
-            *slot = cache.wait_for(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed)).map(PreparedScan::Cached);
+        // Release every remaining unfulfilled claim before waiting on any peer's in-flight claim.
+        self.plans.truncate(group_len);
+        self.ready.truncate(group_len);
+
+        for (rel, plan) in self.plans.iter().enumerate() {
+            if let (Some(Lookup::InFlight), Some(e), Some(slot)) = (plan, pkg.entries.get(start + rel), self.ready.get_mut(rel))
+                && let Some((blob, _)) = &e.blob
+            {
+                let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
+                *slot = cache.wait_for(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed)).map(PreparedScan::Cached);
+            }
         }
+        self.plans.clear();
+        if saw_rejection {
+            self.group_cap = 1;
+        } else if saw_admit {
+            self.group_cap = PREPARE_GROUP_PARTS;
+        }
+        start + group_len
     }
-    ready
+
+    fn take_ready(&mut self, rel: usize) -> Option<PreparedScan> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.ready*1";
+            scope: "takes one prepared per-part scan out of the current bounded group slot";
+            loss: "none";
+            fallback: "returns None when slot is uncached/bypassed";
+            package_loss: "independent";
+        }
+
+        self.ready.get_mut(rel).and_then(Option::take)
+    }
 }
 
 /// Obtain one part's scan and literal-character finding for `check_xml`, replaying a cached or
@@ -1512,7 +1714,7 @@ fn take_scan(e: &package::Entry, role: scan::PartRole, prepared: Option<Prepared
     }
 
     let owned = match prepared {
-        Some(PreparedScan::Local(owned)) => *owned,
+        Some(PreparedScan::Local(local)) => local.into_fragment(),
         Some(PreparedScan::Cached(fragment)) => match std::sync::Arc::try_unwrap(fragment) {
             Ok(owned) => owned,
             Err(shared) => {
@@ -1548,7 +1750,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc, cache: Option<&PartCache>) -> XmlScan
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
     let roles = story_roles(pkg);
-    let mut ready = prepare_scans(pkg, &roles, acc.limits, acc.unknown_unreadable_seed(), cache);
+    let seed = acc.unknown_unreadable_seed();
     report_unknown_story_reachability(pkg, acc);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {
@@ -1579,7 +1781,9 @@ fn check_xml(pkg: &Package, acc: &mut Acc, cache: Option<&PartCache>) -> XmlScan
     let mut refs_pooled_part: Option<String> = None;
     let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
     let mut malformed: Vec<PendingMalformed> = Vec::new();
+    let mut prep = ScanGroupPrep::new();
     for (entry_idx, e) in pkg.entries.iter().enumerate() {
+        let prepared = prep.next_scan(pkg, entry_idx, &roles, acc.limits, seed, cache);
         if e.is_dir || !package::is_xml_part(pkg, &e.name) {
             continue;
         }
@@ -1608,7 +1812,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc, cache: Option<&PartCache>) -> XmlScan
             }
             continue;
         }
-        let Some((mut scanned, invalid_char)) = take_scan(e, role, ready.get_mut(entry_idx).and_then(Option::take), acc) else {
+        let Some((mut scanned, invalid_char)) = take_scan(e, role, prepared, acc) else {
             continue;
         };
 
@@ -15174,24 +15378,162 @@ mod cache_tests {
             let mut acc = Acc::with_limits(Limits::default());
             let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
             let roles = story_roles(&pkg);
-            let ready = prepare_scans(&pkg, &roles, acc.limits, acc.unknown_unreadable_seed(), Some(&cache));
+            let seed = acc.unknown_unreadable_seed();
+            let mut saw_cached = false;
+            let mut unaccounted = 0usize;
+            let ((), retention) = test_local_retention::measure_during(|| {
+                let mut prep = ScanGroupPrep::new();
+                let mut start = 0usize;
+                while start < pkg.entries.len() {
+                    let end = prep.prepare_group(&pkg, start, &roles, acc.limits, seed, &cache);
+                    for rel in 0..(end - start) {
+                        match prep.take_ready(rel) {
+                            Some(PreparedScan::Cached(f)) => {
+                                saw_cached = true;
+                                if !cache.retains_charged(&f) {
+                                    unaccounted += 1;
+                                }
+                            }
+                            Some(PreparedScan::Local(_)) => {
+                                assert!(budget > 0, "budget 0 must never produce local rejected fragments");
+                            }
+                            None => {}
+                        }
+                    }
+                    start = end;
+                }
+            });
             if warm {
-                assert!(ready.iter().any(|p| matches!(p, Some(PreparedScan::Cached(_)))));
+                assert!(saw_cached, "warm cache must serve cached fragments");
             } else {
-                assert!(ready.iter().all(Option::is_none));
+                assert!(!saw_cached, "budget 0 must serve no cached fragments");
+                assert_eq!(retention.total_local, 0, "budget 0 must produce no local fragments");
             }
-            let unaccounted = ready
-                .iter()
-                .filter_map(|p| match p {
-                    Some(PreparedScan::Cached(f)) => Some(f),
-                    _ => None,
-                })
-                .filter(|f| !cache.retains_charged(f))
-                .count();
             assert_eq!(unaccounted, 0, "budget {budget}: {unaccounted} unaccounted fragments");
-            drop(ready);
+            assert!(
+                retention.peak_count <= MAX_PENDING_LOCAL_FRAGMENTS,
+                "budget {budget}: peak pending local count {} exceeded bound {}",
+                retention.peak_count,
+                MAX_PENDING_LOCAL_FRAGMENTS
+            );
+            assert_eq!(retention.live_count, 0, "budget {budget}: leaked live local fragments");
             assert_eq!(json(&validate_bytes_cached(&zip, Limits::default(), Some(&cache))), plain);
         }
+    }
+
+    /// Bounded retention of cache-rejected fragments (review §3): across the reviewer's exact
+    /// construction (base cache test package plus numbered XML parts each carrying 400 repetitions
+    /// of `<x>&#x0;</x>` inside a root) at both 200-part / 1 MiB and 800-part / 4 MiB scales,
+    /// every cache-rejected part is scanned exactly once, reports stay byte-identical to uncached
+    /// validation, and simultaneous live pending local fragments stay strictly bounded at
+    /// `MAX_PENDING_LOCAL_FRAGMENTS` (1 fragment) rather than accumulating across rejections.
+    #[test]
+    fn cache_rejected_fragment_retention_stays_bounded_at_200_and_800_part_scales() {
+        let repeated_invalid = "<x>&#x0;</x>".repeat(400);
+        let build_zip = |extra_parts: usize| {
+            let mut entries = package("<w:p/>", &header("x"), package::HEADER_CONTENT_TYPE, DUP_STYLES);
+            for k in 0..extra_parts {
+                entries.push((format!("word/extra{k}.xml"), format!(r#"<?xml version="1.0"?><r n="{k}">{repeated_invalid}</r>"#).into_bytes()));
+            }
+            zip_of(&entries, false)
+        };
+
+        let mut single_weights = Vec::new();
+        for (extra_parts, budget, min_rejections) in [(200usize, 1usize << 20, 100u64), (800usize, 4usize << 20, 500u64)] {
+            let zip = build_zip(extra_parts);
+            let (plain, plain_counts) = scan::test_scan_counter::count_during(|| validate_bytes_cached(&zip, Limits::default(), None));
+            let plain_json = json(&plain);
+
+            // Cold pass: forces many cache rejections as the cache fills; each part scans once,
+            // reports match byte-for-byte, and simultaneous live local retention never exceeds
+            // `MAX_PENDING_LOCAL_FRAGMENTS` (1 fragment).
+            let cache = PartCache::with_budget(budget);
+            let ((cold, cold_counts), cold_ret) = test_local_retention::measure_during(|| {
+                scan::test_scan_counter::count_during(|| validate_bytes_cached(&zip, Limits::default(), Some(&cache)))
+            });
+            assert_eq!(json(&cold), plain_json, "{extra_parts} parts cold report must match uncached byte-for-byte");
+            assert_eq!(cold_counts, plain_counts, "{extra_parts} parts cold must scan every XML part exactly once");
+            assert!(
+                cache.stats().rejected >= min_rejections,
+                "{extra_parts} parts / {budget} B expected >= {min_rejections} rejections, got {:?}",
+                cache.stats()
+            );
+            assert!(cold_ret.total_local >= min_rejections as usize, "expected rejected local fragments: {cold_ret:?}");
+            assert_eq!(cold_ret.live_count, 0, "all local fragments must be dropped before return: {cold_ret:?}");
+            assert_eq!(cold_ret.live_weight, 0, "all local fragment weight must be released before return: {cold_ret:?}");
+            assert!(
+                cold_ret.peak_count <= MAX_PENDING_LOCAL_FRAGMENTS,
+                "{extra_parts} parts cold peak pending local count {} exceeded bound {}: {cold_ret:?}",
+                cold_ret.peak_count,
+                MAX_PENDING_LOCAL_FRAGMENTS
+            );
+            let weight_bound = MAX_PENDING_LOCAL_WEIGHT.saturating_add(cold_ret.max_single_weight);
+            assert!(
+                cold_ret.peak_weight <= weight_bound
+                    && cold_ret.peak_weight <= MAX_PENDING_LOCAL_FRAGMENTS.saturating_mul(cold_ret.max_single_weight),
+                "{extra_parts} parts cold peak pending local weight {} exceeded bound (min({weight_bound}, {})): {cold_ret:?}",
+                cold_ret.peak_weight,
+                MAX_PENDING_LOCAL_FRAGMENTS.saturating_mul(cold_ret.max_single_weight)
+            );
+            single_weights.push((extra_parts, cold_ret.peak_count, cold_ret.peak_weight, cold_ret.max_single_weight, cache.stats().rejected));
+
+            // Warm pass: cached prefix hits without rescanning while rejected tail still scans
+            // once per part with the exact same bounded retention ceiling.
+            let rejected_before = cache.stats().rejected;
+            let ((warm, warm_counts), warm_ret) = test_local_retention::measure_during(|| {
+                scan::test_scan_counter::count_during(|| validate_bytes_cached(&zip, Limits::default(), Some(&cache)))
+            });
+            assert_eq!(json(&warm), plain_json, "{extra_parts} parts warm report must match uncached byte-for-byte");
+            assert!(cache.stats().hits > 0, "{extra_parts} parts warm expected hits: {:?}", cache.stats());
+            assert!(cache.stats().rejected > rejected_before, "{extra_parts} parts warm expected rejections: {:?}", cache.stats());
+            for (part, &count) in &warm_counts {
+                assert_eq!(count, 1, "{extra_parts} parts warm scanned `{part}` {count} times");
+            }
+            assert_eq!((warm_ret.live_count, warm_ret.live_weight), (0, 0), "{warm_ret:?}");
+            assert!(warm_ret.peak_count <= MAX_PENDING_LOCAL_FRAGMENTS, "{extra_parts} parts warm: {warm_ret:?}");
+            assert!(
+                warm_ret.peak_weight <= MAX_PENDING_LOCAL_WEIGHT.saturating_add(warm_ret.max_single_weight)
+                    && warm_ret.peak_weight <= MAX_PENDING_LOCAL_FRAGMENTS.saturating_mul(warm_ret.max_single_weight),
+                "{extra_parts} parts warm: {warm_ret:?}"
+            );
+        }
+
+        // Peak live local weight stays constant across the 4x package scale-up (200 -> 800 parts),
+        // independent of how many parts the cache rejected.
+        assert_eq!(single_weights.len(), 2);
+        assert!(
+            single_weights[1].2 <= single_weights[0].2.saturating_add(4096),
+            "peak local weight must stay independent of package/rejection count: 200-part={:?}, 800-part={:?}",
+            single_weights[0],
+            single_weights[1]
+        );
+
+        // Concurrent multi-worker validation over the 200-part / 1 MiB package verifies deadlock
+        // freedom when unfulfilled group claims are released before peer waits.
+        let zip200 = build_zip(200);
+        let want200 = json(&validate_bytes_cached(&zip200, Limits::default(), None));
+        let shared_cache = PartCache::with_budget(1usize << 20);
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (zip200, want200, shared_cache) = (&zip200, &want200, &shared_cache);
+                s.spawn(move || {
+                    let ((report, counts), ret) = test_local_retention::measure_during(|| {
+                        scan::test_scan_counter::count_during(|| validate_bytes_cached(zip200, Limits::default(), Some(shared_cache)))
+                    });
+                    assert_eq!(json(&report), *want200, "thread {t} report mismatch");
+                    for (part, &count) in &counts {
+                        assert_eq!(count, 1, "thread {t} scanned `{part}` {count} times");
+                    }
+                    assert_eq!((ret.live_count, ret.live_weight), (0, 0), "thread {t}: {ret:?}");
+                    assert!(ret.peak_count <= MAX_PENDING_LOCAL_FRAGMENTS, "thread {t}: {ret:?}");
+                    assert!(
+                        ret.peak_weight <= MAX_PENDING_LOCAL_WEIGHT.saturating_add(ret.max_single_weight)
+                            && ret.peak_weight <= MAX_PENDING_LOCAL_FRAGMENTS.saturating_mul(ret.max_single_weight),
+                        "thread {t}: {ret:?}"
+                    );
+                });
+            }
+        });
     }
 
     /// A part whose fragment the shared cache rejects on admission (`claim.fulfil == false`) is
@@ -15575,6 +15917,31 @@ mod cache_tests {
             after_p4.hits > after_p1.hits && after_p4.inflate_skips > after_p1.inflate_skips && after_p4.bypassed == 0,
             "A1 must record P4 hit: {after_p4:?}"
         );
+
+        // A2 on P2 (miss, claimed, admission rejected -> PreparedScan::Local): UTF-8 bytes
+        // declaring UTF-16 plus enough findings that the claim reservation fits a 32 KiB cache
+        // while the compacted fragment exceeds it and is replayed locally without rescanning.
+        let p2_zip = minimal_doc(
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-16"?><w:document xmlns:w="{NS_W}"><w:body>{}</w:body></w:document>"#,
+                "<w:tbl><w:tr><w:tc/></w:tr></w:tbl>".repeat(300)
+            )
+            .into_bytes(),
+        );
+        let p2_plain = validate_bytes(&p2_zip);
+        assert_eq!(p2_plain.coverage_notes.iter().filter(|n| n.contains("declares UTF-16")).count(), 1, "{:?}", p2_plain.coverage_notes);
+        let p2_cache = PartCache::with_budget(32 << 10);
+        let ((p2_report, p2_counts), p2_ret) =
+            test_local_retention::measure_during(|| scan::test_scan_counter::count_during(|| validate_bytes_with_cache(&p2_zip, &p2_cache)));
+        assert_eq!(json(&p2_report), json(&p2_plain), "A2 (P2 local replay) must match uncached");
+        let p2_stats = p2_cache.stats();
+        assert_eq!(
+            (p2_stats.rejected, p2_stats.inserts, p2_stats.hits, p2_stats.bypassed),
+            (1, 0, 0, 0),
+            "A2 (P2) must take rejected-admission path: {p2_stats:?}"
+        );
+        assert_eq!(p2_ret.total_local, 1, "A2 (P2) must replay through PreparedScan::Local: {p2_ret:?}");
+        assert_eq!(p2_counts.get("word/document.xml").copied(), Some(1), "A2 (P2) must scan once without rescan: {p2_counts:?}");
 
         // A3 (P0, P1, P3): non-scan-only `word/settings.xml` with UTF-8 bytes declaring UTF-16.
         // Must take P3 on warm cache (hit while still inflated) and emit the note exactly once.
