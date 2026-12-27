@@ -108,6 +108,7 @@ pub(super) fn test_env<'a>(doc: &'a Document, fields: &'a FieldCtx) -> ParaEnv<'
         fit_objects: false,
         fitted: &[],
         joined: false,
+        break_at: None,
     }
 }
 
