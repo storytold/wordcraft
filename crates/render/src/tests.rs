@@ -1260,12 +1260,70 @@ fn dark_page_ink_stays_readable() {
     let mint = Rgb(0x90, 0xEE, 0x90);
     assert_eq!(drawn(&black_page, mint, true), dark.ink(mint), "mint ink on a black page turns dark green");
     assert_eq!(drawn(&black_page, Rgb::BLACK, true), Rgb::BLACK, "black ink on a black page stays black");
-    // A stroke that isn't a pen's (an open freeform line, or ink ending in an arrowhead) is
-    // mapped like its arrowhead and every other outline.
+    // A stroke that isn't a pen's (an open freeform line without an arrowhead) is mapped like
+    // every other outline.
     assert_eq!(drawn(&Document::new(), Rgb::WHITE, false), paper);
     assert_eq!(drawn(&Document::new(), Rgb(0x90, 0xEE, 0x90), false), dark.ink(Rgb(0x90, 0xEE, 0x90)));
     // A light page draws every pen as it is.
     assert_eq!(RenderOptions::default().ink_stroke(Rgb(0x90, 0xEE, 0x90), Rgb::WHITE), Rgb(0x90, 0xEE, 0x90));
+}
+
+/// #6548: the shaft and the arrowhead of an open freeform arrow, and of ink ending in one, are the
+/// same colour on a dark page and stand out against its paper, whatever the Page Color.
+#[test]
+fn dark_page_freeform_arrows_are_one_readable_colour() {
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::freeform::{FreePath, Freeform, InkTool};
+    use wordcraft_doc::para::{Float, InlineObject, Wrap};
+    let dark = RenderOptions { dark: true, ..Default::default() };
+    let (light_green, navy) = (Rgb(0x90, 0xEE, 0x90), Rgb(0, 0, 0x80));
+    let pts = vec![[0.0, 48.0], [160.0, 48.0]];
+    let line = Freeform { w: 160.0, h: 96.0, paths: vec![FreePath { pts: pts.clone(), closed: false }], ..Default::default() };
+    let ink = Freeform::ink(InkTool::Pen, 160.0, 96.0, pts);
+    for page_color in [None, Some(Rgb::WHITE), Some(Rgb(0xFF, 0xF2, 0xCC)), Some(Rgb::BLACK), Some(navy)] {
+        for (freeform, fill) in [(&line, None), (&line, Some(Fill::solid(Rgb(0xFF, 0, 0)))), (&ink, None)] {
+            for c in [Rgb::WHITE, light_green, Rgb::BLACK, navy] {
+                let what = format!("{c:?} on page {page_color:?}, ink {}, filled {}", freeform.is_ink(), fill.is_some());
+                let mut d = Document::from_text("");
+                d.settings.page_color = page_color;
+                let arrow = InlineObject::Shape {
+                    kind: ShapeKind::Freeform,
+                    w: 160.0,
+                    h: 96.0,
+                    fill: fill.clone(),
+                    stroke: Some(c),
+                    stroke_width: 8.0,
+                    float: Float { wrap: Wrap::InFrontOfText, ..Default::default() },
+                    story: None,
+                    freeform: Some(freeform.clone().into()),
+                    effects: Default::default(),
+                    extra: wordcraft_doc::connector::ShapeExtra { arrow_end: true, ..Default::default() },
+                };
+                let at = wordcraft_doc::Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 0 };
+                d.insert_object(&at, arrow, &Default::default()).unwrap();
+                let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+                let img = render_page(&d, &l.pages[0], 1.0, &dark);
+                let paper = dark.paper_of(&d);
+                let want = dark.ink_stroke(c, paper);
+                // On a page that turns a mid tone, neither light green nor its inverted colour stands
+                // out much; it is drawn in the better of the two.
+                let faint = page_color == Some(navy) && c == light_green;
+                assert!(contrast(want, paper) >= if faint { 1.5 } else { 3.0 }, "{want:?} is hard to see on {paper:?}, {what}");
+                // How many pixels of a colour each column across the arrow holds.
+                let columns = |c: Rgb| -> Vec<usize> {
+                    let is = |x, y| matches!(img.pixel(x, y), [r, g, b, _] if Rgb(r, g, b) == c);
+                    (0..300).map(|x| (0..300).filter(|y| is(x, *y)).count()).filter(|n| *n > 0).collect()
+                };
+                let drawn = columns(want);
+                assert!(drawn.len() > 150, "the shaft is {want:?}, {what}: {drawn:?}");
+                assert!(drawn.iter().any(|n| *n > 14), "the arrowhead, wider than the shaft, is {want:?} too, {what}: {drawn:?}");
+                let inverted = dark.ink(c);
+                if inverted != want && inverted != paper {
+                    assert!(columns(inverted).is_empty(), "nothing is drawn {inverted:?}, {what}");
+                }
+            }
+        }
+    }
 }
 
 /// #2534: legacy font effects are drawn: outlined letters are hollow; shadowed and embossed
@@ -2597,6 +2655,7 @@ fn hostile_dash_patterns_draw_solid_and_finish() {
         stroke_width: 2.0,
         dash,
         cap: Default::default(),
+        pen: false,
     };
     let start = std::time::Instant::now();
     for dash in [vec![1e-30, 1e-30], vec![1e-30], vec![-1.0, 2.0], vec![f32::NAN, 1.0], vec![f32::INFINITY, 1.0], vec![0.0, 0.0]] {

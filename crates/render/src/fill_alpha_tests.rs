@@ -44,6 +44,7 @@ fn path_fill_keeps_stroke_alpha() {
             stroke_width: 2.0,
             dash: Vec::new(),
             cap: Default::default(),
+            pen: false,
         };
         let rendered = image(item);
         close(rendered.pixel(64, 64), alpha);

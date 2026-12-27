@@ -392,6 +392,7 @@ fn emphasis_mark(mark: wordcraft_doc::props::EmphasisMark, cx: f32, base: f32, s
             stroke_width: 0.0,
             dash: Vec::new(),
             cap: Default::default(),
+            pen: false,
         },
         _ => disc(r, true),
     }

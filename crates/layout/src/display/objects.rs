@@ -89,6 +89,7 @@ pub fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec
                     stroke_width: stroke_width * k,
                     dash: Vec::new(),
                     cap: Default::default(),
+                    pen: false,
                 })
             }
             GraphicItem::Text { rect: r, angle, .. } if angle.is_finite() && angle.rem_euclid(360.0) != 0.0 => {
@@ -216,9 +217,9 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
                     pts.push(first);
                 }
                 let arrow = if !closed && extra.arrow_end { path_arrowhead(&pts, color, width, extra.end_style) } else { None };
-                // The arrowhead is a path, mapped like every outline on a dark page: a stroke
-                // with one is mapped the same way so the two match.
-                let pen = f.is_ink() && arrow.is_none();
+                // The arrowhead is marked as a pen stroke, so a line with one is too: a dark page
+                // gives both the same colour.
+                let pen = f.is_ink() || arrow.is_some();
                 out.extend(arrow);
                 out.push(Draw::Ink { pts, color, width: width.max(0.25), alpha: f.alpha, pen });
             }
@@ -232,6 +233,13 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
             segs.push(PathSeg::Close);
         }
         let width = path_stroke_width(width);
+        let arrow = match stroke {
+            Some(color) if !closed && extra.arrow_end => {
+                let points: Vec<(f32, f32)> = pts.iter().map(|[x, y]| (*x, *y)).collect();
+                path_arrowhead(&points, color, width, extra.end_style)
+            }
+            _ => None,
+        };
         out.push(Draw::Path {
             segs,
             fill: if closed { fill.clone() } else { None },
@@ -239,16 +247,9 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
             stroke_width: width,
             dash: extra.dash.pattern_with_cap(width, extra.cap),
             cap: extra.cap,
+            pen: arrow.is_some(),
         });
-        if !closed
-            && extra.arrow_end
-            && let Some(color) = stroke
-        {
-            let points: Vec<(f32, f32)> = pts.iter().map(|[x, y]| (*x, *y)).collect();
-            if let Some(arrow) = path_arrowhead(&points, color, width, extra.end_style) {
-                out.push(arrow);
-            }
-        }
+        out.extend(arrow);
     }
 }
 
@@ -270,17 +271,18 @@ fn path_arrowhead(points: &[(f32, f32)], color: Rgb, stroke_width: f32, style: A
     if !length.is_finite() || length <= f32::EPSILON {
         return None;
     }
-    Some(arrowhead(tip, (dx / length, dy / length), stroke_width, style, color))
+    Some(arrowhead(tip, (dx / length, dy / length), stroke_width, style, color, true))
 }
 
 /// A filled triangular arrowhead with its tip at `tip`, pointing along unit vector `dir`: as long
-/// and as wide as `style` makes it for a `stroke_width` line ([`ArrowStyle::dims`]).
-fn arrowhead(tip: (f32, f32), (dx, dy): (f32, f32), stroke_width: f32, style: ArrowStyle, color: Rgb) -> Draw {
+/// and as wide as `style` makes it for a `stroke_width` line ([`ArrowStyle::dims`]). `pen` is the
+/// line's (see [`Draw::Ink`]).
+fn arrowhead(tip: (f32, f32), (dx, dy): (f32, f32), stroke_width: f32, style: ArrowStyle, color: Rgb, pen: bool) -> Draw {
     let (len, wide) = style.dims(stroke_width);
     let (bx, by) = (tip.0 - dx * len, tip.1 - dy * len);
     let (nx, ny) = (-dy * wide / 2.0, dx * wide / 2.0);
     let segs = vec![PathSeg::Move(tip.0, tip.1), PathSeg::Line(bx + nx, by + ny), PathSeg::Line(bx - nx, by - ny), PathSeg::Close];
-    Draw::Path { segs, fill: Some(Paint::solid(color)), stroke: None, stroke_width: 0.0, dash: Vec::new(), cap: Default::default() }
+    Draw::Path { segs, fill: Some(Paint::solid(color)), stroke: None, stroke_width: 0.0, dash: Vec::new(), cap: Default::default(), pen }
 }
 
 /// A line or connector at `rect` (its unflipped frame: flips are the frame's turn), with its
@@ -320,6 +322,7 @@ fn line_draws(
                 stroke_width: width,
                 dash: extra.dash.pattern_with_cap(width, extra.cap),
                 cap: extra.cap,
+                pen: false,
             });
         }
         None => {
@@ -349,7 +352,7 @@ fn line_draws(
     let (start, end) = ((rect.x, rect.y), (rect.right(), rect.bottom()));
     for (on, tip, dir, style) in [(extra.arrow_start, start, start_dir, extra.start_style), (extra.arrow_end, end, end_dir, extra.end_style)] {
         if on {
-            out.push(arrowhead(tip, dir, stroke_width, style, color));
+            out.push(arrowhead(tip, dir, stroke_width, style, color, false));
         }
     }
 }

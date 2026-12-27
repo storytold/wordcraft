@@ -1223,21 +1223,27 @@ fn draw_box_label(ctx: &mut RenderContext, fr: &Frame, view: Affine, r: &kurbo::
     ctx.set_transform(view);
 }
 
+/// The on-screen colour of a path or ink stroke: against the paper for one marked `pen` (see
+/// [`Draw::Ink`]), like every other document colour otherwise.
+fn stroke_ink(fr: &Frame, c: Rgb, pen: bool) -> Rgb {
+    if pen { fr.opts.ink_stroke(c, fr.opts.paper_of(fr.doc)) } else { fr.opts.ink(c) }
+}
+
 fn draw_path(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
-    let Draw::Path { segs, fill, stroke, stroke_width, dash, cap } = it else { return };
+    let Draw::Path { segs, fill, stroke, stroke_width, dash, cap, pen } = it else { return };
     let path = wordcraft_layout::display::seg_path(segs);
     if path.elements().is_empty() || !path_extent_ok(fr.view, &path) {
         return;
     }
     ctx.set_transform(fr.view);
     if let Some(f) = fill {
-        set_paint(ctx, f, fr.opts);
+        set_paint_inked(ctx, f, |c| stroke_ink(fr, c, *pen));
         ctx.fill_path(&path);
     }
     if let Some(s) = stroke {
         // Width 0 (or none) is a hairline.
         let w = if stroke_width.is_finite() && *stroke_width > 0.0 { stroke_width.clamp(0.25, 200.0) } else { 0.75 };
-        ctx.set_paint(color(fr.opts.ink(*s), 1.0));
+        ctx.set_paint(color(stroke_ink(fr, *s, *pen), 1.0));
         ctx.set_stroke(
             kurbo::Stroke::new(w as f64)
                 .with_caps(screen_cap(*cap))
@@ -1275,8 +1281,7 @@ fn draw_ink(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         return;
     }
     ctx.set_transform(fr.view);
-    let c = if *pen { fr.opts.ink_stroke(*c, fr.opts.paper_of(fr.doc)) } else { fr.opts.ink(*c) };
-    ctx.set_paint(color(c, *alpha));
+    ctx.set_paint(color(stroke_ink(fr, *c, *pen), *alpha));
     let w = if width.is_finite() { width.clamp(0.25, 200.0) } else { 1.0 };
     ctx.set_stroke(kurbo::Stroke::new(w as f64).with_caps(kurbo::Cap::Round).with_join(kurbo::Join::Round));
     ctx.stroke_path(&path);
