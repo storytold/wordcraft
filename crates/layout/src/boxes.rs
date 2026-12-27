@@ -439,7 +439,10 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
                 mark_top = mark_line_top(&pl, y + lead);
                 shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
-                joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom).filter(|_| mark_hidden && !shows_nothing).or(joint);
+                joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom)
+                    .filter(|_| mark_hidden && !shows_nothing)
+                    .map(|j| j.with_previous(taken.as_ref().map(|t| t.joint)))
+                    .or(joint);
                 // Pictures, shapes and text boxes: drawn, their areas and text boxes' text.
                 if !p.objects.is_empty() {
                     let at = ObjFrame {
@@ -863,9 +866,8 @@ pub(crate) struct Joint {
     baseline: f32,
     left: f32,
     end: f32,
-    /// The room under the line for the paragraph's bottom border: what follows the shared line
-    /// starts below it.
-    room: f32,
+    /// The lowest edge occupied by the shared line and its bottom borders.
+    pub(crate) bottom: f32,
 }
 
 impl Joint {
@@ -880,7 +882,17 @@ impl Joint {
         }
         let end = pl.x_of(li, pl.text_len)?;
         let (top, height, baseline) = (y + last.top - first.top, last.height, last.baseline - last.top);
-        Some(Joint { next: block + 1, page: 0, col: 0, top, height, baseline, left: x, end: x + end, room })
+        let bottom = top + height + room;
+        Some(Joint { next: block + 1, page: 0, col: 0, top, height, baseline, left: x, end: x + end, bottom })
+    }
+
+    /// A shorter paragraph can continue the same line. Its own baseline and end guide the
+    /// next join, but the space already occupied by the earlier paragraphs still counts.
+    pub(crate) fn with_previous(mut self, previous: Option<Joint>) -> Self {
+        if let Some(previous) = previous {
+            self.bottom = self.bottom.max(previous.bottom);
+        }
+        self
     }
 
     /// Paragraph `p`, block `i`, arriving at `joint`: whether its mark is hidden, whether it shows
@@ -902,19 +914,18 @@ impl Joint {
         (mark_hidden, shows_nothing, taken)
     }
 
-    /// The bottom of the shared line, with the room for the first paragraph's bottom border.
-    pub(crate) fn bottom(&self) -> f32 {
-        self.top + self.height + self.room
-    }
-
     /// How the next paragraph `q`, laid out `width` wide, goes on from here: how far below the
     /// shared line's top it starts (its first line's text sits on this paragraph's baseline, not
     /// above it), and the areas it keeps clear of: its first line, this paragraph's text, down to
     /// the bottom of that line only; its later lines, the rest of the shared line (a heading's,
     /// taller than the text going on from it), with the room for its bottom border (Word).
-    pub(crate) fn fit(&self, ctx: &mut Ctx, q: &Paragraph, width: f32, table: Option<&para::CellText>) -> (f32, Vec<WrapArea>) {
+    /// A first line with bidirectional boxes cannot share the preceding line (as in [`Joint::after`]).
+    pub(crate) fn fit(&self, ctx: &mut Ctx, q: &Paragraph, width: f32, table: Option<&para::CellText>) -> Option<(f32, Vec<WrapArea>)> {
         let eq = ctx.eq_count;
         let probe = again(ctx, eq, |ctx| ctx.para_labelled(q, width, table, &[], 0.0, None));
+        if probe.rp.bidi || probe.lines.first().is_some_and(|l| !l.vis.is_empty()) {
+            return None;
+        }
         let (gap, height) = probe.lines.first().map_or((0.0, self.height), |l| ((self.baseline - (l.baseline - l.top)).max(0.0), l.height));
         let rect = Rect::new(self.left, self.top, (self.end - self.left).max(0.0), (gap + height - 0.01).max(0.01));
         let mut areas = vec![(rect, false, None, WrapText::Right, AreaKind::Joint)];
@@ -924,10 +935,10 @@ impl Joint {
         // line can be taller than the real one (a large word that wraps off the narrower shared
         // line), so its height can't be used here.
         let below = self.top + gap + probe.row_est + 0.01;
-        if self.bottom() > below {
-            areas.push((Rect::new(self.left, below, width.max(0.01), self.bottom() - below), true, None, WrapText::BothSides, AreaKind::Joint));
+        if self.bottom > below {
+            areas.push((Rect::new(self.left, below, width.max(0.01), self.bottom - below), true, None, WrapText::BothSides, AreaKind::Joint));
         }
-        (gap, areas)
+        Some((gap, areas))
     }
 
     /// The areas [`Joint::fit`] gave taken out of `excl` again, the paragraph laid out.
@@ -959,8 +970,11 @@ impl Joint {
         para.props.space_before = Some(0.0);
         para.props.space_before_lines = Some(0.0);
         para.props.space_before_auto = Some(false);
-        ctx.joined = Some(Joining::new(para.rev, 0.0));
-        let (gap, areas) = self.fit(ctx, &para, width, table);
+        let outer = ctx.joined.replace(Joining::new(para.rev, 0.0));
+        let Some((gap, areas)) = self.fit(ctx, &para, width, table) else {
+            ctx.joined = outer;
+            return None;
+        };
         Some(TakenUp { joint: self, para, gap, areas })
     }
 }
@@ -995,7 +1009,7 @@ impl TakenUp {
     fn end(taken: Option<&TakenUp>, ctx: &mut Ctx, (y, after): (f32, f32), outer: Option<Joining>) -> f32 {
         let Some(t) = taken else { return y + after };
         ctx.joined = outer;
-        y.max(t.joint.bottom()) + after
+        y.max(t.joint.bottom) + after
     }
 }
 

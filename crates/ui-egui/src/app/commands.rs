@@ -211,10 +211,10 @@ impl WordApp {
         Ok(true)
     }
 
-    /// A copy (File › Export, #6131) writes its bytes with fresh save stamps; the document's own
-    /// are then put back, so its next Save still goes to the original file.
-    fn restore_copy_stamps(&mut self, as_copy: bool, stamps: &SaveStamps) {
-        if as_copy {
+    /// A copy or lossy export (File › Export, #6131, #12145) writes its bytes with fresh save
+    /// stamps; the document's own are then put back, so its next Save still goes to the original file.
+    fn restore_copy_stamps(&mut self, restore: bool, stamps: &SaveStamps) {
+        if restore {
             let (zoom, by, created, modified, revision) = stamps;
             (
                 self.session.doc.settings.zoom,
@@ -378,21 +378,20 @@ impl WordApp {
                     return Err(error);
                 }
             };
-            self.restore_copy_stamps(as_copy, &before_stamp);
+            self.restore_copy_stamps(!marked_saved, &before_stamp);
             // The ticket's answer may be a failure: what the save stamped is put back then (`settle_saves`).
-            // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
-            let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
-                (matches!(id, "file.save" | "file.saveAs") && !as_copy).then(|| {
-                    Box::new(move |session: &mut wordcraft_engine::Session| {
-                        (
-                            session.doc.settings.zoom,
-                            session.doc.core.last_modified_by,
-                            session.doc.core.created,
-                            session.doc.core.modified,
-                            session.doc.core.revision,
-                        ) = before_stamp;
-                    }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
-                });
+            // A copy or lossy export already restored its stamps above, so settling it leaves the document's own stamps alone.
+            let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> = marked_saved.then(|| {
+                Box::new(move |session: &mut wordcraft_engine::Session| {
+                    (
+                        session.doc.settings.zoom,
+                        session.doc.core.last_modified_by,
+                        session.doc.core.created,
+                        session.doc.core.modified,
+                        session.doc.core.revision,
+                    ) = before_stamp;
+                }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
+            });
             // Save As tells the host page the document is now this file, which it only is when the
             // save marks it saved. A Save under a name the page never sent (an untitled document,
             // an imported .doc saved as .docx) is a new file too, never an overwrite.
@@ -551,6 +550,11 @@ impl WordApp {
     /// User commands can ask for a supported Save As target or an opening password (#55).
     /// Scripts and agents use [`WordApp::execute`], which never opens these dialogs.
     pub(crate) fn execute_user(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // A toolbar button supplies no arguments. Use the Print page's current settings
+        // and picker, leaving explicit print jobs and automation on the engine path (#6121).
+        if id == "file.printPdf" && params.as_object().is_some_and(|p| p.is_empty()) && !self.browser_saves() && command_enabled(self, id) {
+            return self.pick_print_pdf();
+        }
         // Legacy Word files are import-only (#2445). Only a user's implicit Save asks for
         // a supported target; scripts and explicitly supplied paths keep their normal errors.
         if id == "file.save"
@@ -1280,6 +1284,7 @@ impl WordApp {
                 }
                 json!({"startScreen": self.ui.start_screen})
             }
+            "ui.recentCopyPath" => return Some(self.copy_recent_path(s("path"))),
             "ui.recentRemove" => {
                 // Backstage ▸ Home/Open ▸ Recent: take one document off the list (Word's context
                 // menu Remove). The path must be an entry that is on the list (#2716).
@@ -1465,6 +1470,19 @@ impl WordApp {
         r
     }
 
+    fn copy_recent_path(&mut self, path: Option<&str>) -> Result<Value, String> {
+        let path = path.filter(|p| !p.is_empty()).ok_or("`path` must name a document on the recent list")?;
+        let resolved = crate::prefs::expand_recent_path(path);
+        if !self.ui.recent.iter().any(|r| r == path || r == &resolved) {
+            return Err(tl!("The document is no longer on the recent list.").into());
+        }
+        let copied = system_clipboard::copy_path(self, &resolved)?;
+        if copied {
+            self.status(tl!("Copied the document path"));
+        }
+        Ok(json!({"copied": copied, "queued": !copied}))
+    }
+
     fn clear_command_targets(&mut self, id: &str) {
         // A pending Change Picture only survives until the next action (#147).
         if !matches!(id, "ui.changePicture" | "picture.change" | "insert.picture") {
@@ -1553,6 +1571,7 @@ fn input_dialog_table(id: &str, params: &Value) -> Option<&'static str> {
         "table.split" if no_settings(params) => Some("splitCells"),
         "table.fromText" if no_settings(params) => Some("textToTable"),
         "table.toText" if no_settings(params) => Some("tableToText"),
+        "para.sort" if no_settings(params) => Some("paragraphSort"),
         "para.tabs" if no_settings(params) => Some("tabs"),
         "para.borders" if no_settings(params) => Some("borders"),
         "design.pageBorders" if no_settings(params) => Some("pageBorders"),
@@ -1662,6 +1681,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.caretAnimation"
             | "ui.startScreen"
             | "ui.citations.provider"
+            | "ui.recentCopyPath"
             | "ui.recentRemove"
             | "ui.recentClear"
             | "ui.displayServer"

@@ -277,12 +277,10 @@ impl Fragment {
         }
         self.blocks.append(&mut piece.blocks);
     }
+    /// A paragraph per line of `s`, with vertical tabs as manual line breaks.
     pub fn from_text(s: &str) -> Fragment {
-        let lines: Vec<&str> = s.split('\n').collect();
-        Fragment {
-            blocks: lines.iter().map(|l| Block::Para(Paragraph::with_text(l.trim_end_matches('\r'), CharProps::default()))).collect(),
-            ..Default::default()
-        }
+        let para = |l: &str| Paragraph::with_text(&l.trim_end_matches('\r').replace('\u{B}', "\n"), CharProps::default());
+        Fragment { blocks: s.split('\n').map(|l| Block::Para(para(l))).collect(), ..Default::default() }
     }
 }
 
@@ -1134,12 +1132,18 @@ fn find_in_slice<T>(slice: &[T], last: bool, mut f: impl FnMut(usize, &T) -> Opt
     if last { slice.iter().enumerate().rev().find_map(|(i, x)| f(i, x)) } else { slice.iter().enumerate().find_map(|(i, x)| f(i, x)) }
 }
 
+/// Find the first or last paragraph without collecting the entire story's paths.
+pub(crate) fn story_edge(blocks: &Blocks, last: bool) -> Option<Path> {
+    find_in_slice(blocks, last, |i, block| edge_para_in_block(block, &mut vec![i as u32], 0, last))
+}
+
 /// First (`last == false`) or last (`last == true`) paragraph path inside `blk`,
 /// matching [`crate::text_walk::walk`] order and bounded by [`crate::PARA_WALK_DEPTH`].
 fn edge_para_in_block(blk: &Block, prefix: &mut Vec<u32>, depth: usize, last: bool) -> Option<Path> {
     if depth > crate::PARA_WALK_DEPTH {
         return None;
     }
+    crate::work::steps(1);
     match blk {
         Block::Para(_) => Some(Path(prefix.clone())),
         Block::Table(t) => find_in_slice(&t.rows, last, |r, row| {
