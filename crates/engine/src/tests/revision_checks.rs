@@ -464,6 +464,98 @@ fn cutting_a_column_that_copies_the_whole_table_keeps_the_grid() {
     }
 }
 
+#[test]
+fn pasting_a_table_keeps_the_control_id_on_the_original_or_moves_it_with_the_table() {
+    use wordcraft_doc::{ContentControl, ControlWrap, Path};
+
+    let control = ContentControl { id: Some(36), tag: "grid".into(), title: "Schedule".into(), block: true, ..Default::default() };
+    for (select, action, expected) in [
+        ("table.selectColumn", "edit.cut", vec![control.id, None]),
+        ("table.selectTable", "edit.copy", vec![control.id, None]),
+        ("table.selectTable", "edit.cut", vec![control.id]),
+    ] {
+        let mut s = merged_title_table(None);
+        s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap().controls = ControlWrap { open: vec![control.clone()], close: 1 };
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "text.insert", json!({"text": "Divider\r", "raw": true}));
+        caret_in(&mut s, 1, 1, 0);
+        run(&mut s, select, json!({}));
+        run(&mut s, action, json!({}));
+        let before = s.doc.clone();
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.paste", json!({}));
+
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [&s.doc, &reopened] {
+            let tables: Vec<_> = doc.body.iter().filter_map(|b| b.as_table()).collect();
+            let mut ids = Vec::new();
+            for t in &tables {
+                assert_eq!((t.controls.open.len(), t.controls.close), (1, 1));
+                let c = &t.controls.open[0];
+                assert_eq!((&c.tag, &c.title), (&control.tag, &control.title));
+                ids.push(c.id);
+            }
+            assert_eq!(ids, expected, "{select}, {action}");
+            let pasted = tables.last().unwrap();
+            assert_eq!(pasted.rows[0].cells[0].span(), 2);
+            assert_eq!(crate::cmd::table::cell_text(&pasted.rows[1].cells[1]), "B");
+        }
+        let clip = s.clipboard.as_ref().unwrap().blocks[0].as_table().unwrap();
+        assert_eq!(clip.controls.open[0], control);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+    }
+}
+
+#[test]
+fn pasting_a_table_checks_each_wrapper_against_other_stories_and_the_paste_itself() {
+    use std::sync::Arc;
+    use wordcraft_doc::edit::Fragment;
+    use wordcraft_doc::{Block, ContentControl, ControlWrap, Document, Paragraph, PartKind, para_block};
+
+    let field = |id| {
+        let mut p = Paragraph::with_text("entry", Default::default());
+        let control = ContentControl { id: Some(id), tag: "other".into(), ..Default::default() };
+        p.insert_object(0, InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+        p.insert_object(p.len(), InlineObject::ControlEnd, &Default::default()).unwrap();
+        p
+    };
+    // The paste replaces the entire field, freeing its id for the incoming cell.
+    let mut s = Session::new(Document::new());
+    let replaced = field(11);
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, replaced.len()) };
+    s.doc.body = vec![para_block(replaced)];
+    // As in a deep table opened from DOCX, the field is below the editing limit.
+    let mut block = para_block(field(-9));
+    for _ in 0..=wordcraft_doc::table::MAX_TABLE_DEPTH {
+        let mut outer = Table::new(1, 1, 100.0);
+        outer.rows[0].cells[0].blocks.insert(0, block);
+        block = Arc::new(Block::Table(outer));
+    }
+    let id = s.doc.add_part(PartKind::Header, vec![block, para_block(Paragraph::new())]);
+    s.doc.last_section.headers.default = Some(id);
+
+    let wrap = |id| ControlWrap { open: vec![ContentControl { id, tag: "same".into(), ..Default::default() }], close: 1 };
+    let mut t = Table::new(1, 1, 100.0);
+    t.controls = wrap(Some(-9));
+    t.rows[0].controls = wrap(Some(8));
+    t.rows[0].cells[0].controls = wrap(None);
+    let mut nested = Table::new(1, 1, 80.0);
+    nested.controls = wrap(Some(8));
+    nested.rows[0].cells[0].controls = wrap(Some(11));
+    t.rows[0].cells[0].blocks.insert(0, Arc::new(Block::Table(nested)));
+    s.clipboard = Some(Fragment::new(vec![Block::Table(t)], Default::default(), Default::default()));
+    run(&mut s, "edit.paste", json!({}));
+
+    let t = table(&s).unwrap();
+    assert_eq!(t.controls, wrap(None));
+    assert_eq!(t.rows[0].controls, wrap(Some(8)));
+    assert_eq!(t.rows[0].cells[0].controls, wrap(None));
+    let inner = t.rows[0].cells[0].blocks[0].as_table().unwrap();
+    assert_eq!(inner.controls, wrap(None));
+    assert_eq!(inner.rows[0].cells[0].controls, wrap(Some(11)));
+}
+
 /// A column through the merged title copies all the text. A tracked Paste should link
 /// to this Cut, even if an earlier Cut put exactly the same text on the clipboard.
 #[test]

@@ -780,8 +780,15 @@ impl Document {
 
 /// Every control in `bl` (and its tables), for walks that need them all.
 pub fn walk_controls(bl: &Blocks, f: &mut dyn FnMut(&ContentControl)) {
-    fn go(bl: &Blocks, f: &mut dyn FnMut(&ContentControl), depth: usize) {
+    walk_controls_in(bl, f, &mut |_| {});
+}
+
+/// Hand the caller any cells below the walk's depth limit, so it can keep going
+/// without recursing deeper into an imported document.
+fn walk_controls_in<'a>(bl: &'a Blocks, f: &mut dyn FnMut(&ContentControl), deeper: &mut dyn FnMut(&'a Blocks)) {
+    fn go<'a>(bl: &'a Blocks, f: &mut dyn FnMut(&ContentControl), depth: usize, deeper: &mut dyn FnMut(&'a Blocks)) {
         if depth > MAX_DEPTH {
+            deeper(bl);
             return;
         }
         for b in bl {
@@ -799,12 +806,50 @@ pub fn walk_controls(bl: &Blocks, f: &mut dyn FnMut(&ContentControl)) {
                         r.controls.open.iter().for_each(&mut *f);
                         for c in &r.cells {
                             c.controls.open.iter().for_each(&mut *f);
-                            go(&c.blocks, f, depth + 1);
+                            go(&c.blocks, f, depth + 1, deeper);
                         }
                     }
                 }
             }
         }
     }
-    go(bl, f, 0);
+    go(bl, f, 0, deeper);
+}
+
+/// A pasted table wrapper keeps its id on a move. Where the original is still in the
+/// document, omit the copy's id as Split Table does. `fit_tables` has bounded the nesting.
+pub(crate) fn omit_duplicate_wrapper_ids(doc: &Document, blocks: &mut [Block]) {
+    fn visit(b: &mut Block, check: &mut dyn FnMut(&mut ControlWrap)) {
+        let Block::Table(t) = b else { return };
+        check(&mut t.controls);
+        for row in &mut t.rows {
+            check(&mut row.controls);
+            for cell in &mut row.cells {
+                check(&mut cell.controls);
+                for nested in cell.blocks.iter_mut().filter(|b| b.as_table().is_some()) {
+                    visit(std::sync::Arc::make_mut(nested), check);
+                }
+            }
+        }
+    }
+
+    // Only scan the document if a wrapper brings an id. A file can open with
+    // tables deeper than editing builds them, and their controls count too.
+    let existing = || {
+        let mut ids = BTreeSet::new();
+        let mut pending = vec![&doc.body];
+        pending.extend(doc.parts.values().map(|p| &p.blocks));
+        while let Some(story) = pending.pop() {
+            walk_controls_in(story, &mut |c| ids.extend(c.id), &mut |cell| pending.push(cell));
+        }
+        ids
+    };
+    let mut used = None;
+    for b in blocks {
+        visit(b, &mut |wrap| {
+            for c in &mut wrap.open {
+                c.id = c.id.filter(|id| used.get_or_insert_with(existing).insert(*id));
+            }
+        });
+    }
 }

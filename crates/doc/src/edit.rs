@@ -2528,6 +2528,7 @@ impl Document {
             target.section = sect;
             return Ok(Pos { off: pos.off + added, ..pos.clone() });
         }
+        crate::control::omit_duplicate_wrapper_ids(self, &mut blocks);
         // Multi-block: split, merge first into left part, last into right part. Bookmarks that
         // start the paragraph stay with its text: the paste goes in front of them. A list item at the
         // end of the paste takes the words after it into the list, so there the caret's place counts.
