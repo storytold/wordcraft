@@ -11,10 +11,12 @@ use crate::package::{self, Package};
 use crate::resolution::Resolution;
 use crate::resolution_tests::common;
 use crate::{
-    Evidence, Limits, NS_DS, NS_R, NS_W, Report, Severity, Verdict, check_core_properties, check_custom_xml, check_doctypes, check_owned_ids,
-    check_xml, discovery_incomplete, discovery_unavailable, find_by_type, find_core_properties, has_unique_rels_owner, is_main_typed, owner_rel_part,
-    owner_rel_selection, ownership_discovery_complete, part_reached, supporting_part, validate_bytes, validate_bytes_limited, xml_source_complete,
+    AlternateAssessment, Evidence, Limits, NS_DS, NS_R, NS_W, Report, Severity, Verdict, check_core_properties, check_custom_xml, check_doctypes,
+    check_owned_ids, check_xml, decode_alternate_image, discovery_incomplete, discovery_unavailable, find_by_type, find_core_properties,
+    has_unique_rels_owner, is_main_typed, owner_rel_part, owner_rel_selection, ownership_discovery_complete, part_reached, supporting_part,
+    validate_bytes, validate_bytes_limited, xml_source_complete,
 };
+use craft_image_codecs::{self as codecs, Format};
 
 fn load_pkg(bytes: &[u8], limits: Limits) -> Option<Package> {
     let mut acc = Acc::with_limits(limits);
@@ -1385,4 +1387,418 @@ fn s0_d2_d3_d4_d5_existing_disagreements_pins() {
     let Some(dup_pkg) = dup_pkg else { return };
     assert!(package::has_collapsed_name(&dup_pkg, "WORD/HEADER1.XML"));
     assert!(!has_unique_rels_owner(&dup_pkg, "WORD/HEADER1.XML"));
+}
+
+// ---------- S0-T5b: A11-A13, A15-A16 competing mains, fallback, overlapping roles, and media ----------
+
+/// A11: when only the selected main's spelling changes beside an inert extra main, the
+/// `CT-DUP-MAIN` coverage note changes with that exact spelling; targeted extra mains and
+/// no-main packages keep their distinct finding messages.
+#[test]
+fn s0_a11_competing_main_anchor_spelling_and_messages() {
+    for main_spelling in ["word/document.xml", "word/Document.xml"] {
+        let mut d = common::Doc::minimal();
+        d.remove("word/document.xml");
+        d.remove("word/_rels/document.xml.rels");
+        let ct_xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/{main_spelling}" ContentType="{main_ct}"/>"#,
+                r#"<Override PartName="/word/extra.xml" ContentType="{main_ct}"/>"#,
+                r#"</Types>"#,
+            ),
+            main_spelling = main_spelling,
+            main_ct = common::CT_MAIN,
+        );
+        d.set("[Content_Types].xml", ct_xml);
+        d.set(
+            "_rels/.rels",
+            common::rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="{main_spelling}"/>"#
+            )),
+        );
+        d.set(main_spelling, common::document_xml("<w:p/>"));
+        d.set(&package::rels_part_name(main_spelling), common::rels_xml(""));
+        d.set("word/extra.xml", common::document_xml("<w:p/>"));
+
+        let report = validate_bytes(&d.build());
+        assert_eq!(report.verdict, Verdict::Pass, "main={main_spelling}: {report:?}");
+        assert!(!report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN"), "{report:?}");
+        assert_eq!(
+            report.coverage_notes,
+            vec![format!(
+                "CT-DUP-MAIN: word/extra.xml also carries the main document content type; the package officeDocument relationship selects {main_spelling}"
+            )]
+        );
+    }
+
+    // Targeted extra main beside an established main emits the "reaches a different part" finding.
+    let mut targeted = common::Doc::minimal();
+    targeted.add_with_override("word/extra.xml", common::CT_MAIN, common::document_xml("<w:p/>"));
+    targeted.set_doc_rels(r#"<Relationship Id="rX" Type="urn:custom/link" Target="extra.xml"/>"#);
+    let t_report = validate_bytes(&targeted.build());
+    assert!(
+        t_report.findings.iter().any(|f| {
+            f.rule == "CT-DUP-MAIN"
+                && f.part.as_deref() == Some("word/extra.xml")
+                && f.message
+                    == "word/extra.xml carries the main document content type, but the package's officeDocument relationship reaches a different part; a package may have only one main document"
+        }),
+        "{t_report:?}"
+    );
+
+    // No selected main with two main-typed parts emits the "alongside another part" finding.
+    let mut no_main = common::Doc::minimal();
+    no_main.set("_rels/.rels", common::rels_xml(""));
+    no_main.add_with_override("word/extra.xml", common::CT_MAIN, common::document_xml("<w:p/>"));
+    let nm_report = validate_bytes(&no_main.build());
+    assert!(
+        nm_report.findings.iter().any(|f| {
+            f.rule == "CT-DUP-MAIN"
+                && f.part.as_deref() == Some("word/extra.xml")
+                && f.message
+                    == "word/extra.xml carries a main document content type alongside another part; a package may have only one main document"
+        }),
+        "{nm_report:?}"
+    );
+}
+
+/// A12: fallback-scope edge cases — unreadable settings twin triggers the exact NOTE-PR loss note;
+/// comments-typed part with no story role triggers exact comment-threading loss notes; a
+/// non-comments part with no story role does not.
+#[test]
+fn s0_a12_fallback_scope_settings_and_commentex_notes() {
+    // 1. Unreadable settings twin in fallback scope (no main/glossary root, reachable via `_rels/.rels`)
+    // causes `note_sources_complete` to fail on the physical unreadable twin `word/SETTINGS.xml`,
+    // withholding NOTE-PR-LISTING and emitting the exact NOTE-PR loss note.
+    let mut settings_fb = common::Doc::minimal();
+    settings_fb.remove("word/document.xml");
+    settings_fb.remove("word/_rels/document.xml.rels");
+    settings_fb.set(
+        "_rels/.rels",
+        common::rels_xml(concat!(
+            r#"<Relationship Id="rS" Type="urn:custom/settings" Target="word/settings.xml"/>"#,
+            r#"<Relationship Id="rF" Type="urn:custom/footnotes" Target="word/footnotes.xml"/>"#,
+        )),
+    );
+    settings_fb.add_with_override("word/settings.xml", common::CT_SETTINGS, format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"/>"#));
+    settings_fb.add_with_override("word/SETTINGS.xml", common::CT_SETTINGS, format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"/>"#));
+    settings_fb.add_with_override(
+        "word/footnotes.xml",
+        common::CT_FOOTNOTES,
+        format!(r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:type="separator" w:id="0"><w:p/></w:footnote></w:footnotes>"#),
+    );
+    let corrupt_settings = common::corrupt_entry_data(&settings_fb.build(), "word/SETTINGS.xml");
+    let sf_pkg = load_pkg(&corrupt_settings, Limits::default());
+    assert!(sf_pkg.is_some());
+    let Some(sf_pkg) = sf_pkg else { return };
+    assert_eq!(owner_scopes(&sf_pkg), vec![OwnerContext::Fallback]);
+    let sf_report = validate_bytes(&corrupt_settings);
+    assert!(!sf_report.findings.iter().any(|f| f.rule == "NOTE-PR-LISTING"), "{sf_report:?}");
+    assert!(
+        sf_report.coverage_notes.iter().any(|n| {
+            n == "the footnotePr/endnotePr listings for the package could not be fully joined (ownership, declarations, or source facts were not fully examined)"
+        }),
+        "{:?}",
+        sf_report.coverage_notes
+    );
+
+    let comment_ex_xml = concat!(
+        r#"<?xml version="1.0"?>"#,
+        r#"<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">"#,
+        r#"<w15:commentEx w15:paraId="00000001"/>"#,
+        r#"</w15:commentsEx>"#,
+    );
+
+    // 2. Comments-typed part with no story role in fallback scope emits both exact notes and withholds COMMENTEX-LINK.
+    let mut comments_no_role = common::Doc::minimal();
+    comments_no_role.remove("_rels/.rels");
+    comments_no_role.remove("word/document.xml");
+    comments_no_role.remove("word/_rels/document.xml.rels");
+    comments_no_role.add_with_override("word/commentsExtended.xml", common::CT_COMMENTS_EXT, comment_ex_xml);
+    comments_no_role.add_with_override("word/comments.xml", common::CT_COMMENTS, format!(r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}"/>"#));
+    let cnr_report = validate_bytes(&comments_no_role.build());
+    assert!(!cnr_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{cnr_report:?}");
+    assert!(
+        cnr_report.coverage_notes.iter().any(|n| {
+            n == "comment-threading paragraphs for the package could not be fully checked: contributing source word/comments.xml had unresolved ownership or was not fully examined"
+        }),
+        "{:?}",
+        cnr_report.coverage_notes
+    );
+    assert!(
+        cnr_report.coverage_notes.iter().any(|n| {
+            n == "comment-threading paragraphs for the package could not be fully checked (comments ownership or source facts were not fully examined)"
+        }),
+        "{:?}",
+        cnr_report.coverage_notes
+    );
+
+    // 3. Non-comments part with no story role in fallback scope emits no comment-threading loss notes and fires COMMENTEX-LINK.
+    let mut other_no_role = common::Doc::minimal();
+    other_no_role.remove("_rels/.rels");
+    other_no_role.remove("word/document.xml");
+    other_no_role.remove("word/_rels/document.xml.rels");
+    other_no_role.add_with_override("word/commentsExtended.xml", common::CT_COMMENTS_EXT, comment_ex_xml);
+    other_no_role.add_with_override("word/other.xml", "application/xml", b"<other/>".to_vec());
+    let onr_report = validate_bytes(&other_no_role.build());
+    assert!(onr_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{onr_report:?}");
+    assert!(!onr_report.coverage_notes.iter().any(|n| n.starts_with("comment-threading paragraphs for")), "{:?}", onr_report.coverage_notes);
+}
+
+/// A13 (X8 documentation pin): a part with overlapping roles (styles targeting `word/media/x.png`
+/// holding UTF-8 XML, or styles targeting `[Content_Types].xml`) is decoded and checked in full by
+/// the styles check while keeping media / manifest checks intact.
+#[test]
+fn s0_a13_overlapping_roles_styles_on_media_and_manifest() {
+    let dup_styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Dup"/><w:style w:type="paragraph" w:styleId="Dup"/></w:styles>"#
+    );
+
+    // 1. Styles relationship to `word/media/x.png` holding UTF-8 styles XML.
+    let mut media_styles = common::Doc::minimal();
+    media_styles.set("[Content_Types].xml", common::content_types_xml(&[("png", "image/png")], &[]));
+    media_styles.set("word/media/x.png", dup_styles.as_bytes().to_vec());
+    media_styles.link_main("styles", "media/x.png");
+    let ms_report = validate_bytes(&media_styles.build());
+    assert_eq!(ms_report.verdict, Verdict::Fail, "{ms_report:?}");
+    assert!(
+        ms_report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID" && f.part.as_deref() == Some("word/media/x.png")),
+        "styles check must read word/media/x.png XML: {ms_report:?}"
+    );
+    assert!(
+        ms_report.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/x.png")),
+        "MEDIA-MAGIC must also report word/media/x.png: {ms_report:?}"
+    );
+
+    // 2. Styles relationship to `[Content_Types].xml`: the manifest is selected as styles and
+    // yields empty style definitions, so a referenced style triggers REF-STYLE.
+    let mut ct_styles = common::Doc::minimal();
+    ct_styles.set_document(r#"<w:p><w:pPr><w:pStyle w:val="MissingStyle"/></w:pPr><w:r><w:t>Hi</w:t></w:r></w:p>"#);
+    ct_styles.link_main("styles", "/[Content_Types].xml");
+    let ct_bytes = ct_styles.build();
+    let pkg = load_pkg(&ct_bytes, Limits::default());
+    assert!(pkg.is_some());
+    let Some(pkg) = pkg else { return };
+    assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::One(e) if e.name == "[Content_Types].xml"));
+    let ct_report = validate_bytes(&ct_bytes);
+    assert!(ct_report.findings.iter().any(|f| f.rule == "REF-STYLE" && f.message.contains("MissingStyle")), "{ct_report:?}");
+}
+
+fn s0_test_jpeg(side: u32) -> Option<Vec<u8>> {
+    let pixels = vec![128u8; (side * side * 3) as usize];
+    let image = codecs::Image::from_u8(side, side, codecs::ChannelLayout::Rgb, pixels).ok()?;
+    codecs::encode(&image, Format::Jpeg, &codecs::EncodeOptions::default()).ok()
+}
+
+fn s0_drawing_para(rel_id: &str, doc_pr_id: u32) -> String {
+    format!(
+        concat!(
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="4000" cy="4000"/>"#,
+            r#"<wp:docPr id="{doc_pr_id}" name="Drawing"/>"#,
+            r#"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+            r#"<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+            r#"<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+            r#"<pic:blipFill><a:blip r:embed="{rel_id}"/></pic:blipFill>"#,
+            r#"</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+        ),
+        doc_pr_id = doc_pr_id,
+        rel_id = rel_id
+    )
+}
+
+/// A15: a proven-unused mismatched media part is neither detected nor assessed and consumes ZERO
+/// decode budget, leaving the full allowance for a neighbouring in-use mismatched image.
+#[test]
+fn s0_a15_unused_media_mismatch_spends_no_decode_budget() {
+    let jpeg = s0_test_jpeg(16);
+    assert!(jpeg.is_some(), "JPEG fixture must encode");
+    let Some(jpeg) = jpeg else { return };
+
+    let mut rem = 1u64 << 24;
+    let measured = decode_alternate_image(Format::Jpeg, &jpeg, 1 << 24, &mut rem);
+    assert!(matches!(measured, Ok(AlternateAssessment::Usable)));
+    let jpeg_cost = (1u64 << 24) - rem;
+    assert!(jpeg_cost > 0);
+
+    let build_pkg = |draw_first: bool| {
+        let mut d = common::Doc::minimal();
+        d.set("[Content_Types].xml", common::content_types_xml(&[("png", "image/png")], &[]));
+        let mut body = String::new();
+        let mut rels = String::new();
+        if draw_first {
+            body.push_str(&s0_drawing_para("rImg1", 1));
+            rels.push_str(
+                r#"<Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/first.png"/>"#,
+            );
+        }
+        body.push_str(&s0_drawing_para("rImg2", 2));
+        rels.push_str(
+            r#"<Relationship Id="rImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/drawn.png"/>"#,
+        );
+        d.set_document(&body);
+        d.set_doc_rels(&rels);
+        d.set("word/media/first.png", jpeg.clone());
+        d.set("word/media/drawn.png", jpeg.clone());
+        d.build()
+    };
+
+    // Unused `first.png` spends 0 decode bytes, so `drawn.png` gets the exact `jpeg_cost` budget.
+    let unused_report = validate_bytes_limited(&build_pkg(false), Limits { total_bytes: jpeg_cost, ..Limits::default() });
+    assert_eq!(unused_report.verdict, Verdict::Pass, "{unused_report:?}");
+    assert!(unused_report.coverage_notes.is_empty(), "{:?}", unused_report.coverage_notes);
+    let magic_parts: Vec<(Option<&str>, Severity)> =
+        unused_report.findings.iter().filter(|f| f.rule == "MEDIA-MAGIC").map(|f| (f.part.as_deref(), f.severity)).collect();
+    assert_eq!(magic_parts, vec![(Some("word/media/drawn.png"), Severity::Warning), (Some("word/media/first.png"), Severity::Warning)]);
+
+    // Control: when `first.png` IS drawn under the exact same `jpeg_cost` budget, assessing it
+    // exhausts the budget and stops assessment of `drawn.png`.
+    let both_drawn = validate_bytes_limited(&build_pkg(true), Limits { total_bytes: jpeg_cost, ..Limits::default() });
+    assert_eq!(both_drawn.verdict, Verdict::Incomplete, "{both_drawn:?}");
+    assert!(
+        both_drawn.coverage_notes.iter().any(|n| n.contains("word/media/drawn.png") && n.contains("alternate image decode budget")),
+        "{:?}",
+        both_drawn.coverage_notes
+    );
+}
+
+fn s0_multi_graph_tiff(nodes: &[(Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>)]) -> Vec<u8> {
+    let mut dir_offsets = Vec::with_capacity(nodes.len());
+    let mut at = 8u32;
+    for (subs, ptr, _, extras) in nodes {
+        dir_offsets.push(at);
+        let count = 9 + usize::from(!subs.is_empty()) + usize::from(ptr.is_some()) + extras.len();
+        at += 6 + 12 * count as u32;
+    }
+    let mut sub_array_offsets = vec![0u32; nodes.len()];
+    for (idx, (subs, _, _, _)) in nodes.iter().enumerate() {
+        if subs.len() > 1 {
+            sub_array_offsets[idx] = at;
+            at += 4 * subs.len() as u32;
+        }
+    }
+    let strip_offset = at;
+    let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+    for (idx, (subs, ptr, next, extras)) in nodes.iter().enumerate() {
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (256, 4, 1, 1),
+            (257, 4, 1, 1),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, strip_offset),
+            (277, 3, 1, 1),
+            (278, 4, 1, 1),
+            (279, 4, 1, 1),
+        ];
+        if subs.len() == 1 {
+            entries.push((330, 4, 1, dir_offsets[subs[0]]));
+        } else if subs.len() > 1 {
+            entries.push((330, 4, subs.len() as u32, sub_array_offsets[idx]));
+        }
+        if let Some((tag, target)) = *ptr {
+            entries.push((tag, 4, 1, dir_offsets[target]));
+        }
+        entries.extend_from_slice(extras);
+        bytes.extend((entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, val) in entries {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(ty.to_le_bytes());
+            bytes.extend(count.to_le_bytes());
+            bytes.extend(val.to_le_bytes());
+        }
+        bytes.extend(next.map_or(0, |target| dir_offsets[target]).to_le_bytes());
+    }
+    for (subs, _, _, _) in nodes {
+        if subs.len() > 1 {
+            for &target in subs {
+                bytes.extend(dir_offsets[target].to_le_bytes());
+            }
+        }
+    }
+    assert_eq!(bytes.len() as u32, strip_offset);
+    bytes.push(0x7f);
+    bytes
+}
+
+/// A16: paused TIFF walk beside a JPEG neighbour in both entry orders — under a tight allowance
+/// insufficient for both initial steps, exact per-order results diverge by ZIP entry order; once
+/// the initial allowance covers both, both entry orders produce identical findings and notes.
+#[test]
+fn s0_a16_paused_tiff_walks_tight_vs_sufficient_budget_both_orders() {
+    type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+    let plain = |subs: Vec<usize>| -> Node { (subs, None, None, Vec::new()) };
+    let malformed_dir: Node = (vec![], None, None, vec![(40000, 4, 1, 1), (40000, 4, 1, 2)]);
+    let mut nodes = vec![plain(vec![1]), malformed_dir.clone()];
+    let b1 = nodes.len();
+    for step in 0..11 {
+        let child = if step + 1 < 11 { vec![b1 + step + 1] } else { Vec::new() };
+        nodes.push(plain(child));
+    }
+    nodes[0].0.push(b1);
+    let paused_tiff = s0_multi_graph_tiff(&nodes);
+    let base_tiff = s0_multi_graph_tiff(&[plain(vec![1, 1]), malformed_dir]);
+
+    let jpeg = s0_test_jpeg(16);
+    assert!(jpeg.is_some());
+    let Some(jpeg) = jpeg else { return };
+
+    let mut tiff_rem = 1u64 << 24;
+    assert!(matches!(
+        decode_alternate_image(Format::Tiff, &base_tiff, 1 << 24, &mut tiff_rem),
+        Ok(AlternateAssessment::IncompleteTiffDirectory(None))
+    ));
+    let base_tiff_cost = (1u64 << 24) - tiff_rem;
+    let mut jpeg_rem = 1u64 << 24;
+    assert!(matches!(decode_alternate_image(Format::Jpeg, &jpeg, 1 << 24, &mut jpeg_rem), Ok(AlternateAssessment::Usable)));
+    let jpeg_cost = (1u64 << 24) - jpeg_rem;
+
+    let build_pair = |tiff_first: bool| {
+        let mut d = common::Doc::minimal();
+        d.set("[Content_Types].xml", common::content_types_xml(&[("png", "image/png")], &[]));
+        let body = format!("{}{}", s0_drawing_para("rTiff", 1), s0_drawing_para("rJpeg", 2));
+        d.set_document(&body);
+        d.set_doc_rels(concat!(
+            r#"<Relationship Id="rTiff" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/tiff.png"/>"#,
+            r#"<Relationship Id="rJpeg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/jpeg.png"/>"#,
+        ));
+        if tiff_first {
+            d.set("word/media/tiff.png", paused_tiff.clone());
+            d.set("word/media/jpeg.png", jpeg.clone());
+        } else {
+            d.set("word/media/jpeg.png", jpeg.clone());
+            d.set("word/media/tiff.png", paused_tiff.clone());
+        }
+        d.build()
+    };
+
+    let tiff_first_pkg = build_pair(true);
+    let jpeg_first_pkg = build_pair(false);
+    fn summary(r: &Report) -> Vec<(Option<&str>, Severity)> {
+        r.findings.iter().filter(|f| f.rule == "MEDIA-MAGIC").map(|f| (f.part.as_deref(), f.severity)).collect()
+    }
+
+    // 1. Tight allowance (`base_tiff_cost.max(jpeg_cost)`, strictly below their sum): the first
+    // entry in ZIP order claims its initial step and the second hits the decode budget stop.
+    let one_only_budget = base_tiff_cost.max(jpeg_cost);
+    assert!(one_only_budget < base_tiff_cost + jpeg_cost);
+    let tight_tf = validate_bytes_limited(&tiff_first_pkg, Limits { total_bytes: one_only_budget, ..Limits::default() });
+    let tight_jf = validate_bytes_limited(&jpeg_first_pkg, Limits { total_bytes: one_only_budget, ..Limits::default() });
+    assert_eq!(tight_tf.verdict, Verdict::Fail, "{tight_tf:?}");
+    assert_eq!(summary(&tight_tf), vec![(Some("word/media/tiff.png"), Severity::Error)]);
+    assert!(tight_tf.coverage_notes.iter().any(|n| n.contains("word/media/jpeg.png") && n.contains("alternate image decode budget")));
+    assert_eq!(tight_jf.verdict, Verdict::Incomplete, "{tight_jf:?}");
+    assert_eq!(summary(&tight_jf), vec![(Some("word/media/jpeg.png"), Severity::Warning)]);
+    assert!(tight_jf.coverage_notes.iter().any(|n| n.contains("word/media/tiff.png") && n.contains("alternate image decode budget")));
+
+    // 2. Sufficient initial allowance (`base_tiff_cost + jpeg_cost`): both ZIP orders agree
+    // byte-for-byte on verdict, findings, and coverage notes.
+    let suff_tf = validate_bytes_limited(&tiff_first_pkg, Limits { total_bytes: base_tiff_cost + jpeg_cost, ..Limits::default() });
+    let suff_jf = validate_bytes_limited(&jpeg_first_pkg, Limits { total_bytes: base_tiff_cost + jpeg_cost, ..Limits::default() });
+    assert_eq!(suff_tf.verdict, suff_jf.verdict);
+    assert_eq!(summary(&suff_tf), summary(&suff_jf));
+    assert_eq!(suff_tf.coverage_notes, suff_jf.coverage_notes);
+    assert_eq!(summary(&suff_tf), vec![(Some("word/media/jpeg.png"), Severity::Warning), (Some("word/media/tiff.png"), Severity::Error)]);
 }
