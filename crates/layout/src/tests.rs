@@ -20160,8 +20160,12 @@ fn a_floating_object_is_drawn_over_the_shading_of_the_paragraphs_below_it() {
             items.iter().enumerate().find_map(|(k, i)| if let Placed::Shape { rect, .. } = i { Some((k, *rect)) } else { None }).unwrap();
         let fills: Vec<(usize, Rect)> =
             items.iter().enumerate().filter_map(|(k, i)| if let Placed::Fill { rect, .. } = i { Some((k, *rect)) } else { None }).collect();
-        let covering: Vec<usize> = fills.iter().filter(|(_, r)| r.y > rect.y && r.y < rect.bottom()).map(|(k, _)| *k).collect();
-        assert!(covering.len() >= 3, "{wrap:?}: the shaded paragraphs below reach across the picture: {fills:?} {rect:?}");
+        let covering: Vec<usize> = fills.iter().filter(|(_, r)| r.bottom() > rect.y && r.y < rect.bottom()).map(|(k, _)| *k).collect();
+        assert!(!covering.is_empty(), "{wrap:?}: the shaded paragraphs below reach across the picture: {fills:?} {rect:?}");
+        assert!(
+            fills.iter().any(|(_, r)| r.y <= rect.y + 20.0 && r.bottom() >= rect.bottom()),
+            "{wrap:?}: shading spans the picture vertically: {fills:?} {rect:?}"
+        );
         if over {
             assert!(covering.iter().all(|k| *k < shape), "{wrap:?}: shading drawn over the picture: fills {covering:?}, picture {shape}");
         } else {
