@@ -512,28 +512,29 @@ impl WordApp {
                     self.clear_export_error();
                     return Ok(json!({"cancelled": true}));
                 };
+                // The engine takes the format from the name, and a system Save dialog lets the user type any: give it
+                // the chosen type's extension (`notes.docx` becomes `notes.xml`, `notes.v2` `notes.v2.xml`), or
+                // `report.pdf` typed for a web page would be a PDF. A macro document or a template is a
+                // Word document too.
+                let suffix = std::path::Path::new(&path).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+                let named = crate::print_page::export_name(&path, &ext);
+                if named != path && !(ext == "docx" && wordcraft_engine::io::is_word_package(&suffix)) {
+                    path = named;
+                    // The dialog only confirmed the name it was given, not this one.
+                    if std::path::Path::new(&path).exists() {
+                        // Callers drop the result, so say it where the person sees it.
+                        return Err(self.fail_export(format!("{path} already exists; choose another name")));
+                    }
+                }
                 let r = if ext == "png" {
                     self.run("file.exportPng", json!({"path": path, "copy": true}))
                 } else if ext == "xml" || ext == crate::print_page::EXPORT_WORD_2003 {
-                    // The engine takes an explicit format only for an .xml path, and a system Save
-                    // dialog lets the user type any name: give it the extension
-                    // (`notes.docx` becomes `notes.xml`, `notes.v2` `notes.v2.xml`).
-                    let named = crate::print_page::export_name(&path, "xml");
-                    if named != path {
-                        path = named;
-                        // The dialog only confirmed the name it was given, not this one.
-                        if std::path::Path::new(&path).exists() {
-                            // Callers drop the result, so say it where the person sees it.
-                            return Err(self.fail_export(format!("{path} already exists; choose another name")));
-                        }
-                    }
                     // Word XML even over a Word 2003 XML file, which a save by path would keep.
                     let format = if ext == "xml" { wordcraft_engine::cmd::file::FORMAT_FLAT_OPC } else { crate::print_page::EXPORT_WORD_2003 };
                     // An export is a copy: the document keeps its own file and changes (#6131).
                     self.run("file.saveAs", json!({"path": path, "format": format, "copy": true}))
                 } else {
-                    let suffix = std::path::Path::new(&path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
-                    if wordcraft_engine::io::is_word_package(&suffix.to_ascii_lowercase()) && self.session.doc.has_radio_controls() {
+                    if ext == "docx" && self.session.doc.has_radio_controls() {
                         self.clear_export_error();
                         crate::dialogs::prompts::open_radio_export(self, path);
                         return Ok(json!({"pending": "exportRadioChoices"}));
