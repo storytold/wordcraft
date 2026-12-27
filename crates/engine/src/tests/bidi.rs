@@ -34,6 +34,32 @@ fn caret_x(s: &mut Session) -> f32 {
 }
 
 #[test]
+fn cross_paragraph_single_replace_keeps_automatically_inferred_direction() {
+    for (replacement, explicit_ltr, expected) in [
+        (r"$1\nשלום", false, [None, Some(true)]),
+        (r"שלום\n$2", false, [Some(true), None]),
+        (r"$1\nשלום", true, [None, Some(false)]),
+    ] {
+        let mut s = session("Alpha\nbeta\ntail", false);
+        // The second paragraph's original explicit direction must still win when there is one.
+        if explicit_ltr {
+            s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.bidi = Some(false);
+        }
+        let before = [props(&s, 0), props(&s, 1), props(&s, 2)];
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 4)}));
+        let result = run(&mut s, "edit.replace", json!({"text": r"(Alpha)\n(beta)", "with": replacement, "regex": true}));
+        assert_eq!(result["replaced"], 1);
+        assert_eq!(s.doc.body.len(), 3);
+        for (i, bidi) in expected.into_iter().enumerate() {
+            let mut wanted = before[i].clone();
+            wanted.bidi = bidi;
+            assert_eq!(props(&s, i), wanted, "paragraph {i}, replacement {replacement}");
+        }
+        assert_eq!(props(&s, 2), before[2], "the following paragraph stays unchanged");
+    }
+}
+
+#[test]
 fn right_arrow_moves_right_across_cells_with_rtl_text_without_bouncing() {
     let mut s = session("", false);
     run(&mut s, "insert.table", json!({"rows": 4, "cols": 4}));

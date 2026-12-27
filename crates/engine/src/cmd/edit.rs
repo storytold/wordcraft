@@ -1,6 +1,7 @@
 //! Undo, clipboard, find & replace, Go To, Format Painter.
 
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::{Path, Pos, StoryRef};
 
@@ -931,8 +932,12 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         let rep = f.rep.unwrap_or_default();
         let spanned = if !s.doc.settings.track_changes { capture_spanned_para_state(&s.doc, &f.a, &f.b) } else { Vec::new() };
         let parts_count = rep.split(['\r', '\u{2029}']).count();
-        super::paste_text(s, &rep)?;
-        restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned);
+        if parts_count > 1 && spanned.len() > 1 {
+            let auto_rtl = super::paste_text_with_auto_rtl(s, &rep)?;
+            restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned, Some(&auto_rtl));
+        } else {
+            super::paste_text(s, &rep)?;
+        }
         s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
     }
@@ -1080,6 +1085,7 @@ fn restore_spanned_para_state(
     start: &Pos,
     parts_count: usize,
     spanned: &[(wordcraft_doc::ParaProps, wordcraft_doc::CharProps)],
+    auto_rtl: Option<&HashSet<(StoryRef, Path)>>,
 ) {
     if parts_count <= 1 || spanned.len() <= 1 {
         return;
@@ -1089,8 +1095,18 @@ fn restore_spanned_para_state(
         let src = if k == parts_count - 1 { &spanned[spanned.len() - 1] } else { spanned.get(k).unwrap_or(&spanned[spanned.len() - 1]) };
         let mut path = prefix.to_vec();
         path.push(i0.saturating_add(k as u32));
-        if let Ok(p) = doc.para_mut(start.story, &wordcraft_doc::Path(path)) {
+        let path = Path(path);
+        // Keep only direction inferred during the paste, never direction the split inherited
+        // from another paragraph. An explicit or inherited direction on the restored style wins.
+        let inferred = auto_rtl.is_some_and(|paths| paths.contains(&(start.story, path.clone())))
+            && src.0.bidi.is_none()
+            && doc.styles.default_para.bidi.is_none()
+            && !doc.styles.chain(src.0.style.as_deref().unwrap_or("Normal")).iter().any(|st| st.para.bidi.is_some());
+        if let Ok(p) = doc.para_mut(start.story, &path) {
             p.props = src.0.clone();
+            if inferred {
+                p.props.bidi = Some(true);
+            }
             p.mark = src.1.clone();
             p.touch();
         }
@@ -1122,7 +1138,7 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
                 at = s.doc.insert_text(&at, part, &props)?;
             }
         }
-        restore_spanned_para_state(&mut s.doc, &a, parts_count, &spanned);
+        restore_spanned_para_state(&mut s.doc, &a, parts_count, &spanned, None);
         keep_place(s, &a, &b, len, &at);
     }
     Ok(())

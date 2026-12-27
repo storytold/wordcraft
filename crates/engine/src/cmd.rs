@@ -441,6 +441,15 @@ pub fn paste_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
     insert_text(s, text, false, None, Pasting::default()).map(|_| ())
 }
 
+/// Paste and remember the paragraphs whose direction this insertion inferred from new text.
+pub(crate) fn paste_text_with_auto_rtl(s: &mut Session, text: &str) -> Result<std::collections::HashSet<(StoryRef, wordcraft_doc::Path)>, CmdError> {
+    let mut auto_rtl = std::collections::HashSet::new();
+    insert_text_recording_rtl(s, text, false, None, Pasting::default(), |at| {
+        auto_rtl.insert((at.story, at.path.clone()));
+    })?;
+    Ok(auto_rtl)
+}
+
 /// [`paste_text`] for a paste that may need the space after sentence punctuation: once a control's
 /// placeholder is gone and the selection deleted, the text gets the same space a pasted fragment
 /// does (see `paste::wants_space`), in the same revision and undo step.
@@ -475,6 +484,17 @@ pub fn type_text_with_lang(s: &mut Session, text: &str, language: Option<&str>) 
 /// right-to-left direction when its first strong letter is RTL, and returns whether content or state
 /// changed.
 fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>, pasting: Pasting) -> Result<InsertEffect, CmdError> {
+    insert_text_recording_rtl(s, text, enter, language, pasting, |_| {})
+}
+
+fn insert_text_recording_rtl(
+    s: &mut Session,
+    text: &str,
+    enter: bool,
+    language: Option<&str>,
+    pasting: Pasting,
+    mut inferred_rtl: impl FnMut(&Pos),
+) -> Result<InsertEffect, CmdError> {
     // Formatting Backspace carried over is for typing at the place it was deleted (#6518).
     if enter {
         s.drop_stale_carried();
@@ -558,6 +578,7 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
             {
                 p.props.bidi = Some(true);
                 p.touch();
+                inferred_rtl(&at);
             }
         }
     }
