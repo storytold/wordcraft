@@ -382,7 +382,7 @@ fn strip_mark(page: &mut Page, drawn: usize, keep_others: bool) {
 
 /// How many times one body paragraph is laid out again for the page numbers of the later pages
 /// it runs onto (#1352).
-const MAX_PAGE_RELAYS: usize = 64;
+pub(crate) const MAX_PAGE_RELAYS: usize = 64;
 
 /// Run `f`, a layout of a paragraph again, with the automatic equation numbers it counted from
 /// (`eq_start`) the first time, and leave the count where it was: laying it out again doesn't
