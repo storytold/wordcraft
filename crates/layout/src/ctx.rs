@@ -479,7 +479,11 @@ impl Ctx<'_> {
         if let Some(h) = self.fitted.get(&key) {
             return *h;
         }
+        // The box's own text isn't on the pages of the paragraph holding it (drawing it sees no
+        // page map either), and the key above leaves the map out.
+        let outer = std::mem::take(&mut self.fields.page_from);
         let h = textbox::fitted_height(self, id, w);
+        self.fields.page_from = outer;
         self.fitted.insert(key, h);
         h
     }

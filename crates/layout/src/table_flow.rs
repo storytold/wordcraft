@@ -12,6 +12,19 @@ use super::{Anchor, Arc, HeightRule, Path, Rect, StoryRef, TableFloat, ViewMode,
 /// Body cell paragraph path → where each new page starts in its text (byte offset, displayed page).
 pub(crate) type CellPages = std::collections::HashMap<Vec<u32>, Vec<(usize, u32)>>;
 
+/// Run `f`, a layout or measurement of the body cell paragraph at `path`, with the pages the
+/// preceding pass found for its continuations as the field context's page map (when it has any).
+pub(crate) fn with_cell_pages<T>(ctx: &mut Ctx, path: &[u32], f: impl FnOnce(&mut Ctx) -> T) -> T {
+    let Some(pages) = ctx.cell_pages.get(path).cloned() else { return f(ctx) };
+    let outer = std::mem::replace(&mut ctx.fields.page_from, pages);
+    let out = f(ctx);
+    ctx.fields.page_from = outer;
+    out
+}
+
+/// The pages of the continuations of each body cell paragraph that has PAGE fields. Like a split
+/// body paragraph (`MAX_PAGE_RELAYS`), a paragraph keeps at most that many entries, its first
+/// placement included: fields in text past the last one keep that entry's page number.
 pub(crate) fn cell_pages(doc: &wordcraft_doc::Document, layout: &super::DocLayout) -> CellPages {
     let mut found = CellPages::new();
     if layout.pages.len() < 2 {

@@ -327,12 +327,11 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
                 let layout = |ctx: &mut Ctx, width, exclusions: &[para::Exclusion], before, label| {
-                    let pages = if in_cell && story == StoryRef::Body && !ctx.cell_pages.is_empty() { ctx.cell_pages.get(&path) } else { None };
-                    let Some(pages) = pages else { return ctx.para_labelled(p, width, table, exclusions, before, label) };
-                    let outer = std::mem::replace(&mut ctx.fields.page_from, pages.clone());
-                    let pl = ctx.para_labelled(p, width, table, exclusions, before, label);
-                    ctx.fields.page_from = outer;
-                    pl
+                    if in_cell && story == StoryRef::Body && !ctx.cell_pages.is_empty() {
+                        crate::table_flow::with_cell_pages(ctx, &path, |ctx| ctx.para_labelled(p, width, table, exclusions, before, label))
+                    } else {
+                        ctx.para_labelled(p, width, table, exclusions, before, label)
+                    }
                 };
                 let mut pl = layout(ctx, width, &[], 0.0, label.clone());
                 // A text frame (a footer's page number in a frame, say) is placed apart, like a
