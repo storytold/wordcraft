@@ -788,6 +788,34 @@ fn nav_query_edits_search_from_the_starting_caret_not_the_document_start() {
 }
 
 #[test]
+fn ctrl_f_with_a_word_selected_keeps_that_word_selected() {
+    let text = "Kilns fire clay. Kilns cool. Kilns warm.";
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), Services::default());
+    app.session.view.nav_pane = true;
+    // A forward selection over the second "Kilns": anchor at its start, focus at its end.
+    let second = text.match_indices("Kilns").nth(1).unwrap().0;
+    app.session.sel =
+        wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(0, second), focus: wordcraft_doc::Pos::body(0, second + "Kilns".len()) };
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.step();
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let release = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers };
+    h.event(key(egui::Key::F, egui::Modifiers::COMMAND));
+    h.event(release(egui::Key::F, egui::Modifiers::COMMAND));
+    h.run_steps(2);
+    let s = &h.state().session;
+    assert_eq!(s.find.results.len(), 3);
+    assert_eq!(s.selected_text(), "Kilns");
+    // The session origin is the start of the selection, so the match found is the selected
+    // word itself (the second hit), not the next one after the end of the selection.
+    assert_eq!(s.sel.ordered(), s.find.results[1]);
+    assert_eq!(s.sel.ordered().0.off, second);
+}
+
+#[test]
 fn find_next_after_nav_pane_search_keeps_nav_pane_highlights() {
     for command in ["edit.findNext", "edit.findPrevious"] {
         let mut app =
