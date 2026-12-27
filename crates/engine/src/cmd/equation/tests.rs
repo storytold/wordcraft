@@ -1248,3 +1248,19 @@ fn undo_keeps_waiting_bold_in_its_own_equation() {
     let runs = runs_bold(&s.doc, &b);
     assert!(runs.iter().any(|r| r.0.contains('y')) && runs.iter().all(|r| !r.1), "{runs:?}");
 }
+
+#[test]
+fn equation_family_survives_native_reopen_and_undo_reports_the_previous_face() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear":"1/2"})).unwrap();
+    let before = s.run("equation.font", &json!({})).unwrap();
+    let requested = "Missing equation family for fallback";
+    let resolved = s.run("equation.setFont", &json!({"family":requested})).unwrap();
+    assert_eq!(resolved["family"], requested);
+    assert_ne!(resolved["effective"], requested);
+    assert_eq!(resolved["fallback"], true);
+    let mut reopened = Session::new(serde_json::from_slice(&serde_json::to_vec(&s.doc).unwrap()).unwrap());
+    assert_eq!(reopened.run("equation.font", &json!({})).unwrap(), resolved);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.run("equation.font", &json!({})).unwrap(), before);
+}

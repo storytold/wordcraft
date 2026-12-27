@@ -438,7 +438,7 @@ fn hostile_trees_never_panic() {
     let runs: Vec<MNode> = (0..2000).map(|i| MNode::Run(MRun { brk: (i % 3 == 0).then_some((i % 256) as u8), ..MRun::new("−+=") })).collect();
     for avail in [0.0, f32::NAN, 1e9] {
         for brk_bin in [BrkBin::Before, BrkBin::After, BrkBin::Repeat] {
-            let mp = MathProps { brk_bin, brk_bin_sub: BrkBinSub::PlusMinus, wrap_indent: f32::INFINITY, wrap_right: avail == 0.0 };
+            let mp = MathProps { font: None, brk_bin, brk_bin_sub: BrkBinSub::PlusMinus, wrap_indent: f32::INFINITY, wrap_right: avail == 0.0 };
             let m = layout_equation(&Math { nodes: runs.clone(), ..Default::default() }, "", &rc(), true, avail, &mp, &mut 0);
             assert!(m.width.is_finite() && m.descent.is_finite());
         }
@@ -454,4 +454,24 @@ fn a_long_text_run_lays_out_in_linear_time() {
     let eq = |n: usize| Math { nodes: vec![MNode::Run(MRun { nor: true, ..MRun::new("a".repeat(n)) })], ..Default::default() };
     let lay = |m: &Math| drop(std::hint::black_box(lay_in(m, "", false, 1e6, &MathProps::default())));
     assert_linear_steps("math text run", 400, eq, lay);
+}
+
+#[test]
+fn equation_fraction_uses_the_documents_requested_family() {
+    crate::test_fonts();
+    // With only bundled faces the resolver can draw ordinary digits in either family.
+    for family in ["Source Sans 3", "JetBrains Mono"] {
+        let props = MathProps { font: Some(family.into()), ..Default::default() };
+        let equation = lay_in(&Math::default(), "1/2", true, 400.0, &props);
+        let faces: Vec<_> = equation
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MItem::Glyphs { face, .. } => Some(face.family.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!faces.is_empty());
+        assert!(faces.iter().all(|face| *face == family), "{family}: {faces:?}");
+    }
 }

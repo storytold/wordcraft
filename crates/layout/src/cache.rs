@@ -156,6 +156,7 @@ pub(crate) fn env_hash(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOpt
     // Theme fonts affect East Asian slot resolution (when `font_ea_theme` is set).
     doc.settings.major_font.hash(&mut h);
     doc.settings.minor_font.hash(&mut h);
+    doc.settings.math.as_ref().and_then(|props| props.font.as_deref()).hash(&mut h);
     doc.settings.theme_ea_script.hash(&mut h);
     doc.passthrough.get("wordcraft:theme.fonts").hash(&mut h);
     // The compatibility mode changes paragraph layout too (widow control in table cells).

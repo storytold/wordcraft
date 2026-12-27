@@ -340,6 +340,12 @@ reaches the app's control channel (see [Open documents](control-protocol.md#open
 app's window keeps showing the document it showed. `screenshot`, `click` and `key` act on the
 window, so they work on the document on screen.
 
+`equation.setFont {"family":"STIX Two Math"}` chooses the document's math family for
+equation layout and PDF output. Use `{"family":null}` to restore the default.
+`equation.font {}` reports the requested `family`, the `effective` face family, whether
+it is a `fallback`, and whether the face has an OpenType math table (`mathTable`).
+Only native JSON documents retain the choice. Saving as DOCX does not write this setting.
+
 `insert.picture` and `insert.icon` leave the caret after the new picture, so typing next doesn't
 replace it; Picture Format commands (`picture.*`, `arrange.*`) still act on it.
 

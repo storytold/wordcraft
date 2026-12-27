@@ -12,6 +12,29 @@ use wordcraft_doc::{InlineObject, Pos};
 use super::{delete_selection, sel_result, split_para};
 use crate::{CmdError, CmdResult, CommandSpec, ImeEditOutcome, MathEdit, Selection, Session, p};
 
+fn font_info(s: &Session) -> Value {
+    let props = s.doc.settings.math.clone().unwrap_or_default();
+    let family = props.family();
+    let (face, table) = wordcraft_fonts::math::resolve_math(family);
+    json!({"family":family, "effective":face.family, "fallback":!face.family.eq_ignore_ascii_case(family),
+           "mathTable":table.is_some(), "nativeOnly":true})
+}
+
+fn set_font(s: &mut Session, v: &Value) -> CmdResult {
+    p::only_keys(v, &["family"])?;
+    let family = match v.get("family") {
+        Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control) => {
+            Some(name.trim().to_owned())
+        }
+        _ => return Err(CmdError::Params("`family` must be a nonempty font name up to 256 bytes or null".into())),
+    };
+    if family.is_some() || s.doc.settings.math.is_some() {
+        s.doc.settings.math.get_or_insert_default().font = family;
+    }
+    Ok(font_info(s))
+}
+
 fn editing(s: &Session) -> Option<&'static str> {
     if s.math.is_none() { Some("not editing an equation") } else { None }
 }
@@ -28,6 +51,15 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("insert.equation", "Equation", "Insert › Symbols", insert)
             .key("Alt+=")
             .params(r#"{"linear"?: string, "latex"?: string, "builtin"?: "pythagoras|area|quadratic|binomial|expansion|euler|derivative|taylor|gaussian|fourier|trig1|trig2|normal|bayes", "display"?: bool, "edit"?: bool (default true)}"#),
+        CommandSpec::new("equation.font", "Get Equation Font", "Equation › Equation Options", |s, _| Ok(font_info(s)))
+            .pure()
+            .params(r#"{} → requested family, effective family, fallback and mathTable for this document"#),
+        CommandSpec::new("equation.setFont", "Set Equation Font", "Equation › Equation Options", set_font)
+            .when(|s| {
+                (s.doc.settings.track_changes || super::protect::enforced(&s.doc))
+                    .then_some("The equation font cannot be changed while tracking changes or under protection.")
+            })
+            .params(r#"{"family": string|null} (document-wide, null restores the default, persisted in native JSON only) → equation.font"#),
         CommandSpec::new("equation.edit", "Edit Equation", "Equation", edit)
             .pure()
             .when(near_equation)

@@ -218,7 +218,7 @@ pub fn layout_equation(
     } else {
         &math.nodes
     };
-    let (face, table) = wordcraft_fonts::math::resolve_math("Cambria Math");
+    let (face, table) = wordcraft_fonts::math::resolve_math(props.family());
     let color = match rc.color {
         TextColor::Rgb(c) => c,
         TextColor::Auto => Rgb::BLACK,
