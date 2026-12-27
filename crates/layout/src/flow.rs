@@ -711,9 +711,11 @@ impl<'a> Flow<'a> {
             && (need > room + 0.01 || chain_overflows(ctx, self.block, self.laid_width, pb.next_starts_page, room))
         {
             // Not one at a page's top below nothing but its own space before: moving it would
-            // leave that page empty (#7468).
+            // leave that page empty (#7468). Nor where the next column or page has no more room
+            // than from here on, as at the top of a section's first column partway down a page.
             if !pb.web
                 && !self.fresh_start(pb)
+                && room > pb.bottom - (pb.y - before) + 0.01
                 && chain_starts_at(ctx, self.block)
                 && chain_meets_kept_lines(ctx, self.block, self.laid_width, pb.bottom - pb.y + 0.01)
             {
@@ -1798,9 +1800,14 @@ fn chain_overflows(ctx: &mut Ctx, block: usize, width: f32, new_page: bool, room
 /// Whether the first paragraph not to fit in `left`, of the keep-with-next chain starting at
 /// `first`, keeps its lines together: the page cannot end inside it, nor before it, as the one
 /// above is kept with it. Without keep lines together Word ends the page there and leaves the
-/// chain where it starts.
+/// chain where it starts. The chain ends at a page or column break: what follows it is not on this
+/// page. Room for the chain's own footnotes is not counted. Labels are the ones the chain is placed
+/// with ([`Ctx::chain_start`]).
 fn chain_meets_kept_lines(ctx: &mut Ctx, first: usize, width: f32, left: f32) -> bool {
-    let mut counters = ctx.counters.clone();
+    let mut counters = match &ctx.chain_start {
+        Some((at, counters)) if *at == first => counters.clone(),
+        _ => ctx.counters.clone(),
+    };
     let mut prev: Option<PrevGap> = None;
     let mut used = 0.0;
     for block in first..first.saturating_add(MAX_CHAIN) {
@@ -1822,14 +1829,15 @@ fn chain_meets_kept_lines(ctx: &mut Ctx, first: usize, width: f32, left: f32) ->
         if !joined(ctx.doc, &ctx.doc.body, block, block.checked_sub(1), None) {
             used += own.top;
         }
-        used += pl.height;
-        if !joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None) {
+        let broken = pl.lines.iter().find(|l| matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak));
+        used += broken.map_or(pl.height, |l| l.top + l.height);
+        if broken.is_none() && !joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None) {
             used += own.bottom;
         }
         if used > left {
             return pl.rp.keep_lines;
         }
-        if !pl.rp.keep_next {
+        if broken.is_some() || !pl.rp.keep_next {
             return false;
         }
         prev = Some(PrevGap::of(&pl.rp, listed));

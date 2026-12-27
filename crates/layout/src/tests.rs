@@ -24592,6 +24592,59 @@ fn keep_with_next_chain_longer_than_the_page_at_a_page_top_with_space_before_sta
     }
 }
 
+/// A chain too long for a column at the top of a two-column section that starts partway down the page
+/// stays in the first column: the second one is no taller, and moving would leave the first empty.
+/// The heading's space before is above it either way.
+#[test]
+fn keep_with_next_chain_longer_than_a_column_stays_in_the_first_one() {
+    crate::test_fonts();
+    let mut d = Document::new();
+    d.body.clear();
+    let para = |text: &str, p: &ParaProps| {
+        let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        x.props = p.clone();
+        x
+    };
+    let plain = ParaProps { space_before: Some(0.0), space_after: Some(0.0), ..Default::default() };
+    d.body.extend((0..5).map(|i| wordcraft_doc::para_block(para(&format!("Text {i}"), &plain))));
+    let mut mark = para("End", &plain);
+    mark.section = Some(Box::new(d.last_section.clone()));
+    d.body.push(wordcraft_doc::para_block(mark));
+    d.last_section.start = wordcraft_doc::section::SectionStart::Continuous;
+    d.last_section.columns.count = 2;
+    let kept = ParaProps { keep_next: Some(true), keep_lines: Some(true), ..plain.clone() };
+    d.body.push(wordcraft_doc::para_block(para("Heading", &ParaProps { space_before: Some(24.0), ..kept.clone() })));
+    d.body.extend((0..120).map(|i| wordcraft_doc::para_block(para(&format!("Line {i}"), &kept))));
+    let l = lay(&d);
+    let (heading, text) = (l.caret(&Pos::body(6, 0)).unwrap(), l.caret(&Pos::body(0, 0)).unwrap());
+    assert_eq!((heading.page, heading.x), (text.page, text.x), "the heading stays in the first column");
+}
+
+/// The text after a page break in a chain's last paragraph is on the next page anyway: it does not
+/// make the chain meet the page bottom at a paragraph that keeps its lines together.
+#[test]
+fn keep_with_next_chain_is_measured_to_a_page_break_in_it() {
+    crate::test_fonts();
+    let pages = |keep: bool| -> Vec<usize> {
+        let mut d = Document::new();
+        d.body.clear();
+        let plain = ParaProps { space_before: Some(0.0), space_after: Some(0.0), ..Default::default() };
+        let kept = ParaProps { keep_next: Some(keep), keep_lines: Some(keep), ..plain.clone() };
+        let para = |text: &str, p: &ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = p.clone();
+            wordcraft_doc::para_block(x)
+        };
+        d.body.extend((0..30).map(|i| para(&format!("Text {i}"), &plain)));
+        d.body.push(para("Heading", &kept));
+        d.body.push(para(&format!("Before{}{}", wordcraft_doc::para::PAGE_BREAK, "after the break ".repeat(600)), &kept));
+        d.body.push(para("Last line", &plain));
+        let l = lay(&d);
+        (0..32).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    assert_eq!(pages(true), pages(false));
+}
+
 /// A keep-with-next chain of more than eight paragraphs that fits on a fresh page but not in what
 /// is left of this one moves over whole: its first paragraph is not left alone at the bottom
 /// (#6593 review). The look-ahead stopped after eight kept paragraphs, so with paragraph spacing merged
