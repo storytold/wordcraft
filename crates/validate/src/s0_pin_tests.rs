@@ -1407,9 +1407,14 @@ fn assert_a8_styles_clean_and_malformed_order(first: &str, second: &str) {
     assert!(matches!(ctb_sel, Resolution::One(e) if e.name == first && !xml_source_complete(&ctb_xml, e)));
     let ctb_report = validate_bytes(&ctb_bytes);
     assert!(!ctb_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{ctb_report:?}");
-    let ctb_mal: Vec<_> =
-        ctb_report.findings.iter().filter(|f| f.rule == "XML-MALFORMED").map(|f| (f.severity, f.evidence, f.part.as_deref())).collect();
-    assert_eq!(ctb_mal, vec![(Severity::Error, Evidence::Inferred, Some(second))], "first={first} second={second}");
+    let ctb_mal: Vec<_> = ctb_report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "XML-MALFORMED")
+        .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+        .collect();
+    let expected_ctb_mal = format!("{second} is not well-formed XML: syntax error: tag not closed: `>` not found before end of input");
+    assert_eq!(ctb_mal, vec![(Severity::Error, Evidence::Inferred, Some(second), expected_ctb_mal.as_str())], "first={first} second={second}");
     assert_eq!(
         ctb_report.coverage_notes,
         vec![
@@ -1436,9 +1441,14 @@ fn assert_a8_styles_clean_and_malformed_order(first: &str, second: &str) {
     assert!(matches!(btc_sel, Resolution::One(e) if e.name == first && xml_source_complete(&btc_xml, e)));
     let btc_report = validate_bytes(&btc_bytes);
     assert!(!btc_report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{btc_report:?}");
-    let btc_mal: Vec<_> =
-        btc_report.findings.iter().filter(|f| f.rule == "XML-MALFORMED").map(|f| (f.severity, f.evidence, f.part.as_deref())).collect();
-    assert_eq!(btc_mal, vec![(Severity::Error, Evidence::Inferred, Some(first))], "first={first} second={second}");
+    let btc_mal: Vec<_> = btc_report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "XML-MALFORMED")
+        .map(|f| (f.severity, f.evidence, f.part.as_deref(), f.message.as_str()))
+        .collect();
+    let expected_btc_mal = format!("{first} is not well-formed XML: syntax error: tag not closed: `>` not found before end of input");
+    assert_eq!(btc_mal, vec![(Severity::Error, Evidence::Inferred, Some(first), expected_btc_mal.as_str())], "first={first} second={second}");
     assert_eq!(
         btc_report.coverage_notes,
         vec![
