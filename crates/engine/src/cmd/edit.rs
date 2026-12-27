@@ -949,6 +949,9 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         let parts_count = rep.split(['\r', '\u{2029}']).count();
         super::paste_text(s, &rep)?;
         restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned);
+        if parts_count > 1 && spanned.len() > 1 {
+            direct_new_paras(s, &f.a);
+        }
         s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
     }
@@ -1108,6 +1111,27 @@ fn restore_spanned_para_state(
         if let Ok(p) = doc.para_mut(start.story, &wordcraft_doc::Path(path)) {
             p.props = src.0.clone();
             p.mark = src.1.clone();
+            p.touch();
+        }
+    }
+}
+
+/// The properties put back over a replacement from `start` to the caret also undo the direction
+/// [`super::paste_text`] took from its letters (#12279). Give it again to the paragraphs that have
+/// no other letters and no direction of their own.
+fn direct_new_paras(s: &mut Session, start: &Pos) {
+    let end = s.sel.focus.clone();
+    let letters = |text: Option<&str>| text.is_some_and(|t| t.chars().any(char::is_alphabetic));
+    for i in start.path.last()..=end.path.last() {
+        let path = start.path.with_last(i);
+        let Some(p) = s.doc.para(start.story, &path) else { continue };
+        let kept = (path == start.path && letters(p.text.get(..start.off))) || (path == end.path && letters(p.text.get(end.off..)));
+        if !kept
+            && super::no_direction_set(s, p)
+            && wordcraft_doc::bidi::first_strong_is_rtl(&p.text)
+            && let Ok(p) = s.doc.para_mut(start.story, &path)
+        {
+            p.props.bidi = Some(true);
             p.touch();
         }
     }

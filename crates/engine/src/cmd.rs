@@ -574,8 +574,12 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
 /// Is the paragraph at `at` still without letters (empty, or only spaces, digits and
 /// punctuation), with no direction set on it, its style chain or the document defaults?
 fn direction_unset(s: &Session, at: &Pos) -> bool {
-    let Some(p) = s.doc.para_at(at) else { return false };
-    if p.props.bidi.is_some() || p.text.chars().any(char::is_alphabetic) || s.doc.styles.default_para.bidi.is_some() {
+    s.doc.para_at(at).is_some_and(|p| !p.text.chars().any(char::is_alphabetic) && no_direction_set(s, p))
+}
+
+/// Do `p` itself, its style chain and the document defaults all leave its direction open?
+fn no_direction_set(s: &Session, p: &wordcraft_doc::Paragraph) -> bool {
+    if p.props.bidi.is_some() || s.doc.styles.default_para.bidi.is_some() {
         return false;
     }
     let style = p.props.style.as_deref().unwrap_or("Normal");

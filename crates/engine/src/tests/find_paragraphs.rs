@@ -204,3 +204,33 @@ fn single_replace_with_soft_break_preserves_following_paragraph_props() {
     assert_eq!(s.doc.body[1].as_para().unwrap().props, p1_before);
     assert_eq!(s.doc.body[2].as_para().unwrap().props, p2_before);
 }
+
+#[test]
+fn single_replace_across_paragraphs_lets_new_rtl_text_set_the_direction() {
+    let (heading, center) = (Some("Heading1"), Some(wordcraft_doc::props::Align::Center));
+    let rtl = Some(true);
+    for (second, direction, query, with, expected) in [
+        // A paragraph whose text is all new takes the direction of that text.
+        ("beta", None, r"(.+)\n(.+)", "$1\\nשלום", [None, rtl]),
+        ("beta", None, r"(.+)\n(.+)", "שלום\\nעולם", [rtl, rtl]),
+        ("beta", None, r"(.+)\n(.+)", "שלום\\n$2", [rtl, None]),
+        // One that keeps letters of its own, or has a direction, stays as it is.
+        ("beta rest", None, r"(Alpha)\nbeta", "$1\\nשלום", [None, None]),
+        ("beta", Some("para.ltr"), r"(.+)\n(.+)", "$1\\nשלום", [None, Some(false)]),
+    ] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": format!("Alpha\n{second}")}));
+        run(&mut s, "para.style", json!({"style": "Heading1"}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(1, 0)}));
+        run(&mut s, "para.alignCenter", json!({}));
+        if let Some(command) = direction {
+            run(&mut s, command, json!({}));
+        }
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 4)}));
+        let result = run(&mut s, "edit.replace", json!({"text": query, "with": with, "regex": true}));
+        assert_eq!(result["replaced"], 1);
+        let [first, last] = [0, 1].map(|i| s.doc.body[i].as_para().unwrap().props.clone());
+        assert_eq!([first.bidi, last.bidi], expected, "{second:?} with {with:?}");
+        assert_eq!((first.style.as_deref(), last.align), (heading, center), "the other properties stay with their paragraphs");
+    }
+}
