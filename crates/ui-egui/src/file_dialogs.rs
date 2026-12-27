@@ -114,8 +114,14 @@ fn embedded_download_name(name: &str, document: Option<&std::path::Path>) -> Str
     }
 }
 
+/// A single answer for the Options row that requested a folder. Only Apply saves it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type FolderReply = std::sync::Arc<std::sync::OnceLock<Result<String, String>>>;
+
 /// What to do with the path picked in a dialog.
 pub(crate) enum AfterPick {
+    #[cfg(not(target_arch = "wasm32"))]
+    DefaultFolder(FolderReply),
     /// Open the picked document from the window showing `document` ([`WordApp::open_file`]).
     OpenDocument { document: u64 },
     /// Insert the picked picture, or replace the pending Change Picture target.
@@ -275,6 +281,22 @@ impl WordApp {
 
     /// Finishes what the dialog `d` was for with its answer `picked`.
     fn finish_dialog(&mut self, d: PendingDialog, picked: Picked) -> Option<Result<Value, String>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let AfterPick::DefaultFolder(reply) = &d.after {
+            // Options covers the status bar. Send failures to the row's inline notice, and
+            // never substitute a different folder by converting a path lossily.
+            let error = match &picked {
+                Picked::Cancelled => None,
+                Picked::Paths(paths) if paths.len() == 1 && paths[0].to_str().is_some() => None,
+                Picked::Failed(reason) => Some(reason.clone()),
+                Picked::Unavailable(cause) => Some(craft::dialogs::ui::UnavailableWords::default().sentence(cause)),
+                _ => Some(tl!("Choose one folder with a valid text path.").to_string()),
+            };
+            if let Some(error) = error {
+                let _ = reply.set(Err(error.clone()));
+                return Some(Err(error));
+            }
+        }
         match picked {
             Picked::Cancelled => Some(self.finish_pick(d.after, None)),
             Picked::Unavailable(cause) => {
@@ -437,6 +459,12 @@ impl WordApp {
     /// Do what the dialog was for with the picked path (`None`: the user cancelled).
     pub(crate) fn finish_pick(&mut self, after: AfterPick, picked: Option<String>) -> Result<Value, String> {
         match after {
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::DefaultFolder(reply) => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                let _ = reply.set(Ok(path));
+                Ok(json!({"picked": true}))
+            }
             AfterPick::OpenDocument { document } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 let r = self.open_file(&path, Some(document));
