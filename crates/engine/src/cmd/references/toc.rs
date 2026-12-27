@@ -2,6 +2,7 @@ use super::{
     Block, CharProps, CmdError, CmdResult, Counters, FieldCode, InlineObject, LevelSuffix, NumFormat, OBJ, Paragraph, Path, Pos, Selection, Session,
     StoryRef, TabAlign, TabLeader, TabStop, Value, delete_selection, p, page_at, page_formats, page_text, sel_result,
 };
+use crate::cmd::citations::leading_breaks;
 
 /// A table-of-contents title is a heading, not document body: longer titles are rejected
 /// instead of laying out megabytes of text (#3720).
@@ -186,7 +187,6 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
         if style.starts_with("TOC") {
             continue;
         }
-        let lead = p.text.bytes().take_while(|b| *b == 0x0C).count();
         let by_style =
             styles.iter().find(|(n, _)| s.doc.styles.get(style).is_some_and(|st| st.name.eq_ignore_ascii_case(n)) || n == style).map(|(_, l)| *l);
         // `Some(9)` direct outline level is body text: "Do Not Show in Table of Contents".
@@ -203,6 +203,7 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             (a..=b).contains(&l).then_some(l)
         });
         if let Some(l) = by_style.or(by_outline).or(if hidden { None } else { by_heading }) {
+            let lead = leading_breaks(&s.doc, &Pos::new(StoryRef::Body, path.clone(), 0));
             // The heading without its tracked-deleted text (#4535).
             if joins {
                 // Its text is known once the paragraphs it takes in are; it keeps this place.
@@ -613,8 +614,9 @@ fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String,
     const MARK: usize = wordcraft_doc::para::OBJ.len_utf8();
     let para = s.doc.para(StoryRef::Body, path).ok_or_else(|| CmdError::Failed("heading is gone".into()))?;
     // Other marks (a cross-reference's `_Ref`, a comment) may come before the `_Toc` one.
-    let old = crate::cmd::citations::start_marks(para).find_map(|(_, o)| match o {
-        InlineObject::BookmarkStart { name } if name.starts_with("_Toc") => Some(name.clone()),
+    // A PAGEREF reads the page where the bookmark starts, so skip marks before the break.
+    let old = crate::cmd::citations::start_marks(para).find_map(|(off, o)| match o {
+        InlineObject::BookmarkStart { name } if off >= lead && name.starts_with("_Toc") => Some(name.clone()),
         _ => None,
     });
     if let Some(name) = old {
@@ -695,7 +697,7 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
         let mut v = Vec::new();
         for e in &entries {
             // TC fields link to their paragraph's start.
-            let lead = s.doc.para(StoryRef::Body, &e.path).map_or(0, |p| p.text.bytes().take_while(|b| *b == 0x0C).count());
+            let lead = leading_breaks(&s.doc, &Pos::new(StoryRef::Body, e.path.clone(), 0));
             v.push(Some(format!("#{}", bookmark_heading(s, &e.path, lead)?)));
         }
         v
