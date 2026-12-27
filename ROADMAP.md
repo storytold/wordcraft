@@ -130,12 +130,12 @@ Weights and evidence per area: [docs/target-app-parity.md](docs/target-app-parit
 | Spanish | es | partial | ~95% |
 | Hindi | hi | partial (interface catalog, native-speaker reviewed; no proofing) | ~75% (2,924 entries plus 1,176 shared; at 217f413 `cargo xtask i18n-report` listed 801 strings without Hindi) |
 | Arabic | ar | partial (catalog + mirrored UI; no kashida; no proofing; native review open) | ~95% |
-| French | fr | partial (interface complete, native-speaker reviewed; spelling from the French Language pack, no grammar marks) | 100% (2,852 entries) |
+| French | fr | partial (interface catalog, native-speaker reviewed; spelling from the French Language pack, no grammar marks) | most (2,852 entries) |
 | Portuguese | pt-br (pt-PT none) | partial | ~95% |
 | Indonesian | id | catalog in `craft-i18n.rev` not yet in `LANGUAGES` (proofing built in) | 0% (in app) |
 | Japanese | ja | partial | ~95% |
 | German | de | partial (#574) | ~95% |
-| Korean | ko | partial (interface catalog; proofing unavailable) | 100% (2,651 entries) |
+| Korean | ko | partial (interface catalog; proofing unavailable) | most (2,651 entries) |
 | Vietnamese | vi | partial (#1434) | ~95% |
 
 Also shipped in `crates/ui-egui/src/i18n.rs` (`LANGUAGES`, 36 offered UI languages incl. English; 44 locales with `wordcraft.tsv` at `craft-i18n.rev` `2ec83380`): Traditional Chinese (`zh-hant`), Ukrainian (`uk`), Serbian (`sr`, `sr-latn`, #250), Russian (`ru`), Polish (`pl`), Bulgarian (`bg`), Swedish (`sv`), Slovenian (`sl`), Estonian (`et`), Italian (`it`, #594), Czech (`cs`), Turkish (`tr`), Hungarian (`hu`), Croatian (`hr`, #1271), Dutch (`nl`), Danish (`da`), Romanian (`ro`), Bosnian (`bs`), Gujarati (`gu`), Bengali (`bn`), Marathi (`mr`), Telugu (`te`), Malayalam (`ml`) and Odia (`or`).

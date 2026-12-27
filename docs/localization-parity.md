@@ -65,7 +65,7 @@ shared items below.
 | Spanish | es | 2,526 entries; 98% / ~95% | most | Latin ✅ | no | partial | 1–2 |
 | Hindi | hi | 2,924 entries plus 1,176 shared (craft-i18n `locales/hi/wordcraft.tsv`, `common.tsv`) | most; newer panes English | Devanagari interface face (craft-fonts Noto Sans Devanagari); document shaping via HarfRust; no hyphenation; no proofing | yes | partial | 2–4 (proofing, hyphenation) |
 | Arabic | ar | 2,765 entries (craft-i18n `locales/ar/wordcraft.tsv`); 98% / ~95% | most; newer panes English | shaping, joining, lam-alef, bidi ✅ (#207); letters join across a change of formatting and past hidden or deleted text ✅ (#4093); mirrored UI ✅ (#1195; dialogs, tables and galleries read right to left); Arabic UI font fallback; no kashida; no proofing | no | partial | 2–4 (review + kashida/proofing elsewhere) |
-| French | fr | 2,852 entries | all | Latin ✅ | no | partial (spelling and suggestions from the French Language pack, elided forms first: `Jadore` → `J'adore`; no grammar marks) | 1–2 (grammar) |
+| French | fr | 2,852 entries | most; newer strings English | Latin ✅ | no | partial (spelling and suggestions from the French Language pack, elided forms first: `Jadore` → `J'adore`; no grammar marks) | 1–2 (grammar) |
 | Portuguese | pt-br (pt-PT none) | 2,823 entries; 98% / ~95% (pt-BR) | most | Latin ✅ | no | partial | 2–4 (pt-BR finish + pt-PT) |
 | Indonesian | id | 0 | ❌ | Latin ✅ | no | none | 3–4 |
 | Japanese | ja | 2,308 entries; 98% / ~95% | most | CJK ✅, IME ✅; ruby (Phonetic Guide) over its base text, kept by HTML export/import (#1681); word count counts each Han ideograph and kana as a word, not punctuation (#4547); no vertical text or document grid | no | partial | 3–5 |
@@ -102,7 +102,7 @@ Slovenian proofing is not included.
 Bosnian (`bs-BA` system locales, `{"value":"bs"}`) is Latin script; Cyrillic Bosnian stays in English. Its craft-i18n catalog has 2,637 WordCraft entries plus the shared catalog, with `one|few|other` plural rows. The catalog is an AI-assisted draft not yet reviewed by a native speaker; Bosnian proofing is not included; terminology: [`localization-bs.md`](localization-bs.md).
 Hindi (`hi-IN` system locales, `{"value":"hi"}`) is Devanagari script, drawn by the craft-fonts Noto Sans Devanagari interface face. Its craft-i18n catalog has 2,924 WordCraft entries plus the 1,176-entry shared catalog (`common.tsv`), an AI-assisted draft reviewed by a native speaker. Hindi proofing is not included, so the Hindi interface doesn't set the language of new documents.
 Gujarati (`gu-IN` system locales, `{"value":"gu"}`) is drawn by the craft-fonts Noto Sans Gujarati interface face. Its craft-i18n catalog has 2,724 WordCraft entries plus the 1,308-entry shared catalog (`common.tsv`), an AI-assisted draft reviewed by a native speaker. Gujarati text is proofed by craft-proof: generic grammar checks and hyphenation between aksharas, and spelling when a Hunspell `gu_IN` dictionary is installed (not bundled). The Gujarati interface doesn't set the language of new documents. The web build embeds no Gujarati, Devanagari, Arabic or Korean face, so there a Gujarati, Hindi, Arabic or Korean browser language doesn't pick the interface by itself; each stays a choice in Options.
-Bengali (`bn`), Marathi (`mr`), Telugu (`te`), Malayalam (`ml`) and Odia (`or`) follow their `-IN` system locales (`bn-BD` too) and `{"value":"bn"}` and so on. The interface text is drawn by the craft-fonts Noto Sans faces for each script. WordCraft entries plus shared ones: Bengali 3,241 plus 1,325; Marathi 3,229 plus 1,308; Telugu 3,242 plus 1,307; Malayalam 3,237 plus 1,309; Odia 3,236 plus 1,309. All five are AI-assisted drafts no native speaker has reviewed. None of them sets the language of new documents. Known gap: HarfRust draws the Bengali ra-phala (`্র`, as in `ত্র`) unjoined, although the face has the joined forms. The web build embeds no face for these scripts (nor for Gujarati, Hindi, Arabic or Korean), so there it doesn't start in them by itself; they can still be chosen in Options.
+Bengali (`bn`), Marathi (`mr`), Telugu (`te`), Malayalam (`ml`) and Odia (`or`) follow their `-IN` system locales (`bn-BD` too) and `{"value":"bn"}` and so on. The interface text is drawn by the craft-fonts Noto Sans faces for each script. WordCraft entries plus shared ones: Bengali 3,241 plus 1,325; Marathi 3,229 plus 1,308; Telugu 3,242 plus 1,307; Malayalam 3,237 plus 1,309; Odia 3,236 plus 1,309. All five are AI-assisted drafts no native speaker has reviewed. None of them sets the language of new documents. Known gap: HarfRust draws the Bengali ra-phala (`্র`, as in `ত্র`) unjoined, although the face has the joined forms. The web build embeds no face for these scripts (nor for Gujarati, Hindi, Arabic or Korean), so there it doesn't start in them by itself but in the next preferred language it offers, or in English. They can still be chosen in Options, where their text shows as boxes.
 Hungarian follows `hu-HU` system locales and `{"value":"hu"}`, with a catalog of 2,590 entries, including
 built-in style names shown translated and the citation style names. Hungarian proofing is not included; terminology and conventions:
 [`localization-hu.md`](localization-hu.md).
@@ -160,9 +160,9 @@ checked in ~0.6 s, and 1.63% of the words are marked, almost all of them names o
 and companies (2.96% before the supplement and the compound rules). Not yet: a Russian thesaurus,
 Russian AutoCorrect, agreement checks.
 
-Italian (`it`, #594) follows `it`, `it-IT` and `it-CH` system locales. Its catalog has every key of
-the others plus 51 strings that are wrapped in `tl!` but were in no catalog yet (File › Info
-properties, the File › Home greeting, list levels, Equation tab gallery and tooltips). Ribbon tabs,
+Italian (`it`, #594) follows `it`, `it-IT` and `it-CH` system locales. Its catalog has 2,811 entries, among
+them the File › Info properties, the File › Home greeting, list levels, and the Equation tab gallery and
+tooltips; strings it lacks show in English. Ribbon tabs,
 groups and command names use the names Italian Word users know (feature names, as `AGENTS.md`
 allows); all other text is written from the meaning of the English. Italian proofing: see the table above.
 
@@ -287,7 +287,7 @@ WordCraft keeps 2,54 cm).
 | Mirrored (right-to-left) interface for Arabic and Hebrew | 8–12 (Arabic done #1195; Hebrew remains) | Ribbon, panes, dialogs, rulers |
 | Vertical text, ruby, document grid (Chinese, Japanese, Korean) | counted in [layout-parity.md](layout-parity.md) | |
 | Proofing dictionaries, grammar and hyphenation for the 11 non-English key languages | 20–40 | Open dictionaries only (licence check per dictionary); issues #25, #40, #100. Per-run languages, the Hunspell-style affix engine and the TeX pattern reader landed with Polish, so a language with an open Hunspell dictionary and hyphenation patterns is mostly data plus grammar rules |
-| Native-speaker review of every catalog | human | Swedish: terminology and the running app reviewed (2026-10-13); Italian reviewed (2026-10-14); the others not yet |
+| Native-speaker review of every catalog | human | Swedish: terminology and the running app reviewed (2026-10-13); Italian (2026-10-14), French, Croatian, Hindi and Gujarati reviewed; the others, among them the Bengali, Marathi, Telugu, Malayalam and Odia drafts, not yet |
 
 ## Revision history
 
