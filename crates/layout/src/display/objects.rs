@@ -468,7 +468,12 @@ fn text_glyphs(
         // `face_runs` returns slices of `text`, so `s` starts at its byte offset within `text`.
         let base = (s.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
         for (piece, lv) in level_pieces(s, &levels, base) {
-            let shaped = wordcraft_fonts::shape_run(face.get(), piece, &[], |c| c, lv % 2 == 1);
+            let at = (piece.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
+            let around = wordcraft_fonts::ShapeContext {
+                before: text.get(..at).unwrap_or(""),
+                after: text.get(at.saturating_add(piece.len())..).unwrap_or(""),
+            };
+            let shaped = wordcraft_fonts::shape_run_in(face.get(), piece, &[], |c| c, lv % 2 == 1, around);
             if !shaped.is_empty() {
                 runs.push((face, piece, lv, shaped));
             }
