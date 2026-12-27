@@ -557,14 +557,29 @@ impl Document {
     /// The innermost content control holding `p`.
     pub fn control_at(&self, p: &Pos) -> Option<ControlRange> {
         let para = self.para_at(p)?;
-        // A control range ends at a marker in a paragraph. If the last top-level
-        // paragraph has no markers, no earlier control can reach it. This avoids
-        // walking the growing story for every paragraph typed at its end (#3973).
-        let last = p.path.0.len() == 1 && self.story(p.story).is_some_and(|blocks| p.path.last() + 1 == blocks.len());
-        if !para.objects.iter().any(|o| matches!(o, InlineObject::ControlStart { .. } | InlineObject::ControlEnd))
-            && (last || !self.story_has_controls(p.story))
-        {
-            return None;
+        if !para.objects.iter().any(|o| matches!(o, InlineObject::ControlStart { .. } | InlineObject::ControlEnd)) {
+            if let [index] = p.path.0.as_slice() {
+                // In a marker-free top-level paragraph a containing range needs a start
+                // before it AND an end after it. Check just the shorter side. Markers in
+                // table cells pair within their own block list and cannot enclose this point.
+                let blocks = self.story(p.story)?;
+                let (before, rest) = blocks.split_at(*index as usize);
+                let after = &rest[1..]; // para_at above found the current block.
+                let look_back = before.len() <= after.len();
+                let side = if look_back { before } else { after };
+                if !side.iter().any(|block| {
+                    crate::work::steps(1);
+                    block.as_para().is_some_and(|p| {
+                        p.objects
+                            .iter()
+                            .any(|o| if look_back { matches!(o, InlineObject::ControlStart { .. }) } else { matches!(o, InlineObject::ControlEnd) })
+                    })
+                }) {
+                    return None;
+                }
+            } else if !self.story_has_controls(p.story) {
+                return None;
+            }
         }
         self.control_ranges(p.story)
             .into_iter()
