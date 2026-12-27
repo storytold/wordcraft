@@ -2559,8 +2559,10 @@ fn s0_drawing_para(rel_id: &str, doc_pr_id: u32) -> String {
     )
 }
 
-/// A15: a proven-unused mismatched media part is neither detected nor assessed and consumes ZERO
-/// decode budget, leaving the full allowance for a neighbouring in-use mismatched image.
+/// A15: a proven-unused mismatched media part skips alternate-image assessment and consumes ZERO
+/// decode budget, leaving the full allowance for a neighbouring in-use mismatched image. (Pins
+/// observable assessment and budget effects only; `codecs::detect` call count on unused parts is
+/// not observable without production instrumentation.)
 #[test]
 fn s0_a15_unused_media_mismatch_spends_no_decode_budget() {
     let jpeg = s0_test_jpeg(16);
@@ -2595,22 +2597,53 @@ fn s0_a15_unused_media_mismatch_spends_no_decode_budget() {
         d.build()
     };
 
+    fn all_findings(r: &Report) -> Vec<(&'static str, Severity, Evidence, Option<&str>, &str)> {
+        r.findings.iter().map(|f| (f.rule, f.severity, f.evidence, f.part.as_deref(), f.message.as_str())).collect()
+    }
+
     // Unused `first.png` spends 0 decode bytes, so `drawn.png` gets the exact `jpeg_cost` budget.
     let unused_report = validate_bytes_limited(&build_pkg(false), Limits { total_bytes: jpeg_cost, ..Limits::default() });
     assert_eq!(unused_report.verdict, Verdict::Pass, "{unused_report:?}");
     assert!(unused_report.coverage_notes.is_empty(), "{:?}", unused_report.coverage_notes);
-    let magic_parts: Vec<(Option<&str>, Severity)> =
-        unused_report.findings.iter().filter(|f| f.rule == "MEDIA-MAGIC").map(|f| (f.part.as_deref(), f.severity)).collect();
-    assert_eq!(magic_parts, vec![(Some("word/media/drawn.png"), Severity::Warning), (Some("word/media/first.png"), Severity::Warning)]);
+    assert_eq!(
+        all_findings(&unused_report),
+        vec![
+            (
+                "MEDIA-MAGIC",
+                Severity::Warning,
+                Evidence::Inferred,
+                Some("word/media/drawn.png"),
+                "word/media/drawn.png does not have the magic bytes of a png file",
+            ),
+            (
+                "MEDIA-MAGIC",
+                Severity::Warning,
+                Evidence::Inferred,
+                Some("word/media/first.png"),
+                "word/media/first.png does not have the magic bytes of a png file",
+            ),
+        ]
+    );
 
     // Control: when `first.png` IS drawn under the exact same `jpeg_cost` budget, assessing it
     // exhausts the budget and stops assessment of `drawn.png`.
     let both_drawn = validate_bytes_limited(&build_pkg(true), Limits { total_bytes: jpeg_cost, ..Limits::default() });
     assert_eq!(both_drawn.verdict, Verdict::Incomplete, "{both_drawn:?}");
-    assert!(
-        both_drawn.coverage_notes.iter().any(|n| n.contains("word/media/drawn.png") && n.contains("alternate image decode budget")),
-        "{:?}",
-        both_drawn.coverage_notes
+    assert_eq!(
+        all_findings(&both_drawn),
+        vec![(
+            "MEDIA-MAGIC",
+            Severity::Warning,
+            Evidence::Inferred,
+            Some("word/media/first.png"),
+            "word/media/first.png does not have the magic bytes of a png file",
+        )]
+    );
+    assert_eq!(
+        both_drawn.coverage_notes,
+        vec![
+            "MEDIA-MAGIC: alternate image assessment stopped at word/media/drawn.png at a validator bound (alternate image decode budget); the pixels there were not assessed, so the signature mismatch was not graded",
+        ]
     );
 }
 
@@ -2726,29 +2759,60 @@ fn s0_a16_paused_tiff_walks_tight_vs_sufficient_budget_both_orders() {
 
     let tiff_first_pkg = build_pair(true);
     let jpeg_first_pkg = build_pair(false);
-    fn summary(r: &Report) -> Vec<(Option<&str>, Severity)> {
-        r.findings.iter().filter(|f| f.rule == "MEDIA-MAGIC").map(|f| (f.part.as_deref(), f.severity)).collect()
+    fn all_findings(r: &Report) -> Vec<(&'static str, Severity, Evidence, Option<&str>, &str)> {
+        r.findings.iter().map(|f| (f.rule, f.severity, f.evidence, f.part.as_deref(), f.message.as_str())).collect()
     }
 
-    // 1. Tight allowance (`base_tiff_cost.max(jpeg_cost)`, strictly below their sum): the first
-    // entry in ZIP order claims its initial step and the second hits the decode budget stop.
+    let tiff_finding = (
+        "MEDIA-MAGIC",
+        Severity::Error,
+        Evidence::Inferred,
+        Some("word/media/tiff.png"),
+        "word/media/tiff.png does not have the magic bytes of a png file",
+    );
+    let jpeg_finding = (
+        "MEDIA-MAGIC",
+        Severity::Warning,
+        Evidence::Inferred,
+        Some("word/media/jpeg.png"),
+        "word/media/jpeg.png does not have the magic bytes of a png file",
+    );
+    let tiff_malformed_note = "MEDIA-MAGIC: TIFF directory assessment stopped at word/media/tiff.png because its directories are malformed or cyclic; affected signature mismatches kept their Error grade";
+    let tiff_depth_bound_note = "MEDIA-MAGIC: TIFF directory traversal at word/media/tiff.png also reached a validator bound (TIFF directory depth bound); unexplored branches were not examined";
+    let tiff_budget_bound_note = "MEDIA-MAGIC: TIFF directory traversal at word/media/tiff.png also reached a validator bound (alternate image decode budget); unexplored branches were not examined";
+    let jpeg_budget_note = "MEDIA-MAGIC: alternate image assessment stopped at word/media/jpeg.png at a validator bound (alternate image decode budget); the pixels there were not assessed, so the signature mismatch was not graded";
+    let tiff_budget_note = "MEDIA-MAGIC: alternate image assessment stopped at word/media/tiff.png at a validator bound (alternate image decode budget); the pixels there were not assessed, so the signature mismatch was not graded";
+
+    // 1. Tight allowance (`base_tiff_cost.max(jpeg_cost)`, strictly below their sum): pin each
+    // entry order's complete verdict, findings, and exact coverage notes separately.
     let one_only_budget = base_tiff_cost.max(jpeg_cost);
     assert!(one_only_budget < base_tiff_cost + jpeg_cost);
     let tight_tf = validate_bytes_limited(&tiff_first_pkg, Limits { total_bytes: one_only_budget, ..Limits::default() });
     let tight_jf = validate_bytes_limited(&jpeg_first_pkg, Limits { total_bytes: one_only_budget, ..Limits::default() });
-    assert_eq!(tight_tf.verdict, Verdict::Fail, "{tight_tf:?}");
-    assert_eq!(summary(&tight_tf), vec![(Some("word/media/tiff.png"), Severity::Error)]);
-    assert!(tight_tf.coverage_notes.iter().any(|n| n.contains("word/media/jpeg.png") && n.contains("alternate image decode budget")));
-    assert_eq!(tight_jf.verdict, Verdict::Incomplete, "{tight_jf:?}");
-    assert_eq!(summary(&tight_jf), vec![(Some("word/media/jpeg.png"), Severity::Warning)]);
-    assert!(tight_jf.coverage_notes.iter().any(|n| n.contains("word/media/tiff.png") && n.contains("alternate image decode budget")));
 
-    // 2. Sufficient initial allowance (`base_tiff_cost + jpeg_cost`): both ZIP orders agree
-    // byte-for-byte on verdict, findings, and coverage notes.
+    assert_eq!(tight_tf.verdict, Verdict::Fail, "{tight_tf:?}");
+    assert_eq!(all_findings(&tight_tf), vec![tiff_finding]);
+    assert_eq!(tight_tf.coverage_notes, vec![jpeg_budget_note, tiff_malformed_note, tiff_depth_bound_note]);
+
+    assert_eq!(tight_jf.verdict, Verdict::Incomplete, "{tight_jf:?}");
+    assert_eq!(all_findings(&tight_jf), vec![jpeg_finding]);
+    assert_eq!(tight_jf.coverage_notes, vec![tiff_budget_note]);
+
+    let tight_tf_json = serde_json::to_vec(&tight_tf);
+    let tight_jf_json = serde_json::to_vec(&tight_jf);
+    assert!(tight_tf_json.is_ok() && tight_jf_json.is_ok());
+    assert_ne!(tight_tf_json.ok(), tight_jf_json.ok(), "tight-budget serialized reports must diverge by ZIP order");
+
+    // 2. Sufficient initial allowance (`base_tiff_cost + jpeg_cost`): compare COMPLETE serialized
+    // reports byte-for-byte across both ZIP entry orders, plus pin exact findings and notes.
     let suff_tf = validate_bytes_limited(&tiff_first_pkg, Limits { total_bytes: base_tiff_cost + jpeg_cost, ..Limits::default() });
     let suff_jf = validate_bytes_limited(&jpeg_first_pkg, Limits { total_bytes: base_tiff_cost + jpeg_cost, ..Limits::default() });
-    assert_eq!(suff_tf.verdict, suff_jf.verdict);
-    assert_eq!(summary(&suff_tf), summary(&suff_jf));
-    assert_eq!(suff_tf.coverage_notes, suff_jf.coverage_notes);
-    assert_eq!(summary(&suff_tf), vec![(Some("word/media/jpeg.png"), Severity::Warning), (Some("word/media/tiff.png"), Severity::Error)]);
+    let suff_tf_json = serde_json::to_vec(&suff_tf);
+    let suff_jf_json = serde_json::to_vec(&suff_jf);
+    assert!(suff_tf_json.is_ok() && suff_jf_json.is_ok());
+    assert_eq!(suff_tf_json.ok(), suff_jf_json.ok(), "sufficient-budget serialized reports must be byte-for-byte identical");
+    assert_eq!(suff_tf, suff_jf);
+    assert_eq!(suff_tf.verdict, Verdict::Fail);
+    assert_eq!(all_findings(&suff_tf), vec![jpeg_finding, tiff_finding]);
+    assert_eq!(suff_tf.coverage_notes, vec![tiff_malformed_note, tiff_budget_bound_note]);
 }
