@@ -28,6 +28,8 @@ How WordCraft looks and feels next to Word: ribbon, dialogs, panes, keyboard, mo
 Typing behaviour has its own checklist ([`typing-parity.md`](typing-parity.md)). All assets are our
 own (`AGENTS.md`: no Microsoft iconography, ever).
 
+> **Compare Documents** · 2026-12-16 · `review.compare` reports zero changes for identical copies with pending run, paragraph mark or paragraph formatting (#11010).
+
 > **Comments pane** · 2026-12-18 · Select and copy text from a resolved comment without reopening it (#11351).
 
 > **Shape Format update** · 2026-12-17 · Shape Format › Arrange now includes the Group menu used by Layout and Picture Format (#7018).
@@ -476,6 +478,7 @@ View › Macros and the tools.macros command report the failing step by its posi
 | 2026-10-11 | trivial | Selection by units: double-click and drag extends by whole words, triple-click and drag by paragraphs, Ctrl/⌘+click and drag by sentences; `select.dragUnit` (#549) |
 | 2026-10-12 | trivial | Selection bar: clicks in the left margin select the line, paragraph or document, drags select whole lines, Shift+click extends by lines; `select.line {"pos"}`, `select.dragUnit` units `line` and `document` (#856) |
 | 2026-10-13 | trivial | Right-click on a table of contents entry offers Update Field, which updates the whole table (`references.updateToc`); the Update Table of Contents choice (page numbers only) is still missing (#1197) |
+| 2026-12-16 | trivial | Compare preserves the original formatting revision and its author when restoring it to a matched paragraph (#11010). |
 | 2026-10-11 | trivial | Compare / Combine Documents (original and revised document, label changes with, comparison settings, word or character level, show changes in) and AutoCorrect Options (replacement list, capitalization, exceptions, AutoFormat As You Type, Math AutoCorrect) dialogs; Restrict Editing pane (formatting and editing restrictions, exceptions for everyone, password); modal dialog rows merged into one (#412) |
 | 2026-10-11 | trivial | Line Numbers, Hyphenation (with Manual Hyphenation), Language, Envelopes and Labels dialogs (#407); the three duplicated modal-dialog rows merged into one |
 | 2026-10-11 | trivial | Accessibility pane (errors/warnings/tips, jump-to, fixes) and Alt Text pane, opened from Picture/Shape Format › Accessibility and right-click › View Alt Text… (#386) |
