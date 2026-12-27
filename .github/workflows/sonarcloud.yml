@@ -20,7 +20,7 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
       # Same craft-fonts commit as ci.yml: the UI glyph tests need its CJK and Arabic fonts.
-      fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      fonts-ref: c1db6d1a8ed772191241c3d185e2104be84d8691
     secrets:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
       SONAR_CLOUD_PAT: ${{ secrets.SONAR_CLOUD_PAT }}

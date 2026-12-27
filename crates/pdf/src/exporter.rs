@@ -141,7 +141,8 @@ impl Exporter<'_> {
         }
         let v = build_vector(bytes).map(Arc::new);
         if v.is_none() {
-            log::warn!("PDF: metafile `{key}` could not be read");
+            // The key comes from the document: quoted and escaped, it stays one log record.
+            log::warn!("PDF: metafile {key:?} could not be read");
         }
         self.vectors.insert(key.to_string(), v.clone());
         v
@@ -156,7 +157,7 @@ impl Exporter<'_> {
         }
         let img = self.doc.media.get(key).and_then(|d| load_image(d, fx));
         if img.is_none() {
-            log::warn!("PDF: picture `{key}` could not be decoded");
+            log::warn!("PDF: picture {key:?} could not be decoded");
         }
         self.images.insert(cache_key, img.clone());
         img

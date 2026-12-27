@@ -144,7 +144,7 @@ fn arrows_cross_a_wrapped_field_result() {
         for (from, dir, to) in [(Pos::body(1, 0), 1, 2), (Pos::body(1, after), -1, 0)] {
             let (mut pos, mut goal) = (from, None);
             for _ in 0..lines {
-                let (next, gx) = l.vertical(&pos, goal, dir, 0).unwrap();
+                let (next, gx, _) = l.vertical(&pos, goal, dir, 0).unwrap();
                 assert_ne!(next, pos, "the caret moves ({tail:?}, {dir})");
                 (pos, goal) = (next, Some(gx));
                 if pos.path.0 != vec![1] {
@@ -231,7 +231,7 @@ fn arrows_cross_a_wrapped_field_result_over_pages() {
         for (from, dir, to) in [(Pos::body(1, 0), 1, 2), (Pos::body(1, after), -1, 0)] {
             let (mut pos, mut goal) = (from, None);
             for _ in 0..lines {
-                let (next, gx) = l.vertical(&pos, goal, dir, 0).unwrap();
+                let (next, gx, _) = l.vertical(&pos, goal, dir, 0).unwrap();
                 assert_ne!(next, pos, "the caret moves ({height} pt, {dir})");
                 (pos, goal) = (next, Some(gx));
                 if pos.path.0 != vec![1] {

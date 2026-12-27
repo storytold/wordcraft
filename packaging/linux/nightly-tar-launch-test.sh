@@ -32,7 +32,7 @@ expect() {
   local root="$1" actual
   shift
   actual=$(env -i HOME="$home" PATH="/usr/bin:/bin" "$work/tar/wordcraft" "$@")
-  [ "$actual" = "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$root" -- "$@")" ] || {
+  [[ "$actual" = "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$root" -- "$@")" ]] || {
     printf 'expected:\n%s\nactual:\n%s\n' \
       "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$root" -- "$@")" "$actual" >&2
     exit 1
@@ -43,7 +43,7 @@ expect_query() {
   local root="$1" actual
   for flag in --version -V; do
     actual=$(env -i HOME="$home" PATH="/usr/bin:/bin" "$work/tar/wordcraft" "$flag")
-    [ "$actual" = "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$root" --version)" ] || {
+    [[ "$actual" = "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$root" --version)" ]] || {
       printf 'expected:\n%s\nactual:\n%s\n' \
         "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$root" --version)" "$actual" >&2
       exit 1
@@ -57,18 +57,18 @@ expect_query "$home/.local/share/$identity"
 
 data="$work/xdg data with space"
 actual=$(env -i HOME="$home" XDG_DATA_HOME="$data" PATH="/usr/bin:/bin" "$work/tar/wordcraft" 'x.docx')
-[ "$actual" = "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$data/$identity" -- x.docx)" ]
-[ ! -e "$data" ] || { echo "FAIL: the launcher created the profile folder" >&2; exit 1; }
+[[ "$actual" = "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$data/$identity" -- x.docx)" ]]
+[[ ! -e "$data" ]] || { echo "FAIL: the launcher created the profile folder" >&2; exit 1; }
 
 # The ArtCraft Launcher names its own profile and per-install root: the argv goes to the GUI unchanged.
 actual=$(env -i HOME="$home" PATH="/usr/bin:/bin" "$work/tar/wordcraft" \
   --launch-profile nightly-v1 --profile-root "$work/launcher profile with space" -- 'a.docx')
-[ "$actual" = "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$work/launcher profile with space" -- a.docx)" ]
+[[ "$actual" = "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$work/launcher profile with space" -- a.docx)" ]]
 
 # The launcher found through PATH still resolves the GUI beside itself.
 mkdir -p "$work/elsewhere"
 actual=$(cd "$work/elsewhere" && env -i HOME="$home" PATH="$work/tar:/usr/bin:/bin" wordcraft 'x.docx')
-[ "$actual" = "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$home/.local/share/$identity" -- x.docx)" ]
+[[ "$actual" = "$(printf '<%s>\n' --launch-profile nightly-v1 --profile-root "$home/.local/share/$identity" -- x.docx)" ]]
 
 # The flat tar nightly.sh stages: `wordcraft` beside `wordcraft-bin`, nothing else.
 source="$HERE/nightly.sh"

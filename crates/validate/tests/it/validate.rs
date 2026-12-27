@@ -6,10 +6,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::{
-    CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_CUSTOM_PROPS, CT_CUSTOMXML_PROPS, CT_ENDNOTES, CT_FONT_TABLE, CT_FOOTER,
-    CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_MACRO_MAIN, CT_MACRO_TEMPLATE_MAIN, CT_MAIN, CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES,
-    CT_TEMPLATE_MAIN, CT_WEB_SETTINGS, Doc, add_header, claim_entry_method, content_types_xml, corrupt_entry_data, document_xml, ns, rels_xml,
-    replace_all, rich_content_types, utf16_le_with_bom,
+    CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_CORE_PROPS, CT_CUSTOM_PROPS, CT_CUSTOMXML_PROPS, CT_ENDNOTES, CT_FONT_TABLE,
+    CT_FOOTER, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_MACRO_MAIN, CT_MACRO_TEMPLATE_MAIN, CT_MAIN, CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES,
+    CT_TEMPLATE_MAIN, CT_WEB_SETTINGS, Doc, REL_CORE_PROPS, add_header, claim_entry_method, content_types_xml, corrupt_entry_data, document_xml, ns,
+    rels_xml, replace_all, rich_content_types, utf16_le_with_bom,
 };
 use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict, validate_bytes, validate_path};
 
@@ -21,7 +21,7 @@ const W16CID_NS: &str = "http://schemas.microsoft.com/office/word/2016/wordml/ci
 const DS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
 
 /// Every rule id a minimal, fully checkable package runs, in the documented order.
-/// `COMMENTEX-LINK` and `DML-COORDINATE` require their respective input markup.
+/// `COMMENTEX-LINK`, `COREPROP-TIMESTAMP`, and `DML-COORDINATE` require their respective input parts/markup.
 const ALL_CHECKS: &[&str] = &[
     "PKG-NOT-ZIP",
     "PKG-DUP-ENTRY",
@@ -176,13 +176,138 @@ fn compound_file(streams: &[&str]) -> Vec<u8> {
     cf.into_inner().into_inner()
 }
 
-/// A password-protected package is a compound file, not damage: the verdict is Incomplete with a note.
+/// An encrypted package is a compound file, not damage: the verdict is Incomplete with a note.
 #[test]
 fn encrypted_package_is_incomplete_not_corrupt() {
     let report = validate_bytes(&compound_file(&["EncryptionInfo", "EncryptedPackage"]));
     assert_eq!(report.verdict, Verdict::Incomplete);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
-    assert!(report.coverage_notes.iter().any(|n| n.contains("password-protected") && n.contains("not examined")), "{:?}", report.coverage_notes);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("encrypted") && n.contains("not examined")), "{:?}", report.coverage_notes);
+}
+
+/// A version 3 or 4 compound file holding `streams`, `EncryptedPackage` in regular sectors.
+fn encrypted_file(version: craft_cfb::Version, streams: &[&str]) -> Vec<u8> {
+    let mut w = craft_cfb::Writer::new(version);
+    for &name in streams {
+        let len = if name == "EncryptedPackage" { 8192 } else { 12 };
+        w.stream(craft_cfb::Writer::ROOT, name, vec![7; len]).unwrap();
+    }
+    w.finish()
+}
+
+/// Overwrite the little-endian `u32` at `at`.
+fn put(f: &mut [u8], at: usize, value: u32) {
+    f[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Where the (only) FAT sector of a small compound file holds the entry of `sector`.
+fn fat_at(f: &[u8], ss: usize, sector: u32) -> usize {
+    (u32::from_le_bytes(f[76..80].try_into().unwrap()) as usize + 1) * ss + sector as usize * 4
+}
+
+/// Move the `nth` (0 or 1) directory sector to the end of the file, as some writers lay it out.
+/// Returns where it now starts.
+fn move_directory_sector_last(f: &mut Vec<u8>, ss: usize, nth: usize) -> usize {
+    let read = |f: &[u8], at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
+    let pointer = if nth == 0 { 48 } else { fat_at(f, ss, read(f, 48)) };
+    let (old, new) = (read(f, pointer), (f.len() / ss - 1) as u32);
+    let start = f.len();
+    f.extend_from_within((old as usize + 1) * ss..(old as usize + 2) * ss);
+    let next = read(f, fat_at(f, ss, old));
+    for (at, value) in [(fat_at(f, ss, new), next), (fat_at(f, ss, old), craft_cfb::FREESECT), (pointer, new)] {
+        put(f, at, value);
+    }
+    start
+}
+
+/// An intact encrypted package, with or without `EncryptionInfo` (rights-managed), is Incomplete.
+/// Cut short, it still opens as a compound file but is damage: `PKG-NOT-ZIP` (#10723).
+#[test]
+fn truncated_encrypted_package_is_not_zip() {
+    use craft_cfb::Version::{V3, V4};
+    let both = ["EncryptedPackage", "EncryptionInfo"];
+    let mut intact = vec![encrypted_file(V3, &["EncryptedPackage"])];
+    let mut cut = Vec::new();
+    // The `cfb` crate puts the directory ahead of the data, so it survives a cut of the data.
+    let early_directory = {
+        use std::io::{Cursor, Write};
+        let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        cf.create_stream("/EncryptedPackage").unwrap().write_all(&vec![7; 64 * 1024]).unwrap();
+        cf.flush().unwrap();
+        cf.into_inner().into_inner()
+    };
+    cut.push(early_directory[..early_directory.len() * 3 / 4].to_vec());
+    intact.push(early_directory);
+    // Cut 64 bytes into the entry of `EncryptionInfo`, in the first then the second directory sector.
+    // The padding names sort after the others, so the sibling tree still reaches `EncryptedPackage`.
+    let padded = ["EncryptedPackage", "PaddingStream_001", "PaddingStream_002", "EncryptionInfo"];
+    for (version, ss, streams, nth, keep) in [(V4, 4096, &both[..], 0, 2 * 128 + 64), (V3, 512, &padded[..], 1, 64)] {
+        let mut f = encrypted_file(version, streams);
+        let start = move_directory_sector_last(&mut f, ss, nth);
+        cut.push(f[..start + keep].to_vec());
+        if version == V4 {
+            // Cut between two entries, before that of `EncryptionInfo`.
+            cut.push(f[..start + 2 * 128].to_vec());
+            // A writer that does not pad the last sector ends the file after the last entry.
+            intact.push(f[..start + 3 * 128].to_vec());
+        }
+        intact.push(f);
+    }
+    for bytes in &cut {
+        let cf = craft_cfb::CompoundFile::open(bytes).unwrap();
+        assert!(cf.has_stream("EncryptedPackage") && !cf.has_stream("EncryptionInfo"), "only the cut may give it away");
+        let report = validate_bytes(bytes);
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert_finding(&report, "PKG-NOT-ZIP", None);
+    }
+    for bytes in &intact {
+        let report = validate_bytes(bytes);
+        assert_eq!(report.verdict, Verdict::Incomplete);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+}
+
+/// An `EncryptedPackage` too short for the size it starts with, and an `EncryptionInfo` that is a storage, are damage.
+#[test]
+fn malformed_encrypted_package_is_not_zip() {
+    let file = |package: usize, info_is_stream: bool| {
+        let mut w = craft_cfb::Writer::new(craft_cfb::Version::V3);
+        w.stream(craft_cfb::Writer::ROOT, "EncryptedPackage", vec![7; package]).unwrap();
+        if info_is_stream {
+            w.stream(craft_cfb::Writer::ROOT, "EncryptionInfo", vec![7; 12]).unwrap();
+        } else {
+            w.storage(craft_cfb::Writer::ROOT, "EncryptionInfo", [0; 16]).unwrap();
+        }
+        w.finish()
+    };
+    for (package, info_is_stream, verdict) in [(8, true, Verdict::Incomplete), (7, true, Verdict::Fail), (8, false, Verdict::Fail)] {
+        assert_eq!(validate_bytes(&file(package, info_is_stream)).verdict, verdict, "{package} bytes, stream: {info_is_stream}");
+    }
+}
+
+/// Looping chains and out-of-range header or directory values are damage, never a hang or a panic.
+#[test]
+fn hostile_encrypted_package_is_not_zip() {
+    for (version, ss) in [(craft_cfb::Version::V3, 512), (craft_cfb::Version::V4, 4096)] {
+        let good = encrypted_file(version, &["EncryptedPackage", "EncryptionInfo"]);
+        let dir = u32::from_le_bytes(good[48..52].try_into().unwrap());
+        let entry = (dir as usize + 1) * ss + 128; // the `EncryptedPackage` directory entry
+        let patches = [
+            (fat_at(&good, ss, dir), dir),    // directory chain loops
+            (fat_at(&good, ss, 0), 0),        // stream chain loops
+            (44, u32::MAX),                   // FAT sector count
+            (48, 0x00FF_FFFF),                // directory start
+            (entry + 116, 0x00FF_FFFF),       // stream start
+            (entry + 120, u32::MAX),          // stream size
+            (entry + 128 + 116, 0x00FF_FFFF), // `EncryptionInfo` start
+        ];
+        for (at, value) in patches {
+            let mut bytes = good.clone();
+            put(&mut bytes, at, value);
+            let report = validate_bytes(&bytes);
+            assert_eq!(report.verdict, Verdict::Fail, "{value:#x} at {at}, {ss}-byte sectors");
+        }
+    }
 }
 
 /// A compound file without `EncryptedPackage` (a legacy `.doc`, say) and a truncated header stay `PKG-NOT-ZIP`.
@@ -197,7 +322,7 @@ fn compound_file_without_encrypted_package_is_not_zip() {
     }
 }
 
-/// Only an `EncryptedPackage` stream marks a password-protected package: a root storage of that name stays `PKG-NOT-ZIP`.
+/// Only an `EncryptedPackage` stream marks an encrypted package: a root storage of that name stays `PKG-NOT-ZIP`.
 #[test]
 fn encrypted_package_storage_is_not_zip() {
     use std::io::Cursor;
@@ -1216,6 +1341,75 @@ fn xml_doctype_evidence_survives_a_document_profile_gate_or_encoding_error() {
 }
 
 #[test]
+fn xml_doctype_behind_leading_bom_matches_plain_and_single_bom() {
+    let ext_xml = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY e "v">]><w15:commentsEx xmlns:w15="{W15_NS}" xmlns:mc="{MC_NS}"><w15:commentEx w15:paraId="00000001"/></w15:commentsEx>"#
+    );
+    let ids_xml = format!(
+        r#"<?xml version="1.0"?><w16cid:commentsIds xmlns:w16cid="{W16CID_NS}" xmlns:mc="{MC_NS}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+    );
+    let comments_xml = format!(
+        r#"<?xml version="1.0"?><w:comments xmlns:w="{W_NS}" xmlns:w14="{W14_NS}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+    );
+    let make_report = |ext_bytes: Vec<u8>| {
+        let mut d = Doc::minimal();
+        d.set(
+            "[Content_Types].xml",
+            content_types_xml(
+                &[],
+                &[
+                    ("/word/document.xml", CT_MAIN),
+                    ("/word/comments.xml", CT_COMMENTS),
+                    ("/word/commentsExtended.xml", CT_COMMENTS_EXT),
+                    ("/word/commentsIds.xml", CT_COMMENTS_IDS),
+                ],
+            ),
+        );
+        d.set_doc_rels(concat!(
+            r#"<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#,
+            r#"<Relationship Id="rCE" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>"#,
+            r#"<Relationship Id="rCID" Type="http://schemas.microsoft.com/office/2016/09/relationships/commentsIds" Target="commentsIds.xml"/>"#,
+        ));
+        d.set("word/comments.xml", comments_xml.clone());
+        d.set("word/commentsExtended.xml", ext_bytes);
+        d.set("word/commentsIds.xml", ids_xml.clone());
+        validate(&d)
+    };
+    let shape = |r: &Report| {
+        (
+            r.verdict,
+            r.findings.iter().map(|f| (f.rule, f.severity, f.evidence, f.part.clone(), f.message.clone())).collect::<Vec<_>>(),
+            r.coverage_notes.clone(),
+            r.checks_run.clone(),
+        )
+    };
+
+    const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let plain = make_report(ext_xml.as_bytes().to_vec());
+    let bom1 = make_report([BOM, ext_xml.as_bytes()].concat());
+    let bom2 = make_report([BOM, BOM, ext_xml.as_bytes()].concat());
+    assert_eq!(plain.verdict, Verdict::Fail, "{plain:?}");
+    let doc_f = assert_finding(&plain, "XML-DOCTYPE", Some("word/commentsExtended.xml"));
+    assert_eq!((doc_f.severity, doc_f.evidence), (Severity::Error, Evidence::ByConstruction));
+    assert_eq!(shape(&bom1), shape(&plain));
+    assert_eq!(shape(&bom2), shape(&plain));
+
+    // Double UTF-16 BOMs also leave a leading U+FEFF after `xml_encoding` strips the first BOM.
+    let utf16_le_bom2: Vec<u8> = [0xFF, 0xFE, 0xFF, 0xFE].into_iter().chain(ext_xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let utf16_be_bom2: Vec<u8> = [0xFE, 0xFF, 0xFE, 0xFF].into_iter().chain(ext_xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+    for bytes in [utf16_le_bom2, utf16_be_bom2] {
+        let report = make_report(bytes);
+        assert_eq!(shape(&report), shape(&plain));
+    }
+
+    // Malformed UTF-8 after a double-BOM prolog still detects the DOCTYPE via `decoded_prefix`.
+    let malformed = make_report([BOM, BOM, ext_xml.as_bytes(), &[0xFF]].concat());
+    let doc_f = assert_finding(&malformed, "XML-DOCTYPE", Some("word/commentsExtended.xml"));
+    assert_eq!((doc_f.severity, doc_f.evidence), (Severity::Error, Evidence::ByConstruction));
+    assert_finding(&malformed, "XML-MALFORMED", Some("word/commentsExtended.xml"));
+}
+
+#[test]
 fn xml_doctype_requires_readable_declaration_evidence() {
     let mut doc = Doc::minimal();
     let xml = document_xml("<w:p><w:r><w:t><![CDATA[<!DOCTYPE w:document>]]></w:t></w:r></w:p>");
@@ -1332,6 +1526,27 @@ fn utf16_document_part_is_valid() {
     assert_eq!(report.verdict, Verdict::Pass, "findings: {:?}", report.findings);
     assert!(!has(&report, "XML-INVALID-CHAR"));
     assert!(!has(&report, "XML-MALFORMED"), "{:?}", report.findings);
+}
+
+#[test]
+fn utf8_bytes_declaring_utf16_make_the_report_incomplete() {
+    for encoding in ["UTF-16", "utf-16le", "Utf-16BE"] {
+        let xml = format!(r#"<?xml version="1.0" encoding="{encoding}"?><w:document xmlns:w="{W_NS}"><w:body><w:p/></w:body></w:document>"#);
+        let mut baseline = None;
+        for count in 0..=2 {
+            let mut d = Doc::minimal();
+            let mut bytes = [0xef, 0xbb, 0xbf].repeat(count);
+            bytes.extend_from_slice(xml.as_bytes());
+            d.set("word/document.xml", bytes);
+            let report = validate(&d);
+            assert_eq!(report.verdict, Verdict::Incomplete, "{encoding}, {count} BOMs: {report:?}");
+            assert!(report.findings.is_empty(), "{report:?}");
+            assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
+            let note = &report.coverage_notes[0];
+            assert!(note.contains("word/document.xml") && note.contains("UTF-8") && note.contains("UTF-16"), "{note}");
+            assert_eq!(&report.coverage_notes, baseline.get_or_insert_with(|| report.coverage_notes.clone()));
+        }
+    }
 }
 
 #[test]
@@ -2396,6 +2611,91 @@ fn ref_style_is_a_warning() {
 }
 
 #[test]
+fn undefined_comment_reference_does_not_fire_ref_style() {
+    let normal_styles = format!(
+        r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#
+    );
+    let latent_styles = format!(
+        r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:latentStyles w:defLockedState="0" w:defUIPriority="99" w:defSemiHidden="0" w:defUnhideWhenUsed="0" w:defQFormat="0" w:count="1"><w:lsdException w:name="annotation reference" w:semiHidden="1" w:uiPriority="99" w:unhideWhenUsed="1"/></w:latentStyles><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#
+    );
+    let commented_doc = |extra: &str| {
+        format!(
+            r#"<w:p>{extra}<w:commentRangeStart w:id="0"/><w:r><w:t>hello</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="0"/></w:r></w:p>"#
+        )
+    };
+    let build = |styles: &str, body: String| {
+        let mut d = Doc::minimal();
+        d.add_with_override("word/styles.xml", CT_STYLES, styles.to_string());
+        d.add_with_override(
+            "word/comments.xml",
+            CT_COMMENTS,
+            format!(
+                r#"<?xml version="1.0"?><w:comments xmlns:w="{W_NS}"><w:comment w:id="0" w:author="Reviewer" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment></w:comments>"#
+            ),
+        );
+        d.set_doc_rels(concat!(
+            r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+            r#"<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#,
+        ));
+        d.set_document(&body);
+        validate(&d)
+    };
+    for (label, styles) in [("without latentStyles", &normal_styles), ("with latentStyles exception", &latent_styles)] {
+        let report = build(styles, commented_doc(""));
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(report.checks_run.contains(&"REF-STYLE"), "{label}: {report:?}");
+        assert!(!has(&report, "REF-STYLE"), "{label}: {:?}", report.findings);
+    }
+    // Control: an undefined non-built-in style id alongside CommentReference still warns.
+    let report = build(&latent_styles, commented_doc(r#"<w:pPr><w:pStyle w:val="NoSuchStyle"/></w:pPr>"#));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let ref_styles: Vec<_> = report.findings.iter().filter(|f| f.rule == "REF-STYLE").collect();
+    assert_eq!(ref_styles.len(), 1, "{ref_styles:?}");
+    assert_eq!(ref_styles[0].part.as_deref(), Some("word/document.xml"));
+    assert_eq!(ref_styles[0].severity, Severity::Warning);
+    assert!(ref_styles[0].message.contains("NoSuchStyle"), "{}", ref_styles[0].message);
+}
+
+#[test]
+fn defined_comment_reference_keeps_style_checks() {
+    let build = |style_type: &str| {
+        let mut d = Doc::minimal();
+        d.add_with_override(
+            "word/styles.xml",
+            CT_STYLES,
+            format!(
+                r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="{style_type}" w:styleId="CommentReference"><w:name w:val="annotation reference"/></w:style></w:styles>"#
+            ),
+        );
+        d.add_with_override(
+            "word/comments.xml",
+            CT_COMMENTS,
+            format!(
+                r#"<?xml version="1.0"?><w:comments xmlns:w="{W_NS}"><w:comment w:id="0" w:author="Reviewer" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment></w:comments>"#
+            ),
+        );
+        d.set_doc_rels(concat!(
+            r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+            r#"<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#,
+        ));
+        d.set_document(
+            r#"<w:p><w:commentRangeStart w:id="0"/><w:r><w:t>hello</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="0"/></w:r></w:p>"#,
+        );
+        validate(&d)
+    };
+    let clean = build("character");
+    assert_eq!(clean.verdict, Verdict::Pass, "{clean:?}");
+    assert!(!has(&clean, "REF-STYLE"), "{:?}", clean.findings);
+    assert!(!has(&clean, "STYLE-RESERVED-NAME"), "{:?}", clean.findings);
+
+    let wrong_type = build("paragraph");
+    assert_eq!(wrong_type.verdict, Verdict::Pass, "{wrong_type:?}");
+    assert!(!has(&wrong_type, "REF-STYLE"), "{:?}", wrong_type.findings);
+    let f = assert_finding(&wrong_type, "STYLE-RESERVED-NAME", Some("word/styles.xml"));
+    assert_eq!(f.severity, Severity::Warning);
+}
+
+#[test]
 fn num_dangling() {
     let mut d = Doc::minimal();
     d.add_with_override(
@@ -3138,6 +3438,250 @@ fn struct_end_p_skipped_terminal_block_is_unknown() {
     assert_clean(&report);
     assert!(!has(&report, "STRUCT-END-P"));
     assert!(report.coverage_notes.iter().any(|note| note.contains("AlternateContent")));
+}
+
+/// Helper: build a minimal document with an explicit DOCTYPE and `w:body` markup.
+fn doc_with_doctype_body(doctype: &str, body: &str) -> Doc {
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="{W_NS}"><w:body>{body}</w:body></w:document>"#),
+    );
+    d
+}
+
+/// Grid cell 1: a cell whose only content is a direct-child entity ref with outcome
+/// `UnresolvedSubset` withholds `STRUCT-TC-NO-P` under an entity-caused note and yields
+/// `Incomplete` rather than manufacturing a `STRUCT-TC-NO-P` finding.
+#[test]
+fn struct_tc_entity_unresolved_subset_withholds_tc_no_p() {
+    // DoctypeForm::Other variants keep XML-DOCTYPE at Warning so the whole-package verdict
+    // directly reflects the withheld Incomplete state.
+    for doctype in [r#"<!DOCTYPE w:document SYSTEM "ext.dtd" [<!ENTITY unused "x">]>"#, r#"<!DOCTYPE w:document [<!ENTITY % pe "x">]>"#] {
+        let d = doc_with_doctype_body(doctype, "<w:tbl><w:tr><w:tc>&block;</w:tc></w:tr></w:tbl>");
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{doctype}: {report:?}");
+        assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype}: {report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("unresolvable DOCTYPE subset")), "{doctype}: {report:?}");
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unexamined entity reference")),
+            "{doctype}: {report:?}"
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("unresolved namespace")),
+            "entity withhold must not be attributed to an unresolved namespace ({doctype}): {report:?}"
+        );
+    }
+
+    // Pure external-only DOCTYPE also withholds STRUCT-TC-NO-P under the entity cause
+    // (XML-DOCTYPE is its own Error on main).
+    let ext = doc_with_doctype_body(r#"<!DOCTYPE w:document SYSTEM "ext.dtd">"#, "<w:tbl><w:tr><w:tc>&block;</w:tc></w:tr></w:tbl>");
+    let report = validate(&ext);
+    assert!(!has(&report, "STRUCT-TC-NO-P"), "{report:?}");
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unexamined entity reference")),
+        "{report:?}"
+    );
+}
+
+/// Grid cell 2: a cell whose only content is a direct-child entity ref with outcome
+/// `UncheckedReplacement` withholds `STRUCT-TC-NO-P` under an entity-caused note and yields
+/// `Incomplete` rather than manufacturing a `STRUCT-TC-NO-P` finding.
+#[test]
+fn struct_tc_entity_unchecked_replacement_withholds_tc_no_p() {
+    // Declarations before a parameter entity stay in `decl_texts` (triggering UncheckedReplacement,
+    // not UnresolvedSubset) while DoctypeForm::Other keeps XML-DOCTYPE at Warning so the verdict
+    // is Incomplete.
+    for doctype in [
+        r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#,
+        r#"<!DOCTYPE w:document [<!ENTITY inner "x"><!ENTITY block "&inner;"><!ENTITY % pe "x">]>"#,
+    ] {
+        let d = doc_with_doctype_body(doctype, "<w:tbl><w:tr><w:tc>&block;</w:tc></w:tr></w:tbl>");
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{doctype}: {report:?}");
+        assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype}: {report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("was not expanded")), "{doctype}: {report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("unresolvable DOCTYPE subset")), "{doctype}: {report:?}");
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unexamined entity reference")),
+            "{doctype}: {report:?}"
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("unresolved namespace")),
+            "entity withhold must not be attributed to an unresolved namespace ({doctype}): {report:?}"
+        );
+    }
+
+    // Pure complete internal subset with markup replacement text also withholds STRUCT-TC-NO-P.
+    let internal = doc_with_doctype_body(r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>">]>"#, "<w:tbl><w:tr><w:tc>&block;</w:tc></w:tr></w:tbl>");
+    let report = validate(&internal);
+    assert!(!has(&report, "STRUCT-TC-NO-P"), "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("was not expanded")), "{report:?}");
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unexamined entity reference")),
+        "{report:?}"
+    );
+}
+
+/// Grid cell 3: a cell with a known block (`<w:p/>`) plus a direct-child entity ref does not
+/// withhold `STRUCT-TC-NO-P` on this ground, regardless of whether the entity precedes or follows
+/// the known block.
+#[test]
+fn struct_tc_entity_with_known_block_does_not_withhold_tc_no_p() {
+    let doctypes = [r#"<!DOCTYPE w:document [<!ENTITY % pe "x">]>"#, r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#];
+    let bodies = ["<w:tbl><w:tr><w:tc><w:p/>&block;</w:tc></w:tr></w:tbl>", "<w:tbl><w:tr><w:tc>&block;<w:p/></w:tc></w:tr></w:tbl>"];
+    for doctype in doctypes {
+        for body in bodies {
+            let d = doc_with_doctype_body(doctype, body);
+            let report = validate(&d);
+            assert_eq!(report.verdict, Verdict::Incomplete, "{doctype} / {body}: {report:?}");
+            assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype} / {body}: {report:?}");
+            assert!(!has(&report, "STRUCT-END-P"), "{doctype} / {body}: {report:?}");
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")),
+                "known block already satisfies STRUCT-TC-NO-P ({doctype} / {body}): {report:?}"
+            );
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P")),
+                "STRUCT-END-P behaviour must remain unchanged ({doctype} / {body}): {report:?}"
+            );
+        }
+    }
+}
+
+/// Grid cell 4: a cell with only an unresolved-namespace candidate keeps the existing
+/// unresolved-namespace withhold unchanged and does not emit an entity-withheld note.
+#[test]
+fn struct_tc_unresolved_namespace_candidate_keeps_namespace_withhold() {
+    let d = doc_with_doctype_body(
+        r#"<!DOCTYPE w:document [<!ENTITY year "2006"><!ENTITY % pe "x">]>"#,
+        r#"<w:tbl><w:tr><w:tc><q:p xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/&year;/main"/></w:tc></w:tr></w:tbl>"#,
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert!(!has(&report, "STRUCT-TC-NO-P"), "{report:?}");
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n.contains("STRUCT-TC-NO-P") && n.contains("could not be decided") && n.contains("unresolved namespace")),
+        "{report:?}"
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains("unexamined entity reference")),
+        "unresolved-namespace withhold must not emit an entity-withheld note: {report:?}"
+    );
+}
+
+/// A direct-child entity after a known table could supply a final paragraph. A later
+/// known block settles the ending, and a nested reference cannot supply a sibling.
+#[test]
+fn struct_tc_entity_after_known_table_withholds_struct_end_p() {
+    let doctypes = [r#"<!DOCTYPE w:document [<!ENTITY % pe "x">]>"#, r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#];
+    for doctype in doctypes {
+        let table = "<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>";
+        let nested = "<w:tbl><w:tr><w:tc><w:p>&block;</w:p></w:tc></w:tr></w:tbl>";
+        for (content, error, withheld) in [
+            (format!("{table}&block;"), false, true),
+            (format!("&block;{table}"), true, false),
+            (format!("{table}&block;{table}"), true, false),
+            (format!("{table}&block;<w:p/>"), false, false),
+            (nested.to_string(), true, false),
+        ] {
+            let d = doc_with_doctype_body(doctype, &format!("<w:tbl><w:tr><w:tc>{content}</w:tc></w:tr></w:tbl>"));
+            let report = validate(&d);
+            assert_eq!(has(&report, "STRUCT-END-P"), error, "{doctype} / {content}: {report:?}");
+            assert_eq!(report.verdict, if error { Verdict::Fail } else { Verdict::Incomplete }, "{doctype} / {content}: {report:?}");
+            assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{doctype}: {report:?}");
+            let end_notes: Vec<_> = report.coverage_notes.iter().filter(|n| n.contains("STRUCT-END-P")).collect();
+            assert_eq!(end_notes.len(), usize::from(withheld), "{doctype} / {content}: {report:?}");
+            if withheld {
+                assert!(end_notes[0].contains("unexamined entity reference") && !end_notes[0].contains("unresolved namespace"), "{report:?}");
+            }
+        }
+    }
+
+    // With an unresolved table candidate after a known paragraph, TcEnd::PossibleTable still
+    // withholds STRUCT-END-P under the unresolved-namespace cause.
+    let d = doc_with_doctype_body(
+        r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#,
+        r#"<w:tbl><w:tr><w:tc><w:p/><u:tbl xmlns:u="&u;"/>&block;</w:tc></w:tr></w:tbl>"#,
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "STRUCT-END-P"), "{report:?}");
+    assert!(!has(&report, "STRUCT-TC-NO-P"), "{report:?}");
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided") && n.contains("unresolved namespace")),
+        "{report:?}"
+    );
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{report:?}");
+}
+
+/// Grid cell 6: an entity ref nested inside a child element (`w:p` or a non-block child such as
+/// `w:tcPr`) is not a direct child of `w:tc`, so it does not set the cell flag or alter behaviour.
+#[test]
+fn struct_tc_nested_entity_does_not_set_tc_flag() {
+    let doctypes = [r#"<!DOCTYPE w:document [<!ENTITY % pe "x">]>"#, r#"<!DOCTYPE w:document [<!ENTITY block "<w:p/>"><!ENTITY % pe "x">]>"#];
+    for doctype in doctypes {
+        for body in [
+            "<w:tbl><w:tr><w:tc><w:p>&block;</w:p></w:tc></w:tr></w:tbl>",
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>&block;</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+        ] {
+            let d = doc_with_doctype_body(doctype, body);
+            let report = validate(&d);
+            assert_eq!(report.verdict, Verdict::Incomplete, "{doctype} / {body}: {report:?}");
+            assert!(!has(&report, "STRUCT-TC-NO-P"), "{doctype} / {body}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{doctype} / {body}: {report:?}");
+        }
+
+        // Nested inside a non-block child of an otherwise empty cell: innermost frame is w:tcPr,
+        // not w:tc, so STRUCT-TC-NO-P still fires and is NOT withheld.
+        let nested_in_tcpr = doc_with_doctype_body(doctype, "<w:tbl><w:tr><w:tc><w:tcPr>&block;</w:tcPr></w:tc></w:tr></w:tbl>");
+        let report = validate(&nested_in_tcpr);
+        assert_eq!(report.verdict, Verdict::Fail, "{doctype}: {report:?}");
+        assert!(has(&report, "STRUCT-TC-NO-P"), "non-direct-child entity in w:tcPr must not withhold STRUCT-TC-NO-P ({doctype}): {report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{doctype}: {report:?}");
+    }
+}
+
+/// Grid cell 7: ordinary cells (empty cell; cell with only `<w:p/>`) and a direct-child plain-text
+/// entity (`GeneralRefOutcome::Ok`) remain unchanged.
+#[test]
+fn struct_tc_ordinary_cells_and_plain_entity_unchanged() {
+    for cell in ["<w:tc/>", "<w:tc><w:tcPr/></w:tc>"] {
+        let mut d = Doc::minimal();
+        d.set_document(&format!("<w:tbl><w:tr>{cell}</w:tr></w:tbl>"));
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{cell}: {report:?}");
+        assert_finding(&report, "STRUCT-TC-NO-P", Some("word/document.xml"));
+        assert!(report.coverage_notes.is_empty(), "{cell}: {report:?}");
+    }
+
+    let mut clean = Doc::minimal();
+    clean.set_document("<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>");
+    let report = validate(&clean);
+    assert_clean(&report);
+    assert!(report.coverage_notes.is_empty(), "{report:?}");
+
+    // Plain-text entity expansion (GeneralRefOutcome::Ok) cannot supply a block element,
+    // so STRUCT-TC-NO-P still fires and is not withheld.
+    let plain = doc_with_doctype_body(r#"<!DOCTYPE w:document [<!ENTITY plain "text">]>"#, "<w:tbl><w:tr><w:tc>&plain;</w:tc></w:tr></w:tbl>");
+    let report = validate(&plain);
+    assert!(has(&report, "STRUCT-TC-NO-P"), "plain-text entity cannot supply a block: {report:?}");
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{report:?}");
 }
 
 /// The Office Math namespace, for the MATH-PLACEMENT fixtures.
@@ -9552,4 +10096,317 @@ fn unresolved_non_mc_alternate_content_note_uses_treated_as_wording() {
         "coverage note must not overstate unresolved non-MC element as mc:AlternateContent: {:?}",
         entity_report.coverage_notes
     );
+}
+
+#[test]
+fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
+    let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+        let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+        let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+    };
+    let report_shape = |r: &Report| {
+        (
+            r.verdict,
+            r.findings.iter().map(|f| (f.rule, f.severity, f.evidence, f.part.clone(), f.message.clone())).collect::<Vec<_>>(),
+            r.coverage_notes.clone(),
+            r.checks_run.clone(),
+        )
+    };
+
+    // Part A: footnotes relationships part (internal-entity DOCTYPE is a tolerated Warning, so
+    // slicing failures directly flip top-level verdicts between Pass, Fail, and Incomplete).
+    let footnotes_rels_part = "word/notes/_rels/references.xml.rels";
+    let make_footnotes_report = |raw_rels: Vec<u8>| {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(
+            r#"<Relationship Id="rNote" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="notes/references.xml"/>"#,
+        );
+        doc.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[("/word/notes/references.xml", CT_FOOTNOTES)]));
+        doc.set("word/notes/references.xml", format!(r#"<w:footnotes xmlns:w="{W_NS}"/>"#));
+        doc.set("word/media/note.png", b"\x89PNG\r\n\x1a\n".to_vec());
+        doc.set(footnotes_rels_part, raw_rels);
+        validate(&doc)
+    };
+    let rels_doc = |prolog: &str, target: &str| {
+        let rel = format!(
+            r#"<Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{target}"/>"#
+        );
+        format!(
+            r#"{prolog}<!DOCTYPE Relationships [<!ENTITY r '{rel}'>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">&r;</Relationships>"#
+        )
+    };
+
+    let footnote_cases = [
+        ("bare doctype valid", rels_doc("", "../media/note.png"), Verdict::Pass, false),
+        ("bare doctype dangling", rels_doc("", "../media/miss.png"), Verdict::Fail, true),
+        ("xml decl valid", rels_doc(r#"<?xml version="1.0" encoding="UTF-8"?>"#, "../media/note.png"), Verdict::Pass, false),
+        ("xml decl dangling", rels_doc(r#"<?xml version="1.0" encoding="UTF-8"?>"#, "../media/miss.png"), Verdict::Fail, true),
+        ("comment prolog valid", rels_doc("<!-- prolog -->", "../media/note.png"), Verdict::Pass, false),
+        ("multibyte pi valid", rels_doc("<?pi \u{2026}?>", "../media/note.png"), Verdict::Pass, false),
+        ("multibyte pi dangling", rels_doc("<?pi \u{2026}?>", "../media/miss.png"), Verdict::Fail, true),
+        ("leading lf valid", rels_doc("\n", "../media/note.png"), Verdict::Pass, false),
+    ];
+
+    for (label, xml, expect_verdict, expect_dangling) in &footnote_cases {
+        let plain = make_footnotes_report(xml.as_bytes().to_vec());
+        assert_eq!(plain.verdict, *expect_verdict, "{label} plain: {plain:?}");
+        assert_eq!(plain.findings.iter().any(|f| f.rule == "REL-DANGLING"), *expect_dangling, "{label} plain: {plain:?}");
+        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        let dt = assert_finding(&plain, "XML-DOCTYPE", Some(footnotes_rels_part));
+        assert_eq!((dt.severity, dt.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(xml, bom_count) {
+                let rep = make_footnotes_report(bytes.clone());
+                if bom_count == 0 && enc != "utf8" && !xml.starts_with('<') {
+                    // Accepted limitation under the scope cut: BOM-less UTF-16 with leading
+                    // whitespace takes the UTF-8 fallback (safe-direction failure matching raw
+                    // 1-BOM UTF-8).
+                    let raw_utf8 = make_footnotes_report([[0xEF, 0xBB, 0xBF].as_slice(), &bytes].concat());
+                    assert_eq!(report_shape(&rep), report_shape(&raw_utf8), "{label} fallback ({enc}, bom=0)");
+                    assert_eq!(rep.verdict, Verdict::Fail, "{label} fallback must fail safely ({enc}, bom=0)");
+                } else {
+                    assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                }
+            }
+        }
+    }
+
+    // Three BOMs remain XML-MALFORMED with unexpanded-entity / unexamined-declarations loss
+    // identically across encodings (the 3rd BOM is never silently stripped by expansion).
+    for (label, xml) in [("bare", &footnote_cases[0].1), ("xml decl", &footnote_cases[2].1)] {
+        let variants = encode_variants(xml, 3);
+        let first = make_footnotes_report(variants[0].1.clone());
+        assert_finding(&first, "XML-MALFORMED", Some(footnotes_rels_part));
+        assert!(
+            first.coverage_notes.iter().any(|n| n.contains("declarations were not fully examined")),
+            "{label} bom=3 should keep unexamined-declarations note: {:?}",
+            first.coverage_notes
+        );
+        for (enc, bytes) in variants.into_iter().skip(1) {
+            let rep = make_footnotes_report(bytes);
+            assert_eq!(report_shape(&rep), report_shape(&first), "{label} bom=3 ({enc})");
+        }
+    }
+
+    // Part B: `_rels/.rels` with entity-supplied core-properties relationship. A bare DOCTYPE
+    // mis-slice (`>]>`) flips `inventory_complete` to false, withholding `COREPROP-TIMESTAMP`.
+    let make_core_report = |raw_rels: Vec<u8>, modified: &str| {
+        let mut doc = Doc::minimal();
+        let core_xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{modified}</dcterms:modified>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+            modified = modified
+        );
+        doc.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml);
+        doc.set("_rels/.rels", raw_rels);
+        validate(&doc)
+    };
+    let root_rels_doc = |prolog: &str| {
+        let core_rel = format!(r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#);
+        format!(
+            concat!(
+                r#"{prolog}<!DOCTYPE Relationships [<!ENTITY core '{core_rel}'>]>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"&core;</Relationships>"#,
+            ),
+            prolog = prolog,
+            core_rel = core_rel,
+        )
+    };
+
+    for (label, prolog, modified, expect_ts_finding) in [
+        ("root bare doctype refused core", "", "garbage", true),
+        ("root bare doctype clean core", "", "2026-12-02T15:04:05Z", false),
+        ("root xml decl refused core", r#"<?xml version="1.0" encoding="UTF-8"?>"#, "garbage", true),
+    ] {
+        let xml = root_rels_doc(prolog);
+        let plain = make_core_report(xml.as_bytes().to_vec(), modified);
+        assert!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
+        assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_ts_finding, "{label} plain: {plain:?}");
+        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(&xml, bom_count) {
+                let rep = make_core_report(bytes, modified);
+                assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+            }
+        }
+    }
+
+    // Three BOMs on `_rels/.rels` remain XML-MALFORMED and withhold COREPROP-TIMESTAMP.
+    for (enc, bytes) in encode_variants(&root_rels_doc(""), 3) {
+        let rep = make_core_report(bytes, "garbage");
+        assert_finding(&rep, "XML-MALFORMED", Some("_rels/.rels"));
+        assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "root bom=3 ({enc}): {rep:?}");
+    }
+}
+
+#[test]
+fn rels_expand_content_entities_bom_multiplicity_matches_work_budget_boundary() {
+    let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+        let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+        let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+    };
+    let report_shape = |r: &Report| {
+        (
+            r.verdict,
+            r.findings.iter().map(|f| (f.rule, f.severity, f.evidence, f.part.clone(), f.message.clone())).collect::<Vec<_>>(),
+            r.coverage_notes.clone(),
+            r.checks_run.clone(),
+        )
+    };
+
+    let footnotes_rels_part = "word/notes/_rels/references.xml.rels";
+    let make_report = |raw_rels: Vec<u8>| {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(
+            r#"<Relationship Id="rNote" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="notes/references.xml"/>"#,
+        );
+        doc.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[("/word/notes/references.xml", CT_FOOTNOTES)]));
+        doc.set("word/notes/references.xml", format!(r#"<w:footnotes xmlns:w="{W_NS}"/>"#));
+        doc.set("word/media/note.png", b"\x89PNG\r\n\x1a\n".to_vec());
+        doc.set(footnotes_rels_part, raw_rels);
+        validate(&doc)
+    };
+
+    let payload = " ".repeat(1090);
+    let refs = "&a;".repeat(5);
+    let build_at_delta = |prolog: &str, target: &str, delta: isize| {
+        let rel = format!(
+            r#"<Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{target}"/>"#
+        );
+        let doctype = format!(r#"<!DOCTYPE Relationships [<!ENTITY a "{payload}"><!ENTITY r '{rel}'>]>"#);
+        let make_xml = |pad_body: usize| {
+            let pad = " ".repeat(pad_body);
+            format!(
+                r#"{prolog}{doctype}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{pad}{refs}&r;</Relationships>"#
+            )
+        };
+        let zero_pad = make_xml(0);
+        let work_limit_at_zero = zero_pad.len() * 2 + 8192;
+        let body_len_at_zero = zero_pad.len() - prolog.len() - doctype.len();
+        let work_done_at_zero = prolog.len() + body_len_at_zero + 2 * 5 * payload.len() + 2 * rel.len();
+        let margin_at_zero = isize::try_from(work_done_at_zero).unwrap() - isize::try_from(work_limit_at_zero).unwrap();
+        let pad_body = usize::try_from(margin_at_zero - delta).unwrap();
+        make_xml(pad_body)
+    };
+
+    let decl = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+    let cases = [
+        ("bare delta=0 valid (at budget)", "", "../media/note.png", 0, Verdict::Pass, false),
+        ("bare delta=0 dangling (at budget)", "", "../media/miss.png", 0, Verdict::Fail, true),
+        ("bare delta=+1 valid (exhausted)", "", "../media/note.png", 1, Verdict::Incomplete, false),
+        ("bare delta=+1 dangling (exhausted)", "", "../media/miss.png", 1, Verdict::Incomplete, false),
+        ("bare delta=+3 valid (base net slack edge)", "", "../media/note.png", 3, Verdict::Incomplete, false),
+        ("bare delta=+3 dangling (base net slack edge)", "", "../media/miss.png", 3, Verdict::Incomplete, false),
+        ("bare delta=+6 valid (raw +6 budget edge)", "", "../media/note.png", 6, Verdict::Incomplete, false),
+        ("bare delta=+6 dangling (raw +6 budget edge)", "", "../media/miss.png", 6, Verdict::Incomplete, false),
+        ("xml decl delta=0 valid (at budget)", decl, "../media/note.png", 0, Verdict::Pass, false),
+        ("xml decl delta=+6 valid (raw +6 budget edge)", decl, "../media/note.png", 6, Verdict::Incomplete, false),
+        ("lf delta=0 valid (at budget)", "\n", "../media/note.png", 0, Verdict::Pass, false),
+        ("lf delta=+6 valid (raw +6 budget edge)", "\n", "../media/note.png", 6, Verdict::Incomplete, false),
+    ];
+
+    for (label, prolog, target, delta, expect_verdict, expect_dangling) in cases {
+        let xml = build_at_delta(prolog, target, delta);
+        let plain = make_report(xml.as_bytes().to_vec());
+        assert_eq!(plain.verdict, expect_verdict, "{label} plain: {plain:?}");
+        assert_eq!(plain.findings.iter().any(|f| f.rule == "REL-DANGLING"), expect_dangling, "{label} plain: {plain:?}");
+        if delta > 0 {
+            assert!(
+                plain.coverage_notes.iter().any(|n| n.contains("was not expanded")),
+                "{label} plain should note unexpanded entity: {:?}",
+                plain.coverage_notes
+            );
+            assert!(
+                plain.coverage_notes.iter().any(|n| n.contains("declarations were not fully examined")),
+                "{label} plain should note unexamined declarations: {:?}",
+                plain.coverage_notes
+            );
+        } else {
+            assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        }
+
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(&xml, bom_count) {
+                let rep = make_report(bytes.clone());
+                if bom_count == 0 && enc != "utf8" && !xml.starts_with('<') {
+                    let raw_utf8 = make_report([[0xEF, 0xBB, 0xBF].as_slice(), &bytes].concat());
+                    assert_eq!(report_shape(&rep), report_shape(&raw_utf8), "{label} fallback ({enc}, bom=0)");
+                    assert_eq!(rep.verdict, Verdict::Fail, "{label} fallback must fail safely ({enc}, bom=0)");
+                } else {
+                    assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                }
+            }
+        }
+    }
+
+    // `_rels/.rels` at the exact entity-expansion budget boundary: COREPROP-TIMESTAMP selection
+    // and findings must be BOM-count-invariant across 0, 1, and 2 BOMs.
+    let make_core_report = |raw_rels: Vec<u8>| {
+        let mut doc = Doc::minimal();
+        let core_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        doc.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml);
+        doc.set("_rels/.rels", raw_rels);
+        validate(&doc)
+    };
+    let build_root_at_delta = |delta: isize| {
+        let main_rel = r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#;
+        let core_rel = format!(r#"<Relationship Id="rId2" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#);
+        let doctype = format!(r#"<!DOCTYPE Relationships [<!ENTITY a "{payload}"><!ENTITY core '{core_rel}'>]>"#);
+        let make_xml = |pad_body: usize| {
+            let pad = " ".repeat(pad_body);
+            format!(
+                r#"{doctype}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{main_rel}{pad}{refs}&core;</Relationships>"#
+            )
+        };
+        let zero_pad = make_xml(0);
+        let work_limit_at_zero = zero_pad.len() * 2 + 8192;
+        let body_len_at_zero = zero_pad.len() - doctype.len();
+        let work_done_at_zero = body_len_at_zero + 2 * 5 * payload.len() + 2 * core_rel.len();
+        let margin_at_zero = isize::try_from(work_done_at_zero).unwrap() - isize::try_from(work_limit_at_zero).unwrap();
+        let pad_body = usize::try_from(margin_at_zero - delta).unwrap();
+        make_xml(pad_body)
+    };
+    for (label, delta, expect_checked) in
+        [("root delta=0 (at budget)", 0, true), ("root delta=+1 (exhausted)", 1, false), ("root delta=+6 (raw +6 edge)", 6, false)]
+    {
+        let xml = build_root_at_delta(delta);
+        let plain = make_core_report(xml.as_bytes().to_vec());
+        assert_eq!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), expect_checked, "{label} plain: {plain:?}");
+        assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_checked, "{label} plain: {plain:?}");
+        for bom_count in 0..=2 {
+            for (enc, bytes) in encode_variants(&xml, bom_count) {
+                let rep = make_core_report(bytes);
+                assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+            }
+        }
+    }
+
+    // Control: three BOMs remain XML-MALFORMED and agree across encodings.
+    let xml = build_at_delta("", "../media/note.png", 0);
+    let variants = encode_variants(&xml, 3);
+    let first = make_report(variants[0].1.clone());
+    assert_finding(&first, "XML-MALFORMED", Some(footnotes_rels_part));
+    for (enc, bytes) in variants.into_iter().skip(1) {
+        let rep = make_report(bytes);
+        assert_eq!(report_shape(&rep), report_shape(&first), "budget bom=3 ({enc})");
+    }
 }

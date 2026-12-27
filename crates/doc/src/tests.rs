@@ -19,6 +19,15 @@ fn word_count() {
     assert_eq!(count_words(" -- "), 0);
 }
 
+/// Every break in a paragraph separates words, without spaces too. The column break (U+000E) is
+/// the one that Unicode doesn't class as whitespace.
+#[test]
+fn word_count_splits_at_line_page_and_column_breaks() {
+    for brk in [para::LINE_BREAK, para::PAGE_BREAK, para::COLUMN_BREAK] {
+        assert_eq!(count_words(&format!("left{brk}right")), 2, "{brk:?}");
+    }
+}
+
 /// #7223: em and en dashes separate words (without spaces too); hyphens and apostrophes don't.
 #[test]
 fn word_count_splits_at_em_and_en_dashes() {
@@ -963,6 +972,35 @@ fn deleting_across_many_lone_control_markers_is_not_quadratic() {
     assert_eq!(at, Pos::body(0, 3));
     assert_eq!(d.plain_text(StoryRef::Body), "befter");
     assert!(t.elapsed().as_secs_f32() < 10.0, "{:?}", t.elapsed());
+}
+
+/// #3973: looking up controls at each new paragraph must not revisit all earlier text.
+#[test]
+fn control_lookup_at_the_end_does_not_rescan_the_story() {
+    let measure = |n: usize| {
+        let mut d = Document::new();
+        crate::work::count(|| {
+            for i in 0..n {
+                d.body.push(para_block(Paragraph::with_text("Text.", CharProps::default())));
+                assert!(d.control_at(&Pos::body(i + 1, 5)).is_none());
+            }
+        })
+    };
+    let small = measure(64);
+    let large = measure(512);
+    assert!(small > 0 && large < small * 16, "eight times the paragraphs took {small} → {large} steps");
+}
+
+#[test]
+fn a_control_can_span_a_plain_paragraph_and_close_in_the_last() {
+    let mut d = Document::from_text("before\ninside\nafter");
+    d.body[0] = para_block(para_of_objects(vec![InlineObject::ControlStart { control: Box::default() }]));
+    d.body[2] = para_block(para_of_objects(vec![InlineObject::ControlEnd]));
+    let at = Pos::body(1, 3);
+    let control = d.control_at(&at).unwrap();
+    assert_eq!(control.end, Pos::body(2, 0));
+    assert!(d.control_at(&control.end).is_some());
+    assert!(d.control_at(&Pos::body(2, para::OBJ.len_utf8())).is_none());
 }
 
 #[test]
