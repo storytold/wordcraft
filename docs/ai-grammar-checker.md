@@ -51,7 +51,7 @@ A skill is the kind of check. Pick one from the button's menu.
 |---|---|
 | Spelling and Grammar Only (default) | Misspellings, wrong, missing or repeated words, clear grammar errors, wrong punctuation. It leaves style alone. |
 | Corporate Communication | Jargon, buried requests and deadlines, unclear responsibility, tone |
-| Fantasy Style Skill | Copy editing for fantasy fiction. It leaves invented words and each character's way of talking alone. |
+| Clean Writing Style Skill | Copy editing for clear, direct sentences, in fiction or nonfiction. It leaves invented words and each character's way of talking alone. |
 | Academic Writing | Overstated claims, chatty or vague wording, abbreviations, consistency |
 | Plain Language | Hard words, long sentences, double negatives, unexplained terms |
 
