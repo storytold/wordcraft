@@ -1550,6 +1550,124 @@ fn utf8_bytes_declaring_utf16_make_the_report_incomplete() {
 }
 
 #[test]
+fn utf16_bytes_declaring_utf8_decode_by_bom_and_report_incomplete() {
+    let encode_utf16 = |xml: &str, le: bool, bom_count: usize| -> Vec<u8> {
+        let bom: [u8; 2] = if le { [0xFF, 0xFE] } else { [0xFE, 0xFF] };
+        bom.repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() })).collect()
+    };
+
+    for (enc_label, le) in [("UTF-16LE", true), ("UTF-16BE", false)] {
+        for declared in ["UTF-8", "utf-8", "Utf-8", "utf8"] {
+            let xml = format!(r#"<?xml version="1.0" encoding="{declared}"?><w:document xmlns:w="{W_NS}"><w:body><w:p/></w:body></w:document>"#);
+            let mut baseline = None;
+            for count in 0..=2 {
+                let mut d = Doc::minimal();
+                d.set("word/document.xml", encode_utf16(&xml, le, count));
+                let report = validate(&d);
+                assert_eq!(report.verdict, Verdict::Incomplete, "{enc_label}, {declared}, {count} BOMs: {report:?}");
+                assert!(report.findings.is_empty(), "{report:?}");
+                assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
+                let note = &report.coverage_notes[0];
+                assert!(
+                    note.contains("word/document.xml")
+                        && note.contains("UTF-8")
+                        && note.contains(enc_label)
+                        && note.contains("encoding disagreement"),
+                    "{note}"
+                );
+                assert_eq!(&report.coverage_notes, baseline.get_or_insert_with(|| report.coverage_notes.clone()));
+            }
+        }
+
+        // BOM wins: checks still run on the decoded part, so real errors still fail while keeping the note.
+        let defective = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W_NS}"><w:body><w:tbl><w:tr><w:tc/></w:tr></w:tbl><w:p/></w:body></w:document>"#
+        );
+        for count in 0..=2 {
+            let mut d = Doc::minimal();
+            d.set("word/document.xml", encode_utf16(&defective, le, count));
+            let report = validate(&d);
+            assert_eq!(report.verdict, Verdict::Fail, "{enc_label} defective, {count} BOMs: {report:?}");
+            assert_finding(&report, "STRUCT-TC-NO-P", Some("word/document.xml"));
+            assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
+            assert!(
+                report.coverage_notes[0].contains("word/document.xml")
+                    && report.coverage_notes[0].contains("UTF-8")
+                    && report.coverage_notes[0].contains(enc_label),
+                "{:?}",
+                report.coverage_notes
+            );
+        }
+    }
+}
+
+#[test]
+fn utf16_endianness_disagreement_decodes_by_bom_and_reports_incomplete() {
+    let encode_utf16 = |xml: &str, le: bool, bom_count: usize| -> Vec<u8> {
+        let bom: [u8; 2] = if le { [0xFF, 0xFE] } else { [0xFE, 0xFF] };
+        bom.repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() })).collect()
+    };
+
+    // Contradicting endianness declarations report incomplete and name both encodings.
+    for (decoded_label, le, contradicting, expected_decl) in
+        [("UTF-16LE", true, ["UTF-16BE", "utf-16be"], "UTF-16BE"), ("UTF-16BE", false, ["UTF-16LE", "Utf-16LE"], "UTF-16LE")]
+    {
+        for decl in contradicting {
+            let xml = format!(r#"<?xml version="1.0" encoding="{decl}"?><w:document xmlns:w="{W_NS}"><w:body><w:p/></w:body></w:document>"#);
+            let mut baseline = None;
+            for count in 0..=2 {
+                let mut d = Doc::minimal();
+                d.set("word/document.xml", encode_utf16(&xml, le, count));
+                let report = validate(&d);
+                assert_eq!(report.verdict, Verdict::Incomplete, "{decoded_label} declaring {decl}, {count} BOMs: {report:?}");
+                assert!(report.findings.is_empty(), "{report:?}");
+                assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
+                let note = &report.coverage_notes[0];
+                assert!(
+                    note.contains("word/document.xml")
+                        && note.contains(expected_decl)
+                        && note.contains(decoded_label)
+                        && note.contains("encoding disagreement"),
+                    "{note}"
+                );
+                assert_eq!(&report.coverage_notes, baseline.get_or_insert_with(|| report.coverage_notes.clone()));
+            }
+        }
+    }
+
+    // Matching endianness and generic UTF-16 stay clean across 0..=2 BOMs.
+    for (le, matching) in [(true, ["UTF-16", "UTF-16LE"]), (false, ["UTF-16", "UTF-16BE"])] {
+        for decl in matching {
+            let xml = format!(r#"<?xml version="1.0" encoding="{decl}"?><w:document xmlns:w="{W_NS}"><w:body><w:p/></w:body></w:document>"#);
+            for count in 0..=2 {
+                let mut d = Doc::minimal();
+                d.set("word/document.xml", encode_utf16(&xml, le, count));
+                let report = validate(&d);
+                assert_eq!(report.verdict, Verdict::Pass, "matching le={le}, {decl}, {count} BOMs: {report:?}");
+                assert!(report.findings.is_empty(), "{report:?}");
+                assert!(report.coverage_notes.is_empty(), "{report:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bom_vs_declaration_disagreement_on_manifest_and_rels_reports_incomplete() {
+    for part in ["[Content_Types].xml", "_rels/.rels"] {
+        let mut d = Doc::minimal();
+        let original = String::from_utf8(d.get(part).to_vec()).expect("utf8");
+        assert!(original.contains(r#"encoding="UTF-8""#), "{part} must declare UTF-8: {original}");
+        d.set(part, utf16_le_with_bom(&original));
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{part}: {report:?}");
+        assert!(report.findings.is_empty(), "{part}: {report:?}");
+        assert_eq!(report.coverage_notes.len(), 1, "{part}: {report:?}");
+        let note = &report.coverage_notes[0];
+        assert!(note.contains(part) && note.contains("UTF-8") && note.contains("UTF-16LE") && note.contains("encoding disagreement"), "{note}");
+    }
+}
+
+#[test]
 fn cdata_with_character_reference_is_not_flagged() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:r><w:t><![CDATA[&#x0;]]></w:t></w:r></w:p>"#);
@@ -10157,6 +10275,28 @@ fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
         let dt = assert_finding(&plain, "XML-DOCTYPE", Some(footnotes_rels_part));
         assert_eq!((dt.severity, dt.evidence), (Severity::Warning, Evidence::ByConstruction));
 
+        let utf16_baselines = xml.contains(r#"encoding="UTF-8""#).then(|| {
+            let variants = encode_variants(xml, 0);
+            let le = make_footnotes_report(variants[1].1.clone());
+            let be = make_footnotes_report(variants[2].1.clone());
+            for (enc_label, rep) in [("UTF-16LE", &le), ("UTF-16BE", &be)] {
+                let expected_verdict = if plain.verdict == Verdict::Fail { Verdict::Fail } else { Verdict::Incomplete };
+                assert_eq!(rep.verdict, expected_verdict, "{label} ({enc_label}): {rep:?}");
+                assert_eq!(rep.findings, plain.findings, "{label} ({enc_label}) findings mismatch");
+                assert_eq!(rep.checks_run, plain.checks_run, "{label} ({enc_label}) checks_run mismatch");
+                assert_eq!(rep.coverage_notes.len(), plain.coverage_notes.len() + 1, "{label} ({enc_label}) notes: {:?}", rep.coverage_notes);
+                assert!(
+                    rep.coverage_notes.iter().any(|n| n.contains(footnotes_rels_part)
+                        && n.contains("UTF-8")
+                        && n.contains(enc_label)
+                        && n.contains("encoding disagreement")),
+                    "{label} ({enc_label}) notes: {:?}",
+                    rep.coverage_notes
+                );
+            }
+            (le, be)
+        });
+
         for bom_count in 0..=2 {
             for (enc, bytes) in encode_variants(xml, bom_count) {
                 let rep = make_footnotes_report(bytes.clone());
@@ -10168,7 +10308,12 @@ fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
                     assert_eq!(report_shape(&rep), report_shape(&raw_utf8), "{label} fallback ({enc}, bom=0)");
                     assert_eq!(rep.verdict, Verdict::Fail, "{label} fallback must fail safely ({enc}, bom=0)");
                 } else {
-                    assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                    let expected = match (enc, &utf16_baselines) {
+                        ("utf16le", Some((le, _))) => le,
+                        ("utf16be", Some((_, be))) => be,
+                        _ => &plain,
+                    };
+                    assert_eq!(report_shape(&rep), report_shape(expected), "{label} ({enc}, bom={bom_count})");
                 }
             }
         }
@@ -10234,10 +10379,36 @@ fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
         assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_ts_finding, "{label} plain: {plain:?}");
         assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
 
+        let utf16_baselines = xml.contains(r#"encoding="UTF-8""#).then(|| {
+            let variants = encode_variants(&xml, 0);
+            let le = make_core_report(variants[1].1.clone(), modified);
+            let be = make_core_report(variants[2].1.clone(), modified);
+            for (enc_label, rep) in [("UTF-16LE", &le), ("UTF-16BE", &be)] {
+                let expected_verdict = if plain.verdict == Verdict::Fail { Verdict::Fail } else { Verdict::Incomplete };
+                assert_eq!(rep.verdict, expected_verdict, "{label} ({enc_label}): {rep:?}");
+                assert_eq!(rep.findings, plain.findings, "{label} ({enc_label}) findings mismatch");
+                assert_eq!(rep.checks_run, plain.checks_run, "{label} ({enc_label}) checks_run mismatch");
+                assert_eq!(rep.coverage_notes.len(), plain.coverage_notes.len() + 1, "{label} ({enc_label}) notes: {:?}", rep.coverage_notes);
+                assert!(
+                    rep.coverage_notes
+                        .iter()
+                        .any(|n| n.contains("_rels/.rels") && n.contains("UTF-8") && n.contains(enc_label) && n.contains("encoding disagreement")),
+                    "{label} ({enc_label}) notes: {:?}",
+                    rep.coverage_notes
+                );
+            }
+            (le, be)
+        });
+
         for bom_count in 0..=2 {
             for (enc, bytes) in encode_variants(&xml, bom_count) {
                 let rep = make_core_report(bytes, modified);
-                assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                let expected = match (enc, &utf16_baselines) {
+                    ("utf16le", Some((le, _))) => le,
+                    ("utf16be", Some((_, be))) => be,
+                    _ => &plain,
+                };
+                assert_eq!(report_shape(&rep), report_shape(expected), "{label} ({enc}, bom={bom_count})");
             }
         }
     }
@@ -10338,6 +10509,28 @@ fn rels_expand_content_entities_bom_multiplicity_matches_work_budget_boundary() 
             assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
         }
 
+        let utf16_baselines = xml.contains(r#"encoding="UTF-8""#).then(|| {
+            let variants = encode_variants(&xml, 0);
+            let le = make_report(variants[1].1.clone());
+            let be = make_report(variants[2].1.clone());
+            for (enc_label, rep) in [("UTF-16LE", &le), ("UTF-16BE", &be)] {
+                let expected_verdict = if plain.verdict == Verdict::Fail { Verdict::Fail } else { Verdict::Incomplete };
+                assert_eq!(rep.verdict, expected_verdict, "{label} ({enc_label}): {rep:?}");
+                assert_eq!(rep.findings, plain.findings, "{label} ({enc_label}) findings mismatch");
+                assert_eq!(rep.checks_run, plain.checks_run, "{label} ({enc_label}) checks_run mismatch");
+                assert_eq!(rep.coverage_notes.len(), plain.coverage_notes.len() + 1, "{label} ({enc_label}) notes: {:?}", rep.coverage_notes);
+                assert!(
+                    rep.coverage_notes.iter().any(|n| n.contains(footnotes_rels_part)
+                        && n.contains("UTF-8")
+                        && n.contains(enc_label)
+                        && n.contains("encoding disagreement")),
+                    "{label} ({enc_label}) notes: {:?}",
+                    rep.coverage_notes
+                );
+            }
+            (le, be)
+        });
+
         for bom_count in 0..=2 {
             for (enc, bytes) in encode_variants(&xml, bom_count) {
                 let rep = make_report(bytes.clone());
@@ -10346,7 +10539,12 @@ fn rels_expand_content_entities_bom_multiplicity_matches_work_budget_boundary() 
                     assert_eq!(report_shape(&rep), report_shape(&raw_utf8), "{label} fallback ({enc}, bom=0)");
                     assert_eq!(rep.verdict, Verdict::Fail, "{label} fallback must fail safely ({enc}, bom=0)");
                 } else {
-                    assert_eq!(report_shape(&rep), report_shape(&plain), "{label} ({enc}, bom={bom_count})");
+                    let expected = match (enc, &utf16_baselines) {
+                        ("utf16le", Some((le, _))) => le,
+                        ("utf16be", Some((_, be))) => be,
+                        _ => &plain,
+                    };
+                    assert_eq!(report_shape(&rep), report_shape(expected), "{label} ({enc}, bom={bom_count})");
                 }
             }
         }

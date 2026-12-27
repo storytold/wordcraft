@@ -970,6 +970,14 @@ impl WireEncoding {
             WireEncoding::Utf16Be => Encoding::Utf16Be,
         }
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            WireEncoding::Utf8 => "UTF-8",
+            WireEncoding::Utf16Le => "UTF-16LE",
+            WireEncoding::Utf16Be => "UTF-16BE",
+        }
+    }
 }
 
 /// The encoding a part declares (or its shape when it has no declaration).
@@ -1032,16 +1040,33 @@ fn wire_encoding(bytes: &[u8]) -> (WireEncoding, &[u8]) {
     }
 }
 
-/// A supported declaration can still contradict the bytes. Use the same BOM accounting
-/// and bounded declaration reader as decoding, without treating the disagreement as a
-/// decode failure or skipping the other checks.
-pub(crate) fn utf8_declares_utf16(bytes: &[u8]) -> bool {
-    let (wire, rest) = wire_encoding(bytes);
-    if !matches!(wire, WireEncoding::Utf8) {
-        return false;
+fn supported_declared_label(enc: &str) -> Option<&'static str> {
+    match enc.trim().to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" => Some("UTF-8"),
+        "utf-16" => Some("UTF-16"),
+        "utf-16le" => Some("UTF-16LE"),
+        "utf-16be" => Some("UTF-16BE"),
+        _ => None,
     }
-    let Declared::Encoding(enc) = declared_encoding(wire, strip_residual_bom(wire, rest)) else { return false };
-    matches!(enc.trim().to_ascii_lowercase().as_str(), "utf-16" | "utf-16le" | "utf-16be")
+}
+
+/// A supported declaration can still contradict the wire encoding (UTF-8 bytes declaring
+/// UTF-16, UTF-16 bytes declaring UTF-8, or UTF-16LE/BE bytes declaring the opposite byte
+/// order). Use the same BOM accounting and bounded declaration reader as decoding, without
+/// treating the disagreement as a decode failure or skipping the other checks. Returns
+/// `(declared, decoded)` when they contradict.
+pub(crate) fn encoding_disagreement(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    let (wire, rest) = wire_encoding(bytes);
+    let Declared::Encoding(enc) = declared_encoding(wire, strip_residual_bom(wire, rest)) else {
+        return None;
+    };
+    let declared = supported_declared_label(&enc)?;
+    let agrees = match wire {
+        WireEncoding::Utf8 => declared == "UTF-8",
+        WireEncoding::Utf16Le => matches!(declared, "UTF-16" | "UTF-16LE"),
+        WireEncoding::Utf16Be => matches!(declared, "UTF-16" | "UTF-16BE"),
+    };
+    (!agrees).then_some((declared, wire.label()))
 }
 
 fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
@@ -1050,10 +1075,13 @@ fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
     let encoding = match declared_encoding(wire, counted) {
         Declared::Unterminated => return Err(DecodeError::IncompleteDeclaration),
         Declared::None => wire.into_encoding(),
-        Declared::Encoding(enc) => match enc.trim().to_ascii_lowercase().as_str() {
-            "utf-8" | "utf8" | "utf-16le" | "utf-16be" | "utf-16" => wire.into_encoding(),
-            other => Encoding::Other(other.to_string()),
-        },
+        Declared::Encoding(enc) => {
+            if supported_declared_label(&enc).is_some() {
+                wire.into_encoding()
+            } else {
+                Encoding::Other(enc.trim().to_ascii_lowercase())
+            }
+        }
     };
     Ok((encoding, rest))
 }
@@ -8356,6 +8384,42 @@ mod tests {
                 for (enc, bytes) in encode_variants(over, bom_count) {
                     assert_eq!(decode_strict(&bytes), Err(DecodeError::IncompleteDeclaration), "{label} over ({enc}, bom={bom_count})");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn encoding_disagreement_matches_supported_wire_vs_declaration_matrix() {
+        let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+
+        // (xml, expected_utf8, expected_utf16le, expected_utf16be) across 0, 1, and 2 BOMs.
+        let cases: &[(&str, Option<(&str, &str)>, Option<(&str, &str)>, Option<(&str, &str)>)] = &[
+            (r#"<r/>"#, None, None, None),
+            (r#"<?xml version="1.0"?><r/>"#, None, None, None),
+            (r#"<?xml version="1.0" encoding="UTF-8"?><r/>"#, None, Some(("UTF-8", "UTF-16LE")), Some(("UTF-8", "UTF-16BE"))),
+            (r#"<?xml version="1.0" encoding=" utf8 "?><r/>"#, None, Some(("UTF-8", "UTF-16LE")), Some(("UTF-8", "UTF-16BE"))),
+            (r#"<?xml version="1.0" encoding="UTF-16"?><r/>"#, Some(("UTF-16", "UTF-8")), None, None),
+            (r#"<?xml version="1.0" encoding="utf-16le"?><r/>"#, Some(("UTF-16LE", "UTF-8")), None, Some(("UTF-16LE", "UTF-16BE"))),
+            (r#"<?xml version="1.0" encoding="Utf-16BE"?><r/>"#, Some(("UTF-16BE", "UTF-8")), Some(("UTF-16BE", "UTF-16LE")), None),
+            (r#"<?xml version="1.0" encoding="windows-1252"?><r/>"#, None, None, None),
+            (r#"<?xml-model href="a.rng" encoding="UTF-8"?><r/>"#, None, None, None),
+        ];
+
+        for &(xml, exp_utf8, exp_le, exp_be) in cases {
+            for bom_count in 0..=2 {
+                let [utf8, utf16_le, utf16_be] = encode_variants(xml, bom_count);
+                for ((enc, bytes), expected) in [(utf8, exp_utf8), (utf16_le, exp_le), (utf16_be, exp_be)] {
+                    assert_eq!(encoding_disagreement(&bytes), expected, "{xml} ({enc}, bom={bom_count})");
+                }
+            }
+            // Three BOMs leave a 3rd U+FEFF before `<?xml`, so no declaration is recognized.
+            for (enc, bytes) in encode_variants(xml, 3) {
+                assert_eq!(encoding_disagreement(&bytes), None, "{xml} ({enc}, bom=3)");
             }
         }
     }

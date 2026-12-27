@@ -1292,8 +1292,11 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             continue;
         }
         let Some(text) = &e.decoded else { continue };
-        if e.bytes.as_deref().is_some_and(scan::utf8_declares_utf16) {
-            acc.note(format!("{} declares UTF-16 but its bytes were decoded as UTF-8; the encoding disagreement could not be graded", e.name));
+        if let Some((declared, decoded)) = e.bytes.as_deref().and_then(scan::encoding_disagreement) {
+            acc.note(format!(
+                "{} declares {declared} but its bytes were decoded as {decoded}; the encoding disagreement could not be graded",
+                e.name
+            ));
             acc.set_incomplete();
         }
         let mut scanned = scan::scan_part(&e.name, text, role, acc);
