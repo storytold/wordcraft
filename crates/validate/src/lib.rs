@@ -1407,6 +1407,16 @@ pub(crate) fn scan_only_part(pkg: &Package, name: &str) -> bool {
     is_scan_only_part_indexed(pkg, name, &non_scan_only_targets)
 }
 
+/// One prepared per-part scan ready for `check_xml`'s in-order merge.
+enum PreparedScan {
+    /// Retained in and charged against [`PartCache`].
+    Cached(std::sync::Arc<Fragment>),
+    /// Scanned locally while holding a claim whose admission [`PartCache`] rejected; owned
+    /// exclusively by this validation so `take_scan` consumes it once without re-scanning and
+    /// without retaining it in the cache.
+    Local(Box<Fragment>),
+}
+
 /// Prepare cached/claimed fragments for `check_xml` before the in-order merge.
 ///
 /// Every claim this validation takes is scanned and fulfilled before it waits on any in-flight
@@ -1417,13 +1427,13 @@ fn prepare_scans<'c>(
     limits: Limits,
     seed: bool,
     cache: Option<&'c PartCache>,
-) -> Vec<Option<std::sync::Arc<Fragment>>> {
+) -> Vec<Option<PreparedScan>> {
     observation_contract! {
         rules: "-";
         collections: "field.bytes*1,field.entries*4,field.rels*1,type.HashMap*1,type.HashSet*1,type.Vec*5";
         scope: "deadlock-free single-flight fragment preparation for PartCache";
         loss: "cache budget rejection or abandoned peer claim";
-        fallback: "leaves slot None so check_xml scans the part uncached at merge time";
+        fallback: "retains locally scanned fragment when cache rejects admission; leaves slot None only when bypassed or peer claim abandoned so check_xml scans uncached once";
         package_loss: "independent";
     }
 
@@ -1452,12 +1462,12 @@ fn prepare_scans<'c>(
             cache.lookup_or_claim(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed), text.len())
         })
         .collect();
-    let mut ready: Vec<Option<std::sync::Arc<Fragment>>> = Vec::new();
+    let mut ready: Vec<Option<PreparedScan>> = Vec::new();
     ready.resize_with(pkg.entries.len(), || None);
     for (idx, plan) in plans.iter_mut().enumerate() {
         let (Some(e), Some(slot)) = (pkg.entries.get(idx), ready.get_mut(idx)) else { continue };
         match plan.take() {
-            Some(Lookup::Hit(fragment)) => *slot = Some(fragment),
+            Some(Lookup::Hit(fragment)) => *slot = Some(PreparedScan::Cached(fragment)),
             Some(Lookup::Claimed(claim)) => {
                 let (Some(text), Some((_, len))) = (&e.decoded, &e.blob) else { continue };
                 let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
@@ -1465,7 +1475,12 @@ fn prepare_scans<'c>(
                 if let Some(fragment) = fragment_of(scanned, frag, text, limits.events) {
                     let fragment = std::sync::Arc::new(fragment);
                     if claim.fulfil(*len, &fragment) {
-                        *slot = Some(fragment);
+                        *slot = Some(PreparedScan::Cached(fragment));
+                    } else {
+                        *slot = Some(match std::sync::Arc::try_unwrap(fragment) {
+                            Ok(owned) => PreparedScan::Local(Box::new(owned)),
+                            Err(shared) => PreparedScan::Cached(shared),
+                        });
                     }
                 }
             }
@@ -1478,43 +1493,40 @@ fn prepare_scans<'c>(
             && let Some((blob, _)) = &e.blob
         {
             let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
-            *slot = cache.wait_for(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed));
+            *slot = cache.wait_for(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed)).map(PreparedScan::Cached);
         }
     }
     ready
 }
 
-/// Obtain one part's scan and literal-character finding for `check_xml`, replaying a cached
-/// fragment if prepared or scanning the decoded text directly otherwise.
-fn take_scan(
-    e: &package::Entry,
-    role: scan::PartRole,
-    fragment: Option<std::sync::Arc<Fragment>>,
-    acc: &mut Acc,
-) -> Option<(scan::PartScan, Option<String>)> {
+/// Obtain one part's scan and literal-character finding for `check_xml`, replaying a cached or
+/// locally prepared fragment if available or scanning the decoded text directly otherwise.
+fn take_scan(e: &package::Entry, role: scan::PartRole, prepared: Option<PreparedScan>, acc: &mut Acc) -> Option<(scan::PartScan, Option<String>)> {
     observation_contract! {
         rules: "-";
         collections: "field.incomplete*1,field.journal*1,field.scan*2";
-        scope: "replays a cached Fragment or runs scan_decoded directly into Acc";
+        scope: "replays a cached or locally prepared Fragment, or runs scan_decoded directly into Acc";
         loss: "none";
         fallback: "uncached path runs scan_decoded directly";
         package_loss: "independent";
     }
 
-    if let Some(fragment) = fragment {
-        return Some(match std::sync::Arc::try_unwrap(fragment) {
-            Ok(owned) => {
-                acc.replay(owned.journal, owned.incomplete, owned.dml_coordinate_extra);
-                (owned.scan, owned.invalid_char)
-            }
+    let owned = match prepared {
+        Some(PreparedScan::Local(owned)) => *owned,
+        Some(PreparedScan::Cached(fragment)) => match std::sync::Arc::try_unwrap(fragment) {
+            Ok(owned) => owned,
             Err(shared) => {
                 acc.absorb_fragment(&shared);
-                (shared.scan.clone(), shared.invalid_char.clone())
+                return Some((shared.scan.clone(), shared.invalid_char.clone()));
             }
-        });
-    }
-    let text = e.decoded.as_ref()?;
-    Some((scan_decoded(e, text, role, acc), scan::invalid_literal_char(text)))
+        },
+        None => {
+            let text = e.decoded.as_ref()?;
+            return Some((scan_decoded(e, text, role, acc), scan::invalid_literal_char(text)));
+        }
+    };
+    acc.replay(owned.journal, owned.incomplete, owned.dml_coordinate_extra);
+    Some((owned.scan, owned.invalid_char))
 }
 
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
@@ -15164,12 +15176,83 @@ mod cache_tests {
             let roles = story_roles(&pkg);
             let ready = prepare_scans(&pkg, &roles, acc.limits, acc.unknown_unreadable_seed(), Some(&cache));
             if warm {
-                assert!(ready.iter().any(Option::is_some));
+                assert!(ready.iter().any(|p| matches!(p, Some(PreparedScan::Cached(_)))));
+            } else {
+                assert!(ready.iter().all(Option::is_none));
             }
-            let unaccounted = ready.iter().flatten().filter(|f| !cache.retains_charged(f)).count();
+            let unaccounted = ready
+                .iter()
+                .filter_map(|p| match p {
+                    Some(PreparedScan::Cached(f)) => Some(f),
+                    _ => None,
+                })
+                .filter(|f| !cache.retains_charged(f))
+                .count();
             assert_eq!(unaccounted, 0, "budget {budget}: {unaccounted} unaccounted fragments");
             drop(ready);
             assert_eq!(json(&validate_bytes_cached(&zip, Limits::default(), Some(&cache))), plain);
+        }
+    }
+
+    /// A part whose fragment the shared cache rejects on admission (`claim.fulfil == false`) is
+    /// still consumed once via its locally prepared fragment rather than discarded and rescanned,
+    /// producing byte-identical reports under both default and tight budgets.
+    #[test]
+    fn cache_rejected_part_is_scanned_exactly_once_with_identical_report() {
+        // Many distinct bookmarks plus undeclared prefixes keep each part's XML text compact
+        // (small initial claim reservation) while expanding the compacted `Fragment` weight past
+        // the cache budget under both default and tight `findings_per_rule` limits, forcing
+        // `claim.fulfil` to reject admission.
+        let mut noisy_body = String::new();
+        for i in 0..400 {
+            noisy_body.push_str(&format!(r#"<w:p><w:bookmarkStart w:id="{i}"/><p{i}:x/></w:p>"#));
+        }
+        let noisy_hdr = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}">{noisy_body}</w:hdr>"#);
+        let zip = zip_of(&package(&noisy_body, &noisy_hdr, package::HEADER_CONTENT_TYPE, DUP_STYLES), false);
+
+        for limits in [Limits::default(), Limits { findings_per_rule: 4, notes: 4, ..Limits::default() }] {
+            let (plain, plain_counts) = scan::test_scan_counter::count_during(|| validate_bytes_cached(&zip, limits, None));
+            let plain_json = json(&plain);
+            assert_eq!(plain_counts.get("word/document.xml").copied(), Some(1), "{plain_counts:?}");
+            assert_eq!(plain_counts.get("word/header1.xml").copied(), Some(1), "{plain_counts:?}");
+
+            // Cold cache sized so claims succeed for the XML parts, while the compacted noisy
+            // fragments exceed the budget and are rejected by `claim.fulfil`.
+            let cold = PartCache::with_budget(56 << 10);
+            let (cached, cached_counts) = scan::test_scan_counter::count_during(|| validate_bytes_cached(&zip, limits, Some(&cold)));
+            assert!(cold.stats().rejected >= 2, "expected rejected admissions on cold cache: {:?}", cold.stats());
+            assert_eq!(json(&cached), plain_json, "rejected-admission report must be byte-identical to uncached");
+            for (part, &count) in &cached_counts {
+                assert_eq!(count, 1, "cache-rejected part `{part}` must be scanned exactly once (got {count}): {cached_counts:?}");
+            }
+            assert_eq!(cached_counts, plain_counts, "every XML part must be scanned the same single time");
+
+            // Partially warmed cache sharing common parts (`styles.xml`, `theme1.xml`, etc.):
+            // cached parts scan 0 times on the noisy document while cache-rejected parts
+            // (`word/document.xml`, `word/header1.xml`) each scan exactly once across repeated passes.
+            let clean_zip = zip_of(&package("<w:p/>", &header("x"), package::HEADER_CONTENT_TYPE, DUP_STYLES), false);
+            let warm = PartCache::with_budget(56 << 10);
+            let _ = validate_bytes_cached(&clean_zip, limits, Some(&warm));
+            assert!(warm.stats().inserts > 0, "expected warming inserts: {:?}", warm.stats());
+
+            let (first, first_counts) = scan::test_scan_counter::count_during(|| validate_bytes_cached(&zip, limits, Some(&warm)));
+            assert_eq!(json(&first), plain_json);
+            assert!(warm.stats().hits > 0 && warm.stats().rejected >= 2, "expected hits and rejections: {:?}", warm.stats());
+            assert_eq!(first_counts.get("word/document.xml").copied(), Some(1), "{first_counts:?}");
+            assert_eq!(first_counts.get("word/header1.xml").copied(), Some(1), "{first_counts:?}");
+            for (part, &count) in &first_counts {
+                assert_eq!(count, 1, "first noisy pass part `{part}` scanned {count} times: {first_counts:?}");
+            }
+
+            let rejected_before = warm.stats().rejected;
+            let (second, second_counts) = scan::test_scan_counter::count_during(|| validate_bytes_cached(&zip, limits, Some(&warm)));
+            assert_eq!(json(&second), plain_json);
+            assert!(warm.stats().rejected > rejected_before, "expected rejected admissions on second pass too: {:?}", warm.stats());
+            assert_eq!(second_counts.get("word/document.xml").copied(), Some(1), "{second_counts:?}");
+            assert_eq!(second_counts.get("word/header1.xml").copied(), Some(1), "{second_counts:?}");
+            for (part, &count) in &second_counts {
+                assert_eq!(count, 1, "second noisy pass part `{part}` scanned {count} times: {second_counts:?}");
+            }
         }
     }
 

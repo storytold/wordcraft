@@ -1523,6 +1523,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     }
 
     let mut buf = Vec::new();
+    #[cfg(test)]
+    test_scan_counter::record(part);
     let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
     let mut out = PartScan {
         malformed: None,
@@ -9447,5 +9449,37 @@ mod tests {
         let hdr = acc.finish();
         assert!(hdr.findings.is_empty(), "{hdr:?}");
         assert!(!hdr.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{hdr:?}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_scan_counter {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        static COUNTS: RefCell<Option<BTreeMap<String, usize>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn record(part: &str) {
+        COUNTS.with(|cell| {
+            if let Some(map) = cell.borrow_mut().as_mut() {
+                *map.entry(part.to_string()).or_default() += 1;
+            }
+        });
+    }
+
+    pub(crate) fn count_during<R>(f: impl FnOnce() -> R) -> (R, BTreeMap<String, usize>) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                COUNTS.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        COUNTS.with(|cell| *cell.borrow_mut() = Some(BTreeMap::new()));
+        let _reset = Reset;
+        let out = f();
+        let counts = COUNTS.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
+        (out, counts)
     }
 }
