@@ -2583,7 +2583,15 @@ impl Document {
                 let off = r.len();
                 let sect = tail.section.clone();
                 // Words after the paste end with the paragraph's own mark and keep its formatting.
-                let own = (has_content(&tail) && !item).then(|| (tail.props.clone(), end_mark));
+                let own = (has_content(&tail) && !item).then(|| {
+                    let mut props = tail.props.clone();
+                    // A split at zero (also before leading bookmarks) keeps the drop cap.
+                    // Keep it on the tail only when the paste leaves its first letter intact.
+                    if pos.off == 0 && has_content(r) {
+                        clear_drop_cap(&mut props);
+                    }
+                    (props, end_mark)
+                });
                 r.append(tail);
                 r.section = sect;
                 if let Some((props, mark)) = own {
