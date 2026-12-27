@@ -440,10 +440,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 let pushed = items.len();
                 let end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
-                // What follows joins the fill that is drawn.
-                if Band::drawn(&pl, items.get(pushed..).unwrap_or_default()) {
-                    (prev_end, prev_band) = (end, Band::of(&pl, 0.0, width, cell_edges));
-                }
+                (prev_end, prev_band) =
+                    Band::after((prev_end, prev_band), (end, &pl), items.get(pushed..).unwrap_or_default(), (0.0, width, cell_edges));
                 mark_top = mark_line_top(&pl, y + lead);
                 shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
                 joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom)
@@ -898,11 +896,21 @@ impl Band {
             || matches!((above, Band::of(pl, x, width, cell_edges)), (Some(a), Some(b)) if a.color == b.color && near(a.left, b.left) && near(a.right, b.right))
     }
 
-    /// Whether the items `push_para` made for paragraph `pl` show its shading: a shaded paragraph
-    /// that goes on from the line of the one before shows none of its own on that line, so what
-    /// follows joins the fill that is drawn, the one before's.
-    pub(crate) fn drawn(pl: &ParaLayout, items: &[Placed]) -> bool {
-        pl.rp.shading.is_none() || items.iter().any(|it| matches!(it, Placed::Fill { .. }))
+    /// Where the paragraphs so far end and the band they end with, `before`, after paragraph
+    /// `pl` (`end`: the bottom of its lines; `items`: what `push_para` made of it; `x`, `width`
+    /// and `cell_edges` as for [`Band::of`]) is laid out. A shaded paragraph that goes on from
+    /// the line of the one before shows no fill of its own on that line, so what follows joins
+    /// the fill that is drawn, the one before's: `before` stays.
+    pub(crate) fn after(
+        before: (f32, Option<Band>),
+        (end, pl): (f32, &ParaLayout),
+        items: &[Placed],
+        (x, width, cell_edges): (f32, f32, Option<(f32, f32)>),
+    ) -> (f32, Option<Band>) {
+        if pl.rp.shading.is_some() && !items.iter().any(|it| matches!(it, Placed::Fill { .. })) {
+            return before;
+        }
+        (end, Band::of(pl, x, width, cell_edges))
     }
 }
 
