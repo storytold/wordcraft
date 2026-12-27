@@ -3115,3 +3115,21 @@ fn line_spacing_menu_marks_nothing_for_mixed_paragraphs() {
     crate::test_harness::frames(&mut h, 2);
     assert_eq!(marked_line_spacing(&mut h), ["2.5"], "both paragraphs now share it");
 }
+
+/// #9995: every selected paragraph is compared with the preset itself, so two spacings that are within
+/// 0.005 of each other but straddle a preset's tolerance mark nothing, whatever their order.
+#[test]
+fn line_spacing_menu_marks_nothing_when_one_paragraph_is_outside_the_preset() {
+    use wordcraft_doc::Pos;
+    use wordcraft_engine::Selection;
+    for (first, second) in [(1.154, 1.158), (1.158, 1.154)] {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One\nTwo")), crate::Services::default());
+        app.session.set_selection(Selection::caret(Pos::body(0, 0)));
+        app.run("para.lineSpacing", json!({"value": first})).unwrap();
+        app.session.set_selection(Selection::caret(Pos::body(1, 0)));
+        app.run("para.lineSpacing", json!({"value": second})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let mut h = tab_harness(app, "Home");
+        assert_no_line_spacing_marked(&mut h, &format!("{first} and {second}: 1.158 is not 1.15"));
+    }
+}

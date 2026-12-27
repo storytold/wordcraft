@@ -187,11 +187,12 @@ fn ribbon_group(key: &'static str, title: &str, icon: &'static str, launcher: Op
     }
 }
 
-/// The line spacing multiple every selected paragraph shares (the caret's paragraph when nothing is
-/// selected): `None` when they differ, or when the spacing is a height in points (At least, Exactly).
+/// The smallest and largest line spacing multiple among the selected paragraphs (the caret's paragraph
+/// when nothing is selected): `None` when any of them has a height in points (At least, Exactly).
 /// Each paragraph is resolved as layout does, with its table's style, so a cell shows the spacing its
-/// text has. Multiples within 0.005 (half the last digit a preset shows) count as the same.
-fn shared_line_multiple(s: &wordcraft_engine::Session) -> Option<f32> {
+/// text has. A preset is current when both ends are within 0.005 of it (`line_multiple_is`), so every
+/// paragraph is compared with the preset itself and the tolerance is not applied twice.
+fn line_multiple_range(s: &wordcraft_engine::Session) -> Option<(f32, f32)> {
     use wordcraft_doc::props::LineSpacing;
     let story = s.sel.focus.story;
     let of = |path: &wordcraft_doc::Path| {
@@ -200,10 +201,17 @@ fn shared_line_multiple(s: &wordcraft_engine::Session) -> Option<f32> {
     };
     let mut each = wordcraft_engine::cmd::selected_paths(s).into_iter().filter_map(|path| of(&path));
     let first = each.next().or_else(|| of(&s.sel.focus.path))?;
-    match first {
-        LineSpacing::Multiple(m) if each.all(|other| matches!(other, LineSpacing::Multiple(o) if (o - m).abs() < 0.005)) => Some(m),
+    let LineSpacing::Multiple(first) = first else { return None };
+    each.try_fold((first, first), |(lo, hi), other| match other {
+        LineSpacing::Multiple(m) => Some((lo.min(m), hi.max(m))),
         _ => None,
-    }
+    })
+}
+
+/// Whether every paragraph of `range` (from `line_multiple_range`) has the preset `v`: within 0.005
+/// (half the last digit a preset shows), so 1.16 is not 1.15.
+fn line_multiple_is(range: Option<(f32, f32)>, v: f64) -> bool {
+    range.is_some_and(|(lo, hi)| [lo, hi].iter().all(|m| (f64::from(*m) - v).abs() < 0.005))
 }
 
 /// The Format Painter button. A click arms it for one use (outlined); a double-click keeps
@@ -574,10 +582,9 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .tooltip(tl!("Line and Paragraph Spacing").to_string());
                     menu_button(ui, face, tl!("Line and Paragraph Spacing").to_string(), Some("para.lineSpacing"), |ui, _| {
                         // Read when the menu is open, not on every ribbon pass: it visits each selected paragraph.
-                        let current = shared_line_multiple(&app.session);
+                        let current = line_multiple_range(&app.session);
                         for v in [1.0, 1.15, 1.5, 2.0, 2.5, 3.0] {
-                            // Half the last digit a preset shows: 1.16 is not 1.15.
-                            let on = current.is_some_and(|c| (f64::from(c) - v).abs() < 0.005);
+                            let on = line_multiple_is(current, v);
                             MenuItem::command(CommandRef::with_params("para.lineSpacing", json!({"value": v})))
                                 .label(format!("{v}"))
                                 .check(on)
