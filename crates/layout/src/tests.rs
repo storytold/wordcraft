@@ -19091,6 +19091,36 @@ fn a_caption_kept_with_a_floating_table_too_tall_for_a_page_counts_its_space_aft
     }
 }
 
+/// A floating table too tall for this page's body but not for the next page's (a taller header on
+/// the first page) goes over to the next page, so the caption kept with it needs only the room to
+/// start there, the flat 24 pt, to go over with it rather than stay alone at the foot of this one.
+#[test]
+fn a_caption_kept_with_a_floating_table_that_fits_the_next_page_goes_over_with_it() {
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::{HeightRule, TableFloat};
+    for fill in 0..40 {
+        let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
+        let tall: Vec<_> = (0..12).map(|_| wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())).collect();
+        let id = d.add_part(wordcraft_doc::PartKind::Header, tall);
+        d.last_section.headers.first = Some(id);
+        d.last_section.title_page = true;
+        let body = d.last_section.page_h - d.last_section.margin_top - d.last_section.margin_bottom;
+        let foot = d.last_section.page_h - d.last_section.margin_bottom;
+        d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill, 0), &|p| p.keep_next = Some(true)).unwrap();
+        // One row almost as tall as the next page's body, and the caption is taller than the rest.
+        let mut t = Table::new(1, 1, 200.0);
+        t.rows[0].props.height = Some(body - 4.0);
+        t.rows[0].props.height_rule = HeightRule::Exact;
+        t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() });
+        d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
+        let caret = lay(&d).caret(&Pos::body(fill, 0)).unwrap();
+        assert!(
+            caret.page > 0 || caret.top + caret.height + 24.0 <= foot + 0.01,
+            "{fill} fillers: the caption is alone at the foot of page 1: {caret:?}"
+        );
+    }
+}
+
 /// Before Word 2013 layout (compatibility mode 15, measured in Word for Mac in modes 12 and 14) a
 /// row split across pages divides its cells' text at any line, the repeated header row may stay
 /// alone at the foot of a page, and a caption kept with the table keeps with the header row only.

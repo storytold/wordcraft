@@ -492,17 +492,28 @@ impl<'a> Flow<'a> {
         let closes_page = pb.next_starts_page && self.p.section.is_some();
         // The page body's height, which decides whether a floating table leaves the text flow.
         let room = (!pb.web).then(|| pb.uncapped_bottom() - pb.top);
-        let need = height
-            + if rp.keep_next && !closes_page {
-                let ahead = Ahead { width: self.laid_width, room, new_page: pb.next_starts_page };
-                next_first_line(ctx, self.block, rp.space_after, ahead, 0, &mut ctx.counters.clone())
-            } else {
-                0.0
-            };
+        let new_page = pb.next_starts_page;
+        // The room the paragraph and what it keeps with need where the page body is `room` high.
+        let need_in = |ctx: &mut Ctx, room: Option<f32>| {
+            height
+                + if rp.keep_next && !closes_page {
+                    let ahead = Ahead { width: self.laid_width, room, new_page };
+                    next_first_line(ctx, self.block, rp.space_after, ahead, 0, &mut ctx.counters.clone())
+                } else {
+                    0.0
+                }
+        };
+        let need = need_in(ctx, room);
+        let next_room = pb.next_room(self.body_top);
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
-        if pb.y + need > pb.bottom + 0.01 && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb)) && need <= pb.next_room(self.body_top) {
+        if pb.y + need > pb.bottom + 0.01 && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb)) && {
+            // Where it goes over to, a floating table leaves the text flow or not by that
+            // page's body, which may be taller than this one's (footnotes here, another header).
+            let there = if room.is_some_and(|here| (here - next_room).abs() > 0.01) { need_in(ctx, Some(next_room)) } else { need };
+            there <= next_room
+        } {
             pb.advance(self.block, self.body_top);
             unjoin(ctx, self.p);
             pb.y += rp.space_before.min(0.0);
