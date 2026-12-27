@@ -141,8 +141,10 @@ impl Default for Limits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Verdict {
     /// No Corrupt or Error finding, and no executed check hit a coverage gap. Any withheld rule
-    /// (such as an uncertified or out-of-scope `PKG-ZIP-VERSION-NEEDED` rule) is disclosed
-    /// separately in [`Report::header_withholdings`] and [`Report::coverage_notes`].
+    /// (such as an uncertified or out-of-scope `PKG-ZIP-VERSION-NEEDED` rule) is disclosed in
+    /// [`Report::header_withholdings`] (the disclosure of record); a matching
+    /// [`Report::coverage_notes`] entry is best-effort and may be omitted after note-budget
+    /// compaction.
     Pass,
     /// At least one Corrupt or Error finding.
     Fail,
