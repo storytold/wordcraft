@@ -418,11 +418,18 @@ pub fn seg_path(segs: &[PathSeg]) -> BezPath {
     p
 }
 
+/// A shaped text run of a graphic label: the face that draws it, the slice of text it covers, its
+/// resolved bidi embedding level (0 when the label has no right-to-left characters) and its glyphs
+/// in logical order (as [`wordcraft_fonts::shape`] returns them).
+type LabelRun<'t> = (FaceRef, &'t str, u8, Vec<wordcraft_fonts::ShapedGlyph>);
+
 /// One line of a `GraphicItem::Text` in `r`, shaped in its font (the document's body font when
 /// unset) and aligned horizontally, centred vertically, at its size times `k`. Characters the font
 /// lacks (Chinese in a chart drawn in Calibri's substitute, #4720) are drawn in a fallback face, as
-/// in body text: one draw per run of a face, in reading order. Empty when there is nothing to draw,
-/// or the item's rectangle or size isn't a finite number (a degenerate scale: `r` itself is always
+/// in body text: one draw per run of a face. Right-to-left text (an Arabic or Hebrew title, legend,
+/// axis or data label) is shaped in its resolved direction and its clusters are placed left to
+/// right in visual order ([`label_pens`], #4199, #11919). Empty when there is nothing to draw, or
+/// the item's rectangle or size isn't a finite number (a degenerate scale: `r` itself is always
 /// finite, as [`Rect::new`] makes it).
 fn text_glyphs(
     doc: &Document,
@@ -445,29 +452,45 @@ fn text_glyphs(
     });
     let primary = resolved.face;
     let scale = |f: FaceRef| size / f.upem.max(1.0) as f32;
-    let runs: Vec<_> = face_runs(text, primary, *bold, diagram_fallback)
-        .into_iter()
-        .map(|(face, s)| (face, s, wordcraft_fonts::shape(face.get(), s, &[], |c| c)))
-        .filter(|(_, _, shaped)| !shaped.is_empty())
-        .collect();
-    let width: f32 = runs.iter().map(|(f, _, shaped)| shaped.iter().map(|g| g.x_advance as f32).sum::<f32>() * scale(*f)).sum();
+    // Left-to-right text is one piece per face run, shaped as before. Text with right-to-left
+    // characters is also split where the bidi level changes and shaped in that direction, so
+    // Arabic joins and brackets mirror (UAX #9 rule L4) even across face boundaries (#4199, #11919).
+    let levels = label_levels(text);
+    let mut runs: Vec<LabelRun<'_>> = Vec::new();
+    for (face, s) in face_runs(text, primary, *bold, diagram_fallback) {
+        if levels.is_empty() {
+            let shaped = wordcraft_fonts::shape(face.get(), s, &[], |c| c);
+            if !shaped.is_empty() {
+                runs.push((face, s, 0, shaped));
+            }
+            continue;
+        }
+        // `face_runs` returns slices of `text`, so `s` starts at its byte offset within `text`.
+        let base = (s.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
+        for (piece, lv) in level_pieces(s, &levels, base) {
+            let shaped = wordcraft_fonts::shape_run(face.get(), piece, &[], |c| c, lv % 2 == 1);
+            if !shaped.is_empty() {
+                runs.push((face, piece, lv, shaped));
+            }
+        }
+    }
+    let width: f32 = runs.iter().map(|(f, _, _, shaped)| shaped.iter().map(|g| g.x_advance as f32).sum::<f32>() * scale(*f)).sum();
     // The font's own line metrics centre the line, whichever faces draw it.
     let (ascent, descent) = wordcraft_fonts::word::line_metrics(primary.get());
     let baseline = r.y + r.h / 2.0 + (ascent - descent) as f32 * scale(primary) / 2.0;
-    let mut pen = match align {
+    let start = match align {
         TextAlign::Left => r.x,
         TextAlign::Center => r.x + (r.w - width) / 2.0,
         TextAlign::Right => r.x + r.w - width,
     };
+    let pens = label_pens(&runs, start, size, !levels.is_empty());
     let mut out = Vec::with_capacity(runs.len());
-    for (face, s, shaped) in runs {
+    for ((face, s, _, shaped), xs) in runs.into_iter().zip(pens) {
         let k = scale(face);
         let ranges = crate::missing::cluster_ranges(s, &shaped);
-        let mut glyphs = Vec::with_capacity(shaped.len());
-        for g in &shaped {
-            glyphs.push((g.gid, pen + g.x_offset as f32 * k, baseline - g.y_offset as f32 * k));
-            pen += g.x_advance as f32 * k;
-        }
+        // Glyphs stay in shaped (logical) order, each at the x its cluster took, so they still
+        // line up with `text` and `ranges` for the PDF text layer and missing-glyph check.
+        let glyphs = shaped.iter().zip(xs).map(|(g, x)| (g.gid, x + g.x_offset as f32 * k, baseline - g.y_offset as f32 * k)).collect();
         // A fallback face is emboldened when it has no bold of its own, as in body text.
         let synth_bold = if face.id() == primary.id() { resolved.synth_bold } else { *bold && face.weight < 600.0 };
         out.push(Draw::Glyphs {
@@ -486,6 +509,98 @@ fn text_glyphs(
         });
     }
     out
+}
+
+/// The bidi embedding level of each byte of a chart or diagram label, or empty when it has no
+/// right-to-left characters. A label has no paragraph direction of its own, so its base direction
+/// comes from its first strong letter (UAX #9 rules P2 and P3); trailing spaces take that
+/// direction (rule L1).
+fn label_levels(text: &str) -> Vec<u8> {
+    let base_rtl = text.chars().find_map(crate::para::strong_rtl) == Some(true);
+    let mut levels = crate::para::bidi_levels(text, base_rtl);
+    let end = text.trim_end().len();
+    if let Some(trailing) = levels.get_mut(end..) {
+        trailing.fill(u8::from(base_rtl));
+    }
+    levels
+}
+
+/// `s` (starting at byte offset `base` in the label) split where the resolved bidi level changes,
+/// each piece paired with its level.
+fn level_pieces<'t>(s: &'t str, levels: &[u8], base: usize) -> Vec<(&'t str, u8)> {
+    let mut out: Vec<(&'t str, u8)> = Vec::new();
+    let mut start = 0usize;
+    let mut cur_lv: Option<u8> = None;
+    for (i, _) in s.char_indices() {
+        let lv = levels.get(base.saturating_add(i)).copied().unwrap_or(0);
+        if let Some(prev) = cur_lv {
+            if lv != prev {
+                if let Some(piece) = s.get(start..i) {
+                    out.push((piece, prev));
+                }
+                start = i;
+                cur_lv = Some(lv);
+            }
+        } else {
+            cur_lv = Some(lv);
+        }
+    }
+    if let (Some(lv), Some(piece)) = (cur_lv, s.get(start..))
+        && !piece.is_empty()
+    {
+        out.push((piece, lv));
+    }
+    out
+}
+
+/// The pen x of every glyph of every run of a graphic label, left to right, the first at `start`.
+///
+/// When `bidi` is false, the pen walks straight through the shaped glyphs in logical order,
+/// unchanged from plain left-to-right layout. Otherwise the label's clusters are ordered visually
+/// (UAX #9 rule L2, as a paragraph's line is), because [`wordcraft_fonts::shape_run`] returns
+/// glyphs in logical order; each cluster's glyphs keep the shaper's order inside its own box.
+fn label_pens(runs: &[LabelRun<'_>], start: f32, size: f32, bidi: bool) -> Vec<Vec<f32>> {
+    let scale = |f: FaceRef| size / f.upem.max(1.0) as f32;
+    let mut pens: Vec<Vec<f32>> = runs.iter().map(|(_, _, _, shaped)| vec![0.0; shaped.len()]).collect();
+    if !bidi {
+        let mut pen = start;
+        for ((face, _, _, shaped), xs) in runs.iter().zip(&mut pens) {
+            let k = scale(*face);
+            for (g, x) in shaped.iter().zip(xs) {
+                *x = pen;
+                pen += g.x_advance as f32 * k;
+            }
+        }
+        return pens;
+    }
+    // One box per cluster of the whole label, in logical order: run index, glyph range within that
+    // run, and the run's uniform bidi level.
+    let mut cls: Vec<(usize, std::ops::Range<usize>, u8)> = Vec::new();
+    for (ri, (_, _, lv, shaped)) in runs.iter().enumerate() {
+        let mut i = 0;
+        while let Some(g) = shaped.get(i) {
+            let mut j = i + 1;
+            while shaped.get(j).is_some_and(|next| next.cluster == g.cluster) {
+                j += 1;
+            }
+            cls.push((ri, i..j, *lv));
+            i = j;
+        }
+    }
+    let cluster_levels: Vec<u8> = cls.iter().map(|c| c.2).collect();
+    let mut pen = start;
+    for k in crate::para::visual_order(&cluster_levels) {
+        let Some((ri, gs, _)) = cls.get(k) else { continue };
+        let Some((face, _, _, shaped)) = runs.get(*ri) else { continue };
+        let sc = scale(*face);
+        for gi in gs.clone() {
+            if let (Some(g), Some(slot)) = (shaped.get(gi), pens.get_mut(*ri).and_then(|v| v.get_mut(gi))) {
+                *slot = pen;
+                pen += g.x_advance as f32 * sc;
+            }
+        }
+    }
+    pens
 }
 
 /// `text` split into runs of the face that draws them: `primary` where it has the character, else a
