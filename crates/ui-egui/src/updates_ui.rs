@@ -77,6 +77,8 @@ impl WordApp {
     pub fn disable_self_update(&mut self) {
         let rt = &mut self.updates_rt;
         rt.startup_check = false;
+        // The offer belonged to the updater being replaced.
+        rt.restart_ready = false;
         rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate).with_source(refused_check());
     }
 
@@ -87,6 +89,8 @@ impl WordApp {
     pub fn use_launcher_updates(&mut self) {
         let rt = &mut self.updates_rt;
         rt.startup_check = false;
+        // The offer belonged to the updater being replaced.
+        rt.restart_ready = false;
         rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate).with_source(launcher_check());
     }
 
@@ -96,6 +100,7 @@ impl WordApp {
     pub(crate) fn stub_update_check(&mut self) {
         let rt = &mut self.updates_rt;
         rt.startup_check = false;
+        rt.restart_ready = false;
         let calls = rt.stub_calls.clone();
         rt.updater =
             Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate).with_source(std::sync::Arc::new(move || {
@@ -387,6 +392,16 @@ mod tests {
         assert!(h.state().modal_open() && !h.state().quit_requested);
         h.state_mut().run("ui.saveChanges", serde_json::json!({"answer": "cancel"})).unwrap();
         assert!(h.state().session.dirty);
+    }
+
+    #[test]
+    fn replacing_the_updater_withdraws_the_restart_offer() {
+        for replace in [super::WordApp::disable_self_update, super::WordApp::use_launcher_updates] {
+            let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+            app.updates_rt.restart_ready = true;
+            replace(&mut app);
+            assert!(!app.updates_rt.restart_ready);
+        }
     }
 
     #[test]
