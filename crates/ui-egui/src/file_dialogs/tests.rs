@@ -204,6 +204,11 @@ fn imported_epub_save_asks_for_docx_and_preserves_the_original() {
     let (mut a, files) = async_app();
     a.run("file.open", json!({"path": original.to_string_lossy()})).unwrap();
     a.run("text.insert", json!({"text": "Revised "})).unwrap();
+    // The picker can't carry a password or `copy`: they are refused, not dropped.
+    for (params, about) in [(json!({"password": "secret"}), "password"), (json!({"copy": true}), "path")] {
+        let error = a.execute_user("file.save", params).unwrap_err();
+        assert!(error.contains(about) && !error.contains("secret"), "{error}");
+    }
     assert_eq!(a.run("file.save", json!({})).unwrap()["pending"], "saveAs");
     assert_eq!(request(&files, 0).file_name.as_deref(), Some("novella.docx"));
     let saved = dir.join("novella.docx");

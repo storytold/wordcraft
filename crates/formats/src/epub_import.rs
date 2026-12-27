@@ -36,7 +36,7 @@ const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "inpu
 /// Bookmarks that stand for a note until its text is put there.
 const NOTE: &str = "wordcraft-note-";
 
-/// How the alt text given to a picture without one starts: it is shown when the picture can't be.
+/// How a [`no_picture`] line starts.
 const NO_PICTURE: &str = "[This picture could not be shown: ";
 
 pub fn import(bytes: &[u8]) -> Result<Document, String> {
@@ -111,6 +111,8 @@ struct Book<'a> {
     sheets: HashMap<String, Option<Arc<str>>>,
     css_left: usize,
     lists: u32,
+    /// The alt texts given to pictures without one, which are shown when the picture can't be.
+    stand_ins: HashSet<String>,
 }
 
 /// A page's markup for the HTML reader and the notes it refers to.
@@ -150,7 +152,16 @@ impl<'a> Book<'a> {
             };
             pages.push(Page { path: path.into(), source, picture, name, ids: HashMap::new(), notes: Vec::new() });
         }
-        Book { epub: RefCell::new(epub), pages, by_path, notes: HashMap::new(), sheets: HashMap::new(), css_left: MAX_CSS, lists: 0 }
+        Book {
+            epub: RefCell::new(epub),
+            pages,
+            by_path,
+            notes: HashMap::new(),
+            sheets: HashMap::new(),
+            css_left: MAX_CSS,
+            lists: 0,
+            stand_ins: HashSet::new(),
+        }
     }
 
     /// Find the notes and what links lead to, over the whole book, before any page is written.
@@ -307,7 +318,7 @@ impl<'a> Book<'a> {
             // The picture is there, so its alt text stays as the book has it: none.
             for i in &mut p.inlines {
                 if let Inline::Image(img) = i
-                    && img.alt.starts_with(NO_PICTURE)
+                    && self.stand_ins.contains(&img.alt)
                 {
                     img.alt.clear();
                 }
@@ -401,6 +412,7 @@ impl<'a> Book<'a> {
                             if let Some(src) = tag.attr("xlink:href").or_else(|| tag.attr("href")) {
                                 anchors(&mut pending, &mut out.html);
                                 let alt = no_picture(&src);
+                                self.stand_ins.insert(alt.clone());
                                 let _ = write!(out.html, "<img src=\"{}\" alt=\"{}\">", craft_html::escape_dq(&src), craft_html::escape_dq(&alt));
                             }
                         }
@@ -442,7 +454,9 @@ impl<'a> Book<'a> {
                         }
                         "img" if tag.attr("alt").is_none_or(|alt| alt.trim().is_empty()) => {
                             anchors(&mut pending, &mut out.html);
-                            start_tag(&tag, &["alt"], tag.attr("src").map(|src| ("alt", no_picture(&src))), &mut out.html);
+                            let alt = tag.attr("src").map(|src| no_picture(&src));
+                            self.stand_ins.extend(alt.clone());
+                            start_tag(&tag, &["alt"], alt.map(|alt| ("alt", alt)), &mut out.html);
                         }
                         name => {
                             if matches!(name, "img" | "math") {
