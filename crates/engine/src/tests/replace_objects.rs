@@ -150,6 +150,41 @@ fn replacement_text_drops_inherited_fmt_change() {
     assert!(props.fmt_change.is_none());
 }
 
+fn replace_all_around_note(props: wordcraft_doc::CharProps) -> wordcraft_doc::CharProps {
+    let mut s = with_note("a", 1);
+    s.doc.para_mut(s.sel.focus.story, &s.sel.focus.path).unwrap().runs[0].props = props;
+    run(&mut s, "edit.replaceAll", json!({"text":"a^g","with":"b^&"}));
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.text, "ba\u{fffc}");
+    p.props_of_char(0).clone()
+}
+
+#[test]
+fn replace_all_replacement_text_drops_inherited_marks() {
+    let change = wordcraft_doc::props::PropChange::boxed(7, Default::default());
+    let marked = wordcraft_doc::CharProps { ins: Some(7), fmt_change: change, sym_font: Some("Symbol".into()), ..Default::default() };
+    let props = replace_all_around_note(marked);
+    assert_eq!((props.ins, props.del), (None, None));
+    assert!(props.fmt_change.is_none());
+    assert!(props.sym_font.is_none());
+}
+
+#[test]
+fn replace_all_plain_replacement_drops_inherited_marks() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"a","raw":true}));
+    let change = wordcraft_doc::props::PropChange::boxed(7, Default::default());
+    let marked = wordcraft_doc::CharProps { ins: Some(7), fmt_change: change, sym_font: Some("Symbol".into()), ..Default::default() };
+    s.doc.para_mut(s.sel.focus.story, &s.sel.focus.path).unwrap().runs[0].props = marked;
+    run(&mut s, "edit.replaceAll", json!({"text":"a","with":"b"}));
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.text, "b");
+    let props = p.props_of_char(0);
+    assert_eq!((props.ins, props.del), (None, None));
+    assert!(props.fmt_change.is_none());
+    assert!(props.sym_font.is_none());
+}
+
 #[test]
 fn tracked_identity_keeps_waiting_format() {
     let mut s = mixed();

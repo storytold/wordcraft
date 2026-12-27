@@ -1369,7 +1369,12 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
         }
         let (a, b) = (&f.a, &f.b);
         // Replacing a symbol gives the new text the symbol's formatting, not its own font.
-        let props = s.doc.para_at(a).map(|p| p.props_of_char(a.off).clone().without_symbol()).unwrap_or_default();
+        // The generated text is new: it also drops the matched character's revision marks and
+        // tracked format change, as a single replace does in paste_replacement.
+        let mut props = s.doc.para_at(a).map(|p| p.props_of_char(a.off).clone().without_symbol()).unwrap_or_default();
+        props.ins = None;
+        props.del = None;
+        props.fmt_change = None;
         let len = s.doc.para_at(b).map_or(0, |p| p.len());
         if !f.objects.is_empty() {
             let fragment = replacement_fragment(s, &f, &props)?;
