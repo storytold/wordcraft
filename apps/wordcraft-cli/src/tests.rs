@@ -2551,11 +2551,211 @@ fn batch_walk_ignores_dangling_and_looping_non_docx_symlinks_but_errors_on_docx_
     assert!(text.contains("explicit-broken.txt") && text.contains("\"error\":"), "{text}");
 }
 
+/// Bounded directory-relative fixture helpers for overlong-path unit tests: derive the host's
+/// actual pathname limit at runtime via `statat`/`openat` probes, construct deep trees one short
+/// segment at a time, and install fd-based teardown before deep creation starts.
+#[cfg(unix)]
+mod overlong_fixture {
+    use std::io::Write;
+    use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+    use std::path::{Path, PathBuf};
+
+    use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, mkdirat, openat, statat, unlinkat};
+    use rustix::io::Errno;
+
+    pub(super) struct DeepDirCleanup(PathBuf);
+
+    impl DeepDirCleanup {
+        pub(super) fn new(root: PathBuf) -> Self {
+            Self(root)
+        }
+    }
+
+    impl Drop for DeepDirCleanup {
+        fn drop(&mut self) {
+            if let Ok(root_fd) = open_dir_fd(CWD, &self.0) {
+                remove_dir_contents_fd(root_fd);
+            }
+        }
+    }
+
+    fn remove_dir_contents_fd(dir_fd: OwnedFd) {
+        let Ok(mut dir) = Dir::new(dir_fd) else {
+            return;
+        };
+        let mut entries = Vec::new();
+        while let Some(Ok(entry)) = dir.read() {
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let Ok(cur_fd) = dir.fd() else {
+                return;
+            };
+            let is_dir = match entry.file_type() {
+                FileType::Directory => true,
+                FileType::Unknown => {
+                    statat(cur_fd, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory)
+                }
+                _ => false,
+            };
+            entries.push((name.to_owned(), is_dir));
+        }
+        let Ok(cur_fd) = dir.fd() else {
+            return;
+        };
+        for (name, is_dir) in entries {
+            if is_dir {
+                if let Ok(child_fd) = open_dir_fd(cur_fd, name.as_c_str()) {
+                    remove_dir_contents_fd(child_fd);
+                }
+                let _ = unlinkat(cur_fd, name.as_c_str(), AtFlags::REMOVEDIR);
+            } else {
+                let _ = unlinkat(cur_fd, name.as_c_str(), AtFlags::empty());
+            }
+        }
+    }
+
+    pub(super) fn open_dir_fd<P: rustix::path::Arg, Fd: AsFd>(dir_fd: Fd, path: P) -> rustix::io::Result<OwnedFd> {
+        openat(dir_fd, path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+    }
+
+    pub(super) fn write_file_at(dir_fd: BorrowedFd<'_>, name: &str, bytes: &[u8]) {
+        let fd = openat(dir_fd, name, OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR).unwrap();
+        let mut file = std::fs::File::from(fd);
+        file.write_all(bytes).unwrap();
+    }
+
+    pub(super) struct OverlongDescendant {
+        pub(super) err_path: PathBuf,
+        pub(super) tail_fd: OwnedFd,
+        pub(super) enamed: String,
+    }
+
+    pub(super) fn create_overlong_descendant_chain(probe_base_fd: BorrowedFd<'_>, mut cur_fd: OwnedFd, mut walk_path: PathBuf) -> OverlongDescendant {
+        // Stay within validate_batch's MAX_DIR_DEPTH (64) so `ENAMETOOLONG` fires before
+        // `directory nesting limit exceeded`.
+        const MAX_PROBE_LEVELS: usize = 64;
+        let seg = "a".repeat(180);
+        for _ in 0..MAX_PROBE_LEVELS {
+            mkdirat(&cur_fd, seg.as_str(), Mode::RWXU).unwrap();
+            cur_fd = open_dir_fd(&cur_fd, seg.as_str()).unwrap();
+            walk_path.push(&seg);
+            match statat(probe_base_fd, &walk_path, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => continue,
+                Err(Errno::NAMETOOLONG) => {
+                    let open_err = open_dir_fd(probe_base_fd, &walk_path).unwrap_err();
+                    assert_eq!(open_err, Errno::NAMETOOLONG, "openat({}) should also fail with ENAMETOOLONG", walk_path.display());
+                    let enamed = std::io::Error::from(open_err).to_string();
+                    return OverlongDescendant { err_path: walk_path, tail_fd: cur_fd, enamed };
+                }
+                Err(other) => panic!("unexpected statat error probing {}: {}", walk_path.display(), std::io::Error::from(other)),
+            }
+        }
+        panic!(
+            "host pathname limit was not reached within {MAX_PROBE_LEVELS} levels of 180-byte segments (reached {} bytes)",
+            walk_path.as_os_str().len()
+        );
+    }
+
+    pub(super) struct NearLimitParent {
+        pub(super) parent_path: PathBuf,
+        pub(super) parent_fd: OwnedFd,
+    }
+
+    fn dir_path_within_host_limit(probe_base_fd: BorrowedFd<'_>, path: &Path) -> bool {
+        match statat(probe_base_fd, path, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {}
+            Err(Errno::NAMETOOLONG) => return false,
+            Err(other) => panic!("unexpected statat error probing {}: {}", path.display(), std::io::Error::from(other)),
+        }
+        match open_dir_fd(probe_base_fd, path) {
+            Ok(_) => true,
+            Err(Errno::NAMETOOLONG) => false,
+            Err(other) => panic!("unexpected openat error probing {}: {}", path.display(), std::io::Error::from(other)),
+        }
+    }
+
+    fn probe_max_fitting_segment_len(
+        probe_base_fd: BorrowedFd<'_>,
+        parent_fd: BorrowedFd<'_>,
+        parent_path: &Path,
+        max_len: usize,
+        seg_byte: &str,
+    ) -> usize {
+        let mut lo = 1usize;
+        let mut hi = max_len;
+        let mut best = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let seg = seg_byte.repeat(mid);
+            mkdirat(parent_fd, seg.as_str(), Mode::RWXU).unwrap();
+            let fits = dir_path_within_host_limit(probe_base_fd, &parent_path.join(&seg));
+            unlinkat(parent_fd, seg.as_str(), AtFlags::REMOVEDIR).unwrap();
+            if fits {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        best
+    }
+
+    pub(super) fn create_parent_just_below_path_limit(
+        probe_base_fd: BorrowedFd<'_>,
+        mut cur_fd: OwnedFd,
+        mut parent_path: PathBuf,
+        child_name: &str,
+        seg_byte: &str,
+    ) -> NearLimitParent {
+        // Reserve 1 depth slot below validate_batch's MAX_DIR_DEPTH (64) for the final segment.
+        const MAX_COARSE_LEVELS: usize = 63;
+        const COARSE_SEG_LEN: usize = 180;
+        assert!(dir_path_within_host_limit(probe_base_fd, &parent_path), "root {} already exceeds host pathname limit", parent_path.display());
+        let coarse_seg = seg_byte.repeat(COARSE_SEG_LEN);
+        let mut hit_limit = false;
+        for _ in 0..MAX_COARSE_LEVELS {
+            mkdirat(&cur_fd, coarse_seg.as_str(), Mode::RWXU).unwrap();
+            let next_path = parent_path.join(&coarse_seg);
+            if dir_path_within_host_limit(probe_base_fd, &next_path) {
+                cur_fd = open_dir_fd(&cur_fd, coarse_seg.as_str()).unwrap();
+                parent_path = next_path;
+            } else {
+                unlinkat(&cur_fd, coarse_seg.as_str(), AtFlags::REMOVEDIR).unwrap();
+                hit_limit = true;
+                break;
+            }
+        }
+        assert!(
+            hit_limit,
+            "host pathname limit was not reached within {MAX_COARSE_LEVELS} levels of {COARSE_SEG_LEN}-byte segments (reached {} bytes)",
+            parent_path.as_os_str().len()
+        );
+
+        let best = probe_max_fitting_segment_len(probe_base_fd, cur_fd.as_fd(), &parent_path, COARSE_SEG_LEN - 1, seg_byte);
+        let headroom = 4usize.min(child_name.len().saturating_sub(1));
+        if best > headroom {
+            let final_seg = seg_byte.repeat(best - headroom);
+            mkdirat(&cur_fd, final_seg.as_str(), Mode::RWXU).unwrap();
+            cur_fd = open_dir_fd(&cur_fd, final_seg.as_str()).unwrap();
+            parent_path.push(&final_seg);
+        }
+
+        assert!(
+            dir_path_within_host_limit(probe_base_fd, &parent_path),
+            "derived parent {} must remain readable below host pathname limit",
+            parent_path.display()
+        );
+        NearLimitParent { parent_path, parent_fd: cur_fd }
+    }
+}
+
 /// Review §7 regression (unit): non-candidate symlinks are ignored ONLY when their target lookup
 /// fails as dangling (`ENOENT`) or looping (`ELOOP`); valid `.txt` symlinks that hit other
-/// metadata errors — (1) inside a parent pushing the symlink path past `PATH_MAX` (OS error 63 on
-/// macOS) and (2) targeting through a directory without search permission (OS error 13) — must
-/// still produce one prefixed metadata error row and exit 1.
+/// metadata errors — (1) inside a parent pushing the symlink path past the host's pathname limit
+/// (`ENAMETOOLONG`) and (2) targeting through a directory without search permission (OS error 13)
+/// — must still produce one prefixed metadata error row and exit 1.
 #[cfg(unix)]
 #[test]
 fn batch_walk_preserves_non_dangling_metadata_errors_for_non_docx_symlinks() {
@@ -2564,77 +2764,28 @@ fn batch_walk_preserves_non_dangling_metadata_errors_for_non_docx_symlinks() {
     use std::os::unix::fs::PermissionsExt;
 
     // Shape 1: valid `.txt` link (`long-link.txt -> a`) inside a parent whose accumulated path
-    // leaves `parent` (< PATH_MAX) readable while `parent/long-link.txt` crosses PATH_MAX.
+    // stays readable below the host pathname limit while `parent/long-link.txt` crosses it.
     {
         let scratch = BatchScratch::new("non-docx-nametoolong");
         let root = scratch.0.join("root");
+        let _cleanup = overlong_fixture::DeepDirCleanup::new(root.clone());
         std::fs::create_dir(&root).unwrap();
-        let target_parent_len: usize = if cfg!(target_vendor = "apple") { 1015 } else { 4087 };
-        let mut parent = root.clone();
-        let mut segs: Vec<String> = Vec::new();
-        while parent.as_os_str().len() < target_parent_len {
-            let rem = target_parent_len - parent.as_os_str().len();
-            if rem <= 1 {
-                break;
-            }
-            let seg_len = (rem - 1).min(180);
-            let seg = "p".repeat(seg_len);
-            parent.push(&seg);
-            std::fs::create_dir(&parent).unwrap();
-            segs.push(seg);
-        }
-        assert!(std::fs::read_dir(&parent).is_ok(), "parent must stay readable below PATH_MAX: len={}", parent.as_os_str().len());
-        let parent_fd = rustix::fs::openat(
-            rustix::fs::CWD,
-            &parent,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .unwrap();
-        let a_fd = rustix::fs::openat(
-            parent_fd.as_fd(),
-            "a",
-            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .unwrap();
-        drop(a_fd);
-        rustix::fs::symlinkat("a", parent_fd.as_fd(), "long-link.txt").unwrap();
 
-        struct ParentCleanup {
-            root: PathBuf,
-            segs: Vec<String>,
-        }
-        impl Drop for ParentCleanup {
-            fn drop(&mut self) {
-                let Ok(mut cur) = rustix::fs::openat(
-                    rustix::fs::CWD,
-                    &self.root,
-                    rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                ) else {
-                    return;
-                };
-                for seg in &self.segs {
-                    if rustix::fs::renameat(&cur, seg.as_str(), &cur, "x").is_err() {
-                        break;
-                    }
-                    match rustix::fs::openat(
-                        &cur,
-                        "x",
-                        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-                        rustix::fs::Mode::empty(),
-                    ) {
-                        Ok(next) => cur = next,
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-        let _cleanup = ParentCleanup { root: root.clone(), segs };
+        let root_fd = overlong_fixture::open_dir_fd(rustix::fs::CWD, &root).unwrap();
+        let near = overlong_fixture::create_parent_just_below_path_limit(rustix::fs::CWD, root_fd, root.clone(), "long-link.txt", "p");
+        let parent = &near.parent_path;
+        assert!(std::fs::read_dir(parent).is_ok(), "parent must stay readable below host pathname limit: len={}", parent.as_os_str().len());
+        overlong_fixture::write_file_at(near.parent_fd.as_fd(), "a", b"");
+        rustix::fs::symlinkat("a", near.parent_fd.as_fd(), "long-link.txt").unwrap();
+        assert!(
+            rustix::fs::statat(near.parent_fd.as_fd(), "long-link.txt", rustix::fs::AtFlags::empty()).is_ok(),
+            "long-link.txt must be a valid non-dangling symlink"
+        );
 
         let link_path = parent.join("long-link.txt");
-        let expected_err = std::fs::metadata(&link_path).unwrap_err().to_string();
+        let link_err = std::fs::metadata(&link_path).unwrap_err();
+        assert_eq!(link_err.raw_os_error(), Some(rustix::io::Errno::NAMETOOLONG.raw_os_error()));
+        let expected_err = link_err.to_string();
         let want_msg = format!("cannot read file metadata: {expected_err}");
 
         for json in [false, true] {
@@ -2948,73 +3099,18 @@ fn batch_overlong_descendant_reports_single_directory_error_matching_base() {
 
     let scratch = BatchScratch::new("overlong-descendant");
     let root = scratch.0.join("long");
+    let _cleanup = overlong_fixture::DeepDirCleanup::new(root.clone());
     std::fs::create_dir(&root).unwrap();
 
-    // Six 180-byte segments on macOS (PATH_MAX = 1024; 1090 bytes at level 6) matches the review
-    // reproducer verbatim; scale segments on larger PATH_MAX Unix hosts (e.g. Linux 4096).
-    let seg = "a".repeat(180);
-    let levels = if cfg!(target_vendor = "apple") { 6 } else { 24 };
-
-    // Build nested directories via `openat` + `mkdirat` so construction never depends on CWD.
-    struct OverlongCleanup {
-        root: PathBuf,
-        seg: String,
-        levels: usize,
-    }
-    impl Drop for OverlongCleanup {
-        fn drop(&mut self) {
-            // Rename each long segment to "x" top-down using openat so `Scratch::drop` can remove it.
-            let Ok(mut cur) = rustix::fs::openat(
-                rustix::fs::CWD,
-                &self.root,
-                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            ) else {
-                return;
-            };
-            for _ in 0..self.levels {
-                if rustix::fs::renameat(&cur, self.seg.as_str(), &cur, "x").is_err() {
-                    break;
-                }
-                match rustix::fs::openat(
-                    &cur,
-                    "x",
-                    rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                ) {
-                    Ok(next) => cur = next,
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-    let _cleanup = OverlongCleanup { root: root.clone(), seg: seg.clone(), levels };
-
-    let mut cur_fd = rustix::fs::openat(
-        rustix::fs::CWD,
-        &root,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .unwrap();
-    let mut expected_err_path = root.clone();
-    let mut first_unrepresentable = None;
-    for _ in 0..levels {
-        rustix::fs::mkdirat(&cur_fd, seg.as_str(), rustix::fs::Mode::RWXU).unwrap();
-        expected_err_path.push(&seg);
-        if first_unrepresentable.is_none() && std::fs::read_dir(&expected_err_path).is_err() {
-            first_unrepresentable = Some(expected_err_path.clone());
-        }
-        cur_fd = rustix::fs::openat(
-            &cur_fd,
-            seg.as_str(),
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .unwrap();
-    }
-    let err_dir = first_unrepresentable.expect("nested 180-byte chain must cross OS pathname limit");
-    let base_err = std::fs::read_dir(&err_dir).unwrap_err().to_string();
+    // Probe nested 180-byte directories via `openat` + `mkdirat` until the host rejects the
+    // accumulated pathname with `ENAMETOOLONG` (never a fixed per-platform level count).
+    let root_fd = overlong_fixture::open_dir_fd(rustix::fs::CWD, &root).unwrap();
+    let chain = overlong_fixture::create_overlong_descendant_chain(rustix::fs::CWD, root_fd, root.clone());
+    let err_dir = &chain.err_path;
+    let base_io_err = std::fs::read_dir(err_dir).unwrap_err();
+    assert_eq!(base_io_err.raw_os_error(), Some(rustix::io::Errno::NAMETOOLONG.raw_os_error()));
+    let base_err = base_io_err.to_string();
+    assert_eq!(base_err, chain.enamed);
 
     // Variant 1: empty tail directory -> 1 directory error, exit 1 (both text and JSONL).
     let assert_single_dir_error = |label: &str| {
@@ -3046,17 +3142,9 @@ fn batch_overlong_descendant_reports_single_directory_error_matching_base() {
     // head must STILL emit the exact same single directory error (not three errors).
     let pass_bytes = validate_fixture_zip(&[]);
     for doc_name in ["one.docx", "two.docx"] {
-        let fd = rustix::fs::openat(
-            cur_fd.as_fd(),
-            doc_name,
-            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .unwrap();
-        let mut f = std::fs::File::from(fd);
-        f.write_all(&pass_bytes).unwrap();
+        overlong_fixture::write_file_at(chain.tail_fd.as_fd(), doc_name, &pass_bytes);
     }
-    rustix::fs::symlinkat("missing-target", cur_fd.as_fd(), "dangling.txt").unwrap();
+    rustix::fs::symlinkat("missing-target", chain.tail_fd.as_fd(), "dangling.txt").unwrap();
     assert_single_dir_error("populated tail");
 }
 
