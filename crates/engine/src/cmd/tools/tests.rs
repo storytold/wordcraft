@@ -2588,6 +2588,28 @@ fn repeat_and_macro_keep_only_successful_commands() {
 }
 
 #[test]
+fn macro_script_does_not_export_stale_or_empty_steps() {
+    let mut s = Session::new(Document::new());
+    let request = json!({"name":"edit"});
+    s.run("tools.recordMacro", &request).unwrap();
+    s.run("text.insert", &json!({"text":"first"})).unwrap();
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    s.run("tools.recordMacro", &request).unwrap();
+    assert!(s.run("tools.macroScript", &request).is_err(), "the old recording is being replaced");
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    assert!(s.run("tools.macroScript", &request).is_err(), "the CLI refuses empty scripts");
+}
+
+#[test]
+fn macro_script_checks_escaped_size_without_truncating_the_recording() {
+    let mut s = Session::new(Document::new());
+    let text = "\n".repeat(super::MAX_SCRIPT_BYTES as usize / 2);
+    s.macros.insert("large".into(), vec![("text.insert".into(), json!({"text": text}))]);
+    assert!(s.run("tools.macroScript", &json!({"name":"large"})).is_err());
+    assert_eq!(s.macros["large"][0].1["text"], text);
+}
+
+#[test]
 fn macros_record_and_run() {
     let mut s = Session::new(Document::new());
     s.run("tools.recordMacro", &json!({"name": "hi"})).unwrap();

@@ -167,6 +167,21 @@ open another one and make it active; later commands and the saves work on the ac
 `view.switchWindows={"id": n}` makes one active. A failing command stops the run with `command N (id): …` and exit
 status 1, and nothing is saved. Every output is checked (known extension, folder exists) before the first is written. Paths inside command params (a picture to insert, say) are relative to the working folder, not the script's. Scripts are capped at 4 MiB.
 
+### Replay a recording on another document
+
+In one session, call `tools.recordMacro` with `{"name":"append"}`, make the edits, then call
+`tools.recordMacro` with `{}` to stop. Call `tools.macroScript` with `{"name":"append"}` and save
+the returned JSON object alone as `job.json`. Review the commands before sharing or running them.
+Parameters can include typed text and file paths. The recording includes successful recordable
+edits, caret moves and selections across the session. It omits undo, redo and window actions.
+A step that relies on the clipboard, selection or specific content still needs that context.
+
+Run `wordcraft-cli run --file other.docx --script job.json --save edited.docx` to apply the
+sequence. Export does not run the commands or write files. Stop recording before exporting.
+Empty macros, nested macro calls, recordings over 10,000 steps and scripts over 4 MiB are refused.
+
+### Command output
+
 With `--print`, successful commands write `id: <JSON>` records to stdout. Successful saves then
 write `wrote <path>` confirmations on the same stream, including when `--print` is absent. A script
 that consumes command results should parse the JSON only in the result records. If a command succeeds

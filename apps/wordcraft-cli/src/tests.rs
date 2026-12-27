@@ -1025,3 +1025,22 @@ fn headless_region_takes_the_system_mark_only_from_the_platform() {
     assert_eq!(o["region"]["decimal"], ",");
     assert_eq!(s.format_length(72.0), "2,54 cm");
 }
+
+#[test]
+fn recorded_macro_script_replays_on_a_different_document() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Original"));
+    s.run("tools.recordMacro", &json!({"name":"append"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text":"!"})).unwrap();
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    let script = s.run("tools.macroScript", &json!({"name":"append"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Original!", "export does not run the recording");
+
+    let dir = script_dir("replay");
+    let source = dir.join("source.txt");
+    let output = dir.join("output.txt");
+    std::fs::write(&source, "Different").unwrap();
+    let job = write_script(&dir, &script.to_string());
+    run(&args(&["run", "--file", &source.to_string_lossy(), "--script", &job, "--save", &output.to_string_lossy()])).unwrap();
+    assert_eq!(std::fs::read_to_string(output).unwrap().trim(), "Different!");
+}
