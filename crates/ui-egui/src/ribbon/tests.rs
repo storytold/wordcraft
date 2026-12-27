@@ -3234,3 +3234,21 @@ fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
 }
+
+#[test]
+fn ink_color_menu_also_sets_the_active_tools_thickness() {
+    use wordcraft_doc::freeform::InkTool;
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("draw.highlighter", json!({"color":"32ADBC","width":4})).unwrap();
+    let mut h = tab_harness(app, "Draw");
+    click_button(&mut h, "Ink Color options");
+    h.get_by_label_contains("More Colors");
+    assert!(checked(&h).iter().any(|label| label == "4 pt"));
+    click_row(&mut h, "18 pt");
+    let draw = &h.state().session.view.draw;
+    assert_eq!(draw.mode.pen(), Some(InkTool::Highlighter));
+    assert_eq!(draw.highlighter.width, 18.0);
+    assert_eq!(draw.highlighter.color.hex(), "32ADBC");
+    click_button(&mut h, "Thickness");
+    assert!(checked(&h).iter().any(|label| label == "18 pt"));
+}

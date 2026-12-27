@@ -461,7 +461,7 @@ pub fn menu(ui: &mut Ui, app: &mut WordApp, target: Target) -> ColorPick {
 }
 
 /// Closes the drop-down through its body after a pick or More Colors….
-fn close_after(pick: &ColorPick, cx: &mut BodyCx<'_>) {
+pub(crate) fn close_after(pick: &ColorPick, cx: &mut BodyCx<'_>) {
     if pick.picked.is_some() || clicked(&pick.response) {
         cx.request_close();
     }

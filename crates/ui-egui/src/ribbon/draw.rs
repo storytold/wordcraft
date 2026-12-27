@@ -6,9 +6,11 @@ use craft::keymap::CommandRef;
 use craft::menu::{RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
+use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::primitives::IconMark;
+use craft::ui::primitives::{FacePaint, IconMark};
 use craft::ui::style::DataColor;
 use wordcraft_doc::freeform::InkTool;
 
@@ -67,32 +69,34 @@ pub(super) fn draw(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 // With ink lasso-selected the colour goes to the selection, else to the pen.
                 let target = if lasso_on { "draw.lassoColor" } else { pen_command(tool) };
                 let ink = egui::Color32::from_rgb(set.color.0, set.color.1, set.color.2);
-                // The main part picks up the pen; the menu sets the colour the bar shows.
+                // Keep the lasso's palette separate: a width would change the pen, not the selected ink.
+                let label = crate::tl!("Ink Color");
+                let glyph = match tool {
+                    InkTool::Pen => "pen",
+                    InkTool::Pencil => "pencil",
+                    InkTool::Highlighter => "highlight",
+                };
                 let _ = SplitButton::<String>::command(
                     CommandRef::with_params(pen_command(tool), json!({})),
-                    SplitMenu::Body(Box::new(|ui, _| {
-                        let _ = crate::colors::menu(ui, app, Target::cmd(target));
+                    SplitMenu::Body(Box::new(|ui, cx| {
+                        let pick = crate::colors::menu(ui, app, Target::cmd(target));
+                        crate::colors::close_after(&pick, cx);
+                        if !lasso_on {
+                            Divider::horizontal().show(ui);
+                            widths(ui, tool, set.width);
+                        }
                     })),
                 )
-                .label(crate::tl!("Color"))
-                .icon(crate::icons::spec("fontcolor").with_mark(IconMark::bar(DataColor::new(ink))))
+                .label(label)
+                .arrow_label(crate::i18n::fmt(crate::tl!("{name} options"), &[("name", label)]))
+                .icon(crate::icons::spec(glyph).with_mark(IconMark::bar(DataColor::new(ink))))
                 .show(ui);
                 menu_button(
                     ui,
                     Button::new(crate::tl!("Thickness")).icon(IconId::new("thickness")).tooltip(crate::tl!("Thickness")),
                     crate::tl!("Thickness"),
                     Some(pen_command(tool)),
-                    |ui, _| {
-                        let widths: &[f32] =
-                            if tool == InkTool::Highlighter { &[4.0, 8.0, 12.0, 18.0, 24.0] } else { &[0.5, 1.0, 1.5, 2.5, 3.5, 5.0] };
-                        for w in widths {
-                            let label = crate::i18n::fmt(crate::tl!("{n} pt"), &[("n", &w.to_string())]);
-                            MenuItem::command(CommandRef::with_params(pen_command(tool), json!({"width": w})))
-                                .label(label)
-                                .radio_mark((set.width - w).abs() < 0.01)
-                                .show(ui);
-                        }
-                    },
+                    |ui, _| widths(ui, tool, set.width),
                 );
             })
         });
@@ -131,6 +135,30 @@ pub(super) fn draw(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .selected(on)
             .show(ui);
     });
+}
+
+/// The same presets in the ink palette and the direct Thickness menu. Scale each
+/// tool's range into the sample slot, leaving at least one device pixel for hairlines.
+fn widths(ui: &mut egui::Ui, tool: InkTool, current: f32) {
+    let choices: &[f32] = if tool == InkTool::Highlighter { &[4.0, 8.0, 12.0, 18.0, 24.0] } else { &[0.5, 1.0, 1.5, 2.5, 3.5, 5.0] };
+    let Some(&widest) = choices.last() else { return };
+    let pixel = 1.0 / ui.ctx().pixels_per_point();
+    for &w in choices {
+        let label = crate::i18n::fmt(crate::tl!("{n} pt"), &[("n", &w.to_string())]);
+        let ratio = w / widest;
+        MenuItem::command(CommandRef::with_params(pen_command(tool), json!({"width": w})))
+            .label(label)
+            .radio_mark((current - w).abs() < 0.01)
+            .sample(
+                ThumbAspect::new(3, 1),
+                FacePaint::new(u64::from(ratio.to_bits()), move |cx, rect| {
+                    let thickness = (ratio * rect.height()).max(pixel);
+                    let line = rect.shrink2(egui::vec2(thickness / 2.0, 0.0));
+                    cx.painter.line_segment([line.left_center(), line.right_center()], egui::Stroke::new(thickness, cx.ink()));
+                }),
+            )
+            .show(ui);
+    }
 }
 
 /// The command that picks up `tool`.
