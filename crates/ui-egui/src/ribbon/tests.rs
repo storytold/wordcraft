@@ -906,11 +906,17 @@ fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
     let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
     a.run("text.insert", json!({"text": "Indented"})).unwrap();
     a.run("para.indents", json!({"left": -1000.0, "right": -900.0})).unwrap();
+    // Spacing above the field's 1584 pt limit, as a file can hold it (set on the document, as a command would clamp it).
+    let at = a.session.sel.focus.clone();
+    let props = &mut a.session.doc.para_mut(at.story, &at.path).expect("paragraph").props;
+    (props.space_before, props.space_after) = (Some(2000.0), Some(3000.0));
     a.run("ui.tab", json!({"tab": "Layout"})).unwrap();
     let (undo, rev) = (a.session.undo_depth(), a.session.rev());
     let h = show(a);
     let para = h.state().session.doc.para_at(&h.state().session.sel.focus).map(|p| (p.props.indent_left, p.props.indent_right));
     assert_eq!(para, Some((Some(-1000.0), Some(-900.0))), "the indents are as they were");
+    let spacing = h.state().session.doc.para_at(&h.state().session.sel.focus).map(|p| (p.props.space_before, p.props.space_after));
+    assert_eq!(spacing, Some((Some(2000.0), Some(3000.0))), "the spacing is as it was");
     assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 
     // Table Layout › Cell Size: a column wider than 22 mm, with millimetres as the unit.

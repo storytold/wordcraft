@@ -163,6 +163,8 @@ pub(super) fn layout(app: &mut WordApp, ui: &mut Ui) {
                         )
                         .changed()
                     {
+                        // Keyboard and screen-reader edits skip the field's range when existing values are left alone.
+                        let l = l.clamp(-792.0 / k, 1584.0 / k);
                         let _ = app.run("para.indents", json!({"left": l * k}));
                     }
                 });
@@ -179,6 +181,7 @@ pub(super) fn layout(app: &mut WordApp, ui: &mut Ui) {
                         )
                         .changed()
                     {
+                        let b = b.clamp(0.0, 1584.0);
                         let _ = app.run("para.spacing", json!({"before": b}));
                     }
                 });
@@ -200,6 +203,8 @@ pub(super) fn layout(app: &mut WordApp, ui: &mut Ui) {
                         )
                         .changed()
                     {
+                        // Keyboard and screen-reader edits skip the field's range when existing values are left alone.
+                        let right = right.clamp(-792.0 / k, 1584.0 / k);
                         let _ = app.run("para.indents", json!({"right": right * k}));
                     }
                 });
@@ -216,6 +221,7 @@ pub(super) fn layout(app: &mut WordApp, ui: &mut Ui) {
                         )
                         .changed()
                     {
+                        let a = a.clamp(0.0, 1584.0);
                         let _ = app.run("para.spacing", json!({"after": a}));
                     }
                 });

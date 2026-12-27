@@ -157,7 +157,8 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
                 egui::DragValue::new(&mut v).speed(0.01).range(0.02..=22.0).clamp_existing_to_range(false).measure(unit).max_decimals(2),
             );
             if r.changed() {
-                out = Some((v * k, r.dragged() && !r.drag_started()));
+                // Keyboard and screen-reader edits skip the field's range when existing values are left alone.
+                out = Some((v.clamp(0.02, 22.0) * k, r.dragged() && !r.drag_started()));
             }
         });
         ui.add_space(2.0);
