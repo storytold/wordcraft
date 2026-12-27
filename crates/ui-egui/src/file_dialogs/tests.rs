@@ -1379,6 +1379,13 @@ fn web_export_buttons_save_copies_and_keep_unsaved_changes() {
         assert_eq!(a.session.doc.core, core, "{ext}: the document's save stamps are untouched");
     }
     assert_eq!(files.file(std::path::Path::new("draft.docx")).as_deref(), Some(b"original".as_slice()));
+
+    // What to know about an e-book is said when the browser has it, not before.
+    a.run("text.insert", json!({"text": "It was a dark and stormy night. ".repeat(5000)})).unwrap();
+    a.export_dialog("epub");
+    assert_eq!(a.export_error, "");
+    a.settle_saves();
+    assert!(a.export_error.contains("one long chapter"), "{}", a.export_error);
 }
 
 /// An embedded object holding the workbook stored at `part` (#8823).

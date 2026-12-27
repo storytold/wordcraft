@@ -63,8 +63,7 @@ pub fn export(doc: &Document) -> Result<Vec<u8>, String> {
     let base = if base.is_finite() && base > 0.0 { base } else { DEFAULT_SIZE };
     apply_styles(&mut shared);
     crop_pictures(&mut shared);
-    let mut flow = craft_flow::from_doc_with(&shared, flow_opts());
-    number_paragraphs(&mut flow.blocks, &shared.numbering, &mut Counters::default());
+    let mut flow = flow(&shared);
 
     let lang = shared.styles.default_chr.lang.as_deref().unwrap_or("en").replace('_', "-");
     let title = title(&flow);
@@ -128,8 +127,12 @@ pub fn export(doc: &Document) -> Result<Vec<u8>, String> {
     craft_epub::write(&book).map_err(|e| e.to_string())
 }
 
-fn flow_opts() -> FlowOpts {
-    FlowOpts { notes: true, boxes: true, lists: true, highlights: true, numbering: true, numbered_headings: true, ..Default::default() }
+/// The text as the book has it, lists numbered.
+fn flow(shared: &craft_wordmodel::Document) -> Flow {
+    let opts = FlowOpts { notes: true, boxes: true, lists: true, highlights: true, numbering: true, numbered_headings: true, ..Default::default() };
+    let mut flow = craft_flow::from_doc_with(shared, opts);
+    number_paragraphs(&mut flow.blocks, &shared.numbering, &mut Counters::default());
+    flow
 }
 
 /// Whether `doc` is long and its book is one chapter all the same, as when the chapters' titles have a style of the
@@ -141,7 +144,7 @@ pub fn is_one_long_chapter(doc: &Document) -> bool {
     }
     let Ok(mut shared) = to_shared(doc) else { return false };
     apply_styles(&mut shared);
-    chapters(craft_flow::from_doc_with(&shared, flow_opts()).blocks).len() == 1
+    chapters(flow(&shared).blocks).len() == 1
 }
 
 fn file_name(chapter: usize) -> String {

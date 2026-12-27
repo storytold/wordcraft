@@ -169,6 +169,8 @@ struct SaveInFlight {
     /// An embedded object's file going out as a download (#8823), not the document: closing the
     /// document never waits on it.
     embedded_file: bool,
+    /// What to say about the file once it is written.
+    warning: Option<&'static str>,
 }
 
 /// File › Options › Advanced › Linux display server (#2184, `ui.displayServer`): how the desktop

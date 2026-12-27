@@ -434,7 +434,7 @@ impl WordApp {
             let Some(i) = self.saves_in_flight.iter().position(|s| s.ticket == ticket) else { continue };
             let mut save = self.saves_in_flight.swap_remove(i);
             if save.export_copy {
-                self.settle_browser_export(&save.name, picked);
+                self.settle_browser_export(&save.name, picked, save.warning);
                 continue;
             }
             let current = self.session.document_id();
@@ -466,6 +466,9 @@ impl WordApp {
             // A download the browser accepted is a finished save too: the page holds no file of it.
             if matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {
                 log::info!("saved {} through the save picker", save.name);
+                if let Some(warning) = save.warning {
+                    self.status_long(tl!(warning));
+                }
                 // The text is in a file now: a later save of the same text that fails leaves it saved.
                 if save.marked_saved {
                     // An earlier save of other text that fails later finds this text written.

@@ -8996,6 +8996,31 @@ fn saving_a_text_file_over_itself_saves_the_document() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #2265: an e-book doesn't keep everything, so it never takes the place of the open file, whose name may end in
+/// `.epub` whatever it holds. Another name is a copy.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_e_book_never_replaces_the_open_file() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-engine-own-epub-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("notes.epub");
+    std::fs::write(&path, b"").unwrap();
+    let mut s = s();
+    s.path = Some(path.clone());
+    run(&mut s, "text.insert", json!({"text": "Hello"}));
+    for params in
+        [json!({}), json!({"path": path.to_string_lossy()}), json!({"path": dir.join(".").join("notes.epub").to_string_lossy(), "copy": true})]
+    {
+        assert!(s.run("file.save", &params).is_err(), "{params}");
+        assert!(s.dirty && std::fs::read(&path).unwrap().is_empty(), "{params}");
+    }
+    let copy = dir.join("copy.epub");
+    run(&mut s, "file.saveAs", json!({"path": copy.to_string_lossy()}));
+    assert!(copy.exists() && s.dirty && s.path.as_ref() == Some(&path));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #6131: File › Export to DOCX, ODT or RTF writes a copy (`copy: true`). It made the copy the
 /// document's file and cleared its unsaved changes, so the next Save went to the copy and the
 /// original kept its old text. The copy has the edits; the document keeps its file, its changes

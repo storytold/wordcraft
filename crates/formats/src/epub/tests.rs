@@ -268,6 +268,16 @@ fn a_long_book_of_one_chapter_is_noticed() {
     assert!(super::is_one_long_chapter(&novel("Normal", 60)));
     assert!(!super::is_one_long_chapter(&novel("Heading1", 60)));
     assert!(!super::is_one_long_chapter(&novel("Normal", 2)));
+    // A heading that is only its number starts a chapter too, as it does in the book.
+    let mut numbered = crate::import("html", b"<ol><li>x</li></ol>").unwrap().unwrap();
+    let item = numbered.body[0].as_para().unwrap().props.clone();
+    let mut heading = Paragraph::with_text("", CharProps::default());
+    heading.props = item;
+    let heading = heading.styled("Heading1");
+    numbered.body = novel("Normal", 60).body;
+    numbered.body.push(para_block(heading));
+    assert_eq!(book(&numbered).1.len(), 2);
+    assert!(!super::is_one_long_chapter(&numbered));
 }
 
 /// A list that goes on in a table's cells and after the table counts the items in the cells, but not one in a cell that

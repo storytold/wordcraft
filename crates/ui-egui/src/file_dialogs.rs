@@ -681,9 +681,14 @@ impl WordApp {
         self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(path))]));
     }
 
-    pub(crate) fn settle_browser_export(&mut self, name: &str, picked: Picked) {
+    pub(crate) fn settle_browser_export(&mut self, name: &str, picked: Picked, warning: Option<&'static str>) {
         match picked {
-            Picked::Saved { .. } | Picked::Downloaded(_) => self.export_finished(name),
+            Picked::Saved { .. } | Picked::Downloaded(_) => {
+                self.export_finished(name);
+                if let Some(warning) = warning {
+                    self.warn_export(tl!(warning).to_string());
+                }
+            }
             Picked::Failed(error) | Picked::Unavailable(error) => {
                 self.fail_export(crate::i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", name), ("error", &error)]));
             }
@@ -831,6 +836,7 @@ impl WordApp {
                 written_rev: None,
                 undo_stamp: None,
                 embedded_file: true,
+                warning: None,
             });
             self.status(crate::i18n::fmt(tl!("Downloading {name}"), &[("name", &name)]));
             return;

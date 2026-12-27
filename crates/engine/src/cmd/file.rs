@@ -415,10 +415,15 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         }
     };
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
+    // An e-book leaves out what a book has no place for, so it can't be the document's own file: a file opened under
+    // such a name keeps what it holds.
+    if crate::io::ext_of(&path.to_string_lossy()) == "epub" && s.path.as_deref().is_some_and(|open| is_open_file(open, &path)) {
+        return Err(CmdError::Params("The open file can't be replaced by an e-book, which doesn't keep everything in the document. Save it as a Word document, or export the e-book under another name.".into()));
+    }
     let radio_warning = radio_export_warning(&s.doc, &path.to_string_lossy(), v).map_err(CmdError::Params)?;
     if radio_warning.is_some() {
         crate::file_access::check_write(&path.to_string_lossy()).map_err(CmdError::Params)?;
-        if p::bool(v, "ifUnchanged") == Some(true) || s.path.as_deref().is_some_and(|open| radio_copy_is_open_file(open, &path)) {
+        if p::bool(v, "ifUnchanged") == Some(true) || s.path.as_deref().is_some_and(|open| is_open_file(open, &path)) {
             return Err(CmdError::Params("Export the radio choices to a separate file.".into()));
         }
     }
@@ -592,7 +597,7 @@ fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     save(s, v)
 }
 
-fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
+fn is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
     if open == output {
         return true;
     }

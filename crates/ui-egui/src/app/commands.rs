@@ -414,6 +414,7 @@ impl WordApp {
                 written_rev: None,
                 undo_stamp,
                 embedded_file: false,
+                warning,
             });
             let mut result = json!({"downloaded": name, "bytes": len, "pendingSave": pending});
             if let Some(warning) = warning {
