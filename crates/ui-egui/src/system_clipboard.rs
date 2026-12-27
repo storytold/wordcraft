@@ -302,6 +302,29 @@ pub(crate) fn copy_path(app: &mut WordApp, path: &str) -> Result<bool, String> {
     Ok(written)
 }
 
+/// The original media of a single selected picture, never a picture somewhere in a text selection.
+pub(crate) fn selected_image(app: &WordApp) -> Option<&[u8]> {
+    let (_, wordcraft_doc::InlineObject::Image { media, .. }) = wordcraft_engine::cmd::objects::object_selection(&app.session)? else {
+        return None;
+    };
+    app.session.doc.media.get(media).map(|data| data.as_slice())
+}
+
+/// Publish pixels alone for receivers that otherwise pick the HTML or text flavor.
+/// The document's crop and effects are edits to the picture, not part of the original.
+pub(crate) fn copy_image(app: &mut WordApp) -> Result<Value, String> {
+    let bytes = selected_image(app).ok_or_else(|| tl!("Select one picture first.").to_owned())?;
+    let image = decode_image(bytes).map_err(|why| crate::i18n::fmt(tl!("Couldn’t copy the original image: {reason}"), &[("reason", &why)]))?;
+    let failed = || tl!("Couldn’t put the image on the clipboard.").to_owned();
+    let clip = handle(app).ok_or_else(failed)?;
+    if !matches!(clip.offer(&[ClipItem::Image(Arc::new(image))]), Ok(Written::Written)) {
+        return Err(failed());
+    }
+    // A previous rich Copy no longer owns this offer. Paste must read the bitmap.
+    app.clipboard_published = false;
+    Ok(serde_json::json!({"copied":true}))
+}
+
 /// Put what Copy or Cut returned on the system clipboard: a lone picture as an image with its
 /// HTML and text; anything else as text, HTML and RTF (equations as MathML, #816; a lone
 /// equation in the MathML formats too, #1297; formatting for other programs, #1523).
@@ -1119,6 +1142,35 @@ mod tests {
         assert_eq!((image.width, image.height), (2, 2));
         let html = clip.read(&[HTML]).unwrap().unwrap();
         assert!(String::from_utf8_lossy(&html.data).contains("<img src=\"data:image/png;base64,"));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn copy_original_image_offers_pixels_without_rich_text() {
+        use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut h = crate::test_harness::builder_with(|| crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default())))
+            .with_size(egui::vec2(1440.0, 900.0))
+            .build_eframe(|_| WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()));
+        h.run_steps(4);
+        assert!(h.state_mut().run("ui.copyImage", json!({})).is_err());
+        let png = paste_picture::png_from_rgba(3, 2, vec![255; 24]).unwrap();
+        let data = wordcraft_engine::cmd::insert::base64_encode(&png);
+        h.state_mut().run("insert.picture", json!({"data":data})).unwrap();
+        h.state_mut().run("edit.copy", json!({})).unwrap();
+        h.run_steps(3);
+        let clip = handle(h.state()).unwrap();
+        assert!(clip.read(&[HTML]).unwrap().is_some());
+        h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::MenuItem, "Copy Original Image").click();
+        h.run_steps(4);
+        let image = clip.read_image().unwrap().unwrap();
+        assert_eq!((image.width, image.height), (3, 2));
+        assert!(clip.read(&[HTML, RTF, TEXT]).unwrap().is_none());
+        assert!(!h.state().clipboard_published, "Paste must read the bitmap instead of the earlier rich copy");
     }
 
     #[derive(Clone, Default)]
