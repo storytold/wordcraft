@@ -817,7 +817,8 @@ fn walk_controls_in<'a>(bl: &'a Blocks, f: &mut dyn FnMut(&ContentControl), deep
 }
 
 /// A pasted table wrapper keeps its id on a move. Where the original is still in the
-/// document, omit the copy's id as Split Table does. `fit_tables` has bounded the nesting.
+/// document, or an inline control in the paste has it, omit the copy's id as Split Table does.
+/// `fit_tables` has bounded the nesting.
 pub(crate) fn omit_duplicate_wrapper_ids(doc: &Document, blocks: &mut [Block]) {
     fn visit(b: &mut Block, check: &mut dyn FnMut(&mut ControlWrap)) {
         let Block::Table(t) = b else { return };
@@ -844,11 +845,41 @@ pub(crate) fn omit_duplicate_wrapper_ids(doc: &Document, blocks: &mut [Block]) {
         }
         ids
     };
+    // Inline controls in the paste keep their ids, so a wrapper may not take one.
+    fn inline_ids(bl: &[Block], ids: &mut BTreeSet<i64>) {
+        for b in bl {
+            match b {
+                Block::Para(p) => {
+                    for o in &p.objects {
+                        if let InlineObject::ControlStart { control } = o {
+                            ids.extend(control.id);
+                        }
+                    }
+                }
+                Block::Table(t) => {
+                    for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                        for nested in &cell.blocks {
+                            inline_ids(std::slice::from_ref(&**nested), ids);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut reserved = BTreeSet::new();
+    inline_ids(blocks, &mut reserved);
     let mut used = None;
     for b in blocks {
         visit(b, &mut |wrap| {
             for c in &mut wrap.open {
-                c.id = c.id.filter(|id| used.get_or_insert_with(existing).insert(*id));
+                c.id = c.id.filter(|id| {
+                    used.get_or_insert_with(|| {
+                        let mut ids = existing();
+                        ids.extend(&reserved);
+                        ids
+                    })
+                    .insert(*id)
+                });
             }
         });
     }

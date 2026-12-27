@@ -556,6 +556,33 @@ fn pasting_a_table_checks_each_wrapper_against_other_stories_and_the_paste_itsel
     assert_eq!(inner.rows[0].cells[0].controls, wrap(Some(11)));
 }
 
+#[test]
+fn pasting_a_table_omits_a_wrapper_id_that_an_inline_control_in_the_paste_uses() {
+    use std::sync::Arc;
+    use wordcraft_doc::edit::Fragment;
+    use wordcraft_doc::{Block, ContentControl, ControlWrap, Document, Paragraph, para_block};
+
+    let mut field = Paragraph::with_text("entry", Default::default());
+    let control = ContentControl { id: Some(7), tag: "inline".into(), ..Default::default() };
+    field.insert_object(0, InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+    field.insert_object(field.len(), InlineObject::ControlEnd, &Default::default()).unwrap();
+
+    let wrap = |id| ControlWrap { open: vec![ContentControl { id, tag: "same".into(), ..Default::default() }], close: 1 };
+    let mut t = Table::new(1, 1, 100.0);
+    t.controls = wrap(Some(7));
+    t.rows[0].cells[0].blocks.insert(0, Arc::new(para_block(field.clone()).as_ref().clone()));
+    let mut s = Session::new(Document::new());
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 0) };
+    s.clipboard = Some(Fragment::new(vec![Block::Table(t)], Default::default(), Default::default()));
+    run(&mut s, "edit.paste", json!({}));
+
+    let t = table(&s).unwrap();
+    assert_eq!(t.controls, wrap(None));
+    let mut ids = Vec::new();
+    wordcraft_doc::control::walk_controls(&s.doc.body, &mut |c| ids.push(c.id));
+    assert_eq!(ids, vec![None, Some(7)]);
+}
+
 /// A column through the merged title copies all the text. A tracked Paste should link
 /// to this Cut, even if an earlier Cut put exactly the same text on the clipboard.
 #[test]
