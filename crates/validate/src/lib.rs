@@ -52,6 +52,8 @@ mod reserved;
 mod resolution;
 #[cfg(test)]
 mod resolution_tests;
+#[cfg(test)]
+mod s0_pin_tests;
 use resolution::Resolution;
 mod media_boundary;
 mod media_workspace;
