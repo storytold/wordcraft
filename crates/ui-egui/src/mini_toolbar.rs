@@ -163,7 +163,7 @@ pub fn context_menu_visible(app: &WordApp) -> bool {
         && wordcraft_engine::cmd::objects::object_selection(&app.session).is_none()
 }
 
-/// The bar's controls in two rows, like Word's: font, size, grow and shrink; then B I U S, the
+/// The bar's controls in two rows, like Word's: font, size, grow, shrink and reset; then B I U S, the
 /// highlight and font colour, and the four alignments. With `preview` the page shows a control's
 /// command while the pointer rests on it; the context menu's copy of the bar (which calls this
 /// from `canvas/context_menu.rs`) previews nothing.
@@ -240,9 +240,11 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                         let _ = app.run("format.size", json!({"size": x}));
                     }
 
-                    for (id, icon, tip) in
-                        [("format.growFont", "grow", tl!("Increase Font Size")), ("format.shrinkFont", "shrink", tl!("Decrease Font Size"))]
-                    {
+                    for (id, icon, tip) in [
+                        ("format.growFont", "grow", tl!("Increase Font Size")),
+                        ("format.shrinkFont", "shrink", tl!("Decrease Font Size")),
+                        ("format.resetChar", "clear", tl!("Reset Character Formatting")),
+                    ] {
                         let b = Button::command(CommandRef::new(id)).icon(crate::icons::spec(icon)).tooltip(tip.to_string()).show(ui);
                         preview_on_hover(app, b.hover, b.response.enabled(), id, json!({}), preview);
                     }
