@@ -20,6 +20,9 @@ pub(crate) struct Runtime {
     /// asks to quit. Cancelling a quit meanwhile drops it ([`Runtime::drop_pending_quit`]).
     #[cfg(not(target_arch = "wasm32"))]
     quit_in: Option<u8>,
+    /// The install helper waits for process exit, even if Save Changes cancels the quit.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restart_ready: bool,
     /// How many times the test stub answered a check (see `stub_update_check`).
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) stub_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -34,6 +37,8 @@ impl Default for Runtime {
             startup_check: false,
             #[cfg(not(target_arch = "wasm32"))]
             quit_in: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            restart_ready: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             stub_calls: Default::default(),
         }
@@ -184,6 +189,9 @@ fn handle_action(app: &mut WordApp, action: Action) {
             }
         }
         Action::Close => {
+            // Keep a non-modal way to retry. Reopening either dialog after Cancel
+            // would take the keyboard away from the unsaved document.
+            app.updates_rt.restart_ready = true;
             // The updater returns Close before it withdraws the progress prompt. A modal
             // still on the stack blocks the root close, including on a windowless root.
             // The check-result dialog shows an install's progress too.
@@ -350,6 +358,35 @@ mod tests {
             let text = app.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
             assert!(text.contains("Typed"), "check_dialog={check_dialog}: {text:?}");
         }
+    }
+
+    #[test]
+    fn cancelled_update_can_be_retried_without_skipping_save_changes() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT as _, Queryable};
+
+        let app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app);
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Button, "Restart to Update").is_none());
+        h.state_mut().session.run("text.insert", &serde_json::json!({"text": "Unsaved"})).unwrap();
+        super::handle_action(h.state_mut(), super::Action::Close);
+        h.run_steps(3);
+        h.state_mut().run("ui.saveChanges", serde_json::json!({"answer": "cancel"})).unwrap();
+        h.run_steps(3);
+        assert!(!h.state().modal_open());
+        assert!(
+            h.query_all_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite))
+                .any(|n| n.accesskit_node().value().is_some_and(|text| text.contains("Restart to Update")))
+        );
+        h.get_by_role_and_label(Role::Button, "Restart to Update").focus();
+        h.run_steps(3);
+        assert!(h.get_by_role_and_label(Role::Button, "Restart to Update").is_focused());
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(h.state().modal_open() && !h.state().quit_requested);
+        h.state_mut().run("ui.saveChanges", serde_json::json!({"answer": "cancel"})).unwrap();
+        assert!(h.state().session.dirty);
     }
 
     #[test]

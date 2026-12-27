@@ -580,6 +580,8 @@ impl WordApp {
         self.session.doc.settings.track_changes.hash(&mut h);
         self.session.read_aloud.open.hash(&mut h);
         self.chrome.status_fit.step().hash(&mut h);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.updates_rt.restart_ready.hash(&mut h);
         self.font_generation.hash(&mut h);
         wordcraft_engine::proof::dictionary_generation().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);
