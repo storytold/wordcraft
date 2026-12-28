@@ -40,6 +40,7 @@ pub enum Access {
 pub struct AutomationRoots {
     read: Option<Root>,
     write: Option<Root>,
+    no_overwrite: bool,
 }
 
 #[derive(Debug)]
@@ -68,18 +69,23 @@ impl AutomationRoots {
     /// The roots `read` and `write`, which must be existing folders; `None` when neither is given
     /// (nothing is confined then).
     pub fn new(read: Option<&Path>, write: Option<&Path>) -> Result<Option<Arc<Self>>, String> {
+        Self::with_save_policy(read, write, false)
+    }
+
+    /// Like [`Self::new`], optionally requiring explicit consent to replace a named save destination.
+    pub fn with_save_policy(read: Option<&Path>, write: Option<&Path>, no_overwrite: bool) -> Result<Option<Arc<Self>>, String> {
         if read.is_none() && write.is_none() {
             return Ok(None);
         }
         let read = read.map(|p| Root::open(p, Access::Read)).transpose()?;
         let write = write.map(|p| Root::open(p, Access::Write)).transpose()?;
-        Ok(Some(Arc::new(Self { read, write })))
+        Ok(Some(Arc::new(Self { read, write, no_overwrite })))
     }
 
     /// Roots that grant no access at all: what an agent gets when its folders can't be used, so it
     /// is refused rather than left unconfined.
     pub fn none() -> Arc<Self> {
-        Arc::new(Self { read: None, write: None })
+        Arc::new(Self { read: None, write: None, no_overwrite: true })
     }
 
     /// The read root, absolute with its links followed.
@@ -126,6 +132,7 @@ impl AutomationRoots {
 #[derive(Clone, Debug)]
 enum Scope {
     Confined(Arc<AutomationRoots>),
+    Overwrite(Arc<AutomationRoots>),
     Unconfined,
 }
 
@@ -175,10 +182,30 @@ pub fn unconfined<T>(f: impl FnOnce() -> T) -> T {
 /// The roots in force on this thread, if any.
 pub fn current() -> Option<Arc<AutomationRoots>> {
     match SCOPE.with(|s| s.borrow().clone()) {
-        Some(Scope::Confined(r)) => Some(r),
+        Some(Scope::Confined(r) | Scope::Overwrite(r)) => Some(r),
         Some(Scope::Unconfined) => None,
         None => PROCESS.get().cloned(),
     }
+}
+
+/// A named save needs permission in its own command. Nested commands get their own
+/// decision too, so permission on a macro does not grant it to every step.
+pub(crate) fn for_command<T>(id: &str, params: &serde_json::Value, f: impl FnOnce() -> T) -> T {
+    let Some(roots) = current().filter(|r| r.no_overwrite) else {
+        return f();
+    };
+    let in_place = id == "file.save" && params.get("path").is_none();
+    let scope = if in_place || params.get("overwrite").and_then(serde_json::Value::as_bool) == Some(true) {
+        Scope::Overwrite(roots)
+    } else {
+        Scope::Confined(roots)
+    };
+    with_scope(Some(scope), f)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_files_only() -> bool {
+    current().is_some_and(|r| r.no_overwrite) && !SCOPE.with(|s| matches!(*s.borrow(), Some(Scope::Overwrite(_))))
 }
 
 /// `path` without Windows' `\\?\` prefix (which `canonicalize` adds), for people to read.

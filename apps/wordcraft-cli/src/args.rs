@@ -295,6 +295,9 @@ pub(crate) struct McpArgs {
     /// Work in a headless session in the roots, even while WordCraft's open window could take the calls
     #[arg(long)]
     pub(crate) headless: bool,
+    /// Require explicit overwrite permission for named saves and exports in a headless session
+    #[arg(long = "automation-no-overwrite", requires = "headless")]
+    pub(crate) no_overwrite: bool,
     /// While WordCraft is closed: `launch` it, work `headless`, or `error` (the default asks)
     #[arg(long = "when-closed", value_name = "launch|headless|error", value_parser = when_closed)]
     pub(crate) when_closed: Option<String>,

@@ -838,7 +838,7 @@ fn mcp(a: McpArgs, io: &mut Io) -> Result<()> {
     if a.connect.is_some() {
         errln!(io, "{MCP_CONNECT_DEPRECATED}");
     }
-    let roots = wordcraft_engine::file_access::AutomationRoots::new(a.read_root.as_deref(), a.write_root.as_deref())
+    let roots = wordcraft_engine::file_access::AutomationRoots::with_save_policy(a.read_root.as_deref(), a.write_root.as_deref(), a.no_overwrite)
         .map_err(|e| CliError::Failed(format!("mcp: {e}")))?;
     // The roots are shown escaped: a folder name can hold a newline or a terminal escape.
     let show = |root: Option<&Path>| root.map_or_else(|| "none".to_string(), |r| escape_output_path(&r.display().to_string()));

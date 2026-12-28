@@ -234,6 +234,14 @@ config works across the suite) keep the agent to the folders you give it:
   folder. A save replaces
   the name it is given, so that name must be inside the write root as well as what it leads to:
   a link outside the root pointing in is refused (#3735).
+- To protect existing files from accidental saves, add `--automation-no-overwrite` to
+  `mcp --headless` with both roots. This option requires `--headless`. A named save or export
+  then fails if the destination exists, including when another writer creates it during the save.
+  Choose a new name or pass `"overwrite": true` in the `save_document` arguments or in that
+  command's `params` with `execute` or `batch`. Write-root checks still apply. The filesystem
+  must support installing the new file without replacement through a rename or a hard link.
+  Saving in place with `save_document` or `file.save` without a path works as before.
+  The option is off by default. It guards against mistakes, since an agent can opt in to replacement.
 - Read and write access are separate. Give the same folder twice for both; a root left out grants
   none of its access at the engine level. A headless `wordcraft-cli mcp` needs both flags and
   refuses to start with one or neither.

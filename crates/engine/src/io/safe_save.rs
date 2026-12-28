@@ -108,7 +108,37 @@ pub(super) fn write_checked(
     recovery_root: Option<&Path>,
     check: impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
 ) -> io::Result<fs::Metadata> {
+    if crate::file_access::new_files_only() {
+        return write_new(path, bytes, check);
+    }
     write_checked_with_ops(path, bytes, SavePolicy { fallback: policy, conditional, recovery_root }, check, &mut RealOps)
+}
+
+/// Stage and flush the bytes as usual. Even if another writer creates the destination
+/// after our check, the install cannot replace it or fall back to writing in place.
+fn write_new(path: &Path, bytes: &[u8], mut check: impl FnMut(Option<&fs::Metadata>) -> io::Result<()>) -> io::Result<fs::Metadata> {
+    let collision = || io::Error::new(io::ErrorKind::AlreadyExists, r#"file already exists, choose another name or pass "overwrite": true"#);
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(collision());
+    }
+    let mut temp = Temporary::create_with_attributes(path, false, 0)?;
+    let mut prepare = || {
+        let file = temp.file()?;
+        file.write_all(bytes)?;
+        sync_file(file)?;
+        drop(temp.file.take());
+        let meta = fs::metadata(&temp.path)?;
+        check(None)?;
+        no_replace_move_with(&temp.path, path, &RealOps).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { collision() } else { e })?;
+        Ok(meta)
+    };
+    match prepare() {
+        Ok(meta) => {
+            temp.committed = true;
+            Ok(meta)
+        }
+        Err(e) => Err(temp.discard_reporting(e, &RealOps)),
+    }
 }
 
 fn write_checked_with_ops(
@@ -2586,6 +2616,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn protected_save_leaves_a_late_destination_and_removes_its_staged_copy() {
+        let d = Scratch::new();
+        let path = d.target();
+        let err = write_new(&path, b"ours", |_| fs::write(&path, b"theirs")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
     }
 
     #[test]

@@ -137,7 +137,13 @@ fn listed_tools() -> Value {
             "save_document",
             "Save",
             "Save (format from the extension: docx, pdf, odt, rtf, html, md, tex, txt, png).",
-            with_doc(obj(json!({"path": s("File path; omit to save in place")}), &[])),
+            with_doc(obj(
+                json!({
+                    "path": s("File path; omit to save in place"),
+                    "overwrite": {"type":"boolean", "description":"Pass true to allow replacing this path with --automation-no-overwrite. Without that flag existing files are replaced by default."}
+                }),
+                &[]
+            )),
             false
         ),
         tool(
@@ -312,19 +318,14 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
         "save_document" => {
             let p = st("path");
             let ext = p.and_then(|x| x.rsplit('.').next()).unwrap_or("").to_ascii_lowercase();
-            if ext == "png" {
-                wrap(exec(b, "file.exportPng", json!({"path": p}), doc))
-            } else {
-                wrap(exec(
-                    b,
-                    "file.save",
-                    match p {
-                        Some(p) => json!({"path": p}),
-                        None => json!({}),
-                    },
-                    doc,
-                ))
+            let mut params = match p {
+                Some(p) => json!({"path": p}),
+                None => json!({}),
+            };
+            if let Some(overwrite) = a.get("overwrite") {
+                params["overwrite"] = overwrite.clone();
             }
+            wrap(exec(b, if ext == "png" { "file.exportPng" } else { "file.save" }, params, doc))
         }
         "type_text" => {
             let t = st("text").unwrap_or("");

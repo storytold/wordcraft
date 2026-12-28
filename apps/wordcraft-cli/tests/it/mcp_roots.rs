@@ -288,3 +288,60 @@ fn mcp_with_both_roots_refuses_files_outside_them() {
     assert!(!inside.join("f.docx").exists());
     assert!(base.join("out/g.docx").is_file());
 }
+
+#[test]
+fn no_overwrite_protects_each_named_save_but_allows_saving_in_place() {
+    let folders = Folders::new("protect");
+    let dir = folders.0.join("out");
+    let mut args = vec!["--automation-read-root".into(), s(&dir), "--automation-write-root".into(), s(&dir)];
+    let named = dir.join("old.txt");
+    let pdf = dir.join("report.pdf");
+    let png = dir.join("page.png");
+    // Use a document format. A plain-text export would leave the document untitled.
+    let new = dir.join("new.json");
+    let outside = folders.0.join("outside/secret.txt");
+    for path in [&named, &pdf, &png] {
+        std::fs::write(path, "original").unwrap();
+    }
+    let default_path = dir.join("default.txt");
+    std::fs::write(&default_path, "original").unwrap();
+    let default = mcp(&args, &[tool(1, "save_document", json!({"path": default_path}))]);
+    assert!(default.status.success());
+    assert_ne!(std::fs::read_to_string(default_path).unwrap(), "original");
+
+    args.push("--automation-no-overwrite".into());
+    refused_at_start(&args, &["--headless"]);
+    args.push("--headless".into());
+    let out = mcp(
+        &args,
+        &[
+            tool(1, "save_document", json!({"path": named})),
+            execute(2, "file.saveAs", json!({"path": named, "overwrite": "true"})),
+            execute(3, "file.exportPdf", json!({"path": pdf})),
+            tool(4, "save_document", json!({"path": png})),
+            tool(5, "save_document", json!({"path": outside, "overwrite": true})),
+            tool(6, "save_document", json!({"path": new})),
+            tool(7, "type_text", json!({"text":"changed"})),
+            tool(8, "save_document", json!({})),
+            tool(9, "save_document", json!({"path": named, "overwrite": true})),
+            execute(10, "file.save", json!({"path": named})),
+        ],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let replies: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    for (id, why) in [(1, "old.txt"), (2, "old.txt"), (3, "report.pdf"), (4, "page.png"), (5, "outside the write root"), (10, "old.txt")] {
+        let reply = replies.iter().find(|r| r["id"] == id).unwrap();
+        assert!(reply["result"]["isError"] == true && reply.to_string().contains(why), "{reply}");
+    }
+    for id in 6..=9 {
+        let reply = replies.iter().find(|r| r["id"] == id).unwrap();
+        assert!(reply["result"]["isError"] == false, "{reply}");
+    }
+    for path in [&new, &named] {
+        assert!(std::fs::read_to_string(path).unwrap().contains("changed"));
+    }
+    for path in [&pdf, &png] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    }
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "TOP SECRET");
+}
