@@ -1056,6 +1056,39 @@ mod comment_replies {
         assert_eq!(body(&h), before, "the body is unchanged");
     }
 
+    /// #11727: Edit on the reply card sends typing to that reply, even with the parent on the same page.
+    #[test]
+    fn edit_button_targets_its_own_comment_card() {
+        use egui_kittest::kittest::NodeT;
+        use serde_json::json;
+
+        let mut h = commented_pane();
+        let root = *h.state().session.doc.comments.keys().next().unwrap();
+        h.state_mut().run("review.reply", json!({"id": root, "text": REPLY})).unwrap();
+        crate::test_harness::frames(&mut h, 4);
+        let before = body(&h);
+        h.query_all_by_role_and_label(Role::Button, "Edit")
+            .max_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+            .expect("Edit on the reply card")
+            .focus();
+        crate::test_harness::frames(&mut h, 3);
+        press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(h.query_all_by_role_and_label(Role::MultilineTextInput, "Comment").any(|n| n.is_focused() && n.value().as_deref() == Some(REPLY)));
+        press_key(&mut h, egui::Key::End, egui::Modifiers::NONE);
+        h.event(egui::Event::Text(" Edited.".into()));
+        crate::test_harness::frames(&mut h, 3);
+        click_page(&mut h);
+        let doc = &h.state().session.doc;
+        let reply = doc.comments.values().find(|c| c.parent == Some(root)).unwrap();
+        assert_eq!(doc.plain_text(StoryRef::Part(reply.part)), format!("{REPLY} Edited."));
+        assert_eq!(doc.plain_text(StoryRef::Part(doc.comments[&root].part)), "Parent comment.");
+        assert_eq!(body(&h), before);
+
+        h.state_mut().run("review.resolveComment", json!({"id": root})).unwrap();
+        crate::test_harness::frames(&mut h, 4);
+        assert!(h.query_all_by_role_and_label(Role::Button, "Edit").all(|n| n.accesskit_node().is_disabled()));
+    }
+
     /// Ctrl+Enter in a comment's own field writes the edit, as one undo step, and the document's Page Break doesn't run.
     #[test]
     fn ctrl_enter_in_a_pane_comment_field_writes_the_edit_and_leaves_the_body_alone() {
