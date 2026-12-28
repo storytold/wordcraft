@@ -3292,6 +3292,35 @@ fn lists_get_labels_and_indent() {
 }
 
 #[test]
+fn default_decimal_lists_keep_two_digit_items_at_the_same_tab() {
+    crate::test_fonts();
+    use wordcraft_doc::ListKind;
+    for (kind, suffix) in [(ListKind::Numbered, "."), (ListKind::NumberedParen, ")")] {
+        let mut d = Document::from_text(&["item"; 99].join("\n"));
+        let num = Arc::make_mut(&mut d.numbering).add_list(kind);
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(98, 4), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 })).unwrap();
+        let layout = lay(&d);
+        let first = layout.caret(&Pos::body(0, 0)).unwrap().x;
+        let labels: Vec<_> = layout
+            .pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                Placed::Lines { para, .. } => para.label.as_ref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.len(), d.body.len());
+        for (i, label) in labels.iter().enumerate() {
+            assert_eq!(label.text, format!("{}{suffix}", i + 1));
+            let x = layout.caret(&Pos::body(i, 0)).unwrap().x;
+            assert!((x - first).abs() < 0.01, "{} starts at {x}, first item at {first}", label.text);
+            assert!(label.x + label.width < label.text_x, "{} must leave a gap before the text", label.text);
+        }
+    }
+}
+
+#[test]
 fn a_none_format_label_shows_its_text_and_tabs_to_the_indent() {
     crate::test_fonts();
     // #4985: Word draws a "none" level's literal text ("RESPONSE:"), and an empty one still tabs

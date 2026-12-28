@@ -243,7 +243,12 @@ pub fn levels_for(kind: ListKind) -> Vec<Level> {
                 1 => b,
                 _ => c,
             };
-            let lvl = |format: NumFormat, text: String| Level { format, text, indent: ind, hanging: 18.0, ..Level::default() };
+            let lvl = |format: NumFormat, text: String| {
+                // In the default 12 pt Inter, "20." and "20)" pass an 18 pt stop while "21."
+                // fits. Leave room for two digits and a gap without moving the text (#12410).
+                let decimal = format == NumFormat::Decimal && matches!(kind, ListKind::Numbered | ListKind::NumberedParen);
+                Level { format, text, indent: ind, hanging: if decimal { 24.0 } else { 18.0 }, ..Level::default() }
+            };
             let n = i + 1;
             match kind {
                 ListKind::Bullet => bullet_level(i, default_bullet(i)),
