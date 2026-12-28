@@ -668,6 +668,13 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         SearchMode::ReplaceAll { editable, .. } => editable.map(|ranges| ranges.iter().peekable()),
         _ => None,
     };
+    // The document cannot change while matches are collected, so the marker sets the
+    // blocked judgment reads are gathered once per search, not once per match: gathering
+    // them walks the whole story (the permission walk scans every character of every
+    // paragraph for object marks), and a search with as many matches as paragraphs
+    // would otherwise pay that walk per match.
+    let control_ranges = s.doc.control_ranges(story);
+    let perm_marks = perm_marks(s, story);
     for chunk in chunks {
         let mut hay = String::new();
         let mut segs: Vec<Seg> = Vec::new();
@@ -789,8 +796,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 // alone: a sequence that strands or duplicates a control boundary blocks
                 // the match, while a removal taking a whole control is allowed through.
                 // Blocked matches are skipped before counting or curling later quotes.
-                let blocked =
-                    !identity && (control_sequence_blocked(s, story, &a, &b, &objects) || perm_sequence_blocked(s, story, &a, &b, &objects));
+                let blocked = !identity
+                    && (control_sequence_blocked(&control_ranges, &a, &b, &objects) || perm_sequence_blocked(&perm_marks, &a, &b, &objects));
                 let keep = smart && same_objects && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
                     if keep {
@@ -821,8 +828,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
 /// markers the deletion preserves from controls straddling the match, and the closings of
 /// the controls still open afterwards. A removal that takes a whole control — neither of
 /// its markers lands — is permitted.
-fn control_sequence_blocked(s: &Session, story: StoryRef, a: &Pos, b: &Pos, objects: &[(usize, Pos)]) -> bool {
-    let ranges = s.doc.control_ranges(story);
+fn control_sequence_blocked(ranges: &[wordcraft_doc::ControlRange], a: &Pos, b: &Pos, objects: &[(usize, Pos)]) -> bool {
     if ranges.is_empty() {
         return false;
     }
@@ -920,17 +926,9 @@ fn control_sequence_blocked(s: &Session, story: StoryRef, a: &Pos, b: &Pos, obje
     })
 }
 
-/// Whether the marker sequence a match's replacement would land strands a range-permission
-/// (Restrict Editing exception) start that stands outside the match. Fragment balancing
-/// judges permission markers within the fragment alone: an end captured without its start
-/// is dropped there, which is right for the copy — but when the end's own start stands
-/// before the match and survives it, dropping the end leaves that start open, and an open
-/// start runs to the end of the story, widening the exception it was captured from. Judge
-/// the landed sequence in document context, as for controls: the match is blocked when a
-/// start that was closed before it would land unclosed, or closed only by a later end.
-fn perm_sequence_blocked(s: &Session, story: StoryRef, a: &Pos, b: &Pos, objects: &[(usize, Pos)]) -> bool {
+/// The permission markers of the story, in document order: (position, id, is_start).
+fn perm_marks(s: &Session, story: StoryRef) -> Vec<(Pos, u32, bool)> {
     use wordcraft_doc::InlineObject;
-    // The story's permission markers in document order: (position, id, is_start).
     let mut marks: Vec<(Pos, u32, bool)> = Vec::new();
     for path in s.doc.para_paths(story) {
         let Some(p) = s.doc.para(story, &path) else { continue };
@@ -942,6 +940,18 @@ fn perm_sequence_blocked(s: &Session, story: StoryRef, a: &Pos, b: &Pos, objects
             }
         }
     }
+    marks
+}
+
+/// Whether the marker sequence a match's replacement would land strands a range-permission
+/// (Restrict Editing exception) start that stands outside the match. Fragment balancing
+/// judges permission markers within the fragment alone: an end captured without its start
+/// is dropped there, which is right for the copy — but when the end's own start stands
+/// before the match and survives it, dropping the end leaves that start open, and an open
+/// start runs to the end of the story, widening the exception it was captured from. Judge
+/// the landed sequence in document context, as for controls: the match is blocked when a
+/// start that was closed before it would land unclosed, or closed only by a later end.
+fn perm_sequence_blocked(marks: &[(Pos, u32, bool)], a: &Pos, b: &Pos, objects: &[(usize, Pos)]) -> bool {
     if marks.is_empty() {
         return false;
     }
