@@ -664,7 +664,12 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .show(ui);
             let face = Button::new(tl!("Select").to_string()).icon(IconId::new("select")).tooltip(tl!("Select").to_string());
             menu_button(ui, face, tl!("Select").to_string(), Some("select.all"), |ui, _| {
-                for (label, id) in [("Select All", "select.all"), ("Select Paragraph", "select.paragraph"), ("Select Sentence", "select.sentence")] {
+                for (label, id) in [
+                    ("Select All", "select.all"),
+                    ("Select Paragraph", "select.paragraph"),
+                    ("Select Sentence", "select.sentence"),
+                    ("Select Similar Formatting (First Match)", "select.similar"),
+                ] {
                     MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
                 }
             });

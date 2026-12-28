@@ -294,20 +294,28 @@ const MAX_SIMILAR_RANGES: usize = 500;
 /// differently formatted text between; `truncated` says when more matches were left out.
 pub(super) fn select_similar(s: &mut Session, _: &Value) -> CmdResult {
     let f = s.sel.ordered().0;
-    let target = s.doc.para_at(&f).map(|p| p.props_of_char(f.off).clone()).unwrap_or_default();
+    let sample = s.doc.para_at(&f);
+    let style = sample.and_then(|p| p.props.style.as_deref()).unwrap_or("Normal");
+    let target = sample.map(|p| p.props_of_char(f.off)).cloned().unwrap_or_default();
     let mut ranges = Vec::new();
+    let mut runs = 0usize;
     for path in s.doc.para_paths(f.story) {
         let Some(p) = s.doc.para(f.story, &path) else { continue };
+        if p.props.style.as_deref().unwrap_or("Normal") != style {
+            continue;
+        }
         for (r, c) in p.run_ranges() {
             if *c == target {
-                ranges.push(Selection {
-                    anchor: Pos { story: f.story, path: path.clone(), off: r.start },
-                    focus: Pos { story: f.story, path: path.clone(), off: r.end },
-                });
+                runs += 1;
+                if ranges.len() < MAX_SIMILAR_RANGES {
+                    ranges.push(Selection {
+                        anchor: Pos { story: f.story, path: path.clone(), off: r.start },
+                        focus: Pos { story: f.story, path: path.clone(), off: r.end },
+                    });
+                }
             }
         }
     }
-    let runs = ranges.len();
     if let Some(first) = ranges.first() {
         s.sel = first.clone();
         // The same corners can belong to an old column or table-cell selection.
@@ -319,7 +327,6 @@ pub(super) fn select_similar(s: &mut Session, _: &Value) -> CmdResult {
         s.status = format!("Selected the first of {runs} runs with similar formatting; the others are not selected.");
     }
     let truncated = runs > MAX_SIMILAR_RANGES;
-    ranges.truncate(MAX_SIMILAR_RANGES);
     Ok(json!({"runs": runs, "ranges": ranges, "truncated": truncated}))
 }
 

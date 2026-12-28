@@ -295,3 +295,33 @@ fn typing_after_a_table_grid_pick_goes_into_the_new_table() {
         assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "Copper", "{how}: the typing went into the first cell");
     }
 }
+
+#[test]
+fn similar_formatting_from_select_and_styles_stops_at_the_first_match() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::Pos;
+
+    let mut a = app();
+    a.run("document.setText", json!({"text":"first\nsecond"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1920.0, 900.0)).build_eframe(|_| a);
+    h.run_steps(3);
+    let label = "Select Similar Formatting (First Match)";
+    for pane in [false, true] {
+        h.state_mut().run("caret.set", json!({"pos":Pos::body(1,1)})).unwrap();
+        h.run_steps(2);
+        if pane {
+            h.state_mut().run("view.stylesPane", json!({"value":true})).unwrap();
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Button, label).focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+        } else {
+            h.get_by_role_and_label(Role::Button, "Select").click();
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::MenuItem, label).click();
+        }
+        h.run_steps(4);
+        assert_eq!(h.state().session.sel.ordered(), (Pos::body(0, 0), Pos::body(0, 5)));
+        assert!(status_text(h.state()).is_some_and(|s| s.contains("first of 2")));
+    }
+}
