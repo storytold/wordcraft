@@ -1143,10 +1143,9 @@ mod tests {
                 _ => false,
             }
         }
-        assert!(
-            out.shapes.iter().any(|clipped| has_fill(&clipped.shape, Color32::from_rgb(255, 0, 0))),
-            "the preview paints the retained red paper under the transparent picture"
-        );
+        let painted = out.shapes.iter().any(|clipped| has_fill(&clipped.shape, Color32::from_rgb(255, 0, 0)));
+        out.drop_without_applying_deltas();
+        assert!(painted, "the preview paints the retained red paper under the transparent picture");
         // A gradient's fallback colour is cleared by Apply, so the preview is white.
         a.session.doc.settings.page_gradient = Some(Gradient {
             stops: vec![

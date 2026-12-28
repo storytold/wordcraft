@@ -485,7 +485,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let exact = super::md_source::text_to_save(s, &path, opts.markup);
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let doc = copy.as_ref().unwrap_or(&s.doc);
-    let fill_loss = page_fill_loss(doc, &path.to_string_lossy());
+    let fill_loss = page_fill_loss(doc, &path.to_string_lossy(), s.password.is_some());
     let mut metric_font_notices = None;
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
     // A save in a format that doesn't keep everything (plain text, Markdown, a page image, or a
@@ -539,7 +539,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     let stamp = written.map_err(CmdError::Failed)?;
     let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
-    if let Some(warning) = radio_warning.or(fill_loss) {
+    if let Some(warning) = combine_warnings(&[radio_warning, fill_loss]) {
         result["warning"] = json!(warning);
     }
     if let Some(notices) = metric_font_notices {
@@ -561,6 +561,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         s.relayout();
         // What the file holds now.
         s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));
+    } else if own_file {
+        // A lossy save over the open file rewrote it without marking the document saved;
+        // AutoSave compares the file it has on disk against this write, not the earlier one.
+        s.disk_stamp = Some(stamp);
     }
     result["rewritten"] = json!(rewritten);
     Ok(result)
@@ -632,19 +636,35 @@ pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &
 
 /// Why saving `doc` to `name` would lose the page fill fields the shared model has no place for:
 /// a gradient, a pattern or a picture's transparency (`craft-wordmodel` has only the colour and
-/// picture fields, craft-libs#3264). Every writer but WordCraft's own `.json` receives that
-/// shared model, so a save to any other format is a copy that leaves the document open.
-pub fn page_fill_loss(doc: &wordcraft_doc::Document, name: &str) -> Option<&'static str> {
-    if crate::io::ext_of(name) == "json" {
+/// picture fields, craft-libs#3264). WordCraft's own `.json` keeps them; PDF and PNG render them
+/// directly; every other writer receives the shared model and drops them.
+pub fn page_fill_loss(doc: &wordcraft_doc::Document, name: &str, has_password: bool) -> Option<&'static str> {
+    let ext = crate::io::ext_of(name);
+    if matches!(ext.as_str(), "json" | "pdf" | "png") {
         return None;
     }
     let s = &doc.settings;
     let loses_gradient = s.page_gradient.is_some();
     let loses_pattern = s.page_pattern.is_some();
     let loses_transparency = s.page_picture.as_ref().is_some_and(|p| p.transparency != 0.0);
-    (loses_gradient || loses_pattern || loses_transparency).then_some(
-        "The saved file can't keep the page gradient, pattern or picture transparency yet. Save as a .json document to keep them; this save leaves the document open.",
-    )
+    (loses_gradient || loses_pattern || loses_transparency).then_some(if has_password {
+        "This password-protected format can't keep the page gradient, pattern or picture transparency yet; the document stays open with the fill. Keep the password and revert the new fill to save it, or save a .json copy through File › Export (the copy is not password-protected)."
+    } else {
+        "The saved file can't keep the page gradient, pattern or picture transparency yet. Save as a .json document to keep them; this save leaves the document open."
+    })
+}
+
+/// Both warnings in the order given, separated by a space, so a copy that flattens radio choices
+/// and drops a page fill reports both.
+pub fn combine_warnings(warnings: &[Option<&str>]) -> Option<String> {
+    let mut joined = String::new();
+    for warning in warnings.iter().flatten() {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(warning);
+    }
+    (!joined.is_empty()).then_some(joined)
 }
 
 /// How a copy is written: Print Markup from the command's `markup`, else the File › Print

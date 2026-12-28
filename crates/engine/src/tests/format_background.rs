@@ -4,6 +4,32 @@
 use serde_json::json;
 
 use super::{run, s, tiny_png};
+use crate::Session;
+
+/// A temporary directory removed on drop, including while unwinding from a failed assertion.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("wordcraft-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn each_fill_is_one_undo_step_and_replaces_the_last() {
@@ -381,9 +407,7 @@ fn page_fills_publishes_the_page_fill_contract() {
 /// marks it saved; solid fills and opaque pictures, which the shared model carries, still save.
 #[test]
 fn saving_a_gradient_keeps_the_document_open_unless_the_format_keeps_it() {
-    let dir = std::env::temp_dir().join(format!("wordcraft-fill-save-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("fill-save");
     let mut grad = s();
     run(&mut grad, "design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"}));
     grad.dirty = true;
@@ -428,7 +452,82 @@ fn saving_a_gradient_keeps_the_document_open_unless_the_format_keeps_it() {
     let r = run(&mut opaque, "file.saveAs", json!({"path": opaque_path.to_string_lossy()}));
     assert!(r.get("warning").is_none(), "{r}");
     assert!(!opaque.dirty, "an opaque picture fill still saves as the document's own Word file");
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Rendered PDF and PNG exports draw the fills directly; they stay copies without a false loss
+/// warning.
+#[test]
+fn rendered_pdf_and_png_exports_do_not_warn_about_page_fills() {
+    let dir = TempDir::new("fill-render-warning");
+    let mut s = s();
+    run(&mut s, "design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"}));
+    s.dirty = true;
+    for ext in ["pdf", "png"] {
+        let path = dir.join(format!("page.{ext}"));
+        let r = run(&mut s, "file.saveAs", json!({"path": path.to_string_lossy()}));
+        assert!(r.get("warning").is_none(), "{ext} renders the fill directly, so no loss warning: {r}");
+        assert!(s.dirty, "{ext} is a copy");
+        assert!(path.exists(), "{ext} was written");
+    }
+}
+
+/// A flattened Word copy that also drops a page fill reports both losses.
+#[test]
+fn a_copy_that_flattens_radios_and_drops_fills_reports_both_warnings() {
+    let dir = TempDir::new("fill-combined-warning");
+    let doc = crate::io::open_bytes("directions.odt", &super::odt_radio_fixture()).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"}));
+    let path = dir.join("copy.docx");
+    let r = run(&mut s, "file.saveAs", json!({"path": path.to_string_lossy(), "copy": true, "flattenRadioControls": true}));
+    let warning = r["warning"].as_str().expect("both losses are named");
+    assert!(warning.contains("Radio choices") && warning.contains("page gradient"), "{warning}");
+}
+
+/// A lossy save over the open file still records the file it wrote, so a later AutoSave does not
+/// call the editor's own write an external change.
+#[test]
+fn a_lossy_save_over_the_open_file_refreshes_the_autosave_stamp() {
+    let dir = TempDir::new("fill-lossy-stamp");
+    let path = dir.join("doc.docx");
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "hello"}));
+    run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
+    assert!(!s.dirty && s.disk_stamp.is_some());
+    run(&mut s, "design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"}));
+    assert!(s.dirty);
+    let r = run(&mut s, "file.save", json!({}));
+    assert!(r["warning"].as_str().is_some(), "{r}");
+    assert!(s.dirty, "the lossy save keeps the document open");
+    assert_eq!(s.disk_stamp, crate::io::file_stamp(&path), "AutoSave knows the file this save wrote");
+    run(&mut s, "design.pageFill", json!({"fill": "none"}));
+    let r = run(&mut s, "file.save", json!({"ifUnchanged": true}));
+    assert!(!s.dirty, "AutoSave can write the file over the lossy save: {r}");
+}
+
+/// A password-protected document with a new fill warns about the password-preserving choices
+/// instead of telling the user to remove the password for JSON.
+#[test]
+fn a_password_protected_fill_warns_without_asking_to_remove_password() {
+    let dir = TempDir::new("fill-password");
+    let mut s = s();
+    run(&mut s, "design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"}));
+    s.dirty = true;
+    let path = dir.join("protected.docx");
+    let r = run(&mut s, "file.saveAs", json!({"path": path.to_string_lossy(), "password": "secret"}));
+    assert_eq!(r["saved"], json!(true));
+    assert!(s.dirty, "the fill edit stays open");
+    let warning = r["warning"].as_str().expect("a password warning");
+    assert!(warning.contains("password-protected") && warning.contains(".json"), "{warning}");
+    assert!(warning.contains("Keep the password"), "{warning}");
+    // A .json copy carries the fill while the document keeps its password and path.
+    let copy = dir.join("fill-copy.json");
+    let r = run(&mut s, "file.saveAs", json!({"path": copy.to_string_lossy(), "copy": true}));
+    assert_eq!(r["saved"], json!(true));
+    assert!(r.get("warning").is_none(), "{r}");
+    assert!(s.dirty, "the copy leaves the document open");
+    assert_eq!(s.password.as_ref().map(|p| p.as_str()), Some("secret"));
+    assert!(copy.exists());
 }
 
 /// A document can hold more stops than the pane's own stop editor offers; Apply keeps every one

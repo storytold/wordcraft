@@ -309,7 +309,6 @@ impl WordApp {
             // its name and its save stamps, as for a PDF.
             let as_copy = self.copy_save(id, &name, &params)?;
             let radio_warning = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &name, &params)?;
-            let fill_loss = wordcraft_engine::cmd::file::page_fill_loss(&self.session.doc, &name);
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
@@ -319,6 +318,7 @@ impl WordApp {
                 }
                 self.session.run("file.encrypt", &json!({"password": pw})).map_err(|e| e.to_string())?;
             }
+            let fill_loss = wordcraft_engine::cmd::file::page_fill_loss(&self.session.doc, &name, self.session.password.is_some());
             // Said in the status bar too: this branch returns before the one below that does.
             if matches!(id, "file.save" | "file.saveAs")
                 && !as_copy
@@ -416,7 +416,7 @@ impl WordApp {
                 embedded_file: false,
             });
             let mut result = json!({"downloaded": name, "bytes": len, "pendingSave": pending});
-            if let Some(warning) = radio_warning.or(fill_loss) {
+            if let Some(warning) = wordcraft_engine::cmd::file::combine_warnings(&[radio_warning, fill_loss]) {
                 result["warning"] = json!(warning);
             }
             self.report_save_warning(&result);

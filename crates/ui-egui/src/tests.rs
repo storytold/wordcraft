@@ -3224,6 +3224,30 @@ fn web_two_saves_in_the_picker_that_fail_leave_the_document_unsaved() {
     }
 }
 
+/// A failed lossy browser save must not clear the dirty state restored when an earlier faithful
+/// save of the same text failed.
+#[test]
+fn a_failed_lossy_browser_save_keeps_the_dirty_state_of_a_failed_faithful_save() {
+    for faithful_answered_first in [true, false] {
+        let (mut a, saves) = web_picker_app();
+        a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
+        assert!(a.session.dirty);
+        a.execute("file.saveAs", json!({"path": "kept.json"})).unwrap();
+        let faithful = saves.last();
+        assert!(!a.session.dirty, "the faithful save provisionally marked it saved");
+        a.execute("file.saveAs", json!({"path": "lossy.docx"})).unwrap();
+        let lossy = saves.last();
+        let answers = [(faithful, Ended::Failed("the disk is full".into())), (lossy, Ended::Failed("the disk is full".into()))];
+        let order = if faithful_answered_first { [0, 1] } else { [1, 0] };
+        for i in order {
+            saves.finish(answers[i].0, answers[i].1.clone());
+            a.settle_saves();
+        }
+        assert!(a.session.dirty, "both saves failed: the document stays unsaved (faithful answered first: {faithful_answered_first})");
+        assert!(a.document_unsaved());
+    }
+}
+
 /// Text typed in Markdown Source after a Save wrote the file is in no file: a failed earlier
 /// Save of the same text doesn't mark it saved (#8349 review).
 #[test]

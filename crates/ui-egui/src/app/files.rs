@@ -461,8 +461,13 @@ impl WordApp {
                 && let Some(undo) = save.undo_stamp.take()
             {
                 undo(&mut self.session);
-                // Text typed in Markdown Source since sets `dirty` without a new revision: it isn't saved.
-                self.session.dirty = save.dirty_before || source_pending(&self.session) || save.rev != now;
+                // Only a save that provisionally marked the document saved owns the dirty
+                // rollback: a lossy copy never changed `dirty`, so failing must leave the state
+                // an earlier faithful save sets.
+                if save.marked_saved {
+                    // Text typed in Markdown Source since sets `dirty` without a new revision: it isn't saved.
+                    self.session.dirty = save.dirty_before || source_pending(&self.session) || save.rev != now;
+                }
                 undone = true;
             }
             // A download the browser accepted is a finished save too: the page holds no file of it.
@@ -808,7 +813,7 @@ impl WordApp {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             return Some(AutoSaveBlock::Format { name });
         }
-        if wordcraft_engine::cmd::file::page_fill_loss(&self.session.doc, &path.to_string_lossy()).is_some() {
+        if wordcraft_engine::cmd::file::page_fill_loss(&self.session.doc, &path.to_string_lossy(), self.session.password.is_some()).is_some() {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             return Some(AutoSaveBlock::PageFills { name });
         }
