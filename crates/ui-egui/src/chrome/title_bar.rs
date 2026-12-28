@@ -12,8 +12,9 @@ use craft::ui::buttons::button::ButtonStyleKey;
 use craft::ui::buttons::icon_button::IconButtonStyleKey;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Switch;
-use craft::ui::contract::{AfterInk, Bind, BodyCx, Props as _, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, Trigger};
+use craft::ui::contract::{AfterInk, Bind, BodyCx, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, Trigger};
 use craft::ui::display::{Divider, Text};
+use craft::ui::layout_components::Row;
 use craft::ui::list::{UndoList, UndoMark, UndoRows, UndoWords, footer_text, undo_count};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::popover::Popover;
@@ -143,20 +144,15 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
     inspect::record(ui, crate::keytips::qat_region(), |ui| {
         for id in &ids {
             let enabled = qat_enabled(&ctx, app, id);
-            // Tool glyphs: the old toolbar drew its icons at the standard icon side, not a small glyph.
-            let mut button =
-                IconButton::command(crate::icons::for_command(id), CommandRef::new(id.as_str())).glyphs(GlyphRole::Tool).enabled(enabled);
             if id == "edit.undo" {
-                button = button.tooltip(TooltipSpec::new(crate::i18n::prefixed("Undo", app.session.undo_label().unwrap_or(""))));
-            }
-            let out = button.show(ui);
-            rects.push(out.response.rect);
-            // The ribbon's command menu: on or off the toolbar, and the customize rows.
-            let request = RibbonMenuRequest::new(Some(CommandRef::new(id.as_str())), out.response.rect.left_bottom());
-            Menu::context(tl!("Quick Access Toolbar").to_string(), &out.response).show(ui, |ui, _| crate::ribbon::command_menu(ui, app, &request));
-            if id == "edit.undo" {
-                // The list is the document's steps, not the Markdown Source pane's typing.
-                rects.push(undo_arrow(app, ui, enabled && app.session.md_source.is_none()));
+                // Undo and its arrow stand together, without the bar's gap between them.
+                let _ = Row::new().gap(Gap::None).show(ui, |ui, _| {
+                    let undo = qat_button(app, ui, id, enabled);
+                    // The list is the document's steps, not the Markdown Source pane's typing.
+                    rects.extend([undo, undo_arrow(app, ui, undo.height(), enabled && app.session.md_source.is_none())]);
+                });
+            } else {
+                rects.push(qat_button(app, ui, id, enabled));
             }
         }
     });
@@ -164,14 +160,34 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
     super::union(rects)
 }
 
+/// The toolbar's button for the command `id`, with the ribbon's command menu; returns its rect.
+fn qat_button(app: &mut WordApp, ui: &mut Ui, id: &str, enabled: bool) -> egui::Rect {
+    // Tool glyphs: the old toolbar drew its icons at the standard icon side, not a small glyph.
+    let mut button = IconButton::command(crate::icons::for_command(id), CommandRef::new(id)).glyphs(GlyphRole::Tool).enabled(enabled);
+    if id == "edit.undo" {
+        button = button.tooltip(TooltipSpec::new(crate::i18n::prefixed("Undo", app.session.undo_label().unwrap_or(""))));
+    }
+    let out = button.show(ui);
+    // The ribbon's command menu: on or off the toolbar, and the customize rows.
+    let request = RibbonMenuRequest::new(Some(CommandRef::new(id)), out.response.rect.left_bottom());
+    Menu::context(tl!("Quick Access Toolbar").to_string(), &out.response).show(ui, |ui, _| crate::ribbon::command_menu(ui, app, &request));
+    out.response.rect
+}
+
 /// How many steps the undo list shows before it scrolls.
 const UNDO_ROWS_SHOWN: u16 = 8;
 
 /// The small arrow beside Undo: a list of steps to undo several at once, with a footer that names how many a pick
-/// undoes, or Cancel while none is marked (#1903). Returns the arrow's rect.
-fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
-    // The small filled triangle of the old toolbar.
-    let out = IconButton::new(IconSpec::glyph(&crate::ribbon::common::MENU_ARROW)).label(tl!("Undo History").to_string()).enabled(enabled).show(ui);
+/// undoes, or Cancel while none is marked (#1903). `height` is the Undo button's. Returns the arrow's rect.
+fn undo_arrow(app: &mut WordApp, ui: &mut Ui, height: f32, enabled: bool) -> egui::Rect {
+    // The small filled triangle of the old toolbar, on a button only as wide as the triangle and as high as Undo, so
+    // that it reads as part of Undo.
+    let (_, place) = ui.allocate_space(egui::vec2(Env::of(ui).tokens.size.icon.glyph_sm, height));
+    let out = IconButton::new(IconSpec::glyph(&crate::ribbon::common::MENU_ARROW))
+        .label(tl!("Undo History").to_string())
+        .glyphs(GlyphRole::Lead)
+        .enabled(enabled)
+        .show_at(ui, place);
     let mut open = app.chrome.undo;
     if out.response.clicked() {
         open = !open;

@@ -17,7 +17,7 @@ use craft::ui::runtime::env::Label;
 use craft::ui::shell::{Template, ThumbKey};
 use craft::ui::style::DataColor;
 use craft::ui::text::TextField;
-use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
+use craft::ui::tile_grid::{CaptionPlace, GridZoom, Tile, TileGrid};
 use egui::{Color32, Rect, Shape, Ui, vec2};
 use serde_json::json;
 
@@ -40,6 +40,24 @@ fn grid(name: Label, wide: u16, high: u16) -> TileGrid<'static, String> {
         .aspect(f32::from(wide) / f32::from(high))
         .sizing(Sizing::FillWidth)
         .natural_height(true)
+}
+
+/// Home and New use the same built-in cards. On Home the first card is the keyboard lead,
+/// so focusing the list announces the template and Enter can activate it immediately.
+pub(super) fn built_in_templates(ui: &mut Ui, cards: &[Template], source: &thumbs::TemplateThumbs, home: bool) -> Vec<String> {
+    let store = &thumbs::store(ui.ctx());
+    let (wide, high) = thumbs::page_aspect(&source.region);
+    let items = keyed(cards, |t: &Template| t.id.clone()).with_text(|t| Cow::Borrowed(t.name.as_str()));
+    let mut grid = grid(label("Templates"), wide, high);
+    if home {
+        grid = grid.zoom(GridZoom::Fixed(1.0)).detail_line().lead_on_open(craft::ui::contract::LeadOnOpen::First);
+    }
+    let out = grid.show_items(ui, &items, &mut |id, _| {
+        let Some(card) = cards.iter().find(|c| &c.id == id) else { return Tile::new(Label::Empty) };
+        let thumb = ThumbKey::Template(card.id.clone());
+        Tile::new(Label::from(card.name.clone())).thumb(ThumbAspect::new(wide, high), move |cx, rect| thumbs::paint(cx, rect, store, source, &thumb))
+    });
+    activated(out.response.events)
 }
 
 /// The user templates folder and its templates (#2852), read from disk. A folder that isn't there
@@ -95,21 +113,10 @@ pub(super) fn show(ui: &mut Ui, app: &mut WordApp) {
             let _ = Notice::new(Tone::Neutral, label("No templates match your search.")).show(ui);
             return;
         }
-        let store = thumbs::store(&ctx);
-        let region = app.session.region();
-        let (wide, high) = thumbs::page_aspect(&region);
-        let source = thumbs::TemplateThumbs::of(app, &ctx);
         if !found.is_empty() {
-            let (store, source) = (&store, &source);
             let cards = template_cards(&found);
-            let items = keyed(&cards, |t: &Template| t.id.clone()).with_text(|t| Cow::Borrowed(t.name.as_str()));
-            let out = grid(label("Templates"), wide, high).show_items(ui, &items, &mut |id, _| {
-                let Some(card) = cards.iter().find(|c| &c.id == id) else { return Tile::new(Label::Empty) };
-                let thumb = ThumbKey::Template(card.id.clone());
-                Tile::new(Label::from(card.name.clone()))
-                    .thumb(ThumbAspect::new(wide, high), move |cx, rect| thumbs::paint(cx, rect, store, source, &thumb))
-            });
-            for id in activated(out.response.events) {
+            let source = thumbs::TemplateThumbs::of(app, &ctx);
+            for id in built_in_templates(ui, &cards, &source, false) {
                 let _ = app.run("file.new", json!({"template": id}));
                 app.ui.backstage = false;
                 app.canvas.focus_page_after_pass();
