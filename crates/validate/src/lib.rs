@@ -1275,6 +1275,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         if (role.is_footnotes() || role.is_endnotes()) && e.decode_error.is_some() {
             *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
         }
+        record_encoding_disagreement(&e.name, e.bytes.as_deref(), e.decoded.is_some(), acc);
         if let Some(err) = &e.decode_error {
             match err {
                 DecodeError::Malformed(msg) => {
@@ -1292,13 +1293,6 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             continue;
         }
         let Some(text) = &e.decoded else { continue };
-        if let Some((declared, decoded)) = e.bytes.as_deref().and_then(scan::encoding_disagreement) {
-            acc.note(format!(
-                "{} declares {declared} but its bytes were decoded as {decoded}; the encoding disagreement could not be graded",
-                e.name
-            ));
-            acc.set_incomplete();
-        }
         let mut scanned = scan::scan_part(&e.name, text, role, acc);
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
@@ -1436,6 +1430,17 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
     store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
     XmlScan { graph, parts, compat }
+}
+
+/// Record a coverage note and mark the run incomplete when an XML part's wire encoding
+/// contradicts its supported UTF declaration. Uses "were decoded as" once strict decoding
+/// succeeded and "identify as" when strict decoding failed.
+fn record_encoding_disagreement(part: &str, bytes: Option<&[u8]>, decoded: bool, acc: &mut Acc) {
+    if let Some((declared, wire)) = bytes.and_then(scan::encoding_disagreement) {
+        let relation = if decoded { "were decoded as" } else { "identify as" };
+        acc.note(format!("{part} declares {declared} but its bytes {relation} {wire}; the encoding disagreement could not be graded"));
+        acc.set_incomplete();
+    }
 }
 
 type DeferredDmlWarning = (String, scan::DmlWarnEvidence, String);

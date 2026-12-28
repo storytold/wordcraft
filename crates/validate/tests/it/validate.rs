@@ -1668,6 +1668,174 @@ fn bom_vs_declaration_disagreement_on_manifest_and_rels_reports_incomplete() {
 }
 
 #[test]
+fn encoding_disagreement_on_malformed_unused_part_reports_incomplete() {
+    let encode_utf16 = |xml: &str, le: bool, bom_count: usize, suffix: &[u8]| -> Vec<u8> {
+        let bom: [u8; 2] = if le { [0xFF, 0xFE] } else { [0xFE, 0xFF] };
+        bom.repeat(bom_count)
+            .into_iter()
+            .chain(xml.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }))
+            .chain(suffix.iter().copied())
+            .collect()
+    };
+
+    let part = "word/orphan.xml";
+
+    // Unused XML part with invalid UTF-8 and supported UTF-16 declaration: warning finding plus
+    // Incomplete coverage and byte-identification wording across 0..=2 BOMs.
+    for (decl, expected_decl) in [("UTF-16", "UTF-16"), ("utf-16le", "UTF-16LE"), ("Utf-16BE", "UTF-16BE")] {
+        let xml = format!(r#"<?xml version="1.0" encoding="{decl}"?><r>"#);
+        let expected_note = format!("{part} declares {expected_decl} but its bytes identify as UTF-8; the encoding disagreement could not be graded");
+        for bom_count in 0..=2 {
+            let mut bytes = [0xEFu8, 0xBB, 0xBF].repeat(bom_count);
+            bytes.extend_from_slice(xml.as_bytes());
+            bytes.push(0xFF);
+            let mut d = Doc::minimal();
+            d.set(part, bytes);
+            let report = validate(&d);
+            assert_eq!(report.verdict, Verdict::Incomplete, "utf8 {decl} bom={bom_count}: {report:?}");
+            let finding = assert_finding(&report, "XML-MALFORMED", Some(part));
+            assert_eq!(finding.severity, Severity::Warning, "{report:?}");
+            assert_eq!(report.findings.len(), 1, "{report:?}");
+            assert_eq!(report.coverage_notes, [expected_note.as_str()], "utf8 {decl} bom={bom_count}");
+        }
+    }
+
+    // Unused XML part with malformed UTF-16 (truncated unit or unpaired surrogate) and disagreeing
+    // declaration: warning finding plus Incomplete coverage and byte-identification wording across 0..=2 BOMs.
+    for (wire_label, le, decls) in
+        [("UTF-16LE", true, [("UTF-8", "UTF-8"), ("UTF-16BE", "UTF-16BE")]), ("UTF-16BE", false, [("UTF-8", "UTF-8"), ("UTF-16LE", "UTF-16LE")])]
+    {
+        let surrogate = if le { [0x00u8, 0xD8] } else { [0xD8u8, 0x00] };
+        for (decl, expected_decl) in decls {
+            let xml = format!(r#"<?xml version="1.0" encoding="{decl}"?><r/>"#);
+            let expected_note =
+                format!("{part} declares {expected_decl} but its bytes identify as {wire_label}; the encoding disagreement could not be graded");
+            for (kind, suffix) in [("truncated", [0x00u8].as_slice()), ("unpaired surrogate", surrogate.as_slice())] {
+                for bom_count in 0..=2 {
+                    let mut d = Doc::minimal();
+                    d.set(part, encode_utf16(&xml, le, bom_count, suffix));
+                    let report = validate(&d);
+                    assert_eq!(report.verdict, Verdict::Incomplete, "{wire_label} {decl} {kind} bom={bom_count}: {report:?}");
+                    let finding = assert_finding(&report, "XML-MALFORMED", Some(part));
+                    assert_eq!(finding.severity, Severity::Warning, "{report:?}");
+                    assert_eq!(report.findings.len(), 1, "{report:?}");
+                    assert_eq!(report.coverage_notes, [expected_note.as_str()], "{wire_label} {decl} {kind} bom={bom_count}");
+                }
+            }
+        }
+    }
+
+    // Matching declaration or 3 BOMs on a malformed unused part keep Warning + Pass with no disagreement note.
+    for (label, bytes) in [
+        ("matching utf8", [br#"<?xml version="1.0" encoding="UTF-8"?><r>"#.as_slice(), &[0xFF]].concat()),
+        ("matching utf16le", encode_utf16(r#"<?xml version="1.0" encoding="UTF-16LE"?><r/>"#, true, 1, &[0x00])),
+        ("disagreeing utf16le bom=3", encode_utf16(r#"<?xml version="1.0" encoding="UTF-8"?><r/>"#, true, 3, &[0x00])),
+    ] {
+        let mut d = Doc::minimal();
+        d.set(part, bytes);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        let finding = assert_finding(&report, "XML-MALFORMED", Some(part));
+        assert_eq!(finding.severity, Severity::Warning, "{label}: {report:?}");
+        assert!(report.coverage_notes.is_empty(), "{label} notes: {:?}", report.coverage_notes);
+    }
+
+    // Unsupported encoding and IncompleteDeclaration decode errors keep only their own note (no disagreement note).
+    {
+        let mut d = Doc::minimal();
+        d.set(part, encode_utf16(r#"<?xml version="1.0" encoding="windows-1252"?><r/>"#, true, 1, &[0x00]));
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Incomplete, "unsupported: {report:?}");
+        assert!(report.findings.is_empty(), "unsupported findings: {:?}", report.findings);
+        assert_eq!(report.coverage_notes, [format!("{part} declares the unsupported encoding windows-1252; its checks were skipped")]);
+    }
+    {
+        let mut d = Doc::minimal();
+        let over_bound = format!(r#"<?xml version="1.0" encoding="UTF-8" {}?><r/>"#, " ".repeat(1 << 20));
+        d.set(part, encode_utf16(&over_bound, true, 1, &[0x00]));
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Incomplete, "unterminated: {report:?}");
+        assert!(report.findings.is_empty(), "unterminated findings: {:?}", report.findings);
+        assert_eq!(
+            report.coverage_notes,
+            [format!(
+                "{part} begins an XML declaration that does not terminate within the scan bound; its encoding could not be decided, so its checks were skipped"
+            )]
+        );
+    }
+
+    // Non-XML binary parts are never subject to XML encoding-disagreement notes even if their bytes resemble one.
+    {
+        let mut d = Doc::minimal();
+        d.add_with_override(
+            "word/media/raw.bin",
+            "application/octet-stream",
+            encode_utf16(r#"<?xml version="1.0" encoding="UTF-8"?><r/>"#, true, 1, &[0x00]),
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "non-xml binary: {report:?}");
+        assert!(report.findings.is_empty(), "non-xml binary findings: {:?}", report.findings);
+        assert!(report.coverage_notes.is_empty(), "non-xml binary notes: {:?}", report.coverage_notes);
+    }
+}
+
+#[test]
+fn encoding_disagreement_on_malformed_main_and_reachable_parts_keeps_fail_and_wording() {
+    let encode_utf16_le = |xml: &str, suffix: &[u8]| -> Vec<u8> {
+        [0xFFu8, 0xFE].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).chain(suffix.iter().copied()).collect()
+    };
+
+    // Main part with strict-decode failure + disagreement: Fail (Corrupt) plus byte-identification note.
+    {
+        let mut d = Doc::minimal();
+        let xml = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W_NS}"><w:body><w:p/></w:body></w:document>"#);
+        d.set("word/document.xml", encode_utf16_le(&xml, &[0x00]));
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "main decode-fail: {report:?}");
+        let finding = assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+        assert_eq!(finding.severity, Severity::Corrupt, "{report:?}");
+        assert_eq!(
+            report.coverage_notes,
+            ["word/document.xml declares UTF-8 but its bytes identify as UTF-16LE; the encoding disagreement could not be graded"]
+        );
+    }
+
+    // Reachable header part with strict-decode failure + disagreement: Fail (Error) plus byte-identification note.
+    {
+        let mut d = Doc::minimal();
+        let xml = format!(r#"<?xml version="1.0" encoding="UTF-16"?><w:hdr xmlns:w="{W_NS}"><w:p>"#);
+        let mut bytes = xml.into_bytes();
+        bytes.push(0xFF);
+        d.link_main("header", "header1.xml");
+        d.add_with_override("word/header1.xml", CT_HEADER, bytes);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "header decode-fail: {report:?}");
+        let finding = assert_finding(&report, "XML-MALFORMED", Some("word/header1.xml"));
+        assert_eq!(finding.severity, Severity::Error, "{report:?}");
+        assert_eq!(
+            report.coverage_notes,
+            ["word/header1.xml declares UTF-16 but its bytes identify as UTF-8; the encoding disagreement could not be graded"]
+        );
+    }
+
+    // Contrast: a part whose strict decode succeeds (even if its XML syntax is malformed) keeps the
+    // existing "bytes were decoded as" wording unchanged.
+    {
+        let mut d = Doc::minimal();
+        let bad_syntax = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W_NS}"><w:body><unclosed></w:document>"#);
+        d.set("word/document.xml", encode_utf16_le(&bad_syntax, &[]));
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "decoded syntax-malformed: {report:?}");
+        let finding = assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+        assert_eq!(finding.severity, Severity::Corrupt, "{report:?}");
+        assert_eq!(
+            report.coverage_notes,
+            ["word/document.xml declares UTF-8 but its bytes were decoded as UTF-16LE; the encoding disagreement could not be graded"]
+        );
+    }
+}
+
+#[test]
 fn cdata_with_character_reference_is_not_flagged() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:r><w:t><![CDATA[&#x0;]]></w:t></w:r></w:p>"#);
