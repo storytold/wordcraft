@@ -8,6 +8,10 @@ description = "WordCraft egui front end (Word-style ribbon UI); swappable: nothi
 [lints]
 workspace = true
 
+# Files of other crates that this crate's tests read: a pull request that changes them runs these tests too.
+[package.metadata.craft]
+reads = ["crates/engine/src/cmd", "docs/control-protocol.md"]
+
 [dependencies]
 # The craft libraries through their one facade (`craft::ui`, `craft::i18n`, `craft::window`, `craft::update`, ...),
 # at the workspace's one craft-libs pin.
