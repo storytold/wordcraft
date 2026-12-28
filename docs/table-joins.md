@@ -1,7 +1,6 @@
 # Joining consecutive tables
 
-Last updated: 2026-11-11. Initial engine API for Leaf issue #277. Synthetic
-regressions only; native Word comparison and Leaf integration are separate work.
+Last updated: 2026-12-28. Synthetic regressions only; not compared with Word.
 
 `table.joinNext {}` appends the next table's rows to the caret's table. This
 creates one structured table; it does not merge cells. Tables must share their
@@ -15,8 +14,9 @@ reason. Dispatch resolves the live caret and target again. No table/block index
 returned by a previous menu or query is trusted. `Session::why_disabled` also
 uses the same compatibility gate.
 
-The first implementation requires identical, finite positive column grids and
-identical table properties. Row grid coverage includes skipped columns and
+The tables need identical table properties and column grids. Cell widths may
+differ from the grid (word processors round each to twips on their own) as long
+as the joined table lays its columns out where both tables had them. Row grid coverage includes skipped columns and
 horizontal spans. Direct row, cell, paragraph and character properties are
 moved unchanged, together with their blocks and inline relationships. Nested
 tables and joins inside a shared nested cell are supported within the existing
@@ -48,11 +48,11 @@ The following are deliberately unavailable rather than silently reconciled:
   equal spans alone do not make shifted cells a valid merge.
 - Nonzero inter-table spacing, different outside/inside horizontal table borders,
   or conflicting cell borders facing the boundary: a join must not erase lines.
-- Automatic sizing: joining changes the set of rows contributing to AutoFit. The
-  first API requires explicit fixed layout instead of freezing or approximating it.
-  Fixed tables also decline single-column cell widths that contradict their grid,
-  percentage cell widths and incompatible start origins from the first cell.
-  Stored preferred widths can replace a declared grid even in fixed layout.
+- Automatically sized tables that a join could resize: without column widths, sized
+  as a share of the page, or with a column wider than declared for its contents.
+  AutoFit looks at every row, so those columns could move. The others join.
+- Percentage cell widths, cell widths that change the columns when the rows are
+  put together, and incompatible start origins from the first cell.
 - Neighboring Caption-style/SEQ paragraphs, range fields, table formulas and
   opaque inline content. These need relationship/formula policies first.
 - Equation editing, extended/cell/object selection and formatting protection.
@@ -80,3 +80,4 @@ are saved and reopened independently in ODT and DOCX.
 | Revision | Change |
 | --- | --- |
 | 2026-11-11 | Added the explicit engine join and live availability API with a conservative compatibility policy. |
+| 2026-12-28 | Automatically sized tables join while no column moves; cell widths rounded apart from the grid no longer prevent a join. |

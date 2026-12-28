@@ -9,11 +9,18 @@ use super::{
 
 /// Lay out `doc` and write it as PDF. Without markup the layout is the final text: tracked
 /// deletions are left out, as in Word's "No Markup" view. With `comments` each page carries the
-/// markup area with the comment balloons.
+/// markup area with the comment balloons. Page references in the body show their bookmarks'
+/// pages, as Word's export fills them in.
 pub fn export(doc: &Document, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    export_and_layout(doc, opts).map(|(bytes, _)| bytes)
+}
+
+/// Write the PDF and return the layout used to draw it.
+pub fn export_and_layout(doc: &Document, opts: &PdfOptions) -> Result<(Vec<u8>, DocLayout), PdfError> {
     write::guard(|| {
         let lay = layout(doc, &mut LayoutCache::new(), &opts.layout_options());
-        export_layout_inner(doc, &lay, opts)
+        let bytes = export_layout_inner(doc, &lay, opts)?;
+        Ok((bytes, lay))
     })
 }
 
@@ -87,7 +94,9 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
     }
     let settings = krilla::SerializeSettings { compress_content_streams: opts.compress, enable_tagging: opts.tagged, ..Default::default() };
     let language = doc.styles.default_chr.lang.clone().filter(|l| !l.is_empty() && l.is_ascii());
-    let mut writer = Writer::new_with_language(settings, metadata(doc, opts), language);
+    let meta = metadata(doc, opts);
+    let titled = meta.title.is_some();
+    let mut writer = Writer::new_with_language(settings, meta, language);
     let pdf = writer.document_mut();
 
     let mut ex = Exporter {
@@ -103,7 +112,12 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
         vectors: HashMap::new(),
         tags: Vec::new(),
         tag_index: HashMap::new(),
+        objects: crate::exporter::ObjectLookup::new(doc),
+        at: (0, 0),
         links: Vec::new(),
+        last_link: None,
+        picture_link_at: HashMap::new(),
+        figure_links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
     if let Some(o) = ex.outline(pages) {
@@ -133,8 +147,13 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
             }
         }
         surface.finish();
-        for annotation in annotations {
-            kp.add_annotation(annotation);
+        for (annotation, tag) in annotations {
+            if opts.tagged {
+                let annot_id = kp.add_tagged_annotation(annotation);
+                ex.attach_link_annotation(tag, annot_id);
+            } else {
+                kp.add_annotation(annotation);
+            }
         }
         kp.finish();
     }
@@ -145,6 +164,7 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
         return Err(error);
     }
     match writer.finish() {
+        Ok(bytes) if titled => Ok(Attempt::Done(crate::viewer_prefs::display_doc_title(bytes))),
         Ok(bytes) => Ok(Attempt::Done(bytes)),
         Err(WriteError::Serialization(error)) => match *error {
             KrillaError::Font(font, msg) => {

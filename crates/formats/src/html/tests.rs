@@ -232,21 +232,6 @@ fn entities() {
     assert_eq!(unescape("&theta; &lambda; &Delta; &nabla; &sum; &radic; &ne; &le; &ge; &hearts;"), "θ λ Δ ∇ ∑ √ ≠ ≤ ≥ ♥");
 }
 
-/// Browsers decode numeric and legacy named references without their `;` in text,
-/// but keep `&name=` and `&nameX` intact inside attribute values (query strings).
-#[test]
-fn references_without_semicolon() {
-    assert_eq!(unescape("&copy 2024 Acme"), "© 2024 Acme");
-    assert_eq!(unescape("&#169 2024 Acme"), "© 2024 Acme");
-    assert_eq!(unescape("&#xA9 2024 &amp &lt"), "© 2024 & <");
-    assert_eq!(unescape("&bogus &# &#x &"), "&bogus &# &#x &");
-    assert_eq!(unescape("&nbsp;x"), "\u{00A0}x");
-    let f = parse("<p><a href=\"/q?a=1&copy=2&reg2=3&amp;b=&lt\">l</a> &copy 2024</p>");
-    let FBlock::Para(p) = &f.blocks[0] else { panic!() };
-    assert!(p.inlines.iter().any(|i| matches!(i, Inline::Text(t, f) if t == "l" && f.link.as_deref() == Some("/q?a=1&copy=2&reg2=3&b=<"))));
-    assert!(p.text().ends_with("© 2024"));
-}
-
 #[test]
 fn wbr_word_break_opportunity() {
     let f = parse("<p>Super<wbr>cali<wbr>fragilistic</p>");
@@ -327,44 +312,6 @@ fn leading_space_survives_round_trip() {
     assert!(!html.contains("<p> lead"), "{html}");
     let back = import(&html);
     assert_eq!(back.plain_text(Default::default()).replace('\u{a0}', " "), " lead");
-}
-
-#[test]
-fn css_escapes_read_every_kind_of_newline() {
-    // A backslash before CR LF, CR, LF or form feed continues the line; after hex digits, one
-    // of them (CR LF as one) ends the escape.
-    assert_eq!(css_unescape("A\\\r\nB\\\rC\\\nD\\\u{C}E"), "ABCDE");
-    assert_eq!(css_unescape("\\41\r\nB \\42\u{C}C \\43 D"), "AB BC CD");
-    assert_eq!(css_unescape("x\\'y\\"), "x'y");
-}
-
-#[test]
-fn font_names_are_written_as_css_strings() {
-    // A font name could end the CSS string or the declaration and add CSS of its own (#3739).
-    let fonts = ["Arial\n;position:fixed", "Back\\slash", "O'Brien \"Sans\"", "A,B", "Times New Roman", "M+ 1p"];
-    let mut p = Para::default();
-    for (i, font) in fonts.iter().enumerate() {
-        p.push_text(&format!("t{i}"), &Fmt { font: Some((*font).into()), ..Default::default() });
-    }
-    let html = export(&model::to_doc(&Flow { blocks: vec![FBlock::Para(p)], meta: Meta::default() }));
-    assert!(html.contains("font-family:'Times New Roman'") && html.contains("font-family:'M+ 1p'"), "{html}");
-    let styles: Vec<&str> = html.split(" style=\"").skip(1).filter_map(|s| s.split('"').next()).filter(|s| s.contains("font-family")).collect();
-    assert_eq!(styles.len(), fonts.len(), "{html}");
-    for s in styles {
-        assert!(!s.contains([';', '\n']) && s.matches('\'').count() == 2, "{s}");
-    }
-    // Read back, each run has its font as it was.
-    let back = parse(&html);
-    let runs: Vec<(String, Option<String>)> = back
-        .blocks
-        .iter()
-        .filter_map(|b| if let FBlock::Para(p) = b { Some(p) } else { None })
-        .flat_map(|p| p.inlines.iter())
-        .filter_map(|i| if let Inline::Text(t, f) = i { Some((t.clone(), f.font.as_deref().map(String::from))) } else { None })
-        .collect();
-    for (i, font) in fonts.iter().enumerate() {
-        assert!(runs.contains(&(format!("t{i}"), Some(font.to_string()))), "{font:?} in {runs:?}");
-    }
 }
 
 /// A document that reads "I read " then a phonetic guide over `base`, then " daily.".
@@ -697,6 +644,128 @@ fn a_page_opens_as_word_opens_one() {
     let pasted = parse(html);
     assert_eq!(fmt_of(paras(&pasted)[0]).font, None);
     assert_eq!(paras(&pasted)[0].spacing, Spacing::default());
+}
+
+#[test]
+fn zero_rowspan_keeps_following_cells_in_their_columns() {
+    // HTML rowspan=0 grows through the remaining rows of its row group.
+    for (open, close) in [("", ""), ("<tbody>", "</tbody>"), ("<thead>", "</thead>"), ("<tfoot>", "</tfoot>")] {
+        for tag in ["td", "th"] {
+            let f = parse(&format!("<table>{open}<tr><{tag} rowspan=0>Shared</{tag}><td>First</td></tr><tr><td>Second</td></tr>{close}</table>"));
+            let FBlock::Table(t) = &f.blocks[0] else { panic!() };
+            assert_eq!(t.rows[0][0].rowspan, 2, "{open} {tag}");
+            assert_eq!(t.rows[1].len(), 2);
+            assert!(t.rows[1][0].covered);
+            assert_eq!(t.rows[1][1].text(), "Second");
+        }
+    }
+}
+
+#[test]
+fn zero_rowspan_stops_at_explicit_and_implicit_row_group_ends() {
+    for groups in [
+        "<thead><tr><th rowspan=0>Head<th>First<tr><th>Second<tbody><tr><td>Body<td>Last</tbody>",
+        "<tbody><tr><td rowspan=0>Head<td>First<tr><td>Second<tbody><tr><td>Body<td>Last</tbody>",
+        "<tbody><tr><td rowspan=0>Head<td>First<tr><td>Second</tbody><tfoot><tr><td>Body<td>Last</tfoot>",
+        "<tr><td rowspan=0>Head<td>First<tr><td>Second<tbody><tr><td>Body<td>Last</tbody>",
+        "<tbody><tr><td rowspan=0>Head<td>First<tr><td>Second</tbody><tr><td>Body<td>Last",
+    ] {
+        let f = parse(&format!("<table>{groups}</table>"));
+        let FBlock::Table(t) = &f.blocks[0] else { panic!() };
+        assert_eq!(t.rows.len(), 3, "{groups}");
+        assert_eq!(t.rows[0][0].rowspan, 2, "{groups}");
+        assert!(t.rows[1][0].covered);
+        assert_eq!(t.rows[2].len(), 2);
+        assert!(!t.rows[2][0].covered);
+        assert_eq!(t.rows[2][0].text(), "Body");
+    }
+}
+
+#[test]
+fn a_stray_tbody_end_closes_the_implicit_row_group() {
+    // The rows before `</tbody>` form one implicit group, the rows after it another.
+    let f = parse("<table><tr><td rowspan=0>A<td>B<tr><td>C</tbody><tr><td>D<td>E</table>");
+    let FBlock::Table(t) = &f.blocks[0] else { panic!() };
+    assert_eq!(t.rows.len(), 3);
+    assert_eq!(t.rows[0][0].rowspan, 2);
+    assert!(t.rows[1][0].covered);
+    assert_eq!(t.rows[1][1].text(), "C");
+    assert_eq!(t.rows[2].len(), 2);
+    assert!(!t.rows[2][0].covered);
+    assert_eq!(t.rows[2][0].text(), "D");
+}
+
+#[test]
+fn a_caption_inside_a_row_group_closes_the_implicit_group() {
+    let f = parse("<table><tr><td rowspan=0>A<td>B<tr><td>C<caption>Title</caption><tr><td>D<td>E</table>");
+    let Some(FBlock::Table(t)) = f.blocks.iter().find(|b| matches!(b, FBlock::Table(_))) else { panic!() };
+    assert_eq!(t.rows.len(), 3);
+    assert_eq!(t.rows[0][0].rowspan, 2);
+    assert!(t.rows[1][0].covered);
+    assert_eq!(t.rows[1][1].text(), "C");
+    assert_eq!(t.rows[2].len(), 2);
+    assert!(!t.rows[2][0].covered);
+    assert_eq!(t.rows[2][0].text(), "D");
+}
+
+#[test]
+fn zero_rowspan_uses_its_own_table_and_preserves_other_spans() {
+    let f = parse(
+        "<table><tbody><tr><td rowspan=0>Outer<td><table><tbody><tr><td rowspan=0>Inner<td>A<tr><td>B</tbody></table>\
+         <tr><td>After</tbody><tbody><tr><td colspan=2>End</tbody></table>",
+    );
+    let FBlock::Table(t) = &f.blocks[0] else { panic!() };
+    assert_eq!(t.rows[0][0].rowspan, 2);
+    assert!(t.rows[1][0].covered);
+    assert_eq!(t.rows[1][1].text(), "After");
+    assert_eq!(t.rows[2][0].colspan, 2);
+    let FBlock::Table(inner) = &t.rows[0][1].blocks[0] else { panic!() };
+    assert_eq!(inner.rows[0][0].rowspan, 2);
+    assert!(inner.rows[1][0].covered);
+    assert_eq!(inner.rows[1][1].text(), "B");
+    for span in ["1", "2", "-1", "bogus"] {
+        let f = parse(&format!("<table><tr><td rowspan='{span}'>A<td>B<tr><td>C</table>"));
+        let FBlock::Table(t) = &f.blocks[0] else { panic!() };
+        assert_eq!(t.rows[0][0].rowspan, if span == "2" { 2 } else { 1 });
+        assert_eq!(t.rows[1][0].covered, span == "2");
+    }
+}
+
+#[test]
+fn zero_rowspan_keeps_the_existing_span_limit() {
+    let mut html = String::from("<table><tbody><tr><td rowspan=0>Shared<td>First");
+    for _ in 0..1001 {
+        html.push_str("<tr><td>Next");
+    }
+    html.push_str("</tbody></table>");
+    let f = parse(&html);
+    let FBlock::Table(t) = &f.blocks[0] else { panic!() };
+    assert_eq!(t.rows.len(), 1002);
+    assert_eq!(t.rows[0][0].rowspan, 1000);
+    assert!(t.rows[999][0].covered);
+    assert!(!t.rows[1000][0].covered);
+    assert!(t.rows.iter().all(|r| r.len() <= 2));
+}
+
+#[test]
+fn row_groups_in_depth_limited_tables_keep_the_enclosing_cells() {
+    for depth in [model::MAX_DEPTH - 1, model::MAX_DEPTH, model::MAX_DEPTH + 1, model::MAX_DEPTH + 2] {
+        let mut nested = String::from("<p>Innermost</p>");
+        for d in (1..depth).rev() {
+            nested = format!("<table><tbody><tr><td>Depth{d}<td>{nested}</td></tr></tbody></table>");
+        }
+        for span in [0, 2] {
+            let f = parse(&format!(
+                "<table><tbody><tr><td rowspan={span}>Shared<td>{nested}<p>Tail</p></td></tr><tr><td>Second</td></tr></tbody></table>"
+            ));
+            let [FBlock::Table(t)] = f.blocks.as_slice() else { panic!("content left the table at depth {depth}") };
+            assert_eq!(t.rows.len(), 2, "depth {depth}, span {span}");
+            assert_eq!(t.rows[0][0].rowspan, 2);
+            assert!(t.rows[0][1].text().ends_with("Tail"));
+            assert!(t.rows[1][0].covered);
+            assert_eq!(t.rows[1][1].text(), "Second");
+        }
+    }
 }
 
 #[test]

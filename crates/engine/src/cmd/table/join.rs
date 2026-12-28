@@ -190,8 +190,9 @@ fn stable_boundary(s: &Session, first: &Table, second: &Table) -> Result<(), &'s
         if borders.top != borders.between || borders.bottom != borders.between {
             return Err("the outside and inside horizontal table borders differ");
         }
-        stable_width(t)?;
+        stable_width(&s.doc, t)?;
     }
+    same_columns(first, second)?;
     // Start-aligned tables can have different origins even with equal table properties:
     // the first cell's border (current mode), or margin (legacy mode), contributes to x.
     if !matches!(first.props.align, Some(wordcraft_doc::props::Align::Center | wordcraft_doc::props::Align::Right)) {
@@ -217,32 +218,53 @@ fn stable_boundary(s: &Session, first: &Table, second: &Table) -> Result<(), &'s
     Ok(())
 }
 
-fn stable_width(t: &Table) -> Result<(), &'static str> {
-    // AutoFit considers all rows: concatenating two independently fitted tables can change
-    // both grids. The bounded AutoFit-to-Contents preview is not a proof of stable layout.
+fn stable_width(doc: &Document, t: &Table) -> Result<(), &'static str> {
     if !t.props.fixed {
-        return Err("automatic sizing needs explicit fixed layout before joining tables");
+        autofit_keeps_grid(doc, t)?;
     }
-    for row in &t.rows {
-        let mut g = row.first_grid();
-        for cell in &row.cells {
-            // The fixed renderer may replace a stale grid with consistent unspanned cell
-            // preferences. Mixed preferences after a join stop that replacement. Decline
-            // contradictions instead of rewriting either grid or imported cell widths.
-            let width = t.grid.get(g).copied().unwrap_or_default();
-            if cell.props.width_pct.is_some()
-                || cell.props.width.is_some_and(|v| !v.is_finite() || v <= 0.0 || (cell.span() == 1 && (v - width).abs() > 0.01))
-            {
-                return Err("preferred cell widths must agree with the fixed grid before joining");
-            }
-            g = g.saturating_add(cell.span());
-        }
+    // A percentage is a share of the page, not of the grid.
+    let sized = |c: &wordcraft_doc::Cell| c.props.width_pct.is_none() && c.props.width.is_none_or(|v| v.is_finite() && v > 0.0);
+    if t.rows.iter().flat_map(|r| &r.cells).all(sized) { Ok(()) } else { Err(CELL_WIDTHS) }
+}
+
+const CELL_WIDTHS: &str = "preferred cell widths must agree with the column grid before joining";
+
+/// Cells that all declare the same column edges replace the grid, and mixed ones leave it, so
+/// joining can bring back a grid that one of the tables wasn't using. Widths that differ from the
+/// grid are fine as long as the columns stay where they were: word processors round each cell and
+/// each column to twips on their own, so most saved tables differ by one.
+fn same_columns(first: &Table, second: &Table) -> Result<(), &'static str> {
+    const TWO_TWIPS: f32 = 0.1;
+    let mut joined = first.clone();
+    joined.rows.extend(second.rows.iter().cloned());
+    let columns = wordcraft_layout::declared_columns(&joined);
+    let kept = |t: &Table| {
+        let own = wordcraft_layout::declared_columns(t);
+        own.len() == columns.len() && own.iter().zip(&columns).all(|(a, b)| (a - b).abs() <= TWO_TWIPS + 0.01)
+    };
+    if kept(first) && kept(second) { Ok(()) } else { Err(CELL_WIDTHS) }
+}
+
+/// AutoFit considers all rows, so concatenating two independently fitted tables can change both
+/// grids. With preferred widths the grid stands while every column holds its longest word (see
+/// layout's `autofit`): when that is true of both tables, it is true of the joined one.
+fn autofit_keeps_grid(doc: &Document, t: &Table) -> Result<(), &'static str> {
+    // A share of the page, or no width at all, sizes the columns from outside the grid.
+    if t.props.width_pct.is_some() || (t.props.width.is_none() && t.rows.iter().all(|r| r.cells.iter().all(|c| c.props.width.is_none()))) {
+        return Err("automatic sizing without column widths can't be kept when joining tables");
+    }
+    let grid = wordcraft_layout::declared_columns(t);
+    let total: f32 = grid.iter().sum();
+    let scale = t.props.width.filter(|w| w.is_finite() && *w > 0.0).map_or(1.0, |w| w / total.max(1.0));
+    let content = wordcraft_layout::measure_table_columns(doc, t);
+    if content.len() != grid.len() || content.iter().zip(&grid).any(|((min, _), w)| *min > w * scale + 0.01) {
+        return Err("automatic sizing widens a column for its contents, which joining would change");
     }
     Ok(())
 }
 
 fn start_offset(s: &Session, t: &Table) -> f32 {
-    if s.doc.settings.compat_mode < 15 {
+    if s.doc.settings.effective_compat_mode() < 15 {
         return -wordcraft_layout::cell_margins(&s.doc, t, 0, 0)[1];
     }
     let mut borders = t.props.style.as_deref().and_then(|id| s.doc.styles.table_style(id)).and_then(|st| st.parts.borders).unwrap_or_default();

@@ -245,14 +245,69 @@ fn docx_and_odt_reopen_as_one_table_with_kept_cell_content() {
     }
 }
 
-#[test]
-fn automatic_sizing_is_not_silently_frozen_or_redistributed() {
+fn autofit_fixture() -> Session {
     let mut s = fixture(false);
     for i in [0, 1] {
         s.doc.table_mut(StoryRef::Body, &Path::top(i)).unwrap().props.fixed = false;
     }
-    assert_refused(&mut s, "automatic");
+    s
+}
+
+/// The left edge and width of every cell of the body's `n`th block, in points.
+fn cell_edges(s: &mut Session, n: u32) -> Vec<(f32, f32)> {
+    let pages = s.layout().pages.clone();
+    pages
+        .iter()
+        .flat_map(|p| p.items.iter())
+        .filter_map(|i| match i {
+            wordcraft_layout::Placed::Cell { table, rect, .. } if table.0 == [n] => Some((rect.x, rect.w)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn automatic_sizing_joins_while_the_columns_hold_their_contents() {
+    let mut s = autofit_fixture();
+    let (first, second) = (cell_edges(&mut s, 0), cell_edges(&mut s, 1));
+    assert_eq!(first.len(), 4);
+    join(&mut s);
+    assert_eq!(cell_edges(&mut s, 0), [first, second].concat(), "no column moves");
     assert!(!s.doc.table(StoryRef::Body, &Path::top(0)).unwrap().props.fixed);
+}
+
+#[test]
+fn automatic_sizing_is_not_silently_frozen_or_redistributed() {
+    let mut s = autofit_fixture();
+    let long = Paragraph::with_text(&"unbreakable".repeat(6), CharProps::default());
+    s.doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows[0].cells[0].blocks = vec![para_block(long)];
+    assert_refused(&mut s, "automatic");
+
+    let mut s = autofit_fixture();
+    for i in [0, 1] {
+        for cell in s.doc.table_mut(StoryRef::Body, &Path::top(i)).unwrap().rows.iter_mut().flat_map(|r| &mut r.cells) {
+            cell.props.width = None;
+        }
+    }
+    assert_refused(&mut s, "automatic");
+
+    let mut s = autofit_fixture();
+    for i in [0, 1] {
+        s.doc.table_mut(StoryRef::Body, &Path::top(i)).unwrap().props.width_pct = Some(100.0);
+    }
+    assert_refused(&mut s, "automatic");
+}
+
+#[test]
+fn an_inserted_table_joins_again_after_splitting_it() {
+    let mut s = Session::new(Document::new());
+    s.run("insert.table", &json!({"rows":4,"cols":3})).unwrap();
+    let whole = s.doc.table(StoryRef::Body, &Path::top(0)).unwrap().clone();
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 2, 0, 0]), 0));
+    s.run("table.splitTable", &json!({})).unwrap();
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 1, 0, 0]), 0));
+    join(&mut s);
+    assert_eq!(s.doc.table(StoryRef::Body, &Path::top(0)).unwrap(), &whole);
 }
 
 #[test]
@@ -265,6 +320,48 @@ fn preferred_cell_widths_must_not_replace_an_identical_declared_grid() {
     assert_refused(&mut s, "preferred cell widths");
 }
 
+/// Sets every cell of the table at `block` to `widths`, one per column.
+fn cell_widths(s: &mut Session, block: usize, widths: [f32; 2]) {
+    for row in &mut s.doc.table_mut(StoryRef::Body, &Path::top(block)).unwrap().rows {
+        for (cell, w) in row.cells.iter_mut().zip(widths) {
+            cell.props.width = Some(w);
+        }
+    }
+}
+
+#[test]
+fn cell_widths_rounded_apart_from_the_grid_join_without_moving_a_column() {
+    // Word processors round cells and columns to twips separately. The first pair comes from
+    // the document in Leaf #277: a 4535 twip cell in a 4536 twip column.
+    for (first, second) in [([149.95, 150.0], [149.95, 150.0]), ([149.95, 150.05], [150.0, 150.0]), ([150.0, 150.0], [150.05, 150.0])] {
+        for fixed in [true, false] {
+            let mut s = fixture(false);
+            cell_widths(&mut s, 0, first);
+            cell_widths(&mut s, 1, second);
+            for i in [0, 1] {
+                s.doc.table_mut(StoryRef::Body, &Path::top(i)).unwrap().props.fixed = fixed;
+            }
+            let before = [cell_edges(&mut s, 0), cell_edges(&mut s, 1)].concat();
+            assert_eq!(before.len(), 8);
+            join(&mut s);
+            let after = cell_edges(&mut s, 0);
+            assert_eq!(after.len(), 8);
+            assert!(before.iter().zip(&after).all(|(a, b)| (a.0 - b.0).abs() <= 0.11 && (a.1 - b.1).abs() <= 0.11), "{before:?} {after:?}");
+        }
+    }
+}
+
+#[test]
+fn cell_widths_that_both_tables_use_instead_of_the_grid_are_kept() {
+    let mut s = fixture(false);
+    cell_widths(&mut s, 0, [100.0, 200.0]);
+    cell_widths(&mut s, 1, [100.0, 200.0]);
+    let before = [cell_edges(&mut s, 0), cell_edges(&mut s, 1)].concat();
+    assert_eq!(before.len(), 8);
+    join(&mut s);
+    assert_eq!(cell_edges(&mut s, 0), before);
+}
+
 #[test]
 fn first_cell_properties_must_not_move_the_joined_table_origin() {
     let mut s = fixture(false);
@@ -272,7 +369,7 @@ fn first_cell_properties_must_not_move_the_joined_table_origin() {
         Some(Borders { left: Some(Border::single(4.0)), ..Default::default() });
     assert_refused(&mut s, "origins");
     let mut s = fixture(false);
-    s.doc.settings.compat_mode = 14;
+    s.doc.settings.compat_mode = Some(14);
     s.doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows[0].cells[0].props.margins = Some([0.0, 20.0, 0.0, 5.0]);
     assert_refused(&mut s, "origins");
 }
@@ -359,9 +456,10 @@ fn caption_formulas_and_imported_opaque_markup_are_declined() {
     push(s.doc.para_mut(StoryRef::Body, &Path(vec![1, 0, 0, 0])).unwrap(), field);
     assert_refused(&mut s, "table formulas");
     let mut s = fixture(false);
-    let saved = io::save_bytes("source.odt", &s.doc).unwrap();
-    s = Session::new(io::open_bytes("source.odt", &saved).unwrap());
-    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0));
+    let mut kept = wordcraft_doc::kept::KeptXml::default();
+    kept.keep_pending_table(1, "<table:table/>".into());
+    s.doc.kept = wordcraft_doc::kept::Kept::new(kept);
+    s.doc.seal_kept();
     assert_refused(&mut s, "preserved");
 }
 

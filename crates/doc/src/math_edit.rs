@@ -32,6 +32,162 @@ impl MathPos {
 pub struct TypeStyle {
     /// Normal (non-math) text.
     pub nor: bool,
+    /// Bold turned on or off for what is typed next; `None` continues the run at the caret.
+    pub bold: Option<bool>,
+}
+
+/// Whether a math run is set bold (`m:sty` `b` or `bi`).
+pub fn is_bold(r: &MRun) -> bool {
+    matches!(r.sty, Some(MSty::Bold | MSty::BoldItalic))
+}
+
+/// How the math default style sets character `c` of `r`: `Some(true)` a slanted letter,
+/// `Some(false)` an upright one (a capital Greek letter, a script or literal letter, or any
+/// letter where the context sets letters upright, as a function name does), `None` not a letter.
+fn default_slant(r: &MRun, c: char, upright: bool) -> Option<bool> {
+    c.is_alphabetic().then(|| !upright && !r.lit && r.scr == MScr::Roman && !('\u{391}'..='\u{3A9}').contains(&c))
+}
+
+/// Whether letters in the math default style are set upright in child argument `i` of `n`,
+/// given whether they are around `n`: a function name sets them upright, its argument and a
+/// limit's limit slanted again; every other argument keeps its context.
+fn child_upright(n: &MNode, i: usize, upright: bool) -> bool {
+    match (n, i) {
+        (MNode::Func { .. }, 0) => true,
+        (MNode::Func { .. }, 1) | (MNode::Lim { .. }, 1) => false,
+        _ => upright,
+    }
+}
+
+/// Set a math run bold or not, keeping its italic as it was. A run in the math default style
+/// becomes bold italic (`m:sty` `bi`, as Word writes it) when its letters are slanted and bold
+/// (`b`) when they are upright (a capital Greek letter), and goes back to the default. A run
+/// that mixes the two is set as its first letter is; [`bolded`] splits it first. Normal text is
+/// upright unless it says italic.
+pub fn set_bold(r: &mut MRun, on: bool) {
+    set_bold_in(r, on, false);
+}
+
+/// [`set_bold`] for a run in a context that sets default-style letters upright or not. Bold on
+/// follows the context, so a default-style letter the context sets upright stays upright. Bold
+/// off of an upright bold run ignores it: there the run may have been plain (`sin`) or default
+/// style, both upright in that context, and it goes back to plain unless its letters are upright
+/// anyway. Bold off of a slanted bold run follows it: where the context sets letters upright the
+/// run was italic before Bold, so it goes back to italic rather than to the upright default.
+fn set_bold_in(r: &mut MRun, on: bool, upright: bool) {
+    let ctx = upright && (on || r.sty == Some(MSty::BoldItalic));
+    let slants: Vec<bool> = r.text.chars().filter_map(|c| default_slant(r, c, ctx)).collect();
+    let any_slanted = slants.contains(&true);
+    let any_upright = slants.contains(&false);
+    r.sty = match (r.sty, on) {
+        (Some(MSty::Plain), true) => Some(MSty::Bold),
+        (None, true) if r.nor => Some(MSty::Bold),
+        (None, true) if slants.first() == Some(&false) => Some(MSty::Bold),
+        (None | Some(MSty::Italic), true) => Some(MSty::BoldItalic),
+        // Upright bold on letters the default sets upright: back to the default.
+        (Some(MSty::Bold), false) if !r.nor && !any_slanted => None,
+        (Some(MSty::Bold), false) => Some(MSty::Plain),
+        (Some(MSty::BoldItalic), false) if !r.nor && !any_upright => None,
+        (Some(MSty::BoldItalic), false) => Some(MSty::Italic),
+        (sty, _) => sty,
+    };
+}
+
+/// `r` set bold or not by [`set_bold`], split first where it is in the math default style and
+/// mixes slanted and upright letters (`xΓ`), so each part keeps its own italic.
+pub fn bolded(r: MRun, on: bool) -> Vec<MRun> {
+    bolded_in(r, on, false)
+}
+
+/// [`bolded`] for a run in a context that sets default-style letters upright or not.
+fn bolded_in(r: MRun, on: bool, upright: bool) -> Vec<MRun> {
+    let mut parts: Vec<(MRun, Option<bool>)> = Vec::new();
+    if on && r.sty.is_none() && !r.nor {
+        // Each part takes the run's properties but not its whole text.
+        let template = MRun { text: String::new(), brk: None, ..r.clone() };
+        for c in r.text.chars() {
+            let s = default_slant(&r, c, upright);
+            match parts.last_mut() {
+                Some((p, ps)) if s.is_none() || ps.is_none() || *ps == s => {
+                    p.text.push(c);
+                    if ps.is_none() {
+                        *ps = s;
+                    }
+                }
+                _ => {
+                    let mut p = template.clone();
+                    p.text.push(c);
+                    if parts.is_empty() {
+                        p.brk = r.brk;
+                    }
+                    parts.push((p, s));
+                }
+            }
+        }
+    }
+    let mut out: Vec<MRun> = if parts.len() > 1 { parts.into_iter().map(|(p, _)| p).collect() } else { vec![r] };
+    for p in &mut out {
+        set_bold_in(p, on, upright);
+    }
+    out
+}
+
+/// Whether letters in the math default style are set upright in the argument at `path`.
+fn upright_at(root: &Arg, path: &[(usize, usize)]) -> bool {
+    let mut a = root;
+    let mut upright = false;
+    for &(n, c) in path.iter().take(MAX_DEPTH) {
+        let Some(node) = a.get(n) else { break };
+        upright = child_upright(node, c, upright);
+        let Some(ch) = child(node, c) else { break };
+        a = ch;
+    }
+    upright
+}
+
+/// Set every run in `root`, at any depth, bold or not (see [`bolded`]).
+pub fn set_bold_all(root: &mut Arg, on: bool) {
+    fn go(a: &mut Arg, on: bool, upright: bool, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let mut out = Vec::with_capacity(a.len());
+        for mut n in std::mem::take(a) {
+            if let MNode::Run(r) = n {
+                out.extend(bolded_in(r, on, upright).into_iter().map(MNode::Run));
+                continue;
+            }
+            for c in 0..child_count(&n) {
+                let up = child_upright(&n, c, upright);
+                if let Some(ch) = child_mut(&mut n, c) {
+                    go(ch, on, up, depth + 1);
+                }
+            }
+            out.push(n);
+        }
+        *a = out;
+    }
+    go(root, on, false, 0);
+    *root = merge_runs(std::mem::take(root));
+}
+
+/// Whether text typed at `pos` in `style` goes into a bold run: the run [`insert_text`] adds it
+/// to (with `style.bold` unset, the one it continues).
+pub fn typing_bold(root: &Arg, pos: &MathPos, style: TypeStyle) -> bool {
+    if let Some(b) = style.bold {
+        return b;
+    }
+    let pos = clamp(root, pos);
+    let Some(a) = arg_at(root, &pos.path) else { return false };
+    let run = |i: usize| match a.get(i) {
+        Some(MNode::Run(r)) if compatible(r, style) => Some(r),
+        _ => None,
+    };
+    let r = match locate(a, pos.off) {
+        Loc::Inside(i, _) => run(i),
+        Loc::Before(i) => i.checked_sub(1).and_then(run).or_else(|| run(i)),
+    };
+    r.is_some_and(is_bold)
 }
 
 /// Units in an argument.
@@ -240,6 +396,7 @@ fn split_at(a: &mut Arg, off: usize) -> usize {
             let tail = r.text.split_off(b);
             let mut right = r.clone();
             right.text = tail;
+            right.brk = None;
             a.insert(i + 1, MNode::Run(right));
             i + 1
         }
@@ -247,7 +404,7 @@ fn split_at(a: &mut Arg, off: usize) -> usize {
 }
 
 fn compatible(r: &MRun, style: TypeStyle) -> bool {
-    r.nor == style.nor && !r.lit
+    r.nor == style.nor && !r.lit && style.bold.is_none_or(|b| is_bold(r) == b)
 }
 
 /// Type `text` at `pos`. Returns the caret after it.
@@ -257,6 +414,7 @@ pub fn insert_text(root: &mut Arg, pos: &MathPos, text: &str, style: TypeStyle) 
     if n == 0 {
         return pos;
     }
+    let upright = upright_at(root, &pos.path);
     let Some(a) = arg_at_mut(root, &pos.path) else { return pos };
     match locate(a, pos.off) {
         Loc::Inside(i, k) => {
@@ -267,7 +425,7 @@ pub fn insert_text(root: &mut Arg, pos: &MathPos, text: &str, style: TypeStyle) 
                 r.text.insert_str(b, text);
             } else {
                 let at = split_at(a, pos.off);
-                a.insert(at, MNode::Run(new_run(text, style)));
+                a.insert(at, MNode::Run(new_run(text, style, upright)));
             }
         }
         Loc::Before(i) => {
@@ -282,15 +440,21 @@ pub fn insert_text(root: &mut Arg, pos: &MathPos, text: &str, style: TypeStyle) 
                     r.text.insert_str(0, text);
                 }
             } else {
-                a.insert(i.min(a.len()), MNode::Run(new_run(text, style)));
+                a.insert(i.min(a.len()), MNode::Run(new_run(text, style, upright)));
             }
         }
     }
     MathPos { path: pos.path, off: pos.off + n }
 }
 
-fn new_run(text: &str, style: TypeStyle) -> MRun {
-    if style.nor { MRun { text: text.to_string(), nor: true, sty: Some(MSty::Plain), ..Default::default() } } else { MRun::new(text) }
+/// A run of `text` typed in `style`, in an argument that sets default-style letters upright
+/// (a function name) or not.
+fn new_run(text: &str, style: TypeStyle, upright: bool) -> MRun {
+    let mut r = if style.nor { MRun { text: text.to_string(), nor: true, sty: Some(MSty::Plain), ..Default::default() } } else { MRun::new(text) };
+    if style.bold == Some(true) {
+        set_bold_in(&mut r, true, upright);
+    }
+    r
 }
 
 /// Insert structures at `pos`. The caret goes to the first empty argument inside them, or after
@@ -394,6 +558,7 @@ fn merge_shallow(a: Arg) -> Arg {
             && prev.size == r.size
             && prev.color == r.color
             && prev.font == r.font
+            && r.brk.is_none()
         {
             prev.text.push_str(&r.text);
             continue;
@@ -844,6 +1009,80 @@ fn plain(n: &MNode) -> bool {
     }
 }
 
+/// Each character of the runs in `a`, in reading order, with whether it is bold.
+fn bold_chars(a: &[MNode], out: &mut Vec<(char, bool)>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    for n in a {
+        if let MNode::Run(r) = n {
+            out.extend(r.text.chars().map(|c| (c, is_bold(r))));
+        }
+        for c in nav_children(n) {
+            if let Some(ch) = child(n, c) {
+                bold_chars(ch, out, depth + 1);
+            }
+        }
+    }
+}
+
+/// Set the runs of `a`, built up from the characters `src` (from `*i` on), bold as the
+/// characters they came from were, splitting a run built from bold and plain text. Each
+/// character of `src` is taken once (`used`), in order from `*i` on, else from before it. False
+/// when a character is not found in `src`. `upright`: whether `a` sets default-style letters upright.
+fn restyle_bold(a: &mut Arg, src: &[(char, bool)], used: &mut [bool], i: &mut usize, upright: bool, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let mut out = Vec::with_capacity(a.len());
+    for mut n in std::mem::take(a) {
+        let MNode::Run(r) = &n else {
+            for c in nav_children(&n) {
+                let up = child_upright(&n, c, upright);
+                if !child_mut(&mut n, c).is_some_and(|ch| restyle_bold(ch, src, used, i, up, depth + 1)) {
+                    return false;
+                }
+            }
+            out.push(n);
+            continue;
+        };
+        if r.text.is_empty() {
+            out.push(n);
+            continue;
+        }
+        let push_part =
+            |out: &mut Arg, p: MRun, b: bool| out.extend(if b { bolded_in(p, true, upright) } else { vec![p] }.into_iter().map(MNode::Run));
+        let mut part: Option<(MRun, bool)> = None;
+        for c in r.text.chars() {
+            // The next unused character from the cursor on; else an unused one before it, as
+            // `x^2_i` is read base, subscript, superscript but was typed x, 2, i.
+            let found = (*i..src.len()).chain(0..*i).find(|&k| src.get(k).is_some_and(|&(sc, _)| sc == c) && !used.get(k).copied().unwrap_or(true));
+            let Some(k) = found else { return false };
+            let b = src.get(k).is_some_and(|&(_, b)| b);
+            if let Some(u) = used.get_mut(k) {
+                *u = true;
+            }
+            if k >= *i {
+                *i = k + 1;
+            }
+            match part.as_mut() {
+                Some((p, pb)) if *pb == b => p.text.push(c),
+                _ => {
+                    if let Some((p, pb)) = part.take() {
+                        push_part(&mut out, p, pb);
+                    }
+                    part = Some((MRun { text: c.to_string(), ..r.clone() }, b));
+                }
+            }
+        }
+        if let Some((p, pb)) = part {
+            push_part(&mut out, p, pb);
+        }
+    }
+    *a = out;
+    true
+}
+
 /// Unclosed brackets (still being typed) or LaTeX braces.
 fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
     if depth > MAX_DEPTH {
@@ -860,12 +1099,17 @@ fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
 /// Returns the new caret when the structure changed.
 pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     let pos = clamp(root, pos);
+    let upright = upright_at(root, &pos.path);
     let a = arg_at_mut(root, &pos.path)?;
     let at = split_at(a, pos.off);
     // Rewrite from after the last formatted run (its formatting would be lost) to the caret.
     let start = a.get(..at)?.iter().rposition(|n| !plain(n)).map(|k| k + 1).unwrap_or(0);
     let region: Arg = a.get(start..at)?.to_vec();
     if region.is_empty() {
+        tidy(root);
+        return None;
+    }
+    if region.iter().any(|n| matches!(n, MNode::Run(r) if r.brk.is_some())) {
         tidy(root);
         return None;
     }
@@ -881,6 +1125,16 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
         && rows.first().is_some_and(|r| has_number_mark(r))
     {
         built = rows.first().cloned().unwrap_or_default();
+    }
+    // Bold is kept: what is built takes the bold of the characters it was typed as. Bold and
+    // plain text that can't be matched up that way is left as typed rather than lose its bold.
+    let mut src = Vec::new();
+    bold_chars(&region, &mut src, 0);
+    if !src.is_empty() && src.iter().all(|&(_, b)| b) {
+        set_bold_all(&mut built, true);
+    } else if src.iter().any(|&(_, b)| b) && !restyle_bold(&mut built, &src, &mut vec![false; src.len()], &mut 0, upright, 0) {
+        tidy(root);
+        return None;
     }
     let built = merge_runs(built);
     let unchanged = merge_runs(region.clone()) == built;
@@ -1201,6 +1455,88 @@ pub fn set_limits(nodes: &mut Arg, loc: Option<LimLoc>) {
     }
 }
 
+/// A selection inside an equation: units `start..end` of the argument at `path`.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MathSpan {
+    pub path: Vec<(usize, usize)>,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl MathSpan {
+    pub fn is_empty(&self) -> bool {
+        self.start >= self.end
+    }
+}
+
+/// What a selection from `anchor` to `focus` covers. As in Word, it lies in the innermost
+/// argument holding both ends, and an end inside a structure there takes the whole structure:
+/// from inside a numerator to the denominator selects the fraction.
+pub fn span(root: &Arg, anchor: &MathPos, focus: &MathPos) -> MathSpan {
+    let (a, f) = (clamp(root, anchor), clamp(root, focus));
+    let k = a.path.iter().zip(&f.path).take_while(|(x, y)| x == y).count();
+    let path = a.path.get(..k).map(<[_]>::to_vec).unwrap_or_default();
+    let Some(arg) = arg_at(root, &path) else { return MathSpan { path, start: 0, end: 0 } };
+    let ends = |p: &MathPos| match p.path.get(k) {
+        None => (p.off, p.off),
+        Some((n, _)) => {
+            let s = node_start(arg, *n);
+            (s, s + 1)
+        }
+    };
+    let ((a0, a1), (f0, f1)) = (ends(&a), ends(&f));
+    MathSpan { path, start: a0.min(f0), end: a1.max(f1) }
+}
+
+/// Delete what `span` covers; the caret goes where it began.
+pub fn delete_span(root: &mut Arg, span: &MathSpan) -> MathPos {
+    let pos = MathPos { path: span.path.clone(), off: span.start };
+    if let Some(a) = arg_at_mut(root, &span.path) {
+        let total = units(a);
+        let (start, end) = (span.start.min(total), span.end.min(total));
+        if start < end {
+            let prefix_break = match locate(a, start) {
+                Loc::Before(i) if node_start(a, i) == start && end < start + node_units(&a[i]) => match &a[i] {
+                    MNode::Run(r) => r.brk,
+                    _ => None,
+                },
+                _ => None,
+            };
+            // Splitting at the start first leaves the end's unit offset where it was.
+            let i = split_at(a, start);
+            let j = split_at(a, end).min(a.len());
+            if i < j {
+                a.drain(i..j);
+                if let Some(brk) = prefix_break
+                    && let Some(MNode::Run(r)) = a.get_mut(i)
+                {
+                    r.brk = Some(brk);
+                }
+            }
+        }
+        // Tidy only the addressed argument so compatible adjacent runs earlier in an ancestor
+        // don't merge and shift `pos.path` indices.
+        a.retain(|n| !matches!(n, MNode::Run(r) if r.text.is_empty()));
+        let taken = std::mem::take(a);
+        *a = merge_shallow(taken);
+    }
+    clamp(root, &pos)
+}
+
+/// A copy of what `span` covers.
+pub fn span_nodes(root: &Arg, span: &MathSpan) -> Arg {
+    let Some(a) = arg_at(root, &span.path) else { return Vec::new() };
+    let mut a = a.clone();
+    let total = units(&a);
+    let (start, end) = (span.start.min(total), span.end.min(total));
+    if start >= end {
+        return Vec::new();
+    }
+    let i = split_at(&mut a, start);
+    let j = split_at(&mut a, end).min(a.len());
+    a.get(i..j).map(<[_]>::to_vec).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1230,6 +1566,94 @@ mod tests {
         assert_eq!(move_vertical(&eq, &den, true).unwrap().path, vec![(1, 0)]);
     }
 
+    /// A selection lies in the argument holding both ends; an end inside a structure takes the
+    /// whole structure, as in Word.
+    #[test]
+    fn a_selection_takes_whole_structures_in_the_shared_argument() {
+        // x=(a+b)/c+1: x = (fraction) + 1, units 0..5 at the top level; numerator a+b.
+        let eq = parse_linear("x=(a+b)/c+1");
+        let at = |path: Vec<(usize, usize)>, off| MathPos::new(path, off);
+        // Inside one run: the characters between the ends, either way round.
+        let s = span(&eq, &at(vec![], 0), &at(vec![], 2));
+        assert_eq!((s.path.clone(), s.start, s.end), (vec![], 0, 2));
+        assert_eq!(lin(&span_nodes(&eq, &s)), "x=");
+        assert_eq!(span(&eq, &at(vec![], 2), &at(vec![], 0)), s);
+        // Inside the numerator: part of it.
+        let s = span(&eq, &at(vec![(1, 0)], 0), &at(vec![(1, 0)], 2));
+        assert_eq!(lin(&span_nodes(&eq, &s)), "a+");
+        // From the numerator to the denominator: the whole fraction.
+        let s = span(&eq, &at(vec![(1, 0)], 1), &at(vec![(1, 1)], 1));
+        assert_eq!((s.path.clone(), s.start, s.end), (vec![], 2, 3));
+        assert_eq!(lin(&span_nodes(&eq, &s)), "(a+b)/c");
+        // From outside to inside a structure: from the outside end through the whole structure.
+        let s = span(&eq, &at(vec![], 1), &at(vec![(1, 0)], 2));
+        assert_eq!((s.path.clone(), s.start, s.end), (vec![], 1, 3));
+        assert_eq!(lin(&span_nodes(&eq, &s)), "=(a+b)/c");
+        // Hostile paths and bounds never panic.
+        assert!(span(&eq, &at(vec![(99, 99)], 5), &at(vec![], 999)).is_empty() || !span(&eq, &at(vec![(99, 99)], 5), &at(vec![], 999)).is_empty());
+        assert!(span_nodes(&eq, &MathSpan { path: vec![(99, 99)], start: 0, end: 5 }).is_empty());
+    }
+
+    #[test]
+    fn deleting_a_selection_removes_it_and_keeps_the_rest() {
+        let mut eq = parse_linear("x=(a+b)/c+1");
+        let p = delete_span(&mut eq, &MathSpan { path: vec![], start: 1, end: 4 });
+        assert_eq!(lin(&eq), "x1");
+        assert_eq!(p, MathPos::new(vec![], 1));
+        let mut eq = parse_linear("x=(a+b)/c+1");
+        let p = delete_span(&mut eq, &MathSpan { path: vec![(1, 0)], start: 0, end: 2 });
+        assert_eq!(lin(&eq), "x=b/c+1");
+        assert_eq!(p, MathPos::new(vec![(1, 0)], 0));
+        // Compatible adjacent runs before a nested structure must not shift the returned path.
+        let mut eq = vec![
+            MNode::Run(MRun { text: "x".into(), ..Default::default() }),
+            MNode::Run(MRun { text: "=".into(), ..Default::default() }),
+            MNode::Frac {
+                num: vec![MNode::Run(MRun { text: "abc".into(), ..Default::default() })],
+                den: vec![MNode::Run(MRun { text: "d".into(), ..Default::default() })],
+                kind: crate::math::FracKind::Bar,
+            },
+        ];
+        let p = delete_span(&mut eq, &MathSpan { path: vec![(2, 0)], start: 1, end: 2 });
+        assert_eq!(lin(&eq), "x=ac/d");
+        assert_eq!(p, MathPos::new(vec![(2, 0)], 1));
+        // Hostile span never panics.
+        let _ = delete_span(&mut eq, &MathSpan { path: vec![(99, 99)], start: 2, end: 99 });
+    }
+
+    #[test]
+    fn deleting_a_selection_preserves_manual_breaks() {
+        // Removing a structure between matching runs keeps the second run's manual break.
+        let mut eq = vec![
+            MNode::Run(MRun::new("a")),
+            MNode::Frac { num: vec![MNode::Run(MRun::new("x"))], den: vec![MNode::Run(MRun::new("y"))], kind: crate::math::FracKind::Bar },
+            MNode::Run(MRun { brk: Some(0), ..MRun::new("b") }),
+        ];
+        let p = delete_span(&mut eq, &MathSpan { path: vec![], start: 1, end: 2 });
+        assert_eq!(p, MathPos::new(vec![], 1));
+        assert_eq!(eq, vec![MNode::Run(MRun::new("a")), MNode::Run(MRun { brk: Some(0), ..MRun::new("b") })]);
+
+        // Deleting inside a break-bearing run must not duplicate its break onto the tail.
+        let mut eq = vec![MNode::Run(MRun { brk: Some(0), ..MRun::new("abc") })];
+        let p = delete_span(&mut eq, &MathSpan { path: vec![], start: 1, end: 2 });
+        assert_eq!(p, MathPos::new(vec![], 1));
+        assert_eq!(eq, vec![MNode::Run(MRun { brk: Some(0), ..MRun::new("ac") })]);
+
+        // Deleting a prefix keeps the break on the remaining part of that run.
+        let mut eq = vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("abc") })];
+        delete_span(&mut eq, &MathSpan { path: vec![], start: 0, end: 1 });
+        assert_eq!(eq, vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("bc") })]);
+
+        // Deleting the whole run removes its break without changing the next run's break.
+        let mut eq = vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("abc") }), MNode::Run(MRun { brk: Some(4), ..MRun::new("de") })];
+        delete_span(&mut eq, &MathSpan { path: vec![], start: 0, end: 3 });
+        assert_eq!(eq, vec![MNode::Run(MRun { brk: Some(4), ..MRun::new("de") })]);
+
+        // Copying a slice from the middle of a break-bearing run drops the leading break.
+        let eq = vec![MNode::Run(MRun { brk: Some(0), ..MRun::new("abc") })];
+        assert_eq!(span_nodes(&eq, &MathSpan { path: vec![], start: 1, end: 3 }), vec![MNode::Run(MRun::new("bc"))]);
+    }
+
     #[test]
     fn build_up_and_autocorrect() {
         let mut eq: Arg = Vec::new();
@@ -1248,6 +1672,14 @@ mod tests {
         let p = insert_text(&mut eq, &MathPos::default(), "\\frac{a}{b}", TypeStyle::default());
         assert!(build_up(&mut eq, &p, true).is_some());
         assert!(matches!(eq[0], MNode::Frac { .. }));
+    }
+
+    #[test]
+    fn build_up_leaves_a_break_bearing_region_unchanged() {
+        let mut eq = vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("a/b+c") })];
+        let original = eq.clone();
+        assert_eq!(build_up(&mut eq, &MathPos::new(vec![], 3), false), None);
+        assert_eq!(eq, original);
     }
 
     #[test]
@@ -1334,7 +1766,7 @@ mod tests {
             let _ = move_vertical(&eq, p, true);
             let _ = home_end(&eq, p, true);
             let _ = next_placeholder(&eq, p, false);
-            let _ = insert_text(&mut eq.clone(), p, "é", TypeStyle { nor: true });
+            let _ = insert_text(&mut eq.clone(), p, "é", TypeStyle { nor: true, ..Default::default() });
             let _ = insert_nodes(&mut eq.clone(), p, parse_linear("⬚/⬚"));
             let _ = delete_back(&mut eq.clone(), p);
             let _ = delete_forward(&mut eq.clone(), p);
@@ -1357,5 +1789,189 @@ mod tests {
             }
         }
         assert_eq!(p, MathPos::default());
+    }
+
+    /// Each run with whether it is bold, in reading order.
+    fn bold_runs(eq: &Arg) -> Vec<(String, bool)> {
+        let mut eq = eq.clone();
+        let mut out = Vec::new();
+        each_run_mut(&mut eq, &mut |r| out.push((r.text.clone(), is_bold(r))));
+        out
+    }
+
+    #[test]
+    fn bold_off_keeps_an_explicit_italic() {
+        // #10462: an italic capital Greek letter (upright by default) stays italic.
+        let mut r = MRun { sty: Some(MSty::Italic), ..MRun::new("Γ") };
+        set_bold(&mut r, true);
+        set_bold(&mut r, false);
+        assert_eq!(r.sty, Some(MSty::Italic));
+        let mut r = MRun::new("x");
+        set_bold(&mut r, true);
+        set_bold(&mut r, false);
+        assert_eq!(r.sty, None, "the math default comes back");
+    }
+
+    #[test]
+    fn bold_round_trip_keeps_each_letters_default_italic() {
+        // #10462: Γ is upright by default; Bold must not slant it, and Bold off must give each
+        // letter of `x`, `Γ` and `xΓ` back its own style.
+        fn chars(eq: &Arg) -> Vec<(char, Option<MSty>)> {
+            let mut eq = eq.clone();
+            let mut out = Vec::new();
+            each_run_mut(&mut eq, &mut |r| out.extend(r.text.chars().map(|c| (c, r.sty))));
+            out
+        }
+        for text in ["x", "Γ", "xΓ"] {
+            let mut eq: Arg = vec![MNode::Run(MRun::new(text))];
+            let before = chars(&eq);
+            set_bold_all(&mut eq, true);
+            for (c, sty) in chars(&eq) {
+                assert!(matches!(sty, Some(MSty::Bold | MSty::BoldItalic)), "{text}: {c} is bold");
+                assert_eq!(sty == Some(MSty::BoldItalic), c == 'x', "{text}: {c} keeps its slant");
+            }
+            set_bold_all(&mut eq, false);
+            assert_eq!(chars(&eq), before, "{text}");
+        }
+    }
+
+    #[test]
+    fn bold_keeps_letters_upright_in_a_function_name() {
+        // `sin^x a`: the `x` sits in the function name's superscript, which sets it upright.
+        // Bold must not slant it, while the argument `a` stays slanted; Bold off keeps `x`
+        // upright and gives `sin` and `a` back their own styles.
+        fn chars(eq: &Arg) -> Vec<(char, Option<MSty>)> {
+            let mut eq = eq.clone();
+            let mut out = Vec::new();
+            each_run_mut(&mut eq, &mut |r| out.extend(r.text.chars().map(|c| (c, r.sty))));
+            out
+        }
+        let mut eq = crate::math_linear::parse("sin^x a");
+        assert!(matches!(eq.as_slice(), [MNode::Func { .. }]), "{eq:#?}");
+        let before = chars(&eq);
+        set_bold_all(&mut eq, true);
+        let after = chars(&eq);
+        let sty_of = |c: char| after.iter().find(|(d, _)| *d == c).map(|(_, s)| *s);
+        assert_eq!(sty_of('x'), Some(Some(MSty::Bold)), "x is bold and upright: {after:?}");
+        assert_eq!(sty_of('a'), Some(Some(MSty::BoldItalic)), "a is bold and slanted: {after:?}");
+        set_bold_all(&mut eq, false);
+        for ((c, sty), (_, was)) in chars(&eq).into_iter().zip(before) {
+            if c == 'x' {
+                // Plain or the default: both set upright in a function name.
+                assert!(matches!(sty, None | Some(MSty::Plain)), "x stays upright: {sty:?}");
+            } else {
+                assert_eq!(sty, was, "{c}");
+            }
+        }
+    }
+
+    /// The style of the run holding `c`, if any.
+    fn sty_of(eq: &Arg, c: char) -> Option<Option<MSty>> {
+        let mut eq = eq.clone();
+        let mut out = None;
+        each_run_mut(&mut eq, &mut |r| {
+            if out.is_none() && r.text.contains(c) {
+                out = Some(r.sty);
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn bold_typing_keeps_letters_upright_in_a_function_name() {
+        // `sin^⬚ a`: Bold typed in the empty superscript of the function name stays upright,
+        // as the same letter typed without Bold is; in ordinary math it is slanted.
+        let mut eq = crate::math_linear::parse("sin^x a");
+        let Some(MNode::Func { name, .. }) = eq.first_mut() else { panic!("{eq:#?}") };
+        let Some(MNode::Script { sup, .. }) = name.first_mut() else { panic!("{name:#?}") };
+        sup.clear();
+        let pos = MathPos { path: vec![(0, 0), (0, 2)], off: 0 };
+        assert_eq!(arg_at(&eq, &pos.path).map(|a| a.len()), Some(0), "{eq:#?}");
+        let bold = TypeStyle { bold: Some(true), ..Default::default() };
+        insert_text(&mut eq, &pos, "x", bold);
+        assert_eq!(sty_of(&eq, 'x'), Some(Some(MSty::Bold)), "x is bold and upright: {eq:#?}");
+        let mut plain: Arg = Vec::new();
+        insert_text(&mut plain, &MathPos::default(), "x", bold);
+        assert_eq!(sty_of(&plain, 'x'), Some(Some(MSty::BoldItalic)), "ordinary x is slanted");
+    }
+
+    #[test]
+    fn build_up_keeps_bold_letters_upright_in_a_function_name() {
+        // Plain `sin^`, bold `x`, plain `⁡a`: built up, `x` is in the function name and stays
+        // upright, as it does when everything is bold; the argument `a` stays slanted.
+        let mut eq: Arg = Vec::new();
+        let p = insert_text(&mut eq, &MathPos::default(), "sin^", TypeStyle::default());
+        let p = insert_text(&mut eq, &p, "x", TypeStyle { bold: Some(true), ..Default::default() });
+        let p = insert_text(&mut eq, &p, "\u{2061}a", TypeStyle { bold: Some(false), ..Default::default() });
+        build_up(&mut eq, &p, false).unwrap();
+        assert!(matches!(eq.as_slice(), [MNode::Func { .. }]), "{eq:#?}");
+        assert_eq!(sty_of(&eq, 'x'), Some(Some(MSty::Bold)), "x is bold and upright: {eq:#?}");
+        assert_eq!(sty_of(&eq, 'a'), Some(None), "a keeps the default slant: {eq:#?}");
+    }
+
+    #[test]
+    fn bold_off_keeps_an_italic_function_name_slanted() {
+        // An explicitly italic function name (`\mathit{\sin a}`) is slanted although a function
+        // name sets default-style letters upright; Bold on then off must keep it italic.
+        let mut eq = crate::math_linear::parse("sin a");
+        let Some(MNode::Func { name, .. }) = eq.first_mut() else { panic!("{eq:#?}") };
+        for n in name.iter_mut() {
+            if let MNode::Run(r) = n {
+                r.sty = Some(MSty::Italic);
+            }
+        }
+        set_bold_all(&mut eq, true);
+        set_bold_all(&mut eq, false);
+        let Some(MNode::Func { name, .. }) = eq.first() else { panic!("{eq:#?}") };
+        assert!(!name.is_empty());
+        for n in name {
+            if let MNode::Run(r) = n {
+                assert_eq!(r.sty, Some(MSty::Italic), "{} stays italic", r.text);
+            }
+        }
+    }
+
+    #[test]
+    fn build_up_keeps_bold_and_plain_operands_together() {
+        // #10462: `a`, then Bold, then `/b`: one fraction a/b, its denominator bold.
+        let mut eq: Arg = Vec::new();
+        let p = insert_text(&mut eq, &MathPos::default(), "a", TypeStyle::default());
+        let p = insert_text(&mut eq, &p, "/b", TypeStyle { bold: Some(true), ..Default::default() });
+        build_up(&mut eq, &p, false).unwrap();
+        assert!(matches!(eq.as_slice(), [MNode::Frac { .. }]), "{eq:#?}");
+        assert_eq!(bold_runs(&eq), vec![("a".to_string(), false), ("b".to_string(), true)]);
+        // A fraction with bold in it keeps it when typing after it builds up.
+        let p = insert_text(&mut eq, &MathPos::new(vec![], 1), "+c/d", TypeStyle::default());
+        build_up(&mut eq, &p, false).unwrap();
+        assert!(eq.iter().filter(|n| matches!(n, MNode::Frac { .. })).count() == 2, "{eq:#?}");
+        assert!(bold_runs(&eq).iter().any(|r| r == &("b".to_string(), true)), "{:?}", bold_runs(&eq));
+        assert!(bold_runs(&eq).iter().any(|r| r.0.contains('d') && !r.1));
+    }
+
+    #[test]
+    fn build_up_with_bold_reads_a_superscript_typed_before_its_subscript() {
+        // Bold `x`, then plain `^2_i `: the script is read base, subscript, superscript, but
+        // was typed x, 2, i; it still builds up, with only `x` bold.
+        let mut eq: Arg = Vec::new();
+        let p = insert_text(&mut eq, &MathPos::default(), "x", TypeStyle { bold: Some(true), ..Default::default() });
+        let p = insert_text(&mut eq, &p, "^2_i", TypeStyle { bold: Some(false), ..Default::default() });
+        build_up(&mut eq, &p, false).unwrap();
+        assert!(matches!(eq.as_slice(), [MNode::Script { kind: ScriptKind::SubSup, .. }]), "{eq:#?}");
+        let runs = bold_runs(&eq);
+        assert!(runs.contains(&("x".to_string(), true)), "{runs:?}");
+        assert!(runs.iter().filter(|r| r.1).count() == 1, "{runs:?}");
+    }
+
+    #[test]
+    fn typing_bold_follows_the_run_typing_joins() {
+        // #10462: before a bold run at the start, typing joins it.
+        let mut eq: Arg = Vec::new();
+        let p = insert_text(&mut eq, &MathPos::default(), "x", TypeStyle { bold: Some(true), ..Default::default() });
+        let home = MathPos::default();
+        assert!(typing_bold(&eq, &home, TypeStyle::default()));
+        let p2 = insert_text(&mut eq, &home, "y", TypeStyle::default());
+        assert!(bold_runs(&eq).iter().all(|r| r.1), "{:?}", bold_runs(&eq));
+        assert!(typing_bold(&eq, &p2, TypeStyle::default()) && typing_bold(&eq, &p, TypeStyle::default()));
+        assert!(!typing_bold(&eq, &home, TypeStyle { bold: Some(false), ..Default::default() }));
     }
 }
