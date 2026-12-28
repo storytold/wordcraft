@@ -330,6 +330,14 @@ such as `Letter`, `Legal`, `A4`) is Scale to paper size (#2108): every page is s
 paper and centred, and native jobs ask the spooler for that `media`; the document's page size is
 unchanged. `file.printPdf` takes it too; an unknown paper submits no job.
 
+`ui.printPage` accepts `customMarginsCm` for the print preview. For example,
+`{"customMarginsCm":{"top":2,"bottom":2,"left":1.75,"right":1.5}}` sets the four
+margins in centimetres for all sections. Set it to `null` to restore each section's
+own margins. The document and its undo history stay unchanged. Specify the same
+object on `ui.printSubmit`, `ui.print` or `file.printPdf` to paginate with those
+margins before selecting pages and scaling to paper. All four values must be
+nonnegative and leave room for text in every section, including the gutter.
+
 `engine.commands {"search":"print"}` lists the engine print commands and the app-owned
 `ui.printSettings`, `ui.printSubmit`, and legacy `ui.print` alias, with current enablement
 and their parameter documentation. Search is case-insensitive across IDs, labels, locations

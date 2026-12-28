@@ -76,6 +76,22 @@ impl SpoolBackend for Fake {
     }
 }
 
+/// A page made reachable by custom margins can be submitted to the native spooler.
+#[test]
+fn custom_print_margins_apply_before_native_page_selection() {
+    let fake = Fake::accepting();
+    let doc = wordcraft_doc::Document::from_text(&"line\n".repeat(120));
+    let mut app = app_with(Session::new(doc), &fake);
+    choose_queue(&mut app, json!({}));
+    let original = app.session.print_pdf(&json!({})).unwrap().1.chosen;
+    let mut job = json!({"pages": (original + 1).to_string()});
+    assert!(app.run("ui.printSubmit", job.clone()).is_err());
+    assert_eq!(fake.jobs(), 0);
+    job["customMarginsCm"] = json!({"top":8,"bottom":8,"left":1.75,"right":1.5});
+    app.run("ui.printSubmit", job).unwrap();
+    assert_eq!(fake.jobs(), 1);
+}
+
 /// An app whose spool is `fake`, with a blank document.
 fn app_over(fake: &Arc<Fake>) -> WordApp {
     app_with(Session::new(wordcraft_doc::Document::new()), fake)
