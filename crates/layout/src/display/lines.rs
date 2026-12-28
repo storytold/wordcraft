@@ -302,7 +302,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 link: rc.link.clone(),
                 ranges,
                 text_bg,
-                x_scale: rc.scale / 100.0,
+                x_scale: st.x_scale,
             });
         }
         // Decorations across the run (underline skips trailing spaces of the line). Right-to-left
@@ -711,7 +711,7 @@ fn draw_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             link: None,
             ranges: Vec::new(),
             text_bg: None,
-            x_scale: style.rc.scale / 100.0,
+            x_scale: style.x_scale,
         });
     }
 }

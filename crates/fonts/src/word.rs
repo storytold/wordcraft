@@ -88,6 +88,11 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
     const APTOS: &[&str] = &["Inter", "Carlito", "Helvetica Neue", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Source Sans 3"];
     const ARIAL: &[&str] = &["Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
     const ARIAL_UNICODE: &[&str] = &["Arial", "Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
+    // The substitutes nearest in width and look for Word's other usual fonts. Layout sets
+    // them to the missing font's room ([`crate::stand_in`]).
+    const VERDANA: &[&str] = &["DejaVu Sans", "Bitstream Vera Sans", "Noto Sans", "Inter", "Liberation Sans", "Arial", "Source Sans 3"];
+    const NARROW: &[&str] = &["Liberation Sans Narrow", "Liberation Sans", "Arimo", "Helvetica", "Source Sans 3"];
+    const GOTHIC: &[&str] = &["URW Gothic", "TeX Gyre Adventor", "Questrial", "Inter", "Liberation Sans", "Source Sans 3"];
     const TIMES: &[&str] = &["Liberation Serif", "Tinos", "Times", "Source Serif 4"];
     // Persian / Arabic document fonts. Naskh (book) faces such as B Nazanin, B Lotus, B Zar and
     // Traditional Arabic, then the sans faces (B Yekan, B Titr, IRANSans) people use for
@@ -176,6 +181,10 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
         "palatino linotype" | "book antiqua" | "palatino" => (PALATINO, true),
         "arial" | "helvetica" | "arial nova" => (ARIAL, true),
         "arial unicode ms" => (ARIAL_UNICODE, true),
+        "arial narrow" => (NARROW, true),
+        "verdana" => (VERDANA, true),
+        "tahoma" | "trebuchet ms" | "arial rounded mt bold" => (ARIAL, true),
+        "century gothic" => (GOTHIC, true),
         "times new roman" | "times" => (TIMES, true),
         "courier new" | "courier" | "consolas" | "lucida console" | "cascadia code" | "cascadia mono" => (MONO, true),
         "symbol" | "wingdings" | "wingdings 2" | "wingdings 3" | "segoe ui symbol" | "webdings" => (SYMBOL, true),

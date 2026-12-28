@@ -26677,3 +26677,34 @@ fn bare_code_wingdings_bullet_draws_its_square() {
     // own glyph at the private-use code, keeping Word's line height) or not.
     assert_eq!(label.text, "\u{25AA}");
 }
+
+/// Text in a usual font that isn't installed takes the line and the width it would, whatever
+/// face draws it.
+#[test]
+fn a_missing_usual_font_keeps_its_room() {
+    crate::test_fonts();
+    if wordcraft_fonts::FontDb::global().has_family("Verdana") {
+        eprintln!("skipped: Verdana is installed");
+        return;
+    }
+    let text = "the quick brown fox jumps over the lazy dog and rests";
+    let mut d = Document::from_text(text);
+    let mut line = |font: &str, scale: f32| {
+        let props = CharProps { font: Some(font.into()), size: Some(20.0), scale: Some(scale), ..Default::default() };
+        d.format_range(&Pos::body(0, 0), &Pos::body(0, text.len()), &|c| *c = props.clone()).unwrap();
+        let l = lay(&d);
+        let para = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.clone()) } else { None }).unwrap();
+        let style = para.styles.first().unwrap();
+        (style.ascent + style.descent, para.clusters.iter().map(|c| c.adv).sum::<f32>(), style.x_scale)
+    };
+    let (height, width, x_scale) = line("Verdana", 100.0);
+    assert!((height - 20.0 * 1.215).abs() < 0.01, "Verdana's line, not the substitute's: {height}");
+    // This sentence, with every letter once, in Verdana: about half an em a character.
+    let per_char = width / text.len() as f32 / 20.0;
+    assert!((0.48..0.58).contains(&per_char), "{per_char}");
+    // The run's own character scale still applies.
+    let (_, half, half_scale) = line("Verdana", 50.0);
+    assert!((half * 2.0 - width).abs() < 0.1 && (half_scale * 2.0 - x_scale).abs() < 1e-4);
+    // A font nobody measured keeps its substitute as it is.
+    assert_eq!(line("No Such Brand Font", 100.0).2, 1.0);
+}
