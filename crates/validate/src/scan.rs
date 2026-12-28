@@ -415,6 +415,18 @@ pub(crate) const REL_NATIVE_INK_EXEMPT: u8 = 1 << 3;
 /// during XML scanning. Only relationship IDs that downstream checks can actually query are
 /// retained, and `contentPart` references whose targets are already covered by an exemption are
 /// skipped at scan time without consuming local or pooled relationship-ID slots.
+/// Bitmask of fact-budget overflow causes recorded in [`PartScan::fact_cap_causes`], separating
+/// unconditional structural caps from role-gated story/part caps so admission pruning never
+/// depends on disputed last-wins or colliding roles.
+pub(crate) const FACT_CAP_UNCONDITIONAL: u8 = 1 << 0;
+pub(crate) const FACT_CAP_STORY: u8 = 1 << 1;
+pub(crate) const FACT_CAP_MAIN_OR_GLOSSARY: u8 = 1 << 2;
+pub(crate) const FACT_CAP_MAIN: u8 = 1 << 3;
+pub(crate) const FACT_CAP_COMMENTS: u8 = 1 << 4;
+pub(crate) const FACT_CAP_FOOTNOTES: u8 = 1 << 5;
+pub(crate) const FACT_CAP_ENDNOTES: u8 = 1 << 6;
+
+/// First-bound queryable relationship IDs mapped to their `REL_*` flags.
 #[derive(Default)]
 pub(crate) struct CustomXmlUsageScope {
     /// First-bound queryable relationship IDs mapped to their `REL_*` flags.
@@ -424,6 +436,14 @@ pub(crate) struct CustomXmlUsageScope {
     /// Whether this owner's `dataBinding` GUIDs are consumed (established story or incoming source
     /// of a unique zero-byte custom XML item).
     pub(crate) track_bindings: bool,
+    /// Whether this owner is an established story whose bindings are needed document-wide (not
+    /// only for local empty-store targets).
+    pub(crate) is_story_binding_source: bool,
+    /// For non-story sources targeting unique empty stores: per targeted empty item,
+    /// `(implicitly_excluded, first_bound_rel_ids)`. If every targeted item is already positively
+    /// excluded by this owner, its local-only bindings are unusable and can be dropped before
+    /// pooled admission.
+    pub(crate) local_empty_targets: Vec<(bool, Vec<RelId>)>,
     #[cfg(test)]
     accept_all_rel_ids: bool,
 }
@@ -494,14 +514,17 @@ pub(crate) struct CustomXmlUsage {
     pub(crate) uncertain_binding: bool,
     pub(crate) rel_ids_capped: bool,
     pub(crate) binding_ids_capped: bool,
+    #[cfg(test)]
+    pub(crate) rescan_passes: usize,
 }
 
 /// Per-scan tracker of candidate `customXml` relationship IDs covered by a `contentPart`
-/// exemption in the current XML part, dropped as soon as [`scan_part_with_usage`] finishes.
+/// exemption in the current XML part, consumed and dropped when `CustomXmlUsageBudget::admit`
+/// settles the part's relationship IDs.
 #[derive(Default)]
-struct ExemptTracker {
-    exempt_cp_ids: HashSet<RelId>,
-    removed_any: bool,
+pub(crate) struct ExemptTracker {
+    pub(crate) exempt_cp_ids: HashSet<RelId>,
+    pub(crate) removed_any: bool,
 }
 
 impl CustomXmlUsage {
@@ -748,6 +771,10 @@ impl CustomXmlUsage {
 
         self.rel_ids = HashSet::new();
         self.rel_ids_capped = false;
+        #[cfg(test)]
+        {
+            self.rescan_passes += 1;
+        }
         let mut buf = Vec::new();
         let mut reader = XmlReader::new(text);
         let mut events = 0usize;
@@ -793,7 +820,7 @@ impl CustomXmlUsage {
         }
     }
 
-    fn finalize_exempt_rel_ids(
+    pub(crate) fn finalize_exempt_rel_ids(
         &mut self,
         text: &str,
         syntax_complete: bool,
@@ -834,7 +861,7 @@ impl CustomXmlUsage {
             let uris: &[&str] = match id.ns {
                 Some(ns) if ns == NS_W.as_bytes() => &[NS_W],
                 Some(ns) if ns == NS_W15.as_bytes() => &[NS_W15, NS_W],
-                None => {
+                None if id.unknown.is_some() => {
                     self.uncertain_binding = true;
                     return;
                 }
@@ -930,6 +957,8 @@ pub(crate) struct PartScan {
     pub note_loss: u8,
     /// The generic fact budget dropped at least one fact in this part.
     pub fact_capped: bool,
+    /// Bitmask of [`FACT_CAP_*`] causes that triggered [`Self::fact_capped`].
+    pub(crate) fact_cap_causes: u8,
     /// The per-part reference budget dropped at least one `r:id`/`r:embed`/`r:link`.
     pub refs_capped: bool,
     /// Deferred `DML-COORDINATE` warning `(evidence, message)` pairs collected during this part
@@ -943,6 +972,8 @@ pub(crate) struct PartScan {
     /// Number of XML events reached through `CustomXmlUsage::observe` in this part, bounding any
     /// prefix recovery pass so it never scans past the original stop.
     pub(crate) observed_prefix_events: usize,
+    /// Scan-local covered `contentPart` exemption tracker consumed once by admission.
+    pub(crate) exempt_tracker: ExemptTracker,
     #[cfg(test)]
     pub events_spent: usize,
 }
@@ -1428,9 +1459,18 @@ struct State {
     fact_cap: usize,
     /// A fact budget was exhausted; no further facts are collected.
     fact_capped: bool,
+    /// Bitmask of [`FACT_CAP_*`] causes that set [`Self::fact_capped`].
+    fact_cap_causes: u8,
     /// The reference budget was exhausted; no further `r:id`/`r:embed`/`r:link` values are kept.
     refs_capped: bool,
     facts: StoryFacts,
+}
+
+impl State {
+    fn mark_fact_capped(&mut self, cause: u8) {
+        self.fact_capped = true;
+        self.fact_cap_causes |= cause;
+    }
 }
 
 /// Why a part could not be decoded to text.
@@ -1985,7 +2025,16 @@ fn eof_malformed_reason(unclosed: bool, root_count: usize) -> Option<String> {
 #[cfg(test)]
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     let scope = CustomXmlUsageScope::all();
-    scan_part_with_usage(part, text, role, &scope, acc)
+    let mut out = scan_part_with_usage(part, text, role, &scope, acc);
+    out.custom_xml_usage.finalize_exempt_rel_ids(
+        text,
+        out.syntax_complete,
+        out.observed_prefix_events,
+        acc.limits.facts,
+        &scope,
+        &out.exempt_tracker,
+    );
+    out
 }
 
 /// Scan one part with an explicit [`CustomXmlUsageScope`] restricting custom XML relationship and
@@ -2024,11 +2073,13 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
         note_capped: false,
         note_loss: 0,
         fact_capped: false,
+        fact_cap_causes: 0,
         refs_capped: false,
         dml_coordinate_warnings: Vec::new(),
         facts_complete: false,
         syntax_complete: false,
         observed_prefix_events: 0,
+        exempt_tracker: ExemptTracker::default(),
         #[cfg(test)]
         events_spent: 0,
     };
@@ -2314,7 +2365,7 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
     let scan_complete = xml_walk_complete && !state.fact_capped && !state.refs_capped && !skipped_content && !entity_refs.unchecked_replacement;
     out.facts_complete = scan_complete;
     out.syntax_complete = xml_walk_complete && !entity_refs.unchecked_replacement;
-    out.custom_xml_usage.finalize_exempt_rel_ids(text, out.syntax_complete, out.observed_prefix_events, acc.limits.facts, usage_scope, &exempt_cp);
+    out.exempt_tracker = exempt_cp;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {
@@ -2342,6 +2393,7 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
     out.note_capped = state.note_capped;
     out.content_part_unresolved = state.content_part_unresolved;
     out.fact_capped = state.fact_capped;
+    out.fact_cap_causes = state.fact_cap_causes;
     out.refs_capped = state.refs_capped;
     out.unknown_prefixes.sort_unstable();
     out.unknown_prefixes.dedup();
@@ -4223,13 +4275,13 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
         }
         let key = raw.clone();
         if state.para_ids.len() >= state.fact_cap && !state.para_ids.contains_key(&key) {
-            state.fact_capped = true;
+            state.mark_fact_capped(FACT_CAP_STORY);
         } else {
             let path: ParaPath = state.alt_stack.iter().map(|ctx| (ctx.seq, ctx.branch)).collect();
             let occ = state.para_ids.entry(key).or_default();
             occ.record(path);
             if occ.overflow {
-                state.fact_capped = true;
+                state.mark_fact_capped(FACT_CAP_STORY);
             }
         }
     }
@@ -4454,7 +4506,11 @@ fn record_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespa
     record_reference_ids(state, id, attrs, res, role, part);
     if id.wp() && id.local == "docPr" {
         let cap = state.fact_cap;
-        push_capped(&mut state.facts.docpr, cap, &mut state.fact_capped, attr_plain_legacy(attrs, b"id").map(DecimalId::parse), part);
+        let mut capped = false;
+        push_capped(&mut state.facts.docpr, cap, &mut capped, attr_plain_legacy(attrs, b"id").map(DecimalId::parse), part);
+        if capped {
+            state.mark_fact_capped(FACT_CAP_STORY);
+        }
     }
 }
 
@@ -4519,52 +4575,54 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
     let cap = state.fact_cap;
     match id.local.as_str() {
         "comment" if id.w() && role.is_comments() => {
-            push_capped(
-                &mut state.facts.comment_defs,
-                cap,
-                &mut state.fact_capped,
-                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
-                part,
-            );
+            let mut capped = false;
+            push_capped(&mut state.facts.comment_defs, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_COMMENTS);
+            }
         }
         "commentReference" if id.w() => {
-            push_capped(
-                &mut state.facts.comment_refs,
-                cap,
-                &mut state.fact_capped,
-                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
-                part,
-            );
+            let mut capped = false;
+            push_capped(&mut state.facts.comment_refs, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_STORY);
+            }
         }
         "commentRangeStart" if id.w() => {
             state.facts.comment_range_starts += 1;
             if range_scope(state, role) {
+                let mut capped = false;
                 collect_range_id(
                     &mut state.comment_range_start_ids,
                     state.fact_cap,
-                    &mut state.fact_capped,
+                    &mut capped,
                     attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
                 );
+                if capped {
+                    state.mark_fact_capped(FACT_CAP_MAIN_OR_GLOSSARY);
+                }
             }
         }
         "commentRangeEnd" if id.w() => {
             if range_scope(state, role) {
+                let mut capped = false;
                 collect_range_id(
                     &mut state.comment_range_end_ids,
                     state.fact_cap,
-                    &mut state.fact_capped,
+                    &mut capped,
                     attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
                 );
+                if capped {
+                    state.mark_fact_capped(FACT_CAP_MAIN_OR_GLOSSARY);
+                }
             }
         }
         "p" if id.w() && role.is_comments() => {
-            push_capped(
-                &mut state.facts.comment_para_ids,
-                cap,
-                &mut state.fact_capped,
-                attr_ns_legacy(attrs, res, NS_W14, b"paraId").map(HexId::parse),
-                part,
-            );
+            let mut capped = false;
+            push_capped(&mut state.facts.comment_para_ids, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W14, b"paraId").map(HexId::parse), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_COMMENTS);
+            }
         }
         _ => {}
     }
@@ -4584,40 +4642,32 @@ fn record_note_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Na
     let cap = state.fact_cap;
     match id.local.as_str() {
         "footnoteReference" if id.w() => {
-            push_capped(
-                &mut state.facts.footnote_refs,
-                cap,
-                &mut state.fact_capped,
-                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
-                part,
-            );
+            let mut capped = false;
+            push_capped(&mut state.facts.footnote_refs, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_STORY);
+            }
         }
         "endnoteReference" if id.w() => {
-            push_capped(
-                &mut state.facts.endnote_refs,
-                cap,
-                &mut state.fact_capped,
-                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
-                part,
-            );
+            let mut capped = false;
+            push_capped(&mut state.facts.endnote_refs, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_STORY);
+            }
         }
         "footnote" if id.w() && role.is_footnotes() => {
-            push_capped(
-                &mut state.facts.footnote_defs,
-                cap,
-                &mut state.fact_capped,
-                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
-                part,
-            );
+            let mut capped = false;
+            push_capped(&mut state.facts.footnote_defs, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_FOOTNOTES);
+            }
         }
         "endnote" if id.w() && role.is_endnotes() => {
-            push_capped(
-                &mut state.facts.endnote_defs,
-                cap,
-                &mut state.fact_capped,
-                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
-                part,
-            );
+            let mut capped = false;
+            push_capped(&mut state.facts.endnote_defs, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_ENDNOTES);
+            }
         }
         _ => {}
     }
@@ -4640,18 +4690,22 @@ fn record_bookmark_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res:
             // even when the paired-id set caps out.
             state.facts.bookmark_starts += 1;
             if state.bookmark_starts.len() >= state.fact_cap {
-                state.fact_capped = true;
+                state.mark_fact_capped(FACT_CAP_STORY);
                 return;
             }
             if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 state.bookmark_starts.insert(x.clone());
-                push_capped(&mut state.facts.bookmarks, state.fact_cap, &mut state.fact_capped, Some(x), part);
+                let mut capped = false;
+                push_capped(&mut state.facts.bookmarks, state.fact_cap, &mut capped, Some(x), part);
+                if capped {
+                    state.mark_fact_capped(FACT_CAP_STORY);
+                }
             }
         }
         "bookmarkEnd" if id.w() => {
             if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 if state.bookmark_ends.len() >= state.fact_cap {
-                    state.fact_capped = true;
+                    state.mark_fact_capped(FACT_CAP_STORY);
                 } else {
                     state.bookmark_ends.insert(x);
                 }
@@ -4675,13 +4729,11 @@ fn record_revision_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res:
     let is_revision =
         matches!(id.local.as_str(), "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange" | "sectPrChange" | "cellIns" | "cellDel");
     if id.w() && is_revision {
-        push_capped(
-            &mut state.facts.revisions,
-            state.fact_cap,
-            &mut state.fact_capped,
-            attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
-            part,
-        );
+        let mut capped = false;
+        push_capped(&mut state.facts.revisions, state.fact_cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+        if capped {
+            state.mark_fact_capped(FACT_CAP_STORY);
+        }
     }
 }
 
@@ -4699,16 +4751,32 @@ fn record_reference_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res
     let cap = state.fact_cap;
     match id.local.as_str() {
         "headerReference" if id.w() && role.is_main() => {
-            push_capped(&mut state.facts.header_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_R, b"id").map(RelId::from), part);
+            let mut capped = false;
+            push_capped(&mut state.facts.header_refs, cap, &mut capped, attr_ns_legacy(attrs, res, NS_R, b"id").map(RelId::from), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_MAIN);
+            }
         }
         "footerReference" if id.w() && role.is_main() => {
-            push_capped(&mut state.facts.footer_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_R, b"id").map(RelId::from), part);
+            let mut capped = false;
+            push_capped(&mut state.facts.footer_refs, cap, &mut capped, attr_ns_legacy(attrs, res, NS_R, b"id").map(RelId::from), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_MAIN);
+            }
         }
         "pStyle" | "rStyle" if id.w() => {
-            push_capped(&mut state.facts.style_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"val").map(StyleId::from), part);
+            let mut capped = false;
+            push_capped(&mut state.facts.style_refs, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"val").map(StyleId::from), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_STORY);
+            }
         }
         "numId" if id.w() => {
-            push_capped(&mut state.facts.num_ids, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"val").map(DecimalId::parse), part);
+            let mut capped = false;
+            push_capped(&mut state.facts.num_ids, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"val").map(DecimalId::parse), part);
+            if capped {
+                state.mark_fact_capped(FACT_CAP_STORY);
+            }
         }
         _ => {}
     }
@@ -4889,41 +4957,47 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
             state.facts.move_range_starts += 1;
             if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 if state.move_from_start.len() >= state.fact_cap || state.move_start_ids.len() >= state.fact_cap {
-                    state.fact_capped = true;
+                    state.mark_fact_capped(FACT_CAP_UNCONDITIONAL);
                 } else {
                     state.move_from_start.insert(x.clone());
                     state.move_start_ids.push(x);
                 }
             }
-            insert_name(&mut state.move_from_names, state.fact_cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"name"));
+            let mut capped = false;
+            insert_name(&mut state.move_from_names, state.fact_cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"name"));
+            if capped {
+                state.mark_fact_capped(FACT_CAP_UNCONDITIONAL);
+            }
         }
         "moveFromRangeEnd" => {
-            insert_name(
-                &mut state.move_from_end,
-                state.fact_cap,
-                &mut state.fact_capped,
-                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
-            );
+            let mut capped = false;
+            insert_name(&mut state.move_from_end, state.fact_cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse));
+            if capped {
+                state.mark_fact_capped(FACT_CAP_UNCONDITIONAL);
+            }
         }
         "moveToRangeStart" => {
             state.facts.move_range_starts += 1;
             if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 if state.move_to_start.len() >= state.fact_cap || state.move_start_ids.len() >= state.fact_cap {
-                    state.fact_capped = true;
+                    state.mark_fact_capped(FACT_CAP_UNCONDITIONAL);
                 } else {
                     state.move_to_start.insert(x.clone());
                     state.move_start_ids.push(x);
                 }
             }
-            insert_name(&mut state.move_to_names, state.fact_cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"name"));
+            let mut capped = false;
+            insert_name(&mut state.move_to_names, state.fact_cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"name"));
+            if capped {
+                state.mark_fact_capped(FACT_CAP_UNCONDITIONAL);
+            }
         }
         "moveToRangeEnd" => {
-            insert_name(
-                &mut state.move_to_end,
-                state.fact_cap,
-                &mut state.fact_capped,
-                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
-            );
+            let mut capped = false;
+            insert_name(&mut state.move_to_end, state.fact_cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse));
+            if capped {
+                state.mark_fact_capped(FACT_CAP_UNCONDITIONAL);
+            }
         }
         "ins" | "del" | "moveFrom" | "moveTo" => {
             if !empty {
