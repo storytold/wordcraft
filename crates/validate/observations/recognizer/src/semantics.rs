@@ -112,6 +112,15 @@ struct Origin {
 fn resolution_type(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "Resolution")
 }
+fn bool_return(output: &ReturnType, names: &Names, self_type: &str) -> bool {
+    let ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    let resolved = names.resolve(&tokens(ty).replace("Self", self_type));
+    let resolved = resolved.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    let head = resolved.split('<').next().unwrap_or_default();
+    head.rsplit("::").next().unwrap_or_default().trim() == "bool"
+}
 fn absence_return(output: &ReturnType, names: &Names, self_type: &str) -> bool {
     let ReturnType::Type(_, ty) = output else {
         return false;
@@ -131,6 +140,7 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
         calls: vec![],
         file: file.into(),
         returns_absence: absence_return(&sig.output, names, self_type),
+        returns_bool: bool_return(&sig.output, names, self_type),
         function: ident(&sig.ident),
         self_type: self_type.into(),
         negative: false,
@@ -214,6 +224,91 @@ fn is_literal_false(expr: &Expr) -> bool {
         _ => false,
     }
 }
+fn is_literal_true(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(ExprLit { lit: Lit::Bool(b), .. }) => b.value,
+        Expr::Block(b) if b.block.stmts.len() == 1 => match &b.block.stmts[0] {
+            Stmt::Expr(e, None) => is_literal_true(e),
+            _ => false,
+        },
+        Expr::Paren(p) => is_literal_true(&p.expr),
+        Expr::Group(g) => is_literal_true(&g.expr),
+        _ => false,
+    }
+}
+fn is_return_literal_false(expr: &Expr) -> bool {
+    match expr {
+        Expr::Return(r) => r.expr.as_deref().is_some_and(is_literal_false),
+        Expr::Block(b) if b.block.stmts.len() == 1 => match &b.block.stmts[0] {
+            Stmt::Expr(e, _) => is_return_literal_false(e),
+            _ => false,
+        },
+        Expr::Paren(p) => is_return_literal_false(&p.expr),
+        Expr::Group(g) => is_return_literal_false(&g.expr),
+        _ => false,
+    }
+}
+fn is_false_returning_closure(expr: &Expr) -> bool {
+    match expr {
+        Expr::Closure(c) => is_literal_false(&c.body),
+        Expr::Paren(p) => is_false_returning_closure(&p.expr),
+        Expr::Group(g) => is_false_returning_closure(&g.expr),
+        _ => false,
+    }
+}
+struct NonTrueReturnOrAssign {
+    found_return: bool,
+    found_non_true_assign: bool,
+    assigned_true: Vec<String>,
+}
+impl<'ast> Visit<'ast> for NonTrueReturnOrAssign {
+    fn visit_expr_closure(&mut self, _: &'ast ExprClosure) {}
+    fn visit_item_fn(&mut self, _: &'ast ItemFn) {}
+    fn visit_expr_return(&mut self, r: &'ast ExprReturn) {
+        if !r.expr.as_deref().is_some_and(is_literal_true) {
+            self.found_return = true;
+        }
+        visit::visit_expr_return(self, r);
+    }
+    fn visit_expr_assign(&mut self, a: &'ast ExprAssign) {
+        if is_literal_true(&a.right) {
+            if let Expr::Path(p) = a.left.as_ref() {
+                self.assigned_true.push(tokens(p));
+            }
+        } else {
+            self.found_non_true_assign = true;
+        }
+        visit::visit_expr_assign(self, a);
+    }
+    fn visit_expr_binary(&mut self, b: &'ast ExprBinary) {
+        if matches!(
+            b.op,
+            BinOp::AddAssign(_)
+                | BinOp::SubAssign(_)
+                | BinOp::MulAssign(_)
+                | BinOp::DivAssign(_)
+                | BinOp::RemAssign(_)
+                | BinOp::BitXorAssign(_)
+                | BinOp::BitAndAssign(_)
+                | BinOp::BitOrAssign(_)
+                | BinOp::ShlAssign(_)
+                | BinOp::ShrAssign(_)
+        ) {
+            self.found_non_true_assign = true;
+        }
+        visit::visit_expr_binary(self, b);
+    }
+}
+fn scan_branch_effects_block(block: &Block) -> NonTrueReturnOrAssign {
+    let mut finder = NonTrueReturnOrAssign { found_return: false, found_non_true_assign: false, assigned_true: vec![] };
+    finder.visit_block(block);
+    finder
+}
+fn has_non_true_return_in_expr(expr: &Expr) -> bool {
+    let mut finder = NonTrueReturnOrAssign { found_return: false, found_non_true_assign: false, assigned_true: vec![] };
+    finder.visit_expr(expr);
+    finder.found_return
+}
 fn is_some_pattern(pat: &Pat, names: &Names) -> bool {
     match pat {
         Pat::TupleStruct(p) => last(&names.resolve(&tokens(&p.path))) == "Some",
@@ -255,6 +350,7 @@ struct Flow {
     file: String,
     function: String,
     returns_absence: bool,
+    returns_bool: bool,
     self_type: String,
     negative: bool,
     accessors: Vec<String>,
@@ -292,6 +388,7 @@ impl Flow {
             Expr::Binary(b) if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) => {
                 self.merge_origins([self.cond_membership_origin(&b.left), self.cond_membership_origin(&b.right)])
             }
+            Expr::Unary(u) if matches!(u.op, UnOp::Not(_)) => self.cond_membership_origin(&u.expr),
             Expr::Paren(p) => self.cond_membership_origin(&p.expr),
             Expr::Group(g) => self.cond_membership_origin(&g.expr),
             other => membership_origin(self.origin(other)),
@@ -379,11 +476,30 @@ impl Flow {
                         if let Expr::Path(p) = c.func.as_ref() {
                             let path = self.path(p);
                             let name = last(&path);
-                            if matches!(name, "contains" | "contains_key" | "get" | "any") {
+                            if matches!(
+                                name,
+                                "contains"
+                                    | "contains_key"
+                                    | "get"
+                                    | "get_key_value"
+                                    | "get_mut"
+                                    | "take"
+                                    | "find"
+                                    | "rfind"
+                                    | "find_map"
+                                    | "position"
+                                    | "rposition"
+                                    | "any"
+                                    | "all"
+                            ) {
                                 value.membership |= value.prefix || value.raw;
                             }
-                            if matches!(name, "contains" | "contains_key" | "any") {
+                            if matches!(name, "contains" | "contains_key" | "any" | "all") {
                                 value.bool_membership |= value.prefix || value.raw;
+                            }
+                            if matches!(name, "is_none" | "is_none_or" | "is_some" | "is_some_and" | "is_err" | "is_err_and" | "is_ok" | "is_ok_and")
+                            {
+                                value.bool_membership |= value.membership;
                             }
                             if matches!(name, "contains" | "contains_key")
                                 && let Some(recv_arg) = c.args.first()
@@ -407,7 +523,7 @@ impl Flow {
             ]),
             Expr::Match(m) => self.merge_origins(
                 std::iter::once(membership_origin(self.origin(&m.expr)))
-                    .chain(m.arms.iter().filter_map(|a| a.guard.as_ref().map(|(_, g)| membership_origin(self.origin(g)))))
+                    .chain(m.arms.iter().filter_map(|a| a.guard.as_ref().map(|(_, g)| self.cond_membership_origin(g))))
                     .chain(m.arms.iter().map(|a| self.origin(&a.body))),
             ),
             Expr::Binary(b) if matches!(b.op, BinOp::Eq(_) | BinOp::Ne(_) | BinOp::And(_) | BinOp::Or(_)) => {
@@ -420,7 +536,7 @@ impl Flow {
                 .map(|parsed| {
                     self.merge_origins([
                         membership_origin(self.origin(&parsed.expr)),
-                        parsed.guard.as_ref().map(|g| membership_origin(self.origin(g))).unwrap_or_default(),
+                        parsed.guard.as_ref().map(|g| self.cond_membership_origin(g)).unwrap_or_default(),
                     ])
                 })
                 .unwrap_or_default(),
@@ -440,10 +556,13 @@ impl Flow {
                         raw_contains_recv: origin.raw.then(|| receiver_name(&m.receiver)),
                         ..origin
                     },
-                    "any" | "all" | "is_none" | "is_none_or" | "is_some" | "is_some_and" => {
-                        Origin { membership: origin.prefix || origin.raw, bool_membership: origin.prefix || origin.raw, ..origin }
+                    "any" | "all" => Origin { membership: origin.prefix || origin.raw, bool_membership: origin.prefix || origin.raw, ..origin },
+                    "is_none" | "is_none_or" | "is_some" | "is_some_and" | "is_err" | "is_err_and" | "is_ok" | "is_ok_and" => {
+                        Origin { membership: origin.membership, bool_membership: origin.membership, ..origin }
                     }
-                    "get" | "find" => Origin { membership: origin.prefix || origin.raw, bool_membership: false, ..origin },
+                    "get" | "get_key_value" | "get_mut" | "take" | "find" | "rfind" | "find_map" | "position" | "rposition" => {
+                        Origin { membership: origin.prefix || origin.raw, bool_membership: false, ..origin }
+                    }
                     _ => origin,
                 }
             }
@@ -541,6 +660,13 @@ impl Flow {
                     }
                     self.negative_expr(&m.expr, self.negative || negative);
                     if let Some(g) = m.guard {
+                        let go = self.cond_membership_origin(&g);
+                        if self.returns_absence && self.negative && go.raw && go.membership {
+                            self.issue("raw absence through guarded matches! requires completeness-carrying evidence");
+                        }
+                        if self.returns_absence {
+                            self.check_if_let_raw_absence(&g, None);
+                        }
                         self.visit_expr(&g);
                     }
                 }
@@ -612,8 +738,19 @@ impl<'ast> Visit<'ast> for Flow {
             }
             self.bind(&local.pat, self.origin(&init.expr));
             if let Some((_, diverge)) = &init.diverge {
-                if self.origin(&init.expr).outcome {
+                let init_origin = self.origin(&init.expr);
+                if init_origin.outcome {
                     self.pattern(&local.pat, false, true);
+                }
+                if init_origin.prefix && init_origin.membership {
+                    self.issue("negative retained-prefix membership through let-else requires CompleteSet");
+                }
+                if self.returns_absence
+                    && init_origin.raw
+                    && init_origin.membership
+                    && (!is_some_pattern(&local.pat, &self.names) || !is_return_literal_false(diverge))
+                {
+                    self.issue("raw absence through let-else requires CompleteSet");
                 }
                 self.visit_expr(diverge);
             }
@@ -698,14 +835,38 @@ impl<'ast> Visit<'ast> for Flow {
                 self.visit_expr(&c.func);
                 self.callable_context -= 1;
                 if let Expr::Path(p) = c.func.as_ref()
-                    && matches!(last(&self.path(p)), "contains" | "contains_key")
                     && let Some(recv_arg) = c.args.first()
                 {
+                    let path = self.path(p);
+                    let name = last(&path);
                     let origin = self.origin(recv_arg);
-                    if origin.prefix || origin.raw {
+                    if origin.prefix
+                        && ((self.negative && matches!(name, "contains" | "contains_key" | "any" | "is_some" | "is_some_and"))
+                            || matches!(name, "is_none" | "is_none_or"))
+                    {
+                        self.issue("negative retained-prefix membership requires CompleteSet, regardless of contract or local binding");
+                    }
+                    if matches!(name, "contains" | "contains_key") && (origin.prefix || origin.raw) {
                         let recv = receiver_name(recv_arg);
                         let positive_allowed = !self.negative;
                         self.membership_calls.push((recv, positive_allowed));
+                    }
+                    let raw_option_fallback_absence = origin.membership
+                        && ((matches!(name, "map_or" | "unwrap_or") && c.args.iter().nth(1).is_some_and(|a| !is_literal_false(a)))
+                            || (matches!(name, "map_or_else" | "unwrap_or_else")
+                                && c.args.iter().nth(1).is_some_and(|a| !is_false_returning_closure(a))));
+                    if self.returns_absence
+                        && origin.raw
+                        && ((self.negative
+                            && matches!(name, "any" | "contains" | "contains_key" | "is_some" | "is_some_and" | "is_ok" | "is_ok_and"))
+                            || matches!(name, "is_none" | "all")
+                            || (matches!(name, "is_none_or" | "is_err" | "is_err_and") && origin.membership)
+                            || raw_option_fallback_absence)
+                        && !(self.file == "package.rs" && self.function == "canonical")
+                    {
+                        self.issue(
+                            "raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness",
+                        );
                     }
                 }
                 for arg in &c.args {
@@ -742,11 +903,17 @@ impl<'ast> Visit<'ast> for Flow {
                 if origin.outcome {
                     self.issue("unsupported package Resolution operation; match One/Absent/Unknown/Ambiguous explicitly");
                 }
+                let raw_option_fallback_absence = origin.membership
+                    && ((matches!(method.as_str(), "map_or" | "unwrap_or") && m.args.first().is_some_and(|a| !is_literal_false(a)))
+                        || (matches!(method.as_str(), "map_or_else" | "unwrap_or_else")
+                            && m.args.first().is_some_and(|a| !is_false_returning_closure(a))));
                 if self.returns_absence
                     && origin.raw
-                    && ((self.negative && matches!(method.as_str(), "any" | "contains" | "contains_key" | "is_some" | "is_some_and"))
+                    && ((self.negative
+                        && matches!(method.as_str(), "any" | "contains" | "contains_key" | "is_some" | "is_some_and" | "is_ok" | "is_ok_and"))
                         || matches!(method.as_str(), "is_none" | "all")
-                        || (method == "is_none_or" && origin.membership))
+                        || (matches!(method.as_str(), "is_none_or" | "is_err" | "is_err_and") && origin.membership)
+                        || raw_option_fallback_absence)
                     && !(self.file == "package.rs" && self.function == "canonical")
                     && !(self.file == "lib.rs"
                         && self.function == "note_sources_complete"
@@ -790,16 +957,23 @@ impl<'ast> Visit<'ast> for Flow {
                         && !(self.file == "lib.rs"
                             && self.function == "check_commentex"
                             && tokens(&m.expr) == "roles . get (& e . name . to_ascii_lowercase ())")
-                        && m.arms.iter().any(|a| !is_some_pattern(&a.pat, &self.names) && !is_literal_false(&a.body))
+                        && (m.arms.iter().any(|a| !is_some_pattern(&a.pat, &self.names) && !is_literal_false(&a.body))
+                            || (self.returns_bool && m.arms.iter().any(|a| has_non_true_return_in_expr(&a.body))))
                     {
                         self.issue("absence match on raw collection lookup requires CompleteSet");
                     }
+                    for arm in &m.arms {
+                        if let Some((_, g)) = &arm.guard {
+                            self.check_if_let_raw_absence(g, None);
+                        }
+                    }
                     if m.arms.iter().any(|a| {
                         a.guard.as_ref().is_some_and(|(_, g)| {
-                            let go = self.origin(g);
+                            let go = self.cond_membership_origin(g);
                             go.raw && go.membership
                         })
-                    }) && m.arms.iter().any(|a| a.guard.is_none() && !is_literal_false(&a.body))
+                    }) && (m.arms.iter().any(|a| a.guard.is_none() && !is_literal_false(&a.body))
+                        || (self.returns_bool && m.arms.iter().any(|a| has_non_true_return_in_expr(&a.body))))
                     {
                         self.issue("guarded membership match on raw collection requires CompleteSet");
                     }
@@ -808,19 +982,42 @@ impl<'ast> Visit<'ast> for Flow {
             }
             Expr::If(i) => {
                 let cond = self.origin(&i.cond);
+                let cond_mem = self.cond_membership_origin(&i.cond);
                 if i.else_branch.is_some() && cond.prefix && cond.membership {
                     self.issue("unmodeled retained-membership if/else polarity requires CompleteSet");
                 }
                 if self.returns_absence && i.else_branch.is_some() && cond.raw && cond.membership {
                     self.issue("unmodeled raw-membership if/else polarity requires CompleteSet");
                 }
+                let mut taint_after_visit: Vec<String> = vec![];
                 if self.returns_absence {
                     self.check_if_let_raw_absence(&i.cond, i.else_branch.as_ref().map(|(_, e)| e.as_ref()));
+                    if self.returns_bool
+                        && cond_mem.raw
+                        && cond_mem.membership
+                        && !(self.file == "package.rs" && matches!(self.function.as_str(), "could_be" | "established"))
+                    {
+                        let effects = scan_branch_effects_block(&i.then_branch);
+                        if effects.found_return {
+                            self.issue("raw absence through early return requires CompleteSet");
+                        }
+                        if effects.found_non_true_assign {
+                            self.issue("raw absence through conditional assignment requires CompleteSet");
+                        }
+                        taint_after_visit = effects.assigned_true;
+                    }
                 }
                 if i.else_branch.is_some() && self.conditional_outcome(&i.cond) {
                     self.issue("absence polarity: package lookup if-let/matches else collapse is unsupported; use explicit Resolution arms");
                 }
                 visit::visit_expr(self, expr);
+                for name in taint_after_visit {
+                    if let Some(existing) = self.bindings.get_mut(&name) {
+                        existing.raw |= cond_mem.raw;
+                        existing.membership |= cond_mem.membership;
+                        existing.bool_membership |= cond_mem.bool_membership;
+                    }
+                }
             }
             Expr::Let(l) => {
                 if self.origin(&l.expr).outcome {
@@ -863,11 +1060,17 @@ impl<'ast> Visit<'ast> for Flow {
             }
             Expr::Closure(cl) => {
                 let old_returns_absence = self.returns_absence;
+                let old_returns_bool = self.returns_bool;
                 let closure_absence = match &cl.output {
                     ReturnType::Type(_, _) => absence_return(&cl.output, &self.names, &self.self_type),
                     ReturnType::Default => true,
                 };
+                let closure_bool = match &cl.output {
+                    ReturnType::Type(_, _) => bool_return(&cl.output, &self.names, &self.self_type),
+                    ReturnType::Default => true,
+                };
                 self.returns_absence = old_returns_absence || closure_absence;
+                self.returns_bool = old_returns_bool || closure_bool;
                 self.scopes.push(HashMap::new());
                 for input in &cl.inputs {
                     let origin = match input {
@@ -892,6 +1095,7 @@ impl<'ast> Visit<'ast> for Flow {
                     }
                 }
                 self.returns_absence = old_returns_absence;
+                self.returns_bool = old_returns_bool;
             }
             Expr::Macro(m) => self.visit_macro_tokens(&m.mac),
             Expr::Assign(a) => {
@@ -901,7 +1105,15 @@ impl<'ast> Visit<'ast> for Flow {
                         self.issue("reassignment of tracked observation/callable provenance is unsupported");
                     }
                     let next = self.origin(&a.right);
-                    self.bindings.insert(tokens(p), Origin { raw: old.raw || next.raw, ..next });
+                    self.bindings.insert(
+                        tokens(p),
+                        Origin {
+                            raw: old.raw || next.raw,
+                            membership: old.membership || next.membership,
+                            bool_membership: old.bool_membership || next.bool_membership,
+                            ..next
+                        },
+                    );
                 }
                 visit::visit_expr(self, expr);
             }
@@ -1057,6 +1269,42 @@ mod tests {
                 "inverted if let Some(_) = get() in closure",
                 "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| if let Some(_) = reached.get(x) { false } else { true }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
+            (
+                "match pattern guard if let Some(_) = get() then !found in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let found = match x { y if let Some(_) = reached.get(y) => true, _ => false }; !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "early return false in if let Some(_) = get() in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { if let Some(_) = reached.get(x) { return false; } true }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "let Some(_) = get() else return true in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let Some(_) = reached.get(x) else { return true }; false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "associated Option::is_none(&get()) in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| Option::is_none(&reached.get(x)); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "iter().position().is_none_or() in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.iter().position(|r| r == x).is_none_or(|_| false); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "get().map_or(true, |_| false) in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.get(x).map_or(true, |_| false); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "get().ok_or(()).is_err() in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.get(x).ok_or(()).is_err(); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "conditional assign absent = false in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut absent = true; if let Some(_) = reached.get(x) { absent = false; } absent }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "conditional assign found = true then !found in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut found = false; if let Some(_) = reached.get(x) { found = true; } !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
         ] {
             let (_, issues) = analyze_lib(code);
             assert!(
@@ -1074,6 +1322,22 @@ mod tests {
             (
                 "positive if let Some(_) = get() else false",
                 "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| if let Some(_) = reached.get(x) { true } else { false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "positive early return true in if let Some(_) = get()",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { if let Some(_) = reached.get(x) { return true; } false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "positive let Some(_) = get() else return false",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let Some(_) = reached.get(x) else { return false }; true }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "positive Option::is_some(&get())",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| Option::is_some(&reached.get(x)); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "positive match pattern guard if let Some(_) = get() => true",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| match x { y if let Some(_) = reached.get(y) => true, _ => false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
         ] {
             let (_, issues) = analyze_lib(code);

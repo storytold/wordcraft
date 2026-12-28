@@ -690,6 +690,26 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         'lib.rs',
         lambda s: s + '\nfn closure_if_let_get_absence_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure if let get absence test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| if let Some(_) = reached.get(x) { false } else { true }; (usize::from(reached.contains(a)), f(b)) }\n',
     )
+    mutations['match pattern guard if let negated membership in closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn match_pattern_guard_if_let_absence_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "match pattern guard if let absence test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let found = match x { y if let Some(_) = reached.get(y) => true, _ => false }; !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw get early return false if let inside closure of tuple function'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_if_let_early_return_absence_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure if let early return absence test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { if let Some(_) = reached.get(x) { return false; } true }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw get let else return true inside closure of tuple function'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_let_else_absence_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure let else absence test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let Some(_) = reached.get(x) else { return true }; false }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['associated Option is_none on raw get inside closure of tuple function'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_option_is_none_call_absence_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure Option::is_none absence test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| Option::is_none(&reached.get(x)); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter position is_none_or inside closure of tuple function'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_iter_position_is_none_or_absence_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure iter position is_none_or absence test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.iter().position(|r| r == x).is_none_or(|_| false); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
     return mutations
 
 
@@ -821,6 +841,7 @@ MUTATION_INVENTORY = (
     'accessor bypass',
     'adjacent inner destructured closure',
     'array-element destructured closure',
+    'associated Option is_none on raw get inside closure of tuple function',
     'async destructured closure',
     'attribute macro on definition',
     'attribute macro on item invocation',
@@ -859,6 +880,7 @@ MUTATION_INVENTORY = (
     'local boolean alias negated membership alongside positive use',
     'macro-captured collection field',
     'macro-generated consumer',
+    'match pattern guard if let negated membership in closure',
     'matches guard wrapper negated membership in closure',
     'matches true wrapper negated membership in closure',
     'missing fallback',
@@ -873,12 +895,15 @@ MUTATION_INVENTORY = (
     'raw absence difference',
     'raw accessor',
     'raw get None true match inside closure of tuple function',
+    'raw get early return false if let inside closure of tuple function',
     'raw get inverted if let inside closure of tuple function',
     'raw get is_none inside closure of tuple function',
     'raw get is_some_and negated inside closure of tuple function',
+    'raw get let else return true inside closure of tuple function',
     'raw iter all inside closure of tuple function',
     'raw iter any inverted match inside closure of tuple function',
     'raw iter any negated inside closure of tuple function',
+    'raw iter position is_none_or inside closure of tuple function',
     'raw membership bypass',
     'raw private representation',
     'raw registry function name',
@@ -1106,6 +1131,11 @@ EXPECTED_REJECTIONS = {
     'raw iter any inverted match inside closure of tuple function': 'lib.rs::closure_match_iter_any_absence_probe: boolean membership match on raw collection requires CompleteSet',
     'raw get None true match inside closure of tuple function': 'lib.rs::closure_match_get_none_absence_probe: absence match on raw collection lookup requires CompleteSet',
     'raw get inverted if let inside closure of tuple function': 'lib.rs::closure_if_let_get_absence_probe: raw absence through if-let else requires CompleteSet',
+    'match pattern guard if let negated membership in closure': 'lib.rs::match_pattern_guard_if_let_absence_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'raw get early return false if let inside closure of tuple function': 'lib.rs::closure_if_let_early_return_absence_probe: raw absence through early return requires CompleteSet',
+    'raw get let else return true inside closure of tuple function': 'lib.rs::closure_let_else_absence_probe: raw absence through let-else requires CompleteSet',
+    'associated Option is_none on raw get inside closure of tuple function': 'lib.rs::closure_option_is_none_call_absence_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'raw iter position is_none_or inside closure of tuple function': 'lib.rs::closure_iter_position_is_none_or_absence_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
 }
 
 def inventory_check(actual, expected, kind):
@@ -1125,7 +1155,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 158 or inventory_digest() != 'b71347c5fa2aba2e1cf7851a021a82d7a91ac50bed8617a427e2d56323eb1a04':
+    if len(MUTATION_INVENTORY) != 163 or inventory_digest() != '4cab5599582dd731be17ff3c6836e6de238db15249cceff2e4a7e60f78dcaf60':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 
