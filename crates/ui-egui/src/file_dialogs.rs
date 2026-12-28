@@ -130,7 +130,7 @@ pub(crate) enum AfterPick {
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
     Export { ext: String },
     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
-    PrintPdf { settings: Value },
+    PrintPdf { settings: Value, document: u64 },
     /// Save this embedded object's file there (#8823), if the window still shows `document`. The
     /// bytes are taken when the dialog opens, so a selection change meanwhile can't swap the file.
     Embedded { document: u64, bytes: std::sync::Arc<Vec<u8>> },
@@ -618,12 +618,7 @@ impl WordApp {
                     self.run("file.saveAs", json!({"path": path, "copy": true}))
                 };
                 match &r {
-                    Ok(result) if result.get("pendingSave").is_some() => {
-                        self.clear_export_error();
-                        if let Some(warning) = result.get("warning").and_then(Value::as_str) {
-                            self.export_error = tl!(warning).to_string();
-                        }
-                    }
+                    Ok(result) if result.get("pendingSave").is_some() => self.clear_export_error(),
                     Ok(result) => self.export_finished(&path, result.get("warning").and_then(Value::as_str)),
                     Err(e) => {
                         self.fail_export(e.clone());
@@ -631,8 +626,11 @@ impl WordApp {
                 }
                 r
             }
-            AfterPick::PrintPdf { settings } => {
+            AfterPick::PrintPdf { settings, document } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if document != self.session.document_id() {
+                    return Err(self.fail_export(tl!("The document changed. Choose Print again to write the current document.").to_string()));
+                }
                 let mut params = settings;
                 params["path"] = json!(path);
                 let r = self.run("file.printPdf", params);
@@ -719,10 +717,17 @@ impl WordApp {
             return;
         }
         match self.run("file.saveAs", json!({"path": path, "copy": true, "flattenRadioControls": true})) {
+            // The browser writes it later: its ticket owns the warning and reports it on delivery
+            // (`settle_browser_export`), not this busy request.
+            Ok(result) if result.get("pendingSave").is_some() => self.clear_export_error(),
             Ok(result) => {
-                self.clear_export_error();
                 if let Some(warning) = result.get("warning").and_then(Value::as_str) {
-                    self.status_long(tl!(warning));
+                    let warning = tl!(warning).to_string();
+                    self.export_error = warning.clone();
+                    self.status_long(warning);
+                    crate::announce::say(self, self.export_error.clone());
+                } else {
+                    self.clear_export_error();
                 }
             }
             Err(error) => {
@@ -746,8 +751,8 @@ impl WordApp {
     }
 
     fn export_finished(&mut self, path: &str, warning: Option<&str>) {
-        let warning = warning.map(|w| tl!(w).to_string()).or_else(|| (!self.export_error.is_empty()).then(|| self.export_error.clone()));
         if let Some(warning) = warning {
+            let warning = tl!(warning).to_string();
             self.export_error = warning.clone();
             self.status_long(warning);
             crate::announce::say(self, self.export_error.clone());
@@ -757,9 +762,9 @@ impl WordApp {
         }
     }
 
-    pub(crate) fn settle_browser_export(&mut self, name: &str, picked: Picked) {
+    pub(crate) fn settle_browser_export(&mut self, name: &str, warning: Option<&str>, picked: Picked) {
         match picked {
-            Picked::Saved { .. } | Picked::Downloaded(_) => self.export_finished(name, None),
+            Picked::Saved { .. } | Picked::Downloaded(_) => self.export_finished(name, warning),
             Picked::Failed(error) | Picked::Unavailable(error) => {
                 self.fail_export(crate::i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", name), ("error", &error)]));
             }
@@ -836,12 +841,23 @@ impl WordApp {
     /// File › Export: save a copy in this format through the host's file service.
     pub(crate) fn export_dialog(&mut self, ext: &str) {
         self.clear_export_error();
+        if self.browser_saves() && self.saves_in_flight.iter().any(|save| save.export_copy) {
+            self.fail_export(tl!("An export is still in progress. Try again when it finishes.").to_owned());
+            return;
+        }
+        // The editable JSON copy drops the document's password: make that explicit before the
+        // copy is handed to the destination.
+        if ext == "json" && self.session.password.is_some() {
+            crate::dialogs::prompts::open_unprotected_json_export(self, ext.to_owned());
+            return;
+        }
+        self.export_now(ext);
+    }
+
+    /// Carry out an export the user chose (and, for a protected document's JSON copy, confirmed).
+    pub(crate) fn export_now(&mut self, ext: &str) {
         let after = AfterPick::Export { ext: ext.to_string() };
         if self.browser_saves() {
-            if self.saves_in_flight.iter().any(|save| save.export_copy) {
-                self.fail_export(tl!("An export is still in progress. Try again when it finishes.").to_owned());
-                return;
-            }
             let file_ext = crate::print_page::export_file_ext(ext);
             let stem = self.title_stem();
             let mut name = format!("{stem}.{file_ext}");
@@ -855,6 +871,15 @@ impl WordApp {
         } else {
             let _ = self.ask_file(self.export_request(ext), after);
         }
+    }
+
+    /// Finish an explicit JSON export once the unprotected-copy confirmation was accepted.
+    pub(crate) fn finish_unprotected_export(&mut self, document: u64, ext: &str) {
+        if document != self.session.document_id() {
+            self.fail_export(tl!("The document changed. Choose Export again to export the current document.").to_string());
+            return;
+        }
+        self.export_now(ext);
     }
 
     /// The request that asks where to save a copy in export format `ext`: the format's name and type,
@@ -908,6 +933,7 @@ impl WordApp {
                 written_rev: None,
                 undo_stamp: None,
                 embedded_file: true,
+                warning: None,
             });
             self.status(crate::i18n::fmt(tl!("Downloading {name}"), &[("name", &name)]));
             return;
@@ -932,7 +958,7 @@ impl WordApp {
             }
         };
         let req = PickRequest::save("export").file_name(name).suggested_extension("pdf").filter(tl!("PDF"), &["pdf"]);
-        let _ = self.ask_file(req, AfterPick::PrintPdf { settings });
+        let _ = self.ask_file(req, AfterPick::PrintPdf { settings, document: self.session.document_id() });
     }
 
     pub(crate) fn open_dialog(&mut self) {

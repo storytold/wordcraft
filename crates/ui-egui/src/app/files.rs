@@ -436,7 +436,7 @@ impl WordApp {
             let Some(i) = self.saves_in_flight.iter().position(|s| s.ticket == ticket) else { continue };
             let mut save = self.saves_in_flight.swap_remove(i);
             if save.export_copy {
-                self.settle_browser_export(&save.name, picked);
+                self.settle_browser_export(&save.name, save.warning.as_deref(), picked);
                 continue;
             }
             let current = self.session.document_id();

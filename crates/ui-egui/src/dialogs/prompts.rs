@@ -167,13 +167,42 @@ pub(crate) fn open_discard_recovery(app: &mut WordApp, id: &str, name: &str) -> 
 pub(crate) fn open_radio_export(app: &mut WordApp, path: String) -> DialogId {
     let document = app.session.document_id();
     let revision = app.session.rev();
-    let prompt = StandardPrompt::custom(tl!("Radio choices will become locked labels in the Word copy."))
+    let mut prompt = StandardPrompt::custom(tl!("Radio choices will become locked labels in the Word copy."))
         .title(tl!("Export radio choices"))
-        .paragraph(tl!("Save as ODT to keep the radio groups editable."))
-        .button(PromptChoice::Proceed, tl!("Export copy"))
-        .button(PromptChoice::Cancel, tl!("Cancel"))
-        .tag((document, revision, path));
+        .paragraph(tl!("Save as ODT to keep the radio groups editable."));
+    // A page gradient, pattern or picture transparency is lost separately: the confirmation names
+    // it beside the locked labels, not only the status bar Backstage hides.
+    if let Some(fill) = wordcraft_engine::cmd::file::page_fill_loss(&app.session.doc, &path, app.session.password.is_some()) {
+        prompt = prompt.paragraph(tl!(fill));
+    }
+    let prompt = prompt.button(PromptChoice::Proceed, tl!("Export copy")).button(PromptChoice::Cancel, tl!("Cancel")).tag((document, revision, path));
     open_with(app, None, Keyed::new("exportRadioChoices", prompt), DialogHooks { prepare: None, settle: settle_radio_export })
+}
+
+/// Confirm an explicit JSON export of a password-protected document: the editable copy carries
+/// no password, while the open document keeps its own.
+pub(crate) fn open_unprotected_json_export(app: &mut WordApp, ext: String) -> DialogId {
+    let document = app.session.document_id();
+    let prompt = StandardPrompt::custom(tl!("This document is password-protected. The JSON copy is not password-protected."))
+        .title(tl!("Export unprotected copy"))
+        .paragraph(tl!("Anyone with the JSON file can read and edit its contents. The open document keeps its password."))
+        .button(PromptChoice::Proceed, tl!("Export unprotected copy"))
+        .button(PromptChoice::Cancel, tl!("Cancel"))
+        .tag((document, ext));
+    open_with(app, None, Keyed::new("exportUnprotectedJson", prompt), DialogHooks { prepare: None, settle: settle_unprotected_json_export })
+}
+
+fn settle_unprotected_json_export(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    if let DialogResult::Ok(mut answer) = result
+        && matches!(answer.choice, PromptChoice::Proceed)
+        && let Some((document, ext)) = answer.take_tag::<(u64, String)>()
+    {
+        app.finish_unprotected_export(document, &ext);
+    }
+    Settle::Done
 }
 
 fn settle_radio_export(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {

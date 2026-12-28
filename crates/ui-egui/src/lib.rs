@@ -170,6 +170,8 @@ struct SaveInFlight {
     /// An embedded object's file going out as a download (#8823), not the document: closing the
     /// document never waits on it.
     embedded_file: bool,
+    /// The warning the accepted copy must show on completion (a lossy fill or flattened radios).
+    warning: Option<String>,
 }
 
 /// File › Options › Advanced › Linux display server (#2184, `ui.displayServer`): how the desktop

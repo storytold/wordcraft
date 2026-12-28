@@ -399,6 +399,7 @@ impl WordApp {
             }
             // The browser's picker writes the file later (#1315): until it says how that went
             // (`settle_saves` reads the ticket), the document's save isn't confirmed.
+            let warning = wordcraft_engine::cmd::file::combine_warnings(&[radio_warning, fill_loss]);
             let document = self.session.document_id();
             let rev = crate::save_state(&self.session);
             let pending = ticket.0;
@@ -414,12 +415,17 @@ impl WordApp {
                 written_rev: None,
                 undo_stamp,
                 embedded_file: false,
+                warning: warning.clone(),
             });
             let mut result = json!({"downloaded": name, "bytes": len, "pendingSave": pending});
-            if let Some(warning) = wordcraft_engine::cmd::file::combine_warnings(&[radio_warning, fill_loss]) {
+            if let Some(warning) = warning {
                 result["warning"] = json!(warning);
             }
-            self.report_save_warning(&result);
+            // A copy's ticket reports its warning when the browser takes the file (`settle_saves`):
+            // showing it now would outlive a cancelled delivery and race a later refusal.
+            if !as_copy {
+                self.report_save_warning(&result);
+            }
             return Ok(result);
         }
         let document = self.session.document_id();

@@ -759,6 +759,35 @@ fn word_radio_export_requires_confirmation_for_the_picked_document() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Confirming a Word copy with radio choices shows both losses: the locked radio labels and the
+/// page fill that cannot be written, on the Export page too (not only the status bar).
+#[test]
+fn a_confirmed_radio_export_surfaces_the_page_fill_loss_too() {
+    use wordcraft_doc::{StoryRef, control::RadioState};
+
+    let dir = scratch("radio-export-fill-loss");
+    let output = dir.join("copy.docx");
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.run("text.insert", json!({"text": UNSAVED})).unwrap();
+    a.run("developer.checkBox", json!({"title": "Direction"})).unwrap();
+    let start = a.session.doc.control_ranges(StoryRef::Body)[0].start.clone();
+    a.session.doc.control_mut(&start).unwrap().radio = Some(RadioState { form: 1, group: "Direction".into(), default_selected: false });
+    a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
+
+    let result = a.finish_pick(AfterPick::Export { ext: "docx".into() }, Some(output.to_string_lossy().into_owned()), None).unwrap();
+    assert_eq!(result["pending"], "exportRadioChoices");
+    let ctx = egui::Context::default();
+    let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportRadioChoices")).unwrap().id;
+    assert!(a.dialog_host.confirm_by_id(&ctx, id));
+    crate::dialogs::host::settle(&mut a, &ctx);
+
+    assert!(output.is_file());
+    assert!(a.export_error.contains("Radio choices"), "Export page names locked labels: {:?}", a.export_error);
+    assert!(a.export_error.contains("page gradient"), "Export page names the fill loss too: {:?}", a.export_error);
+    assert!(status_text(&a).contains("Radio choices") && status_text(&a).contains("page gradient"), "status names both: {:?}", status_text(&a));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Word XML chosen as the export type wins over a Word 2003 XML file already at that path,
 /// whose format a save by path alone would keep.
 #[test]
@@ -1332,6 +1361,103 @@ fn a_fill_loss_warning_survives_export_completion() {
     a.settle_saves();
     assert!(status_text(&a).contains("page gradient"), "browser status keeps the warning: {:?}", status_text(&a));
     assert!(a.export_error.contains("page gradient"), "browser Export page shows the warning: {:?}", a.export_error);
+}
+
+/// A browser export's fidelity warning belongs to its own ticket: refusing another export while
+/// delivery is pending must not replace the delivered copy's warning with the busy refusal.
+#[test]
+fn a_browser_export_keeps_its_own_warning_after_a_busy_export_click() {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    let mut a = app_over(&files, wordcraft_doc::Document::new());
+    typed(&mut a);
+    a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
+    a.export_dialog("docx");
+    assert_eq!(files.requests().len(), 1);
+    a.export_dialog("odt");
+    assert_eq!(files.requests().len(), 1, "a second export waits for the pending one");
+    assert!(a.export_error.contains("in progress"), "the busy refusal is shown: {:?}", a.export_error);
+
+    files.answer(Picked::Saved { path: PathBuf::from("novel.docx"), file_type: None });
+    a.settle_saves();
+    assert!(a.export_error.contains("page gradient"), "the delivered copy's own warning: {:?}", a.export_error);
+    assert!(!a.export_error.contains("in progress"), "not the busy refusal: {:?}", a.export_error);
+    assert!(status_text(&a).contains("page gradient"), "the status bar keeps the delivered warning: {:?}", status_text(&a));
+
+    // A refused or cancelled delivery reports its own outcome, never an earlier busy message.
+    a.export_dialog("docx");
+    files.answer(Picked::Failed("host refused".into()));
+    a.settle_saves();
+    assert!(a.export_error.contains("host refused"), "{:?}", a.export_error);
+    assert!(!a.export_error.contains("page gradient") && !a.export_error.contains("in progress"), "{:?}", a.export_error);
+
+    a.export_dialog("docx");
+    files.answer(Picked::Cancelled);
+    a.settle_saves();
+    assert!(a.export_error.is_empty(), "cancellation clears the export message: {:?}", a.export_error);
+}
+
+/// A Print PDF request carries the document whose preview authorized it: an answer reaching the
+/// window after it switched documents writes nothing and says why.
+#[test]
+fn a_held_print_pdf_answer_for_another_document_writes_nothing() {
+    let dir = scratch("print-pdf-other-document");
+    let output = dir.join("printed.pdf");
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.print_pdf_dialog();
+    assert_eq!(request(&files, 0).purpose, "export");
+    let original = a.session.document_id();
+    a.execute("file.closeDocument", json!({"force": true})).unwrap();
+    assert_ne!(a.session.document_id(), original);
+
+    answer(&files, Some(&output.to_string_lossy()));
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert!(error.contains("document changed"), "{error}");
+    assert_eq!(status_text(&a), error);
+    assert_eq!(a.export_error, error, "the Print page says it");
+    assert!(!output.exists(), "nothing was written for the other document");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Exporting the editable JSON copy of a password-protected document asks before any destination
+/// receives the unprotected file; cancelling writes nothing, confirming exports plain JSON and
+/// leaves the open document protected.
+#[test]
+fn exporting_json_from_a_password_protected_document_asks_first() {
+    let dir = scratch("export-protected-json");
+    let output = dir.join("copy.json");
+    let ctx = egui::Context::default();
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
+    a.export_dialog("json");
+    assert!(files.requests().is_empty(), "no destination is asked before the confirmation");
+    let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
+    assert!(a.dialog_host.cancel_by_id(&ctx, id));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(files.requests().is_empty(), "cancelling writes nothing");
+
+    a.export_dialog("json");
+    let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
+    assert!(a.dialog_host.confirm_by_id(&ctx, id));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert_eq!(files.requests().len(), 1, "the confirmed export asks for a destination");
+    answer(&files, Some(&output.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(saved_text(&output), UNSAVED, "the JSON copy holds the editable text");
+    assert!(a.session.password.is_some(), "the open document keeps its password");
+    let _ = std::fs::remove_dir_all(dir);
+
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    let mut a = app_over(&files, wordcraft_doc::Document::new());
+    typed(&mut a);
+    a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
+    a.export_dialog("json");
+    assert!(files.requests().is_empty(), "the browser export also waits for the confirmation");
+    let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
+    assert!(a.dialog_host.confirm_by_id(&ctx, id));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert_eq!(files.requests().len(), 1, "after confirming, the browser export is handed to the host");
 }
 
 /// #6131: File › Export to DOCX, ODT or RTF writes a copy. It ran a plain Save As, which made
