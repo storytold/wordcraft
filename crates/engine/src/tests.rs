@@ -15759,6 +15759,17 @@ fn remove_space_after_clears_automatic_spacing_across_the_selection() {
         assert_eq!(p.space_before, 3.0);
         assert!(p.after_auto, "explicit Auto still wins");
     }
+
+    // Auto that the first paragraph only inherits from its style is switched off too.
+    run(&mut s, "para.reset", json!({}));
+    run(&mut s, "select.text", json!({"text": "Pasted"}));
+    let id = run(&mut s, "styles.create", json!({"name": "From the web", "fromSelection": false}))["id"].as_str().unwrap().to_string();
+    run(&mut s, "styles.modify", json!({"style": id, "para": {"spaceBeforeAuto": true, "spaceAfterAuto": true}}));
+    assert!(spacing(&s, 0).after_auto && !spacing(&s, 1).after_auto, "Auto comes from the first paragraph's style");
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+    assert_eq!(spacing(&s, 0).space_after, 0.0, "the style's automatic gap is gone");
+    assert!(spacing(&s, 0).before_auto, "the style's Auto before is kept");
 }
 
 /// Spacing in lines (`w:beforeLines`, from WPS Office and East Asian Word files) wins over the
