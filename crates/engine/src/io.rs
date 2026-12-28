@@ -787,14 +787,31 @@ impl LocalImages {
 /// Identity and stamp for rejecting a stale native open after background verification.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(PartialEq)]
-pub struct NativeVersion((u64, u64), FileStamp);
+pub struct NativeVersion {
+    identity: (u64, u64),
+    stamp: FileStamp,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl NativeVersion {
     fn read(path: &std::path::Path) -> Option<Self> {
         crate::file_access::check_native_path(path).ok()?;
         crate::file_access::check_read(&path.to_string_lossy()).ok()?;
-        Some(Self(crate::file_access::file_identity(path).ok()?, file_stamp(path)?))
+        let info = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            #[cfg(unix)]
+            identity: (info.dev(), info.ino()),
+            #[cfg(not(unix))]
+            identity: crate::file_access::file_identity(path).ok()?,
+            stamp: FileStamp::of(&info),
+            // Restoring mtime after an in-place edit still changes Unix ctime.
+            #[cfg(unix)]
+            changed: (info.ctime(), info.ctime_nsec()),
+        })
     }
 
     /// Verify the name still selects the file that was compared.
