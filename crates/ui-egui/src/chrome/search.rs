@@ -8,9 +8,9 @@ use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, Props as _, Show as _, TooltipSpec};
 use craft::ui::menu::search::{HelpEntry, SearchIndex, SearchWords, Synonyms};
 use craft::ui::patterns::panels::{CommandPalette, PaletteFace};
-use craft::ui::runtime::env::{Env, EnvView, Label, WordTemplate};
+use craft::ui::runtime::env::{Env, EnvView, Label, WordTemplate, with_env};
 use craft::ui::runtime::inspect;
-use craft::ui::style::FieldLook;
+use craft::ui::style::{FieldLook, ModalBackdrop};
 use egui::Ui;
 use serde_json::json;
 
@@ -108,13 +108,24 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, magnifier: bool) -> egui::Rec
     let ((rect, out, cache), _) = inspect::record(ui, crate::keytips::search_region(), |ui| {
         let mut rect = None;
         if magnifier {
-            // Dispatch the strip's command after the click has returned focus to the page, so Escape can restore it.
-            let icon = IconId::new("wordcraft.search");
-            let button = if strip { IconButton::command(icon, command()) } else { IconButton::new(icon) };
-            let button = button.label(name.clone()).tooltip(TooltipSpec::new(name.clone())).show(ui);
-            if !strip && button.response.clicked() {
-                open = true;
-            }
+            let button = IconButton::new(IconId::new("wordcraft.search")).label(name.clone()).tooltip(TooltipSpec::new(name.clone()));
+            let button = if strip {
+                // The command runs after a click returns focus to the page. For keyboard activation,
+                // keep the button a focus stop through the palette's closing pass. The modal still blocks presses.
+                with_env(
+                    ui,
+                    |env| {
+                        env.values.set(ModalBackdrop::Clear);
+                    },
+                    |ui| button.command(command()).show(ui),
+                )
+            } else {
+                let button = button.show(ui);
+                if button.response.clicked() {
+                    open = true;
+                }
+                button
+            };
             rect = Some(button.response.rect);
         }
         let env = Env::of(ui);

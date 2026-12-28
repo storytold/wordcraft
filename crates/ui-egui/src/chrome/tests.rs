@@ -495,6 +495,7 @@ fn the_integrated_strip_keeps_search_reachable_at_minimum_width_with_large_contr
 #[test]
 fn integrated_search_stays_available_when_the_shell_hides_the_ribbon() {
     use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _};
+    use egui::accesskit::Role;
     // Tab edits the document. Customize Keyboard can give Show or Hide Panels another shortcut.
     let mut app = new_app();
     app.session.keymap_mut().insert(ChromeCommand::TogglePanels.id(), vec!["Ctrl+Alt+Shift+F9".into()]);
@@ -506,7 +507,8 @@ fn integrated_search_stays_available_when_the_shell_hides_the_ribbon() {
     };
     toggle(&mut h);
     assert!(h.query_by_label("Comments").is_none() && h.query_by_label("Search (Alt+Q)").is_none(), "the ribbon is hidden");
-    let search = h.get_by_label("Search commands and help").rect();
+    let name = "Search commands and help";
+    let search = h.get_by_role_and_label(Role::Button, name).rect();
     assert!(search.bottom() <= strip.top(), "Search moved to the title bar");
     let ctx = h.ctx.clone();
     h.state_mut().canvas.focus_page(&ctx);
@@ -521,9 +523,19 @@ fn integrated_search_stays_available_when_the_shell_hides_the_ribbon() {
     crate::test_harness::frames(&mut h, 2);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "X", "typing resumes in the document after Escape");
     assert!(h.state().canvas.focused(&ctx));
+    // When opened from the keyboard, Escape should return to the button instead.
+    h.get_by_role_and_label(Role::Button, name).focus();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.get_by_role_and_label(Role::Button, name).is_focused());
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Search commands").is_focused());
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.get_by_role_and_label(Role::Button, name).is_focused(), "Escape returns focus to the magnifier");
     toggle(&mut h);
     search_on_strip(&h);
-    assert!(h.query_by_label("Search commands and help").is_none(), "no duplicate trigger");
+    assert!(h.query_by_label(name).is_none(), "no duplicate trigger");
 }
 
 #[test]
@@ -547,6 +559,32 @@ fn search_follows_a_live_frame_change_between_the_ribbon_and_title_bar() {
     assert!(h.query_by_label("Search commands and help").is_none(), "no duplicate field");
 }
 
+#[test]
+fn search_follows_screen_mode_in_an_integrated_window() {
+    use craft::ui::shell::ScreenMode;
+    use egui::accesskit::Role;
+    let mut h = integrated_harness(new_app());
+    let strip = search_on_strip(&h);
+    for mode in [ScreenMode::FullScreenWithMenuBar, ScreenMode::Focus, ScreenMode::Immersive] {
+        h.state_mut().follow_screen_mode(mode);
+        crate::test_harness::frames(&mut h, 4);
+        assert!(h.query_by_label("Search (Alt+Q)").is_none(), "{mode:?} has no ribbon Search button");
+        if mode == ScreenMode::Focus {
+            assert!(h.query_by_label("Exit Focus").is_some());
+            assert!(h.query_by_label("Search commands and help").is_none(), "Focus hides Search");
+        } else {
+            let field = h.get_by_role_and_label(Role::TextInput, "Search commands and help").rect();
+            assert!(field.bottom() <= strip.top(), "{mode:?} puts Search above the usual tab row: {field:?}");
+        }
+        h.state_mut().follow_screen_mode(ScreenMode::Standard);
+        crate::test_harness::frames(&mut h, 4);
+        search_on_strip(&h);
+        assert!(h.query_by_label("Search commands and help").is_none(), "no duplicate field after {mode:?}");
+    }
+}
+
+// Both modes replace the title bar. Rendering the screen bar alone would still pass if
+// the title bar's cache lost its mode key, so check that separately before drawing.
 #[test]
 fn the_title_bar_cannot_replay_the_strip_layout_in_focus_or_immersive_mode() {
     use craft::ui::shell::ScreenMode;
