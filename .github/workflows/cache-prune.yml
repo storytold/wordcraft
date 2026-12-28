@@ -1,6 +1,6 @@
 name: Cache prune
 
-# Keeps one rolling gate entry on main, so the repository stays within its 10 GB Actions cache
+# Keeps one rolling gate entry on main, so the repository stays within its 20 GB Actions cache
 # budget, where GitHub evicts entries a run still needs. Each main CI attempt's gate leg saves a new
 # rolling entry and the gate deletes the one it replaced; this deletes what that missed. It runs once
 # after every attempt of a push, re-runs of failed jobs and canceled runs included; the nightly run
