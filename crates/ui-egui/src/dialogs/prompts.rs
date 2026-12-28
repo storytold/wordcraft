@@ -18,6 +18,7 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
     match name {
         "password" => {
             let ask = Ask::Open {
+                backing: None,
                 name: text("name").to_owned(),
                 then: text("then").to_owned(),
                 params: params.get("params").cloned().unwrap_or(Value::Null),
@@ -35,7 +36,7 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
 #[derive(Clone)]
 enum Ask {
     /// The password of file `name`; `then` runs again with `params` and the password.
-    Open { name: String, then: String, params: Value },
+    Open { name: String, then: String, params: Value, backing: Option<std::path::PathBuf> },
     /// The password the document is saved with, or none to remove it.
     Encrypt,
 }
@@ -91,7 +92,7 @@ impl StackDialog for PasswordPrompt {
 
     fn json_fields(&self) -> Option<Value> {
         Some(match &self.ask {
-            Ask::Open { name, then, params } => json!({"name": name, "then": then, "params": params, "error": self.error}),
+            Ask::Open { name, then, params, .. } => json!({"name": name, "then": then, "params": params, "error": self.error}),
             Ask::Encrypt => json!({"error": self.error}),
         })
     }
@@ -101,9 +102,31 @@ fn open_prompt(app: &mut WordApp, parent: Option<DialogId>, ask: Ask, error: Opt
     open_with(app, parent, PasswordPrompt { ask, error }, DialogHooks { prepare: None, settle: settle_password })
 }
 
+impl WordApp {
+    /// Keep a non-Unicode platform path with the password request, never in command JSON.
+    pub fn open_native_bytes(&mut self, path: &std::path::Path, data: &str) -> Result<Value, String> {
+        let name = path.to_string_lossy();
+        let result = self.open_from_platform(&name, Some(data))?;
+        if !crate::documents::is_word_template(&name) {
+            match result.get("pending").and_then(Value::as_str) {
+                None => self.session.restore_backing_path(path.to_owned()),
+                Some("password") => {
+                    let prompt = self.dialog_host.get_mut_by_id::<PasswordPrompt>(dialog_id("password"));
+                    let Some(PasswordPrompt { ask: Ask::Open { backing, .. }, .. }) = prompt else {
+                        return Err(tl!("The password prompt is no longer available.").to_string());
+                    };
+                    *backing = Some(path.to_owned());
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(result)
+    }
+}
+
 /// Asks for the password of `name`; once given, `then` runs again with `params` and the password.
 pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: Value) -> DialogId {
-    open_prompt(app, None, Ask::Open { name: name.to_owned(), then: then.to_owned(), params }, None)
+    open_prompt(app, None, Ask::Open { name: name.to_owned(), then: then.to_owned(), params, backing: None }, None)
 }
 
 fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
@@ -113,29 +136,39 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
     let DialogResult::Ok(PasswordReply { secret, ask }) = result else {
         return Settle::Done;
     };
+    answer_password(app, ask, secret.expose());
+    Settle::Done
+}
+
+fn answer_password(app: &mut WordApp, ask: Ask, secret: &str) {
     match ask {
-        Ask::Open { name, then, params } => {
+        Ask::Open { name, then, params, backing } => {
             let mut p = params.clone();
             if let Some(o) = p.as_object_mut() {
-                o.insert("password".into(), json!(secret.expose()));
+                o.insert("password".into(), json!(secret));
             }
             // `execute`, not `run`: Save Changes was asked when the open began. The command that
             // asked runs again, so a protected template still starts a new document (#3433).
             match app.execute(&then, p) {
-                Ok(_) => app.ui.backstage = false,
+                Ok(_) => {
+                    if let Some(path) = backing {
+                        app.session.restore_backing_path(path);
+                    }
+                    app.ui.backstage = false;
+                }
                 Err(e) => {
                     let error = if wordcraft_engine::io::wrong_password(&e) {
                         tl!("That password isn't right. Check it (passwords are case-sensitive) and try again.").to_string()
                     } else {
                         e
                     };
-                    open_prompt(app, None, Ask::Open { name, then, params }, Some(error));
+                    open_prompt(app, None, Ask::Open { name, then, params, backing }, Some(error));
                 }
             }
         }
         Ask::Encrypt => {
-            let cleared = secret.expose().is_empty();
-            let password = if cleared { Value::Null } else { json!(secret.expose()) };
+            let cleared = secret.is_empty();
+            let password = if cleared { Value::Null } else { json!(secret) };
             match app.run("file.encrypt", json!({"password": password})) {
                 Ok(_) => app.status(if cleared {
                     tl!("The password is removed. Save the document to keep the change.")
@@ -148,7 +181,13 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
             }
         }
     }
-    Settle::Done
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn answer_open_password(app: &mut WordApp, password: &str) -> Option<()> {
+    let ask = app.dialog_host.get::<PasswordPrompt>()?.ask.clone();
+    answer_password(app, ask, password);
+    Some(())
 }
 
 /// Asks whether to discard recovery copy `id` of the document called `name`.
