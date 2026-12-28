@@ -41,10 +41,14 @@ that.
 
 ## Calibration fixtures (binaries committed under `calibration/`)
 
-One defect per file, built by `make_calibration.py` on a rich valid
-control (tracked changes, comment, footnote, header, bookmark pair,
-custom style, embedded picture). Word for the web outcomes for every
-fixture are recorded in EVIDENCE.md.
+One defect per file. Fixtures `00`–`26` are built by `make_calibration.py`
+on a rich valid control (tracked changes, comment, footnote, header,
+bookmark pair, custom style, embedded picture); Word for the web
+outcomes for those fixtures are recorded in EVIDENCE.md. Fixtures
+`27`–`29` are built by `make_dml_calibration.py` on a minimal 6-part
+clean-room OOXML carrier (no Office theme, no VML/`o:gfxdata`, no
+`docProps/`); their Word for Windows and Word for Mac outcomes are
+recorded in EVIDENCE.md and `evidence.json`.
 
 | File | Rule | Defect | Size (bytes) | SHA-256 |
 |---|---|---|---|---|
@@ -75,9 +79,9 @@ fixture are recorded in EVIDENCE.md.
 | `24-deltext.docx` | STRUCT-DELTEXT | w:del containing w:t instead of w:delText | 3367 | `464d59b9c05c31b0d341830d847e94ea36dd370eb694615ba32afc08c03242db` |
 | `25-move-unpaired.docx` | STRUCT-MOVE-UNPAIRED | moveFromRangeStart, no end | 3370 | `aeef0df53e79067fa8701c52c34ec873d504cef806682257c904398bdabd1450` |
 | `26-media-magic.docx` | MEDIA-MAGIC | JPEG bytes in a .png part typed image/png | 3288 | `9c82a9de2e3bc35504e9764e156fd61a574dd706760ddf1ba03228c79a30f165` |
-| `27-dml-integer-control.docx` | — | valid DML custom-geometry arcTo integer-radius control | 14042 | `3aaf5649a5b1d01563d8c886159c6bb41c1a38f1306438ceb28bea3dfae43320` |
-| `28-dml-fractional.docx` | DML-COORDINATE | fractional wR/hR on a:arcTo in Supported-selected branch | 14047 | `01c785e3b86f9ea7f2a8757cd7df84a5f90af0ad092f65c438a5f71ba6e35d24` |
-| `29-dml-fallback-fractional.docx` | DML-COORDINATE | fractional wR/hR on a:arcTo inside mc:Fallback behind Supported mc:Choice | 14087 | `3185c7ce30f8b5f6887bbf8cc162ce016222e47d4ec5d6bbc89b0cc8f17493df` |
+| `27-dml-integer-control.docx` | — | valid DML custom-geometry arcTo integer-radius control (`make_dml_calibration.py`) | 2394 | `cced0469581bb0f9c18e717c577cb16a62fb614b2584f684b1ead1a7af2a8203` |
+| `28-dml-fractional.docx` | DML-COORDINATE | fractional wR/hR on a:arcTo in Supported-selected branch (`make_dml_calibration.py`) | 2406 | `8026d82467f92b9e5d3fcf76734caaddccabf79c794a11253056172e8e7f32d3` |
+| `29-dml-fallback-fractional.docx` | DML-COORDINATE | fractional wR/hR on a:arcTo inside mc:Fallback behind Supported mc:Choice (`make_dml_calibration.py`) | 2404 | `1c45bbf6545883ab7564560455bb263721a4494362d62ef51787069591c684f4` |
 | `30-coreprop-timestamp-control.docx` | — | valid core-properties dcterms:created/dcterms:modified canonical UTC control | 1989 | `082d370256a1eb960afc9c1f3f3afdd629087fc62bd15a9c3a532bde9c5be836` |
 | `31-coreprop-modified-frac10-z.docx` | COREPROP-TIMESTAMP | dcterms:modified 10-digit fraction with Z (`2026-12-02T15:04:05.1234567890Z`) | 2001 | `1f1b252ef348f720beaa069d46dc9575aeddcd1c12c6665854330e35dc9a9fa2` |
 | `32-coreprop-modified-frac4-offset.docx` | COREPROP-TIMESTAMP | dcterms:modified 4-digit fraction with `+02:00` (`2026-12-02T15:04:05.1234+02:00`) | 1999 | `c3528ba8c20d6c62ede8879209bc8b81d056c56f09852565581fb337115500ab` |
