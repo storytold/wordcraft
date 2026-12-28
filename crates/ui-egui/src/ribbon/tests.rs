@@ -2359,25 +2359,20 @@ fn alignment_buttons_keep_left_on_left_in_a_right_to_left_interface() {
             left.center().x < center.center().x && center.center().x < right.center().x,
             "interface_rtl={interface_rtl}, paragraph_rtl={paragraph_rtl}: left {left:?}, center {center:?}, right {right:?}"
         );
+        let ltr = rect("Left-to-Right Text Direction");
+        let rtl = rect("Right-to-Left Text Direction");
+        assert!(ltr.right() <= rtl.left(), "direction buttons keep their physical order in either interface: {layout:?}");
+        assert_eq!(toggled("Left-to-Right Text Direction"), Some(if paragraph_rtl { Toggled::False } else { Toggled::True }));
+        assert_eq!(toggled("Right-to-Left Text Direction"), Some(if paragraph_rtl { Toggled::True } else { Toggled::False }));
         if interface_rtl {
             assert!(
                 justify.center().x < left.center().x,
                 "RTL interface: Justify {justify:?} sits at the reading end (mirrored end), left of Align Left {left:?}"
             );
-            assert!(
-                rect("Right-to-Left Text Direction").center().x < rect("Left-to-Right Text Direction").center().x
-                    && rect("Left-to-Right Text Direction").center().x < justify.center().x,
-                "RTL interface text-direction order: {:?}",
-                layout
-            );
+            assert!(rtl.right() <= justify.left(), "RTL interface text-direction order: {layout:?}");
         } else {
             assert!(right.center().x < justify.center().x, "LTR interface: Justify {justify:?} stays right of Align Right {right:?}");
-            assert!(
-                justify.center().x < rect("Left-to-Right Text Direction").center().x
-                    && rect("Left-to-Right Text Direction").center().x < rect("Right-to-Left Text Direction").center().x,
-                "LTR interface text-direction order: {:?}",
-                layout
-            );
+            assert!(justify.right() <= ltr.left(), "LTR interface text-direction order: {layout:?}");
         }
         assert_eq!(
             toggled("Align Left"),

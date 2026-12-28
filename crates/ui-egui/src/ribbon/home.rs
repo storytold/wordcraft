@@ -550,13 +550,14 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         ("alignRight", "Align Right", "para.alignRight", align == Align::Right),
                         ("justify", "Justify", "para.justify", align == Align::Justify),
                     ];
+                    let mut direction_entries =
+                        [("textLtr", "Left-to-Right Text Direction", "para.ltr", !rtl), ("textRtl", "Right-to-Left Text Direction", "para.rtl", rtl)];
+                    // The row mirrors in RTL. Keep the physical order within each directional group.
                     if craft::ui::runtime::env::Env::of(ui).direction.is_rtl() {
                         align_entries[..3].reverse();
+                        direction_entries.reverse();
                     }
-                    for (icon, tip, id, on) in align_entries.into_iter().chain([
-                        ("textLtr", "Left-to-Right Text Direction", "para.ltr", !rtl),
-                        ("textRtl", "Right-to-Left Text Direction", "para.rtl", rtl),
-                    ]) {
+                    for (icon, tip, id, on) in align_entries.into_iter().chain(direction_entries) {
                         ToggleButton::command(CommandRef::new(id))
                             .icon(crate::icons::spec(icon))
                             .icon_only()
@@ -720,8 +721,8 @@ mod tests {
                 "Borders",
                 "Shading",
                 "Line and Paragraph Spacing",
-                "Right-to-Left Text Direction",
                 "Left-to-Right Text Direction",
+                "Right-to-Left Text Direction",
                 "Justify",
                 "Align Left",
                 "Center",
@@ -791,6 +792,11 @@ mod tests {
                 let arrow = h.get_by_role_and_label(Role::Button, &format!("{name} options")).rect();
                 assert!(whole.expand(0.5).contains_rect(arrow), "{name}'s menu target left the split button: {arrow:?}, {whole:?}");
             }
+            h.get_by_role_and_label(Role::Button, "Right-to-Left Text Direction").focus();
+            h.app_frame();
+            h.key_press(egui::Key::Enter);
+            crate::test_harness::frames(&mut h, 4);
+            assert!(wordcraft_engine::cmd::para::selection_para(&h.state().session).bidi, "width={width}, rtl={rtl}: Enter sets RTL");
         }
     }
 
