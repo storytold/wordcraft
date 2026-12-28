@@ -7298,6 +7298,35 @@ fn updating_a_toc_keeps_the_text_after_its_end() {
     }
 }
 
+/// A table that ends at the start of the next paragraph leaves that paragraph as it was.
+#[test]
+fn updating_a_toc_keeps_the_formatting_of_the_paragraph_it_ends_in() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-1" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let body = [
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr>{begin}{}</w:p>"#, t("Old\t2")),
+        format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Quoted"/><w:jc w:val="center"/></w:pPr><w:r><w:fldChar w:fldCharType="end"/></w:r>{}</w:p>"#,
+            t("After")
+        ),
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>{}</w:p>"#, t("One")),
+        "<w:sectPr/>".to_string(),
+    ]
+    .concat();
+    let styles = [
+        style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
+        style_xml("TOC1", "toc 1", "", ""),
+        style_xml("Quoted", "Quoted", "", ""),
+    ]
+    .concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    for _ in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        let after = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.plain_text() == "After").unwrap();
+        assert_eq!((after.props.style.as_deref(), after.props.align), (Some("Quoted"), Some(wordcraft_doc::props::Align::Center)));
+    }
+}
+
 /// A table of contents holding two breaks with nothing above it: the one it ends in is kept once,
 /// after the entries, and the page numbers are those of the pages the headings end up on.
 #[test]

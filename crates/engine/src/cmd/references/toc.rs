@@ -401,6 +401,8 @@ fn range_toc_to_field(s: &mut Session) -> Result<Option<Box<SectionProps>>, CmdE
     // Text after the range keeps its paragraph's break.
     let followed = s.doc.para_at(&end).is_some_and(|p| after_end < p.len());
     let section = take_breaks(s, r.start.path.last()..r.end.path.last() + usize::from(!followed))?;
+    // Joined to the range's first paragraph, that text would take its formatting.
+    let own = s.doc.para_at(&end).filter(|_| followed && r.start.path != r.end.path).map(|p| p.props.clone());
     let mut at = s.doc.delete_range(&r.start, &end)?;
     // A range that filled its own paragraphs right under a TOC heading (as Word and other writers
     // lay it out) leaves an empty paragraph behind, which would show as a blank line above the
@@ -445,6 +447,9 @@ fn range_toc_to_field(s: &mut Session) -> Result<Option<Box<SectionProps>>, CmdE
         // It isn't an entry, though it shared the last one's paragraph: styled as one, it would be
         // deleted with the old entries.
         let p = s.doc.para_mut(StoryRef::Body, &tail.path)?;
+        if let Some(own) = own {
+            p.props = own;
+        }
         let content = p.text.chars().any(|c| c != OBJ) || p.objects.iter().any(|o| !o.is_marker());
         if content && p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading") {
             p.props.style = None;
