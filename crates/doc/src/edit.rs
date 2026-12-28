@@ -1798,6 +1798,19 @@ impl Document {
         para_defaults.space_before.get_or_insert(0.0);
         para_defaults.space_after.get_or_insert(0.0);
         para_defaults.line_spacing.get_or_insert(crate::props::LineSpacing::Multiple(1.0));
+        // #10123 review: preserve implicit source defaults for unset character properties
+        // so the destination's defaults can't leak through the overlay. The source resolves
+        // unset `bold`/`italic`/etc. to false/none (resolve.rs:89); fill them explicitly so
+        // the imported style doesn't inherit the destination's default_chr values.
+        let mut chr_defaults = src.styles.default_chr.clone();
+        chr_defaults.bold.get_or_insert(false);
+        chr_defaults.italic.get_or_insert(false);
+        chr_defaults.underline.get_or_insert(crate::props::Underline::None);
+        chr_defaults.strike.get_or_insert(false);
+        chr_defaults.double_strike.get_or_insert(false);
+        chr_defaults.caps.get_or_insert(false);
+        chr_defaults.small_caps.get_or_insert(false);
+        chr_defaults.hidden.get_or_insert(false);
         let rev = u32::try_from(self.revisions.len()).unwrap_or(u32::MAX);
         let revs = u32::try_from(src.revisions.len()).unwrap_or(u32::MAX);
         let rev_id = |r: u32| if r < revs { rev.checked_add(r) } else { None };
@@ -1815,7 +1828,7 @@ impl Document {
                 restyle(&mut st.linked);
                 // A character style's runs get the defaults through their paragraph's style.
                 if st.based_on.is_none() && st.kind != crate::styles::StyleKind::Character {
-                    overlay_adopted_style_defaults(&mut st, &src.styles.default_chr, &para_defaults);
+                    overlay_adopted_style_defaults(&mut st, &chr_defaults, &para_defaults);
                 }
             }
             if self.styles.get(&st.id).is_none() {
