@@ -663,6 +663,9 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         }
     }
     let mut out: Vec<Found> = Vec::new();
+    // The replacements accepted so far in this story, for the Replace All limit: a
+    // running count, where the limit check used to recount the matches collected so far.
+    let mut accepted = 0usize;
     let mut caps = re.create_captures();
     let mut regions = match mode {
         SearchMode::ReplaceAll { editable, .. } => editable.map(|ranges| ranges.iter().peekable()),
@@ -805,13 +808,14 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                     }
                     if !blocked {
                         // Reject only the first excess edit. Every story is checked before any edits.
-                        if out.iter().filter(|f| !f.blocked).count() >= limit {
+                        if accepted >= limit {
                             return Err(CmdError::Failed(format!("Replace All exceeded {limit} replacements per story. No text was changed.")));
                         }
                         last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
                     }
                 }
                 out.push(Found { a, b, rep, keep, objects, identity, blocked });
+                accepted += usize::from(!blocked);
                 if !matches!(mode, SearchMode::ReplaceAll { .. }) && out.len() >= MAX_MATCHES {
                     return Ok(out);
                 }
