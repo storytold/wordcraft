@@ -665,6 +665,16 @@ fn repagination_during_shared_footer_edit_preserves_active_section() {
     // The active section being edited remains section 1 despite page 1 now holding section 0.
     assert_eq!(section_index_of_focus(&s), 1);
 
+    // Vertical navigation inside or at the bottom edge of the repaginated shared footer must keep
+    // `hf_section` on section 1 rather than overwriting it from the stale `page_hint` (page 1).
+    s.run("caret.up", &json!({})).unwrap();
+    assert_eq!(s.hf_section, Some(1));
+    s.run("caret.down", &json!({})).unwrap();
+    assert_eq!(s.hf_section, Some(1));
+    s.run("caret.down", &json!({})).unwrap();
+    assert_eq!(s.hf_section, Some(1));
+    assert_eq!(section_index_of_focus(&s), 1);
+
     // Formatting page numbers updates section 1 rather than section 0.
     s.run("layout.pageNumberFormat", &json!({"format": "lowerRoman", "start": 10})).unwrap();
     let secs = s.doc.sections();
