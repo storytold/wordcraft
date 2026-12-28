@@ -232,11 +232,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         }
         let _ = body.show(ui, |ui, _| {
             ui.add_space(page_band);
-            if !craft::ui::runtime::measure::active(&ctx) && std::mem::take(&mut app.backstage_state.focus_on_launch) && current == "home" {
-                craft::ui::runtime::focus::request_first_in(&ctx, || page_body(ui, app, &current));
-            } else {
-                page_body(ui, app, &current);
-            }
+            page_body(ui, app, &current);
         });
     });
     if choice.about.get() {
@@ -254,8 +250,13 @@ fn page_body(ui: &mut Ui, app: &mut WordApp, page: &str) {
     if page != "new" {
         app.backstage_state.personal = None;
     }
+    // Consume the launch request on the first real pass, even if another page opened before Home.
+    let focus_on_launch = !craft::ui::runtime::measure::active(ui.ctx()) && std::mem::take(&mut app.backstage_state.focus_on_launch);
     match page {
-        "home" => home::home(ui, app),
+        "home" if focus_on_launch => {
+            let ctx = ui.ctx().clone();
+            craft::ui::runtime::focus::request_first_in(&ctx, || home::home(ui, app));
+        }
         "new" => new_page::show(ui, app),
         "open" => home::open(ui, app),
         "saveAs" => pages::save_as(ui, app),
