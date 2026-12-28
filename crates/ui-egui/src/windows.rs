@@ -407,10 +407,14 @@ impl WordApp {
     /// The drawn window's document has closed: draw window `to` and close this one.
     fn close_shown_window(&mut self, to: u64) {
         let closing = self.windows.shown;
+        let notice = crate::dialogs::prompts::unlisted_backup_message(self);
         if !self.enter_window(to) {
             return;
         }
         self.windows.list.close(closing);
+        if let Some(message) = notice {
+            crate::dialogs::prompts::show_unlisted_backup(self, message);
+        }
         self.focus_window(to);
     }
 

@@ -246,7 +246,7 @@ fn finish_native_open(app: &mut WordApp, path: std::path::PathBuf, version: Opti
     if let Some(version) = version {
         app.session.disk_stamp = Some(version.stamp());
         app.session.restore_backing_path(path);
-        app.session.dirty = false;
+        app.session.dirty = app.session.md_source.as_ref().is_some_and(|source| source.is_pending());
     } else {
         app.session.path = None;
         app.session.disk_stamp = None;
@@ -286,6 +286,7 @@ fn retry_open(app: &mut WordApp, _ctx: &egui::Context, ask: Ask, secret: Secret)
                     if let Some(path) = backing {
                         // Keep both the lossy display name and any successor off
                         // the Save path until the second comparison completes.
+                        app.session.pending_native_source = Some(path.clone());
                         app.session.path = None;
                         app.session.disk_stamp = None;
                         app.session.dirty = true;
@@ -492,8 +493,17 @@ pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, i
 
 /// A status alone can expire or be replaced before the user can locate this file.
 pub(crate) fn show_unlisted_backup(app: &mut WordApp, message: String) {
-    let prompt = StandardPrompt::custom(message).title(tl!("Previous version")).button(PromptChoice::Proceed, tl!("OK"));
+    let message = match unlisted_backup_message(app) {
+        Some(previous) => format!("{previous}\n\n{message}"),
+        None => message,
+    };
+    let prompt = StandardPrompt::custom(message.clone()).title(tl!("Previous version")).button(PromptChoice::Proceed, tl!("OK")).tag(message);
     open_with(app, None, Keyed::new("unlistedBackup", prompt), DialogHooks { prepare: None, settle: settle_unlisted_backup });
+}
+
+pub(crate) fn unlisted_backup_message(app: &mut WordApp) -> Option<String> {
+    let prompt = app.dialog_host.get_mut_by_id::<Keyed<StandardPrompt>>(dialog_id("unlistedBackup"))?;
+    prompt.inner_mut().tag_as::<String>().cloned()
 }
 
 fn settle_unlisted_backup(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
@@ -572,4 +582,29 @@ fn settle_embedded(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
         _ => {}
     }
     Settle::Done
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn verified_native_markdown_keeps_pending_edits_dirty() {
+    let path = std::env::temp_dir().join(format!(
+        "wordcraft-markdown-{}-{}.md",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    std::io::Write::write_all(&mut file, b"Example\n").unwrap();
+    drop(file);
+    let data = wordcraft_engine::cmd::insert::base64_encode(b"Example\n");
+    let version = wordcraft_engine::io::verify_native_data(&path, &data).unwrap();
+    let doc = wordcraft_engine::io::open_bytes("pending.md", b"Example\n").unwrap();
+    let mut app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+    app.session.path = Some(path.clone());
+    app.session.run("view.markdownSource", &json!({"value":true})).unwrap();
+    app.session.run("view.markdownSourceText", &json!({"text":"edited\n"})).unwrap();
+    assert!(app.session.md_source.as_ref().unwrap().is_pending());
+    app.session.path = None;
+    finish_native_open(&mut app, path.clone(), Some(version));
+    assert!(app.session.dirty);
+    std::fs::remove_file(path).unwrap();
 }

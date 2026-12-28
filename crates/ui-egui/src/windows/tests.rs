@@ -1870,3 +1870,17 @@ fn the_app_chooser_opens_over_the_window_that_asked() {
     a.set_chooser_parents(Vec::new());
     assert_eq!(a.chooser_parent(), "", "no name (Wayland, the web): the system places the chooser");
 }
+
+#[test]
+fn unlisted_backup_survives_native_window_close() {
+    let mut rig = Rig::new();
+    let mut a = app("Root");
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 2);
+    crate::dialogs::prompts::show_unlisted_backup(&mut a, "previous version at /saved/backup.orig".into());
+    a.run("file.close", json!({})).unwrap();
+    assert_eq!(a.window_count(), 1);
+    assert!(crate::dialogs::prompts::unlisted_backup_message(&mut a).unwrap().contains("/saved/backup.orig"));
+}

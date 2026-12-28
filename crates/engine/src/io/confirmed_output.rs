@@ -272,6 +272,7 @@ mod native {
         }
         move_exclusive(target, private)?;
         if owns(private, owned) {
+            // The original staging link is retained on a failed publication.
             return fs::remove_file(private);
         }
         // A successor won the race. Restore it without replacing a newer
@@ -346,6 +347,10 @@ mod native {
         let mode = if private_output || permissions.is_some() { 0o600 } else { 0o666 };
         let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary)?;
         let owned = identity(&file.metadata()?);
+        // Once published, the inode can have other writers even after a
+        // rollback. Never unlink its last private name on a failed save.
+        let mut exposed = false;
+        let mut after_publish = Some(after_publish);
         let result = (|| {
             if private_output && file.metadata()?.mode() & 0o077 != 0 {
                 return Err(io::Error::other("This folder cannot keep an unencrypted output private"));
@@ -376,7 +381,13 @@ mod native {
             if identity(&fs::metadata(parent)?) != identity(&parent_info) {
                 return Err(io::Error::other("The output directory changed"));
             }
-            let selected = || owns(path, owned) && fs::metadata(parent).is_ok_and(|info| identity(&info) == identity(&parent_info));
+            let mut selected = || {
+                exposed = true;
+                if let Some(hook) = after_publish.take() {
+                    hook();
+                }
+                owns(path, owned) && fs::metadata(parent).is_ok_and(|info| identity(&info) == identity(&parent_info))
+            };
             let prepared = file.metadata()?;
             if private_output && prepared.mode() & 0o077 != 0 {
                 return Err(io::Error::other("The unencrypted output is no longer private"));
@@ -410,12 +421,14 @@ mod native {
             } else {
                 fs::rename(&temporary, &target)?;
             }
-            after_publish();
             // An in-place edit after publication belongs to another writer.
             // AutoSave must compare against the bytes we prepared.
             Ok(prepared)
         })();
         if owns(&temporary, owned) {
+            if exposed && let Err(error) = result {
+                return Err(io::Error::other(format!("{error}. The provisional file was kept at {}", recovery_path(&temporary).display())));
+            }
             let _ = fs::remove_file(&temporary);
         }
         result
@@ -807,6 +820,45 @@ mod native {
                 assert_eq!(target.exists(), replaced);
                 if replaced {
                     assert_eq!(fs::read(target).unwrap(), b"successor");
+                }
+            }
+        }
+
+        #[test]
+        fn rollback_retains_edits_to_the_provisional_file() {
+            for existing in [true, false] {
+                let root = Fixture::new();
+                let parent = root.path("selected");
+                let moved = root.path("moved");
+                fs::create_dir(&parent).unwrap();
+                let path = parent.join("copy");
+                if existing {
+                    fs::write(&path, b"old").unwrap();
+                }
+                let captured = capture(&path).unwrap();
+                let stage = std::cell::OnceCell::new();
+                let error = publish_with_hooks(
+                    &path,
+                    b"new",
+                    Some(&captured),
+                    |p| {
+                        stage.set(fs::canonicalize(p)?.strip_prefix(&parent).unwrap().to_owned()).unwrap();
+                        Ok(())
+                    },
+                    || Ok(()),
+                    || {
+                        fs::write(&path, b"concurrent edits").unwrap();
+                        fs::rename(&parent, &moved).unwrap();
+                    },
+                )
+                .unwrap_err();
+                let saved = moved.join(stage.get().unwrap());
+                assert!(error.to_string().contains(&saved.display().to_string()), "{error}");
+                assert_eq!(fs::read(saved).unwrap(), b"concurrent edits");
+                if existing {
+                    assert_eq!(fs::read(moved.join("copy")).unwrap(), b"old");
+                } else {
+                    assert!(!moved.join("copy").exists());
                 }
             }
         }

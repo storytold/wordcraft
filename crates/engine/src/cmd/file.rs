@@ -73,14 +73,10 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
                     return Err(CmdError::Failed("The file changed before it could be renamed.".into()));
                 }
                 crate::io::rename_file(path, &destination).map_err(CmdError::Failed)?;
-                // Keep a stale stamp on failure so a subsequent save refuses to overwrite.
-                if let Some(updated) = verified.and_then(|stamp| stamp.after_rename(&destination)) {
-                    s.disk_stamp = Some(updated);
-                }
                 s.display_path_only = false;
             }
-            // Renamed, the file is the same one, with the same size and modified time: the stamp
-            // taken when it was read or saved still says whether another program changed it.
+            // Keep the verified stamp even on rollback. Save checks any ctime
+            // change against the original content without a post-rename read.
             s.path = Some(destination);
             s.relayout();
         }
@@ -280,6 +276,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         // active, open them at 100% regardless of the previous page layout.
         super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
     }
+    s.pending_native_source = None;
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
     s.display_path_only = p::str(v, "data").is_some();
@@ -416,8 +413,7 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
-    if let Some(source) = s.path.as_deref()
-        && !s.display_path_only
+    if let Some(source) = s.pending_native_source.as_deref().or_else(|| s.path.as_deref().filter(|_| !s.display_path_only))
         && crate::io::copy_aliases_source(source, output).map_err(CmdError::Params)?
     {
         return Err(CmdError::Params("An export copy cannot replace the working document".into()));
@@ -446,7 +442,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         }
     };
     crate::file_access::check_native_path(&path).map_err(CmdError::Params)?;
-    if as_copy {
+    if as_copy || s.pending_native_source.is_some() {
         check_copy_destination(s, &path)?;
     }
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
@@ -622,6 +618,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             s.password = None;
             s.note_password_change();
         }
+        s.pending_native_source = None;
         s.path = Some(path.clone());
         s.display_path_only = false;
         // The file this save wrote, not whatever is there by the time it is looked at again.

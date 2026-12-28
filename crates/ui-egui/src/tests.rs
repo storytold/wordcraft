@@ -2012,6 +2012,9 @@ fn password_retry_restores_the_native_backing_path() {
     answer(&mut a, "sesame");
     advance(&mut a);
     assert!(a.session.path.is_none() && a.session.dirty);
+    let error = a.execute("file.saveAs", json!({"path": alias, "copy": true})).unwrap_err();
+    assert!(error.contains("working document"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     advance(&mut a);
     assert_eq!(a.session.path.as_deref(), Some(path.as_path()));
     let error = a.execute("file.saveAs", json!({"path": alias, "copy": true})).unwrap_err();

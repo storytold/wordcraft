@@ -913,6 +913,34 @@ fn cleanup_backup_dir(dir: &Path, ops: &impl SaveOps) -> bool {
     cleanup_checked(dir, ops, None)
 }
 
+// A lock protects an inode, not its directory entry. Move the candidate
+// aside without replacement and check what moved before deleting it.
+#[cfg(target_os = "linux")]
+fn retire_verified_backup(dir: &Path, guard: &mut File, fp: FileFingerprint) -> bool {
+    use rustix::fs::{RenameFlags, renameat_with};
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(parent) = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir) else { return false };
+    let Ok(nonce) = getrandom::u64() else { return false };
+    let name = format!(".retiring-{nonce:016x}");
+    let rename = |from: &str, to: &str| renameat_with(&parent, from, &parent, to, RenameFlags::NOREPLACE);
+    if rename("backup.orig", &name).is_err() {
+        return false;
+    }
+    let verified = fingerprint_open_file(guard).is_ok_and(|actual| actual == fp)
+        && guard.metadata().is_ok_and(|meta| {
+            use std::os::unix::fs::MetadataExt;
+            rustix::fs::statat(&parent, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|entry| entry.st_dev == meta.dev() && entry.st_ino == meta.ino())
+        });
+    if verified && rustix::fs::unlinkat(&parent, name.as_str(), rustix::fs::AtFlags::empty()).is_ok() {
+        return true;
+    }
+    if rename(&name, "backup.orig").is_err() {
+        log::warn!("Could not restore a changed backup. Kept it at {}", dir.join(name).display());
+    }
+    false
+}
+
 fn cleanup_checked(dir: &Path, ops: &impl SaveOps, expected: Option<FileFingerprint>) -> bool {
     let Some(name) = dir.file_name() else {
         return false;
@@ -936,11 +964,20 @@ fn cleanup_checked(dir: &Path, ops: &impl SaveOps, expected: Option<FileFingerpr
         if lock_guard.is_none() {
             return false;
         }
+        #[cfg(target_os = "linux")]
+        if !lock_guard.as_mut().is_some_and(|file| retire_verified_backup(dir, file, fp)) {
+            return false;
+        }
+        #[cfg(not(target_os = "linux"))]
         if !revalidate_backup_file(&dir.join("backup.orig"), lock_guard.as_mut(), fp) {
             return false;
         }
     }
     for file_name in ["backup.orig", "probe-1", "probe-2", "committed"] {
+        #[cfg(target_os = "linux")]
+        if expected.is_some() && file_name == "backup.orig" {
+            continue;
+        }
         let file_path = dir.join(file_name);
         if let Err(e) = ops.remove_file(&file_path)
             && e.kind() != io::ErrorKind::NotFound
@@ -4191,6 +4228,20 @@ mod tests {
 
         let writable = std::os::unix::fs::PermissionsExt::from_mode(0o644);
         let _ = fs::set_permissions(&path, writable);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_does_not_unlink_a_substituted_backup() {
+        let d = Scratch::new();
+        let path = d.0.join("backup.orig");
+        fs::write(&path, b"original").unwrap();
+        let mut guard = lock_backup_file_if_present(&path).unwrap().unwrap();
+        let fp = fingerprint_open_file(&mut guard).unwrap();
+        fs::rename(&path, d.0.join("other")).unwrap();
+        fs::write(&path, b"successor").unwrap();
+        assert!(!retire_verified_backup(&d.0, &mut guard, fp));
+        assert_eq!(fs::read(path).unwrap(), b"successor");
     }
 
     #[cfg(unix)]
