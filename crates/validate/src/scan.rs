@@ -494,6 +494,14 @@ pub(crate) struct CustomXmlUsage {
     pub(crate) binding_ids_capped: bool,
 }
 
+/// Per-scan tracker of candidate `customXml` relationship IDs covered by a `contentPart`
+/// exemption in the current XML part, dropped as soon as [`scan_part_with_usage`] finishes.
+#[derive(Default)]
+struct ExemptTracker {
+    exempt_cp_ids: HashSet<RelId>,
+    removed_any: bool,
+}
+
 impl CustomXmlUsage {
     /// Drop pooled relationship-ID storage (freeing backing capacity) while preserving `store_id`
     /// and uncertainty flags.
@@ -628,14 +636,14 @@ impl CustomXmlUsage {
         attrs: &[Attribute],
         resolver: &NamespaceResolver,
         cap: usize,
-        scope: &CustomXmlUsageScope,
+        context: (&CustomXmlUsageScope, &mut ExemptTracker),
     ) {
         observation_contract! {
             rules: "-";
-            collections: "field.rel_ids*2";
+            collections: "field.exempt_cp_ids*2,field.rel_ids*3";
             scope: "Namespace-qualified candidate relationship references, dataBinding GUIDs, and datastoreItem identities in one XML element";
             loss: "Unresolved namespace or attribute value, or source-local allocation cap";
-            fallback: "Skip non-candidate relationship IDs, covered contentPart exemptions, and unmasked bindings; retain the observed prefix and withhold negative consumption when uncertain or capped";
+            fallback: "Skip non-candidate relationship IDs, covered contentPart exemptions (across all occurrences of the same ID), and unmasked bindings; retain the observed prefix and withhold negative consumption when uncertain or capped";
             package_loss: "independent";
         }
 
@@ -643,6 +651,7 @@ impl CustomXmlUsage {
         const STRICT_REL: &[u8] = b"http://purl.oclc.org/ooxml/officeDocument/relationships";
 
         let (id, root, was_suppressed) = elem;
+        let (scope, exempt) = context;
         self.observe_binding(id, root, attrs, resolver, cap, scope.track_bindings);
         if !scope.track_rel_ids() {
             return;
@@ -683,9 +692,9 @@ impl CustomXmlUsage {
                 continue;
             }
             // Match `collect_content_part` / `collect_ink_content_part` (first `r:id` attribute
-            // on the element): skip IDs covered by that contentPart exemption before spending a
-            // local or pooled slot, while preserving every non-exempt (`customXmlProps` / empty
-            // store) ID.
+            // on the element): settle exemption coverage for the entire relationship ID across
+            // both earlier and later occurrences, while preserving every non-exempt
+            // (`customXmlProps` / empty store) ID.
             if is_first_cp_r_id {
                 let non_exempt = (flags & REL_NON_EXEMPT) != 0;
                 let covered_by_cp = !non_exempt
@@ -693,16 +702,105 @@ impl CustomXmlUsage {
                         || (is_skipped_w_cp && (flags & REL_SKIPPED_CP_EXEMPT) != 0)
                         || (is_native_w14_cp && (flags & REL_NATIVE_INK_EXEMPT) != 0));
                 if covered_by_cp {
+                    if self.rel_ids.remove(&rel_id) {
+                        exempt.removed_any = true;
+                    }
+                    exempt.exempt_cp_ids.insert(rel_id);
                     continue;
                 }
             }
-            if self.rel_ids.contains(&rel_id) {
+            if exempt.exempt_cp_ids.contains(&rel_id) || self.rel_ids.contains(&rel_id) {
                 continue;
             }
-            if !self.reserve_rel(cap) {
-                break;
+            if self.reserve_rel(cap) {
+                self.rel_ids.insert(rel_id);
             }
-            self.rel_ids.insert(rel_id);
+        }
+    }
+
+    /// Bounded single recovery pass for an owner whose local `rel_ids` cap tripped on an earlier
+    /// occurrence of a `customXml` ID that a later `contentPart` element exempted. Replays only
+    /// candidate relationship-ID collection against the settled `exempt_ids` set without emitting
+    /// findings or altering `binding_ids`, `store_id`, or `uncertain_rel`.
+    fn rescan_rel_ids(&mut self, text: &str, limits: crate::Limits, scope: &CustomXmlUsageScope, exempt_ids: &HashSet<RelId>) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.rel_ids*3,type.HashSet*2,type.Vec*1";
+            scope: "Single bounded recovery pass for candidate relationship IDs displaced by a later-exempted ID";
+            loss: "XML event budget or local relationship-ID fact cap";
+            fallback: "Skip finalized exempt IDs and rebuild rel_ids from scratch up to the local fact cap";
+            package_loss: "independent";
+        }
+
+        const VML_OFFICE: &[u8] = b"urn:schemas-microsoft-com:office:office";
+        const STRICT_REL: &[u8] = b"http://purl.oclc.org/ooxml/officeDocument/relationships";
+
+        self.rel_ids = HashSet::new();
+        self.rel_ids_capped = false;
+        let mut buf = Vec::new();
+        let mut reader = XmlReader::new(text);
+        let mut events = 0usize;
+        while events < limits.events {
+            events += 1;
+            let ev = match reader.read_event_into(&mut buf) {
+                Ok(ev) => ev,
+                Err(_) => break,
+            };
+            match ev {
+                Event::Eof => break,
+                Event::Start(e) | Event::Empty(e) => {
+                    let resolver = reader.resolver();
+                    for attr in e.attributes().flatten() {
+                        let name = attr.key.local_name();
+                        let name = name.as_ref();
+                        let namespace = match resolver.resolve_attribute(attr.key).0 {
+                            ResolveResult::Bound(Namespace(namespace)) => namespace,
+                            ResolveResult::Unknown(_) | ResolveResult::Unbound => continue,
+                        };
+                        let legacy = namespace == VML_OFFICE && name == b"relid";
+                        if namespace != NS_R.as_bytes() && namespace != STRICT_REL && !legacy {
+                            continue;
+                        }
+                        let Some(val) = crate::xml::attr_value(&attr).and_then(AttrValue::into_operative) else {
+                            continue;
+                        };
+                        let rel_id: RelId = val.into();
+                        if scope.flags_for(&rel_id) == 0 || exempt_ids.contains(&rel_id) || self.rel_ids.contains(&rel_id) {
+                            continue;
+                        }
+                        if !self.reserve_rel(limits.facts) {
+                            return;
+                        }
+                        self.rel_ids.insert(rel_id);
+                    }
+                }
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    fn finalize_exempt_rel_ids(
+        &mut self,
+        text: &str,
+        syntax_complete: bool,
+        limits: crate::Limits,
+        scope: &CustomXmlUsageScope,
+        exempt: &ExemptTracker,
+    ) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.exempt_cp_ids*2";
+            scope: "Finalize per-part relationship-ID set after covered contentPart exemptions settle";
+            loss: "XML event budget or local relationship-ID fact cap";
+            fallback: "Run one bounded recovery pass when a local cap tripped alongside settled exemptions, or compact storage after mid-scan removals";
+            package_loss: "independent";
+        }
+
+        if syntax_complete && self.rel_ids_capped && !exempt.exempt_cp_ids.is_empty() {
+            self.rescan_rel_ids(text, limits, scope, &exempt.exempt_cp_ids);
+        } else if exempt.removed_any {
+            self.retain_rel_ids(|_| true);
         }
     }
 
@@ -1886,6 +1984,7 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
     }
 
     let mut buf = Vec::new();
+    let mut exempt_cp = ExemptTracker::default();
     let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
     let mut out = PartScan {
         custom_xml_usage: CustomXmlUsage::default(),
@@ -1993,7 +2092,13 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &[]);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
-                out.custom_xml_usage.observe((&id, is_root, was_suppressed), &attrs, reader.resolver(), acc.limits.facts, usage_scope);
+                out.custom_xml_usage.observe(
+                    (&id, is_root, was_suppressed),
+                    &attrs,
+                    reader.resolver(),
+                    acc.limits.facts,
+                    (usage_scope, &mut exempt_cp),
+                );
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 check_dml_coordinates(&mut state, &id, &attrs, part, &mut out, acc);
                 if !was_suppressed {
@@ -2055,7 +2160,13 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &decls);
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
-                out.custom_xml_usage.observe((&id, is_root, was_suppressed), &attrs, reader.resolver(), acc.limits.facts, usage_scope);
+                out.custom_xml_usage.observe(
+                    (&id, is_root, was_suppressed),
+                    &attrs,
+                    reader.resolver(),
+                    acc.limits.facts,
+                    (usage_scope, &mut exempt_cp),
+                );
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 check_dml_coordinates(&mut state, &id, &attrs, part, &mut out, acc);
                 if !was_suppressed {
@@ -2183,6 +2294,7 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
     let scan_complete = xml_walk_complete && !state.fact_capped && !state.refs_capped && !skipped_content && !entity_refs.unchecked_replacement;
     out.facts_complete = scan_complete;
     out.syntax_complete = xml_walk_complete && !entity_refs.unchecked_replacement;
+    out.custom_xml_usage.finalize_exempt_rel_ids(text, out.syntax_complete, acc.limits, usage_scope, &exempt_cp);
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {
