@@ -11,6 +11,7 @@
 //! below the UI.
 
 use craft::color_ui::ui::{ColorPickerDialog, ColorPickerDialogLayout, ColorPickerResult, ColorPickerTab};
+use craft::drawingml::color::{STANDARD_COLORS, SchemeSlot};
 use craft::keymap::CommandRef;
 use craft::theme::Srgba;
 use craft::ui::buttons::{SplitButton, SplitMenu};
@@ -49,20 +50,6 @@ const THEME_COLUMNS: [usize; THEME_PER_ROW] = [1, 0, 3, 2, 4, 5, 6, 7, 8, 9];
 /// The rows of the theme colours: each column's colour, then three tints, a share of the way to
 /// white, and two shades, a share of the way to black (as v0.19.1 drew them).
 const THEME_ROWS: [f32; 6] = [0.0, 0.8, 0.6, 0.4, -0.25, -0.5];
-
-/// The Standard Colors row.
-const STANDARD_COLORS: [Rgb; THEME_PER_ROW] = [
-    Rgb(0xC0, 0x00, 0x00),
-    Rgb(0xFF, 0x00, 0x00),
-    Rgb(0xFF, 0xC0, 0x00),
-    Rgb(0xFF, 0xFF, 0x00),
-    Rgb(0x92, 0xD0, 0x50),
-    Rgb(0x00, 0xB0, 0x50),
-    Rgb(0x00, 0xB0, 0xF0),
-    Rgb(0x00, 0x70, 0xC0),
-    Rgb(0x00, 0x20, 0x60),
-    Rgb(0x70, 0x30, 0xA0),
-];
 
 /// Rings of the Standard tab's honeycomb around its white centre.
 const HONEYCOMB_RINGS: i32 = 6;
@@ -129,12 +116,43 @@ fn tint(c: Rgb, k: f32) -> Rgb {
     Rgb(f(c.0), f(c.1), f(c.2))
 }
 
+/// A swatch: its name, which tells it from the other swatches of its colour, and that colour.
+type NamedColor = (Label, Rgb);
+
+/// The swatch of `c` called `name`, with the colour's `#RRGGBB` after that.
+fn named_color(name: &str, c: Rgb) -> NamedColor {
+    (crate::i18n::fmt(tl!("{name}, {hex}"), &[("name", name), ("hex", &format!("#{}", c.hex()))]).into(), c)
+}
+
+/// The name of a theme colour. The accents go through one template, as other numbered names do.
+fn slot_name(slot: SchemeSlot) -> String {
+    match slot.label().strip_prefix("Accent ") {
+        Some(n) => crate::i18n::fmt(tl!("Accent {n}"), &[("n", n)]),
+        None => tl!(slot.label()).to_string(),
+    }
+}
+
 /// The theme swatches row by row, and how many lie in a row: each column's theme colour over its
-/// tints and shades. A theme short of colours has fewer columns.
-fn theme_swatches(theme: &[Rgb]) -> (Vec<Rgb>, usize) {
-    let columns: Vec<Rgb> = THEME_COLUMNS.iter().filter_map(|&i| theme.get(i).copied()).collect();
-    let rows = THEME_ROWS.iter().flat_map(|&k| columns.iter().map(move |&c| tint(c, k))).collect();
-    (rows, columns.len())
+/// tints and shades. A theme short of colours has fewer columns. White and black get the same rows
+/// as the other colours (DrawingML's own variants differ there), so several swatches are white or
+/// black: each is named by its slot in the theme and its row.
+fn theme_swatches(theme: &[Rgb]) -> (Vec<NamedColor>, usize) {
+    let columns: Vec<(String, Rgb)> = THEME_COLUMNS.iter().filter_map(|&i| Some((slot_name(*SchemeSlot::THEME.get(i)?), *theme.get(i)?))).collect();
+    let mut cells = Vec::with_capacity(columns.len() * THEME_ROWS.len());
+    for k in THEME_ROWS {
+        let variant = (k != 0.0).then(|| {
+            let template = if k > 0.0 { tl!("Lighter {percent}%") } else { tl!("Darker {percent}%") };
+            crate::i18n::fmt(template, &[("percent", &format!("{:.0}", k.abs() * 100.0))])
+        });
+        for (slot, c) in &columns {
+            let name = match &variant {
+                Some(variant) => crate::i18n::fmt(tl!("{slot}, {variant}"), &[("slot", slot), ("variant", variant)]),
+                None => slot.clone(),
+            };
+            cells.push(named_color(&name, tint(*c, k)));
+        }
+    }
+    (cells, columns.len())
 }
 
 /// The framework colour of a document colour.
@@ -341,22 +359,23 @@ pub struct ColorPick {
 fn swatch_table(
     ui: &mut Ui,
     name: &str,
-    colors: &[Rgb],
+    colors: &[NamedColor],
     per_row: usize,
     current: Option<Rgb>,
 ) -> (Option<Rgb>, craft::behavior::Preview<Rgb>, egui::Response) {
     use craft::behavior::Preview;
-    let swatches: Vec<(Label, Srgba)> = colors.iter().map(|c| (Label::from(format!("#{}", c.hex())), srgba(*c))).collect();
+    let swatches: Vec<(Label, Srgba)> = colors.iter().map(|(label, c)| (label.clone(), srgba(*c))).collect();
+    let color = |i: usize| colors.get(i).map(|(_, c)| *c);
     let out = SwatchTable::new(name.to_string(), &swatches)
         .per_row(per_row)
         .spacing(SwatchSpacing::Rows)
         .hairline(true)
         .tips(true)
-        .marks(|i: &usize| CellMarks::default().edge(colors.get(*i).copied() == current && current.is_some()))
+        .marks(|i: &usize| CellMarks::default().edge(color(*i) == current && current.is_some()))
         .show_all(ui);
-    let picked = out.selected.and_then(|i| colors.get(i).copied());
+    let picked = out.selected.and_then(color);
     let preview = match out.preview {
-        Preview::Shows(i) => colors.get(i).map_or(Preview::Unchanged, |c| Preview::Shows(*c)),
+        Preview::Shows(i) => color(i).map_or(Preview::Unchanged, Preview::Shows),
         Preview::Ended => Preview::Ended,
         _ => Preview::Unchanged,
     };
@@ -376,7 +395,7 @@ fn merge_preview(a: craft::behavior::Preview<Rgb>, b: craft::behavior::Preview<R
 
 /// One section of swatches: its caption, in small muted type over the start of the grid, then, a row gap below it,
 /// the table it names.
-fn section(ui: &mut Ui, caption: &str, colors: &[Rgb], per_row: usize, current: Option<Rgb>) -> (Option<Rgb>, craft::behavior::Preview<Rgb>) {
+fn section(ui: &mut Ui, caption: &str, colors: &[NamedColor], per_row: usize, current: Option<Rgb>) -> (Option<Rgb>, craft::behavior::Preview<Rgb>) {
     let mut out = (None, craft::behavior::Preview::Unchanged);
     Stack::new().gap(Gap::Row).show(ui, |ui, _| {
         let _ = Text::new(caption.to_string()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
@@ -391,15 +410,18 @@ fn section(ui: &mut Ui, caption: &str, colors: &[Rgb], per_row: usize, current: 
 /// the selection mark.
 fn swatches(ui: &mut Ui, palette: &Palette, current: Option<Rgb>) -> (Option<Rgb>, craft::behavior::Preview<Rgb>) {
     let (theme, columns) = theme_swatches(&palette.theme);
+    let standard = STANDARD_COLORS.map(|(c, name)| named_color(tl!(name), Rgb(c.r, c.g, c.b)));
+    // A recent colour goes by its `#RRGGBB` alone.
+    let recent: Vec<NamedColor> = palette.recent.iter().map(|c| (Label::from(format!("#{}", c.hex())), *c)).collect();
     let mut picked = None;
     let mut preview = craft::behavior::Preview::Unchanged;
-    let mut sections: Vec<(&str, &[Rgb], usize)> = Vec::new();
+    let mut sections: Vec<(&str, &[NamedColor], usize)> = Vec::new();
     if !theme.is_empty() {
         sections.push((tl!("Theme Colors"), &theme, columns));
     }
-    sections.push((tl!("Standard Colors"), &STANDARD_COLORS, THEME_PER_ROW));
+    sections.push((tl!("Standard Colors"), &standard, THEME_PER_ROW));
     if !palette.recent.is_empty() {
-        sections.push((tl!("Recent Colors"), &palette.recent, RECENT_MAX));
+        sections.push((tl!("Recent Colors"), &recent, RECENT_MAX));
     }
     // The sections a section gap apart, as the captioned groups of a drop-down.
     Stack::new().gap(Gap::Section).show(ui, |ui, _| {

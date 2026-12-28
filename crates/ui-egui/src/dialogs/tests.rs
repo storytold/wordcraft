@@ -1982,8 +1982,8 @@ fn dialogs_their_tabs_and_colour_fields_say_what_they_are() {
     // The framework's split field has a face and a menu arrow; the latter opens the palette.
     h.query_all_by_role_and_label(Role::Button, "Font color: Automatic").last().expect("named colour field").click();
     h.run_steps(3);
-    assert!(h.query_by_label("#5B3A8E").is_some(), "the swatches say their colour");
-    h.get_by_label("#5B3A8E").click();
+    assert!(h.query_by_label("Text/Background - Dark 1, #5B3A8E").is_some(), "the swatches say their colour");
+    h.get_by_label("Text/Background - Dark 1, #5B3A8E").click();
     h.run_steps(3);
     assert!(h.query_all_by_role_and_label(Role::Button, "Font color: #5B3A8E").next().is_some(), "the field says the colour picked");
 }
@@ -2007,7 +2007,7 @@ fn colour_fields_say_their_label_and_colour_in_the_interface_language() {
     }
     h.query_all_by_role_and_label(Role::Button, "Fill No Color").last().expect("shading colour field").click();
     h.run_steps(3);
-    h.get_by_label("#5B3A8E").click();
+    h.get_by_label("Text/Background - Dark 1, #5B3A8E").click();
     h.run_steps(3);
     assert!(h.query_all_by_role_and_label(Role::Button, "Fill #5B3A8E").next().is_some());
     let ctx = h.ctx.clone();
@@ -2021,7 +2021,8 @@ fn colour_fields_say_their_label_and_colour_in_the_interface_language() {
     // Draw the shared app field directly: the app frame selects its configured language.
     crate::i18n::apply_language(crate::i18n::fixture_lang(
         "x-fixture",
-        "\tFont color:\tFont-color-FX:\n\tAutomatic\tAutomatic-FX\n\tFill\tFill-FX\n\tNo Color\tNo-Color-FX\n",
+        "\tFont color:\tFont-color-FX:\n\tAutomatic\tAutomatic-FX\n\tFill\tFill-FX\n\tNo Color\tNo-Color-FX\n\
+         \tDark Red\tDark-Red-FX\n\tAccent {n}\tAccent-FX {n}\n\t{name}, {hex}\t{hex} / {name}\n",
     ));
     let mut h = crate::test_harness::builder().with_size(egui::vec2(600.0, 300.0)).build_ui_state(
         |ui, values: &mut [String; 2]| {
@@ -2036,7 +2037,8 @@ fn colour_fields_say_their_label_and_colour_in_the_interface_language() {
                 color_field(ui, &Label::from(tl!("Font color:")), &mut values[0], &empty, &Palette::default());
             });
             ui.push_id("fill", |ui| {
-                color_field(ui, &Label::from(tl!("Fill")), &mut values[1], &ColorFieldEmpty::NoColor, &Palette::default());
+                let palette = Palette { theme: vec![wordcraft_doc::Rgb(0x5B, 0x3A, 0x8E); 5], recent: Vec::new() };
+                color_field(ui, &Label::from(tl!("Fill")), &mut values[1], &ColorFieldEmpty::NoColor, &palette);
             });
         },
         ["auto".to_string(), String::new()],
@@ -2046,7 +2048,16 @@ fn colour_fields_say_their_label_and_colour_in_the_interface_language() {
         .into_iter()
         .map(|name| (name, h.query_all_by_role_and_label(Role::Button, name).next().is_some()))
         .collect();
+    // The swatches too, and a language can put the colour first. The font's palette has no theme and shows Standard
+    // Colors alone; the fill's stops at accent 1, and its five columns have one colour.
+    for (field, swatch) in [("Font-color-FX: Automatic-FX", "#C00000 / Dark-Red-FX"), ("Fill-FX No-Color-FX", "#5B3A8E / Accent-FX 1")] {
+        h.query_all_by_role_and_label(Role::Button, field).last().expect("translated field").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ListBoxOption, swatch).click();
+        h.run_steps(3);
+    }
     crate::i18n::apply_language(crate::i18n::Lang::EN);
+    assert_eq!(*h.state(), ["C00000", "5B3A8E"], "each field takes its swatch's colour");
     for (name, present) in found {
         assert!(present, "the translated field is {name}");
     }

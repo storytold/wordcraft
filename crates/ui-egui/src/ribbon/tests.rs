@@ -804,6 +804,34 @@ fn the_font_color_drop_down_shows_its_sections_under_captions_in_order() {
     assert!(rect_named(&h, "More Colors…", |role| role == Role::MenuItem).top() >= above - 0.5, "More Colors… comes last");
 }
 
+/// #7938: white's tints are white too, and a theme colour can also be a standard and a recent one. Each swatch of the
+/// Font Color drop-down has a name of its own all the same, and swatches of one colour apply that colour.
+#[test]
+fn swatches_of_one_colour_have_names_of_their_own_and_apply_that_colour() {
+    use egui::accesskit::Role;
+    let mut doc = wordcraft_doc::Document::new();
+    doc.settings.theme_colors[4] = wordcraft_doc::Rgb(0xC0, 0x00, 0x00);
+    let mut app = WordApp::new(Session::new(doc), crate::Services::default());
+    app.ui.recent_colors = vec!["C00000".into(), "FFFFFF".into()];
+    app.run("document.setText", json!({"text": "One colour, three swatches"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    let colour = |h: &Harness| wordcraft_engine::cmd::format::state(&h.state().session).get("color").cloned();
+    click_button(&mut h, &font_color_options());
+    let names: Vec<String> = h.query_all(By::new().role(Role::ListBoxOption)).filter_map(|n| n.accesskit_node().label()).collect();
+    let repeated: Vec<&String> = names.iter().enumerate().filter(|(at, name)| names[..*at].contains(name)).map(|(_, name)| name).collect();
+    assert!(repeated.is_empty(), "of {} swatches these repeat a name: {repeated:?}", names.len());
+    for picked in ["Accent 1, #C00000", "Dark Red, #C00000", "#C00000"] {
+        h.get_by_role_and_label(Role::ListBoxOption, picked).click();
+        crate::test_harness::frames(&mut h, 3);
+        assert_eq!(colour(&h), Some(json!("C00000")), "{picked} applies its colour");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        assert_ne!(colour(&h), Some(json!("C00000")), "the next pick starts without it");
+        click_button(&mut h, &font_color_options());
+    }
+}
+
 /// #7938: the theme colours lie in ten columns, each a theme colour over its tints and shades as v0.19.1 drew them:
 /// three rows lighter by 80, 60 and 40 per cent of the way to white, then two darker by 25 and 50 per cent. The
 /// columns are light 1, dark 1, light 2, dark 2 and the six accents; the hyperlink colours are not among them.
@@ -842,11 +870,12 @@ fn theme_colours_lie_in_ten_columns_over_their_tints_and_shades() {
         };
         u8::try_from(shifted).expect("a channel")
     };
+    let variants = ["", ", Lighter 80%", ", Lighter 60%", ", Lighter 40%", ", Darker 25%", ", Darker 50%"];
     let expected: Vec<String> = (0..6)
         .flat_map(|row| {
             [1, 0, 3, 2, 4, 5, 6, 7, 8, 9].into_iter().map(move |i: usize| {
-                let c = theme[i];
-                format!("#{}", Rgb(shift(c.0, row), shift(c.1, row), shift(c.2, row)).hex())
+                let (c, slot) = (theme[i], craft::drawingml::color::SchemeSlot::THEME[i].label());
+                format!("{slot}{}, #{}", variants[row], Rgb(shift(c.0, row), shift(c.1, row), shift(c.2, row)).hex())
             })
         })
         .collect();
@@ -875,15 +904,15 @@ fn keys_walk_a_theme_column_then_tab_on_to_standard_colors() {
     click_button(&mut h, &font_color_options());
     h.get_by_role_and_label(Role::ListBox, "Theme Colors").query_all(By::new().role(Role::ListBoxOption)).next().expect("a theme colour").focus();
     crate::test_harness::frames(&mut h, 2);
-    assert_eq!(focused_swatch(&h).as_deref(), Some("#FFFFFF"), "the first column is light 1");
-    for _ in 0..5 {
+    assert_eq!(focused_swatch(&h).as_deref(), Some("Text/Background - Light 1, #FFFFFF"), "the first column is light 1");
+    for row in ["Lighter 80%, #FFFFFF", "Lighter 60%, #FFFFFF", "Lighter 40%, #FFFFFF", "Darker 25%, #BFBFBF", "Darker 50%, #7F7F7F"] {
         h.key_press(egui::Key::ArrowDown);
         crate::test_harness::frames(&mut h, 2);
+        assert_eq!(focused_swatch(&h), Some(format!("Text/Background - Light 1, {row}")), "Down goes to the next of light 1's tints and shades");
     }
-    assert_eq!(focused_swatch(&h).as_deref(), Some("#7F7F7F"), "five Downs reach light 1's darkest shade");
     h.key_press(egui::Key::Tab);
     crate::test_harness::frames(&mut h, 2);
-    assert_eq!(focused_swatch(&h).as_deref(), Some("#C00000"), "Tab moves on to Standard Colors, at its first swatch");
+    assert_eq!(focused_swatch(&h).as_deref(), Some("Dark Red, #C00000"), "Tab moves on to Standard Colors, at its first swatch");
     h.key_press(egui::Key::Space);
     crate::test_harness::frames(&mut h, 3);
     let colour = wordcraft_engine::cmd::format::state(&h.state().session).get("color").cloned();
@@ -903,7 +932,7 @@ fn table_shading_split_keeps_palette_and_apply_separate() {
     app.canvas.last_shading = "0070C0".into();
     let mut h = tab_harness(app, "Table Design");
     let palette_open = |h: &Harness| h.query_by_label_contains("No Color").is_some();
-    // A swatch of the document theme's palette (the Craft theme has no pure red); swatches are named by their hex.
+    // A swatch of the document theme's palette (the Craft theme has no pure red); a swatch's name ends in its hex.
     let red = wordcraft_doc::Rgb(0xE9, 0x71, 0x32);
     let original = first_cell_shading(h.state());
     click_button(&mut h, &shading_options());
