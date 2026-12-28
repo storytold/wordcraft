@@ -12,11 +12,13 @@ story and block container. One exact default empty paragraph, as produced by
 `wordcraft_engine::cmd::table::join_next_unavailable(&session)` for the same
 reason. Dispatch resolves the live caret and target again. No table/block index
 returned by a previous menu or query is trusted. `Session::why_disabled` also
-uses the same compatibility gate.
+uses the same compatibility gate. While Markdown Source is open neither command
+applies its draft: the join is unavailable until the view is closed.
 
 The tables need identical table properties and column grids. Cell widths may
 differ from the grid (word processors round each to twips on their own) as long
-as the joined table lays its columns out where both tables had them. Row grid coverage includes skipped columns and
+as the joined table lays its columns out where both tables had them, scaled to
+the table's own width, to within two twips. Row grid coverage includes skipped columns and
 horizontal spans. Direct row, cell, paragraph and character properties are
 moved unchanged, together with their blocks and inline relationships. Nested
 tables and joins inside a shared nested cell are supported within the existing
@@ -49,7 +51,9 @@ The following are deliberately unavailable rather than silently reconciled:
 - Nonzero inter-table spacing, different outside/inside horizontal table borders,
   or conflicting cell borders facing the boundary: a join must not erase lines.
 - Automatically sized tables that a join could resize: without column widths, sized
-  as a share of the page, or with a column wider than declared for its contents.
+  as a share of the page, with a column wider than declared for its contents, or with
+  cells that ask for more than the table's width, in either table or in both together.
+  Every paragraph is measured, so tables with over 4,000 of them are refused too.
   AutoFit looks at every row, so those columns could move. The others join.
 - Percentage cell widths, cell widths that change the columns when the rows are
   put together, and incompatible start origins from the first cell.
@@ -80,4 +84,4 @@ are saved and reopened independently in ODT and DOCX.
 | Revision | Change |
 | --- | --- |
 | 2026-11-11 | Added the explicit engine join and live availability API with a conservative compatibility policy. |
-| 2026-12-28 | Automatically sized tables join while no column moves; cell widths rounded apart from the grid no longer prevent a join. |
+| 2026-12-28 | Automatically sized tables join while no column moves; cell widths rounded apart from the grid no longer prevent a join. The checks measure every row and use the columns and start origins that layout resolves; the status leaves an open Markdown draft alone. |

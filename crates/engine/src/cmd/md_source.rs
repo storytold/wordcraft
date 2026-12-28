@@ -398,7 +398,7 @@ pub(crate) fn before_command(s: &mut Session, id: &str, mutates: bool) -> Result
         s.run(TOGGLE, &json!({"value": false}))?;
     } else if let Some(why) = refusal(s, id, mutates) {
         return Err(CmdError::Disabled(format!("{id}: {why}")));
-    } else if !id.starts_with("caret.") && !id.starts_with("select.") && !id.starts_with("view.") {
+    } else if id != "table.joinNextStatus" && !id.starts_with("caret.") && !id.starts_with("select.") && !id.starts_with("view.") {
         apply(s);
     }
     Ok(())

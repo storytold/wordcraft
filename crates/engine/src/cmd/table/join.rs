@@ -30,6 +30,9 @@ pub(super) fn status(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 fn target(s: &Session) -> Result<Target, &'static str> {
+    if s.md_source.is_some() {
+        return Err("leave Markdown Source before joining tables");
+    }
     if s.math.is_some() {
         return Err("leave equation editing before joining tables");
     }
@@ -85,7 +88,7 @@ fn target(s: &Session) -> Result<Target, &'static str> {
     if first.props != second.props {
         return Err("the tables have different table settings or styles");
     }
-    stable_boundary(s, first, second)?;
+    stable_boundary(s, first, second, tp.0.len() > 1)?;
     if caption(&s.doc, tp.last().checked_sub(1).and_then(|i| blocks.get(i)).map(Arc::as_ref))
         || caption(&s.doc, blocks.get(ni.saturating_add(1)).map(Arc::as_ref))
     {
@@ -178,7 +181,7 @@ fn caption(doc: &Document, block: Option<&Block>) -> bool {
         })
 }
 
-fn stable_boundary(s: &Session, first: &Table, second: &Table) -> Result<(), &'static str> {
+fn stable_boundary(s: &Session, first: &Table, second: &Table, in_cell: bool) -> Result<(), &'static str> {
     for t in [first, second] {
         if t.props.space_before.is_some_and(|v| v != 0.0) || t.props.space_after.is_some_and(|v| v != 0.0) {
             return Err("table spacing needs an explicit join policy first");
@@ -190,13 +193,13 @@ fn stable_boundary(s: &Session, first: &Table, second: &Table) -> Result<(), &'s
         if borders.top != borders.between || borders.bottom != borders.between {
             return Err("the outside and inside horizontal table borders differ");
         }
-        stable_width(&s.doc, t)?;
+        stable_width(t)?;
     }
-    same_columns(first, second)?;
+    same_columns(&s.doc, first, second)?;
     // Start-aligned tables can have different origins even with equal table properties:
-    // the first cell's border (current mode), or margin (legacy mode), contributes to x.
+    // the first row's borders or margins contribute to x, as layout resolves them.
     if !matches!(first.props.align, Some(wordcraft_doc::props::Align::Center | wordcraft_doc::props::Align::Right)) {
-        let (a, b) = (start_offset(s, first), start_offset(s, second));
+        let (a, b) = (wordcraft_layout::table_start_offset(&s.doc, first, in_cell), wordcraft_layout::table_start_offset(&s.doc, second, in_cell));
         if !a.is_finite() || !b.is_finite() || (a - b).abs() > 0.01 {
             return Err("the first cells give the tables different start origins");
         }
@@ -218,10 +221,7 @@ fn stable_boundary(s: &Session, first: &Table, second: &Table) -> Result<(), &'s
     Ok(())
 }
 
-fn stable_width(doc: &Document, t: &Table) -> Result<(), &'static str> {
-    if !t.props.fixed {
-        autofit_keeps_grid(doc, t)?;
-    }
+fn stable_width(t: &Table) -> Result<(), &'static str> {
     // A percentage is a share of the page, not of the grid.
     let sized = |c: &wordcraft_doc::Cell| c.props.width_pct.is_none() && c.props.width.is_none_or(|v| v.is_finite() && v > 0.0);
     if t.rows.iter().flat_map(|r| &r.cells).all(sized) { Ok(()) } else { Err(CELL_WIDTHS) }
@@ -233,51 +233,33 @@ const CELL_WIDTHS: &str = "preferred cell widths must agree with the column grid
 /// joining can bring back a grid that one of the tables wasn't using. Widths that differ from the
 /// grid are fine as long as the columns stay where they were: word processors round each cell and
 /// each column to twips on their own, so most saved tables differ by one.
-fn same_columns(first: &Table, second: &Table) -> Result<(), &'static str> {
+fn same_columns(doc: &Document, first: &Table, second: &Table) -> Result<(), &'static str> {
     const TWO_TWIPS: f32 = 0.1;
     let mut joined = first.clone();
     joined.rows.extend(second.rows.iter().cloned());
-    let columns = wordcraft_layout::declared_columns(&joined);
-    let kept = |t: &Table| {
-        let own = wordcraft_layout::declared_columns(t);
-        own.len() == columns.len() && own.iter().zip(&columns).all(|(a, b)| (a - b).abs() <= TWO_TWIPS + 0.01)
-    };
-    if kept(first) && kept(second) { Ok(()) } else { Err(CELL_WIDTHS) }
-}
-
-/// AutoFit considers all rows, so concatenating two independently fitted tables can change both
-/// grids. With preferred widths the grid stands while every column holds its longest word (see
-/// layout's `autofit`): when that is true of both tables, it is true of the joined one.
-fn autofit_keeps_grid(doc: &Document, t: &Table) -> Result<(), &'static str> {
-    // A share of the page, or no width at all, sizes the columns from outside the grid.
-    if t.props.width_pct.is_some() || (t.props.width.is_none() && t.rows.iter().all(|r| r.cells.iter().all(|c| c.props.width.is_none()))) {
-        return Err("automatic sizing without column widths can't be kept when joining tables");
-    }
-    let grid = wordcraft_layout::declared_columns(t);
-    let total: f32 = grid.iter().sum();
-    let scale = t.props.width.filter(|w| w.is_finite() && *w > 0.0).map_or(1.0, |w| w / total.max(1.0));
-    let content = wordcraft_layout::measure_table_columns(doc, t);
-    if content.len() != grid.len() || content.iter().zip(&grid).any(|((min, _), w)| *min > w * scale + 0.01) {
-        return Err("automatic sizing widens a column for its contents, which joining would change");
+    let edges = column_edges(doc, &joined)?;
+    for t in [first, second] {
+        let own = column_edges(doc, t)?;
+        if own.len() != edges.len() || own.iter().zip(&edges).any(|(a, b)| (a - b).abs() > TWO_TWIPS + 0.01) {
+            return Err(CELL_WIDTHS);
+        }
     }
     Ok(())
 }
 
-fn start_offset(s: &Session, t: &Table) -> f32 {
-    if s.doc.settings.effective_compat_mode() < 15 {
-        return -wordcraft_layout::cell_margins(&s.doc, t, 0, 0)[1];
-    }
-    let mut borders = t.props.style.as_deref().and_then(|id| s.doc.styles.table_style(id)).and_then(|st| st.parts.borders).unwrap_or_default();
-    if let Some(own) = t.props.borders {
-        borders.overlay(&own);
-    }
-    t.rows
-        .first()
-        .and_then(|r| r.cells.first())
-        .and_then(|c| c.props.borders.and_then(|b| b.left))
-        .or(borders.left)
-        .filter(wordcraft_doc::props::Border::is_visible)
-        .map_or(0.0, |b| b.width.clamp(0.0, 12.0) / 2.0)
+/// The right edges of the table's columns as layout resolves them, scaled to the table's own
+/// width. AutoFit considers all rows, so where it moves a column, joining could move it again:
+/// those tables aren't joined.
+fn column_edges(doc: &Document, t: &Table) -> Result<Vec<f32>, &'static str> {
+    let columns = if t.props.fixed { wordcraft_layout::fixed_columns(t) } else { wordcraft_layout::autofit_kept_columns(doc, t) };
+    let columns = columns.ok_or(if t.props.fixed { CELL_WIDTHS } else { "automatic sizing could move the columns when joining these tables" })?;
+    Ok(columns
+        .iter()
+        .scan(0.0f32, |x, w| {
+            *x += w;
+            Some(*x)
+        })
+        .collect())
 }
 
 fn row_styles(parts: &TableStyleParts) -> Result<(), &'static str> {
