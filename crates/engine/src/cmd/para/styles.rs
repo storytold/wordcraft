@@ -180,6 +180,34 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// The indents a paragraph whose list comes from its style gets over its list level's: those of
+/// the style giving the list and the ones based on it. Once the paragraph holds the number itself
+/// the level's indents replace them, so a paragraph that keeps its number takes them directly.
+fn indents_over_level(sheet: &wordcraft_doc::styles::StyleSheet, props: &ParaProps) -> ParaProps {
+    let style = props.style.as_deref().unwrap_or("Normal");
+    let (left, first) = sheet.indents_over_list(style);
+    let have = sheet.para_style_props(style).0;
+    let mut out = ParaProps::default();
+    if left {
+        (out.indent_left, out.indent_left_chars) = (have.indent_left, have.indent_left_chars);
+    }
+    if first {
+        (out.indent_first, out.indent_first_chars) = (have.indent_first, have.indent_first_chars);
+    }
+    out
+}
+
+/// Give `props` the indents `kept` holds, where it sets none of its own.
+fn take_indents(props: &mut ParaProps, kept: &ParaProps) {
+    let unset = |v: Option<f32>, chars: Option<f32>| v.is_none() && chars.is_none_or(|c| c == 0.0);
+    if unset(props.indent_left, props.indent_left_chars) {
+        (props.indent_left, props.indent_left_chars) = (kept.indent_left, kept.indent_left_chars);
+    }
+    if unset(props.indent_first, props.indent_first_chars) {
+        (props.indent_first, props.indent_first_chars) = (kept.indent_first, kept.indent_first_chars);
+    }
+}
+
 pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     let name = p::req_str(v, "name")?.trim().to_string();
     if name.is_empty() {
@@ -233,18 +261,22 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
         .into_iter()
         .filter_map(|path| {
             let props = &s.doc.para(story, &path)?.props;
-            let own = match props.numbering {
-                Some(n) => Some(n).filter(|n| n.num == 0 || Some(*n) != list),
-                None => s.doc.styles.resolve_para(props).numbering.filter(|n| n.num != 0 && Some(*n) != list),
-            }?;
-            Some((path, own))
+            let (own, indents) = match props.numbering {
+                Some(n) => (Some(n).filter(|n| n.num == 0 || Some(*n) != list)?, ParaProps::default()),
+                None => {
+                    (s.doc.styles.resolve_para(props).numbering.filter(|n| n.num != 0 && Some(*n) != list)?, indents_over_level(&s.doc.styles, props))
+                }
+            };
+            Some((path, own, indents))
         })
         .collect();
     Arc::make_mut(&mut s.doc.styles).upsert(st);
     apply_style(s, &json!({"style": id}))?;
     if list.is_some() {
-        for (path, own) in others {
-            s.doc.para_mut(story, &path)?.props.numbering = Some(own);
+        for (path, own, indents) in others {
+            let props = &mut s.doc.para_mut(story, &path)?.props;
+            props.numbering = Some(own);
+            take_indents(props, &indents);
         }
     }
     Ok(json!({"id": id}))
@@ -590,9 +622,10 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
     let inherited = para.props.numbering.is_none();
     let list = numbering.filter(|_| target.kind == StyleKind::Paragraph && id != "Normal" && !target.default && !(inherited && para_style == id));
     // The selected paragraphs, and the list each keeps when it comes from a style other than the
-    // target, read before the target or the styles inheriting from it change.
+    // target, with the indents that style gave it over the level's, read before the target or the
+    // styles inheriting from it change.
     let paths = crate::cmd::selected_paths(s);
-    let kept: Vec<Option<NumRef>> = paths
+    let kept: Vec<Option<(NumRef, ParaProps)>> = paths
         .iter()
         .map(|path| {
             let props = &s.doc.para(a.story, path)?.props;
@@ -600,7 +633,8 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
             if list.is_none() || props.numbering.is_some() || props.style.as_deref().unwrap_or("Normal") == id {
                 return None;
             }
-            sheet.resolve_para(props).numbering.filter(|n| n.num != 0 && Some(*n) != list)
+            let own = sheet.resolve_para(props).numbering.filter(|n| n.num != 0 && Some(*n) != list)?;
+            Some((own, indents_over_level(sheet, props)))
         })
         .collect();
     if list.is_some() {
@@ -649,8 +683,9 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
         for (path, kept) in paths.into_iter().zip(kept) {
             let p = s.doc.para_mut(a.story, &path)?;
             p.props.style = Some(id.clone());
-            if let Some(own) = kept {
+            if let Some((own, indents)) = kept {
                 p.props.numbering = Some(own);
+                take_indents(&mut p.props, &indents);
             }
             if list.is_some() && p.props.numbering == list {
                 p.props.numbering = None;

@@ -239,3 +239,25 @@ fn putting_a_tracked_styles_inherited_list_back_makes_it_inherit_again() {
     assert!(h2.para_change.is_none(), "{:?}", h2.para_change);
     assert!(h2.numbering_from_base && !h2.old_numbering_from_base);
 }
+
+#[test]
+fn an_item_keeping_its_number_from_another_style_keeps_that_styles_indents() {
+    for create in [false, true] {
+        let mut s = list_then_plain();
+        let other = with_heading_item(&mut s);
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading1").unwrap().para.indent_left = Some(72.0);
+        let at = |s: &Session| {
+            let p = s.doc.para_at(&Pos::body(2, 0)).unwrap();
+            (p.props.numbering, p.props.indent_left)
+        };
+        assert_eq!(effective(&s, 2), Some(other));
+        if create {
+            run(&mut s, "select.range", json!({"anchor": Pos::body(2, 5), "focus": Pos::body(0, 0)}));
+            run(&mut s, "styles.create", json!({"name": "Clause"}));
+        } else {
+            run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(2, 5)}));
+            run(&mut s, "styles.updateToMatch", json!({"style": "Heading2"}));
+        }
+        assert_eq!(at(&s), (Some(other), Some(72.0)), "create: {create}");
+    }
+}
