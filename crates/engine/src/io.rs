@@ -812,6 +812,7 @@ impl NativeVersion {
         let id = winapi_util::file::information(winapi_util::HandleRef::from_file(file)).ok()?;
         let mut stamp = FileStamp::of(&info);
         stamp.native = Some(NativeIdentity {
+            digest: [0; 32],
             #[cfg(unix)]
             identity: (info.dev(), info.ino()),
             #[cfg(windows)]
@@ -827,7 +828,8 @@ impl NativeVersion {
 
     /// Verify the name still selects the file that was compared.
     pub fn matches(&self, path: &std::path::Path) -> bool {
-        self.stamp.matches_path(path)
+        // The Windows guard still excludes writers here. Avoid reading the file on the UI thread.
+        Self::open(path).is_some_and(|file| self.stamp.checked_handle(&file, false, false).is_some())
     }
 
     /// Preserve the verified version for the first save to this native path.
@@ -841,7 +843,9 @@ impl NativeVersion {
 pub fn verify_native_data(path: &std::path::Path, mut data: &str) -> Option<NativeVersion> {
     use std::io::Read;
     let mut file = NativeVersion::open(path)?;
-    let stamp = NativeVersion::snapshot(&file)?;
+    use sha2::Digest;
+    let mut digest = sha2::Sha256::new();
+    let mut stamp = NativeVersion::snapshot(&file)?;
     let mut remaining = stamp.len;
     if remaining > MAX_DOCUMENT || remaining.div_ceil(3) * 4 != data.len() as u64 {
         return None;
@@ -852,17 +856,20 @@ pub fn verify_native_data(path: &std::path::Path, mut data: &str) -> Option<Nati
         let len = remaining.min(buffer.len() as u64) as usize;
         let chunk = buffer.get_mut(..len)?;
         file.read_exact(chunk).ok()?;
+        digest.update(&*chunk);
         data = data.strip_prefix(&crate::cmd::insert::base64_encode(chunk))?;
         remaining -= len as u64;
     }
-    if !data.is_empty() || file.read(&mut [0]).ok()? != 0 || NativeVersion::snapshot(&file)? != stamp || !stamp.matches_path(path) {
+    if !data.is_empty() || file.read(&mut [0]).ok()? != 0 || NativeVersion::snapshot(&file)? != stamp {
         return None;
     }
-    Some(NativeVersion {
+    stamp.native.as_mut()?.digest = digest.finalize().into();
+    let version = NativeVersion {
         stamp,
         #[cfg(windows)]
         _guard: file,
-    })
+    };
+    version.matches(path).then_some(version)
 }
 
 /// Up to `limit + 1` bytes of the regular file at `path` (more than `limit` means too large), or
@@ -1133,6 +1140,7 @@ pub fn package_title(path: &std::path::Path, max_file: u64, max_part: u64) -> Op
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NativeIdentity {
+    digest: [u8; 32],
     #[cfg(any(unix, windows))]
     identity: (u64, u64),
     #[cfg(unix)]
@@ -1165,9 +1173,73 @@ impl FileStamp {
     pub(crate) fn matches_path(self, path: &std::path::Path) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if self.verified_native() {
-            return NativeVersion::open(path).and_then(|file| NativeVersion::snapshot(&file)) == Some(self);
+            return NativeVersion::open(path).is_some_and(|file| self.checked_handle(&file, false, cfg!(windows)).is_some());
         }
         file_stamp(path) == Some(self)
+    }
+
+    // A link or rename can change Unix ctime. Only accept that change after
+    // checking the original identity, size, mtime and verified content.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn checked_handle(self, file: &std::fs::File, moved: bool, compare_bytes: bool) -> Option<Self> {
+        let original = self.native?;
+        let before = NativeVersion::snapshot(file)?;
+        let mut current = before;
+        let id = current.native.as_mut()?;
+        id.digest = original.digest;
+        #[cfg(not(unix))]
+        let expected = self;
+        #[cfg(unix)]
+        let mut expected = self;
+        #[cfg(unix)]
+        if moved {
+            expected.native.as_mut()?.changed = id.changed;
+        }
+        if current != expected {
+            return None;
+        }
+        if (moved || compare_bytes) && (!self.content_matches(file, original.digest) || NativeVersion::snapshot(file)? != before) {
+            return None;
+        }
+        Some(current)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn content_matches(self, mut file: &std::fs::File, expected: [u8; 32]) -> bool {
+        use sha2::Digest;
+        use std::io::{Read, Seek};
+        let Ok(offset) = file.stream_position() else { return false };
+        let compare = |reader: &mut &std::fs::File| -> std::io::Result<bool> {
+            reader.rewind()?;
+            let mut hash = sha2::Sha256::new();
+            let mut buf = [0; 16 * 1024];
+            let mut remaining = self.len;
+            while remaining > 0 {
+                let len = remaining.min(buf.len() as u64) as usize;
+                reader.read_exact(&mut buf[..len])?;
+                hash.update(&buf[..len]);
+                remaining -= len as u64;
+            }
+            Ok(reader.read(&mut [0])? == 0 && <[u8; 32]>::from(hash.finalize()) == expected)
+        };
+        let matches = compare(&mut file);
+        file.seek(std::io::SeekFrom::Start(offset)).is_ok() && matches.unwrap_or(false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn after_rename(self, path: &std::path::Path) -> Option<Self> {
+        self.checked_handle(&NativeVersion::open(path)?, true, true)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn matches_save(self, path: &std::path::Path, held: Option<safe_save::SaveFile<'_>>) -> bool {
+        match held {
+            None => self.matches_path(path),
+            Some(file) if self.verified_native() => {
+                file.handle.is_some_and(|handle| self.checked_handle(handle, file.moved, cfg!(windows)).is_some())
+            }
+            Some(file) => file.meta.is_file() && Self::of(file.meta) == self,
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1210,15 +1282,9 @@ fn write_checked(
     recovery_root: Option<&std::path::Path>,
 ) -> Result<FileStamp, String> {
     let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
-    let check = |meta: Option<&std::fs::Metadata>| match unchanged {
+    let check = |held: Option<safe_save::SaveFile<'_>>| match unchanged {
         Some(stamp) => {
-            let current = match meta {
-                _ if stamp.verified_native() => stamp.matches_path(path).then_some(stamp),
-                Some(meta) if meta.is_file() => Some(FileStamp::of(meta)),
-                Some(_) => None,
-                None => file_stamp(path),
-            };
-            if current != Some(stamp) {
+            if !stamp.matches_save(path, held) {
                 return Err(std::io::Error::other(ChangedOnDisk(name())));
             }
             Ok(())

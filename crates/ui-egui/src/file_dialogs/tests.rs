@@ -608,6 +608,11 @@ fn save_before_close_keeps_the_unregistered_backup_location_visible() {
         assert!(app.closing.is_none() && app.session.is_open(document));
         assert_eq!(app.session.dirty, name.ends_with(".txt"));
         app.status("later message".to_owned());
+        if !closing {
+            app.ctx = Some(context.clone());
+            app.run("file.close", json!({})).unwrap();
+            assert!(!app.session.is_open(document));
+        }
         let notice = craft::ui::dialog::dialog_id("unlistedBackup");
         assert!(app.dialog_host.confirm_by_id(&context, notice));
         crate::dialogs::host::settle(&mut app, &context);

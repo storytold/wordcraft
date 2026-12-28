@@ -69,7 +69,7 @@ impl WordApp {
 
         self.canvas.show_other_document(seen);
         if let Some(ctx) = self.ctx.clone() {
-            crate::dialogs::host::close_all(self, &ctx);
+            crate::dialogs::host::close_document_dialogs(self, &ctx);
         }
         self.spelling_review = None;
         self.restrict = crate::restrict_pane::RestrictPane { open: self.restrict.open, ..Default::default() };

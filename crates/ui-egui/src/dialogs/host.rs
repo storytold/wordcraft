@@ -113,7 +113,23 @@ pub(crate) fn settle(app: &mut WordApp, ctx: &Context) {
 /// Cancels every open dialog, the top one first, lets their hooks take the cancelled results and forgets the ribbon's
 /// More Colors targets, so none outlives its dialog.
 pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) {
-    let ids: Vec<DialogId> = app.dialog_host.open_dialogs().into_iter().rev().map(|dialog| dialog.id).collect();
+    close_matching(app, ctx, false);
+}
+
+/// The previous version is on disk and its location must survive closing the document.
+pub(crate) fn close_document_dialogs(app: &mut WordApp, ctx: &Context) {
+    close_matching(app, ctx, true);
+}
+
+fn close_matching(app: &mut WordApp, ctx: &Context, switching: bool) {
+    let ids: Vec<DialogId> = app
+        .dialog_host
+        .open_dialogs()
+        .into_iter()
+        .rev()
+        .filter(|dialog| !switching || dialog.key.as_deref() != Some("unlistedBackup"))
+        .map(|dialog| dialog.id)
+        .collect();
     let had_dialogs = !ids.is_empty();
     for id in ids {
         app.dialog_host.cancel_by_id(ctx, id);

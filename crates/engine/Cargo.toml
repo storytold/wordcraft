@@ -43,6 +43,7 @@ zeroize = { workspace = true }
 js-sys = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sha2.workspace = true
 getrandom = { workspace = true }
 # Language packs (CP4.3): downloaded, verified and unpacked by the suite's font store.
 craft-font-store = { workspace = true }
@@ -78,6 +79,3 @@ wordcraft-formats = { workspace = true, features = ["test-support"] }
 encoding_rs = { workspace = true }
 craft-zip = { workspace = true }
 cfb = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-sha2 = { workspace = true }

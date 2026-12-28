@@ -68,7 +68,15 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 crate::file_access::check_native_path(path).map_err(CmdError::Params)?;
+                let verified = s.disk_stamp.filter(|stamp| stamp.verified_native());
+                if verified.is_some_and(|stamp| !stamp.matches_path(path)) {
+                    return Err(CmdError::Failed("The file changed before it could be renamed.".into()));
+                }
                 crate::io::rename_file(path, &destination).map_err(CmdError::Failed)?;
+                // Keep a stale stamp on failure so a subsequent save refuses to overwrite.
+                if let Some(updated) = verified.and_then(|stamp| stamp.after_rename(&destination)) {
+                    s.disk_stamp = Some(updated);
+                }
                 s.display_path_only = false;
             }
             // Renamed, the file is the same one, with the same size and modified time: the stamp

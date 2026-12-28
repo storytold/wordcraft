@@ -96,6 +96,13 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_checked(path, bytes, FallbackPolicy::ReplaceOnly, false, None, |_| Ok(())).map(|_| ())
 }
 
+/// Check the file actually held by a fallback, even after its public name was vacated.
+pub(super) struct SaveFile<'a> {
+    pub(super) meta: &'a fs::Metadata,
+    pub(super) handle: Option<&'a File>,
+    pub(super) moved: bool,
+}
+
 /// [`write`], calling `check` once the new bytes are ready, just before they replace (or create)
 /// the destination (and again before retries or fallbacks): an error from it leaves the
 /// destination as it was. Returns the new file's metadata as it was put in place (a rename keeps
@@ -106,7 +113,7 @@ pub(super) fn write_checked(
     policy: FallbackPolicy,
     conditional: bool,
     recovery_root: Option<&Path>,
-    check: impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    check: impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
 ) -> io::Result<fs::Metadata> {
     write_checked_with_ops(path, bytes, SavePolicy { fallback: policy, conditional, recovery_root }, check, &mut RealOps)
 }
@@ -115,7 +122,7 @@ fn write_checked_with_ops(
     path: &Path,
     bytes: &[u8],
     save: SavePolicy<'_>,
-    mut check: impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    mut check: impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     ops: &mut impl SaveOps,
 ) -> io::Result<fs::Metadata> {
     let existing = match fs::metadata(path) {
@@ -280,7 +287,7 @@ fn replace_with(
     path: &Path,
     private: bool,
     fallback: FallbackPolicy,
-    check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<fs::Metadata> {
     let save = SavePolicy { fallback, conditional: false, recovery_root: None };
@@ -292,7 +299,7 @@ fn replace_with_ops(
     private: bool,
     windows_attrs: u32,
     save: SavePolicy<'_>,
-    check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
     ops: &mut impl SaveOps,
 ) -> io::Result<fs::Metadata> {
@@ -1711,10 +1718,10 @@ fn open_protected_destination_handle(destination: &Path) -> io::Result<(File, fs
 
 fn open_protected_destination(
     destination: &Path,
-    check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
 ) -> io::Result<(File, fs::Metadata)> {
     let (file, meta) = open_protected_destination_handle(destination)?;
-    check(Some(&meta))?;
+    check(Some(SaveFile { meta: &meta, handle: Some(&file), moved: false }))?;
     Ok((file, meta))
 }
 
@@ -1823,7 +1830,7 @@ fn overwrite_in_place_from_bytes(
     bytes: &[u8],
     save: SavePolicy<'_>,
     expected: &UndeletableInPlaceRecord,
-    check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     ops: &mut impl SaveOps,
 ) -> Result<fs::Metadata, InPlaceBytesError> {
     if save.conditional && cfg!(not(windows)) {
@@ -1838,7 +1845,7 @@ fn overwrite_in_place_from_bytes(
         drop(dst);
         return Err(InPlaceBytesError::OpenFailed);
     }
-    check(Some(&original_meta)).map_err(InPlaceBytesError::Other)?;
+    check(Some(SaveFile { meta: &original_meta, handle: Some(&dst), moved: false })).map_err(InPlaceBytesError::Other)?;
     let original_modified = original_meta.modified().ok();
     let backup = PrivateBackup::create_from(&mut dst, destination, save.recovery_root).map_err(InPlaceBytesError::Other)?;
     match dst.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io).and_then(|_| ops.write_new_bytes(bytes, &mut dst)) {
@@ -2110,7 +2117,7 @@ fn try_rename(
     from: &Path,
     to: &Path,
     stop_if_vacant: bool,
-    check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     ops: &impl SaveOps,
 ) -> Result<(), RenameFailure> {
     let attempt = RenameAttempt { from, to, stop_if_vacant, delays_ms: ops.rename_retry_delays_ms() };
@@ -2131,7 +2138,7 @@ fn retry_rename_with(
     attempt: RenameAttempt<'_>,
     should_retry: impl Fn(&io::Error) -> bool,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
-    mut check: impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    mut check: impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     mut sleep_ms: impl FnMut(u64),
 ) -> Result<(), RenameFailure> {
     let mut delays = attempt.delays_ms.iter().copied();
@@ -2225,7 +2232,7 @@ impl Temporary {
     /// first, before replacement and before the metadata is read: Windows settles a file's
     /// last-write time only once its writing handles close, and a rename keeps it.
     #[cfg(test)]
-    fn commit(self, destination: &Path, check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>) -> io::Result<fs::Metadata> {
+    fn commit(self, destination: &Path, check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>) -> io::Result<fs::Metadata> {
         let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: None };
         self.commit_with_ops(destination, save, check, &mut RealOps)
     }
@@ -2234,7 +2241,7 @@ impl Temporary {
         mut self,
         destination: &Path,
         save: SavePolicy<'_>,
-        check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+        check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
         ops: &mut impl SaveOps,
     ) -> io::Result<fs::Metadata> {
         drop(self.file.take());
@@ -2340,7 +2347,7 @@ impl Temporary {
         &mut self,
         destination: &Path,
         recovery_root: Option<&Path>,
-        check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+        check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
         ops: &impl SaveOps,
     ) -> BackupRename {
         let holder = match self.move_destination_aside(destination, check, ops) {
@@ -2352,7 +2359,14 @@ impl Temporary {
             Ok(state) => state,
             Err(open_err) => return BackupRename::Failed(self.rollback_backup_rename(holder, destination, open_err, ops)),
         };
-        if let Err(check_err) = check(Some(state.meta())) {
+        if let Err(check_err) = check(Some(SaveFile {
+            meta: state.meta(),
+            handle: match &state {
+                MovedBackupState::Protected { file, .. } => Some(file),
+                _ => None,
+            },
+            moved: true,
+        })) {
             drop(state);
             return BackupRename::Failed(self.rollback_backup_rename(holder, destination, check_err, ops));
         }
@@ -2360,7 +2374,7 @@ impl Temporary {
             MovedBackupState::Protected { file, .. } => match fingerprint_open_file(file) {
                 Ok(fp) => match file.metadata() {
                     Ok(meta_after) => {
-                        if let Err(check_err) = check(Some(&meta_after)) {
+                        if let Err(check_err) = check(Some(SaveFile { meta: &meta_after, handle: Some(file), moved: true })) {
                             drop(state);
                             return BackupRename::Failed(self.rollback_backup_rename(holder, destination, check_err, ops));
                         }
@@ -2451,7 +2465,7 @@ impl Temporary {
     fn move_destination_aside(
         &self,
         destination: &Path,
-        check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+        check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
         ops: &impl SaveOps,
     ) -> Result<BackupHolder, MoveAside> {
         // Move `destination` into an exclusively created private directory so no sibling file can
@@ -2509,7 +2523,7 @@ impl Temporary {
         original_err: io::Error,
         save: SavePolicy<'_>,
         leftover_dir: Option<PathBuf>,
-        check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+        check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
         ops: &mut impl SaveOps,
     ) -> io::Result<fs::Metadata> {
         if save.conditional && cfg!(not(windows)) {
@@ -3095,7 +3109,7 @@ mod tests {
                 SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None },
                 &mut |meta| {
                     let current = match meta {
-                        Some(m) if m.is_file() => Some(super::super::FileStamp::of(m)),
+                        Some(m) if m.meta.is_file() => Some(super::super::FileStamp::of(m.meta)),
                         Some(_) => None,
                         None => crate::io::file_stamp(&path),
                     };
@@ -3242,7 +3256,7 @@ mod tests {
                 &mut |meta| {
                     if let Some(m) = meta {
                         saw_backup_meta = true;
-                        assert_eq!(m.len(), b"Original.".len() as u64);
+                        assert_eq!(m.meta.len(), b"Original.".len() as u64);
                         return Err(io::Error::other("changed on disk"));
                     }
                     Ok(())
@@ -3254,6 +3268,23 @@ mod tests {
         assert!(err.to_string().contains("changed on disk"), "{err}");
         assert_eq!(fs::read(&path).unwrap(), b"Original.");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+
+        let data = crate::cmd::insert::base64_encode(b"Original.");
+        let stamp = crate::io::verify_native_data(&path, &data).unwrap().stamp();
+        let mut check = |held: Option<SaveFile<'_>>| {
+            if stamp.matches_save(&path, held) { Ok(()) } else { Err(io::Error::other("changed on disk")) }
+        };
+        // Windows excludes another verification open while this writable handle is held.
+        drop(open_protected_destination(&path, &mut check).unwrap());
+        prepared(&path, b"Updated.")
+            .commit_with_ops(
+                &path,
+                SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: true, recovery_root: None },
+                &mut check,
+                &mut ops,
+            )
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"Updated.");
     }
 
     #[test]
@@ -3507,7 +3538,7 @@ mod tests {
             let mut ops = BusyOps { destination: path.clone(), movable: true, network: true, gone: true };
             let policy = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional, recovery_root: None };
             let mut checks = 0;
-            let check = |_: Option<&fs::Metadata>| {
+            let check = |_: Option<SaveFile<'_>>| {
                 checks += 1;
                 if removed && checks == 2 { fs::remove_file(&path) } else { Ok(()) }
             };

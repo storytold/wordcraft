@@ -1990,6 +1990,22 @@ fn password_retry_restores_the_native_backing_path() {
     }
     check_superseded_prompt(&path, &data);
 
+    fn check_encrypt_cancel(path: &std::path::Path, data: &str) {
+        let mut opened = app();
+        opened.open_native_bytes(path, data).unwrap();
+        answer(&mut opened, "sesame");
+        advance(&mut opened);
+        let ctx = egui::Context::default();
+        let id = crate::dialogs::open(&mut opened, "encryptPassword", &json!({})).unwrap();
+        advance(&mut opened);
+        assert!(opened.session.path.is_none());
+        assert!(opened.dialog_host.cancel_by_id(&ctx, id));
+        crate::dialogs::host::settle(&mut opened, &ctx);
+        advance(&mut opened);
+        assert_eq!(opened.session.path.as_deref(), Some(path));
+    }
+    check_encrypt_cancel(&path, &data);
+
     fn check_switched_document(path: &std::path::Path, data: &str) {
         let mut switched = app();
         switched.open_native_bytes(path, data).unwrap();
