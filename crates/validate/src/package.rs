@@ -692,7 +692,7 @@ pub(crate) fn read(bytes: &[u8], acc: &mut Acc) -> Option<ReadPackage> {
         // Verify the central directory before opening entries on colliding archives so an
         // unparseable or disputed directory cannot leak survivor-specific read notes from the
         // reader's last-duplicate slot before returning Incomplete.
-        let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, limits.entries, true, acc);
+        let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, limits.entries, acc);
         if directory_disagreement {
             acc.note("the selected entry bodies were not checked because their directory identities could not be established".to_string());
             acc.set_unknown_unreadable();
@@ -799,7 +799,7 @@ pub(crate) fn read(bytes: &[u8], acc: &mut Acc) -> Option<ReadPackage> {
     let cd = if let Some(cd) = prechecked_cd {
         cd
     } else {
-        let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, acc.limits.entries, false, acc);
+        let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, acc.limits.entries, acc);
         unknown_unreadable |= directory_disagreement;
         if directory_disagreement {
             // The reader may have retained an arbitrary decoded-name twin. Even a
@@ -1512,16 +1512,10 @@ struct CentralDirectory<'a> {
 }
 
 /// Reject disputed directory identities before deriving duplicates or absence from them.
-///
-/// On case-colliding archives (`collided`), competing earlier footers are never cleared via the
-/// position-sensitive final-entry payload exception (`competing_footers_unreachable`), so swapping
-/// central-directory records or entry order within the EOCD search window cannot flip directory
-/// agreement; non-colliding archives keep the exact `round23` clearance rule unchanged.
 fn reader_checked_directory<'a>(
     bytes: &'a [u8],
     zip: &zip::ZipArchive<Cursor<&[u8]>>,
     limit: usize,
-    collided: bool,
     acc: &mut Acc,
 ) -> (Option<CentralDirectory<'a>>, bool) {
     let selection = find_eocd(bytes);
@@ -1529,8 +1523,7 @@ fn reader_checked_directory<'a>(
     let reader_matches = cd.as_ref().is_some_and(|dir| dir.consistent && directory_matches_reader(dir, zip));
     let disputed = selection.as_ref().is_some_and(|selected| {
         selected.disputed
-            && !(!collided
-                && selected.exact_end
+            && !(selected.exact_end
                 && reader_matches
                 && cd.as_ref().is_some_and(|dir| !dir.truncated && competing_footers_unreachable(bytes, selected, dir)))
     });

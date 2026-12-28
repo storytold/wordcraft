@@ -1,8 +1,14 @@
-//! Case-colliding ZIP entries must yield deterministic, entry-order-independent reports.
+//! Case-colliding ZIP entries must yield deterministic, entry-order-independent reports for
+//! permutations that preserve ZIP central-directory selection and dispute status
+//! (`reader_checked_directory`).
 //!
 //! Slice S1 tests cover sorted-read determinism, first-wins target alignment for `%20`/literal
 //! space twins, exact-duplicate blanking inside a case group, slash-alias preservation outside a
-//! case group, and index-free unreadable-entry notes in colliding archives.
+//! case group, index-free unreadable-entry notes in colliding archives, and explicit pins for the
+//! restored base behaviour and named ZIP-footer exclusions (PR #8128's final-entry stored-nested-
+//! ZIP clearance rule, the 64 KiB EOCD search window, and moving central-directory file-comment
+//! EOCD candidates; alongside slash-alias order, exact duplicates outside a case group, and the
+//! first-20,000-records limit).
 
 use crate::common::*;
 use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
@@ -11,12 +17,17 @@ struct Record {
     name: Vec<u8>,
     flags: u16,
     extra: Vec<u8>,
+    comment: Vec<u8>,
     body: Vec<u8>,
 }
 
 impl Record {
     fn new(name: impl AsRef<[u8]>, flags: u16, body: impl AsRef<[u8]>) -> Self {
-        Self { name: name.as_ref().to_vec(), flags, extra: Vec::new(), body: body.as_ref().to_vec() }
+        Self { name: name.as_ref().to_vec(), flags, extra: Vec::new(), comment: Vec::new(), body: body.as_ref().to_vec() }
+    }
+
+    fn with_comment(name: impl AsRef<[u8]>, flags: u16, comment: impl AsRef<[u8]>, body: impl AsRef<[u8]>) -> Self {
+        Self { name: name.as_ref().to_vec(), flags, extra: Vec::new(), comment: comment.as_ref().to_vec(), body: body.as_ref().to_vec() }
     }
 }
 
@@ -97,6 +108,7 @@ fn build_with_cd_order(records: &[Record], cd_order: &[usize]) -> Vec<u8> {
         let (offset, size, crc) = locals[idx];
         let n = u16::try_from(r.name.len()).unwrap();
         let e = u16::try_from(r.extra.len()).unwrap();
+        let c = u16::try_from(r.comment.len()).unwrap();
         central.extend(0x0201_4b50u32.to_le_bytes());
         for value in [20u16, 20, r.flags, 0, 0, 0] {
             central.extend(value.to_le_bytes());
@@ -104,13 +116,14 @@ fn build_with_cd_order(records: &[Record], cd_order: &[usize]) -> Vec<u8> {
         for value in [crc, size, size] {
             central.extend(value.to_le_bytes());
         }
-        for value in [n, e, 0, 0, 0] {
+        for value in [n, e, c, 0, 0] {
             central.extend(value.to_le_bytes());
         }
         central.extend(0u32.to_le_bytes());
         central.extend(offset.to_le_bytes());
         central.extend(&r.name);
         central.extend(&r.extra);
+        central.extend(&r.comment);
     }
     let cd_size = u32::try_from(central.len()).unwrap();
     out.extend(central);
@@ -581,63 +594,92 @@ fn duplicated_backslash_case_twin_does_not_invent_ct_undeclared() {
     );
 }
 
-/// S1 (M1): a stored nested ZIP inside a case-colliding archive must not clear the outer EOCD
-/// dispute based on which record sits last in the central directory or local stream, while
-/// non-colliding archives preserve the exact `round23` central-and-physically-last clearance rule.
-#[test]
-fn stored_nested_zip_with_case_twins_is_order_independent() {
+fn assert_zip_readable(bytes: &[u8], expected_entries: usize, label: &str) {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(archive.len(), expected_entries, "{label}: zip reader must see all {expected_entries} entries");
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).unwrap();
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+    }
+}
+
+fn assert_disputed_incomplete(r: &Report, label: &str) {
+    assert_eq!(r.verdict, Verdict::Incomplete, "{label}: expected Incomplete: {r:?}");
+    assert!(r.findings.is_empty(), "{label}: disputed directory must not emit findings: {:?}", r.findings);
+    assert_eq!(r.checks_run, ["PKG-NOT-ZIP"], "{label}: expected only PKG-NOT-ZIP check: {:?}", r.checks_run);
+    assert!(
+        r.coverage_notes.iter().any(|n| n.contains("selection or decoded names disagree")),
+        "{label}: missing directory disagreement note: {:?}",
+        r.coverage_notes
+    );
+    assert!(
+        r.coverage_notes.iter().any(|n| n.contains("selected entry bodies were not checked")),
+        "{label}: missing unchecked-bodies note: {:?}",
+        r.coverage_notes
+    );
+}
+
+fn assert_collision_only_fail(r: &Report, label: &str) {
+    assert_eq!(r.verdict, Verdict::Fail, "{label}: expected Fail: {r:?}");
+    assert_eq!(r.checks_run.len(), 58, "{label}: expected 58 checks: {:?}", r.checks_run);
+    assert!(r.coverage_notes.is_empty(), "{label}: expected no coverage notes: {:?}", r.coverage_notes);
+    assert_eq!(r.findings.len(), 1, "{label}: expected only PKG-CASE-COLLISION: {:?}", r.findings);
+    assert_eq!(r.findings[0].rule, "PKG-CASE-COLLISION", "{label}: {:?}", r.findings);
+    assert_eq!(r.findings[0].severity, Severity::Error, "{label}: {:?}", r.findings);
+}
+
+fn eocd_sig_positions(bytes: &[u8]) -> Vec<usize> {
+    bytes.windows(4).enumerate().filter_map(|(pos, w)| (w == [0x50, 0x4b, 0x05, 0x06]).then_some(pos)).collect()
+}
+
+fn minimal_bin_doc() -> Doc {
     let mut base = Doc::minimal();
     base.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream")], &[]));
+    base
+}
+
+/// S1 (M1 named exclusion — PR #8128 final-entry stored-nested-ZIP clearance rule):
+///
+/// Option A restores base behaviour in `reader_checked_directory` (no `!collided` guard):
+/// - When a stored nested ZIP is both central-last and physically last, `competing_footers_unreachable`
+///   clears the EOCD dispute and colliding archives preserve Invariant 5 (`Fail`, 58 checks,
+///   `PKG-CASE-COLLISION`).
+/// - Permutations that move the stored nested ZIP out of the central-and-physically-last slot change
+///   directory dispute status (`Fail` vs `Incomplete`) and are a named exclusion from Invariant 1.
+/// - Permutations that preserve dispute status remain order-independent (identical `Fail` across
+///   cleared orders; identical `Incomplete` across disputed orders).
+/// - Non-colliding archives preserve `round23` clearance byte-identically (Invariant 4).
+#[test]
+fn stored_nested_zip_m1_clearance_boundary_restores_base_fail() {
+    let base = minimal_bin_doc();
     let inner_zip = build_with_cd_order(&[Record::new("inside", 0, b"x")], &[0]);
 
-    let assert_disputed_incomplete = |r: &Report, label: &str| {
-        assert_eq!(r.verdict, Verdict::Incomplete, "{label}: expected Incomplete: {r:?}");
-        assert!(r.findings.is_empty(), "{label}: disputed directory must not emit findings: {:?}", r.findings);
-        assert_eq!(r.checks_run.len(), 1, "{label}: expected only PKG-NOT-ZIP check: {:?}", r.checks_run);
-        assert!(
-            r.coverage_notes.iter().any(|n| n.contains("selection or decoded names disagree")),
-            "{label}: missing directory disagreement note: {:?}",
-            r.coverage_notes
-        );
-        assert!(
-            r.coverage_notes.iter().any(|n| n.contains("selected entry bodies were not checked")),
-            "{label}: missing unchecked-bodies note: {:?}",
-            r.coverage_notes
-        );
-    };
-
-    // 1. Astra M1 reproduction: fixed local headers/payloads, swap only the last two CD records.
+    // 1. M1 swapped CD tail with fixed local headers/payloads:
+    //    - [a.bin, A.bin]: A.bin is central-and-physically-last -> dispute cleared -> Fail (58 checks).
+    //    - [A.bin, a.bin]: A.bin is physically last but not central-last -> disputed -> Incomplete.
     {
         let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
         records.push(Record::new("word/a.bin", 0, b"a"));
         records.push(Record::new("word/A.bin", 0, &inner_zip));
         let cd_a_last = build_with_cd_order(&records, &[0, 1, 2, 3, 4, 5]);
         let cd_lower_last = build_with_cd_order(&records, &[0, 1, 2, 3, 5, 4]);
-        for (label, bytes) in [("CD tail [a.bin, A.bin]", &cd_a_last), ("CD tail [A.bin, a.bin]", &cd_lower_last)] {
-            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
-            assert_eq!(archive.len(), 6, "{label}: zip reader must see all 6 entries");
-            for i in 0..archive.len() {
-                let mut f = archive.by_index(i).unwrap();
-                let mut buf = Vec::new();
-                std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
-            }
-        }
-        let r_a_last = validate_bytes(&cd_a_last);
-        let r_lower_last = validate_bytes(&cd_lower_last);
-        assert_reports_identical(&r_a_last, &r_lower_last, "M1 swapped case-twin CD tail with stored nested ZIP");
-        assert_disputed_incomplete(&r_a_last, "M1 CD tail [a.bin, A.bin]");
+        assert_zip_readable(&cd_a_last, 6, "M1 CD tail [a.bin, A.bin]");
+        assert_zip_readable(&cd_lower_last, 6, "M1 CD tail [A.bin, a.bin]");
+        assert_collision_only_fail(&validate_bytes(&cd_a_last), "M1 provable final-payload case restores Fail");
+        assert_disputed_incomplete(&validate_bytes(&cd_lower_last), "M1 CD-swapped non-central-last boundary");
     }
 
-    // 2. Ordinary-bytes control of identical length: both CD orders Fail with only PKG-CASE-COLLISION.
+    // 2. Ordinary-bytes control of identical length: both CD orders Fail identically with only PKG-CASE-COLLISION.
     {
         let plain = vec![b'z'; inner_zip.len()];
         let reports = validate_cd_permutations(&base, &[("word/a.bin", b"a".to_vec()), ("word/A.bin", plain)]);
         assert_all_permutations_invariant(&reports, "M1 ordinary-bytes control");
-        assert_eq!(reports[0].findings.len(), 1, "expected only PKG-CASE-COLLISION: {:?}", reports[0].findings);
-        assert_eq!(reports[0].checks_run.len(), 58, "{:?}", reports[0].checks_run);
+        assert_collision_only_fail(&reports[0], "M1 ordinary-bytes control");
     }
 
-    // 3. Swapping BOTH local headers and central records of the case twins stays order-independent.
+    // 3. Small local+CD swap crosses PR #8128 final-entry clearance: [a.bin, A.bin] clears to Fail,
+    //    while [A.bin, a.bin] leaves the inner footer in the 64 KiB search window (non-final) -> Incomplete.
     {
         let mut fwd_records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
         fwd_records.push(Record::new("word/a.bin", 0, b"a"));
@@ -645,22 +687,43 @@ fn stored_nested_zip_with_case_twins_is_order_independent() {
         let mut rev_records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
         rev_records.push(Record::new("word/A.bin", 0, &inner_zip));
         rev_records.push(Record::new("word/a.bin", 0, b"a"));
-        let r_fwd = validate_bytes(&build_with_cd_order(&fwd_records, &[0, 1, 2, 3, 4, 5]));
-        let r_rev = validate_bytes(&build_with_cd_order(&rev_records, &[0, 1, 2, 3, 4, 5]));
-        assert_reports_identical(&r_fwd, &r_rev, "M1 full local+CD swap with stored nested ZIP");
-        assert_disputed_incomplete(&r_fwd, "M1 full local+CD swap");
+        let fwd_bytes = build_with_cd_order(&fwd_records, &[0, 1, 2, 3, 4, 5]);
+        let rev_bytes = build_with_cd_order(&rev_records, &[0, 1, 2, 3, 4, 5]);
+        assert_zip_readable(&fwd_bytes, 6, "M1 small local+CD [a.bin, A.bin]");
+        assert_zip_readable(&rev_bytes, 6, "M1 small local+CD [A.bin, a.bin]");
+        assert_collision_only_fail(&validate_bytes(&fwd_bytes), "M1 small local+CD [a.bin, A.bin] restores Fail");
+        assert_disputed_incomplete(&validate_bytes(&rev_bytes), "M1 small local+CD [A.bin, a.bin] non-final boundary");
     }
 
-    // 4. Unrelated stored nested ZIP alongside case twins: all 6 CD permutations stay identical.
+    // 4. Unrelated stored nested ZIP (`word/embeddings/pkg.bin`, physically last) alongside case twins:
+    //    the 2 cleared orders (pkg.bin central-last) agree on Fail; the 4 disputed orders agree on Incomplete.
     {
-        let reports = validate_cd_permutations(
-            &base,
-            &[("word/a.bin", b"a".to_vec()), ("word/A.bin", b"b".to_vec()), ("word/embeddings/pkg.bin", inner_zip.clone())],
-        );
-        assert_eq!(reports.len(), 6);
-        assert_disputed_incomplete(&reports[0], "unrelated nested ZIP with case twins");
-        for (idx, other) in reports.iter().enumerate().skip(1) {
-            assert_reports_identical(&reports[0], other, &format!("unrelated nested ZIP with case twins (0 vs {idx})"));
+        let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        let prefix_len = records.len();
+        records.push(Record::new("word/a.bin", 0, b"a"));
+        records.push(Record::new("word/A.bin", 0, b"b"));
+        records.push(Record::new("word/embeddings/pkg.bin", 0, &inner_zip));
+        let pkg_idx = records.len() - 1;
+        let tail: Vec<usize> = (prefix_len..records.len()).collect();
+        let mut cleared = Vec::new();
+        let mut disputed = Vec::new();
+        for perm in permutations(&tail) {
+            let mut order: Vec<usize> = (0..prefix_len).collect();
+            order.extend(&perm);
+            let report = validate_bytes(&build_with_cd_order(&records, &order));
+            if perm.last() == Some(&pkg_idx) {
+                cleared.push(report);
+            } else {
+                disputed.push(report);
+            }
+        }
+        assert_eq!(cleared.len(), 2);
+        assert_all_permutations_invariant(&cleared, "unrelated nested ZIP cleared orders");
+        assert_collision_only_fail(&cleared[0], "unrelated nested ZIP cleared order");
+        assert_eq!(disputed.len(), 4);
+        assert_disputed_incomplete(&disputed[0], "unrelated nested ZIP disputed order");
+        for (idx, other) in disputed.iter().enumerate().skip(1) {
+            assert_reports_identical(&disputed[0], other, &format!("unrelated nested ZIP disputed (0 vs {idx})"));
         }
     }
 
@@ -675,6 +738,185 @@ fn stored_nested_zip_with_case_twins_is_order_independent() {
         assert!(r_final.findings.is_empty() && r_final.coverage_notes.is_empty(), "{r_final:?}");
         let r_swapped = validate_bytes(&build_with_cd_order(&records, &[0, 1, 2, 3, 5, 4]));
         assert_disputed_incomplete(&r_swapped, "non-colliding CD-swapped nested ZIP stays disputed");
+    }
+}
+
+/// S1 (70,000-byte twin pair base pin + 64 KiB EOCD search-window named exclusion):
+///
+/// With `word/a.bin` (70,000 `'a'` bytes) and stored nested-ZIP `word/A.bin`:
+/// - Local+CD tail `[a.bin, A.bin]` has the inner footer inside the 64 KiB EOCD search window, cleared
+///   as the central-and-physically-last entry's payload -> `Fail` (58 checks, `PKG-CASE-COLLISION`).
+/// - Local+CD tail `[A.bin, a.bin]` places the inner footer strictly before the 64 KiB search window
+///   start (`len - 65,557`), so `find_eocd` never sees it -> `Fail` (58 checks, `PKG-CASE-COLLISION`).
+///
+/// Both orders match base behaviour (`Fail`/`Fail`, identical reports). Contrasting 60,000 bytes in
+/// `[A.bin, a.bin]` keeps the non-final inner footer inside the 64 KiB window (`Incomplete`), pinning
+/// the 64 KiB EOCD search-window boundary directly.
+#[test]
+fn stored_nested_zip_70k_twin_pair_pins_base_fail_and_64k_window_boundary() {
+    let base = minimal_bin_doc();
+    let inner_zip = build_with_cd_order(&[Record::new("inside", 0, b"x")], &[0]);
+
+    let build_pair = |pad_len: usize, nested_first: bool, swap_cd: bool| -> Vec<u8> {
+        let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        let pad = vec![b'a'; pad_len];
+        if nested_first {
+            records.push(Record::new("word/A.bin", 0, &inner_zip));
+            records.push(Record::new("word/a.bin", 0, &pad));
+        } else {
+            records.push(Record::new("word/a.bin", 0, &pad));
+            records.push(Record::new("word/A.bin", 0, &inner_zip));
+        }
+        let cd_order = if swap_cd { [0, 1, 2, 3, 5, 4] } else { [0, 1, 2, 3, 4, 5] };
+        build_with_cd_order(&records, &cd_order)
+    };
+
+    // 1. 70,000-byte twin pair: both local+CD orders match base Fail/Fail identically.
+    let fwd_70k = build_pair(70_000, false, false);
+    let rev_70k = build_pair(70_000, true, false);
+    assert_zip_readable(&fwd_70k, 6, "70k pair [a.bin, A.bin]");
+    assert_zip_readable(&rev_70k, 6, "70k pair [A.bin, a.bin]");
+
+    let fwd_sigs = eocd_sig_positions(&fwd_70k);
+    let rev_sigs = eocd_sig_positions(&rev_70k);
+    assert_eq!(fwd_sigs.len(), 2, "expected inner + outer EOCD in 70k fwd: {fwd_sigs:?}");
+    assert_eq!(rev_sigs.len(), 2, "expected inner + outer EOCD in 70k rev: {rev_sigs:?}");
+    let fwd_window = fwd_70k.len().saturating_sub(22 + 0xFFFF);
+    let rev_window = rev_70k.len().saturating_sub(22 + 0xFFFF);
+    assert!(fwd_sigs[0] >= fwd_window, "inner footer {} should be inside 64 KiB window >= {fwd_window}", fwd_sigs[0]);
+    assert!(rev_sigs[0] < rev_window, "inner footer {} should sit before 64 KiB window < {rev_window}", rev_sigs[0]);
+
+    let r_fwd_70k = validate_bytes(&fwd_70k);
+    let r_rev_70k = validate_bytes(&rev_70k);
+    assert_collision_only_fail(&r_fwd_70k, "70k pair [a.bin, A.bin] restores base Fail");
+    assert_collision_only_fail(&r_rev_70k, "70k pair [A.bin, a.bin] keeps base Fail");
+    assert_order_invariant(&r_fwd_70k, &r_rev_70k, "70k twin pair Fail/Fail parity");
+
+    // Swapping CD tail alone while inner footer stays before the 64 KiB window preserves undisputed Fail.
+    let rev_70k_cd_swap = build_pair(70_000, true, true);
+    assert_zip_readable(&rev_70k_cd_swap, 6, "70k [A.bin, a.bin] CD-swapped");
+    assert_order_invariant(&r_rev_70k, &validate_bytes(&rev_70k_cd_swap), "70k outside-window CD swap");
+
+    // 2. 64 KiB EOCD search-window boundary contrast: at 60,000 bytes, [A.bin, a.bin] keeps the
+    //    non-final inner footer inside the search window (Incomplete), while [a.bin, A.bin] clears it (Fail).
+    let fwd_60k = build_pair(60_000, false, false);
+    let rev_60k = build_pair(60_000, true, false);
+    assert_zip_readable(&fwd_60k, 6, "60k contrast [a.bin, A.bin]");
+    assert_zip_readable(&rev_60k, 6, "60k contrast [A.bin, a.bin]");
+    let rev_60k_sigs = eocd_sig_positions(&rev_60k);
+    assert_eq!(rev_60k_sigs.len(), 2, "expected inner + outer EOCD in 60k rev: {rev_60k_sigs:?}");
+    let rev_60k_window = rev_60k.len().saturating_sub(22 + 0xFFFF);
+    assert!(rev_60k_sigs[0] >= rev_60k_window, "60k non-final inner footer {} must stay inside 64 KiB window >= {rev_60k_window}", rev_60k_sigs[0]);
+    assert_collision_only_fail(&validate_bytes(&fwd_60k), "60k [a.bin, A.bin] final clearance");
+    assert_disputed_incomplete(&validate_bytes(&rev_60k), "60k [A.bin, a.bin] inside 64 KiB window boundary");
+}
+
+/// S1 (M2 named exclusion — moving central-directory file-comment EOCD candidates):
+///
+/// `find_eocd` / `eocd_candidate_at` scan central-directory bytes as well as payloads. Swapping two
+/// central-directory records with fixed local headers/offsets moves file comments, which can flip
+/// whether an EOCD signature inside a comment qualifies before EOF or falls inside the 64 KiB search
+/// window. Because dispute status genuinely changes between orders, these permutations are named
+/// exclusions from Invariant 1; equal-length ordinary comments stay invariant (`Fail`/`Fail`).
+#[test]
+fn moving_cd_comment_eocd_boundary_m2_is_excluded() {
+    let base = minimal_bin_doc();
+
+    // 1. M2 EOF comment-length overflow on CD swap (fixed locals, short archive well inside 64 KiB):
+    //    `word/a.bin`'s 22-byte CD file comment is an empty EOCD with declared comment length 32.
+    //    CD tail [a.bin, A.bin] fits before EOF -> Incomplete; CD tail [A.bin, a.bin] overflows EOF -> Fail.
+    {
+        let mut fake_eocd = build_with_cd_order(&[], &[]);
+        assert_eq!(fake_eocd.len(), 22);
+        fake_eocd[20] = 32;
+        fake_eocd[21] = 0;
+
+        let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        records.push(Record::with_comment("word/a.bin", 0, &fake_eocd, b"a"));
+        records.push(Record::new("word/A.bin", 0, b"b"));
+
+        let cd_a_first = build_with_cd_order(&records, &[0, 1, 2, 3, 4, 5]);
+        let cd_upper_first = build_with_cd_order(&records, &[0, 1, 2, 3, 5, 4]);
+        assert_eq!(cd_a_first.len(), cd_upper_first.len());
+        let cd_start = zip::ZipArchive::new(std::io::Cursor::new(cd_a_first.as_slice())).unwrap().central_directory_start() as usize;
+        assert_eq!(cd_a_first[..cd_start], cd_upper_first[..cd_start], "M2 EOF local headers and payloads must be byte-identical");
+        assert!(cd_a_first.len() < 22 + 0xFFFF, "M2 EOF fixture must stay well inside 64 KiB window");
+        assert_zip_readable(&cd_a_first, 6, "M2 EOF CD tail [a.bin, A.bin]");
+        assert_zip_readable(&cd_upper_first, 6, "M2 EOF CD tail [A.bin, a.bin]");
+
+        let sigs_a_first = eocd_sig_positions(&cd_a_first);
+        let sigs_upper_first = eocd_sig_positions(&cd_upper_first);
+        assert_eq!(sigs_a_first.len(), 2, "{sigs_a_first:?}");
+        assert_eq!(sigs_upper_first.len(), 2, "{sigs_upper_first:?}");
+        assert!(
+            sigs_a_first[0] + 22 + 32 <= cd_a_first.len(),
+            "CD tail [a.bin, A.bin] comment EOCD must fit before EOF: {} vs {}",
+            sigs_a_first[0] + 22 + 32,
+            cd_a_first.len()
+        );
+        assert!(
+            sigs_upper_first[0] + 22 + 32 > cd_upper_first.len(),
+            "CD tail [A.bin, a.bin] comment EOCD must overflow EOF: {} vs {}",
+            sigs_upper_first[0] + 22 + 32,
+            cd_upper_first.len()
+        );
+
+        assert_disputed_incomplete(&validate_bytes(&cd_a_first), "M2 EOF CD tail [a.bin, A.bin] disputed");
+        assert_collision_only_fail(&validate_bytes(&cd_upper_first), "M2 EOF CD tail [A.bin, a.bin] undisputed Fail");
+
+        // Equal-length ordinary comment control: both CD orders Fail identically.
+        let mut plain_records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        plain_records.push(Record::with_comment("word/a.bin", 0, vec![b'z'; fake_eocd.len()], b"a"));
+        plain_records.push(Record::new("word/A.bin", 0, b"b"));
+        let r_plain_1 = validate_bytes(&build_with_cd_order(&plain_records, &[0, 1, 2, 3, 4, 5]));
+        let r_plain_2 = validate_bytes(&build_with_cd_order(&plain_records, &[0, 1, 2, 3, 5, 4]));
+        assert_collision_only_fail(&r_plain_1, "M2 EOF ordinary-comment control");
+        assert_order_invariant(&r_plain_1, &r_plain_2, "M2 EOF ordinary-comment control");
+    }
+
+    // 2. M2 64 KiB search-window crossing via central file comment on CD swap (fixed locals):
+    //    `word/a.bin` carries a complete stored nested ZIP as its CD file comment; `word/A.bin`
+    //    carries 65,500 ordinary bytes as its CD file comment. Swapping only the last two CD records
+    //    moves the comment's EOCD across `len - 65,557`, flipping Fail <-> Incomplete.
+    {
+        let inner_zip = build_with_cd_order(&[Record::new("inside", 0, b"x")], &[0]);
+        let pad_comment = vec![b'z'; 65_500];
+
+        let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        records.push(Record::with_comment("word/a.bin", 0, &inner_zip, b"a"));
+        records.push(Record::with_comment("word/A.bin", 0, &pad_comment, b"b"));
+
+        let cd_a_first = build_with_cd_order(&records, &[0, 1, 2, 3, 4, 5]);
+        let cd_upper_first = build_with_cd_order(&records, &[0, 1, 2, 3, 5, 4]);
+        assert_eq!(cd_a_first.len(), cd_upper_first.len());
+        let cd_start = zip::ZipArchive::new(std::io::Cursor::new(cd_a_first.as_slice())).unwrap().central_directory_start() as usize;
+        assert_eq!(cd_a_first[..cd_start], cd_upper_first[..cd_start], "M2 64k local headers and payloads must be byte-identical");
+        assert_zip_readable(&cd_a_first, 6, "M2 64k comment CD tail [a.bin, A.bin]");
+        assert_zip_readable(&cd_upper_first, 6, "M2 64k comment CD tail [A.bin, a.bin]");
+
+        let window_start = cd_a_first.len().saturating_sub(22 + 0xFFFF);
+        let sigs_a_first = eocd_sig_positions(&cd_a_first);
+        let sigs_upper_first = eocd_sig_positions(&cd_upper_first);
+        assert_eq!(sigs_a_first.len(), 2, "{sigs_a_first:?}");
+        assert_eq!(sigs_upper_first.len(), 2, "{sigs_upper_first:?}");
+        assert!(sigs_a_first[0] < window_start, "CD tail [a.bin, A.bin] comment EOCD {} must precede window {window_start}", sigs_a_first[0]);
+        assert!(
+            sigs_upper_first[0] >= window_start,
+            "CD tail [A.bin, a.bin] comment EOCD {} must enter window >= {window_start}",
+            sigs_upper_first[0]
+        );
+
+        assert_collision_only_fail(&validate_bytes(&cd_a_first), "M2 64k comment CD tail [a.bin, A.bin] outside window Fail");
+        assert_disputed_incomplete(&validate_bytes(&cd_upper_first), "M2 64k comment CD tail [A.bin, a.bin] inside window Incomplete");
+
+        // Equal-length ordinary comment control: both CD orders Fail identically.
+        let mut plain_records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        plain_records.push(Record::with_comment("word/a.bin", 0, vec![b'y'; inner_zip.len()], b"a"));
+        plain_records.push(Record::with_comment("word/A.bin", 0, &pad_comment, b"b"));
+        let r_plain_1 = validate_bytes(&build_with_cd_order(&plain_records, &[0, 1, 2, 3, 4, 5]));
+        let r_plain_2 = validate_bytes(&build_with_cd_order(&plain_records, &[0, 1, 2, 3, 5, 4]));
+        assert_collision_only_fail(&r_plain_1, "M2 64k ordinary-comment control");
+        assert_order_invariant(&r_plain_1, &r_plain_2, "M2 64k ordinary-comment control");
     }
 }
 
