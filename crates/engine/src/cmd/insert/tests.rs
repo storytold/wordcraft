@@ -35,6 +35,38 @@ fn rejecting_tracked_inline_fields_restores_the_original_text_after_reopening() 
     }
 }
 
+/// #10866: size at insertion without stretching the image or overflowing the cell.
+#[test]
+fn insert_picture_fits_the_requested_height_and_the_available_width() {
+    let img = image::RgbaImage::from_pixel(32, 16, image::Rgba([30, 90, 200, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+    let data = base64_encode(&png);
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let place = |s: &mut Session, height: f32, width: Option<f32>| {
+        let r = s.run("insert.picture", &json!({"data":data, "height":height, "width":width})).unwrap();
+        let (w, h) = (r["width"].as_f64().unwrap(), r["height"].as_f64().unwrap());
+        assert!((w - h * 2.0).abs() < 0.01 && h > 0.0);
+        (w, h)
+    };
+    let requested = 96.0;
+    let (w, h) = place(&mut s, requested, None);
+    assert!((h - f64::from(requested)).abs() < 0.01);
+    let saved = wordcraft_docx::write(&s.doc).unwrap();
+    let reopened = wordcraft_docx::read(&saved).unwrap();
+    let InlineObject::Image { w: saved_w, h: saved_h, .. } = &reopened.body[0].as_para().unwrap().objects[0] else { panic!("picture lost") };
+    assert!((f64::from(*saved_w) - w).abs() < 0.01 && (f64::from(*saved_h) - h).abs() < 0.01);
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let (_, short) = place(&mut s, requested / 2.0, Some(requested * 2.0));
+    assert!((short * 2.0 - h).abs() < 0.01);
+    let (_, narrow) = place(&mut s, requested, Some(requested));
+    assert!((narrow - short).abs() < 0.01);
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.table", &json!({"rows":1,"cols":4})).unwrap();
+    let room = s.room_at(&s.sel.focus.clone());
+    let (cell_w, cell_h) = place(&mut s, requested, None);
+    assert!(cell_h < h && (cell_w - f64::from(room)).abs() < 0.01);
+}
+
 /// #3619: a huge finite width can't make a tall picture's height infinite, which a `.json` save
 /// writes as `null` and can't read back.
 #[test]

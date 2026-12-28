@@ -340,8 +340,14 @@ reaches the app's control channel (see [Open documents](control-protocol.md#open
 app's window keeps showing the document it showed. `screenshot`, `click` and `key` act on the
 window, so they work on the document on screen.
 
+`insert.picture` takes an optional `width` or `height` in points. Give both to fit the picture
+inside a box without stretching it. For example, `{"path":"map.png","width":240,"height":120}`
+fits the map within 240 by 120 points. Each supplied bound is limited to 4–1584 points.
+The picture also fits the available column or cell width. Omit both for the natural size,
+subject to that width limit.
+
 `insert.picture` and `insert.icon` leave the caret after the new picture, so typing next doesn't
-replace it; Picture Format commands (`picture.*`, `arrange.*`) still act on it.
+replace it. Picture Format commands (`picture.*`, `arrange.*`) still act on it.
 
 Resources: `wordcraft://document` (inspect) and `wordcraft://commands`.
 
