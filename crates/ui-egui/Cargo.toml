@@ -43,6 +43,8 @@ sys-locale = { version = "0.3", features = ["js"] }
 toml_edit = "0.25"
 # Comment dates are parsed with it (canvas/balloons.rs); the native clock is added below.
 chrono = { workspace = true }
+# Normalise web origins (IDNA hosts, default ports, IPv6 brackets) for add-in page trust.
+url = "2.5.8"
 
 # Linux only, where winit reports no system theme: the desktop portal's light/dark answer (see
 # `desktop_theme.rs`). Already in the tree, with these features, through egui's own accessibility

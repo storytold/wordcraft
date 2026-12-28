@@ -77,7 +77,7 @@ pub fn write(dir: &Path, name: &str, body: &str) -> Result<(), String> {
 pub fn update(dir: &Path, name: &str, f: impl FnOnce(Option<String>) -> Result<String, String>) -> Result<(), String> {
     with_lock(dir, name, || {
         let path = dir.join(name);
-        let old = read(dir, name);
+        let old = read_for_update(dir, name)?;
         let body = f(old)?;
         super::safe_save::write(&path, body.as_bytes()).map_err(|e| e.to_string())?;
         #[cfg(unix)]
@@ -183,6 +183,25 @@ pub fn read_leased(dir: &Path, name: &str, lease: u64, ttl_ms: u64) -> Option<St
     .flatten()
 }
 
+/// Reads `name` for replacement: only `NotFound` is absence; any other read failure must keep the
+/// existing checkpoint instead of replacing it as if it weren't there.
+fn read_for_update(dir: &Path, name: &str) -> Result<Option<String>, String> {
+    let path = dir.join(name);
+    let len = match std::fs::metadata(&path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if len > 64 << 20 {
+        return Err(format!("{}: the checkpoint is larger than 64 MiB", path.display()));
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 /// Reads `name` in `dir` (at most 64 MiB), if it's there.
 pub fn read(dir: &Path, name: &str) -> Option<String> {
     let path = dir.join(name);
@@ -225,6 +244,23 @@ pub fn remove_if(dir: &Path, name: &str, keep: impl FnOnce(&str) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_checkpoint_is_not_replaced_as_absent() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-rooms-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(dir.join("room.json")).unwrap();
+        let mut ran = false;
+        let r = update(&dir, "room.json", |old| {
+            ran = true;
+            Ok(old.unwrap_or_default())
+        });
+        assert!(r.is_err(), "a read failure is reported, not treated as absence");
+        assert!(!ran, "the replacement callback must not run when the existing checkpoint can't be read");
+        assert!(dir.join("room.json").is_dir(), "the existing path is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_recovery_file_replaces_its_predecessor() {

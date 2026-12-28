@@ -495,8 +495,11 @@ fn settle_update_inner(dir: &Path, loaded: bool, token: Option<&str>, have_lock:
     let rollback = root.join(format!(".rollback-{current}"));
     let still_current = || read_publication(dir).is_some_and(|(t, _)| t == current);
     if loaded {
-        // Record the successful startup independently of backup cleanup.
-        let _ = std::fs::write(&settled, format!("{}\t{backup}", name.to_string_lossy()));
+        // Record the successful startup before touching the backup: when the record cannot be
+        // made durable, leave the backup whole so a later rollback still restores it.
+        if std::fs::write(&settled, format!("{}\t{backup}", name.to_string_lossy())).is_err() {
+            return false;
+        }
         if have_lock {
             if still_current() {
                 if old.exists() {

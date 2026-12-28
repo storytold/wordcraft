@@ -755,20 +755,27 @@ impl Plugin {
         }
         // First executable startup proof succeeded: only this loaded update candidate may settle
         // its backup; an old registration starting after unpack must leave it for the candidate.
-        if candidate {
-            self.update_backup.store(false, Ordering::Relaxed);
-            crate::install::settle_update(&self.dir, true, self.publication.as_deref());
+        if candidate && let Some(token) = self.publication.as_deref() {
+            crate::install::settle_update(&self.dir, true, Some(token));
+            if crate::install::publication_settled(&self.dir, token) {
+                self.update_backup.store(false, Ordering::Relaxed);
+            }
         }
         Ok(conn)
     }
 
     /// Stops a blocked plugin's process if it is still running (refresh() skips it while a
-    /// request holds the state lock).
+    /// request holds the state lock). Non-blocking: the request holding the lock stops the
+    /// process itself when it returns, so an expiring request must not wait on it.
     fn stop_if_blocked(&self) {
         if !self.is_blocked() {
             return;
         }
-        let mut guard = lock(&self.state);
+        let mut guard = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
         if !self.is_blocked() {
             return;
         }

@@ -282,12 +282,13 @@ pub const UNMODELLED_ROOTS: &str = "wordcraft:unmodelled.roots";
 /// when the file has both.
 pub fn kept_part(doc: &Document) -> Option<&[u8]> {
     let roots = doc.passthrough.get(UNMODELLED_ROOTS)?;
+    let mut seen = std::collections::HashSet::new();
     let parts: Vec<&[u8]> = String::from_utf8_lossy(roots)
         .lines()
         .filter_map(|line| {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
-                ["P", kind, target] if is_ribbon_rel(kind) => doc.passthrough.get(*target).map(|b| b.as_slice()),
+                ["P", kind, target] if is_ribbon_rel(kind) && seen.insert(*target) => doc.passthrough.get(*target).map(|b| b.as_slice()),
                 _ => None,
             }
         })

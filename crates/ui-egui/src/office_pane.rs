@@ -106,25 +106,12 @@ pub struct Panes {
 /// The origin of a web address, `scheme://host[:port]` in lower case (no user, path, query or
 /// fragment; the scheme's default port dropped). `None` when it isn't an `http(s)` address.
 pub fn origin(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "https" && scheme != "http" {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
         return None;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h).to_ascii_lowercase();
-    let host_port = match host_port.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => match port.parse::<u16>().ok() {
-            Some(n) if n == if scheme == "https" { 443 } else { 80 } => host.to_string(),
-            Some(n) => format!("{host}:{n}"),
-            None => host_port,
-        },
-        _ => host_port,
-    };
-    if host_port.is_empty() {
-        return None;
-    }
-    Some(format!("{scheme}://{host_port}"))
+    // The URL parser normalises scheme, IDNA/percent-encoded hosts, IPv6 brackets and default ports.
+    Some(parsed.origin().ascii_serialization())
 }
 
 /// The origins an add-in's page may be at, as Office allows them: the page's own and the
@@ -578,6 +565,10 @@ mod tests {
         assert_eq!(origin("https://a.example:443/").as_deref(), Some("https://a.example"));
         assert_eq!(origin("https://a.example:8443").as_deref(), Some("https://a.example:8443"));
         assert_eq!(origin("https://user:pw@a.example/x").as_deref(), Some("https://a.example"));
+        assert_eq!(origin("https://[::1]:443/pane").as_deref(), Some("https://[::1]"));
+        assert_eq!(origin("https://[::1]/pane").as_deref(), Some("https://[::1]"));
+        assert_eq!(origin("https://bücher.example/pane").as_deref(), Some("https://xn--bcher-kva.example"));
+        assert_eq!(origin("https://%62%C3%BCcher.example/pane").as_deref(), Some("https://xn--bcher-kva.example"));
         assert_eq!(origin("file:///etc/passwd"), None);
         assert_eq!(origin("javascript:alert(1)"), None);
         assert_eq!(origin("https:///x"), None);

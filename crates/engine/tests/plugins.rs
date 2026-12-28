@@ -19,7 +19,7 @@ fn main() {
         serve();
         return;
     }
-    let tests: [(&str, fn()); 9] = [
+    let tests: [(&str, fn()); 11] = [
         ("plugin_commands_are_one_undo_step", plugin_commands_are_one_undo_step),
         ("a_failing_plugin_command_changes_nothing", a_failing_plugin_command_changes_nothing),
         ("plugin_commands_see_the_selection_and_paragraph", plugin_commands_see_the_selection_and_paragraph),
@@ -32,6 +32,8 @@ fn main() {
             "document_events_reach_the_add_ins_that_declared_them_and_never_hold_up",
             document_events_reach_the_add_ins_that_declared_them_and_never_hold_up,
         ),
+        ("plugin_final_switch_clears_redo", plugin_final_switch_clears_redo),
+        ("chat_only_switch_adds_no_undo_step", chat_only_switch_adds_no_undo_step),
     ];
     // nextest lists a harness-free binary's tests and runs one by name; `cargo test` runs them all.
     // A runner option's value (`--test-threads 1`) is an option's, never a test's name, and the
@@ -127,6 +129,14 @@ fn serve() {
                 json!({"dialog": p["params"]["dialog"], "message": "pick one", "result": {"folder": "/Documents"}})
             }
             (Some("commands/run"), Some("undo")) => json!({"commands": [{"command": "edit.undo"}]}),
+            (Some("commands/run"), Some("switch")) => json!({"commands": [
+                {"command": "text.insert", "params": {"text": "!", "raw": true}},
+                {"command": "file.new", "params": {}}
+            ]}),
+            (Some("commands/run"), Some("chatswitch")) => json!({"commands": [
+                {"command": "chat.send", "params": {"text": "hello"}},
+                {"command": "file.new", "params": {}}
+            ]}),
             (Some("commands/run"), Some(cmd)) => {
                 let sel = p["context"]["selection"]["text"].as_str().unwrap_or("").to_uppercase();
                 let mut cmds = vec![
@@ -171,7 +181,8 @@ fn load_with(s: &mut Session, events: Value) {
         "id": PLUGIN, "name": "Engine test", "homepage": "https://example.org/docs", "apps": ["wordcraft"],
         "run": {"command": exe, "args": ["--serve-plugin"]},
         "commands": [{"id": "shout", "label": "Shout"}, {"id": "broken", "label": "Broken"}, {"id": "undo", "label": "Undo"}, {"id": "echo", "label": "Echo"},
-                     {"id": "opener", "label": "Opener"}, {"id": "dialog", "label": "Dialog"}, {"id": "pick", "label": "Pick"}],
+                     {"id": "opener", "label": "Opener"}, {"id": "dialog", "label": "Dialog"}, {"id": "pick", "label": "Pick"},
+                     {"id": "switch", "label": "Switch"}, {"id": "chatswitch", "label": "Chat Switch"}],
         "events": events,
     });
     std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
@@ -181,6 +192,38 @@ fn load_with(s: &mut Session, events: Value) {
 
 fn run_plugin(s: &mut Session, command: &str) -> Result<Value, wordcraft_engine::CmdError> {
     s.run("plugins.run", &json!({"plugin": PLUGIN, "command": command}))
+}
+
+fn plugin_final_switch_clears_redo() {
+    let mut s = session();
+    load(&mut s);
+    s.run("text.insert", &json!({"text": " added", "raw": true})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.can_redo());
+    let home = s.document_id();
+    let r = run_plugin(&mut s, "switch").unwrap();
+    assert_eq!(r["undoable"], false);
+    assert_ne!(s.document_id(), home);
+    s.switch_document(home).unwrap();
+    assert!(!s.can_redo(), "a content-changing add-in command clears Redo");
+    assert_eq!(s.undo_label(), Some("Run Add-in Command"));
+    assert!(wordcraft_plugin_unload());
+}
+
+fn chat_only_switch_adds_no_undo_step() {
+    let mut s = session();
+    load(&mut s);
+    s.dirty = false;
+    let depth = s.undo_depth();
+    let home = s.document_id();
+    let r = run_plugin(&mut s, "chatswitch").unwrap();
+    assert_eq!(r["undoable"], false);
+    s.switch_document(home).unwrap();
+    assert_eq!(s.undo_depth(), depth, "a chat-only reply adds no undo checkpoint before leaving");
+    let list = s.run("chat.list", &json!({})).unwrap();
+    assert_eq!(list["messages"].as_array().map(Vec::len), Some(1));
+    assert!(s.dirty, "the chat message still marks the document modified");
+    assert!(wordcraft_plugin_unload());
 }
 
 fn plugin_commands_are_one_undo_step() {

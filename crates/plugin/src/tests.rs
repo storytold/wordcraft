@@ -376,6 +376,29 @@ mod install {
     }
 
     #[test]
+    fn a_failed_settlement_record_keeps_the_backup_contents() {
+        let scratch = Scratch::new("settle-record-fail");
+        let root = scratch.path().to_path_buf();
+        let live = root.join("acme.settle");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("plugin.json"), manifest("acme.settle")).unwrap();
+        let new = br#"{"id":"acme.settle","name":"New","run":{"command":"run.sh"}}"#.to_vec();
+        let staging = crate::install::stage(&zip(&[("plugin.json", &new, 0o644)]), &root).unwrap();
+        let published = crate::install::publish_staged_locked(&staging).unwrap();
+        let backup = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".replaced-acme.settle-")))
+            .unwrap();
+        assert!(backup.join("plugin.json").is_file());
+        // A directory where the success record goes makes writing it fail even for root.
+        std::fs::create_dir(root.join(format!(".settled-{}", published.token))).unwrap();
+        assert!(!published.settle(true));
+        assert!(backup.join("plugin.json").is_file(), "a failed success record leaves the backup intact for rollback");
+    }
+
+    #[test]
     fn settlement_is_bound_to_the_exact_publication_token() {
         let scratch = Scratch::new("settle-token");
         let root = scratch.path().to_path_buf();
@@ -501,6 +524,22 @@ mod office {
         assert!(matches!(r.office, Some(OfficeCommand::ShowTaskpane { .. })));
         assert_eq!(crate::get(&id).unwrap().info()["kind"], "office");
         assert!(crate::unload(&id));
+    }
+
+    #[test]
+    fn a_ribbon_group_with_more_than_200_controls_is_refused() {
+        let mut controls = String::new();
+        for i in 0..200 {
+            controls.push_str(&format!(
+                r#"<Control xsi:type="Button" id="Acme.Extra{i}"><Label resid="Button.Label"/><Action xsi:type="ShowTaskpane"><SourceLocation resid="Pane.Url"/></Action></Control>"#
+            ));
+        }
+        let xml = MANIFEST.replace(
+            r#"<Group id="Acme.Group"><Label resid="Group.Label"/>"#,
+            &format!(r#"<Group id="Acme.Group"><Label resid="Group.Label"/>{controls}"#),
+        );
+        let why = parse_manifest(&xml, "wordcraft").unwrap_err();
+        assert!(why.contains("too many controls"), "{why}");
     }
 
     /// The manifest the host refuses: an id that isn't a GUID, no permission (or an unknown one),

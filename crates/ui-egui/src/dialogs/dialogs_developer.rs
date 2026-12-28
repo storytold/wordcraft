@@ -720,7 +720,16 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<(
             }
             for (i, m) in f.list.iter().enumerate() {
                 let name = m.get("name").and_then(Value::as_str).unwrap_or("");
-                if ui.selectable_label(i == f.selected, name).clicked() {
+                let duplicate = f.list.iter().enumerate().any(|(j, other)| j != i && other.get("name").and_then(Value::as_str) == Some(name));
+                let label = if duplicate {
+                    match m.get("plugin").and_then(Value::as_str) {
+                        Some(p) if !p.is_empty() => format!("{name} ({p})"),
+                        _ => name.to_string(),
+                    }
+                } else {
+                    name.to_string()
+                };
+                if ui.selectable_label(i == f.selected, label).clicked() {
                     f.selected = i;
                     f.new_name = name.to_string();
                 }

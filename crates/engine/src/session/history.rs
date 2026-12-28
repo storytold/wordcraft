@@ -115,9 +115,13 @@ impl Session {
                     d.column.clone(),
                     d.column_mode,
                     d.password.clone(),
+                    d.md_source.clone(),
+                    d.md_file.clone(),
                 )
             })
             .collect();
+        let md_source_before = self.md_source.clone();
+        let md_file_before = self.md_file.clone();
         let column = self.column.clone();
         let pending = self.pending.clone();
         let pending_at = self.pending_at.clone();
@@ -174,6 +178,8 @@ impl Session {
                     let chat_changed = doc.chat != chat;
                     self.doc = doc;
                     self.doc.chat = chat;
+                    self.md_source = md_source_before;
+                    self.md_file = md_file_before;
                     self.password = password_before;
                     self.sel = sel;
                     self.pending = pending.clone();
@@ -188,8 +194,24 @@ impl Session {
                     self.rev = self.rev.wrapping_add(1);
                     self.dirty = dirty || chat_changed;
                 }
-                for (id, doc, history, redo, evicted, typing, sel, pending, pending_at, pending_move, dirty, column, column_mode, password) in
-                    others_before
+                for (
+                    id,
+                    doc,
+                    history,
+                    redo,
+                    evicted,
+                    typing,
+                    sel,
+                    pending,
+                    pending_at,
+                    pending_move,
+                    dirty,
+                    column,
+                    column_mode,
+                    password,
+                    md_source,
+                    md_file,
+                ) in others_before
                 {
                     if !switched_back && id == active_id {
                         // The starting document is gone; restore the document that took over
@@ -198,6 +220,8 @@ impl Session {
                         let chat_changed = doc.chat != chat;
                         self.doc = doc;
                         self.doc.chat = chat;
+                        self.md_source = md_source;
+                        self.md_file = md_file;
                         self.password = password;
                         self.sel = sel;
                         self.pending = pending;
@@ -217,6 +241,8 @@ impl Session {
                         let chat_changed = doc.chat != chat;
                         d.doc = doc;
                         d.doc.chat = chat;
+                        d.md_source = md_source;
+                        d.md_file = md_file;
                         d.history = history;
                         d.redo = redo;
                         d.undo_evicted = evicted;
@@ -354,13 +380,14 @@ impl Session {
         current == u.doc && (u.pending != self.pending || u.sel != self.sel)
     }
 
-    /// Whether the newest undo checkpoint already records `doc` (ignoring chat), so a grouped
-    /// command can avoid pushing a duplicate checkpoint for the same pre-command state.
-    pub(crate) fn last_checkpoint_matches(&self, doc: &Document) -> bool {
+    /// Whether the newest undo checkpoint already records `doc` (ignoring chat) and pending
+    /// formatting, so a grouped command can avoid pushing a duplicate checkpoint for the same
+    /// pre-command state.
+    pub(crate) fn last_checkpoint_matches(&self, doc: &Document, pending: &Option<wordcraft_doc::props::CharProps>) -> bool {
         let Some(u) = self.history.last() else { return false };
         let mut d = u.doc.clone();
         d.chat = doc.chat.clone();
-        &d == doc
+        &d == doc && &u.pending == pending
     }
 
     pub fn undo_label(&self) -> Option<&str> {

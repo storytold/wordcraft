@@ -491,12 +491,13 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
     let Some(roots) = doc.passthrough.get(crate::custom_ui::UNMODELLED_ROOTS).cloned() else { return };
     let mut chat: Option<String> = None;
     let mut ribbons: Vec<String> = Vec::new();
+    let mut seen_ribbons = std::collections::HashSet::new();
     for line in String::from_utf8_lossy(&roots).lines() {
         let f: Vec<&str> = line.split('\t').collect();
         if let ["P", kind, target] = f.as_slice() {
             if *kind == wordcraft_doc::chat::RELATIONSHIP {
                 chat = Some((*target).to_string());
-            } else if crate::custom_ui::is_ribbon_rel(kind) {
+            } else if crate::custom_ui::is_ribbon_rel(kind) && seen_ribbons.insert((*target).to_string()) {
                 ribbons.push((*target).to_string());
             }
         }
@@ -507,7 +508,9 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
         let manifest_hit = manifest.as_deref().is_some_and(|m| {
             String::from_utf8_lossy(m).lines().any(|l| {
                 let f: Vec<&str> = l.split('\t').collect();
-                f.len() >= 5 && f[0] == "R" && f[4] == part && !(ribbon_rel && crate::custom_ui::is_ribbon_rel(f[3]))
+                // Every kept embedded relationship is rewritten by the package writer; none of
+                // them is replaced by the modelled ribbon, so any targeting one keeps the part.
+                f.len() >= 5 && f[0] == "R" && f[4] == part
             })
         });
         let roots_hit = String::from_utf8_lossy(&roots).lines().any(|l| {

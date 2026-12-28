@@ -903,6 +903,22 @@ mod tests {
         }
     }
 
+    /// Verifies a failed grouped command restores Markdown Source text (and its pending state).
+    #[test]
+    fn a_failed_grouped_command_restores_the_source_text() {
+        let mut s = session(SAMPLE);
+        s.run(TOGGLE, &json!({})).unwrap();
+        let before = s.md_source.as_ref().unwrap().text.clone();
+        let r: Result<(), CmdError> = s.one_step("Run Add-in Command", |s| {
+            s.run(TEXT, &json!({"text": "# Rejected\n"}))?;
+            Err(CmdError::Failed("stop".into()))
+        });
+        assert!(r.is_err());
+        let src = s.md_source.as_ref().unwrap();
+        assert_eq!(src.text, before);
+        assert!(!src.is_pending());
+    }
+
     /// Verifies markdown source text command is marked as mutating.
     #[test]
     fn markdown_source_text_is_not_marked_pure() {
