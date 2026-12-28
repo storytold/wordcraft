@@ -699,6 +699,7 @@ impl StackDialog for RibbonDialog {
                     _ => return Err(FieldRefusal::Rejects(&value).message(field)),
                 };
                 self.message.clear();
+                self.transfer = None;
             }
             "category" => self.category = text()?,
             "command" => self.command = text()?,
@@ -768,6 +769,8 @@ fn settle(app: &mut WordApp, _ctx: &Context, id: DialogId) -> Settle {
     };
     let (requests, message, selected, qat_selected, mut reset, page) = state;
     let mut picks = Picks { message, selected, qat_selected };
+    // Whether the ribbon or toolbar was asked to change in this pass, by anything but a transfer.
+    let mut changed = false;
     if let Some((prompt, asked)) = reset
         && let Some(answer) = app.dialog_host.take_by_id::<StandardPrompt>(prompt)
     {
@@ -775,6 +778,7 @@ fn settle(app: &mut WordApp, _ctx: &Context, id: DialogId) -> Settle {
         if answer.ok().is_some_and(|answer| answer.choice == PromptChoice::Proceed) {
             let what = if asked == Page::Ribbon { "ribbon" } else { "qat" };
             run_request(app, &mut picks, &json!({"reset": what}));
+            changed = true;
         }
     }
     for request in &requests {
@@ -783,15 +787,22 @@ fn settle(app: &mut WordApp, _ctx: &Context, id: DialogId) -> Settle {
             let prompt = open_with(app, Some(id), reset_prompt(page), DialogHooks { prepare: None, settle: prompt_settle });
             reset = Some((prompt, page));
         } else if let Some(import) = transfer_request(request) {
+            // A transfer starts with a clean slate: an earlier change's failure isn't its news.
+            picks.message.clear();
             #[cfg(not(target_arch = "wasm32"))]
             ask_toolbar_file(app, import);
             #[cfg(target_arch = "wasm32")]
             let _ = import;
         } else {
             run_request(app, &mut picks, request);
+            changed |= request.get("ui.quickAccessToolbar").is_none();
         }
     }
     if let Some(dialog) = app.dialog_host.get_mut_by_id::<RibbonDialog>(id) {
+        // "Imported the Quick Access Toolbar" above a toolbar since edited or reset would be stale.
+        if changed {
+            dialog.transfer = None;
+        }
         dialog.message = picks.message;
         dialog.selected = picks.selected;
         dialog.qat_selected = picks.qat_selected;
@@ -842,20 +853,55 @@ pub(crate) fn finish_toolbar_file(app: &mut WordApp, import: bool, path: &str) -
     let key = if import { IMPORT } else { EXPORT };
     let result = app.run("tools.customizeRibbon", json!({ key: path }));
     let said = match &result {
-        Ok(_) if !import => crate::i18n::fmt(tl!("Saved the Quick Access Toolbar to {path}"), &[("path", path)]),
-        Ok(reply) => match reply.get("skipped").and_then(Value::as_array).map_or(0, Vec::len) {
-            0 => tl!("Imported the Quick Access Toolbar").to_string(),
-            1 => tl!("Imported the Quick Access Toolbar. 1 command that this version doesn't have was left off.").to_string(),
-            n => crate::i18n::fmt(
-                tl!("Imported the Quick Access Toolbar. {n} commands that this version doesn't have were left off."),
-                &[("n", &n.to_string())],
-            ),
-        },
+        // The command says where it saved: a name without the suffix gets it.
+        Ok(reply) if !import => {
+            let path = reply.get("exported").and_then(Value::as_str).unwrap_or(path);
+            crate::i18n::fmt(tl!("Saved the Quick Access Toolbar to {path}"), &[("path", path)])
+        }
+        Ok(reply) => imported_words(reply),
+        Err(error) if error.ends_with(wordcraft_engine::io::OPEN_DOCUMENT_FILE) => {
+            tl!("That is an open document. Choose another name for the Quick Access Toolbar file.").to_string()
+        }
         Err(error) => error.clone(),
     };
     app.status(said.clone());
     say_transfer(app, Some((result.is_ok(), said)));
     result
+}
+
+/// Most left-off commands an import names; the sentence gives the count of all of them.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_NAMED: usize = 8;
+
+/// How an import went, from `tools.customizeRibbon`'s reply: the commands this version doesn't
+/// have are named by the ids the file gave them, since there is no label to show for them.
+#[cfg(not(target_arch = "wasm32"))]
+fn imported_words(reply: &Value) -> String {
+    let skipped: Vec<&str> = reply.get("skipped").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    // The ids come from the file, which isn't ours to trust: no control or bidi characters.
+    let mut names: Vec<String> = skipped.iter().take(MAX_NAMED).map(|id| crate::language_packs::shown(id, usize::MAX)).collect();
+    if skipped.len() > MAX_NAMED {
+        names.push("…".into());
+    }
+    let names = names.join(", ");
+    match skipped.len() {
+        0 => tl!("Imported the Quick Access Toolbar").to_string(),
+        1 => crate::i18n::fmt(
+            tl!("Imported the Quick Access Toolbar. 1 command that this version doesn't have was left off: {names}"),
+            &[("names", &names)],
+        ),
+        n => crate::i18n::fmt(
+            tl!("Imported the Quick Access Toolbar. {n} commands that this version doesn't have were left off: {names}"),
+            &[("n", &n.to_string()), ("names", &names)],
+        ),
+    }
+}
+
+/// A file dialog for the toolbar that failed or couldn't open says so in the dialog too: the
+/// notice there was cleared when the file was asked for, and no answer looks like a cancel.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn toolbar_file_dialog_failed(app: &mut WordApp, why: &str) {
+    say_transfer(app, Some((false, why.to_string())));
 }
 
 /// Put how a toolbar import or export went in the open dialog (`None` clears it).
@@ -877,6 +923,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
         if let Some(dialog) = app.dialog_host.get_mut_by_id::<RibbonDialog>(id) {
             dialog.page = page;
             dialog.message.clear();
+            dialog.transfer = None;
             return Some(id);
         }
     }
@@ -1069,6 +1116,72 @@ mod tests {
         assert_eq!(toolbar(&second), before);
         let (worked, why) = said(&second).expect("the dialog says why");
         assert!(!worked && !why.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #5890 review: the notice names the commands an import left off; it goes when the toolbar
+    /// is edited afterwards or the dialog is asked for again, so it never describes a toolbar
+    /// that has since changed; and a file dialog that fails says so in the dialog, where a
+    /// cancel says nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_transfer_notice_names_what_was_left_off_and_goes_with_the_next_change() {
+        use craft::host::{Picked, ScriptedFiles};
+        use egui::accesskit::Role;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("wordcraft-ui-qat-notice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("toolbar.json");
+        let toolbar = json!({
+            "format": wordcraft_engine::ribbon::QAT_FILE_FORMAT,
+            "version": wordcraft_engine::ribbon::QAT_FILE_VERSION,
+            "commands": ["edit.undo", "gone.command", "format.bold", "other.gone"],
+        });
+        std::fs::write(&file, toolbar.to_string()).unwrap();
+        let files = Arc::new(ScriptedFiles::held());
+        let host =
+            craft::host::Host::builder(craft::host::AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files.clone()).build();
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(Arc::new(host));
+        a.run("ui.dialog", json!({"name": "customizeQuickAccess"})).unwrap();
+        let mut h = harness(a);
+        let said = |h: &egui_kittest::Harness<'static, WordApp>| {
+            h.state().dialog_host.get_by_id::<RibbonDialog>(dialog_id("customizeQuickAccess")).and_then(|d| d.transfer.clone())
+        };
+        let import = |h: &mut egui_kittest::Harness<'static, WordApp>, answer: Picked| {
+            h.run();
+            h.get_by_role_and_label(Role::Button, "Import…").click();
+            h.run();
+            files.answer(answer);
+            h.run();
+        };
+
+        import(&mut h, Picked::Paths(vec![file.clone()]));
+        let (worked, words) = said(&h).expect("the dialog says how the import went");
+        assert!(worked);
+        assert!(words.contains("gone.command") && words.contains("other.gone"), "the commands left off are not named: {words}");
+        assert!(!words.contains("format.bold"), "a command that was imported is named as left off: {words}");
+
+        // An edit of the toolbar: the notice was about the toolbar before it.
+        let before = h.state().session.ribbon.qat().len();
+        h.get_by_role_and_label(Role::Button, "<< Remove").click();
+        h.run();
+        assert!(h.state().session.ribbon.qat().len() < before, "the edit ran");
+        assert_eq!(said(&h), None, "the notice outlived an edit of the toolbar");
+
+        // Asking for the open dialog again starts it clean.
+        import(&mut h, Picked::Paths(vec![file.clone()]));
+        assert!(said(&h).is_some());
+        h.state_mut().run("ui.dialog", json!({"name": "customizeQuickAccess"})).unwrap();
+        assert_eq!(said(&h), None, "the notice outlived reopening the dialog");
+
+        // A cancel says nothing; a file dialog that failed says why.
+        import(&mut h, Picked::Cancelled);
+        assert_eq!(said(&h), None);
+        import(&mut h, Picked::Failed("the folder could not be read".into()));
+        let (worked, why) = said(&h).expect("a failed file dialog looked like a cancel");
+        assert!(!worked && why.contains("the folder could not be read"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

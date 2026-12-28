@@ -453,9 +453,10 @@ impl RibbonLayout {
             return Err(not_ours());
         }
         match v.get("version").and_then(Value::as_u64) {
-            Some(n) if (1..=QAT_FILE_VERSION).contains(&n) => {}
-            Some(_) => return Err("this Quick Access Toolbar file was saved by a newer version".into()),
-            None => return Err(not_ours()),
+            Some(n) if n > QAT_FILE_VERSION => return Err("this Quick Access Toolbar file was saved by a newer version".into()),
+            Some(n) if n >= 1 => {}
+            // No version was ever 0: that file is not one of ours, not a newer one.
+            _ => return Err(not_ours()),
         }
         let listed = v.get("commands").and_then(Value::as_array).ok_or_else(not_ours)?;
         if listed.len() > MAX_COMMANDS {
@@ -663,6 +664,74 @@ mod tests {
         std::fs::write(&file, ours(QAT_FILE_VERSION, json!([]))).unwrap();
         s.run("tools.customizeRibbon", &json!({"qatImport": path})).unwrap();
         assert!(s.ribbon.qat().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #5890 review: Export… never replaces an open document's file with toolbar JSON, whatever
+    /// that file is called, and a path that isn't a `.json` gets the suffix instead of being
+    /// written as given, so a document's name is never the one written.
+    #[test]
+    fn exporting_the_toolbar_never_replaces_an_open_documents_file() {
+        let dir = scratch("open");
+        let named_json = dir.join("notes.json");
+        let report = dir.join("report.docx");
+        for file in [&named_json, &report] {
+            std::fs::write(file, b"the document").unwrap();
+        }
+        let mut s = crate::Session::new(wordcraft_doc::Document::new());
+        s.path = Some(named_json.clone());
+        let r = s.run("tools.customizeRibbon", &json!({"qatExport": named_json.to_string_lossy()}));
+        assert!(r.is_err(), "the open document's file was taken as the place to save");
+        assert_eq!(std::fs::read(&named_json).unwrap(), b"the document");
+        s.path = Some(report.clone());
+        let r = s.run("tools.customizeRibbon", &json!({"qatExport": report.to_string_lossy()})).unwrap();
+        assert_eq!(std::fs::read(&report).unwrap(), b"the document");
+        let written = r["exported"].as_str().unwrap();
+        assert_ne!(std::path::Path::new(written), report);
+        let mut other = crate::Session::new(wordcraft_doc::Document::new());
+        other.run("tools.customizeRibbon", &json!({"qatAdd": "format.bold", "qatImport": written})).unwrap_err();
+        other.run("tools.customizeRibbon", &json!({"qatImport": written})).unwrap();
+        assert_eq!(other.ribbon.qat(), s.ribbon.qat());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #5890 review: a call either does all it reports or leaves the toolbar alone. An import
+    /// can't be mixed with edits of the toolbar it replaces, and when the export in the same
+    /// call fails, the imported toolbar is not kept. A version no build wrote is not "newer".
+    #[test]
+    fn an_import_that_cannot_finish_its_call_leaves_the_toolbar_as_it_was() {
+        let dir = scratch("whole");
+        let file = dir.join("toolbar.json");
+        let path = file.to_string_lossy().into_owned();
+        let open = dir.join("open.json");
+        std::fs::write(&open, b"the document").unwrap();
+        let mut a = crate::Session::new(wordcraft_doc::Document::new());
+        a.run("tools.customizeRibbon", &json!({"qatAdd": "format.bold", "qatExport": path})).unwrap();
+        let mut s = crate::Session::new(wordcraft_doc::Document::new());
+        s.path = Some(open.clone());
+        s.run("tools.customizeRibbon", &json!({"qatAdd": "format.italic"})).unwrap();
+        let before = s.ribbon.clone();
+        assert_ne!(before.qat(), a.ribbon.qat());
+        for edit in
+            [json!({"qatAdd": "edit.copy"}), json!({"qatRemove": "format.italic"}), json!({"qatMove": {"command": "format.italic", "by": -1}})]
+        {
+            let mut call = edit.clone();
+            call["qatImport"] = json!(path);
+            assert!(matches!(s.run("tools.customizeRibbon", &call), Err(crate::CmdError::Params(_))), "{edit} ran beside an import");
+            assert_eq!(s.ribbon, before, "{edit} or the import changed the toolbar");
+        }
+        let r = s.run("tools.customizeRibbon", &json!({"qatImport": path, "qatExport": open.to_string_lossy()}));
+        assert!(r.is_err());
+        assert_eq!(s.ribbon, before, "the export failed but the imported toolbar stayed");
+        assert_eq!(std::fs::read(&open).unwrap(), b"the document");
+
+        let read = |version: u64| {
+            let text = json!({"format": QAT_FILE_FORMAT, "version": version, "commands": ["edit.undo"]}).to_string();
+            RibbonLayout::default().qat_from_file(&s.registry, &text)
+        };
+        let not_a_toolbar = RibbonLayout::default().qat_from_file(&s.registry, "{}").unwrap_err();
+        assert_eq!(read(0).unwrap_err(), not_a_toolbar);
+        assert_ne!(read(QAT_FILE_VERSION + 1).unwrap_err(), not_a_toolbar);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
