@@ -474,7 +474,14 @@ impl CustomXmlUsage {
         for attr in attrs {
             let name = attr.key.local_name();
             let name = name.as_ref();
-            let ResolveResult::Bound(Namespace(namespace)) = resolver.resolve_attribute(attr.key).0 else { continue };
+            let namespace = match resolver.resolve_attribute(attr.key).0 {
+                ResolveResult::Bound(Namespace(namespace)) => namespace,
+                ResolveResult::Unknown(_) => {
+                    self.uncertain_binding = true;
+                    continue;
+                }
+                ResolveResult::Unbound => continue,
+            };
             let legacy = namespace == VML_OFFICE && name == b"relid";
             if namespace != NS_R.as_bytes() && namespace != STRICT_REL && !legacy {
                 continue;
@@ -516,21 +523,22 @@ impl CustomXmlUsage {
             };
             let value = attr_ns_value(attrs, resolver, namespace, b"storeItemID")
                 .or_else(|| (namespace != NS_W).then(|| attr_ns_value(attrs, resolver, NS_W, b"storeItemID")).flatten());
-            if let Some(binding) = value.and_then(AttrValue::into_operative) {
+            if let Some(binding) = value.and_then(AttrValue::into_operative).and_then(|v| normalize_store_id(&v)) {
                 if self.reserve(cap) {
-                    self.binding_ids.push(normalize_store_id(&binding));
+                    self.binding_ids.push(binding);
                 }
             } else {
                 self.uncertain_binding = true;
             }
         } else if root && id.local == "datastoreItem" && id.ns == Some(NS_DS.as_bytes()) {
-            self.store_id = attr_ns_value(attrs, resolver, NS_DS, b"itemID").and_then(AttrValue::into_operative).map(|v| normalize_store_id(&v));
+            self.store_id = attr_ns_value(attrs, resolver, NS_DS, b"itemID").and_then(AttrValue::into_operative).and_then(|v| normalize_store_id(&v));
         }
     }
 }
 
-fn normalize_store_id(id: &str) -> String {
-    id.trim().trim_matches(['{', '}']).to_ascii_lowercase()
+fn normalize_store_id(id: &str) -> Option<String> {
+    let normalized = id.trim().trim_matches(['{', '}']).to_ascii_lowercase();
+    (!normalized.chars().all(|c| c.is_whitespace() || c == '{' || c == '}')).then_some(normalized)
 }
 
 /// The result of scanning one XML or `.rels` part.

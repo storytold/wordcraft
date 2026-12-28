@@ -7155,25 +7155,44 @@ fn ct_mismatch_unused_xml_store_and_properties_are_ignored() {
 #[test]
 fn ct_mismatch_duplicate_id_exemption_follows_the_resolved_relationship() {
     // The id is duplicated: the first relationship is the one the
-    // skipped contentPart consumes. When the text/xml item is first,
-    // it is exempt and the shadowed duplicate is unused; swapping them
-    // makes the image target first (consumed and not exempt), so
-    // CT-MISMATCH fires on it. REL-DUP-ID fires in both orders.
-    let mut d = Doc::minimal();
-    d.set_document(
-        r#"<w:p><mc:AlternateContent><mc:Choice Requires="w"><w:contentPart r:id="rIdCP"/></mc:Choice><mc:Fallback/></mc:AlternateContent></w:p>"#,
-    );
+    // contentPart consumes. Exercise both active (CONTENTPART-TYPE
+    // first-binding resolution) and skipped (CT-MISMATCH exemption)
+    // consumers in both relationship orders. REL-DUP-ID fires in all
+    // cases, and the shadowed duplicate never generates CT-MISMATCH.
     let first = r#"<Relationship Id="rIdCP" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="customXml/item1.xml"/>"#;
     let second =
         r#"<Relationship Id="rIdCP" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="media/pic.png"/>"#;
-    d.add_with_override("word/customXml/item1.xml", "text/xml", b"<root/>".to_vec());
-    d.add_with_override("word/media/pic.png", "image/png", b"\x89PNG".to_vec());
-    d.set_doc_rels(&format!("{first}{second}"));
-    let report = validate(&d);
+    let make_doc = |markup: &str, doc_rels: &str| {
+        let mut d = Doc::minimal();
+        d.set_document(markup);
+        d.add_with_override("word/customXml/item1.xml", "text/xml", b"<root/>".to_vec());
+        d.add_with_override("word/media/pic.png", "image/png", b"\x89PNG".to_vec());
+        d.set_doc_rels(doc_rels);
+        d
+    };
+
+    // Active w:contentPart: first binding governs CONTENTPART-TYPE on the document;
+    // the shadowed duplicate is unused and never triggers CT-MISMATCH.
+    let active = one_content_part("rIdCP");
+    let report = validate(&make_doc(&active, &format!("{first}{second}")));
     assert_finding(&report, "REL-DUP-ID", Some("word/_rels/document.xml.rels"));
     assert!(!has(&report, "CT-MISMATCH"), "{report:?}");
-    d.set_doc_rels(&format!("{second}{first}"));
-    let report = validate(&d);
+    assert!(!has(&report, "CONTENTPART-TYPE"), "{report:?}");
+
+    let report = validate(&make_doc(&active, &format!("{second}{first}")));
+    assert_finding(&report, "REL-DUP-ID", Some("word/_rels/document.xml.rels"));
+    assert!(!has(&report, "CT-MISMATCH"), "{report:?}");
+    assert_finding(&report, "CONTENTPART-TYPE", Some("word/document.xml"));
+
+    // Skipped w:contentPart: first binding exempts text/xml only and never fires CONTENTPART-TYPE.
+    let skipped =
+        r#"<w:p><mc:AlternateContent><mc:Choice Requires="w"><w:contentPart r:id="rIdCP"/></mc:Choice><mc:Fallback/></mc:AlternateContent></w:p>"#;
+    let report = validate(&make_doc(skipped, &format!("{first}{second}")));
+    assert_finding(&report, "REL-DUP-ID", Some("word/_rels/document.xml.rels"));
+    assert!(!has(&report, "CT-MISMATCH"), "{report:?}");
+    assert!(!has(&report, "CONTENTPART-TYPE"), "{report:?}");
+
+    let report = validate(&make_doc(skipped, &format!("{second}{first}")));
     assert_finding(&report, "REL-DUP-ID", Some("word/_rels/document.xml.rels"));
     assert_finding(&report, "CT-MISMATCH", Some("word/media/pic.png"));
     assert!(!has(&report, "CONTENTPART-TYPE"), "{report:?}");
@@ -7294,6 +7313,26 @@ fn ct_mismatch_native_ink_exemption_stays_scoped() {
         }
         assert!(!has(&report, "CONTENTPART-TYPE"), "{:?}", report.findings);
     }
+    // A GUID-bound InkML custom XML store (with no native w14:contentPart consumer) still keeps CT-MISMATCH.
+    let mut d = content_part_doc(
+        r#"<w:sdt><w:sdtPr><w:dataBinding w:storeItemID="{11111111-1111-1111-1111-111111111111}" w:xpath="/ink"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt>"#,
+        r#"<Relationship Id="rIdCP" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="data.xml"/>"#,
+        "word/data.xml",
+        "application/inkml+xml",
+    );
+    d.add_with_override(
+        "word/props.xml",
+        CT_CUSTOMXML_PROPS,
+        format!(r#"<ds:datastoreItem xmlns:ds="{DS_NS}" ds:itemID="{{11111111-1111-1111-1111-111111111111}}"/>"#),
+    );
+    d.set(
+        "word/_rels/data.xml.rels",
+        rels_xml(r#"<Relationship Id="rIdP" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="props.xml"/>"#),
+    );
+    let report = validate(&d);
+    assert_finding(&report, "CT-MISMATCH", Some("word/data.xml"));
+    assert!(!has(&report, "CONTENTPART-TYPE"), "{:?}", report.findings);
+
     // The brief's literal w:contentPart remains governed by its existing text/xml rule.
     let d = content_part_doc(
         &one_content_part("rIdCP"),
