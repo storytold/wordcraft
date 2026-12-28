@@ -6,9 +6,10 @@
 //! An entry describes the file of one exact name while its size and modification time are as they
 //! were, and on Unix its inode and status-change time, which a rewrite or a replacement changes
 //! even when it keeps the other two. Windows offers only the creation time, which a rewrite in
-//! place keeps (see `identity`). A file added, replaced or changed since is read and checked again,
-//! as an added font is. A file that can't be used isn't kept: it is read and checked at every
-//! start, so a repaired one shows.
+//! place keeps (see `identity`), so a start there with more files than can be listed reads those
+//! whose names are taken, and those that have the names, before it gives a place to a later file. A
+//! file added, replaced or changed since is read and checked again, as an added font is. A file that
+//! can't be used isn't kept: it is read and checked at every start, so a repaired one shows.
 //!
 //! The catalogue's first line is a digest of the rest: a damaged or edited catalogue is made again
 //! from the fonts, as it is when WordCraft's version or the catalogue's format changes. A face
@@ -123,6 +124,10 @@ fn identity(meta: &std::fs::Metadata) -> (u64, i64, u32) {
 fn identity(_: &std::fs::Metadata) -> (u64, i64, u32) {
     (0, 0, 0)
 }
+
+/// Can a rewritten file keep its whole stamp (see `identity`), so that its entry may be wrong? In
+/// tests always, so that they cover what a start does about it on every platform.
+pub(super) const REWRITE_CAN_KEEP_STAMP: bool = cfg!(any(test, not(unix)));
 
 /// One face of a catalogued file, as [`make_face`](super::super::names::make_face) made it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -586,9 +586,24 @@ fn reads(db: &FontDb) -> usize {
 
 /// A database started afresh over the font folder `dir`, as the next start of the app makes one.
 fn restart(dir: &Path) -> (FontDb, Vec<UserFont>, Vec<(String, String)>) {
+    restart_with_room(dir, MAX_USER_FONTS)
+}
+
+/// [`restart`] when only `places` more fonts can be added, without making a thousand.
+fn restart_with_room(dir: &Path, places: usize) -> (FontDb, Vec<UserFont>, Vec<(String, String)>) {
     let db = db();
+    let other = || UserFont { file: String::new(), faces: vec![], path: None, face_ids: vec![] };
+    db.write_user().fonts.resize_with(MAX_USER_FONTS - places, other);
     let (loaded, skipped) = db.load_user_fonts(dir);
     (db, loaded, skipped)
+}
+
+/// The stored fonts' files as `db` lists them, and their faces as fallback goes through them.
+fn order(db: &FontDb) -> (Vec<String>, Vec<(String, String)>) {
+    let fonts: Vec<UserFont> = db.user_fonts().into_iter().filter(|u| u.path.is_some()).collect();
+    let stored = |f: &super::super::FontFace| fonts.iter().any(|u| u.face_ids.contains(&f.id));
+    let faces = db.read_faces().iter().filter(|f| stored(f)).map(|f| (f.family.clone(), f.style.clone())).collect();
+    (fonts.iter().map(|u| u.file.clone()).collect(), faces)
 }
 
 #[test]
@@ -1531,7 +1546,8 @@ fn a_collection_face_is_a_fallback_for_its_own_characters_after_one_that_cannot_
 fn faces_left_out_for_one_described_wrongly_are_listed_once_that_is_corrected() {
     // A whole catalogue gives a.ttf's font the names of a face in another file, alone there or
     // beside a Bold, which is left out as a duplicate. Once a.ttf is found to hold another font,
-    // those names find the face left out, and its file is one font with all its faces.
+    // those names find the face left out, and its file is one font with all its faces, before one
+    // that was added since the start.
     let [regular, bold] = ["SourceSans3-Regular.ttf", "SourceSans3-Bold.ttf"].map(|f| renamed(f, FAMILY));
     for (file, bytes, faces) in [("b.ttf", regular.clone(), 1), ("b.ttc", super::super::tests::sysfonts::collection(&[regular, bold]), 2)] {
         let dir = temp_dir(&format!("left-out-{faces}"));
@@ -1546,12 +1562,131 @@ fn faces_left_out_for_one_described_wrongly_are_listed_once_that_is_corrected() 
         misname_first(&dir);
         let (db, _, _) = restart(&dir);
         db.remove_user_font("Userfont 00002").unwrap();
+        db.install_font("added.ttf", &numbered(3)).unwrap();
         let face = db.face(FAMILY, "Regular");
         assert_eq!((face.family.as_str(), face.style.as_str()), (FAMILY, "Regular"), "{file}");
         let listed: Vec<(String, usize)> = db.user_fonts().into_iter().map(|u| (u.file, u.faces.len())).collect();
-        assert_eq!(listed, [("a.ttf".to_string(), 1), (file.to_string(), faces)]);
+        assert_eq!(listed, [("a.ttf".to_string(), 1), (file.to_string(), faces), ("added.ttf".to_string(), 1)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Only b and c cover U+50000, at the same rank. The catalogue gives a the names of b's Regular.
+fn tied_fallbacks(file: &str, b: Vec<u8>) -> (PathBuf, FontDb) {
+    let dir = temp_dir(&format!("tied-{file}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    std::fs::write(dir.join(file), b).unwrap();
+    std::fs::write(dir.join("c.ttf"), mapping_apart(&renamed("SourceSans3-Regular.ttf", "Userfont Coll"), 1)).unwrap();
+    restart(&dir);
+    misname_first(&dir);
+    let (db, _, _) = restart(&dir);
+    assert_eq!(reads(&db), 0);
+    (dir, db)
+}
+
+fn tied_family(db: &FontDb) -> String {
+    db.fallback_for('\u{50000}', u32::MAX).unwrap().family.clone()
+}
+
+#[test]
+fn a_recovered_file_keeps_its_place_in_fallback_order() {
+    let (dir, db) = tied_fallbacks("b.ttf", mapping_apart(&renamed("SourceSans3-Regular.ttf", FAMILY), 1));
+    // Cache the choice made while b was left out.
+    assert_eq!(tied_family(&db), "Userfont Coll");
+    assert_eq!(db.face(FAMILY, "Regular").family, FAMILY);
+    let (clean, _, _) = restart(&dir);
+    assert_eq!(tied_family(&clean), FAMILY);
+    assert_eq!(tied_family(&db), tied_family(&clean));
+    assert_eq!(order(&db), order(&clean));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_recovered_style_keeps_its_place_in_a_collection_in_use() {
+    let regular = mapping_apart(&renamed("SourceSans3-Regular.ttf", FAMILY), 1);
+    let bold = renamed("SourceSans3-Bold.ttf", FAMILY);
+    let (dir, db) = tied_fallbacks("b.ttc", super::super::tests::sysfonts::collection(&[regular, bold]));
+    let bold = db.face(FAMILY, "Bold");
+    let regular = db.face(FAMILY, "Regular");
+    assert_eq!(regular.style, "Regular");
+    assert_eq!(tied_family(&db), tied_family(&restart(&dir).0));
+    let collection = &db.user_fonts()[1];
+    assert_eq!(collection.face_ids, [regular.id(), bold.id()]);
+    assert_eq!(collection.faces, [(FAMILY.into(), "Regular".into()), (FAMILY.into(), "Bold".into())]);
+    assert!(Arc::ptr_eq(&bold, &db.face(FAMILY, "Bold")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_corrected_while_another_has_its_names_comes_back_in_its_place() {
+    // The catalogue gives a another name, and a's own name to c. a is looked up first: as c still has
+    // the name, a is left out, or in a collection listed without that face. Once c is found to hold
+    // another font, a is listed before b again, with all its faces.
+    let [own, beside, b, c] = [FAMILY, "Userfont Coll", "Userfont Bbbb", "Userfont Cccc"].map(|f| renamed("SourceSans3-Regular.ttf", f));
+    let both = super::super::tests::sysfonts::collection(&[beside, own.clone()]);
+    for (file, a) in [("a.ttf", own), ("a.ttc", both)] {
+        let dir = temp_dir(&format!("back-{file}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, font) in [(file, &a), ("b.ttf", &b), ("c.ttf", &c)] {
+            std::fs::write(dir.join(file), font).unwrap();
+        }
+        restart(&dir);
+        edit_catalogue(&dir, |json| json.replace(FAMILY, "Userfont Aaaa").replace("Userfont Cccc", FAMILY));
+        catalog::reseal(&dir);
+        let (db, _, _) = restart(&dir);
+        db.face("Userfont Aaaa", "Regular");
+        assert_eq!(db.face(FAMILY, "Regular").family, FAMILY);
+        assert_eq!(order(&db), order(&restart(&dir).0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_provisional_duplicate_cannot_cost_an_earlier_font_its_place_at_the_limit() {
+    let dir = temp_dir("disputed-place");
+    std::fs::create_dir_all(&dir).unwrap();
+    let regular = renamed("SourceSans3-Regular.ttf", FAMILY);
+    std::fs::write(dir.join("a.ttf"), numbered(1)).unwrap();
+    std::fs::write(dir.join("b.ttf"), &regular).unwrap();
+    std::fs::write(dir.join("c.ttf"), numbered(3)).unwrap();
+    std::fs::write(dir.join("d.ttf"), numbered(4)).unwrap();
+    restart(&dir);
+    let (clean, _, overflow) = restart_with_room(&dir, 3);
+    assert_eq!(overflow, [("d.ttf".to_string(), UserFontError::TooMany.to_string())]);
+    assert_eq!(reads(&clean), 0, "overflow alone needs no font bytes");
+    // The catalogue gives a the names of b, and c the ones that a turns out to have.
+    misname_first(&dir);
+    edit_catalogue(&dir, |json| json.replace("Userfont 00003", "Userfont 00001"));
+    catalog::reseal(&dir);
+    let (db, _, skipped) = restart_with_room(&dir, 3);
+    assert_eq!((order(&db), skipped), (order(&clean), overflow));
+    assert_eq!(db.loaded_font_bytes(), 0, "checking a duplicate need not keep its bytes");
+    assert_eq!(db.face(FAMILY, "Regular").family, FAMILY);
+    assert_eq!(order(&db), order(&clean));
+    // A genuine duplicate still leaves a place for d.
+    std::fs::write(dir.join("a.ttf"), regular).unwrap();
+    restart(&dir);
+    let (db, _, skipped) = restart_with_room(&dir, 3);
+    assert_eq!(order(&db).0, ["a.ttf", "c.ttf", "d.ttf"]);
+    assert_eq!(skipped, [("b.ttf".to_string(), UserFontError::AlreadyAvailable(vec![FAMILY.into()]).to_string())]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_refused_for_the_limit_is_listed_whole_once_a_place_is_free() {
+    // a has the last place, and b.ttc the same Regular and a Bold. a is gone when it is first used.
+    let dir = temp_dir("freed-place");
+    std::fs::create_dir_all(&dir).unwrap();
+    let faces = ["SourceSans3-Regular.ttf", "SourceSans3-Bold.ttf"].map(|f| renamed(f, FAMILY));
+    std::fs::write(dir.join("a.ttf"), &faces[0]).unwrap();
+    std::fs::write(dir.join("b.ttc"), super::super::tests::sysfonts::collection(&faces)).unwrap();
+    restart(&dir);
+    let (db, _, _) = restart_with_room(&dir, 1);
+    std::fs::remove_file(dir.join("a.ttf")).unwrap();
+    assert_eq!(db.face(FAMILY, "Regular").family, FAMILY);
+    assert_eq!(order(&db), order(&restart(&dir).0));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

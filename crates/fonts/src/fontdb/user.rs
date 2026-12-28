@@ -700,12 +700,13 @@ impl FontDb {
     /// folder's catalogue ([`catalog`]), and a font's file is read when one of its faces is first
     /// handed out; a file the catalogue doesn't describe as it is now (added or changed since, or
     /// unusable before) is read and checked like an added font, and one that fails is logged and
-    /// skipped. Returns the fonts listed and the files skipped (with why).
+    /// skipped. On Windows, where the catalogue can be wrong about a file, a start with more files
+    /// than can be listed also reads the duplicates and the files that have their names. Returns the
+    /// fonts listed and the files skipped (with why).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_user_fonts(&self, dir: &Path) -> (Vec<UserFont>, Vec<(String, String)>) {
         self.write_user().dir = Some(dir.to_path_buf());
-        let mut skipped = Vec::new();
-        let Ok(rd) = std::fs::read_dir(dir) else { return (Vec::new(), skipped) };
+        let Ok(rd) = std::fs::read_dir(dir) else { return (Vec::new(), Vec::new()) };
         // Each font file with its metadata (read once: it is the catalogue's key).
         let mut paths: Vec<(PathBuf, std::fs::Metadata)> = Vec::new();
         for p in rd.flatten().map(|e| e.path()) {
@@ -723,48 +724,51 @@ impl FontDb {
         let described = known.len();
         let mut listed = Vec::new();
         let mut changed = false;
-        for (p, m) in paths {
-            let Some(name) = p.file_name() else { continue };
+        for (path, m) in paths {
+            let Some(name) = path.file_name() else { continue };
             let file = name.to_string_lossy().into_owned();
-            let meta = if m.len() > MAX_FONT_FILE_BYTES as u64 {
-                Err(UserFontError::TooLarge { bytes: usize::try_from(m.len()).unwrap_or(usize::MAX) })
+            let stamp = catalog::Stamp::of(&m);
+            // Only usable files are catalogued: try a skipped file again at the next start.
+            let item = if m.len() > MAX_FONT_FILE_BYTES as u64 {
+                let error = UserFontError::TooLarge { bytes: usize::try_from(m.len()).unwrap_or(usize::MAX) };
+                Listed { file, path, stamp, faces: Err(error.to_string()), unsure: false }
+            } else if let Some(entry) = known.remove(name).filter(|e| stamp == Some(e.stamp)) {
+                Listed { file, path, stamp, faces: Ok(entry.faces), unsure: catalog::REWRITE_CAN_KEEP_STAMP }
             } else {
-                Ok(m)
+                let item = Listed::scan(file, path, &self.files);
+                changed |= item.stamp.is_some() && item.path.file_name().is_some_and(catalog::keeps);
+                item
             };
-            let mut stamp = meta.as_ref().ok().and_then(catalog::Stamp::of);
-            // What the file holds: as catalogued while it is the same file, else read and checked
-            // now. The catalogue keeps a usable file's faces; a reason to skip a file isn't kept,
-            // so the file is read again at the next start and a repair shows.
-            let faces = match (meta, known.remove(name).filter(|e| stamp == Some(e.stamp))) {
-                (Err(e), _) => Err(e.to_string()),
-                (Ok(_), Some(entry)) => Ok(entry.faces),
-                (Ok(_), None) => match catalog::scan(&p, &self.files) {
-                    Ok((faces, read)) => {
-                        // Of the file its faces were read from, which may have changed since the listing.
-                        stamp = read;
-                        changed |= stamp.is_some() && catalog::keeps(name);
-                        Ok(faces)
-                    }
-                    Err(e) => Err(e.to_string()),
-                },
-            };
-            if let Err(why) = &faces {
-                log::warn!("skipped the user font {}: {why}", p.display());
-                skipped.push((file.clone(), why.clone()));
-            }
-            listed.push(Listed { file, path: p, stamp, faces });
+            listed.push(item);
         }
-        let (loaded, refused) = self.add_catalogued(&mut self.write_user(), &mut self.faces.write().unwrap_or_else(|e| e.into_inner()), &listed);
+        // Settle disputed places before publishing any faces. A correction can reveal another
+        // duplicate, but each pass reads at least one more unsure file, outside the locks.
+        let (mut user, mut faces) = loop {
+            let user = self.write_user();
+            let faces = self.faces.write().unwrap_or_else(|e| e.into_inner());
+            let check = disputed_files(&listed, &faces, MAX_USER_FONTS.saturating_sub(user.fonts.len()));
+            if check.is_empty() {
+                break (user, faces);
+            }
+            drop(faces);
+            drop(user);
+            for i in check {
+                let item = &mut listed[i];
+                let read = Listed::scan(item.file.clone(), item.path.clone(), &self.files);
+                changed |= item.stamp != read.stamp || item.faces != read.faces;
+                *item = read;
+            }
+        };
+        let (loaded, mut skipped) = self.add_catalogued(&mut user, &mut faces, &listed);
+        user.entries = listed.into_iter().filter_map(|l| catalog::Entry::new(l.path.file_name()?, l.stamp?, l.faces.ok()?)).collect();
+        // Rewritten when a file was read and kept, or one it described is gone or unusable now.
+        let save = changed || user.entries.len() != described;
+        drop(faces);
+        drop(user);
         if !loaded.is_empty() {
             self.fonts_changed();
         }
-        skipped.extend(refused);
         skipped.sort();
-        let entries: Vec<catalog::Entry> =
-            listed.into_iter().filter_map(|l| catalog::Entry::new(l.path.file_name()?, l.stamp?, l.faces.ok()?)).collect();
-        // Rewritten when a file was read and kept, or one it described is gone or unusable now.
-        let save = changed || entries.len() != described;
-        self.write_user().entries = entries;
         if save {
             self.save_catalog();
         }
@@ -820,7 +824,7 @@ impl FontDb {
             Err(e) => log::warn!("skipped the user font {}: {e}", file.path().display()),
         }
         let ours = |f: &super::FontFace| matches!(&f.bytes, FontBytes::File(g) if Arc::ptr_eq(g, file));
-        let key = |f: &super::FontFace| (f.family.to_ascii_lowercase(), f.style.to_ascii_lowercase());
+        let key = |f: &super::FontFace| face_key(&f.family, &f.style);
         // Held until the files left out are listed: a removal by another thread comes before or after.
         let mut user = self.write_user();
         let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -829,8 +833,8 @@ impl FontDb {
         let Some(i) = user.fonts.iter().position(|u| stale.iter().any(|f| u.face_ids.contains(&f.id))) else { return };
         let at = faces.iter().position(|f| ours(f)).unwrap_or(faces.len());
         faces.retain(|f| !ours(f));
-        let present: std::collections::HashSet<(String, String)> = faces.iter().map(|f| key(f)).collect();
-        let added: Vec<Arc<super::FontFace>> = real.into_iter().flatten().filter(|f| !present.contains(&key(f))).map(Arc::new).collect();
+        let mut present: std::collections::HashSet<_> = faces.iter().map(|f| key(f)).collect();
+        let added: Vec<Arc<super::FontFace>> = real.into_iter().flatten().filter(|f| present.insert(key(f))).map(Arc::new).collect();
         faces.splice(at..at, added.iter().cloned());
         if added.is_empty() {
             user.fonts.remove(i);
@@ -845,41 +849,79 @@ impl FontDb {
         {
             user.entries.push(entry);
         }
-        self.list_left_out(&mut user, &mut faces, &stale);
+        let freed = stale.iter().map(|f| key(f)).filter(|k| !present.contains(k)).collect();
+        self.list_left_out(&mut user, &mut faces, &freed, present, (i, at));
         drop(faces);
         drop(user);
         self.save_catalog();
         self.fonts_changed();
     }
 
-    /// List whole the catalogued files with a face that was left out as a duplicate of one in `stale`
-    /// (faces replaced or dropped now) and whose family and style nothing has any more. The faces of
-    /// such a file that are listed stay as they are.
+    /// List the catalogued files with a face that was left out for one of the names in `freed`, each
+    /// with all its faces whose names aren't `present`, in the order a fresh start would list them.
+    /// Equal fallback ranks take the first face, so both file order and collection order matter.
+    /// `place` is where the corrected file was in the list of fonts and in the list of faces.
     #[cfg(not(target_arch = "wasm32"))]
-    fn list_left_out(&self, user: &mut UserFonts, faces: &mut Vec<Arc<super::FontFace>>, stale: &[Arc<super::FontFace>]) {
-        let Some(dir) = user.dir.clone() else { return };
-        let has = |among: &[Arc<super::FontFace>], r: &catalog::FaceRecord| {
-            among.iter().any(|f| f.family.eq_ignore_ascii_case(&r.family) && f.style.eq_ignore_ascii_case(&r.style))
-        };
-        let left_out: Vec<Listed> = user
-            .entries
-            .iter()
-            .filter(|e| e.faces.iter().any(|r| has(stale, r) && !has(faces, r)))
-            .filter_map(|e| Some(Listed { file: e.file.clone(), path: dir.join(e.name()?), stamp: Some(e.stamp), faces: Ok(e.faces.clone()) }))
-            .collect();
-        for file in &left_out {
-            let Some(font) = user.fonts.iter_mut().find(|u| u.path.as_ref() == Some(&file.path)) else {
-                self.add_catalogued(user, faces, std::slice::from_ref(file));
+    fn list_left_out(
+        &self,
+        user: &mut UserFonts,
+        faces: &mut Vec<Arc<super::FontFace>>,
+        freed: &std::collections::HashSet<(String, String)>,
+        mut present: std::collections::HashSet<(String, String)>,
+        place: (usize, usize),
+    ) {
+        let Some(dir) = &user.dir else { return };
+        // Corrections move catalogue entries to the end. Use their exact paths, not their
+        // positions or display names, to decide which file gets a name that is free again.
+        let key = |r: &catalog::FaceRecord| face_key(&r.family, &r.style);
+        let left_out: std::collections::BTreeMap<_, _> =
+            user.entries.iter().filter(|e| e.faces.iter().any(|r| freed.contains(&key(r)))).filter_map(|e| Some((dir.join(e.name()?), e))).collect();
+        // An earlier file may itself have been corrected and left out for this one's names. Start at
+        // the first folder font, or the corrected file's old place if it was first.
+        let (mut i, mut at) = place;
+        if let Some((start, first)) = faces[..at].iter().enumerate().find(|(_, f)| matches!(f.bytes, FontBytes::File(_)))
+            && let Some(index) = user.fonts[..i].iter().position(|u| u.face_ids.first() == Some(&first.id))
+        {
+            (i, at) = (index, start);
+        }
+        for (path, entry) in left_out {
+            // An earlier file may have the names now.
+            if entry.faces.iter().all(|r| present.contains(&key(r))) {
+                continue;
+            }
+            // Only advance through files listed together at startup, never through fonts added
+            // during the session, even if their names sort earlier.
+            while let Some(font) = user.fonts.get(i)
+                && let Some(face) = faces.get(at)
+                && font.face_ids.first() == Some(&face.id)
+                && matches!(&face.bytes, FontBytes::File(file) if file.path() < path.as_path())
+            {
+                i += 1;
+                at += font.face_ids.len();
+            }
+            let (i, at, bytes, checked) = if let Some((i, font)) = user.fonts.iter().enumerate().find(|(_, u)| u.path.as_ref() == Some(&path)) {
+                // Its other faces may be in use. Keep them where they are and share their bytes.
+                let Some(at) = faces.iter().position(|f| font.face_ids.first() == Some(&f.id)) else { continue };
+                (i, at, faces[at].bytes.clone(), faces[at].described.is_none())
+            } else if user.fonts.len() < MAX_USER_FONTS {
+                let file = catalog::FontFile::new(path.clone(), Some(entry.stamp), self.files.clone());
+                user.fonts.insert(i, UserFont { file: entry.file.clone(), path: Some(path), faces: Vec::new(), face_ids: Vec::new() });
+                (i, at, FontBytes::File(Arc::new(file)), false)
+            } else {
+                log::warn!("skipped the user font {}: {}", path.display(), UserFontError::TooMany);
                 continue;
             };
-            // Its other faces may be in use: those left out join them, with the bytes read for them.
-            let Some(listed) = faces.iter().find(|f| font.face_ids.contains(&f.id)).cloned() else { continue };
-            for r in file.faces.iter().flatten() {
-                if !has(faces, r) {
-                    let face = Arc::new(r.face(listed.bytes.clone(), listed.described.is_none()));
-                    font.faces.push((face.family.clone(), face.style.clone()));
-                    font.face_ids.push(face.id);
-                    faces.push(face);
+            let font = &mut user.fonts[i];
+            let mut offset = 0;
+            for r in &entry.faces {
+                if present.insert(key(r)) {
+                    let face = Arc::new(r.face(bytes.clone(), checked));
+                    font.faces.insert(offset, (face.family.clone(), face.style.clone()));
+                    font.face_ids.insert(offset, face.id);
+                    faces.insert(at + offset, face);
+                    offset += 1;
+                } else if font.faces.get(offset).is_some_and(|(family, style)| *family == r.family && *style == r.style) {
+                    offset += 1;
                 }
             }
         }
@@ -905,10 +947,16 @@ impl FontDb {
     ) -> (Vec<UserFont>, Vec<(String, String)>) {
         let (mut loaded, mut refused) = (Vec::new(), Vec::new());
         // Indexed: a folder may hold a thousand fonts.
-        let key = |family: &str, style: &str| (family.to_ascii_lowercase(), style.to_ascii_lowercase());
-        let mut present: std::collections::HashSet<(String, String)> = faces.iter().map(|f| key(&f.family, &f.style)).collect();
-        for Listed { file, path, stamp, faces: records } in listed {
-            let Ok(records) = records else { continue };
+        let mut present: std::collections::HashSet<_> = faces.iter().map(|f| face_key(&f.family, &f.style)).collect();
+        for Listed { file, path, stamp, faces: records, .. } in listed {
+            let records = match records {
+                Ok(records) => records,
+                Err(why) => {
+                    log::warn!("skipped the user font {}: {why}", path.display());
+                    refused.push((file.clone(), why.clone()));
+                    continue;
+                }
+            };
             let refuse = |e: UserFontError| {
                 log::warn!("skipped the user font {}: {e}", path.display());
                 (file.clone(), e.to_string())
@@ -918,7 +966,7 @@ impl FontDb {
                 continue;
             }
             let fresh: Vec<(&catalog::FaceRecord, (String, String))> =
-                records.iter().map(|r| (r, key(&r.family, &r.style))).filter(|(_, k)| !present.contains(k)).collect();
+                records.iter().map(|r| (r, face_key(&r.family, &r.style))).filter(|(_, k)| !present.contains(k)).collect();
             if fresh.is_empty() {
                 let mut families: Vec<String> = records.iter().map(|r| r.family.clone()).collect();
                 families.dedup();
@@ -965,6 +1013,55 @@ struct Listed {
     path: PathBuf,
     stamp: Option<catalog::Stamp>,
     faces: Result<Vec<catalog::FaceRecord>, String>,
+    /// The faces are the catalogue's, and the file may have been rewritten under the same stamp.
+    unsure: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Listed {
+    fn scan(file: String, path: PathBuf, files: &catalog::FileShared) -> Self {
+        // Use the stamp of the file actually read, which may have changed since the listing.
+        let (faces, stamp) = match catalog::scan(&path, files) {
+            Ok((faces, stamp)) => (Ok(faces), stamp),
+            Err(e) => (Err(e.to_string()), None),
+        };
+        Self { file, path, stamp, faces, unsure: false }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn face_key(family: &str, style: &str) -> (String, String) {
+    (family.to_ascii_lowercase(), style.to_ascii_lowercase())
+}
+
+/// The files to read before `listed` is published with room for `places` more. A file left out
+/// entirely as a duplicate gives its place to a later file: when they may not both fit, it is read
+/// first, with the files that have its names, as far as their descriptions are unsure.
+#[cfg(not(target_arch = "wasm32"))]
+fn disputed_files(listed: &[Listed], faces: &[Arc<super::FontFace>], mut places: usize) -> std::collections::BTreeSet<usize> {
+    let mut check = std::collections::BTreeSet::new();
+    if places == 0 || listed.len() <= places {
+        return check;
+    }
+    // For each name, the index of the first file claiming it, if that is unsure.
+    let mut owners: std::collections::HashMap<_, Option<usize>> = faces.iter().map(|f| (face_key(&f.family, &f.style), None)).collect();
+    for (i, item) in listed.iter().enumerate() {
+        if places == 0 || listed.len() - i <= places {
+            break;
+        }
+        let Ok(records) = &item.faces else { continue };
+        let keys = records.iter().map(|r| face_key(&r.family, &r.style));
+        if keys.clone().all(|k| owners.contains_key(&k)) {
+            check.extend(item.unsure.then_some(i));
+            check.extend(keys.filter_map(|k| owners.get(&k).copied().flatten()));
+        } else {
+            places -= 1;
+            for key in keys {
+                owners.entry(key).or_insert(item.unsure.then_some(i));
+            }
+        }
+    }
+    check
 }
 
 /// `name`, or `name` with `-2`, `-3`… before its extension, the first that `taken` refuses.
