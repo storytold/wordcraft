@@ -1,5 +1,5 @@
 use super::doc_state::{MAX_UNDO, Selection, UNDO_LIST_MAX, Undo, next_math_session};
-use super::{Arc, Document, Session};
+use super::{Arc, ColumnBlock, Document, Session};
 
 impl Session {
     /// Snapshot for undo before a change. Returns whether it took a step: typing that is
@@ -82,8 +82,9 @@ impl Session {
         sel: Selection,
         pending: Option<wordcraft_doc::props::CharProps>,
         pending_at: Option<wordcraft_doc::Pos>,
+        column: Option<ColumnBlock>,
     ) {
-        self.push_undo_state(Undo { label: label.to_string(), doc, sel, pending, pending_at, column: None, formatting_only: false });
+        self.push_undo_state(Undo { label: label.to_string(), doc, sel, pending, pending_at, column, formatting_only: false });
     }
 
     /// Records a complete pre-command snapshot (document, selection, pending formatting, column).
@@ -147,6 +148,7 @@ impl Session {
         let md_source_before = self.md_source.clone();
         let md_file_before = self.md_file.clone();
         let column = self.column.clone();
+        let column_mode = self.column_mode;
         let pending = self.pending.clone();
         let pending_at = self.pending_at.clone();
         let pending_move = self.pending_move.clone();
@@ -211,6 +213,7 @@ impl Session {
                     self.pending_at = pending_at.clone();
                     self.pending_move = pending_move.clone();
                     self.column = column;
+                    self.column_mode = column_mode;
                     self.history = history;
                     self.redo = redo;
                     self.typing_open = typing;

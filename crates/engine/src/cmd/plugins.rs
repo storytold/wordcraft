@@ -501,6 +501,7 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
     let baseline_sel = s.sel.clone();
     let baseline_pending = s.pending.clone();
     let baseline_pending_at = s.pending_at.clone();
+    let baseline_column = s.column.clone();
     let start_undo = s.undo_state();
     let plugin = p::req_str(v, "plugin")?;
     let command = p::req_str(v, "command")?;
@@ -593,6 +594,7 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
                     baseline_sel.clone(),
                     baseline_pending.clone(),
                     baseline_pending_at.clone(),
+                    baseline_column.clone(),
                 );
             }
         }

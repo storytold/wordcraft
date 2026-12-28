@@ -501,6 +501,8 @@ pub struct Live {
     local_save_failures: std::collections::HashSet<u64>,
     /// Numeric save ids currently delegated to this browser and awaiting upload/settlement.
     outstanding_save_ids: std::collections::HashSet<u64>,
+    /// Delegated saves that have no user-facing/Shell result (autosave and transport saves).
+    provider_saves: std::collections::HashSet<u64>,
     /// Shell-initiated Save obligations that settle when craft-live reports `saved`.
     shell_saves_waiting: usize,
     /// Origins of outstanding user Saves in request order.
@@ -566,6 +568,7 @@ impl Live {
             pending_user_saves: std::collections::HashSet::new(),
             local_save_failures: std::collections::HashSet::new(),
             outstanding_save_ids: std::collections::HashSet::new(),
+            provider_saves: std::collections::HashSet::new(),
             shell_saves_waiting: 0,
             save_origins: std::collections::VecDeque::new(),
             pending_origins: std::collections::HashMap::new(),
@@ -1051,12 +1054,13 @@ impl Live {
                             // Before the PUT starts, cancel the pending snapshot so a provider
                             // failure cannot later be followed by an upload from the same Save.
                             self.outstanding_save_ids.remove(&id);
+                            let provider_only = self.provider_saves.remove(&id);
                             let origin = self.pending_origins.remove(&id).unwrap_or(SaveOrigin::File);
-                            let was_user = self.pending_user_saves.remove(&id);
+                            self.pending_user_saves.remove(&id);
                             let before = self.pending.len();
                             self.pending.retain(|p| p.save != id);
                             self.inflight = self.inflight.saturating_sub(before - self.pending.len());
-                            if was_user {
+                            if !provider_only {
                                 if origin == SaveOrigin::Shell {
                                     self.settle_shell_obligation();
                                 }
@@ -1300,6 +1304,7 @@ impl Live {
         self.inflight = self.inflight.saturating_sub(before - self.pending.len());
         self.pending_user_saves.retain(|id| keep.contains(id));
         self.outstanding_save_ids.retain(|id| keep.contains(id));
+        self.provider_saves.retain(|id| keep.contains(id));
         self.active_uploads.retain(|id| keep.contains(id));
         self.upload_echo_pending = 0;
     }
@@ -1482,6 +1487,8 @@ impl Live {
         if user_save {
             self.pending_user_saves.insert(id);
             self.pending_origins.insert(id, save_origin);
+        } else {
+            self.provider_saves.insert(id);
         }
         self.save_rev = Some(s.rev());
         let format = v.get("format").and_then(Json::as_str).filter(|f| !f.is_empty()).unwrap_or(&self.cfg.format).to_string();
@@ -1514,8 +1521,9 @@ impl Live {
                     .unwrap_or("no file")
                     .to_string();
                 self.save_result(p.save, &why);
+                self.outstanding_save_ids.remove(&p.save);
+                self.provider_saves.remove(&p.save);
                 if self.pending_user_saves.remove(&p.save) {
-                    self.outstanding_save_ids.remove(&p.save);
                     self.local_save_failures.insert(p.save);
                     self.settle_origin(p.save);
                     self.saved(false);
@@ -1551,9 +1559,8 @@ impl Live {
         self.active_uploads.remove(&save);
         self.inflight = self.inflight.saturating_sub(1);
         let user_save = self.pending_user_saves.remove(&save);
-        if user_save {
-            self.outstanding_save_ids.remove(&save);
-        }
+        self.outstanding_save_ids.remove(&save);
+        self.provider_saves.remove(&save);
         match r {
             Ok((200, body)) => {
                 let v: Json = serde_json::from_str(&body).unwrap_or(Json::Null);
