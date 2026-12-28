@@ -236,6 +236,11 @@ impl Session {
         // up to the command that ran it, so a macro failing after a Set As Default leaves the
         // template alone.
         let template_before = std::mem::take(&mut self.pending_template);
+        // The requests for the front end this command makes wait in a queue of their own, so one
+        // that fails after its work drops them without a copy of what was queued before: a
+        // Paste Special request holds the clipboard, a picture up to 96 MB. Those before it wait
+        // out of the way and the command's own go behind them once it is done.
+        let queue_before = std::mem::take(&mut self.ui_requests);
         let run = spec.run;
         let mutates = spec.mutates;
         let ime_caret_before = self.current_ime_caret_state();
@@ -250,45 +255,54 @@ impl Session {
         let template = std::mem::replace(&mut self.pending_template, template_before);
         let edit_after = std::mem::replace(&mut self.edit_after, edit_after_before);
         let result = result.unwrap_or_else(|p| Err(panicked(id, &*p)));
-        if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
-            // No Set As Default switches documents: whatever it queued is dropped.
-            return self.finish_elsewhere(id, before, result);
+        let outcome = 'settled: {
+            if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
+                // No Set As Default switches documents: whatever it queued is dropped.
+                break 'settled self.finish_elsewhere(id, before, result);
+            }
+            // The protected-region check and the work after a successful command walk the
+            // document it produced, so they are guarded too: a panic or refusal there takes the
+            // failure path (`take_back`), which restores the document (#3721).
+            if result.is_ok()
+                && let Err(e) = self.finish_success_guarded(
+                    guard,
+                    template,
+                    SuccessContext {
+                        id,
+                        spec,
+                        before_doc: &before.doc,
+                        pending_before: &before.pending.0,
+                        math_bold_before,
+                        document_id_before,
+                        replaces_document,
+                        dirty_before,
+                        rev_restore,
+                        pushed,
+                        step_depth,
+                        mutates,
+                        ime_caret_before,
+                        rev_before: before.rev,
+                        sel_before: &before.sel,
+                        edit_after,
+                        results_selection_before,
+                    },
+                )
+            {
+                self.take_back(before, true, &e);
+                break 'settled Err(e);
+            }
+            if let Err(e) = &result {
+                self.take_back(before, false, e);
+            }
+            result
+        };
+        // What the command asked the front end for goes behind what was waiting before it; a
+        // command that failed in its hooks or while settling has dropped its own (`take_back`).
+        let made = std::mem::replace(&mut self.ui_requests, queue_before);
+        for request in made {
+            self.push_ui_request(request);
         }
-        // The protected-region check and the work after a successful command walk the document
-        // it produced, so they are guarded too: a panic or refusal there takes the failure path
-        // (`take_back`), which restores the document (#3721).
-        if result.is_ok()
-            && let Err(e) = self.finish_success_guarded(
-                guard,
-                template,
-                SuccessContext {
-                    id,
-                    spec,
-                    before_doc: &before.doc,
-                    pending_before: &before.pending.0,
-                    math_bold_before,
-                    document_id_before,
-                    replaces_document,
-                    dirty_before,
-                    rev_restore,
-                    pushed,
-                    step_depth,
-                    mutates,
-                    ime_caret_before,
-                    rev_before: before.rev,
-                    sel_before: &before.sel,
-                    edit_after,
-                    results_selection_before,
-                },
-            )
-        {
-            self.take_back(before, true, &e);
-            return Err(e);
-        }
-        if let Err(e) = &result {
-            self.take_back(before, false, e);
-        }
-        result
+        outcome
     }
 
     /// Takes back a command that failed, in its handler or (`succeeded`) in the work after it: the
@@ -298,9 +312,11 @@ impl Session {
         self.ime_edit_outcome = ImeEditOutcome::default();
         // A failed command must not persist a new proofing default, whatever becomes of its edits.
         self.prefs.default_language = before.default_language;
-        // Nor may what it asked the front end for still happen (Close, a dialog).
+        // Nor may what it asked the front end for still happen (Close, a dialog): its requests
+        // are in the queue of their own `run_command` made for it, and the ones from before are
+        // not in it.
         if succeeded {
-            self.ui_requests = before.ui_requests;
+            self.ui_requests.clear();
         }
         // Quick Parts aren't part of the document (the Spike).
         if let Some(blocks) = before.blocks {
@@ -374,11 +390,9 @@ impl Session {
         self.ime_state_seen = before.ime_state.0;
         self.ime_state_revision = before.ime_state.1;
         self.ime_body_epoch = before.ime_body_epoch;
-        // The scoped Find results; with none before it, there are none.
-        match before.find {
-            Some(results) => self.find.restore_results(results),
-            None => self.find.results_selection = None,
-        }
+        // The Find results, with the query and options that produced them, scoped or not: the
+        // command can have made a search of its own (`edit.advancedFind` in a selection).
+        self.find.restore_results(before.find);
         // Layouts made for the edit are not the restored document's.
         self.restore_rev(before.rev);
         let Some((doc, _, history, redo, _, undo_evicted, _)) = before.doc else { return };
@@ -723,8 +737,12 @@ impl Session {
 /// What [`Session::take_back`] puts back when a command fails: the session as it was before the
 /// command ran. Left out on purpose, because a failed command may keep them: what it wrote outside
 /// the session (a saved file, with the path and stamp it has now), the clipboard and copied
-/// formatting, the Find query (what was last asked for), settings (view, preferences, shortcuts,
-/// ribbon, the password to save with), macros and Repeat, saved versions and the mail merge list.
+/// formatting, settings (view, preferences, shortcuts, ribbon), macros and Repeat and the mail
+/// merge list. Two exceptions: the default proofing language is always put back, and so are the
+/// saved versions, the path, the file name and the password to save with, for the commands that
+/// can replace the document (`replaced`). The Find query and options go back with the results they
+/// produced (`find`), and the requests for the front end are in a queue of their own for the
+/// command (see `run_command`).
 struct Before {
     /// The document the command started in, and the first id a document it opens can have.
     home: u64,
@@ -773,10 +791,9 @@ struct Before {
     merge: (usize, bool),
     /// `originals` and `picture_looks`.
     pictures: Pictures,
-    /// The results of a Find in a selection: an edit can clear them, not only move their bounds.
-    find: Option<StashedResults>,
-    /// The requests waiting for the front end: one more can push out or replace an earlier one.
-    ui_requests: Vec<Value>,
+    /// The results of the last Find and the search that made them: a command that fails after
+    /// its own search leaves neither.
+    find: StashedResults,
     /// Quick Parts, for the commands that can change them.
     blocks: Option<std::collections::BTreeMap<String, Fragment>>,
     md: Option<MdSnapshot>,
@@ -832,8 +849,7 @@ impl Before {
             bib_style: s.bib_style.clone(),
             merge: (s.merge.record, s.merge.preview),
             pictures: (s.originals.clone(), s.picture_looks.clone()),
-            find: s.find.scoped_results(),
-            ui_requests: s.ui_requests.clone(),
+            find: s.find.saved_results(),
             blocks: None,
             md: None,
             replaced: None,
@@ -860,7 +876,6 @@ thread_local! {
 }
 
 #[cfg(test)]
-#[allow(clippy::panic)]
 fn injected_panic(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, what: &str) {
     if flag.with(|f| f.replace(false)) {
         panic!("injected {what} panic");

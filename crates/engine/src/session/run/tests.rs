@@ -1,4 +1,7 @@
-//! Every field [`Session::take_back`] restores, for every way a command can fail (#3721).
+//! Every field [`Session::take_back`] restores, for every way a command can fail (#3721), except
+//! the Markdown Source text and the file's own text (`md_source`, `md_file`), which the tests in
+//! `cmd/md_source.rs` cover. The requests for the front end are not a field of `take_back`'s:
+//! `tests/run_guard.rs` covers them.
 
 use std::sync::Arc;
 
@@ -192,13 +195,22 @@ fn scramble(s: &mut Session, v: &Value) -> CmdResult {
     if fails { Err(CmdError::Failed("refused".into())) } else { Ok(json!({})) }
 }
 
+/// What can be large, a queued Paste Special request holding the clipboard, is not copied for
+/// every command: its own requests are kept apart, so the ones waiting before it stay as they were
+/// when it fails in its hooks, and a newer Paste Special request replaces the one before it when it
+/// succeeds.
 #[test]
 fn the_copies_kept_for_every_command_share_what_can_be_large() {
-    let mut s = full_session();
-    s.find.results_selection = Some((Pos::body(0, 0), Pos::body(0, 1)));
-    let before = super::Before::of(&s, None);
-    assert!(Arc::ptr_eq(&before.pictures.0, &s.originals) && Arc::ptr_eq(&before.pictures.1, &s.picture_looks));
-    assert_eq!(Arc::strong_count(&s.find.results), 2);
+    let mut s = Session::new(Document::from_text("Text"));
+    run(&mut s, "edit.pasteSpecial", json!({"text": "first"}));
+    let waiting = s.ui_requests.clone();
+    assert_eq!(waiting.len(), 1);
+    PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    assert!(s.run("edit.pasteSpecial", &json!({"text": "second"})).is_err());
+    assert_eq!(s.ui_requests, waiting);
+    run(&mut s, "edit.pasteSpecial", json!({"text": "third"}));
+    assert_eq!(s.ui_requests.len(), 1);
+    assert_eq!(s.ui_requests[0]["text"], "third");
 }
 
 #[test]

@@ -217,6 +217,22 @@ fn panic_after_an_edit_restores_the_find_results_in_a_selection() {
     assert_eq!(s.find_results(), [(Pos::body(0, 6), Pos::body(0, 9))]);
 }
 
+/// A Find in a selection that fails after its work leaves the search before it, also one that was
+/// not limited to a selection: its results and the query that made them.
+#[test]
+fn panic_after_a_find_in_a_selection_keeps_an_unscoped_search() {
+    let mut s = Session::new(Document::from_text("cat dog cat dog"));
+    run(&mut s, "edit.advancedFind", json!({"text": "dog"}));
+    let (found, query) = (s.find_results().to_vec(), s.find.query.clone());
+    assert_eq!(found.len(), 2);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    assert!(s.run("edit.advancedFind", &json!({"text": "cat", "in": "selection"})).is_err());
+    assert_eq!(s.find.results_selection, None);
+    assert_eq!(s.find.query, query);
+    assert_eq!(s.find_results(), found);
+}
+
 /// A Find in another selection that fails after its work leaves the one before it.
 #[test]
 fn panic_after_a_find_in_a_selection_keeps_the_one_before() {
@@ -231,8 +247,8 @@ fn panic_after_a_find_in_a_selection_keeps_the_one_before() {
     assert_eq!(s.find_results(), found);
 }
 
-/// Close fails after its work, alone or as a macro's step: the app isn't asked to close, and what
-/// it was asked for before stays, also when the queue is full and Close pushed out the oldest.
+/// Close fails after its work, alone or run by another command: the app isn't asked to close, and
+/// what it was asked for before stays, also when the queue is full and Close pushed out the oldest.
 #[test]
 fn panic_after_close_asks_for_no_close() {
     let mut s = Session::new(Document::from_text("Text"));
@@ -305,7 +321,8 @@ fn other_text(s: &mut Session, home: u64) -> String {
 
 /// A macro opens a document, types in it and goes back; its last step's template can't be
 /// written. The text typed in the new document is nowhere else, so the document stays open,
-/// whether the macro changed the first document too, or not, or ended in the new one.
+/// whether the macro typed in it or not. So does a command that is no macro, which ends in the new
+/// document and fails while settling there.
 #[test]
 fn a_failure_after_a_macro_keeps_the_text_typed_in_a_document_it_opened() {
     let macro_steps = |home: u64, typed: bool, last: &str| {

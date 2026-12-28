@@ -157,8 +157,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         if let Some(own) = p::bool(v, "privateClipboard") {
             req["privateClipboard"] = json!(own);
         }
-        // Only the newest dialog request matters; older ones would pin their payloads.
-        s.ui_requests.retain(|r| r["open"] != "pasteSpecial");
+        // Only the newest dialog request matters (`push_ui_request` drops the older ones).
         s.push_ui_request(req);
         return Ok(json!({"formats": formats_json(&ids)}));
     };
