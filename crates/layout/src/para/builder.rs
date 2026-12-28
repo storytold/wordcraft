@@ -276,7 +276,8 @@ impl<'a> Builder<'a> {
     /// Style index for a resolved char in `face` (caps-scaled `size` override for small caps,
     /// `twin_height` when a fallback char keeps a Times New Roman twin's line height).
     pub(super) fn style(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool, twin_height: bool) -> u32 {
-        let r = wordcraft_fonts::word::resolve_in(self.db, lookup_family_in(self.db, self.env.doc, &rc.font), rc.bold, rc.italic);
+        let looked_up = lookup_family_in(self.db, self.env.doc, &rc.font);
+        let r = wordcraft_fonts::word::resolve_in(self.db, looked_up, rc.bold, rc.italic);
         let face = face_override.unwrap_or(r.face);
         let twin_height = twin_height && face_override.is_some() && is_times_twin(&r.face.family) && !face.is_east_asian();
         // The display list reads every run's format (link target, strike kind, underline colour,
@@ -307,7 +308,8 @@ impl<'a> Builder<'a> {
         // (16 pt → 13, 14 → 11, 12 → 9.5, #7062).
         let size = if small { (rc.draw_size() * 0.8 * 2.0).round() / 2.0 } else { rc.draw_size() };
         // A usual font that isn't installed: its substitute takes the room it would.
-        let stand_in = if face.id() == r.face.id() { wordcraft_fonts::stand_in::stand_in(self.db, &rc.font, &r, rc.bold, rc.italic) } else { None };
+        let stand_in =
+            (face.id() == r.face.id()).then(|| wordcraft_fonts::stand_in::stand_in(self.db, &rc.font, looked_up, &r, (rc.bold, rc.italic))).flatten();
         // A symbol font that isn't installed, or is installed one em tall (Apple's Symbol), takes
         // the height Word gives it. A check box's font has a line of its own too, but not at exact
         // spacing, which holds "regardless of the size of the contents" (ECMA-376 Part 1 §17.18.48),

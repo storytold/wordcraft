@@ -11,7 +11,7 @@
 //! often it comes in English text. Lines: the `/Ascent` and `/Descent` beside them; those of Tahoma,
 //! Trebuchet MS, Verdana and Open Sans are as published in `@capsizecss/metrics` 4.5.0 (MIT).
 //! Fonts found in few files are left out.
-use crate::word::{Resolved, resolve_in};
+use crate::word::{Resolved, charset_base_family, metric_compatible, resolve_in};
 use crate::{FontDb, FontFace};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -83,19 +83,22 @@ pub struct StandIn {
 }
 
 /// How `resolved`, standing in for the missing `family`, takes its room. `None` for an installed
-/// font, and for one whose measurements aren't known here.
-pub fn stand_in(db: &FontDb, family: &str, resolved: &Resolved, bold: bool, italic: bool) -> Option<StandIn> {
-    if !resolved.substituted {
+/// font, for one whose measurements aren't known here, and when `resolved` was made to measure like
+/// it. `looked_up` is the family `resolved` was found under: another installed font can be drawn for
+/// a missing one.
+pub fn stand_in(db: &FontDb, family: &str, looked_up: &str, resolved: &Resolved, (bold, italic): (bool, bool)) -> Option<StandIn> {
+    let first = family.split(';').map(str::trim).find(|f| !f.is_empty())?;
+    let base = charset_base_family(first);
+    let known = ROOMS.iter().find(|r| r.family.eq_ignore_ascii_case(base))?;
+    if db.has_family(first) || db.has_family(base) || metric_compatible(base, &resolved.face.family) {
         return None;
     }
-    let first = family.split(';').map(str::trim).find(|f| !f.is_empty())?;
-    let known = ROOMS.iter().find(|r| r.family.eq_ignore_ascii_case(first))?;
     let wanted = known.advance.get(usize::from(bold) + 2 * usize::from(italic)).copied().unwrap_or(0);
     // A style that wasn't measured is taken to differ from the regular as the substitute's does.
     let (wanted, own) = if wanted > 0 {
         (wanted, average_advance(&resolved.face))
     } else {
-        (known.advance.first().copied()?, average_advance(&resolve_in(db, family, false, false).face))
+        (known.advance.first().copied()?, average_advance(&resolve_in(db, looked_up, false, false).face))
     };
     let mut x_scale = (f64::from(wanted) / 1000.0 / own?) as f32;
     // Not so far that the letters look like another font, nor for a rounding.
@@ -121,7 +124,7 @@ fn average_advance(face: &FontFace) -> Option<f64> {
         weights += f64::from(weight);
         face.covers(c)
     });
-    let average = (complete && sum > 0.0 && face.upem > 0.0).then(|| sum / weights / face.upem);
+    let average = (complete && sum > 0.0 && face.upem > 0.0).then_some(sum / weights / face.upem);
     cache.lock().unwrap_or_else(PoisonError::into_inner).insert(face.id(), average);
     average
 }
@@ -146,7 +149,7 @@ mod tests {
             [("Verdana", 0.508, (1.005, 0.21)), ("tahoma", 0.444, (1.0, 0.207)), ("Trebuchet MS;Arial", 0.45, (0.939, 0.222))]
         {
             let r = resolve_in(&db, family, false, false);
-            let s = stand_in(&db, family, &r, false, false).unwrap();
+            let s = stand_in(&db, family, family, &r, (false, false)).unwrap();
             assert_eq!(s.line, line, "{family}");
             let filled = average_advance(&r.face).unwrap() * f64::from(s.x_scale);
             assert!((filled - advance).abs() < 0.006 || s.x_scale == 1.2 || s.x_scale == 0.8, "{family}: {filled}");
@@ -159,7 +162,7 @@ mod tests {
         assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Verdana".to_owned())]), 1);
         for family in ["Verdana", "Source Sans 3", "No Such Brand Font", "Arial", ""] {
             let r = resolve_in(&db, family, false, false);
-            assert_eq!(stand_in(&db, family, &r, false, false), None, "{family}");
+            assert_eq!(stand_in(&db, family, family, &r, (false, false)), None, "{family}");
         }
     }
 
@@ -168,7 +171,22 @@ mod tests {
         let db = only_source_sans();
         let regular = resolve_in(&db, "Trebuchet MS", false, false);
         let italic = resolve_in(&db, "Trebuchet MS", false, true);
-        let scale = |r: &Resolved, italic| stand_in(&db, "Trebuchet MS", r, false, italic).unwrap().x_scale;
+        let scale = |r: &Resolved, italic| stand_in(&db, "Trebuchet MS", "Trebuchet MS", r, (false, italic)).unwrap().x_scale;
         assert_eq!(scale(&regular, false), scale(&italic, true));
+    }
+
+    #[test]
+    fn what_stands_in_is_judged_by_the_missing_font() {
+        let db = only_source_sans();
+        let of = |family: &str, looked_up: &str| stand_in(&db, family, looked_up, &resolve_in(&db, looked_up, false, false), (false, false));
+        // A name for another character set is the same font.
+        assert_eq!(of("Tahoma CE", "Tahoma CE"), of("Tahoma", "Tahoma"));
+        // An installed font drawn for a missing one, whether listed or looked up, still takes its room.
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Arial".to_owned())]), 1);
+        assert!(of("Trebuchet MS;Arial", "Trebuchet MS;Arial").is_some() && of("Gill Sans MT", "Arial").is_some());
+        // One made to measure like the missing font is left alone.
+        assert!(of("Cambria", "Cambria").is_some());
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Caladea".to_owned())]), 1);
+        assert_eq!(of("Cambria", "Cambria"), None);
     }
 }

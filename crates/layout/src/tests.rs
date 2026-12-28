@@ -26708,3 +26708,26 @@ fn a_missing_usual_font_keeps_its_room() {
     // A font nobody measured keeps its substitute as it is.
     assert_eq!(line("No Such Brand Font", 100.0).2, 1.0);
 }
+
+/// The outlines text effects are drawn from, and a list's numbers, are as wide as their room.
+#[test]
+fn outlines_and_list_numbers_follow_the_letters_scale() {
+    crate::test_fonts();
+    let face = wordcraft_fonts::word::resolve_in(wordcraft_fonts::FontDb::global(), "Arial", false, false).face;
+    let wide =
+        |x_scale: f32| kurbo::Shape::bounding_box(&crate::wordart::glyph_path(&face, (20.0, x_scale), &[(face.glyph_for('m'), 0.0, 0.0)], false));
+    let (whole, half) = (wide(1.0), wide(0.5));
+    assert!((half.x1 * 2.0 - whole.x1).abs() < 1e-6 && half.height() == whole.height(), "{whole:?} {half:?}");
+
+    let mut d = Document::from_text("item");
+    let num = std::sync::Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let props = CharProps { scale: Some(50.0), ..Default::default() };
+    let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+    p.mark = props.clone();
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, 4), &|c| *c = props.clone()).unwrap();
+    let l = lay(&d);
+    let draws = display::page_display(&d, &l.pages[0], &Default::default());
+    let scales: Vec<f32> = draws.iter().filter_map(|d| if let display::Draw::Glyphs { x_scale, .. } = d { Some(*x_scale) } else { None }).collect();
+    assert_eq!(scales, [0.5, 0.5]);
+}

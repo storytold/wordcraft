@@ -286,7 +286,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             if synth_bold {
                 crate::wordart::embolden(&mut fx, color, st.size);
             }
-            let path = crate::wordart::glyph_path(&st.face, st.size, &glyphs, synth_italic);
+            let path = crate::wordart::glyph_path(&st.face, (st.size, st.x_scale), &glyphs, synth_italic);
             out.push(Draw::Art { path, fx: Box::new(fx), color, alpha, text_bg });
         }
         if !glyphs.is_empty() {
@@ -671,7 +671,7 @@ fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 link: None,
                 ranges: Vec::new(),
                 text_bg: None,
-                x_scale: 1.0,
+                x_scale: style.x_scale,
             });
         }
         // Struck through or underlined once, across the whole number, in its first run's size.
@@ -822,7 +822,7 @@ fn draw_rubies(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 link: None,
                 ranges,
                 text_bg: st.rc.highlight.or(st.rc.shading),
-                x_scale: 1.0,
+                x_scale: st.x_scale,
             });
         }
     }
