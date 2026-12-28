@@ -1785,10 +1785,13 @@ fn followed_links_reach_the_launcher_without_command_line_syntax() {
         assert_eq!(for_launcher(ok), ok);
     }
     assert_eq!(for_launcher("https://x.example/a\nb\x7f"), "https://x.example/a%0Ab%7F");
-    // Every followed link (text, text box, picture) goes through `follow_link`, which encodes it.
+    // Desktop launches need escaping. Web links go directly to window.open.
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body text")), Default::default());
     crate::canvas::follow_link(&mut app, "https://x.example/a|calc".into());
-    assert_eq!(app.canvas.open_url.as_deref(), Some("https://x.example/a%7Ccalc"));
+    let web = cfg!(target_arch = "wasm32");
+    assert_eq!(app.canvas.open_url.as_deref(), Some(if web { "https://x.example/a|calc" } else { "https://x.example/a%7Ccalc" }));
+    crate::canvas::follow_link(&mut app, "https://x.example/#/doc(1)".into());
+    assert_eq!(app.canvas.open_url.as_deref(), Some(if web { "https://x.example/#/doc(1)" } else { "https://x.example/#/doc%281%29" }));
 }
 
 /// Ctrl+click on a link to a bookmark puts the caret at the bookmark's start, as Word does;
