@@ -24,8 +24,8 @@ pub const MAX_FORMULA: usize = 512;
 const MAX_PICTURE: usize = 64;
 /// The deepest nesting of parentheses, function calls, unary signs and `^` chains.
 const MAX_DEPTH: usize = 32;
-/// The most cells one evaluation reads; past it the formula is too complex to work out, so a
-/// hostile document full of huge ranges can't make Update Field hang.
+/// Work shared by every table formula in one Update Fields pass, or one standalone evaluation.
+/// A visit costs at least one unit, plus one per extra block and per KiB of text.
 pub const MAX_CELL_VISITS: usize = 100_000;
 
 /// Evaluate `formula` (with or without its leading `=`) for the cell in row `r`, cell index `c`.
@@ -41,18 +41,19 @@ pub fn evaluate_with(
     c: usize,
     formula: &str,
 ) -> Result<f64, CmdError> {
-    evaluate_with_bookmarks(t, doc, default_lang, r, c, formula, &FormulaBookmarks::default())
+    evaluate_in(t, doc, default_lang, r, c, formula, &FormulaPass::default())
 }
 
-fn evaluate_with_bookmarks(
+fn evaluate_in(
     t: &Table,
     doc: Option<&Document>,
     default_lang: Option<&str>,
     r: usize,
     c: usize,
     formula: &str,
-    bookmarks: &FormulaBookmarks,
+    pass: &FormulaPass,
 ) -> Result<f64, CmdError> {
+    pass.check()?;
     if formula.len() > MAX_FORMULA {
         return Err(syntax(format!("the formula is longer than {MAX_FORMULA} characters")));
     }
@@ -63,7 +64,7 @@ fn evaluate_with_bookmarks(
     if parser.pos != parser.toks.len() {
         return Err(syntax("unexpected text after the formula".into()));
     }
-    let here = Here { t, doc, default_lang, r, c, g: t.grid_col(r, c), visits: std::cell::Cell::new(0), bookmarks };
+    let here = Here { t, doc, default_lang, r, c, g: t.grid_col(r, c), pass };
     match eval(&expr, &here)? {
         Val::Num(x) => finite(x),
         Val::List(_) => Err(syntax("a range or ABOVE/LEFT/RIGHT/BELOW needs a function, such as SUM".into())),
@@ -90,42 +91,28 @@ pub fn evaluate_field_with(
     c: usize,
     instr: &str,
 ) -> Result<String, CmdError> {
-    evaluate_field_with_bookmarks(t, doc, default_lang, r, c, instr, &FormulaBookmarks::default())
+    evaluate_field_in(t, doc, default_lang, r, c, instr, &FormulaPass::default())
 }
 
-pub(crate) fn evaluate_field_with_bookmarks(
+pub(crate) fn evaluate_field_in(
     t: &Table,
     doc: Option<&Document>,
     default_lang: Option<&str>,
     r: usize,
     c: usize,
     instr: &str,
-    bookmarks: &FormulaBookmarks,
+    pass: &FormulaPass,
 ) -> Result<String, CmdError> {
     let (formula, switch) = split_switch(instr);
-    let value = evaluate_with_bookmarks(t, doc, default_lang, r, c, formula, bookmarks)?;
+    let value = evaluate_in(t, doc, default_lang, r, c, formula, pass)?;
     let text = match switch.and_then(picture_of) {
         Some(picture) => format_picture(value, &picture),
         None => {
-            let out_lang = doc
-                .and_then(|d| {
-                    t.rows.get(r).and_then(|row| row.cells.get(c)).and_then(|cl| {
-                        cl.blocks.iter().filter_map(|b| b.as_para()).find(|p| !p.plain_text().trim().is_empty()).and_then(|p| super::para_lang(d, p))
-                    })
-                })
-                .or_else(|| {
-                    doc.and_then(|d| {
-                        t.rows.iter().flat_map(|row| row.cells.iter()).take(100).find_map(|cl| {
-                            cl.blocks
-                                .iter()
-                                .filter_map(|b| b.as_para())
-                                .find(|p| !p.plain_text().trim().is_empty())
-                                .and_then(|p| super::para_lang(d, p))
-                        })
-                    })
-                })
-                .or_else(|| default_lang.map(str::to_string));
-            wordcraft_doc::locale_number::format_number(value, out_lang.as_deref())
+            let out_lang = match doc {
+                Some(doc) => pass.output_lang(doc, t, r, c)?,
+                None => None,
+            };
+            wordcraft_doc::locale_number::format_number(value, out_lang.as_deref().or(default_lang))
         }
     };
     Ok(match switch {
@@ -777,13 +764,54 @@ fn cell_ref(name: &str) -> Option<(usize, usize)> {
     (col < MAX_COLS && row < MAX_ROWS).then_some((row, col))
 }
 
-/// Body bookmark names and their first paragraphs, only indexed if a formula reads a name.
+/// State for one update, including the body bookmark index built on first use.
 #[derive(Default)]
-pub(crate) struct FormulaBookmarks(OnceCell<HashMap<String, (String, Path)>>);
+pub(crate) struct FormulaPass {
+    bookmarks: OnceCell<HashMap<String, (String, Path)>>,
+    visits: std::cell::Cell<usize>,
+}
 
-impl FormulaBookmarks {
+impl FormulaPass {
+    fn check(&self) -> Result<(), CmdError> {
+        if self.visits.get() > MAX_CELL_VISITS { Err(CmdError::Failed("Formula too complex".into())) } else { Ok(()) }
+    }
+
+    fn visit(&self, n: usize) -> Result<(), CmdError> {
+        self.visits.set(self.visits.get().saturating_add(n));
+        self.check()
+    }
+
+    // Count stored text and inline results before allocating or scanning their contents.
+    fn paragraph_bytes(&self, p: &wordcraft_doc::Paragraph) -> Result<usize, CmdError> {
+        self.visit(p.len() / 1024)?;
+        let extra = p.objects.iter().fold(0usize, |n, obj| n.saturating_add(obj.plain_text().len()));
+        self.visit((p.len() % 1024).saturating_add(extra) / 1024)?;
+        Ok(p.len().saturating_add(extra))
+    }
+
+    fn cell_bytes(&self, cell: &Cell) -> Result<usize, CmdError> {
+        self.visit(cell.blocks.len().max(1))?;
+        let mut bytes = 0usize;
+        for p in cell.blocks.iter().filter_map(|b| b.as_para()) {
+            bytes = bytes.saturating_add(self.paragraph_bytes(p)?);
+        }
+        Ok(bytes)
+    }
+
+    fn output_lang(&self, doc: &Document, t: &Table, r: usize, c: usize) -> Result<Option<String>, CmdError> {
+        let own = t.rows.get(r).and_then(|row| row.cells.get(c));
+        let fallback = t.rows.iter().flat_map(|row| &row.cells).take(100);
+        for cell in own.into_iter().chain(fallback) {
+            self.cell_bytes(cell)?;
+            if let Some(lang) = cell_lang(doc, cell) {
+                return Ok(Some(lang));
+            }
+        }
+        Ok(None)
+    }
+
     fn find(&self, doc: &Document, name: &str) -> Option<&(String, Path)> {
-        self.0
+        self.bookmarks
             .get_or_init(|| {
                 let mut paths = HashMap::new();
                 for (name, pos) in doc.bookmarks() {
@@ -809,6 +837,15 @@ fn bookmark_operand_lang(doc: &Document, para: &wordcraft_doc::Paragraph) -> Opt
     doc.styles.resolve_char(para.props.style.as_deref(), para.props_of_char(off)).lang
 }
 
+/// First paragraph contributing non-blank plain text, without expanding its field results.
+fn cell_lang(doc: &Document, cell: &Cell) -> Option<String> {
+    let para = cell.blocks.iter().filter_map(|b| b.as_para()).find(|p| {
+        p.text.chars().any(|ch| ch != wordcraft_doc::para::OBJ && !ch.is_whitespace())
+            || p.objects.iter().any(|obj| !obj.plain_text().trim().is_empty())
+    })?;
+    super::para_lang(doc, para)
+}
+
 /// Where the formula's cell sits.
 struct Here<'a> {
     t: &'a Table,
@@ -817,36 +854,32 @@ struct Here<'a> {
     r: usize,
     c: usize,
     g: usize,
-    /// Cells read so far in this evaluation (see [`MAX_CELL_VISITS`]).
-    visits: std::cell::Cell<usize>,
-    bookmarks: &'a FormulaBookmarks,
+    pass: &'a FormulaPass,
 }
 
 impl Here<'_> {
-    /// Count `n` more cells read, failing once the evaluation has read too many.
-    fn visit(&self, n: usize) -> Result<(), CmdError> {
-        let total = self.visits.get().saturating_add(n);
-        self.visits.set(total);
-        if total > MAX_CELL_VISITS { Err(CmdError::Failed("Formula too complex".into())) } else { Ok(()) }
-    }
-
-    fn cell_lang(&self, c: &Cell) -> Option<String> {
-        let para_lang = self.doc.and_then(|doc| {
-            c.blocks.iter().filter_map(|b| b.as_para()).find(|p| !p.plain_text().trim().is_empty()).and_then(|p| super::para_lang(doc, p))
-        });
-        para_lang.or_else(|| self.default_lang.map(str::to_string))
-    }
-
-    fn cell_number(&self, c: &Cell) -> Option<f64> {
-        let lang = self.cell_lang(c);
-        let text = super::table::cell_text(c);
-        parse_number(&text, lang.as_deref())
+    fn cell_number(&self, c: &Cell) -> Result<Option<f64>, CmdError> {
+        let bytes = self.pass.cell_bytes(c)?;
+        // A single paragraph can be read in place, even when padded with lots of whitespace.
+        let plain = match c.blocks.as_slice() {
+            [block] => block.as_para().filter(|p| p.objects.is_empty()).map(|p| p.text.trim()),
+            _ => None,
+        };
+        if plain.map_or(bytes, str::len) > 1024 {
+            return Ok(None);
+        }
+        let lang = self.doc.and_then(|doc| cell_lang(doc, c));
+        let lang = lang.as_deref().or(self.default_lang);
+        Ok(match plain {
+            Some(text) => parse_number(text, lang),
+            None => cell_number_in(c, lang),
+        })
     }
 
     /// Read a paired bookmark within one cell. Field results are read as stored,
     /// just as they are for a cell reference. A bookmark in the formula's own cell is ignored.
     fn bookmark_number(&self, name: &str) -> Result<Option<f64>, CmdError> {
-        self.visit(1)?;
+        self.pass.visit(1)?;
         self.bookmark_value(name)
     }
 
@@ -854,13 +887,14 @@ impl Here<'_> {
     /// when the scan of its cell exceeds the visit budget.
     fn bookmark_value(&self, name: &str) -> Result<Option<f64>, CmdError> {
         let Some(doc) = self.doc else { return Ok(None) };
-        let Some((name, path)) = self.bookmarks.find(doc, name) else { return Ok(None) };
+        let Some((name, path)) = self.pass.find(doc, name) else { return Ok(None) };
         let Some((table_path, r, c)) = path.cell() else { return Ok(None) };
         let Some(table) = doc.table(StoryRef::Body, &table_path) else { return Ok(None) };
         if self.r == r && self.c == c && std::ptr::eq(table, self.t) {
             return Ok(None);
         }
         let Some(para) = doc.para(StoryRef::Body, path) else { return Ok(None) };
+        self.pass.paragraph_bytes(para)?;
         let Some(start) = para
             .objects_with_offsets()
             .find_map(|(off, obj)| matches!(obj, InlineObject::BookmarkStart { name: found } if found == name).then_some(off))
@@ -873,8 +907,11 @@ impl Here<'_> {
         let Some(blocks) = doc.container(StoryRef::Body, path) else { return Ok(None) };
         let mut to = None;
         for (i, block) in blocks.iter().enumerate().skip(path.last()) {
-            self.visit(1)?;
+            self.pass.visit(1)?;
             let Some(para) = block.as_para() else { break };
+            if i != path.last() {
+                self.pass.paragraph_bytes(para)?;
+            }
             let after = (i == path.last()).then_some(start);
             if let Some(end) = super::insert::bookmark_end_in_paragraph(para, name, after) {
                 to = Some(Pos::new(StoryRef::Body, path.with_last(i), end));
@@ -899,16 +936,11 @@ impl Here<'_> {
 
     /// The number in the cell covering grid column `g` of row `r`, counted against the budget.
     fn number_at(&self, r: usize, g: usize) -> Result<Option<f64>, CmdError> {
-        self.visit(1)?;
-        let ci = match self.t.cell_at_grid(r, g) {
-            Some(ci) => ci,
-            None => return Ok(None),
+        let Some(c) = self.t.cell_at_grid(r, g).and_then(|ci| self.t.rows.get(r)?.cells.get(ci)) else {
+            self.pass.visit(1)?;
+            return Ok(None);
         };
-        let c = match self.t.rows.get(r).and_then(|row| row.cells.get(ci)) {
-            Some(c) => c,
-            None => return Ok(None),
-        };
-        Ok(self.cell_number(c))
+        self.cell_number(c)
     }
 }
 
@@ -1026,12 +1058,17 @@ fn side_numbers(here: &Here, side: Side) -> Result<Vec<f64>, CmdError> {
         }
         Side::Left | Side::Right => {
             let Some(row) = here.t.rows.get(here.r) else { return Ok(out) };
-            here.visit(row.cells.len())?;
-            let cells: Vec<Option<f64>> = row.cells.iter().map(|c| here.cell_number(c)).collect();
-            let order: Vec<usize> = if side == Side::Left { (0..here.c).rev().collect() } else { ((here.c + 1)..cells.len()).collect() };
-            for ci in order {
-                if !take(cells.get(ci).copied().flatten()) {
-                    break;
+            if side == Side::Left {
+                for cell in row.cells.iter().take(here.c).rev() {
+                    if !take(here.cell_number(cell)?) {
+                        break;
+                    }
+                }
+            } else {
+                for cell in row.cells.iter().skip(here.c.saturating_add(1)) {
+                    if !take(here.cell_number(cell)?) {
+                        break;
+                    }
                 }
             }
         }
@@ -1094,7 +1131,11 @@ fn call(name: &str, args: &[Expr], here: &Here) -> Result<f64, CmdError> {
             [a] => Ok(truth(match eval(a, here) {
                 Ok(Val::Num(value)) => value.is_finite(),
                 Ok(Val::List(_)) => true,
-                Err(_) => false,
+                Err(_) => {
+                    // A spent pass is not a missing value, even inside IF(DEFINED(...)).
+                    here.pass.check()?;
+                    false
+                }
             })),
             _ => Err(CmdError::Failed("DEFINED takes one argument".into())),
         },
@@ -1785,6 +1826,55 @@ mod tests {
         let f = format!("=SUM({})", ["A1:BK32767"; 40].join(","));
         assert!(f.len() <= MAX_FORMULA);
         assert_eq!(ev(&t, 2, 0, &f).unwrap(), 21.0 * 40.0);
+    }
+
+    #[test]
+    fn repeated_reads_charge_the_size_of_the_cell() {
+        let t = table(&[&[&"x".repeat(2 * 1024 * 1024), ""]]);
+        assert_eq!(ev(&t, 0, 1, "=SUM(LEFT)"), Ok(0.0));
+        let repeated = format!("=SUM({})", ["A1:A1"; 50].join(","));
+        assert_eq!(ev(&t, 0, 1, &repeated), Err(CmdError::Failed("Formula too complex".into())));
+    }
+
+    #[test]
+    fn output_language_lookup_charges_stored_field_results() {
+        let mut doc = Document::from_text("After");
+        doc.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(table(&[&["", ""]]))));
+        let pos = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0);
+        let field =
+            InlineObject::Field { instr: "TITLE".into(), result: "x".repeat(8192), locked: true, dirty: false, code: false, form: String::new() };
+        doc.insert_object(&pos, field, &Default::default()).unwrap();
+        let t = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+        let pass = FormulaPass::default();
+        pass.visit(MAX_CELL_VISITS - 4).unwrap();
+        assert_eq!(evaluate_field_in(t, Some(&doc), None, 0, 1, "=1", &pass), Err(CmdError::Failed("Formula too complex".into())));
+        assert_eq!(evaluate_field_with(t, Some(&doc), None, 0, 1, "=1"), Ok("1".into()));
+    }
+
+    #[test]
+    fn updating_fields_shares_the_formula_budget_across_stories() {
+        use wordcraft_doc::{Block, PartKind};
+
+        let mut grid = Table::new(26, 50, 468.0);
+        grid.rows[0].cells[0] = Cell::with_text("1");
+        let mut doc = Document::from_text("After");
+        doc.body.insert(0, std::sync::Arc::new(Block::Table(grid.clone())));
+        let header = StoryRef::Part(doc.add_part(PartKind::Header, vec![std::sync::Arc::new(Block::Table(grid))]));
+        // Either field can read 62,500 cells alone. Together they exceed one update's limit.
+        let sum = format!("SUM({})", ["A1:AX25"; 50].join(","));
+        let path = Path(vec![0, 25, 0, 0]);
+        for (story, instr) in [(StoryRef::Body, format!("={sum}")), (header, format!(r"=IF(DEFINED({sum}),1,7) \# 0"))] {
+            let field = InlineObject::Field { instr, result: "stale".into(), locked: false, dirty: true, code: false, form: String::new() };
+            doc.insert_object(&Pos::new(story, path.clone(), 0), field, &Default::default()).unwrap();
+        }
+        let mut s = crate::Session::new(doc);
+        for _ in 0..2 {
+            s.run("references.updateFields", &serde_json::json!({"all":true})).unwrap();
+            for (story, expected) in [(StoryRef::Body, "50"), (header, "!Formula too complex")] {
+                let p = s.doc.para(story, &path).unwrap();
+                assert_eq!(p.objects[0].plain_text(), expected);
+            }
+        }
     }
 
     #[test]
