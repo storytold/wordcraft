@@ -6684,7 +6684,7 @@ fn custom_xml_schemas_are_checked_per_owner() {
         }
         let report = validate(&d);
         assert_eq!(report.verdict, Verdict::Pass, "reverse {reverse}: {report:?}");
-        assert!(!has(&report, "CT-MISMATCH"), "{report:?}");
+        assert!(report.findings.is_empty(), "reverse {reverse}: {report:?}");
         for part in ["customXml/itemPropsMain.xml", "customXml/itemPropsGloss.xml"] {
             assert!(unattached_schema_notes(&report).any(|note| note.starts_with(&format!("custom XML part {part} "))), "{report:?}");
         }

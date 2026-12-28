@@ -308,10 +308,11 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('lib.rs', 'check_note_pr', 'reverse_ok'),
         ('lib.rs', 'part_reached', 'pkg.reachable_trimmed'),
         ('lib.rs', 'report_malformed', 'pkg.reachable'),
-        ('lib.rs', 'implicit_relationship', 'pkg.reachable'),
         # Positive indices for custom XML store consumption and relationship use; the unused
         # store verdict still requires CompleteSet::missing on the complete exclusion collection.
         ('lib.rs', 'resolve_item_identity', 'evidence.ids'),
+        ('lib.rs', 'resolve_item_identity', 'bindings'),
+        ('lib.rs', 'collect_incoming_store_sources', 'indexed_stories'),
         ('lib.rs', 'bound_item', 'self.bound'),
         ('lib.rs', 'bound_properties', 'self.bound_properties'),
         ('lib.rs', 'identity_unestablished', 'self.identity_unestablished'),
