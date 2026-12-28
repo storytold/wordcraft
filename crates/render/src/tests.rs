@@ -1115,6 +1115,43 @@ fn visible_fills_in_samples_inside_each_gradient_stop_interval() {
     assert!(worst < 4.5, "the reddish interior blend fails 4.5:1 against black: {worst} in {fills:?}");
 }
 
+/// A page picture is painted after the gradient and pattern; the caret samples the picture where
+/// it covers them, keeping the fill elsewhere and the Read Mode paper override.
+#[test]
+fn background_at_composites_the_page_picture_over_the_fill() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let white = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 255]))),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let mut d = Document::new();
+    d.media.insert("bg.png".into(), Arc::new(white));
+    d.settings.page_color = Some(Rgb(255, 255, 255));
+    d.settings.page_gradient = Some(Gradient {
+        stops: vec![GradStop { pos: 0.0, color: Rgb(0, 0, 0), transparency: 0.0 }, GradStop { pos: 100.0, color: Rgb(0, 0, 0), transparency: 0.0 }],
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    d.settings.page_picture =
+        Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "frame".into(), title: String::new(), transparency: 0.0 });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = l.pages[0].clone();
+    let light = RenderOptions::default();
+    assert_eq!(background_at(&d, &page, &light, 72.0, 72.0), Rgb(255, 255, 255), "the opaque white picture covers the black gradient");
+    // Half transparency blends the picture over the gradient underneath.
+    d.settings.page_picture.as_mut().unwrap().transparency = 50.0;
+    let mid = background_at(&d, &page, &light, 72.0, 72.0);
+    assert!(mid.0.abs_diff(128) <= 2 && mid.1.abs_diff(128) <= 2 && mid.2.abs_diff(128) <= 2, "half white over black: {mid:?}");
+    // Read Mode's paper replaces the finished fill, picture included.
+    d.settings.page_picture.as_mut().unwrap().transparency = 0.0;
+    let read = RenderOptions { read_paper: Some(Rgb(200, 200, 200)), ..Default::default() };
+    assert_eq!(background_at(&d, &page, &read, 72.0, 72.0), Rgb(200, 200, 200));
+}
+
 /// A dark page inks a pattern's and a gradient's colours as it does every other colour, so a light
 /// fill doesn't stay light under the page's white text (#1252).
 #[test]

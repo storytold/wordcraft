@@ -214,6 +214,23 @@ pub(crate) fn fill_fingerprint(doc: &wordcraft_doc::Document) -> u64 {
     h.finish()
 }
 
+impl crate::WordApp {
+    /// Identity of the shown document's page fill, reused until the document or its revision
+    /// changes. Hashing a large imported gradient walks every stop, so the canvas, print preview
+    /// and the background pane share this cached value instead of hashing the fill on each pass.
+    pub(crate) fn fill_key(&self) -> u64 {
+        let key = (self.session.document_id(), self.session.rev());
+        if let Some((cached, hash)) = self.fill_cache.get()
+            && cached == key
+        {
+            return hash;
+        }
+        let hash = fill_fingerprint(&self.session.doc);
+        self.fill_cache.set(Some((key, hash)));
+        hash
+    }
+}
+
 /// The pane was closed: drop the draft, including any unsaved picture bytes a browser selection
 /// put in it, and read the document's fill afresh next time it opens.
 pub fn forget(app: &mut WordApp) {
@@ -228,7 +245,7 @@ pub fn forget(app: &mut WordApp) {
 /// The pane, while open.
 pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     let doc_id = app.session.document_id();
-    let fp = fill_fingerprint(&app.session.doc);
+    let fp = app.fill_key();
     if !app.background.loaded || app.background.doc != doc_id || app.background.base != fp {
         // The pane's first frame after opening is another visit; a reload within one open (the
         // document changed under it) stays in the visit it belongs to.
@@ -792,8 +809,13 @@ fn gradient_mesh(rect: Rect, stops: &[GradStop], (dx, dy): (f32, f32)) -> Option
             if after != before {
                 rows.push((*t, after));
             }
+        } else if at <= ordered[0].pos {
+            // Before the first stop (or a single stop): its own colour, as the applied paint
+            // clamps to the endpoint instead of blending two coincident stops.
+            rows.push((*t, colour_between(ordered[0], ordered[0], at)));
+        } else if at >= ordered[count - 1].pos {
+            rows.push((*t, colour_between(ordered[count - 1], ordered[count - 1], at)));
         } else {
-            // Outside the endpoint stops, or a single stop: the endpoint colour, clamped.
             rows.push((*t, colour_between(ordered[0], ordered[count - 1], at)));
         }
     }
@@ -1114,6 +1136,18 @@ mod tests {
         distinct.sort_by(f32::total_cmp);
         distinct.dedup();
         assert_eq!(distinct.len(), xs.len(), "one row a position: {xs:?}");
+    }
+
+    /// Coincident endpoint stops clamp to their own colours: before the first stop the preview
+    /// shows that stop's colour (not the second stop's), and after the last stop the last's.
+    #[test]
+    fn coincident_endpoint_stops_keep_the_endpoint_colours() {
+        let stops = vec![GradStop { pos: 50.0, color: Rgb::BLACK, transparency: 0.0 }, GradStop { pos: 50.0, color: Rgb::WHITE, transparency: 0.0 }];
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(64.0, 20.0));
+        let mesh = gradient_mesh(rect, &stops, (1.0, 0.0)).expect("drawn");
+        let colour_at = |x: f32| mesh.vertices.iter().find(|v| (v.pos.x - x).abs() < 0.01).map(|v| v.color);
+        assert_eq!(colour_at(10.0), Some(Color32::BLACK), "before the first stop: the first stop's colour");
+        assert_eq!(colour_at(54.0), Some(Color32::WHITE), "after the last stop: the last stop's colour");
     }
 
     /// A prospective picture fill previews the paper Apply leaves beneath it: a solid fill's

@@ -151,7 +151,10 @@ fn export_writes_json(ext: &str, path: &str) -> bool {
     if matches!(ext, "png" | "xml" | crate::print_page::EXPORT_WORD_2003) {
         return false;
     }
-    std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    // The writer reads the name after the last separator and splits at the final dot, so a
+    // dotfile such as `.json` is JSON too (`Path::extension` reports none for it).
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    file.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("json"))
 }
 
 /// What to do once Save As has written the document.
@@ -316,9 +319,10 @@ impl WordApp {
             // The window may show another document than the one the Format Background picker was
             // opened for. Its draft now belongs to that document, so the stale answer is dropped
             // rather than written into it.
+            let current_fill = self.fill_key();
             let stale = background.as_ref().is_some_and(|pick| {
                 pick.document != self.session.document_id()
-                    || pick.fill != crate::format_background::fill_fingerprint(&self.session.doc)
+                    || pick.fill != current_fill
                     || pick.visit != self.background.visit
                     // Close forgets the draft but keeps the visit counter, and a queued reopen
                     // restores the pane before this answer is polled. The close itself is counted
@@ -605,6 +609,11 @@ impl WordApp {
                 // JSON even when another format was chosen from the menu: confirm it for this
                 // document and destination before writing.
                 if self.session.password.is_some() && export_writes_json(&ext, &path) {
+                    // Refuse a destination outside the picker's write roots before offering the
+                    // unprotected-copy confirmation (the prompt defers the write to a later pass).
+                    if let Err(error) = wordcraft_engine::file_access::check_write(&path) {
+                        return Err(self.fail_export(error));
+                    }
                     self.clear_export_error();
                     crate::dialogs::prompts::open_unprotected_json_export(self, ext, path);
                     return Ok(json!({"pending": "exportUnprotectedJson"}));
@@ -1015,7 +1024,7 @@ impl WordApp {
         };
         BackgroundPick {
             document: self.session.document_id(),
-            fill: crate::format_background::fill_fingerprint(&self.session.doc),
+            fill: self.fill_key(),
             visit: self.background.visit,
             closes: self.session.view.format_background_closes,
             fill_type,
@@ -1044,6 +1053,9 @@ impl WordApp {
         };
         // The pane reloads a draft whose document or fingerprint does not match the one it draws.
         self.background.bind_to_document(doc_id, &self.session.doc);
+        // The pane's close count belongs to the document shown now: after a round trip A → B → A
+        // the draft must not keep B's count and be discarded on A's next pane draw.
+        self.background.closes = self.session.view.format_background_closes;
         Ok(json!({"pending": "formatBackground"}))
     }
 
@@ -1201,6 +1213,39 @@ mod picture_dispatch_tests {
         assert!(app.session.view.format_background_pane, "the pane is open again when the answer arrives");
         assert_eq!(app.background.fill, before, "the pick started before the close did not become the reopened pane's draft");
         assert_eq!(app.background.visit, visit, "reopening has not reinitialized the draft yet");
+    }
+
+    /// A picture accepted after the window went A → B → A keeps A's close count, so A's next pane
+    /// draw does not immediately discard the accepted draft.
+    #[test]
+    fn a_background_picture_accepted_after_a_round_trip_keeps_the_close_count() {
+        let (mut app, files) = held_app();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        app.run("view.formatBackgroundPane", json!({"value": false})).unwrap();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        let origin = app.session.document_id();
+        let origin_closes = app.session.view.format_background_closes;
+        assert!(origin_closes > 0);
+        app.pick_background_picture();
+        // The window shows B, whose closed pane gave the draft B's close count, then returns to A
+        // before the answer is polled.
+        app.session.add_document(wordcraft_doc::Document::new());
+        let other = app.session.document_id();
+        // B was created/left with a closed pane that was never counted.
+        app.session.view.format_background_closes = 0;
+        app.background.doc = other;
+        app.background.closes = app.session.view.format_background_closes;
+        assert_eq!(app.background.closes, 0, "B's pane has never been closed");
+        app.show_document(origin).expect("the origin is still open");
+        let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
+        app.poll_file_dialog().unwrap().unwrap();
+        assert_eq!(app.background.doc, origin);
+        assert_eq!(app.background.closes, origin_closes, "the accepted pick binds the shown document's close count");
+        assert!(
+            matches!(app.background.fill, crate::format_background::DraftFill::Picture { ref data, .. } if data.is_some()),
+            "the picked picture is the draft"
+        );
     }
 
     /// The same pick with the pane still closed when the answer arrives is dropped as well.

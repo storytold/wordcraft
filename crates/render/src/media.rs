@@ -1199,6 +1199,80 @@ pub(crate) fn page_pattern_at(
     Some((Rgb(mix(fore.0, back.0), mix(fore.1, back.1), mix(fore.2, back.2)), alpha))
 }
 
+/// A page picture at page point (`x`, `y`): its own colour and alpha (the picture's transparency
+/// times the pixel's alpha), for the caller to composite over the gradient and pattern under it.
+/// `None` outside a centred picture or when it can't be read. A picture keeps its own colours on
+/// a dark page, as the raster draws it.
+pub(crate) fn page_picture_at(
+    doc: &Document,
+    pic: &wordcraft_doc::PagePicture,
+    page: &Page,
+    x: f32,
+    y: f32,
+) -> Option<(wordcraft_doc::props::Rgb, f32)> {
+    let bytes = doc.media.get(&pic.media)?;
+    let (nw, nh) = wordcraft_geom::picture::background_size(bytes)?;
+    let (nw, nh) = (f64::from(nw), f64::from(nh));
+    let rect = page_fill_rect(page)?;
+    let (w, h) = (rect.width().min(1e6), rect.height().min(1e6));
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let (fx, fy) = (f64::from(x) - rect.x0, f64::from(y) - rect.y0);
+    if !(0.0 <= fx && fx <= w && 0.0 <= fy && fy <= h) {
+        return None;
+    }
+    let transparency = (1.0 - pic.transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
+    if transparency <= 0.0 {
+        return None;
+    }
+    let tile = pic.fill_type.eq_ignore_ascii_case("tile");
+    let center = pic.fill_type.eq_ignore_ascii_case("center");
+    let (natural_w, natural_h) = (0.75 * nw, 0.75 * nh);
+    if natural_w <= 0.0 || natural_h <= 0.0 {
+        return None;
+    }
+    let (u, v) = if center {
+        let (x0, y0) = ((w - natural_w) / 2.0, (h - natural_h) / 2.0);
+        if fx < x0 || fx > x0 + natural_w || fy < y0 || fy > y0 + natural_h {
+            return None;
+        }
+        ((fx - x0) / natural_w, (fy - y0) / natural_h)
+    } else if tile {
+        ((fx % natural_w) / natural_w, (fy % natural_h) / natural_h)
+    } else {
+        (fx / w, fy / h)
+    };
+    if !(u.is_finite() && v.is_finite()) {
+        return None;
+    }
+    // At the resolution it is drawn at: the page's points for a stretched picture, natural points
+    // for a tiled or centred one, bounded so a huge picture isn't decoded whole just to sample
+    // one colour.
+    let need = if center || tile { (natural_w.min(2048.0), natural_h.min(2048.0)) } else { (w, h) };
+    let pm = pixmap_for(doc, &pic.media, wordcraft_doc::picfx::PicFx::default(), need).ok()?;
+    let (pw, ph) = (usize::from(pm.width()), usize::from(pm.height()));
+    if pw == 0 || ph == 0 {
+        return None;
+    }
+    let px = ((u.clamp(0.0, 1.0) * pw as f64) as usize).min(pw - 1);
+    let py = ((v.clamp(0.0, 1.0) * ph as f64) as usize).min(ph - 1);
+    let pixel = *pm.data().get(py * pw + px)?;
+    let pa = f32::from(pixel.a);
+    if pa <= 0.0 {
+        return None;
+    }
+    // The pixmap is premultiplied: un-premultiply the colour and keep the effective alpha for the
+    // caller's compositing.
+    let k = 255.0 / pa;
+    let colour = wordcraft_doc::props::Rgb(
+        (f32::from(pixel.r) * k).round().clamp(0.0, 255.0) as u8,
+        (f32::from(pixel.g) * k).round().clamp(0.0, 255.0) as u8,
+        (f32::from(pixel.b) * k).round().clamp(0.0, 255.0) as u8,
+    );
+    Some((colour, transparency * (pa / 255.0)))
+}
+
 /// Whether the repeated pattern marks the unit point (`x`, `y`), counting the tile's wraps: a
 /// stroke that runs past the tile's edge continues in the neighbouring tile, as the PDF's
 /// repeated marks do, and sampling the tile's own copy alone left gaps at the seams.

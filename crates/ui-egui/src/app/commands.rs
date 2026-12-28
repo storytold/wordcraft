@@ -462,20 +462,7 @@ impl WordApp {
         }
         if let Ok(v) = &r {
             self.note_file_on_disk(id, &params, v);
-        }
-        // A Markdown file edited in the formatted view was written out again, not kept as it was.
-        // Keep any lossy-format warning too: a fill-loss warning is the only notice of what the
-        // save dropped and how to keep it in `.json`.
-        if let Ok(v) = &r
-            && matches!(id, "file.save" | "file.saveAs")
-            && v.get("rewritten").and_then(Value::as_bool) == Some(true)
-        {
-            let rewrite = tl!("Saved. Edits in the formatted view meant writing the Markdown out again, so its own layout wasn't kept.");
-            let message = match v.get("warning").and_then(Value::as_str) {
-                Some(warning) => format!("{} {}", tl!(warning), rewrite),
-                None => rewrite.to_string(),
-            };
-            self.status_long(message);
+            self.report_rewritten_markdown(id, v);
         }
         // A renamed file is the same file: AutoSave keeps covering it, and Recent drops the old name.
         if r.is_ok()
@@ -595,6 +582,21 @@ impl WordApp {
             self.ui.backstage = false;
         }
         r
+    }
+
+    /// A Markdown file edited in the formatted view was written out again, not kept as it was.
+    /// Keep any lossy-format warning too: a fill-loss warning is the only notice of what the save
+    /// dropped and how to keep it in `.json`.
+    fn report_rewritten_markdown(&mut self, id: &str, v: &Value) {
+        if !matches!(id, "file.save" | "file.saveAs") || v.get("rewritten").and_then(Value::as_bool) != Some(true) {
+            return;
+        }
+        let rewrite = tl!("Saved. Edits in the formatted view meant writing the Markdown out again, so its own layout wasn't kept.");
+        let message = match v.get("warning").and_then(Value::as_str) {
+            Some(warning) => format!("{} {}", tl!(warning), rewrite),
+            None => rewrite.to_string(),
+        };
+        self.status_long(message);
     }
 
     /// Say a save's warning in the status bar (a lossy page fill, or locked radio labels).

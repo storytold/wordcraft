@@ -21,7 +21,7 @@ pub enum AutoSaveBlock {
     /// A file in a format that can't keep everything (Markdown, plain text, HTML…), by file name.
     Format { name: String },
     /// A file whose format cannot keep the document's gradient, pattern or picture transparency.
-    PageFills { name: String },
+    PageFills { name: String, protected: bool },
     /// A file that was opened but not yet saved in this session; the switch shows off and lifts it.
     NotSavedHere,
 }
@@ -38,10 +38,16 @@ impl AutoSaveBlock {
                 tl!("AutoSave only keeps .docx, .odt and .rtf files; {name} can't keep all formatting. Save as .docx to turn on AutoSave."),
                 &[("name", name)],
             ),
-            AutoSaveBlock::PageFills { name } => i18n::fmt(
-                tl!(
-                    "AutoSave can't keep the page gradient, pattern or picture transparency in {name}. Save as a .json document to keep them and turn on AutoSave."
-                ),
+            AutoSaveBlock::PageFills { name, protected } => i18n::fmt(
+                if *protected {
+                    tl!(
+                        "AutoSave can't keep the page gradient, pattern or picture transparency in {name}. A confirmed JSON export keeps the fill in an unprotected copy but doesn't enable AutoSave for this password-protected document; revert the fill to keep the password."
+                    )
+                } else {
+                    tl!(
+                        "AutoSave can't keep the page gradient, pattern or picture transparency in {name}. Save as a .json document to keep them and turn on AutoSave."
+                    )
+                },
                 &[("name", name)],
             ),
             AutoSaveBlock::NotSavedHere => {

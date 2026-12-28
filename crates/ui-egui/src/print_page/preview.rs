@@ -33,9 +33,7 @@ pub(super) fn thumbnails(ctx: &egui::Context) -> Thumbnails<usize> {
 /// and the page fills the sheet shows — backgrounds off strips them, as the print job does, so a
 /// toggle or a fill change repaints the cached sheets.
 pub(super) fn inputs(app: &WordApp) -> Revision {
-    let s = &app.session.doc.settings;
-    let fills = format!("{:?}{:?}{:?}{:?}", s.page_color, s.page_picture, s.page_gradient, s.page_pattern);
-    Revision::of(&(layout_key(app), app.print.settings.params().to_string(), app.ui.print_backgrounds, fills))
+    Revision::of(&(layout_key(app), app.print.settings.params().to_string(), app.ui.print_backgrounds, app.fill_key()))
 }
 
 /// Draws the imposed sheets of the document on the UI thread, as production's preview did.

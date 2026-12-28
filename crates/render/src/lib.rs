@@ -444,8 +444,17 @@ impl RenderOptions {
         };
         // A pattern has no gradient line: its repeated tile is evaluated at the point itself, so
         // the caret contrasts with the foreground where it sits, over the gaps' back colour.
-        if let Some(p) = &doc.settings.page_pattern
-            && let Some((colour, alpha)) = media::page_pattern_at(p, page, x, y, |c| self.ink(c))
+        let under = match &doc.settings.page_pattern {
+            Some(p) => match media::page_pattern_at(p, page, x, y, |c| self.ink(c)) {
+                Some((colour, alpha)) => combine(colour, under, alpha),
+                None => under,
+            },
+            None => under,
+        };
+        // The raster paints the page picture last, over the gradient and pattern: the caret must
+        // sample the picture where it covers them (its own colours are not inked on a dark page).
+        if let Some(pic) = &doc.settings.page_picture
+            && let Some((colour, alpha)) = media::page_picture_at(doc, pic, page, x, y)
         {
             return combine(colour, under, alpha);
         }

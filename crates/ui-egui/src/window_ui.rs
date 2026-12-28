@@ -166,6 +166,8 @@ impl WordApp {
             keytip_cache: _,
             search_cache: _,
             fonts_frames: _,
+            // The cache is keyed by the document and revision, so it follows the shown document.
+            fill_cache: _,
             // One primary selection for every window: a write in one supersedes another's retry.
             primary_published: _,
             printing: _,

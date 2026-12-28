@@ -478,6 +478,10 @@ pub struct WordApp {
     pub change_picture_target: Option<String>,
     /// The Format Background pane's unsaved fill (Apply runs it as one command).
     pub(crate) background: format_background::Draft,
+    /// Cached identity of the shown document's page fill for `(document id, revision)`: the
+    /// canvas, print preview and background pane reuse it instead of hashing every gradient stop
+    /// on each pass.
+    pub(crate) fill_cache: std::cell::Cell<Option<((u64, u64), u64)>>,
     /// Web: a recipient list was asked for (Select Recipients › Use an Existing List…), so the
     /// next text file from the picker loads as recipients instead of opening (#240).
     pub recipient_list_pending: bool,

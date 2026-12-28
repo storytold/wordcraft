@@ -813,9 +813,10 @@ impl WordApp {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             return Some(AutoSaveBlock::Format { name });
         }
-        if wordcraft_engine::cmd::file::page_fill_loss(&self.session.doc, &path.to_string_lossy(), self.session.password.is_some()).is_some() {
+        let protected = self.session.password.is_some();
+        if wordcraft_engine::cmd::file::page_fill_loss(&self.session.doc, &path.to_string_lossy(), protected).is_some() {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            return Some(AutoSaveBlock::PageFills { name });
+            return Some(AutoSaveBlock::PageFills { name, protected });
         }
         let opened_and_enabled = self.autosave_choice == Some(true) && self.read_from.as_ref() == Some(path);
         if !self.saved_here() && !opened_and_enabled {

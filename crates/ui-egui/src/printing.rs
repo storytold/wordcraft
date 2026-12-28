@@ -425,6 +425,9 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
     let fills = wordcraft_doc::PageFills::take_unless(app.ui.print_backgrounds, &mut app.session.doc.settings);
     let pdf = app.session.print_job_pdf(&pdf_params).map_err(|error| error.to_string());
     fills.restore(&mut app.session.doc.settings);
+    // The fill cache may have observed the stripped fills during the job; the restored fill is
+    // what the next pass must see.
+    app.fill_cache.set(None);
     let result = pdf.and_then(|(bytes, plan)| {
         if chooses && plan.chosen.checked_mul(settings.copies as usize).is_none_or(|pages| pages > wordcraft_engine::print::MAX_PRINT_PAGES) {
             return Err("the selected pages and copies exceed the print-job page limit".into());

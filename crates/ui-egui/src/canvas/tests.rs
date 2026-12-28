@@ -2699,6 +2699,27 @@ fn the_view_key_changes_when_the_gradient_or_pattern_fill_changes() {
     assert_ne!(gradient, pattern, "each fill gets its own page texture");
 }
 
+/// The fill identity is cached for the shown document and revision, so the canvas, print preview
+/// and background pane reuse one hash of the gradient stops instead of hashing them per pass.
+#[test]
+fn the_fill_identity_is_reused_until_the_fill_changes() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("x")), Default::default());
+    let plain = a.fill_key();
+    assert_eq!(plain, a.fill_key(), "the cached identity is reused");
+    assert_eq!(plain, crate::format_background::fill_fingerprint(&a.session.doc));
+    a.run(
+        "design.pageFill",
+        json!({"fill": "gradient", "stops": [
+            {"pos": 0, "color": "000000", "transparency": 0},
+            {"pos": 100, "color": "FFFFFF", "transparency": 0}
+        ]}),
+    )
+    .unwrap();
+    let gradient = a.fill_key();
+    assert_ne!(gradient, plain, "a new fill replaces the cached identity");
+    assert_eq!(gradient, crate::format_background::fill_fingerprint(&a.session.doc));
+}
+
 #[test]
 fn only_pages_follow_the_systems_text_settings() {
     use crate::screen_text::ScreenText;

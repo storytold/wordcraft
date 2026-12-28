@@ -183,12 +183,15 @@ pub(crate) fn open_radio_export(app: &mut WordApp, path: String) -> DialogId {
 /// copy carries no password, while the open document keeps its own.
 pub(crate) fn open_unprotected_json_export(app: &mut WordApp, ext: String, path: String) -> DialogId {
     let document = app.session.document_id();
+    // Keep the agent's write roots from when the export was asked; the deferred write runs on
+    // a later pass, possibly outside the frame that started it.
+    let roots = wordcraft_engine::file_access::current();
     let prompt = StandardPrompt::custom(tl!("This document is password-protected. The JSON copy is not password-protected."))
         .title(tl!("Export unprotected copy"))
         .paragraph(tl!("Anyone with the JSON file can read and edit its contents. The open document keeps its password."))
         .button(PromptChoice::Proceed, tl!("Export unprotected copy"))
         .button(PromptChoice::Cancel, tl!("Cancel"))
-        .tag((document, ext, path));
+        .tag((document, ext, path, roots));
     open_with(app, None, Keyed::new("exportUnprotectedJson", prompt), DialogHooks { prepare: None, settle: settle_unprotected_json_export })
 }
 
@@ -198,9 +201,10 @@ fn settle_unprotected_json_export(app: &mut WordApp, _ctx: &egui::Context, id: D
     };
     if let DialogResult::Ok(mut answer) = result
         && matches!(answer.choice, PromptChoice::Proceed)
-        && let Some((document, ext, path)) = answer.take_tag::<(u64, String, String)>()
+        && let Some((document, ext, path, roots)) =
+            answer.take_tag::<(u64, String, String, Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>)>()
     {
-        app.finish_unprotected_export(document, &ext, path);
+        wordcraft_engine::file_access::confine(roots.as_ref(), || app.finish_unprotected_export(document, &ext, path));
     }
     Settle::Done
 }

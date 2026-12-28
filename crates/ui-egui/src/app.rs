@@ -169,6 +169,7 @@ impl WordApp {
             announcement,
             previews,
             background,
+            fill_cache: std::cell::Cell::new(None),
             change_picture_target,
             recipient_list_pending,
             ribbon_dropped,

@@ -1504,6 +1504,65 @@ fn a_typed_json_destination_requires_confirmation_before_writing() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A dotfile destination `.json` is JSON under the writer's rule and must not skip the
+/// unprotected-copy confirmation.
+#[test]
+fn a_dotfile_json_destination_requires_confirmation_before_writing() {
+    let dir = scratch("export-dotjson");
+    let output = dir.join(".json");
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
+    a.export_dialog("docx");
+    answer(&files, Some(&output.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"], "exportUnprotectedJson");
+    assert!(!output.exists(), "nothing is written before the confirmation");
+    let ctx = egui::Context::default();
+    let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
+    assert!(a.dialog_host.confirm_by_id(&ctx, id));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(output.is_file());
+    assert_eq!(saved_text(&output), UNSAVED, "the .json dotfile holds the JSON copy");
+    assert!(a.session.password.is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An agent's write roots cover the JSON confirmation: a destination outside them is refused
+/// before the prompt, and an accepted deferred write still runs inside the captured roots.
+#[test]
+fn a_json_export_confirmation_keeps_the_agents_write_roots() {
+    use wordcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = scratch("json-agent-roots");
+    let allowed = dir.join("allowed");
+    std::fs::create_dir_all(&allowed).unwrap();
+    let outside = dir.join("outside.json");
+    let roots = AutomationRoots::new(Some(&allowed), Some(&allowed)).unwrap();
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
+
+    confine(roots.as_ref(), || a.export_dialog("json"));
+    assert_eq!(files.requests().len(), 1);
+    answer(&files, Some(&outside.to_string_lossy()));
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert!(error.contains("outside the write root"), "{error}");
+    assert!(a.dialog_host.open_dialogs().is_empty(), "no confirmation opens for a refused destination");
+    assert!(!outside.exists());
+
+    let inside = allowed.join("copy.json");
+    confine(roots.as_ref(), || a.export_dialog("json"));
+    answer(&files, Some(&inside.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"], "exportUnprotectedJson");
+    let ctx = egui::Context::default();
+    let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
+    assert!(a.dialog_host.confirm_by_id(&ctx, id));
+    // The settle runs outside `confine`: the prompt carries the originating roots.
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(inside.is_file(), "the deferred write stays inside the captured roots");
+    assert_eq!(saved_text(&inside), UNSAVED);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A held export answer for another document writes nothing: the document the export was for
 /// travels with the request.
 #[test]
