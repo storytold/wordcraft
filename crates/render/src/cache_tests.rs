@@ -203,6 +203,30 @@ fn thin_compound_border_snaps_to_distinct_pixels_across_subpixel_positions() {
     assert!(v[0].1 >= 240 && v[1].1 >= 240, "vertical 0.5 pt: expected opaque snapped bands, got {v:?}");
 }
 
+#[test]
+fn thin_compound_border_keeps_visible_bands_inside_clip() {
+    let scale = 96.0 / 72.0;
+    let area = wordcraft_geom::Rect::new(0.0, 0.0, 20.0, 20.0);
+    let it = Draw::Clip {
+        rect: area,
+        items: vec![Draw::Line {
+            x0: 2.0,
+            y0: 0.5,
+            x1: 18.0,
+            y1: 0.5,
+            width: 0.5,
+            color: Rgb::BLACK,
+            stroke: Stroke::ThickThinSmallGap,
+            alpha: 1.0,
+            text_bg: None,
+        }],
+    };
+    let r = render_items(&Document::new(), &[it], area, scale, &RenderOptions::default());
+    let mid = (10.0 * scale) as u32;
+    assert!(r.pixel(mid, 0)[3] > 0, "first band stays visible inside the top clip edge");
+    assert!(r.pixel(mid, 1)[3] > 0, "second band stays visible inside the top clip edge");
+}
+
 /// `rgb_jpeg` with `tag` in a comment segment, so each copy is a picture of its own (the document
 /// keeps equal bytes once).
 fn photo(rgb_jpeg: &[u8], tag: u8) -> Vec<u8> {

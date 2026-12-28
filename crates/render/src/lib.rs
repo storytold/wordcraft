@@ -771,7 +771,7 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     let (dx, dy) = (x1 - x0, y1 - y0);
     if let Some(bands) = stroke.bands() {
         let compound = !matches!(stroke, Stroke::Double | Stroke::Triple);
-        if compound && let Some(snapped) = snap_compound_bands(fr.view, (x0, y0, x1, y1), w, bands) {
+        if compound && let Some(snapped) = snap_compound_bands(fr.view, *fr.visible, (x0, y0, x1, y1), w, bands) {
             for (band_w, off) in snapped {
                 ctx.set_stroke(kurbo::Stroke::new(band_w).with_caps(kurbo::Cap::Butt));
                 stroke_segment(ctx, (x0, y0, x1, y1), off);
@@ -802,21 +802,28 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
 /// Lay out a compound border's bands on the device pixel grid for an upright horizontal or
 /// vertical rule so thin bands and gaps stay at least one whole pixel wide and identical rules
 /// render the same regardless of sub-pixel position. Returns `(width_pt, (ox_pt, oy_pt))` for
-/// each band; `None` for slanted lines or rotated/skewed views.
-fn snap_compound_bands(view: Affine, (x0, y0, x1, y1): (f64, f64, f64, f64), width: f64, bands: &[(f32, f32)]) -> Option<Vec<(f64, (f64, f64))>> {
+/// each band; `None` for slanted lines, rotated/skewed views, or when snapping would push a
+/// visible band out of the active clip.
+fn snap_compound_bands(
+    view: Affine,
+    visible: kurbo::Rect,
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+    width: f64,
+    bands: &[(f32, f32)],
+) -> Option<Vec<(f64, (f64, f64))>> {
     if !is_upright(view) || bands.is_empty() {
         return None;
     }
     let [_, _, _, _, tx, ty] = view.as_coeffs();
-    let (level, centre_px, k) = if y0 == y1 && x0 != x1 {
-        let k = rule_scale(view, true);
-        (true, y0 * k + ty, k)
+    let (level, pos, t_axis, clip_min, clip_max, k) = if y0 == y1 && x0 != x1 {
+        (true, y0, ty, visible.y0, visible.y1, rule_scale(view, true))
     } else if x0 == x1 && y0 != y1 {
-        let k = rule_scale(view, false);
-        (false, x0 * k + tx, k)
+        (false, x0, tx, visible.x0, visible.x1, rule_scale(view, false))
     } else {
         return None;
     };
+    let centre_px = pos * k + t_axis;
+    let (clip_min_px, clip_max_px) = (clip_min * k + t_axis, clip_max * k + t_axis);
     let widths_px: Vec<f64> = bands.iter().map(|&(_, thick)| (width * f64::from(thick) * k).round().max(1.0)).collect();
     let gaps_px: Vec<f64> = bands
         .windows(2)
@@ -828,7 +835,12 @@ fn snap_compound_bands(view: Affine, (x0, y0, x1, y1): (f64, f64, f64, f64), wid
     let total_px: f64 = widths_px.iter().sum::<f64>() + gaps_px.iter().sum::<f64>();
     let mut edge_px = (centre_px - total_px / 2.0).round();
     let mut out = Vec::with_capacity(bands.len());
-    for (i, &w_px) in widths_px.iter().enumerate() {
+    for (i, (&(band_off, band_thick), &w_px)) in bands.iter().zip(&widths_px).enumerate() {
+        let orig_min_px = (pos + width * (f64::from(band_off) - f64::from(band_thick) * 0.5)) * k + t_axis;
+        let orig_max_px = (pos + width * (f64::from(band_off) + f64::from(band_thick) * 0.5)) * k + t_axis;
+        if orig_max_px > clip_min_px && orig_min_px < clip_max_px && (edge_px + w_px <= clip_min_px || edge_px >= clip_max_px) {
+            return None;
+        }
         let band_centre_px = edge_px + w_px / 2.0;
         let off_pt = (band_centre_px - centre_px) / k;
         let off = if level { (0.0, off_pt) } else { (off_pt, 0.0) };
