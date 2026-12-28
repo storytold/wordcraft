@@ -47,7 +47,20 @@ fn styles_from_shared(styles: craft_wordmodel::styles::StyleSheet) -> Result<wor
 }
 
 fn styles_to_shared(styles: &wordcraft_doc::styles::StyleSheet) -> Result<craft_wordmodel::styles::StyleSheet, DocxError> {
-    let mut sheet: craft_wordmodel::styles::StyleSheet = convert_ref(styles)?;
+    // #10123 review: materialize `copied_default_para` spacing into `para` for
+    // non-table styles before conversion so DOCX save preserves it. Table styles
+    // keep their own spacing precedence; `copied_default_para` is not needed
+    // there (the table style's `para` wins over document defaults).
+    let mut sheet = styles.clone();
+    for st in &mut sheet.styles {
+        if st.kind == wordcraft_doc::styles::StyleKind::Table {
+            continue;
+        }
+        if let Some(copied) = st.copied_default_para.take() {
+            st.para.overlay(copied.as_ref());
+        }
+    }
+    let mut sheet: craft_wordmodel::styles::StyleSheet = convert_ref(&sheet)?;
     for st in &mut sheet.styles {
         if st.para_change.is_none() && st.para.fmt_change.is_some() {
             st.para_change = st.para.fmt_change.clone();

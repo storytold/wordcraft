@@ -273,6 +273,7 @@ fn styles_and_lists_round_trip() {
         linked: Some("MyStyleChar".into()),
         para: ParaProps { space_after: Some(3.0), align: Some(Align::Center), ..Default::default() },
         chr: CharProps { italic: Some(true), color: Some(TextColor::Rgb(Rgb(1, 2, 3))), ..Default::default() },
+        copied_default_para: None,
         priority: Some(5),
         quick: true,
         hidden: false,
