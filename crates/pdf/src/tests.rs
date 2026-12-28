@@ -451,9 +451,14 @@ fn change_bars_span_neighbouring_revisions_in_the_margin() {
     assert!(bars(&d, true, false).is_empty());
     let untagged = bars(&d, false, true);
     assert_eq!(untagged, joined);
+    d.last_section.line_numbers = Some(Default::default());
+    assert_eq!(bars(&d, true, true), joined, "line numbers leave the continuous bar intact");
 
+    d.last_section.line_numbers = None;
     d.body = vec![paragraph(Some(0)), paragraph(None), paragraph(Some(0))];
     let split = bars(&d, true, true);
+    d.last_section.line_numbers = Some(Default::default());
+    assert_eq!(bars(&d, true, true), split, "line numbers leave the unchanged line clear");
     let [(first, end, _), (start, last, _)] = split.as_slice() else { panic!("an unchanged line separates the bars: {split:?}") };
     assert!((first.y - a.y).abs() < 0.01 && (last.y - b.y).abs() < 0.01, "the joined bar spans the full run");
     assert!((start.y - end.y).abs() > 1.0, "leave the unchanged line clear");

@@ -445,6 +445,11 @@ fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions,
     let mut previous = None;
     for it in items {
         let Placed::Lines { story, path, para: pl, l0, l1, x, y, turn, .. } = it else { continue };
+        // Generated line numbers sit between body paragraphs in drawing order. A note
+        // separator can share their story but has a real block path.
+        if *story == crate::DECOR_STORY && path.0.is_empty() {
+            continue;
+        }
         if turn.is_turned() {
             previous = None;
             continue;
@@ -609,6 +614,48 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             lines(LineRender { doc, story: *story, path, pl: para, range: *l0..*l1, origin: (*x, *y), opts, authors, alpha, down: false }, out)
         }
     }
+}
+
+#[test]
+fn line_numbers_do_not_interrupt_change_bars() {
+    use crate::{DECOR_STORY, LayoutCache, LayoutOptions, layout};
+    use wordcraft_doc::{Path, Revision, RevisionKind};
+
+    let mut doc = Document::from_text("First\nMiddle\nLast");
+    doc.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    for i in 0..3 {
+        doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().mark.ins = Some(0);
+    }
+    let bars = |doc: &Document| {
+        let laid = layout(doc, &mut LayoutCache::new(), &LayoutOptions::default());
+        let [page] = laid.pages.as_slice() else { panic!("expected one page") };
+        let is_number = |it: &&Placed| matches!(it, Placed::Lines { story: DECOR_STORY, path, .. } if path.0.is_empty());
+        let numbers = page.items.iter().filter(is_number).count();
+        assert_eq!(numbers, if doc.last_section.line_numbers.is_some() { 3 } else { 0 });
+        let opts = DisplayOptions::default();
+        let [_, (_, body)] = page_layers(doc, page, &opts);
+        let spans = |items: &[Draw]| {
+            items
+                .iter()
+                .filter_map(|d| match d {
+                    Draw::Line { y0, y1, color: CHANGE_BAR, .. } => Some((*y0, *y1)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let run = spans(&body);
+        assert_eq!(run, spans(&page_display(doc, page, &opts)));
+        run
+    };
+    let plain = bars(&doc);
+    assert_eq!(plain.len(), 1);
+    doc.last_section.line_numbers = Some(Default::default());
+    assert_eq!(bars(&doc), plain);
+    doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().mark.ins = None;
+    let split = bars(&doc);
+    assert_eq!(split.len(), 2, "an unchanged body line still breaks the bar");
+    doc.last_section.line_numbers = None;
+    assert_eq!(bars(&doc), split);
 }
 
 #[test]
