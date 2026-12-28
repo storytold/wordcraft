@@ -81,6 +81,7 @@ use floats::{EarlyFloats, MAX_REWRAP_PASSES, merge_early};
 pub use floats::{is_floating, shape_figure_alt};
 #[cfg(test)]
 use floats::{left_out_objects, wrap_area};
+pub use flow::mirrored_by;
 #[cfg(test)]
 use headers::MAX_HEADER_ITEMS;
 #[cfg(test)]

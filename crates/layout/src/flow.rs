@@ -10,8 +10,8 @@ use super::page::{PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
-    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, StoryRef, TextDirection, ViewMode,
-    outline, para,
+    Arc, Block, Counters, Document, Float, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, StoryRef, TextDirection,
+    ViewMode, outline, para,
 };
 #[cfg(test)]
 use crate::WRAP_RELAYS;
@@ -99,21 +99,30 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
     }
 }
 
-/// A body frame anchored to the page, placed at its page position. One with no vertical offset or
-/// alignment (`<w:framePr w:wrap="around"/>` reads as page anchors at 0) stays where its
+/// The page-anchored frame that takes body paragraph `p` out of the text flow. One with no vertical
+/// offset or alignment (`<w:framePr w:wrap="around"/>` reads as page anchors at 0) stays where its
 /// paragraph is, in the text flow, as Word lays it out (#10287).
+fn page_text_frame(doc: &Document, p: &Paragraph) -> Option<(wordcraft_doc::props::TextFrame, Float)> {
+    let fr = doc.styles.resolve_para_in(&p.props, None).frame?;
+    if fr.h_anchor != "page" || fr.v_anchor != "page" {
+        return None;
+    }
+    let float = frame_float(&fr);
+    (fr.y.abs() >= 0.01 || float.v_align.is_some()).then_some((fr, float))
+}
+
+/// How far right the layout moved the lines of body paragraph `p`, laid out as `rp` on printed page
+/// `number`, for its mirrored indents. A frame placed at its page position is not moved.
+pub fn mirrored_by(doc: &Document, p: &Paragraph, rp: &wordcraft_doc::resolve::ResolvedPara, number: u32) -> f32 {
+    if page_text_frame(doc, p).is_some() { 0.0 } else { mirror_shift(rp, number, false) }
+}
+
+/// A body frame anchored to the page ([`page_text_frame`]), placed at its page position.
 fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize) -> bool {
     if pb.web {
         return false;
     }
-    let Some(fr) = ctx.doc.styles.resolve_para_in(&p.props, None).frame else { return false };
-    if fr.h_anchor != "page" || fr.v_anchor != "page" {
-        return false;
-    }
-    let float = frame_float(&fr);
-    if fr.y.abs() < 0.01 && float.v_align.is_none() {
-        return false;
-    }
+    let Some((fr, float)) = page_text_frame(ctx.doc, p) else { return false };
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };

@@ -483,14 +483,13 @@ fn text_column(app: &WordApp, layout: &DocLayout, page: usize, cg: Option<&super
     let focus = &app.session.sel.focus;
     // The left edge of the column the caret's line is in, as the layout placed it. On an even page a paragraph with
     // mirrored indents is placed over by its indents' difference (the inside indent is on the right there), which can
-    // reach past the next column's edge, so that shift comes off first.
+    // reach past the next column's edge, so that shift comes off first (a frame placed on the page has none).
     let laid = layout.pages.get(page)?;
+    let caret_para = app.session.doc.para(focus.story, &focus.path)?;
     let placed_x = laid.items.iter().find_map(|it| match it {
         Placed::Lines { story, path, para, l0, l1, x, .. } if *story == focus.story && *path == focus.path => {
             let line = para.line_of(focus.off);
-            let mirrored = para.rp.mirror_indents && laid.number.is_multiple_of(2);
-            let (left, right) = para.rp.visual_indents();
-            (*l0 <= line && line < *l1).then_some(if mirrored { *x - (right - left) } else { *x })
+            (*l0 <= line && line < *l1).then(|| *x - wordcraft_layout::mirrored_by(&app.session.doc, caret_para, &para.rp, laid.number))
         }
         _ => None,
     })?;
@@ -641,6 +640,47 @@ mod tests {
         assert!(caret.x - body.x > gap.1 - caret.x, "the lines start nearer the second column's edge: {} in {gap:?}", caret.x);
 
         let (col_x, w) = text_column(&app, &laid, pi, column_gaps(&app, &laid, pi).as_ref()).unwrap_or((body.x, body.w));
+        assert!(col_x + w <= gap.0 + 0.5, "the markers' column {col_x}+{w} is the first, before {gap:?}");
+    }
+
+    /// #2196: a frame placed at its page position is not moved for its mirrored indents, so on an even page its markers
+    /// stay in the column it is placed over.
+    #[test]
+    fn a_page_frame_with_mirrored_indents_keeps_the_markers_in_its_column() {
+        use super::super::column_ruler::column_gaps;
+        use wordcraft_doc::Document;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+        app.run("layout.columns", json!({ "count": 2, "space": 36.0 })).unwrap();
+        app.run("text.insert", json!({ "text": "Page one" })).unwrap();
+        app.run("layout.break", json!({ "kind": "page" })).unwrap();
+        app.run("text.insert", json!({ "text": "Page two" })).unwrap();
+        app.run("text.newParagraph", json!({})).unwrap();
+        app.run("text.insert", json!({ "text": "Framed" })).unwrap();
+        let focus = app.session.sel.focus.clone();
+        let laid = app.session.layout();
+        let pi = laid.caret_on(&focus, 0).unwrap().page;
+        assert!(laid.pages[pi].number.is_multiple_of(2), "the caret is on an even page");
+        let body = laid.pages[pi].body;
+        let gap = column_ruler_gap_on(&app, &laid, pi);
+        // At the first column's left edge, with a left indent of most of a column.
+        let p = app.session.doc.para_mut(focus.story, &focus.path).unwrap();
+        p.props.mirror_indents = Some(true);
+        p.props.indent_left = Some((gap.1 - body.x) * 0.75);
+        p.props.frame = Some(wordcraft_doc::props::TextFrame {
+            x: body.x,
+            y: body.y + 100.0,
+            w: Some(gap.0 - body.x),
+            h_anchor: "page".into(),
+            v_anchor: "page".into(),
+            ..Default::default()
+        });
+        p.touch();
+        app.session.touch();
+        let laid = app.session.layout();
+        let pi = laid.caret_on(&focus, 0).unwrap().page;
+        assert!(laid.pages[pi].number.is_multiple_of(2), "the frame is on an even page");
+        let (col_x, w) = text_column(&app, &laid, pi, column_gaps(&app, &laid, pi).as_ref()).unwrap();
         assert!(col_x + w <= gap.0 + 0.5, "the markers' column {col_x}+{w} is the first, before {gap:?}");
     }
 
