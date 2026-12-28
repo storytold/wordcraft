@@ -304,6 +304,16 @@ impl Published {
     }
 }
 
+/// Restores the registration that was loaded before a failed publication.
+fn restore_previous(previous: &Option<(PathBuf, bool)>) {
+    if let Some((dir, enabled)) = previous
+        && let Ok(p) = crate::load(dir)
+        && !enabled
+    {
+        let _ = crate::set_enabled(&p.manifest.id, false);
+    }
+}
+
 /// Publishes a staged candidate and keeps the root swap lock until the returned guard drops.
 pub fn publish_staged_locked(staging: &Path) -> Result<Published, String> {
     let (manifest, _) = crate::read_manifest(staging)?;
@@ -326,6 +336,9 @@ pub fn publish_staged_locked(staging: &Path) -> Result<Published, String> {
     };
     let discard = root.join(format!(".discard-{}-{}", manifest.id, std::process::id()));
     let had_target = target.exists();
+    // Keep the registration that is live before publication so failure restores that folder and
+    // its enabled state, not whichever manifest happens to sit in the install root.
+    let previous = crate::get(&manifest.id).map(|p| (p.dir.clone(), p.enabled()));
     if had_target {
         let existing = std::fs::read_to_string(target.join("plugin.json")).ok().and_then(|t| Manifest::parse(&t).ok());
         match existing {
@@ -339,13 +352,11 @@ pub fn publish_staged_locked(staging: &Path) -> Result<Published, String> {
         let _ = std::fs::remove_dir_all(&discard);
         if old.exists() {
             if let Err(e) = std::fs::rename(&target, &discard) {
-                if had_target {
-                    let _ = crate::load(&target);
-                }
+                restore_previous(&previous);
                 return Err(format!("{}: {e}", target.display()));
             }
         } else if let Err(e) = std::fs::rename(&target, &old) {
-            let _ = crate::load(&target);
+            restore_previous(&previous);
             return Err(format!("{}: {e}", target.display()));
         }
     }
@@ -355,9 +366,7 @@ pub fn publish_staged_locked(staging: &Path) -> Result<Published, String> {
         } else {
             let _ = std::fs::rename(&old, &target);
         }
-        if had_target {
-            let _ = crate::load(&target);
-        }
+        restore_previous(&previous);
         return Err(format!("{}: {e}", target.display()));
     }
     // Commit consent and bind the live folder to this exact publication while the swap lock is
@@ -378,9 +387,7 @@ pub fn publish_staged_locked(staging: &Path) -> Result<Published, String> {
         } else {
             let _ = std::fs::rename(&old, &target);
         }
-        if had_target {
-            let _ = crate::load(&target);
-        }
+        restore_previous(&previous);
         return Err(e);
     }
     let _ = std::fs::remove_dir_all(&discard);
@@ -420,10 +427,12 @@ pub fn publication_token(dir: &Path) -> Option<String> {
     read_publication(dir).map(|(token, _)| token)
 }
 
-/// Whether this publication's startup was already recorded successful (cleanup may still be
-/// pending after lock contention).
+/// Whether this publication's startup was already recorded successful with a valid record
+/// (cleanup may still be pending after lock contention).
 pub fn publication_settled(dir: &Path, token: &str) -> bool {
-    dir.parent().is_some_and(|root| root.join(format!(".settled-{token}")).exists())
+    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else { return false };
+    let Some((current, backup)) = read_publication(dir) else { return false };
+    current == token && settled_record(root, token, &name.to_string_lossy(), &backup)
 }
 
 /// Removes the pending-consent marker after the install decision commits loading the candidate.
@@ -484,6 +493,25 @@ pub fn settle_update(dir: &Path, loaded: bool, token: Option<&str>) -> bool {
     settle_update_inner(dir, loaded, token, false)
 }
 
+fn settled_record(root: &Path, token: &str, name: &str, backup: &str) -> bool {
+    let path = root.join(format!(".settled-{token}"));
+    std::fs::read_to_string(&path).is_ok_and(|t| t.trim_end_matches('\n') == format!("{name}\t{backup}"))
+}
+
+fn write_settled(root: &Path, token: &str, name: &str, backup: &str) -> bool {
+    let path = root.join(format!(".settled-{token}"));
+    let tmp = root.join(format!(".settled-{token}.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, format!("{name}\t{backup}")).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
 fn settle_update_inner(dir: &Path, loaded: bool, token: Option<&str>, have_lock: bool) -> bool {
     let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else { return false };
     let Some((current, backup)) = read_publication(dir) else { return false };
@@ -497,7 +525,8 @@ fn settle_update_inner(dir: &Path, loaded: bool, token: Option<&str>, have_lock:
     if loaded {
         // Record the successful startup before touching the backup: when the record cannot be
         // made durable, leave the backup whole so a later rollback still restores it.
-        if std::fs::write(&settled, format!("{}\t{backup}", name.to_string_lossy())).is_err() {
+        let name_text = name.to_string_lossy();
+        if !write_settled(root, &current, &name_text, &backup) {
             return false;
         }
         if have_lock {
@@ -531,7 +560,7 @@ fn settle_update_inner(dir: &Path, loaded: bool, token: Option<&str>, have_lock:
         }
         return false;
     }
-    if settled.exists() {
+    if settled_record(root, &current, &name.to_string_lossy(), &backup) {
         // Startup already succeeded; never roll a later failure back over it, only retry cleanup.
         if have_lock && still_current() {
             let _ = std::fs::remove_dir_all(&old);
@@ -634,7 +663,7 @@ pub(crate) fn recover_settlements_for(root: &Path, only_id: Option<&str>) {
                     if old.exists() {
                         remove_marker = false;
                     }
-                } else if root.join(format!(".settled-{token}")).exists() {
+                } else if settled_record(root, token, id, backup) {
                     // A later successful startup supersedes the earlier rollback record.
                 } else if old.exists() {
                     let moved = !target.exists() || std::fs::rename(&target, &aside).is_ok();

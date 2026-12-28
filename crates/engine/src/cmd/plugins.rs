@@ -571,6 +571,10 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
         let before = s.document_id();
         let before_rev = s.rev();
         let is_switch = switches(id);
+        if is_switch && s.deferred_save.is_some() {
+            failure = Some(format!("{id}: a document save is pending; the reply can't switch documents"));
+            break;
+        }
         if is_switch && i + 1 == reply.commands.len() && s.document_id() == home {
             let mut current = s.doc.clone();
             current.chat = baseline_doc.chat.clone();

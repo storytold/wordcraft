@@ -254,6 +254,7 @@ impl Session {
             autosave: _,
             defer_saves: _,
             deferred_save: _,
+            deferred_rollback: _,
             bib_style: _,
             merge: _,
             math: _,

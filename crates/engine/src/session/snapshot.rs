@@ -190,6 +190,7 @@ impl Session {
             recording: _,
             defer_saves: _,
             deferred_save: _,
+            deferred_rollback: _,
             macros: _,
             versions: _,
             building_blocks: _,

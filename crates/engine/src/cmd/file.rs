@@ -460,7 +460,24 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // The stamp checked above belongs to the file the save was asked for; a redirected
     // macro-enabled sibling must not be required to match it (#8297).
     let source_unchanged = if path == asked { None } else { unchanged };
-    let unchanged = if path == asked { unchanged } else { None };
+    let mut unchanged = if path == asked { unchanged } else { None };
+    // A redirect can land on the document's own current file (Notes.docx -> Notes.docm): the
+    // unchanged-file guard must then check that file, not the name the caller wrote (#8297).
+    if path != asked && p::bool(v, "ifUnchanged") == Some(true) && s.path.as_deref() == Some(path.as_path()) {
+        let Some(stamp) = s.disk_stamp else {
+            return Err(CmdError::Failed(format!(
+                "{} could not be checked against the file as it was opened or saved here",
+                path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
+            )));
+        };
+        if crate::io::file_stamp(&path) != Some(stamp) {
+            return Err(CmdError::Failed(format!(
+                "{} was changed or removed by another program after it was opened or saved here",
+                path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
+            )));
+        }
+        unchanged = Some(stamp);
+    }
     let source = source_unchanged.map(|stamp| (asked.as_path(), stamp));
     let renamed = (path != asked).then(|| asked.to_string_lossy().into_owned());
     let no_replace = renamed.is_some() && (as_copy || s.path.as_deref() != Some(path.as_path()));

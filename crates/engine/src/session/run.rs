@@ -148,7 +148,8 @@ impl Session {
             if result.is_ok()
                 && let Some(e) = self.collab.flush_error.take()
             {
-                self.deferred_save = false;
+                self.deferred_save = None;
+                self.deferred_rollback = None;
                 self.restore_undo(undo_before);
                 self.typing_open = typing_before;
                 self.sel = sel_before.clone();
@@ -160,19 +161,71 @@ impl Session {
             }
         }
         if self.depth == 0 && !self.ime_batch {
-            if result.is_ok() && self.deferred_save {
+            if result.is_ok()
+                && let Some(doc) = self.deferred_save.take()
+            {
                 // A document save requested by the command runs only after collaboration accepted
                 // the change (or when not in a room), so a rejected sync writes no file (#8297).
-                self.deferred_save = false;
-                self.depth = self.depth.saturating_add(1);
-                let saved = self.run("file.save", &serde_json::json!({}));
-                self.depth = self.depth.saturating_sub(1);
-                if let Err(e) = saved {
+                let save = |s: &mut Session| -> Result<Value, CmdError> {
+                    s.depth = s.depth.saturating_add(1);
+                    let r = s.run("file.save", &serde_json::json!({}));
+                    s.depth = s.depth.saturating_sub(1);
+                    r
+                };
+                let saved = if self.document_id() == doc {
+                    save(self)
+                } else if self.is_open(doc) {
+                    self.with_document(doc, |s| save(s)).unwrap_or_else(Err)
+                } else {
+                    Err(CmdError::Failed("the document waiting to be saved was closed".into()))
+                };
+                let failed = match saved {
+                    Ok(v) if v.get("saved").and_then(Value::as_bool) == Some(false) => {
+                        Some(CmdError::Failed("the document wasn't saved: it has no file yet (use Save As first)".into()))
+                    }
+                    Ok(_) => None,
+                    Err(e) => Some(e),
+                };
+                if let Some(e) = failed {
+                    // Compensate a save that failed after the command committed: restore the
+                    // pre-command document/settings/undo state and publish the rollback to the
+                    // collaboration room if it was already shared (#8297).
+                    if let Some(rb) = self.deferred_rollback.take()
+                        && rb.document == doc
+                    {
+                        let crate::session::DeferredSaveRollback { document, doc: doc_state, sel, pending, pending_at, dirty, undo, settings } = rb;
+                        let restore = move |s: &mut Session| {
+                            s.doc = doc_state;
+                            s.sel = sel;
+                            s.pending = pending;
+                            s.pending_at = pending_at;
+                            s.dirty = dirty;
+                            s.restore_undo(undo);
+                            s.rev = s.rev.wrapping_add(1);
+                        };
+                        if self.document_id() == document {
+                            restore(self);
+                        } else if self.is_open(document) {
+                            let _ = self.with_document(document, restore);
+                        }
+                        crate::cmd::office::restore_document_settings(document, settings);
+                        if self.collab.room.is_some() && self.document_id() == document {
+                            crate::collab::after_command(self, false);
+                        }
+                    }
                     return Err(e);
                 }
             } else if result.is_err() {
-                self.deferred_save = false;
+                self.deferred_save = None;
+                self.deferred_rollback = None;
             }
+        }
+        // Finalize a completed macro recording only after outer validation and any deferred save.
+        if result.is_ok()
+            && id == "developer.recordMacro"
+            && result.as_ref().ok().and_then(|v| v.get("recording")).and_then(Value::as_bool) == Some(false)
+        {
+            self.recording = None;
         }
         result
     }

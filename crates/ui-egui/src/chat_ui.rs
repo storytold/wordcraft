@@ -45,8 +45,8 @@ pub struct ChatUi {
     pub unread: usize,
     /// A mention of you flashes the button until then.
     pub flash_until: f64,
-    /// Clear chat… asked, waiting for the answer.
-    pub confirm_clear: bool,
+    /// Documents whose Clear chat… confirmation is waiting for an answer.
+    pub confirm_clear: std::collections::HashSet<u64>,
     /// When the draft last changed while "typing" was on.
     typed_at: f64,
     /// The text box takes the keyboard on the next frame.
@@ -150,7 +150,6 @@ pub fn track(app: &mut WordApp) {
                     st.editing = None;
                 }
             }
-            st.confirm_clear = false;
         }
     } else if last != seen_last {
         if !open {
@@ -530,7 +529,7 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
                     ui.close();
                 }
                 if ui.add_enabled(!app.session.doc.chat.messages.is_empty(), egui::Button::new(tl!("Clear chat…"))).clicked() {
-                    app.collab.chat.confirm_clear = true;
+                    app.collab.chat.confirm_clear.insert(app.session.document_id());
                     ui.close();
                 }
                 ui.separator();
@@ -543,18 +542,19 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
         return;
     }
     ui.add_space(4.0);
-    if app.collab.chat.confirm_clear {
+    let doc = app.session.document_id();
+    if app.collab.chat.confirm_clear.contains(&doc) {
         egui::Frame::NONE.fill(t.input).stroke(Stroke::new(1.0, t.border)).inner_margin(8).corner_radius(4.0).show(ui, |ui| {
             ui.label(RichText::new(tl!("Remove the whole chat from the document for everyone?")).font(regular(12.0)).color(t.text));
             ui.horizontal(|ui| {
                 if ui.button(tl!("Clear Chat")).clicked() {
-                    app.collab.chat.confirm_clear = false;
+                    app.collab.chat.confirm_clear.remove(&doc);
                     if let Err(e) = app.run("chat.clear", json!({})) {
                         app.status(e);
                     }
                 }
                 if ui.button(tl!("Cancel")).clicked() {
-                    app.collab.chat.confirm_clear = false;
+                    app.collab.chat.confirm_clear.remove(&doc);
                 }
             });
         });

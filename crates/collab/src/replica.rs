@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Map as JsonMap, Value as Json, json};
 use wordcraft_doc::{Block, Blocks, Comment, Document, IdSpace, Paragraph, Part, PartKind, Path, Pos, StoryRef, TextBody};
+use yrs::block::ClientID;
 use yrs::branch::BranchID;
 use yrs::types::PathSegment;
 use yrs::updates::decoder::Decode;
@@ -37,8 +38,19 @@ const MAX_HELD: usize = 1_000;
 /// Roots besides `body` and `meta`, each with its own observer.
 const MAP_ROOTS: [&str; 10] = ["headers", "footers", "notes", "textBoxes", "comments", "styles", "numbering", "settings", "media", "files"];
 /// The document-wide values in `settings`.
-const SETTINGS_KEYS: [&str; 10] =
-    ["settings", "lastSection", "core", "sources", "customProps", "revisions", "footnoteSeparators", "endnoteSeparators", "ribbon", "glossary"];
+const SETTINGS_KEYS: [&str; 11] = [
+    "settings",
+    "lastSection",
+    "core",
+    "sources",
+    "customProps",
+    "revisions",
+    "footnoteSeparators",
+    "endnoteSeparators",
+    "ribbon",
+    "glossary",
+    "fitState",
+];
 /// The key of the style sheet's defaults in `styles`.
 const STYLE_DEFAULTS: &str = "@defaults";
 
@@ -219,6 +231,7 @@ fn settings_values(d: &Document) -> BTreeMap<&'static str, Json> {
         ("endnoteSeparators", v(serde_json::to_value(&d.endnote_separators))),
         ("ribbon", v(serde_json::to_value(&d.ribbon))),
         ("glossary", v(serde_json::to_value(&d.glossary))),
+        ("fitState", v(serde_json::to_value(&d.fit_state))),
     ])
 }
 
@@ -270,6 +283,7 @@ fn set_settings_value(d: &mut Document, key: &str, v: Json) {
                 d.glossary = x;
             }
         }
+        "fitState" => d.fit_state = from_json(v).unwrap_or(None),
         _ => {}
     }
 }
@@ -308,7 +322,7 @@ pub struct Replica {
     /// The body's top-level elements → `base`'s blocks (unchanged ones are reused).
     body_ids: HashMap<BranchID, Arc<Block>>,
     /// Updates waiting for earlier ones ([`Replica::apply_update`]), and their total bytes.
-    held: Vec<(Vec<u8>, bool)>,
+    held: Vec<HeldUpdate>,
     held_bytes: usize,
     /// The hashes of remote updates already received: a duplicate delivery adds no room state.
     seen: HashSet<u64>,
@@ -323,12 +337,24 @@ pub struct Replica {
 }
 
 /// Result of checking an incoming update in a scratch document.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Preflight {
     Valid,
-    /// The update references a parent/block not yet present; it is deferred until it arrives.
-    PendingParent,
+    /// The update references a parent/block not yet present; it is deferred until the listed
+    /// client clocks/blocks arrive.
+    PendingParent(Vec<ClientID>),
     Invalid,
+}
+
+/// An update waiting for earlier clocks or a missing parent, with the client ids it waits for.
+struct HeldUpdate {
+    bytes: Vec<u8>,
+    charge: bool,
+    missing: Vec<ClientID>,
+}
+
+fn clients_of(u: &Update) -> HashSet<ClientID> {
+    u.state_vector_lower().iter().map(|(c, _)| *c).collect()
 }
 
 impl Replica {
@@ -640,8 +666,11 @@ impl Replica {
                 return Preflight::Invalid;
             }
             let store = txn.store();
-            if store.pending_update().is_some() || store.pending_ds().is_some() {
-                return Preflight::PendingParent;
+            if let Some(pending) = store.pending_update() {
+                return Preflight::PendingParent(pending.missing.iter().map(|(c, _)| *c).collect());
+            }
+            if store.pending_ds().is_some() {
+                return Preflight::PendingParent(Vec::new());
             }
             Preflight::Valid
         }));
@@ -660,9 +689,9 @@ impl Replica {
             while self.seen_order.len() > MAX_SEEN && scanned < self.seen_order.len() {
                 scanned += 1;
                 let Some(old) = self.seen_order.pop_front() else { break };
-                let held = self.held.iter().any(|(h, _)| {
+                let held = self.held.iter().any(|h| {
                     let mut hasher = DefaultHasher::new();
-                    h.hash(&mut hasher);
+                    h.bytes.hash(&mut hasher);
                     hasher.finish() == old
                 });
                 if held {
@@ -702,29 +731,36 @@ impl Replica {
         // rejected block cannot leave earlier blocks integrated in the live Yrs document.
         match self.preflight_update(update) {
             Preflight::Valid => {}
-            Preflight::PendingParent => return self.hold(update, charge, hash),
+            Preflight::PendingParent(missing) => return self.hold(update, charge, hash, missing),
             Preflight::Invalid => return Err(CollabError::Corrupt("the update couldn't be applied atomically".into())),
         }
         if self.gap(&u) {
-            return self.hold(update, charge, hash);
+            let missing = self.gap_missing(&u);
+            return self.hold(update, charge, hash, missing);
         }
+        let touched = clients_of(&u);
         if charge {
             self.account(update.len())?;
         }
         self.integrate(u)?;
         self.remember_seen(hash);
-        self.drain_held()?;
+        self.drain_held(&touched)?;
         Ok(())
+    }
+
+    fn gap_missing(&self, u: &Update) -> Vec<ClientID> {
+        let have = self.doc.transact().state_vector();
+        u.state_vector_lower().iter().filter(|(c, clock)| **clock > have.get(c)).map(|(c, _)| *c).collect()
     }
 
     /// Keeps an update waiting for an earlier clock or its missing parent, within the held set's
     /// count and byte bounds.
-    fn hold(&mut self, update: &[u8], charge: bool, hash: u64) -> Result<(), CollabError> {
+    fn hold(&mut self, update: &[u8], charge: bool, hash: u64, missing: Vec<ClientID>) -> Result<(), CollabError> {
         if self.held.len() >= MAX_HELD {
-            let (old, _) = self.held.remove(0);
-            self.held_bytes = self.held_bytes.saturating_sub(old.len());
+            let old = self.held.remove(0);
+            self.held_bytes = self.held_bytes.saturating_sub(old.bytes.len());
             let mut old_hash = DefaultHasher::new();
-            old.hash(&mut old_hash);
+            old.bytes.hash(&mut old_hash);
             let old_hash = old_hash.finish();
             self.seen.remove(&old_hash);
             if let Some(pos) = self.seen_order.iter().position(|h| *h == old_hash) {
@@ -735,22 +771,38 @@ impl Replica {
             return Err(CollabError::TooLarge(self.held_bytes.saturating_add(update.len())));
         }
         self.held_bytes = self.held_bytes.saturating_add(update.len());
-        self.held.push((update.to_vec(), charge));
+        self.held.push(HeldUpdate { bytes: update.to_vec(), charge, missing });
         self.remember_seen(hash);
         Ok(())
     }
 
     /// Applies deferred updates whose dependencies have arrived and drops any that fail validation
-    /// once their prerequisite is present.
-    fn drain_held(&mut self) -> Result<(), CollabError> {
+    /// once their prerequisite is present. Only entries waiting on a client touched by the latest
+    /// accepted update are revalidated.
+    fn drain_held(&mut self, touched: &HashSet<ClientID>) -> Result<(), CollabError> {
+        let mut touched = touched.clone();
         loop {
             let mut next: Option<(usize, bool)> = None;
-            for (i, (h, _)) in self.held.iter().enumerate() {
-                let Ok(u) = Update::decode_v1(h) else { continue };
-                if self.gap(&u) {
+            for i in 0..self.held.len() {
+                let check = {
+                    let entry = &self.held[i];
+                    entry.missing.is_empty() || entry.missing.iter().any(|c| touched.contains(c))
+                };
+                if !check {
                     continue;
                 }
-                match self.preflight_update(h) {
+                let pre = {
+                    let entry = &self.held[i];
+                    let Ok(u) = Update::decode_v1(&entry.bytes) else {
+                        next = Some((i, false));
+                        break;
+                    };
+                    if self.gap(&u) {
+                        continue;
+                    }
+                    self.preflight_update(&entry.bytes)
+                };
+                match pre {
                     Preflight::Valid => {
                         next = Some((i, true));
                         break;
@@ -759,25 +811,41 @@ impl Replica {
                         next = Some((i, false));
                         break;
                     }
-                    Preflight::PendingParent => continue,
+                    Preflight::PendingParent(missing) => {
+                        self.held[i].missing = missing;
+                    }
                 }
             }
             let Some((i, apply)) = next else { break };
-            let (h, charged) = self.held.remove(i);
-            self.held_bytes = self.held_bytes.saturating_sub(h.len());
+            let entry = self.held.remove(i);
+            self.held_bytes = self.held_bytes.saturating_sub(entry.bytes.len());
             if !apply {
                 log::warn!("collab: dropping a deferred update that failed validation once its prerequisite arrived");
                 continue;
             }
-            if let Ok(u) = Update::decode_v1(&h) {
+            let Ok(u) = Update::decode_v1(&entry.bytes) else { continue };
+            touched = clients_of(&u);
+            if entry.charge {
+                self.account(entry.bytes.len())?;
+                if let Err(e) = self.integrate(u) {
+                    self.state_bytes = self.state_bytes.saturating_sub(entry.bytes.len());
+                    match e {
+                        CollabError::TooLarge(n) => return Err(CollabError::TooLarge(n)),
+                        e => log::warn!("collab: a held update failed: {e}"),
+                    }
+                }
+            } else {
+                if let Some(size) = self.merged_state_size(&entry.bytes)
+                    && size > crate::MAX_UPDATE
+                {
+                    return Err(CollabError::TooLarge(size));
+                }
                 match self.integrate(u) {
-                    Ok(()) if charged => self.account(h.len())?,
                     Ok(()) => {
-                        let size = self.full_state().len();
-                        if size > crate::MAX_UPDATE {
-                            return Err(CollabError::TooLarge(size));
+                        self.state_bytes = self.merged_state_size(&entry.bytes).unwrap_or_else(|| self.full_state().len());
+                        if self.state_bytes > crate::MAX_UPDATE {
+                            return Err(CollabError::TooLarge(self.state_bytes));
                         }
-                        self.state_bytes = size;
                     }
                     Err(e @ CollabError::TooLarge(_)) => return Err(e),
                     Err(e) => log::warn!("collab: a held update failed: {e}"),
@@ -1485,6 +1553,7 @@ fn same_settings(a: &Document, b: &Document) -> bool {
         && a.endnote_separators == b.endnote_separators
         && a.ribbon == b.ribbon
         && a.glossary == b.glossary
+        && a.fit_state == b.fit_state
 }
 
 fn write_parts(txn: &mut TransactionMut, base: Option<&Document>, cur: &Document) {

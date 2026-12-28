@@ -106,13 +106,8 @@ pub struct Panes {
 /// The origin of a web address, `scheme://host[:port]` in lower case (no user, path, query or
 /// fragment; the scheme's default port dropped). `None` when it isn't an `http(s)` address.
 pub fn origin(url: &str) -> Option<String> {
-    // Reject the bare `scheme:///` spelling the WHATWG parser would normalise to a host.
-    let (scheme, rest) = url.split_once("://")?;
-    if !matches!(scheme.to_ascii_lowercase().as_str(), "https" | "http") || rest.is_empty() || rest.starts_with('/') {
-        return None;
-    }
     let parsed = url::Url::parse(url).ok()?;
-    if parsed.host_str().is_none() {
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
         return None;
     }
     // The URL parser normalises scheme, IDNA/percent-encoded hosts, IPv6 brackets and default ports.
@@ -168,7 +163,10 @@ pub fn may_send(url: &str, pane_url: &str) -> bool {
 }
 
 fn key(plugin: &str, pane: Option<&str>, url: &str, document: u64) -> String {
-    format!("{plugin}#{document}#{}", pane.unwrap_or(url))
+    match pane {
+        Some(id) => format!("{plugin}#{document}#id:{id}"),
+        None => format!("{plugin}#{document}#url:{url}"),
+    }
 }
 
 /// A hidden function page's key: a kind no `TaskpaneId` can produce (NUL is not valid in an XML
@@ -557,6 +555,11 @@ mod tests {
     use super::{function_key, key, may_send, origin, origin_allowed};
 
     #[test]
+    fn explicit_pane_ids_and_fallback_urls_do_not_collide() {
+        assert_ne!(key("acme", Some("https://a.example/"), "https://b.example/", 1), key("acme", None, "https://a.example/", 1));
+    }
+
+    #[test]
     fn function_pages_cannot_collide_with_a_task_pane() {
         assert_ne!(
             function_key("acme", "https://acme.example/functions.html", 1),
@@ -576,7 +579,8 @@ mod tests {
         assert_eq!(origin("https://%62%C3%BCcher.example/pane").as_deref(), Some("https://xn--bcher-kva.example"));
         assert_eq!(origin("file:///etc/passwd"), None);
         assert_eq!(origin("javascript:alert(1)"), None);
-        assert_eq!(origin("https:///x"), None);
+        assert_eq!(origin("https:///x").as_deref(), Some("https://x"), "WHATWG normalisation skips extra slashes");
+        assert_eq!(origin("https://"), None);
     }
 
     #[test]

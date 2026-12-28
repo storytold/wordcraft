@@ -41,6 +41,18 @@ pub use snapshot_types::EditSnapshot;
 use snapshot_types::{LayoutSlots, RunSnapshot};
 pub use view::{StylesPaneDock, ViewState};
 
+/// Pre-command document state kept while a deferred save may fail after the command committed.
+pub(crate) struct DeferredSaveRollback {
+    pub(crate) document: u64,
+    pub(crate) doc: Document,
+    pub(crate) sel: Selection,
+    pub(crate) pending: Option<CharProps>,
+    pub(crate) pending_at: Option<Pos>,
+    pub(crate) dirty: bool,
+    pub(crate) undo: (Vec<Arc<Undo>>, Vec<Arc<Undo>>, u64),
+    pub(crate) settings: Vec<(String, Value)>,
+}
+
 /// An editing session: the app-wide state (clipboard, preferences, macros, the command registry…)
 /// and the open documents. The active document's state is in the session's own fields, which
 /// every command works on; the other open documents wait in [`DocState`] values and are swapped
@@ -206,7 +218,10 @@ pub struct Session {
     pub recording: Option<(String, Vec<(String, Value)>)>,
     /// A host save requested inside a macro is staged until the outer command succeeds.
     pub(crate) defer_saves: bool,
-    pub(crate) deferred_save: bool,
+    /// The document that requested a deferred save, staged until the outer command succeeds.
+    pub(crate) deferred_save: Option<u64>,
+    /// State to roll back when a staged save fails after the command's own step succeeded.
+    pub(crate) deferred_rollback: Option<DeferredSaveRollback>,
     pub macros: std::collections::BTreeMap<String, Vec<(String, Value)>>,
     /// Saved versions: (label, date, document).
     pub versions: Vec<(String, String, Document)>,

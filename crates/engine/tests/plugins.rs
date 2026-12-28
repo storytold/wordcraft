@@ -38,7 +38,7 @@ fn main() {
     // nextest lists a harness-free binary's tests and runs one by name; `cargo test` runs them all.
     // A runner option's value (`--test-threads 1`) is an option's, never a test's name, and the
     // value after `--skip` is a filter to apply rather than one to swallow (#8297).
-    let mut want: Option<String> = None;
+    let mut wants: Vec<String> = Vec::new();
     let mut option: Option<String> = None;
     let mut skips: Vec<String> = Vec::new();
     let mut exact = false;
@@ -56,13 +56,11 @@ fn main() {
                 option = Some(a);
             }
         } else {
-            want = Some(a);
+            wants.push(a);
         }
     }
-    let selected = |name: &str| {
-        want.as_deref().is_none_or(|w| if exact { w == name } else { name.contains(w) })
-            && !skips.iter().any(|s| if exact { s == name } else { name.contains(s) })
-    };
+    let hit = |w: &str, name: &str| if exact { w == name } else { name.contains(w) };
+    let selected = |name: &str| !skips.iter().any(|s| hit(s, name)) && (wants.is_empty() || wants.iter().any(|w| hit(w, name)));
     // Discovery, not a run: nextest's `--list --ignored` asks which tests are ignored, and none of
     // these are, so that listing answers empty instead of marking them all skipped (#8297).
     if std::env::args().any(|a| a == "--list") {

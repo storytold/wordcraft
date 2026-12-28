@@ -325,7 +325,7 @@ fn override_requirements_ok(vo: &Node) -> bool {
         let Some((maj, minv)) = min.split_once('.').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) else {
             return false;
         };
-        API_SETS.iter().any(|(n, (hmaj, hmin))| *n == name && (maj, minv) <= (*hmaj, *hmin))
+        API_SETS.iter().any(|(n, (hmaj, hmin))| n.eq_ignore_ascii_case(name) && (maj, minv) <= (*hmaj, *hmin))
     })
 }
 

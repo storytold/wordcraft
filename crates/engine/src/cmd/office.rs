@@ -382,9 +382,25 @@ fn sync(s: &mut Session, v: &Value) -> CmdResult {
     // Stage a `document.save` until the whole sync succeeded: a later failing action takes the
     // document back, and the file must not keep the failed edit (#8297).
     let outer = !s.defer_saves;
+    let saves = actions.iter().any(
+        |a| matches!(a, Action::Call { path, method, .. } if method == "save" && matches!(path.first(), Some(Step::Prop { p }) if p == "document")),
+    );
+    let rollback = saves.then(|| crate::session::DeferredSaveRollback {
+        document: s.document_id(),
+        doc: s.doc.clone(),
+        sel: s.sel.clone(),
+        pending: s.pending.clone(),
+        pending_at: s.pending_at.clone(),
+        dirty: s.dirty,
+        undo: s.undo_state(),
+        settings: document_settings(s.document_id()),
+    });
     s.defer_saves = true;
     let results = s.one_step("Office Add-in", |s| run_actions(s, &addin, office.permissions, &actions).map_err(|e| CmdError::Failed(e.to_string())));
     s.defer_saves = !outer;
+    if results.is_ok() && s.deferred_save.is_some() {
+        s.deferred_rollback = rollback;
+    }
     Ok(json!({"results": results?}))
 }
 
@@ -482,7 +498,7 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
             }));
         }
         if s.defer_saves {
-            s.deferred_save = true;
+            s.deferred_save = Some(s.document_id());
         } else {
             match run(s, "file.save", json!({})) {
                 Ok(v) if v.get("saved").and_then(Value::as_bool) == Some(false) => {

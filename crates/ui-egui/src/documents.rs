@@ -70,6 +70,11 @@ impl WordApp {
         }
         let session = &self.session;
         self.parked.retain(|d, _| session.is_open(*d));
+        if self.dialog.is_none()
+            && let Some(editor) = self.parked.get_mut(&id).and_then(|p| p.vba_editor.take())
+        {
+            self.dialog = Some(editor);
+        }
         if id == self.shown_document {
             return;
         }
@@ -96,6 +101,11 @@ impl WordApp {
             if let Err(e) = closed {
                 // A refused close must keep its dialog and say why rather than disappearing.
                 self.status(e);
+            }
+            if self.dialog.is_none()
+                && let Some(editor) = self.parked.get_mut(&id).and_then(|p| p.vba_editor.take())
+            {
+                self.dialog = Some(editor);
             }
         }
         self.spelling_review = None;
@@ -142,7 +152,7 @@ impl WordApp {
                 if (e.dirty || !e.parked.is_empty()) && e.document.is_none_or(|d| d == from)
         );
         let vba_editor = park_vba.then(|| self.dialog.take()).flatten();
-        let leaving = Parked {
+        let mut leaving = Parked {
             autosave_path: self.autosave_path.take(),
             autosave_choice: self.autosave_choice.take(),
             read_from: self.read_from.take(),
@@ -150,6 +160,11 @@ impl WordApp {
             comment_draft_id: self.canvas.comment_draft_id.take(),
             vba_editor,
         };
+        if leaving.vba_editor.is_none()
+            && let Some(editor) = self.parked.get_mut(&from).and_then(|p| p.vba_editor.take())
+        {
+            leaving.vba_editor = Some(editor);
+        }
         if self.session.is_open(from) {
             self.parked.insert(from, leaving);
         }
@@ -163,6 +178,9 @@ impl WordApp {
         self.canvas.comment_draft_id = back.comment_draft_id;
         if self.dialog.is_none() {
             self.dialog = back.vba_editor;
+        } else if let Some(editor) = back.vba_editor {
+            // Keep the parked editor for this document until the occupying dialog closes.
+            self.parked.entry(to).or_default().vba_editor = Some(editor);
         }
         let session = &self.session;
         self.parked.retain(|d, _| session.is_open(*d));
@@ -516,6 +534,28 @@ mod tests {
         assert!(
             matches!(&a.dialog, Some(OfficeDialog::Developer(DevDialog::VisualBasic(e))) if e.document == Some(first)),
             "the editor returns when its document is active again"
+        );
+    }
+
+    #[test]
+    fn a_parked_vba_editor_survives_an_occupying_dialog() {
+        use crate::dialogs::dialogs_developer::DevDialog;
+        use crate::office_dialog::OfficeDialog;
+        let mut a = app();
+        a.windows.single();
+        let first = a.session.document_id();
+        a.dialog = Some(dirty_editor(first));
+        a.run("file.new", json!({})).unwrap();
+        assert!(a.parked.get(&first).is_some_and(|p| p.vba_editor.is_some()));
+        a.dialog = Some(OfficeDialog::AddIns);
+        a.run("view.switchWindows", json!({"id": first})).unwrap();
+        assert!(matches!(a.dialog, Some(OfficeDialog::AddIns)), "the outgoing dialog stays while occupying the slot");
+        assert!(a.parked.get(&first).is_some_and(|p| p.vba_editor.is_some()), "the parked editor is not dropped");
+        a.dialog = None;
+        a.sync_document();
+        assert!(
+            matches!(&a.dialog, Some(OfficeDialog::Developer(DevDialog::VisualBasic(e))) if e.document == Some(first)),
+            "the parked editor returns once the dialog slot clears"
         );
     }
 

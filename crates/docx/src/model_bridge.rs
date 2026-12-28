@@ -536,9 +536,16 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
         });
         manifest_hit || roots_hit || custom_xml_hit
     };
+    // A part with relationships of its own (pictures etc.) can't be modelled without losing its
+    // relationship tree.
+    let own_rels = |part: &str| {
+        manifest
+            .as_deref()
+            .is_some_and(|m| String::from_utf8_lossy(m).lines().any(|l| l.strip_prefix("R\t").and_then(|r| r.split('\t').next()) == Some(part)))
+    };
     // The document chat (craft-collab `docs/chat.md`): modelled, never kept as a part as well.
     if let Some(target) = chat {
-        if referenced_elsewhere(&target, false) {
+        if referenced_elsewhere(&target, false) || own_rels(&target) {
             log::info!("docx: keeping chat part {target} opaque: another relationship also targets it");
         } else {
             if let Some(bytes) = doc.passthrough.get(&target) {
@@ -556,11 +563,6 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
     // The document's ribbon (tabs, groups, macro buttons), modelled when that is all it holds:
     // the Office 2010 part wins over the Office 2007 one. A part with relationships of its own
     // (pictures) isn't only tabs, groups and buttons.
-    let own_rels = |part: &str| {
-        manifest
-            .as_deref()
-            .is_some_and(|m| String::from_utf8_lossy(m).lines().any(|l| l.strip_prefix("R\t").and_then(|r| r.split('\t').next()) == Some(part)))
-    };
     // A ribbon part targeted by any non-ribbon relationship elsewhere in the package cannot be
     // removed without losing that relationship: keep every ribbon in passthrough in that case.
     if ribbons.iter().any(|p| referenced_elsewhere(p, true)) {

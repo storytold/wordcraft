@@ -181,7 +181,7 @@ fn call(s: &mut Session, label: &str, plugin: &str, method: &str, params: Value)
     s.defer_saves = !outer;
     // A successful host-requested save runs after collaboration validation in `Session::run`.
     if outer && r.is_err() {
-        s.deferred_save = false;
+        s.deferred_save = None;
     }
     r
 }
@@ -521,7 +521,7 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
             s.status = format!("the macro ran, but its save failed: {e}");
             return Err(CmdError::Failed(format!("the macro ran, but its save failed: {e}")));
         }
-        s.recording = None;
+        // Finalized by Session::run only after collaboration validation and any deferred save.
         return Ok(json!({"recording": false, "module": module, "source": source, "steps": steps.len()}));
     }
     let before = match known {
@@ -533,9 +533,9 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
         None => String::new(),
     };
     call(s, "Record Macro", &plugin, "macros/saveModule", json!({"name": module, "source": format!("{before}{source}")}))?;
-    // The steps stay recorded until the add-in has accepted the whole macro; a failure above
-    // leaves them for a retry (#8297).
-    s.recording = None;
+    // The steps stay recorded until the add-in has accepted the whole macro and the outer
+    // command (collaboration validation and any deferred save) succeeds; Session::run clears
+    // them when it returns Ok, leaving retry state on failure (#8297).
     Ok(json!({"recording": false, "module": module, "source": source, "steps": steps.len()}))
 }
 

@@ -396,6 +396,9 @@ mod install {
         std::fs::create_dir(root.join(format!(".settled-{}", published.token))).unwrap();
         assert!(!published.settle(true));
         assert!(backup.join("plugin.json").is_file(), "a failed success record leaves the backup intact for rollback");
+        assert!(!crate::install::publication_settled(&live, &published.token), "a directory is not a valid success record");
+        assert!(published.settle(false), "a failed startup rollback still restores the backup");
+        assert_eq!(std::fs::read_to_string(live.join("plugin.json")).unwrap(), manifest("acme.settle"));
     }
 
     #[test]

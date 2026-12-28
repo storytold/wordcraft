@@ -889,10 +889,14 @@ impl Live {
     fn requeue(&mut self, frame: Vec<u8>) {
         match Frame::decode(&frame) {
             Some(Frame::Control(msg)) => {
-                if msg.get("type").and_then(Json::as_str) == Some("saveNow") {
-                    self.retire_origin(SaveOrigin::File);
-                    self.saved(false);
-                    self.out.push(Action::Status(tl!("The Save did not reach Nextcloud: try again when the connection is back").to_string()));
+                match msg.get("type").and_then(Json::as_str) {
+                    Some("saveNow") => {
+                        self.retire_origin(SaveOrigin::File);
+                        self.saved(false);
+                        self.out.push(Action::Status(tl!("The Save did not reach Nextcloud: try again when the connection is back").to_string()));
+                    }
+                    Some("saveResult") => self.queue_save_result(msg),
+                    _ => {}
                 }
                 return;
             }
@@ -1048,14 +1052,16 @@ impl Live {
                             // failure cannot later be followed by an upload from the same Save.
                             self.outstanding_save_ids.remove(&id);
                             let origin = self.pending_origins.remove(&id).unwrap_or(SaveOrigin::File);
-                            self.pending_user_saves.remove(&id);
+                            let was_user = self.pending_user_saves.remove(&id);
                             let before = self.pending.len();
                             self.pending.retain(|p| p.save != id);
                             self.inflight = self.inflight.saturating_sub(before - self.pending.len());
-                            if origin == SaveOrigin::Shell {
-                                self.settle_shell_obligation();
+                            if was_user {
+                                if origin == SaveOrigin::Shell {
+                                    self.settle_shell_obligation();
+                                }
+                                self.saved(false);
                             }
-                            self.saved(false);
                         }
                     } else if id.is_some() && self.shell_saves_waiting > 0 && self.outstanding_save_ids.is_empty() {
                         // A provider-identified failure for a shell-delegated Save.
@@ -1472,9 +1478,9 @@ impl Live {
             }
             return;
         }
+        self.outstanding_save_ids.insert(id);
         if user_save {
             self.pending_user_saves.insert(id);
-            self.outstanding_save_ids.insert(id);
             self.pending_origins.insert(id, save_origin);
         }
         self.save_rev = Some(s.rev());
@@ -1526,14 +1532,18 @@ impl Live {
         if self.socket == Socket::Open && self.welcomed {
             self.out.push(Action::Send(Frame::Control(msg).encode()));
         } else {
-            // A terminal upload result must not be lost if the socket is down or not welcomed;
-            // deliver it on the next welcome, bounded so an unwelcomed endpoint cannot grow memory.
-            const MAX_PENDING_SAVE_RESULTS: usize = 32;
-            if self.pending_save_results.len() >= MAX_PENDING_SAVE_RESULTS {
-                self.pending_save_results.remove(0);
-            }
-            self.pending_save_results.push(msg);
+            self.queue_save_result(msg);
         }
+    }
+
+    /// A terminal upload result must not be lost if the socket is down or not welcomed;
+    /// deliver it on the next welcome, bounded so an unwelcomed endpoint cannot grow memory.
+    fn queue_save_result(&mut self, msg: Json) {
+        const MAX_PENDING_SAVE_RESULTS: usize = 32;
+        if self.pending_save_results.len() >= MAX_PENDING_SAVE_RESULTS {
+            self.pending_save_results.remove(0);
+        }
+        self.pending_save_results.push(msg);
     }
 
     fn uploaded(&mut self, save: u64, r: Result<(u16, String), String>) {

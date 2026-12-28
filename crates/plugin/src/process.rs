@@ -46,6 +46,32 @@ impl RequestError {
 #[derive(Clone)]
 pub struct Notifier(std::sync::mpsc::SyncSender<Vec<u8>>);
 
+/// A handle that terminates the plugin process without its connection's state lock.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct KillHandle(std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl KillHandle {
+    pub fn terminate(&self) {
+        let Ok(mut guard) = self.0.lock() else { return };
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The browser has no plugin processes to terminate.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+pub struct KillHandle;
+
+#[cfg(target_arch = "wasm32")]
+impl KillHandle {
+    pub fn terminate(&self) {}
+}
+
 /// Most messages waiting for a plugin that has stopped reading its standard input.
 const MAX_OUTBOUND: usize = 256;
 
@@ -110,6 +136,9 @@ mod web {
         pub fn sender(&self) -> Option<Notifier> {
             None
         }
+        pub fn kill_handle(&self) -> super::KillHandle {
+            super::KillHandle
+        }
         pub fn shutdown(self) {}
     }
 }
@@ -141,7 +170,7 @@ mod native {
         pub generation: u64,
         /// The plugin's last lines of standard error, for the message when it exits.
         stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        child: Child,
+        child: std::sync::Arc<std::sync::Mutex<Option<Child>>>,
         to_plugin: SyncSender<Vec<u8>>,
         from_plugin: Receiver<Result<Json, String>>,
         next_id: u64,
@@ -320,7 +349,17 @@ mod native {
                 let _ = child.wait();
                 return Err("can't start the plugin's I/O threads".into());
             }
-            Ok(Connection { id, generation, stderr_tail, child, to_plugin, from_plugin, next_id: 1, in_request, active_request })
+            Ok(Connection {
+                id,
+                generation,
+                stderr_tail,
+                child: std::sync::Arc::new(std::sync::Mutex::new(Some(child))),
+                to_plugin,
+                from_plugin,
+                next_id: 1,
+                in_request,
+                active_request,
+            })
         }
 
         pub fn request(&mut self, method: &str, params: Json, timeout: Duration) -> Result<Json, RequestError> {
@@ -354,6 +393,11 @@ mod native {
         /// A handle that sends to this plugin from anywhere, without the connection.
         pub fn sender(&self) -> Option<Notifier> {
             Some(Notifier(self.to_plugin.clone()))
+        }
+
+        /// A handle that kills the process without the caller holding this connection.
+        pub fn kill_handle(&self) -> super::KillHandle {
+            super::KillHandle(self.child.clone())
         }
 
         pub fn generation(&self) -> u64 {
@@ -445,12 +489,24 @@ mod native {
         }
 
         /// Asks the plugin to exit, then makes sure it has.
-        pub fn shutdown(mut self) {
+        pub fn shutdown(self) {
             let _ = self.to_plugin.try_send(b"{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n".to_vec());
             let deadline = Instant::now() + Duration::from_millis(500);
             while Instant::now() < deadline {
-                if matches!(self.child.try_wait(), Ok(Some(_))) {
-                    return;
+                let Some(mut child) = self.child.lock().ok().and_then(|mut g| g.take()) else { return };
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        let _ = child.wait();
+                        return;
+                    }
+                    Ok(None) => {
+                        if let Ok(mut g) = self.child.lock() {
+                            *g = Some(child);
+                        } else {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -459,10 +515,13 @@ mod native {
 
     impl Drop for Connection {
         fn drop(&mut self) {
-            if matches!(self.child.try_wait(), Ok(None)) {
-                let _ = self.child.kill();
+            let child = self.child.lock().ok().and_then(|mut g| g.take());
+            if let Some(mut child) = child {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
             }
-            let _ = self.child.wait();
         }
     }
 }

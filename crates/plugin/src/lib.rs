@@ -44,7 +44,7 @@ pub mod version;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ use serde_json::{Value as Json, json};
 
 pub use dialog::{Dialog, DialogKind, OpenRequest};
 pub use events::{DocumentEvent, EventOutcome, events_in_flight, send_event, take_event_outcomes, wait_for_events};
-pub use process::{Connection, HostError, HostHandler, Notifier, RequestError};
+pub use process::{Connection, HostError, HostHandler, KillHandle, Notifier, RequestError};
 
 /// The protocol version this host speaks (sent in `initialize`). Protocol 1.1 and 1.2 add to 1
 /// without changing it; a plugin checks `host.features` instead.
@@ -410,6 +410,10 @@ pub struct Plugin {
     pub source: Option<Json>,
     /// Sends to the running process without its lock (protocol 2's notifications).
     notifier: Mutex<Option<Notifier>>,
+    /// Kills the running process without the state lock (shutdown/retire).
+    kill: Mutex<Option<KillHandle>>,
+    /// Failures recorded while a request held the state lock, applied when it is free.
+    pending_failures: AtomicU32,
     /// Why it can't run (manifest 1.3): empty unless blocked. Set by [`refresh`].
     blocked: Mutex<Vec<requires::Blocker>>,
     /// Stopped after failing too often (mirrors `State::Failed`, readable without the state lock).
@@ -450,6 +454,8 @@ impl Plugin {
             source: install::read_source(&dir),
             dir,
             notifier: Mutex::new(None),
+            kill: Mutex::new(None),
+            pending_failures: AtomicU32::new(0),
             blocked: Mutex::new(Vec::new()),
             failed: AtomicBool::new(false),
             last_exited: AtomicU64::new(0),
@@ -560,7 +566,8 @@ impl Plugin {
             }
         });
         // refresh() may have found this plugin blocked while this request held its state lock;
-        // now that the request is done, stop the process the blocked state calls for.
+        // now that the request is done, apply deferred failures and stop as needed.
+        self.apply_pending_failures();
         self.stop_if_blocked();
         // Failing for good blocks the add-ins that need this one.
         if self.failed() != was_failed {
@@ -602,7 +609,9 @@ impl Plugin {
                     Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
                     Err(std::sync::TryLockError::WouldBlock) => {
                         if std::time::Instant::now() >= d {
-                            return Err(format!("plugin {}: the request timed out while waiting for its lock", self.manifest.id));
+                            let msg = format!("plugin {}: the request timed out while waiting for its lock", self.manifest.id);
+                            self.record_lock_timeout(&msg);
+                            return Err(msg);
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         std::thread::sleep(Duration::from_millis(5));
@@ -644,6 +653,7 @@ impl Plugin {
             match self.start(failures, deadline) {
                 Ok(conn) => {
                     *lock(&self.notifier) = conn.sender();
+                    *lock(&self.kill) = Some(conn.kill_handle());
                     *state = State::Running(conn);
                 }
                 Err(e) => {
@@ -782,6 +792,9 @@ impl Plugin {
             self.stop_pending.store(false, Ordering::Relaxed);
             return;
         }
+        if let Some(handle) = lock(&self.kill).take() {
+            handle.terminate();
+        }
         let mut guard = match self.state.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
@@ -803,9 +816,39 @@ impl Plugin {
     }
 
     fn retry_stop_if_needed(&self) {
+        self.apply_pending_failures();
         if self.stop_pending.load(Ordering::Relaxed) {
             self.stop_if_blocked();
         }
+    }
+
+    /// Counts a timed-out request without waiting for the state lock; the active request or the
+    /// next reader applies the failure and any required shutdown.
+    fn record_lock_timeout(&self, _msg: &str) {
+        self.pending_failures.fetch_add(1, Ordering::Relaxed);
+        self.apply_pending_failures();
+    }
+
+    fn apply_pending_failures(&self) {
+        let pending = self.pending_failures.swap(0, Ordering::Relaxed);
+        if pending == 0 {
+            return;
+        }
+        let mut guard = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.pending_failures.fetch_add(pending, Ordering::Relaxed);
+                return;
+            }
+        };
+        let (state, failures) = &mut *guard;
+        *failures = failures.saturating_add(pending);
+        if *failures >= MAX_FAILURES {
+            *state = State::Failed(format!("stopped after {failures} failures: a request timed out while waiting for its lock"));
+            self.mark_failed();
+        }
+        *lock(&self.notifier) = None;
     }
 
     /// Reloads the plugin registration from the restored folder after a startup rollback.
@@ -852,7 +895,9 @@ impl Plugin {
                     Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
                     Err(std::sync::TryLockError::WouldBlock) => {
                         if std::time::Instant::now() >= d {
-                            return Err(format!("plugin {}: the request timed out while waiting for its lock", self.manifest.id));
+                            let msg = format!("plugin {}: the request timed out while waiting for its lock", self.manifest.id);
+                            self.record_lock_timeout(&msg);
+                            return Err(msg);
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         std::thread::sleep(Duration::from_millis(5));
@@ -872,6 +917,7 @@ impl Plugin {
             State::Idle => match self.start(failures, deadline) {
                 Ok(conn) => {
                     *lock(&self.notifier) = conn.sender();
+                    *lock(&self.kill) = Some(conn.kill_handle());
                     *state = State::Running(conn);
                     Ok(())
                 }
@@ -1399,6 +1445,9 @@ pub fn retire_all() {
     };
     for p in &plugins {
         p.enabled.store(false, Ordering::Relaxed);
+        if let Some(handle) = lock(&p.kill).take() {
+            handle.terminate();
+        }
         if let Ok(mut guard) = p.state.try_lock() {
             *lock(&p.notifier) = None;
             if let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle) {

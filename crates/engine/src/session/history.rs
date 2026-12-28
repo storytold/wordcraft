@@ -46,6 +46,17 @@ impl Session {
             self.typing_open = false;
             left -= 1;
         }
+        // A typing or AutoFormat checkpoint that the shared step made redundant: its document and
+        // pending formatting already match the current state. Keep formatting-only steps.
+        while let Some(u) = self.history.last() {
+            let mut d = u.doc.clone();
+            d.chat = self.doc.chat.clone();
+            if u.formatting_only || d != self.doc || u.pending != self.pending {
+                break;
+            }
+            self.history.pop();
+            self.typing_open = false;
+        }
     }
 
     /// Record `doc`/`sel` as their own undo step after the fact and close the typing group, so
@@ -142,6 +153,7 @@ impl Session {
         let join_anchor_before = self.join_anchor;
         let document_before = self.document_id;
         let (rev, dirty) = (self.rev, self.dirty);
+        let untouched_before = self.is_untouched_blank();
         self.typing_open = false;
         let r = f(self);
         let (doc, sel, history, redo, typing, evicted, password_before) = before;
@@ -203,8 +215,12 @@ impl Session {
                     self.redo = redo;
                     self.typing_open = typing;
                     self.undo_evicted = evicted;
-                    // Caches follow the document back; it's as saved as it was.
+                    // Caches follow the document back; it's as saved as it was. A failed group
+                    // over an untouched blank keeps it untouched for file.open's replacement rule.
                     self.rev = self.rev.wrapping_add(1);
+                    if untouched_before {
+                        self.made_rev = self.rev;
+                    }
                     self.dirty = dirty || chat_changed;
                 }
                 for (
