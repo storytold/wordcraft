@@ -1,0 +1,1 @@
+- 2026-12-28 — Documented the page raster size limits and when the shared page view can draw one texel per device pixel (#9441).
