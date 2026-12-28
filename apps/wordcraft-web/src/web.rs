@@ -191,10 +191,13 @@ fn waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + Clone + 'static {
 
 thread_local! {
     static WRITES: RefCell<Writes> = RefCell::default();
+    /// Set when the last copy reached the clipboard in no form: the next frame tells the user ([`WebShell::logic`]).
+    static COPY_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The clipboard's copy path: the text with its HTML beside it, where eframe's own copy writes text only (#4536). A
-/// browser without clipboard items, or one that refuses the item, gets the text from eframe.
+/// browser without clipboard items gets the text from eframe. One that refuses the item gets the text written on its
+/// own; if that is refused too, the status bar says so, and the user tries again (a new gesture is allowed to write).
 fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
     let copy = crate::copy_formats::browser_copy(flavors)?;
     if !WRITES.with_borrow_mut(|w| w.start(&copy)) {
@@ -214,15 +217,19 @@ fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardE
     let mut written = copy.clone();
     wasm_bindgen_futures::spawn_local(async move {
         loop {
-            let refused = wasm_bindgen_futures::JsFuture::from(write).await.err();
-            let next = WRITES.with_borrow_mut(Writes::ended);
-            if let Some(e) = refused {
+            let mut result = wasm_bindgen_futures::JsFuture::from(write).await;
+            if let Err(e) = &result {
                 log::error!("couldn't copy the item: {e:?}");
-                // A newer copy replaces this one; without it, the text still goes to eframe, as it did before the item.
-                if next.is_none() {
-                    ctx.copy_text(written.text);
-                    ctx.request_repaint();
-                }
+                // Still the copy under way, so that a newer one waits for the text and is written after it.
+                let text = write_text(&written.text).unwrap_or_else(|e| js_sys::Promise::reject(&e));
+                result = wasm_bindgen_futures::JsFuture::from(text).await;
+            }
+            let next = WRITES.with_borrow_mut(Writes::ended);
+            // A newer copy replaces this one, whatever became of it.
+            if let (Err(e), None) = (&result, &next) {
+                log::error!("couldn't copy the text: {e:?}");
+                COPY_FAILED.set(true);
+                ctx.request_repaint();
             }
             let Some(next) = next else { return };
             write = write_item(&next).unwrap_or_else(|e| js_sys::Promise::reject(&e));
@@ -230,6 +237,12 @@ fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardE
         }
     });
     Ok(copy.index)
+}
+
+/// Asks the browser to write `text` alone. An error means that the write did not start.
+fn write_text(text: &str) -> Result<js_sys::Promise, wasm_bindgen::JsValue> {
+    let window = web_sys::window().filter(|w| w.is_secure_context()).ok_or("the page has no clipboard access")?;
+    Ok(window.navigator().clipboard().write_text(text))
 }
 
 /// Asks the browser to write `copy` as one clipboard item. An error means that the write did not start.
@@ -266,6 +279,9 @@ impl eframe::App for WebShell {
         let msgs = std::mem::take(&mut *self.messages.borrow_mut());
         for msg in msgs {
             self.app.status(msg);
+        }
+        if COPY_FAILED.replace(false) {
+            self.app.status(wordcraft_ui_egui::i18n::t("Couldn't copy to the clipboard. Try again; after a Cut, undo it first.").to_string());
         }
         self.app.logic(ctx);
         if let Some(author) = &self.author {
