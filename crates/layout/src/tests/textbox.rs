@@ -898,3 +898,78 @@ fn a_fitted_box_keeps_its_text_height_over_a_share_of_a_height() {
     let (shared, own) = (fitted(true), fitted(false));
     assert!((shared - own).abs() < 0.01 && own < 200.0, "{shared}, not {own}");
 }
+
+/// The screen, a tagged PDF item and the drag preview use the same ink for a shape's text.
+#[test]
+fn automatic_text_uses_the_opaque_box_fill_behind_it() {
+    use crate::display::{DisplayOptions, Draw, ItemDisplay, object_display, page_display};
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::props::TextColor;
+
+    crate::test_fonts();
+    let blue = Rgb(0, 0, 60);
+    let gold = Rgb(255, 215, 0);
+    for (fill, theme, expected) in [
+        (Fill::solid(blue), None, Rgb::WHITE),
+        (Fill::solid(Rgb::WHITE), None, Rgb::BLACK),
+        (Fill::solid(blue), Some(gold), gold),
+        (Fill::Solid { color: blue, transparency: 100.0 }, None, Rgb::BLACK),
+    ] {
+        let mut d = Document::from_text("Body");
+        let body = TextBody { auto_color: theme, ..Default::default() };
+        let id = text_box_with(&mut d, 0, "Auto Own", 200.0, 60.0, body, super::page_float(100.0, 300.0));
+        let p = d.para_mut(StoryRef::Part(id), &Path::top(0)).unwrap();
+        p.format(5, p.len(), &|c| c.color = Some(TextColor::Rgb(blue))).unwrap();
+        let obj = &mut d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects[0];
+        let InlineObject::Shape { fill: slot, .. } = obj else { panic!("shape") };
+        *slot = Some(fill);
+        let page = &lay(&d).pages[0];
+        let opts = DisplayOptions::default();
+        let display = ItemDisplay::new(&d, page);
+        let (obj, rect) = page
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Object { story, path, off, rect, text_box: Some(_), .. } => Some((d.para(*story, path)?.object_at(*off)?, *rect)),
+                _ => None,
+            })
+            .unwrap();
+        let ink = |items: &[Draw], word: &str| {
+            items.iter().find_map(|i| match i {
+                Draw::Glyphs { text, color, .. } if text.contains(word) => Some(*color),
+                _ => None,
+            })
+        };
+        let whole = page_display(&d, page, &opts);
+        assert_eq!(ink(&whole, "Body"), Some(Rgb::BLACK));
+        let items: Vec<_> = page.items.iter().flat_map(|it| display.draws(it, &opts)).collect();
+        let preview = object_display(&d, page, obj, rect, Some(id), &opts);
+        for draws in [&whole, &items, &preview] {
+            assert_eq!(ink(draws, "Auto"), Some(expected));
+            assert_eq!(ink(draws, "Own"), Some(blue));
+        }
+    }
+}
+
+#[test]
+fn automatic_text_follows_the_fill_of_each_linked_frame() {
+    use crate::display::{DisplayOptions, Draw, page_display};
+    crate::test_fonts();
+    let mut d = Document::from_text("one\ntwo");
+    let text = "Start of a paragraph long enough to wrap through several lines into the next box and reach the finish.";
+    let a = text_box(&mut d, 0, text, 144.0, 48.0, TextBody::default());
+    let b = text_box(&mut d, 1, "", 144.0, 300.0, TextBody::default());
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let obj = &mut d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects[0];
+    let InlineObject::Shape { fill, .. } = obj else { panic!("shape") };
+    *fill = Some(wordcraft_doc::fill::Fill::solid(Rgb::BLACK));
+    let draws = page_display(&d, &lay(&d).pages[0], &DisplayOptions::default());
+    let ink = |word: &str| {
+        draws.iter().find_map(|i| match i {
+            Draw::Glyphs { text, color, .. } if text.contains(word) => Some(*color),
+            _ => None,
+        })
+    };
+    assert_eq!(ink("Start"), Some(Rgb::WHITE));
+    assert_eq!(ink("finish"), Some(Rgb::BLACK));
+}

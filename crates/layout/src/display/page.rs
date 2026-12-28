@@ -48,7 +48,8 @@ pub struct ItemDisplay<'a> {
     page: &'a Page,
     authors: Authors<'a>,
     clips: Clips,
-    /// The page's warped text boxes ([`warped_boxes`]) by story, with their lines on the page in
+    fills: BoxFills,
+    /// The page's warped text boxes ([`box_styles`]) by story, with their lines on the page in
     /// order: their text is drawn bent, with their first line, as the page draws it, though their
     /// frame is another item. Found once for the page, so each item looks its box up.
     warps: HashMap<u32, WarpedBox<'a>>,
@@ -60,8 +61,9 @@ impl<'a> ItemDisplay<'a> {
     pub fn new(doc: &'a Document, page: &'a Page) -> Self {
         let cells: Vec<Placed> =
             page.header.iter().chain(&page.footer).chain(&page.items).filter(|c| matches!(c, Placed::Cell { clip: true, .. })).cloned().collect();
+        let mut fills = BoxFills::default();
         let mut warps: HashMap<u32, WarpedBox<'a>> = HashMap::new();
-        for (id, rect, warp) in [&page.header, &page.footer, &page.items].into_iter().flat_map(|items| warped_boxes(doc, items)) {
+        for (id, rect, warp) in [&page.header, &page.footer, &page.items].into_iter().flat_map(|items| box_styles(doc, items, &mut fills)) {
             warps.entry(id).or_insert(WarpedBox { rect, warp, lines: Vec::new() });
         }
         if !warps.is_empty() {
@@ -75,7 +77,7 @@ impl<'a> ItemDisplay<'a> {
             }
         }
         let turned = [&page.items, &page.header, &page.footer].into_iter().flat_map(|items| text_frames(items)).collect();
-        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps, turned }
+        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), fills, warps, turned }
     }
 
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
@@ -91,16 +93,24 @@ impl<'a> ItemDisplay<'a> {
             let page = self.page;
             let on_page = [&page.header, &page.footer, &page.items].into_iter().any(|v| v.as_ptr_range().contains(&std::ptr::from_ref(it)));
             if w.lines.first().is_some_and(|l| std::ptr::eq(*l, it)) {
-                let text = WarpedText { doc: self.doc, lines: &w.lines, rect: w.rect, warp: &w.warp, opts, authors: &self.authors, alpha: ba };
+                let text = WarpedText {
+                    doc: self.doc,
+                    lines: &w.lines,
+                    rect: w.rect,
+                    warp: &w.warp,
+                    opts,
+                    ink: Ink { authors: &self.authors, fills: &self.fills },
+                    alpha: ba,
+                };
                 warped_text(text, &mut out);
             } else if !on_page {
                 // Not one of the page's own items: drawn on its own, as before.
-                stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
+                stories_display(self.doc, &[items], Some((&self.clips, &self.fills)), opts, &self.authors, ba, &mut out);
             }
             body_change_bars(self.doc, self.page, items, opts, ba, &mut out);
             return out;
         }
-        stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
+        stories_display(self.doc, &[items], Some((&self.clips, &self.fills)), opts, &self.authors, ba, &mut out);
         // A line of a turned text box turns with it (as `stories_display` turns them on a page).
         if let Some((_, rect, spin)) = turned_frame(&self.turned, it).and_then(|k| self.turned.get(k)) {
             let mut turned = Vec::new();
@@ -138,11 +148,11 @@ fn body_change_bars(doc: &Document, page: &Page, items: &[Placed], opts: &Displa
 }
 
 /// Draw items for the placed items of `stories`, faded by `a`.
-/// `shared` gives the page's clipped cells when the caller worked them out already.
+/// `shared` gives the page's clipped cells and box fills when the caller worked them out already.
 fn stories_display(
     doc: &Document,
     stories: &[&[Placed]],
-    shared: Option<&Clips>,
+    shared: Option<(&Clips, &BoxFills)>,
     opts: &DisplayOptions,
     authors: &Authors,
     a: f32,
@@ -150,12 +160,14 @@ fn stories_display(
 ) {
     let hidden = opts.hide_object.as_ref().map(|p| Hidden::new(doc, p));
     for items in stories {
-        let warps = warped_boxes(doc, items);
+        let mut fills = BoxFills::default();
+        let warps = box_styles(doc, items, &mut fills);
+        let ink = Ink { authors, fills: shared.map_or(&fills, |(_, f)| f) };
         let frames = text_frames(items);
         let mut spun_frames: Vec<usize> = Vec::new();
         let own;
         let clips = match shared {
-            Some(c) => c,
+            Some((c, _)) => c,
             None => {
                 own = clipped_cells(items);
                 &own
@@ -174,7 +186,7 @@ fn stories_display(
                 && turned_frame(&frames, it).is_none()
             {
                 let mut inner = Vec::new();
-                item(doc, it, opts, authors, a, &mut inner);
+                item(doc, it, opts, ink, a, &mut inner);
                 out.push(Draw::Clip { rect, items: inner });
                 continue;
             }
@@ -188,7 +200,7 @@ fn stories_display(
                     if let Some((_, rect, warp)) = warps.iter().find(|(w, ..)| w == id) {
                         let lines: Vec<&Placed> =
                             items.iter().filter(|i| matches!(i, Placed::Lines { story: StoryRef::Part(s), .. } if s == id)).collect();
-                        warped_text(WarpedText { doc, lines: &lines, rect: *rect, warp, opts, authors, alpha: a }, out);
+                        warped_text(WarpedText { doc, lines: &lines, rect: *rect, warp, opts, ink, alpha: a }, out);
                     }
                 }
                 _ => match turned_frame(&frames, it) {
@@ -207,16 +219,16 @@ fn stories_display(
                                     && let Some(rect) = cell_clip(clips, *story, &path.0)
                                 {
                                     let mut clipped = Vec::new();
-                                    item(doc, line, opts, authors, a, &mut clipped);
+                                    item(doc, line, opts, ink, a, &mut clipped);
                                     inner.push(Draw::Clip { rect, items: clipped });
                                 } else {
-                                    item(doc, line, opts, authors, a, &mut inner);
+                                    item(doc, line, opts, ink, a, &mut inner);
                                 }
                             }
                             super::objects::spun(*spin, *rect, inner, out);
                         }
                     }
-                    None => item(doc, it, opts, authors, a, out),
+                    None => item(doc, it, opts, ink, a, out),
                 },
             }
         }
@@ -238,15 +250,18 @@ fn text_frames(items: &[Placed]) -> Vec<(u32, Rect, Spin)> {
         .collect()
 }
 
+/// Squared distance from a line's origin to a text box, zero inside it.
+fn frame_distance(r: &Rect, x: f32, y: f32) -> f32 {
+    let dx = (r.x - x).max(x - r.right()).max(0.0);
+    let dy = (r.y - y).max(y - r.bottom()).max(0.0);
+    dx * dx + dy * dy
+}
+
 /// Which of `frames` the text box line `it` was laid out in, if that frame is turned: of the
 /// frames showing its story, the one it is in (or nearest, for a line on an edge).
 fn turned_frame(frames: &[(u32, Rect, Spin)], it: &Placed) -> Option<usize> {
     let Placed::Lines { story: StoryRef::Part(id), x, y, .. } = it else { return None };
-    let away = |r: &Rect| {
-        let dx = (r.x - x).max(x - r.right()).max(0.0);
-        let dy = (r.y - y).max(y - r.bottom()).max(0.0);
-        dx * dx + dy * dy
-    };
+    let away = |r: &Rect| frame_distance(r, *x, *y);
     let (k, _) = frames.iter().enumerate().filter(|(_, (s, ..))| s == id).min_by(|(_, (_, a, _)), (_, (_, b, _))| away(a).total_cmp(&away(b)))?;
     frames.get(k).is_some_and(|(.., spin)| !spin.is_identity()).then_some(k)
 }
@@ -261,11 +276,14 @@ pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect,
     let authors = Authors::new(doc);
     for items in [&page.items, &page.header, &page.footer] {
         let lines: Vec<&Placed> = items.iter().filter(|i| matches!(i, Placed::Lines { story: StoryRef::Part(s), .. } if *s == id)).collect();
-        match warped_boxes(doc, items).into_iter().find(|(w, ..)| *w == id) {
+        let mut fills = BoxFills::default();
+        let warps = box_styles(doc, items, &mut fills);
+        let ink = Ink { authors: &authors, fills: &fills };
+        match warps.into_iter().find(|(w, ..)| *w == id) {
             Some((_, rect, warp)) if !lines.is_empty() => {
-                warped_text(WarpedText { doc, lines: &lines, rect, warp: &warp, opts, authors: &authors, alpha: 1.0 }, &mut out)
+                warped_text(WarpedText { doc, lines: &lines, rect, warp: &warp, opts, ink, alpha: 1.0 }, &mut out)
             }
-            _ => lines.into_iter().for_each(|it| item(doc, it, opts, &authors, 1.0, &mut out)),
+            _ => lines.into_iter().for_each(|it| item(doc, it, opts, ink, 1.0, &mut out)),
         }
     }
     out
@@ -313,10 +331,40 @@ struct WarpedBox<'a> {
     lines: Vec<&'a Placed>,
 }
 
-/// The text boxes among `items` whose text is warped (Text Effects › Transform, drawn bent): their
-/// story, frame and warp. The paragraphs holding the items' objects are walked once each, up to
-/// the last object asked for.
-fn warped_boxes(doc: &Document, items: &[Placed]) -> Vec<(u32, Rect, wordcraft_doc::wordart::TextWarp)> {
+/// Linked boxes show one story. Keep even a clear frame so it doesn't borrow its neighbour's fill.
+#[derive(Default)]
+struct BoxFills(HashMap<u32, Vec<(Rect, Option<Rgb>)>>);
+
+impl BoxFills {
+    fn add(&mut self, id: u32, rect: Rect, obj: &InlineObject) {
+        use wordcraft_doc::fill::Fill;
+        let fill = match obj {
+            InlineObject::Shape { fill: Some(Fill::Solid { color, transparency: 0.0 }), .. } => Some(*color),
+            _ => None,
+        };
+        self.0.entry(id).or_default().push((rect, fill));
+    }
+
+    fn behind(&self, it: &Placed) -> Option<Rgb> {
+        let Placed::Lines { story: StoryRef::Part(id), path, x, y, .. } = it else { return None };
+        // A table within the story can paint its own cell and table-style backgrounds.
+        if path.cell().is_some() {
+            return None;
+        }
+        let away = |r: &Rect| frame_distance(r, *x, *y);
+        self.0.get(id)?.iter().min_by(|(a, _), (b, _)| away(a).total_cmp(&away(b)))?.1
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Ink<'a, 'doc> {
+    authors: &'a Authors<'doc>,
+    fills: &'a BoxFills,
+}
+
+/// Collect the boxes' backgrounds alongside their text warps (Text Effects › Transform).
+/// Walk each paragraph holding objects once, up to the last object asked for.
+fn box_styles(doc: &Document, items: &[Placed], fills: &mut BoxFills) -> Vec<(u32, Rect, wordcraft_doc::wordart::TextWarp)> {
     let warp = |extra: &wordcraft_doc::connector::ShapeExtra| extra.warp.clone().filter(|w| !w.is_plain());
     // The objects the items draw, each paragraph's text walked once up to the last offset asked
     // for: a page may show a few boxes from a much longer paragraph, and several placements may
@@ -348,16 +396,22 @@ fn warped_boxes(doc: &Document, items: &[Placed]) -> Vec<(u32, Rect, wordcraft_d
         let Placed::Object { rect, spin, story, path, off, text_box, .. } = it else { continue };
         let Some(o) = needed.get(&(*story, path)).and_then(|m| m.get(off)).copied().flatten() else { continue };
         match o {
-            InlineObject::Shape { extra, .. } => out.extend(text_box.zip(warp(extra)).map(|(id, w)| (id, *rect, w))),
+            InlineObject::Shape { extra, .. } => {
+                if let Some(id) = text_box {
+                    fills.add(*id, *rect, o);
+                    out.extend(warp(extra).map(|w| (*id, *rect, w)));
+                }
+            }
             // A group's text boxes, each where the group's turn carries it, as their text is laid out.
             InlineObject::Group { .. } => {
                 let centre = wordcraft_geom::Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
                 for ([x, y, w, h], c) in o.group_rects(rect.x, rect.y, rect.w, rect.h) {
                     if let InlineObject::Shape { story: Some(id), extra, float, .. } = c
                         && !float.hidden
-                        && let Some(wp) = warp(extra)
                     {
-                        out.push((*id, crate::floats::carried(Rect::new(x, y, w, h), *spin, centre), wp));
+                        let frame = crate::floats::carried(Rect::new(x, y, w, h), *spin, centre);
+                        fills.add(*id, frame, c);
+                        out.extend(warp(extra).map(|wp| (*id, frame, wp)));
                     }
                 }
             }
@@ -376,15 +430,15 @@ struct WarpedText<'doc, 'opts, 'lines, 'placed, 'authors, 'author_doc> {
     rect: Rect,
     warp: &'lines wordcraft_doc::wordart::TextWarp,
     opts: &'opts DisplayOptions,
-    authors: &'authors Authors<'author_doc>,
+    ink: Ink<'authors, 'author_doc>,
     alpha: f32,
 }
 
 fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
-    let WarpedText { doc, lines, rect, warp, opts, authors, alpha } = input;
+    let WarpedText { doc, lines, rect, warp, opts, ink, alpha } = input;
     let mut raw = Vec::new();
     for it in lines {
-        item(doc, it, opts, authors, alpha, &mut raw);
+        item(doc, it, opts, ink, alpha, &mut raw);
     }
     // The letters: runs with effects as they are, plain runs from their glyphs.
     let mut arts: Vec<(BezPath, Box<wordcraft_doc::wordart::TextEffects>, Rgb, f32)> = Vec::new();
@@ -503,13 +557,13 @@ pub(super) fn char_box(b: &Border, x0: f32, x1: f32, top: f32, bottom: f32, alph
     out.push(rule(r, top, r, bottom, b, alpha));
 }
 
-fn item(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, alpha: f32, out: &mut Vec<Draw>) {
-    item_in(doc, it, opts, authors, alpha, Spin::default(), out)
+fn item(doc: &Document, it: &Placed, opts: &DisplayOptions, ink: Ink<'_, '_>, alpha: f32, out: &mut Vec<Draw>) {
+    item_in(doc, it, opts, ink, alpha, Spin::default(), out)
 }
 
 /// [`item`] drawn inside the turn `outer` (a turned Drawing Canvas's members): a shape's
 /// effects follow all the turns it is drawn inside.
-fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, alpha: f32, outer: Spin, out: &mut Vec<Draw>) {
+fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, ink: Ink<'_, '_>, alpha: f32, outer: Spin, out: &mut Vec<Draw>) {
     match it {
         Placed::Fill { rect, color } => out.push(Draw::Fill { rect: *rect, color: *color, alpha, text_bg: false }),
         Placed::Rule { x0, y0, x1, y1, border } => out.push(rule(*x0, *y0, *x1, *y1, border, alpha)),
@@ -552,7 +606,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
         Placed::Clip { rect, spin, items } => {
             let mut inner = Vec::new();
             for it in items {
-                item_in(doc, it, opts, authors, alpha, spin.within(outer), &mut inner);
+                item_in(doc, it, opts, ink, alpha, spin.within(outer), &mut inner);
             }
             spun(*spin, *rect, vec![Draw::Clip { rect: *rect, items: inner }], out)
         }
@@ -568,7 +622,8 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
                     range: *l0..*l1,
                     origin: (0.0, 0.0),
                     opts,
-                    authors,
+                    authors: ink.authors,
+                    box_fill: ink.fills.behind(it),
                     alpha,
                     down: *turn == TextDirection::Down,
                 },
@@ -591,9 +646,22 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             }
             out.push(Draw::Turned { x: *x, y: *y, turn: *turn, items });
         }
-        Placed::Lines { story, path, para, l0, l1, x, y, .. } => {
-            lines(LineRender { doc, story: *story, path, pl: para, range: *l0..*l1, origin: (*x, *y), opts, authors, alpha, down: false }, out)
-        }
+        Placed::Lines { story, path, para, l0, l1, x, y, .. } => lines(
+            LineRender {
+                doc,
+                story: *story,
+                path,
+                pl: para,
+                range: *l0..*l1,
+                origin: (*x, *y),
+                opts,
+                authors: ink.authors,
+                box_fill: ink.fills.behind(it),
+                alpha,
+                down: false,
+            },
+            out,
+        ),
     }
 }
 
@@ -652,6 +720,10 @@ mod tests_warp_lookups {
     use super::*;
     use wordcraft_doc::para::{OBJ, ShapeKind};
     use wordcraft_doc::wordart::TextWarp;
+
+    fn warped_boxes(doc: &Document, items: &[Placed]) -> Vec<(u32, Rect, TextWarp)> {
+        box_styles(doc, items, &mut BoxFills::default())
+    }
     use wordcraft_doc::{Block, CharProps, Paragraph, Path};
 
     fn shape(warp: Option<TextWarp>) -> InlineObject {
