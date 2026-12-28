@@ -277,7 +277,15 @@ fn frame_height(
 ) -> f32 {
     let (width, fw) = widths;
     let cell = table.map(|t| &t.para);
-    let grouped: Vec<bool> = run.windows(2).map(|w| matches!(w, [a, b] if border_group(ctx.doc, a.p, b.p, cell))).collect();
+    // Borders join only when their paragraphs' sides are at the same place: the indents as laid
+    // out, which count characters in each paragraph mark's font size and a list level's indent.
+    let grouped: Vec<bool> = run
+        .windows(2)
+        .map(|w| {
+            matches!(w, [a, b] if border_group(ctx.doc, a.p, b.p, cell)
+                && (a.pl.rp.borders.is_none() || (a.pl.rp.indent_left == b.pl.rp.indent_left && a.pl.rp.indent_right == b.pl.rp.indent_right)))
+        })
+        .collect();
     // Where the last paragraph's text ends, and where its bottom border's room does.
     let mut height = 0.0;
     let mut end = 0.0;
@@ -439,7 +447,11 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     let text = frame_height(ctx, &mut framed, (width, fw), table, paged, allow_same_style_space);
                     let h = fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
                     let float = frame_float(&fr);
-                    let r = float_rect(frame, (0.0, width), y, fw, h, &float);
+                    let mut r = float_rect(frame, (0.0, width), y, fw, h, &float);
+                    // The paragraphs are drawn at their full stacked height, so the area the cell
+                    // and the text around count reaches as low as they do: past an exact height
+                    // that is too short for them, and past what `float_rect` caps a frame at.
+                    r.h = r.h.max(text);
                     // A group's shading and side borders run on through the space between them.
                     let (mut end, mut band) = (r.y, None);
                     for part in framed.drain(..) {

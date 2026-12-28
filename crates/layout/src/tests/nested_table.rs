@@ -129,6 +129,48 @@ fn a_shared_frames_borders_stay_clear_of_its_text() {
     }
 }
 
+/// A frame with an exact height too short for its paragraphs still has the row hold their text.
+#[test]
+fn a_nested_cell_holds_a_shared_frames_text_past_its_exact_height() {
+    let short = |text| {
+        let mut p = framed(text, 0.0);
+        if let Some(fr) = p.props.frame.as_mut() {
+            fr.h = Some(5.0);
+            fr.h_exact = true;
+        }
+        p
+    };
+    let items = in_nested_cell(vec![short("Name"), short("Town"), short("Code")]);
+    let cell = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { table, rect, .. } if table.0 == [0, 0, 0, 0] => Some(rect),
+            _ => None,
+        })
+        .unwrap();
+    let (_, _, bottom, _) = nested_text(&items, 2);
+    assert!(bottom > 5.0 && cell.bottom() >= bottom - 0.01, "the row ends at {} above the frame's text at {bottom}", cell.bottom());
+}
+
+/// Paragraphs with the same borders and the same indent in characters, but in paragraph marks of
+/// other font sizes, are indented by other widths: they stand in boxes of their own.
+#[test]
+fn borders_join_only_paragraphs_indented_alike_as_laid_out() {
+    let rules = |size: Option<f32>| {
+        let boxed = |text, size| {
+            let mut p = framed(text, 0.0);
+            p.props.borders = Some(Borders::all(Border { space: 3.0, ..Border::single(1.5) }));
+            p.props.indent_left_chars = Some(2.0);
+            p.mark.size = size;
+            p
+        };
+        let items = in_nested_cell(vec![boxed("Name", None), boxed("Town", size)]);
+        items.iter().filter(|it| matches!(it, Placed::Rule { border, y0, y1, .. } if border.space > 0.0 && y0 == y1)).count()
+    };
+    assert_eq!(rules(None), 2, "alike: one box");
+    assert_eq!(rules(Some(20.0)), 4, "unlike: a box each");
+}
+
 #[test]
 fn a_nested_table_keeps_its_edge_at_its_cells_text() {
     for levels in 1..=3 {
