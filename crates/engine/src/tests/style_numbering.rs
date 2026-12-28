@@ -166,3 +166,76 @@ fn rejecting_a_tracked_update_gives_the_style_back_its_inherited_list() {
     run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": next}}));
     assert_eq!(s.doc.styles.get("Heading2").unwrap().para.numbering, Some(NumRef { num: next.num, level: 1 }));
 }
+
+/// Heading1 gives list `other`; "two" (block 1) is in it through that style, the rest as set up by
+/// `list_then_plain`.
+fn with_heading_item(s: &mut Session) -> NumRef {
+    let other = NumRef { num: direct(s, 0).unwrap().num + 100, level: 0 };
+    std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading1").unwrap().para.numbering = Some(other);
+    s.doc.para_mut(Pos::body(0, 0).story, &Pos::body(2, 0).path).unwrap().props.style = Some("Heading1".into());
+    other
+}
+
+#[test]
+fn update_to_match_keeps_a_selected_items_number_from_another_style() {
+    let mut s = list_then_plain();
+    let other = with_heading_item(&mut s);
+    let item = direct(&s, 0).unwrap();
+    assert_eq!(effective(&s, 2), Some(other));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(2, 5)}));
+    run(&mut s, "styles.updateToMatch", json!({"style": "Heading2"}));
+    assert_eq!(s.doc.styles.get("Heading2").unwrap().para.numbering, Some(item));
+    assert_eq!(effective(&s, 2), Some(other), "the item in another list keeps its number");
+    assert_eq!(para_style(&s, 2), Some("Heading2".into()));
+}
+
+#[test]
+fn a_new_style_keeps_a_selected_items_number_from_another_style_and_a_numbering_switched_off() {
+    let mut s = list_then_plain();
+    let other = with_heading_item(&mut s);
+    let off = NumRef { num: 0, level: 0 };
+    s.doc.para_mut(Pos::body(0, 0).story, &Pos::body(1, 0).path).unwrap().props.numbering = Some(off);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(2, 5), "focus": Pos::body(0, 0)}));
+    run(&mut s, "styles.create", json!({"name": "Clause"}));
+    assert_eq!(effective(&s, 2), Some(other), "the number from its old style stays");
+    assert_eq!(direct(&s, 1), Some(off), "numbering switched off stays off");
+}
+
+fn heading_inheriting(s: &mut Session, list: NumRef) {
+    let sheet = std::sync::Arc::make_mut(&mut s.doc.styles);
+    sheet.get_mut("Heading1").unwrap().para.numbering = Some(NumRef { num: list.num, level: 0 });
+    sheet.get_mut("Heading1").unwrap().numbering_from_base = false;
+    let h2 = sheet.get_mut("Heading2").unwrap();
+    h2.based_on = Some("Heading1".into());
+    h2.para.numbering = Some(list);
+    h2.numbering_from_base = true;
+}
+
+#[test]
+fn updating_a_style_to_the_list_it_inherits_keeps_it_inheriting() {
+    let mut s = list_then_plain();
+    let item = direct(&s, 0).unwrap();
+    heading_inheriting(&mut s, NumRef { num: item.num, level: 0 });
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    select(&mut s, 0, 0);
+    run(&mut s, "styles.updateToMatch", json!({"style": "Heading2"}));
+    assert!(s.doc.styles.get("Heading2").unwrap().numbering_from_base);
+}
+
+#[test]
+fn putting_a_tracked_styles_inherited_list_back_makes_it_inherit_again() {
+    let mut s = list_then_plain();
+    let item = direct(&s, 0).unwrap();
+    let inherited = NumRef { num: item.num + 100, level: 1 };
+    heading_inheriting(&mut s, inherited);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "styles.modify", json!({"style": "Heading2", "para": {"numbering": item}}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(!h2.numbering_from_base && h2.old_numbering_from_base && h2.para_change.is_some());
+    // The recorded start is the style's list again: there is no change left to reject.
+    run(&mut s, "styles.modify", json!({"style": "Heading2", "para": {"numbering": inherited}}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert_eq!(h2.para.numbering, Some(inherited));
+    assert!(h2.para_change.is_none(), "{:?}", h2.para_change);
+    assert!(h2.numbering_from_base && !h2.old_numbering_from_base);
+}

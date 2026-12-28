@@ -1,6 +1,6 @@
 use super::format::fmt;
 use super::lists::touch_all;
-use super::{CharProps, CmdError, CmdResult, ParaProps, Pos, Session, Style, StyleKind, Value, json, p, sel_result};
+use super::{CharProps, CmdError, CmdResult, NumRef, ParaProps, Pos, Session, Style, StyleKind, Value, json, p, sel_result};
 use std::sync::Arc;
 
 pub(super) fn style_id(s: &Session, name: &str) -> Result<String, CmdError> {
@@ -227,11 +227,16 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     }
     let list = st.para.numbering;
     let story = s.sel.focus.story;
-    // Selected items at another level or in another list keep their own number.
+    // Selected items at another level or in another list keep their own number, whether it is
+    // direct (numbering switched off included) or comes from their style.
     let others: Vec<_> = crate::cmd::selected_paths(s)
         .into_iter()
         .filter_map(|path| {
-            let own = s.doc.para(story, &path)?.props.numbering.filter(|n| n.num != 0 && Some(*n) != list)?;
+            let props = &s.doc.para(story, &path)?.props;
+            let own = match props.numbering {
+                Some(n) => Some(n).filter(|n| n.num == 0 || Some(*n) != list),
+                None => s.doc.styles.resolve_para(props).numbering.filter(|n| n.num != 0 && Some(*n) != list),
+            }?;
             Some((path, own))
         })
         .collect();
@@ -555,7 +560,7 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
 /// numbered selection, and keeps its own when the selection has none; Normal (the default style) never takes a list,
 /// as nearly every other style is based on it.
 pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
-    let (a, b) = s.sel.ordered();
+    let (a, _) = s.sel.ordered();
     let Some(para) = s.doc.para_at(&a).cloned() else { return sel_result(s) };
     let id = match p::str(v, "style") {
         Some(n) => style_id(s, n)?,
@@ -584,6 +589,20 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
     let numbering = para.props.numbering.or(want_p.numbering).filter(|n| n.num != 0);
     let inherited = para.props.numbering.is_none();
     let list = numbering.filter(|_| target.kind == StyleKind::Paragraph && id != "Normal" && !target.default && !(inherited && para_style == id));
+    // The selected paragraphs, and the list each keeps when it comes from a style other than the
+    // target, read before the target or the styles inheriting from it change.
+    let paths = crate::cmd::selected_paths(s);
+    let kept: Vec<Option<NumRef>> = paths
+        .iter()
+        .map(|path| {
+            let props = &s.doc.para(a.story, path)?.props;
+            // A paragraph with direct numbering keeps it; one in the target style follows the style.
+            if list.is_none() || props.numbering.is_some() || props.style.as_deref().unwrap_or("Normal") == id {
+                return None;
+            }
+            sheet.resolve_para(props).numbering.filter(|n| n.num != 0 && Some(*n) != list)
+        })
+        .collect();
     if list.is_some() {
         // The list level's indents win over those of the styles below the one giving the list.
         let (left, first) = if inherited { sheet.indents_over_list(&para_style) } else { (false, false) };
@@ -615,7 +634,9 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(st) = Arc::make_mut(&mut s.doc.styles).get_mut(&id) {
         st.chr = chr;
         st.para = pp;
-        if list.is_some() {
+        // A style that already gives this very list keeps following its base style: nothing in
+        // its paragraph properties would record that it stopped.
+        if list.is_some() && list != target.para.numbering {
             st.para.numbering = list;
             st.numbering_from_base = false;
         }
@@ -625,10 +646,12 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
     }
     if target.kind == StyleKind::Paragraph {
         // The selected paragraphs take the style; what it now gives them needn't stay direct.
-        let paths = s.doc.para_paths_in(&a, &b);
-        for path in paths {
+        for (path, kept) in paths.into_iter().zip(kept) {
             let p = s.doc.para_mut(a.story, &path)?;
             p.props.style = Some(id.clone());
+            if let Some(own) = kept {
+                p.props.numbering = Some(own);
+            }
             if list.is_some() && p.props.numbering == list {
                 p.props.numbering = None;
             }
