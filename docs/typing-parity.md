@@ -695,10 +695,14 @@ selections visit the selected paragraph paths once, without repeated prefix scan
 
 Partial selections leave surrounding text and paragraph marks alone; fully selected
 paragraphs include their marks. Column pieces, selected cells, text-box frames and
-the existing word-at-caret/pending-typing targets retain their behavior. Each
-command is one Undo step and still obeys editing protection and the 1–1638 pt
-limits. Original-fixture engine and Linux CLI/headless UI save/reopen checks cover
-this correction; native Windows interaction and Microsoft Word remain untested.
+a caret between words retain their behavior. Each command is one Undo step and
+still obeys editing protection and the 1–1638 pt limits. Original-fixture engine
+and Linux CLI/headless UI save/reopen checks cover this correction; native
+Windows interaction and Microsoft Word remain untested.
+
+After Backspace joins two words, each command also steps the pending typing
+size at the caret from the deleted space’s size, independently of the word’s
+runs (tested with engine commands).
 
 ## Toggling a partly formatted selection
 

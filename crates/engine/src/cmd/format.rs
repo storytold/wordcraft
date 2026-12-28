@@ -523,6 +523,15 @@ fn resize(s: &mut Session, next: &dyn Fn(f32) -> f32) -> CmdResult {
             s.doc.para_mut(a.story, &a.path)?.touch();
         }
     }
+    // Like apply_to, change the formatting waiting inside a word as well. After
+    // Backspace its size can be different from either neighbour's (#6518).
+    if s.sel.is_collapsed()
+        && let Some(pending) = s.pending.as_mut()
+    {
+        let style = s.doc.para_at(&s.sel.focus).and_then(|p| p.props.style.as_deref());
+        let size = styles.resolve_char(style, pending).size;
+        set(pending, size);
+    }
     sel_result(s)
 }
 
