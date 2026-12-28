@@ -203,11 +203,11 @@ pub(super) fn alt_text(s: &mut Session, v: &Value) -> CmdResult {
     }
     with_obj(s, |o| {
         if let Some(t) = text {
-            o.set_alt_text(t);
+            o.set_alt_text(&p::line_feeds(t));
         }
         if let Some(f) = o.float_mut() {
             if let Some(t) = title {
-                f.alt.title = wordcraft_doc::para::cap_alt(t);
+                f.alt.title = wordcraft_doc::para::cap_alt(&p::line_feeds(t));
             }
             if let Some(d) = decorative {
                 f.alt.decorative = d;

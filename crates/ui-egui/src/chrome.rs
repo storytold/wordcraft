@@ -418,6 +418,7 @@ impl WordApp {
         self.canvas.last_font_color.hash(&mut h);
         self.canvas.last_shading.hash(&mut h);
         self.canvas.last_highlight.hash(&mut h);
+        self.canvas.highlighter.hash(&mut h);
         self.session.doc.settings.track_changes.hash(&mut h);
         let v = &self.session.view;
         std::mem::discriminant(&v.mode).hash(&mut h);
@@ -565,7 +566,8 @@ impl WordApp {
         std::mem::discriminant(&self.session.view.mode).hash(&mut h);
         self.session.view.read_mode.hash(&mut h);
         self.session.view.read_zoom.to_bits().hash(&mut h);
-        self.session.view.zoom.to_bits().hash(&mut h);
+        // The zoom the bar draws. The page takes the session's zoom only after the bar's turn in the pass.
+        self.canvas.zoom().to_bits().hash(&mut h);
         self.session.view.dark_mode.hash(&mut h);
         self.session.view.marks.hash(&mut h);
         self.session.view.field_codes.hash(&mut h);
@@ -578,6 +580,8 @@ impl WordApp {
         self.session.doc.settings.track_changes.hash(&mut h);
         self.session.read_aloud.open.hash(&mut h);
         self.chrome.status_fit.step().hash(&mut h);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.updates_rt.restart_ready.hash(&mut h);
         self.font_generation.hash(&mut h);
         wordcraft_engine::proof::dictionary_generation().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);
@@ -639,4 +643,4 @@ pub(crate) fn status_count_text(unit: StatusCount, total: usize, selected: Optio
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

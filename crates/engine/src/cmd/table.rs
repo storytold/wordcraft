@@ -185,7 +185,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             let set = |x: Option<&str>, cur: &Option<String>| match x {
                 Some(x) if x.trim().is_empty() => None,
-                Some(x) => Some(wordcraft_doc::para::cap_alt(x)),
+                Some(x) => Some(wordcraft_doc::para::cap_alt(&p::line_feeds(x))),
                 None => cur.clone(),
             };
             with_table(s, |t| {
