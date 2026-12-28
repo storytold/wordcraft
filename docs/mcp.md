@@ -175,6 +175,18 @@ with a warning, the default output includes one warning on stderr. With `--print
 paragraphs keeps its original text despite a supplied display label. Use the MCP server
 for framed JSON responses.
 
+For machine-readable output, use `wordcraft-cli run --json` without `--print`. Each command
+in the script and then each `--cmd` writes one JSON line to stdout. The line names the
+`command`, the active `document` and its `revision` after the command. `changed` is true if
+the active document or its engine revision changed. Moving the caret alone leaves it false.
+Document IDs and revisions are local to the run.
+
+A successful command has `ok: true` and its full `result`, including any warning. A rejected
+command has `ok: false` and an `error` with a `message` and a `code` (`unknownCommand`,
+`badParam`, `disabled`, `clipboardEmpty` or `failed`). Each successful save writes a separate
+line such as `{"ok":true,"save":"out.docx"}`. Always check the exit status too. Errors outside
+command execution, including a failure to open or save a file, still go to stderr.
+
 ### AutoCorrect in headless typing
 
 New `wordcraft-cli run` and headless MCP sessions start with AutoCorrect enabled. A single space

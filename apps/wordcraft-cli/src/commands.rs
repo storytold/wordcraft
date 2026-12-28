@@ -642,7 +642,7 @@ fn load_run_script(path: Option<&Path>) -> Result<Option<script::Script>> {
     path.map(|p| script::load(p).map_err(engine_error)).transpose()
 }
 
-/// What a `run` writes to stdout: its `--print` results and its save confirmations. Once stdout stops taking them they
+/// What a `run` writes to stdout: its command results and its save confirmations. Once stdout stops taking them they
 /// are dropped, and nothing more is written there. A closed stdout ends them quietly; another write failure is kept and
 /// returned after the run's saves, so stdout trouble never skips a save.
 #[derive(Default)]
@@ -665,6 +665,38 @@ impl RunOutput {
             }
         }
     }
+}
+
+/// Script and command-line commands share the same results. Report a rejected command before
+/// returning its error to the caller, which adds the script position or command name.
+fn run_command(s: &mut Session, io: &mut Io, out: &mut RunOutput, args: &RunArgs, id: &str, params: &Value) -> std::result::Result<(), CmdError> {
+    let before = (s.document_id(), s.rev());
+    let mut result = s.run(id, params);
+    if !args.json {
+        report_run_result(io, out, id, &result?, args.print);
+        return Ok(());
+    }
+    out.write(io, |o| {
+        let mut row = json!({
+            "command": id, "ok": result.is_ok(), "document": s.document_id(), "revision": s.rev(),
+            "changed": before != (s.document_id(), s.rev()),
+        });
+        match &mut result {
+            Ok(value) => row["result"] = value.take(),
+            Err(e) => {
+                let code = match e {
+                    CmdError::Unknown(_) => "unknownCommand",
+                    CmdError::Params(_) => "badParam",
+                    CmdError::Disabled(_) => "disabled",
+                    CmdError::ClipboardEmpty => "clipboardEmpty",
+                    CmdError::Failed(_) => "failed",
+                };
+                row["error"] = json!({"code": code, "message": e.to_string()});
+            }
+        }
+        writeln!(o, "{}", json_line_safe(&row.to_string()))
+    });
+    result.map(drop)
 }
 
 /// A command's result under `--print` goes to stdout while it is open. Without `--print`, a command's `warning` goes to
@@ -736,12 +768,10 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     // Results are printed while stdout is open; once it stops taking them, the commands and saves still run.
     let mut stdout = RunOutput::default();
     for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
-        let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
-        report_run_result(io, &mut stdout, id, &r, a.print);
+        run_command(&mut s, io, &mut stdout, &a, id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
     }
     for args::Cmd { id, params } in &a.cmds {
-        let r = s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
-        report_run_result(io, &mut stdout, id, &r, a.print);
+        run_command(&mut s, io, &mut stdout, &a, id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
     }
     // The script's saves come first, then the command line's, in the order given.
     let mut outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).collect();
@@ -800,7 +830,13 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
         };
         r.map_err(|e| engine_error(format!("{out}: {e}")))?;
         // The confirmation is a result, so it goes to stdout. A reader that hung up only loses it; the remaining saves run.
-        stdout.write(io, |w| writeln!(w, "wrote {}", escape_output_path(&out)));
+        stdout.write(io, |w| {
+            if a.json {
+                writeln!(w, "{}", json_line_safe(&json!({"ok": true, "save": out}).to_string()))
+            } else {
+                writeln!(w, "wrote {}", escape_output_path(&out))
+            }
+        });
     }
     match stdout.failure {
         Some(e) => Err(e),

@@ -752,6 +752,38 @@ fn write_script(dir: &Path, text: &str) -> String {
 }
 
 #[test]
+fn run_json_reports_edits_navigation_saves_and_the_first_rejected_command() {
+    let dir = script_dir("json-results");
+    let script = write_script(&dir, r#"{"commands":["caret.docEnd",{"command":"text.insert","params":{"text":"Hello"}}]}"#);
+    let file = dir.join("a file.docx");
+    let path = file.to_str().unwrap();
+    let records = |out: &str| out.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>();
+    let (code, out, err) = exec(&["run", "--json", "--script", &script, "--cmd", "caret.docStart", "--save", path]);
+    assert_eq!(code, 0, "{err}");
+    let rows = records(&out);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1]["command"], "text.insert");
+    assert_eq!(rows[1]["changed"], true);
+    assert_ne!(rows[1]["revision"], rows[0]["revision"]);
+    assert_eq!(rows[2]["changed"], false);
+    assert_eq!(rows[2]["revision"], rows[1]["revision"]);
+    assert_ne!(rows[2]["result"]["focus"], rows[1]["result"]["focus"]);
+    assert_eq!(rows[3]["save"], path);
+    assert!(rows.iter().all(|row| row["ok"] == true) && file.is_file());
+
+    let skipped = dir.join("skipped.docx");
+    let (code, out, err) = exec(&["run", "--json", "--cmd", "text.insert", "--cmd", "caret.docEnd", "--save", skipped.to_str().unwrap()]);
+    assert_eq!(code, 1, "{err}");
+    let rows = records(&out);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["ok"], false);
+    assert_eq!(rows[0]["command"], "text.insert");
+    assert_eq!(rows[0]["error"]["code"], "badParam");
+    assert!(rows[0]["error"]["message"].as_str().is_some_and(|m| m.contains("text")));
+    assert!(!skipped.exists());
+}
+
+#[test]
 fn script_builds_a_document_and_saves_docx_and_pdf_relative_to_the_script() {
     let dir = script_dir("two");
     let script = write_script(
