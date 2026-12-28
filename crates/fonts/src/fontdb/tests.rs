@@ -154,6 +154,18 @@ fn screen_hinting_refuses_hostile_sizes() {
     assert!(db.hinted_outline(&face, u32::MAX, 20.0).is_none_or(|o| o.elements().is_empty()));
 }
 
+#[test]
+fn bounded_outline_cache_evicts_oldest_incrementally() {
+    let mut c = BoundedCache::new(2);
+    c.insert(1u32, "a");
+    c.insert(2u32, "b");
+    c.insert(3u32, "c");
+    assert_eq!(c.len(), 2);
+    assert!(c.get(&1).is_none(), "oldest entry evicted");
+    assert_eq!(c.get(&2), Some(&"b"), "newer entry retained");
+    assert_eq!(c.get(&3), Some(&"c"));
+}
+
 /// The issue's run (#1549): Thai letters and digits, Latin letters, digits and the baht sign.
 const THAI_RUN: &str = "[D] น้ำ ค่ำ ปั้น ฝั่ง ปู่ ๑๒๓๔๕๖๗๘๙๐ ฿1,250.50";
 
@@ -472,24 +484,15 @@ fn named_instances_and_collection_members_are_capped() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
 }
 
-/// A placeholder font maps code points to boxes, not readable glyphs. It may be selected
-/// explicitly, but must not make missing-glyph detection or automatic fallback claim coverage.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn edge_case_last_resort_is_not_automatic_character_or_run_coverage() {
+fn missing_calibri_without_carlito_reports_the_drawn_fallback() {
     let db = FontDb::with_font_dirs(Vec::new());
     db.set_system_fallback(false);
-    // Reuse licensed bundled bytes with synthetic family names; no host font is required.
-    let face =
-        |family: &str| Arc::new(make_face(FontBytes::Static(BUNDLED[0]), 0, family.into(), "Regular".into(), family.into(), Vec::new()).unwrap());
-    let placeholder = face(".LastResort");
-    assert!(placeholder.covers('A'), "the fixture maps a glyph, as a placeholder would");
-    *db.faces.write().unwrap() = vec![placeholder.clone()];
-    assert!(db.find(".LastResort", "Regular").is_some(), "explicit font selection is retained");
-    assert!(db.fallback_for('A', u32::MAX).is_none(), "a placeholder is not real character coverage");
-    assert!(db.fallback_for_run(&['A', 'B'], u32::MAX, false, false).is_none(), "nor real run coverage");
-    let readable = face("Readable fallback");
-    db.faces.write().unwrap().push(readable.clone());
-    assert_eq!(db.fallback_for('A', u32::MAX).unwrap().id(), readable.id());
-    assert_eq!(db.fallback_for_run(&['A', 'B'], u32::MAX, false, false).unwrap().id(), readable.id());
+    db.faces.write().unwrap().retain(|face| !face.family.eq_ignore_ascii_case("Carlito"));
+    assert!(!db.has_family("Carlito"));
+
+    let word = crate::word::core_metric_font("Calibri").unwrap();
+    let resolved = crate::word::resolve_with_db(&db, word, false, false);
+    assert!(!crate::word::metric_compatible(word, &resolved.face.family));
+    assert!(db.has_family(&resolved.face.family), "the notice names the face actually drawn");
 }

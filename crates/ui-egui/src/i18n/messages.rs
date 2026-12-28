@@ -63,7 +63,7 @@ fn contrast(message: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::{Lang, fixture_lang, set_current};
+    use crate::i18n::{Lang, apply_language, fixture_lang};
     use serde_json::json;
     use std::sync::Arc;
     use wordcraft_doc::props::{CharProps, Rgb, TextColor};
@@ -103,12 +103,12 @@ mod tests {
         for rule in ["headingOrder", "contrast", "blankParagraphs", "blankRow", "blankColumn"] {
             assert!(report.iter().any(|i| i["rule"] == rule), "the fixture exercises {rule}");
         }
-        set_current(Lang::EN);
+        apply_language(Lang::EN);
         for issue in &report {
             let message = issue["issue"].as_str().unwrap();
             assert_eq!(accessibility_issue(issue["rule"].as_str().unwrap(), message), message);
         }
-        set_current(japanese());
+        apply_language(japanese());
         let shown = |rule: &str| {
             let issue = report.iter().find(|i| i["rule"] == rule).unwrap();
             accessibility_issue(rule, issue["issue"].as_str().unwrap())
@@ -118,7 +118,7 @@ mod tests {
         assert!(shown("blankRow").starts_with("表の 2 行目"));
         assert!(shown("blankColumn").starts_with("表の 2 列目"));
         assert!(shown("contrast").contains("必要な比率 4.5:1"));
-        set_current(Lang::EN);
+        apply_language(Lang::EN);
         assert_eq!(wordcraft_engine::cmd::accessibility::check(&doc), report);
         assert_eq!(serde_json::to_value(&doc).unwrap(), before);
     }
@@ -130,13 +130,13 @@ mod tests {
         let before = serde_json::to_value(&session.doc).unwrap();
         let result = session.run("review.issues", &json!({})).unwrap();
         let message = result.as_array().unwrap().iter().filter_map(|i| i["message"].as_str()).find(|m| m.starts_with("Repeated word:")).unwrap();
-        set_current(japanese());
+        apply_language(japanese());
         assert_eq!(proof_message(message), "単語が重複しています: \"café\"");
         assert_eq!(crate::canvas::issue_heading(&json!({"kind": "grammar", "message": message})), "単語が重複しています: \"café\"");
         let word = "あア亜 {word} \"café\"";
         let supplied = format!("Repeated word: \"{word}\"");
         assert_eq!(proof_message(&supplied), format!("単語が重複しています: \"{word}\""));
-        set_current(Lang::EN);
+        apply_language(Lang::EN);
         assert_eq!(proof_message(message), message);
         assert_eq!(proof_message(&supplied), supplied);
         assert_eq!(session.run("review.issues", &json!({})).unwrap(), result);
@@ -146,7 +146,7 @@ mod tests {
     #[test]
     /// Unknown message shapes remain readable rather than being partially interpolated.
     fn changed_or_malformed_checker_messages_keep_their_original_text() {
-        set_current(japanese());
+        apply_language(japanese());
         for (rule, message) in [
             ("headingOrder", "Heading level skipped (Heading {level} after Heading 1)"),
             ("blankRow", "Row あ of a table is empty: it looks like spacing"),
@@ -157,6 +157,6 @@ mod tests {
             assert_eq!(accessibility_issue(rule, message), message);
         }
         assert_eq!(proof_message("Repeated word: \"unfinished"), "Repeated word: \"unfinished");
-        set_current(Lang::EN);
+        apply_language(Lang::EN);
     }
 }
