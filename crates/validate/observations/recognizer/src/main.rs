@@ -68,6 +68,41 @@ struct Template {
     body: TokenStream,
 }
 
+// Per-substitution budget on expanded output bytes, charged before tokens
+// are cloned/emitted in substitute (FredApps #10792).
+const MAX_MACRO_EXPANSION_BYTES: usize = 1_048_576;
+
+struct ByteCounter(usize);
+
+impl std::fmt::Write for ByteCounter {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 = self.0.saturating_add(text.len());
+        Ok(())
+    }
+}
+
+// Byte size of a token's RAW spelling (a raw identifier keeps its `r#`
+// prefix, unlike the unrawed identity form), counted through a
+// non-allocating formatter so sizing a large literal does not copy it.
+fn token_tree_bytes(tree: &TokenTree) -> usize {
+    match tree {
+        TokenTree::Group(g) => g.stream().into_iter().fold(2usize, |acc, t| acc.saturating_add(token_tree_bytes(&t))),
+        _ => {
+            let mut counter = ByteCounter(0);
+            let _ = std::fmt::Write::write_fmt(&mut counter, format_args!("{tree}"));
+            counter.0
+        }
+    }
+}
+
+fn charge_expansion(budget: &mut usize, bytes: usize) -> Check<()> {
+    if bytes > *budget {
+        return Err("macro expansion budget exceeded".into());
+    }
+    *budget -= bytes;
+    Ok(())
+}
+
 // No repetition, alternative arms, nested matchers, or non-ident/literal fragments.
 // Every accepted template is instantiated and parsed, including unused definitions.
 fn template(mac: &Macro) -> Check<Template> {
@@ -135,10 +170,22 @@ fn instantiate(template: &Template, args: Option<TokenStream>) -> Check<TokenStr
     if input.is_some_and(|mut a| a.next().is_some()) {
         return Err("extra macro arguments".into());
     }
-    substitute(template.body.clone(), &captures)
+    // FredApps #10792: substitution is charged a proportional budget on
+    // expanded output size (see substitute), so one invocation whose body
+    // re-uses a large capture many times is rejected before the expanded
+    // bytes are allocated, not after they are copied.
+    let captures: HashMap<String, (TokenTree, usize)> = captures
+        .into_iter()
+        .map(|(name, value)| {
+            let bytes = token_tree_bytes(&value);
+            (name, (value, bytes))
+        })
+        .collect();
+    let mut budget = MAX_MACRO_EXPANSION_BYTES;
+    substitute(template.body.clone(), &captures, &mut budget)
 }
 
-fn substitute(stream: TokenStream, captures: &HashMap<String, TokenTree>) -> Check<TokenStream> {
+fn substitute(stream: TokenStream, captures: &HashMap<String, (TokenTree, usize)>, budget: &mut usize) -> Check<TokenStream> {
     let mut out = TokenStream::new();
     let mut input = stream.into_iter();
     while let Some(token) = input.next() {
@@ -147,10 +194,22 @@ fn substitute(stream: TokenStream, captures: &HashMap<String, TokenTree>) -> Che
                 let Some(TokenTree::Ident(name)) = input.next() else {
                     return Err("unsupported macro substitution".into());
                 };
-                out.extend([captures.get(&ident(&name)).ok_or("unknown macro capture")?.clone()]);
+                let (value, bytes) = captures.get(&ident(&name)).ok_or("unknown macro capture")?;
+                // Charge the captured token's expanded size BEFORE cloning it
+                // into the output: a body that re-uses one large literal many
+                // times is rejected once the charges pass the budget, having
+                // allocated only a bounded prefix of the expansion.
+                charge_expansion(budget, *bytes)?;
+                out.extend([value.clone()]);
             }
-            TokenTree::Group(g) => out.extend([TokenTree::Group(Group::new(g.delimiter(), substitute(g.stream(), captures)?))]),
-            token => out.extend([token]),
+            TokenTree::Group(g) => {
+                charge_expansion(budget, 2)?;
+                out.extend([TokenTree::Group(Group::new(g.delimiter(), substitute(g.stream(), captures, budget)?))]);
+            }
+            token => {
+                charge_expansion(budget, token_tree_bytes(&token))?;
+                out.extend([token]);
+            }
         }
     }
     Ok(out)
@@ -986,5 +1045,84 @@ mod cache_tests {
         assert_eq!(template_fingerprint(&left), template_fingerprint(&right));
         left.insert("a".into(), parse("macro_rules! a { ($name:literal) => { const N: u8 = $name; }; }"));
         assert_ne!(template_fingerprint(&left), template_fingerprint(&right));
+    }
+
+    #[test]
+    fn macro_substitution_budget_rejects_oversized_expansion_without_poisoning_cache() {
+        // FredApps #10792: re-using a ~64 KiB captured literal 64 times expands
+        // to ~4 MiB; the per-substitution 1 MiB budget rejects it before copying
+        // across both single-file and lib-seeded child-file audits without
+        // poisoning subsequent requests.
+        let mut cache = Cache::default();
+        let uses = vec!["$s"; 64].join(", ");
+        let def = format!("macro_rules! big {{ ($s:literal) => {{ const X: &[&str] = &[{uses}]; }}; }}\n");
+        let large = format!("\"{}\"", "a".repeat(65_536));
+        let good = json!({"lib.rs": &def, "child.rs": "big!(\"hi\");"});
+        let expected = cache.request(good.clone()).unwrap();
+
+        let single_oversized = format!("{def}big!({large});\n");
+        assert_eq!(cache.request(json!({"lib.rs": single_oversized})).unwrap_err(), "lib.rs: macro expansion budget exceeded");
+        assert_eq!(
+            cache.request(json!({"lib.rs": &def, "child.rs": format!("big!({large});")})).unwrap_err(),
+            "child.rs: macro expansion budget exceeded"
+        );
+        assert_eq!(cache.request(good).unwrap(), expected);
+
+        // The same template accepts a short literal, and an unused oversized
+        // capture is not charged because it is never emitted into the body.
+        cache.request(json!({"lib.rs": format!("{def}big!(\"hi\");\n")})).unwrap();
+        let unused_large = format!("\"{}\"", "a".repeat(MAX_MACRO_EXPANSION_BYTES + 1));
+        cache
+            .request(json!({"lib.rs": format!("macro_rules! ignore {{ ($s:literal) => {{ const X: u8 = 1; }}; }}\nignore!({unused_large});\n")}))
+            .unwrap();
+
+        // observation_contract! routes through instantiate and is bounded too.
+        let contract_oversized = format!(
+            "macro_rules! observation_contract {{ ($s:literal) => {{ const X: &str = $s; }}; }}\nfn f() {{ observation_contract!({unused_large}); }}\n"
+        );
+        assert_eq!(cache.request(json!({"lib.rs": contract_oversized})).unwrap_err(), "lib.rs: macro expansion budget exceeded");
+    }
+
+    #[test]
+    fn macro_substitution_budget_counts_raw_spelling_groups_and_boundary() {
+        let mut cache = Cache::default();
+
+        // Exact boundary for non-capture tokens + literal capture (`const X: &str = $s;` = 13 fixed bytes + 2 quotes).
+        let wrap = "macro_rules! wrap { ($s:literal) => { const X: &str = $s; }; }\n";
+        let at_limit = format!("\"{}\"", "a".repeat(MAX_MACRO_EXPANSION_BYTES - 15));
+        let over_limit = format!("\"{}\"", "a".repeat(MAX_MACRO_EXPANSION_BYTES - 14));
+        cache.request(json!({"lib.rs": format!("{wrap}wrap!({at_limit});\n")})).unwrap();
+        assert_eq!(cache.request(json!({"lib.rs": format!("{wrap}wrap!({over_limit});\n")})).unwrap_err(), "lib.rs: macro expansion budget exceeded");
+
+        // Adding a delimited group `($s)` adds exactly 2 bytes to the budget charge.
+        let wrap_group = "macro_rules! wrap { ($s:literal) => { const X: &str = ($s); }; }\n";
+        let group_at_limit = format!("\"{}\"", "a".repeat(MAX_MACRO_EXPANSION_BYTES - 17));
+        let group_over_limit = format!("\"{}\"", "a".repeat(MAX_MACRO_EXPANSION_BYTES - 16));
+        cache.request(json!({"lib.rs": format!("{wrap_group}wrap!({group_at_limit});\n")})).unwrap();
+        assert_eq!(
+            cache.request(json!({"lib.rs": format!("{wrap_group}wrap!({group_over_limit});\n")})).unwrap_err(),
+            "lib.rs: macro expansion budget exceeded"
+        );
+
+        // Definition-time dummy instantiation charges `AuditPlaceholder` (16 bytes) even when never invoked
+        // (`const A: &str = ""; const B: usize = $i;` = 29 fixed token bytes + 16-byte placeholder = 45).
+        let dummy_def = |pad: usize| {
+            let s = "a".repeat(pad);
+            format!("macro_rules! unused {{ ($i:ident) => {{ const A: &str = \"{s}\"; const B: usize = $i; }}; }}\n")
+        };
+        cache.request(json!({"lib.rs": dummy_def(MAX_MACRO_EXPANSION_BYTES - 45)})).unwrap();
+        assert_eq!(
+            cache.request(json!({"lib.rs": dummy_def(MAX_MACRO_EXPANSION_BYTES - 44)})).unwrap_err(),
+            "lib.rs: macro expansion budget exceeded"
+        );
+
+        // Raw identifier spelling counts `r#`: 1,047 uses of a 1,000-byte ident fit under 1 MiB,
+        // while adding `r#` (+2 bytes per use = +2,094 bytes) crosses the budget.
+        let uses = vec!["$i"; 1_047].join(", ");
+        let rep = format!("macro_rules! rep {{ ($i:ident) => {{ const X: &[usize] = &[{uses}]; }}; }}\n");
+        let plain_ident = "a".repeat(1_000);
+        let raw_ident = format!("r#{plain_ident}");
+        cache.request(json!({"lib.rs": format!("{rep}rep!({plain_ident});\n")})).unwrap();
+        assert_eq!(cache.request(json!({"lib.rs": format!("{rep}rep!({raw_ident});\n")})).unwrap_err(), "lib.rs: macro expansion budget exceeded");
     }
 }
