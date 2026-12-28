@@ -568,6 +568,17 @@ impl WordApp {
             colors::unpin(&mut self.ui.pinned_colors, &mut self.ui.recent_colors, color)?
         };
         let saved = if changed { self.flush_prefs() } else { None };
+        // The save takes in what another WordCraft process pinned meanwhile. When that filled the
+        // row, this pin comes off again, with one more save, and is refused as on a full row.
+        if changed && pinned {
+            let mut others = self.ui.pinned_colors.clone();
+            others.retain(|h| colors::parse(h) != colors::parse(color));
+            if let Err(full) = colors::pin(&mut others, color) {
+                self.ui.pinned_colors = others;
+                self.flush_prefs();
+                return Err(full);
+            }
+        }
         if changed && !matches!(saved, Some(Err(_))) {
             let hex = colors::parse(color).map(|c| format!("#{}", c.hex())).unwrap_or_default();
             let said = if pinned { tl!("Pinned {color}") } else { tl!("Unpinned {color}") };

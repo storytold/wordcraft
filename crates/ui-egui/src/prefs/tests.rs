@@ -309,6 +309,60 @@ fn pins_made_in_two_processes_are_both_kept() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two WordCraft processes on one profile both show eight pins, so both offer the ninth place: the one that
+/// pins first has it. The other's Pin is refused, and both processes and the file end with the same nine, also
+/// after the refused process saves again. Once an Unpin has freed the place, it goes the other way round.
+#[test]
+fn the_last_place_for_a_pin_goes_to_the_process_that_pins_first() {
+    let dir = store_dir("pinned-colours-last-place");
+    let ctx = crate::test_harness::context();
+    let mut earlier = app().with_settings(open(&dir));
+    earlier.ui.pinned_colors = (1..crate::colors::PINNED_MAX).map(|i| format!("{i:06X}")).collect();
+    assert_eq!(earlier.flush_prefs(), Some(Ok(())));
+    let nine = |last: &str| [earlier.ui.pinned_colors.clone(), vec![last.to_string()]].concat();
+    let in_file = || open(&dir).lock().get().pinned_colors.clone();
+    let [mut first, mut second, mut third] = [(); 3].map(|()| app().with_settings(open_now(&dir)));
+
+    first.run("ui.pinColor", json!({"color": "1F4E79"})).unwrap();
+    let r = second.run("ui.pinColor", json!({"color": "C00000"}));
+    assert!(r.is_err(), "the last place was taken: {r:?}");
+    assert!(second.status.is_none(), "nothing says that the colour was pinned");
+    second.save_prefs_step(&ctx);
+    assert_eq!(in_file(), nine("1F4E79"), "the pin that was saved first keeps the place");
+    assert_eq!(second.ui.pinned_colors, nine("1F4E79"), "the refused process shows it");
+    // The colour that has the place is no tenth pin, for a process that has not seen it yet either.
+    third.run("ui.pinColor", json!({"color": "#1f4e79"})).unwrap();
+    assert_eq!((in_file(), &third.ui.pinned_colors), (nine("1F4E79"), &nine("1F4E79")));
+
+    first.run("ui.pinColor", json!({"color": "1F4E79", "value": false})).unwrap();
+    // The second process sees that the place is free when it next saves a change.
+    crate::colors::push_recent(&mut second.ui.recent_colors, "408020");
+    second.save_prefs_step(&ctx);
+    second.run("ui.pinColor", json!({"color": "C00000"})).unwrap();
+    let r = first.run("ui.pinColor", json!({"color": "2E8B57"}));
+    assert!(r.is_err(), "the last place was taken again: {r:?}");
+    assert_eq!((in_file(), &first.ui.pinned_colors), (nine("C00000"), &nine("C00000")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where the preferences cannot be saved (here the file is a newer build's), a pin still holds for this
+/// run; the result and the status bar say that it was not saved, and why.
+#[test]
+fn a_pin_that_cannot_be_saved_holds_for_this_run() {
+    let dir = store_dir("pinned-colours-not-saved");
+    let (file, newer) = (dir.join("config.toml"), "schema_version = 1000\n");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&file, newer).unwrap();
+    let mut a = app().with_settings(open(&dir));
+    let r = a.run("ui.pinColor", json!({"color": "1F4E79"})).unwrap();
+    assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(false)), "{r}");
+    let (why, said) = (r["saveError"].as_str().unwrap_or_default(), a.status.as_ref().map(|s| s.text.as_str()).unwrap_or_default());
+    assert!(!why.is_empty() && said.contains(why), "the status bar says why: {said:?}, {r}");
+    assert_eq!(a.ui.pinned_colors, ["1F4E79".to_string()], "the pin holds for this run");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), newer, "the newer build's file is left alone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An Unpin in one WordCraft process stays done after another process on the same profile saves: the
 /// colour stays unpinned and in Recent Colors, in the file and in the later process, which pinned a colour
 /// of its own meanwhile. Unpin moves the colour from the pins to the recent colours, so both must be kept.

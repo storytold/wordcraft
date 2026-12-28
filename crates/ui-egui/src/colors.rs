@@ -144,7 +144,7 @@ pub fn pin(pinned: &mut Vec<String>, hex: &str) -> Result<bool, String> {
         return Ok(false);
     }
     if pins >= PINNED_MAX {
-        return Err(format!("at most {PINNED_MAX} colours can be pinned"));
+        return Err(crate::i18n::fmt(tl!("At most {max} colors can be pinned."), &[("max", &PINNED_MAX.to_string())]));
     }
     pinned.push(c.hex());
     Ok(true)
@@ -443,7 +443,7 @@ struct TablePick {
 /// selection mark, and only a primary click picks (the framework's default). With `pinned`, the
 /// table's first `pinned` cells are marked and named as pinned, a secondary click, like the
 /// context-menu key, asks for a cell's menu, and the keyboard lead follows a colour that Pin or
-/// Unpin moved.
+/// Unpin moved, or that another process's pin moved along while Pin was refused.
 fn swatch_table(ui: &mut Ui, name: &str, colors: &[Rgb], pinned: Option<usize>, per_row: usize, current: Option<Rgb>) -> TablePick {
     use craft::behavior::Preview;
     let pins = pinned.unwrap_or(0);
@@ -454,7 +454,7 @@ fn swatch_table(ui: &mut Ui, name: &str, colors: &[Rgb], pinned: Option<usize>, 
         if !craft::ui::runtime::measure::active(ui.ctx()) {
             ui.ctx().data_mut(|d| d.remove::<PinAsk>(focus_request));
         }
-        ask.and_then(|ask| colors.iter().position(|c| *c == ask.color).filter(|&at| (at < pins) == ask.pinned))
+        ask.and_then(|ask| colors.iter().position(|c| *c == ask.color))
     } else {
         None
     };

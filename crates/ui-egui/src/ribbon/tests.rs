@@ -784,6 +784,21 @@ fn focused_swatch(h: &Harness) -> Option<String> {
     h.query_all(By::new().role(Role::ListBoxOption)).find(|n| n.accesskit_node().is_focused()).and_then(|n| n.accesskit_node().label())
 }
 
+/// The names of the Recent Colors swatches, in order.
+fn recent_cells(h: &Harness) -> Vec<String> {
+    use egui::accesskit::Role;
+    h.get_by_role_and_label(Role::ListBox, "Recent Colors")
+        .query_all(By::new().role(Role::ListBoxOption))
+        .filter_map(|n| n.accesskit_node().label())
+        .collect()
+}
+
+/// Whether a screen reader hears `said` from a polite live region (the status bar): a node in it has that name.
+fn heard(h: &Harness, said: &str) -> bool {
+    h.query_all_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite))
+        .any(|region| region.query_all_by(|n| n.label().as_deref() == Some(said) || n.value().as_deref() == Some(said)).next().is_some())
+}
+
 /// #7938: the Font Color drop-down shows its swatches in sections under visible captions, in order: Automatic,
 /// Theme Colors, Standard Colors, Recent Colors, then More Colors….
 #[test]
@@ -905,17 +920,6 @@ fn a_recent_colour_pins_from_its_menu_and_applies_its_exact_colour() {
     let colour = |h: &Harness| wordcraft_engine::cmd::format::state(&h.state().session).get("color").cloned();
     let before = colour(&h);
     let menu_item = |h: &Harness, name: &str| h.query_all(By::new().role(Role::MenuItem).label(name)).next().is_some();
-    let recent_cells = |h: &Harness| -> Vec<String> {
-        h.get_by_role_and_label(Role::ListBox, "Recent Colors")
-            .query_all(By::new().role(Role::ListBoxOption))
-            .filter_map(|n| n.accesskit_node().label())
-            .collect()
-    };
-    // What a screen reader hears from a polite live region (the status bar): a node in it named `said`.
-    let heard = |h: &Harness, said: &str| {
-        h.query_all_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite))
-            .any(|region| region.query_all_by(|n| n.label().as_deref() == Some(said) || n.value().as_deref() == Some(said)).next().is_some())
-    };
 
     click_button(&mut h, &font_color_options());
     h.get_by_label("#1F4E79").click_secondary();
@@ -1034,6 +1038,43 @@ fn keyboard_pin_keeps_the_focus_on_the_pinned_colour() {
     crate::test_harness::frames(&mut h, 3);
     assert_eq!(focused_swatch(&h).as_deref(), Some("#C0FFEE"), "the dialog's restore does not trap navigation");
     assert_eq!((colour(&h), h.state().session.undo_depth()), before, "the dialog pin does not change the document");
+}
+
+/// Another WordCraft process pins a ninth colour while this one, which shows eight pins, has a swatch's menu
+/// open: Pin is refused, the status bar says why, and the row shows the other process's pin. The focus stays
+/// on the colour, which that pin moved along.
+#[test]
+fn pin_says_why_when_another_process_took_the_last_place() {
+    use egui::accesskit::Role;
+    let dir = std::env::temp_dir().join(format!("wc-ribbon-last-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let start = || {
+        // No save delay: a save that was still due would take in the other process's pin before Pin is chosen.
+        let options = craft::settings::OpenOptions::new(craft::settings::Location::Dir(dir.clone())).debounce(std::time::Duration::ZERO);
+        let settings = craft::settings::SharedSettings::new(craft::settings::SettingsStore::open_with(options).0);
+        WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default()).with_settings(settings)
+    };
+    let mut other = start();
+    other.ui.pinned_colors = (1..crate::colors::PINNED_MAX).map(|i| format!("{i:06X}")).collect();
+    other.ui.recent_colors = vec!["7A3EC8".into()];
+    assert_eq!(other.flush_prefs(), Some(Ok(())));
+
+    let mut h = tab_harness(start(), "Home");
+    click_button(&mut h, &font_color_options());
+    h.get_by_label("#7A3EC8").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.query_all(By::new().role(Role::MenuItem).label("Pin")).next().is_some(), "eight pins show, so the menu offers Pin");
+    other.run("ui.pinColor", json!({"color": "1F4E79"})).unwrap();
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+
+    assert!(heard(&h, "At most 9 colors can be pinned."), "the status bar's live region says why");
+    let cells = recent_cells(&h);
+    assert_eq!(cells[cells.len() - 2..], ["#1F4E79, pinned", "#7A3EC8"], "the row shows the pin that took the place: {cells:?}");
+    assert_eq!(focused_swatch(&h).as_deref(), Some("#7A3EC8"), "the focus stays on the colour");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn first_cell_shading(app: &WordApp) -> Option<wordcraft_doc::Rgb> {
