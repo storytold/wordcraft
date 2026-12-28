@@ -878,7 +878,7 @@ fn normalize_cell_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wordcraft_doc::para::{OBJ, ShapeKind};
+    use wordcraft_doc::para::ShapeKind;
     use wordcraft_doc::{Part, Table, para_block};
 
     /// A nested table of a pasted cell is judged on its own style's fill, not on the light
@@ -941,20 +941,25 @@ mod tests {
     #[test]
     fn fragment_no_fill_textbox_uses_destination_cell_shading_and_keeps_solid_fill() {
         let make_frag = |box_fill: Option<Fill>| {
-            let mut p = Paragraph::with_text(&OBJ.to_string(), CharProps::default());
-            p.objects.push(InlineObject::Shape {
-                kind: ShapeKind::TextBox,
-                w: 120.0,
-                h: 40.0,
-                fill: box_fill,
-                stroke: None,
-                stroke_width: 0.0,
-                float: Default::default(),
-                story: Some(10),
-                freeform: None,
-                effects: Default::default(),
-                extra: Default::default(),
-            });
+            let mut p = Paragraph::new();
+            p.insert_object(
+                0,
+                InlineObject::Shape {
+                    kind: ShapeKind::TextBox,
+                    w: 120.0,
+                    h: 40.0,
+                    fill: box_fill,
+                    stroke: None,
+                    stroke_width: 0.0,
+                    float: Default::default(),
+                    story: Some(10),
+                    freeform: None,
+                    effects: Default::default(),
+                    extra: Default::default(),
+                },
+                &CharProps::default(),
+            )
+            .unwrap();
             let mut box_p = Paragraph::with_text("FragBox", CharProps { color: Some(TextColor::Rgb(Rgb::WHITE)), ..Default::default() });
             box_p.mark.color = Some(TextColor::Rgb(Rgb::WHITE));
             let mut frag = Fragment::default();
@@ -978,5 +983,19 @@ mod tests {
         normalize_fragment(&doc, &at, &mut white_fill_frag);
         let white_fill_p = white_fill_frag.parts.get(&10).unwrap().blocks[0].as_para().unwrap();
         assert_eq!(white_fill_p.props_of_char(0).color, None);
+
+        // A no-fill box inline in a white-shaded paragraph takes that paragraph's backdrop, not the
+        // black cell around it: the white text must not stay white on white.
+        let mut doc = Document::default();
+        let mut t = Table::new(1, 1, 400.0);
+        t.rows[0].cells[0].props.shading = Some(Rgb::BLACK);
+        let mut cell_p = Paragraph::new();
+        cell_p.props.shading = Some(Rgb::WHITE);
+        t.rows[0].cells[0].blocks = vec![para_block(cell_p)];
+        doc.body = vec![Arc::new(Block::Table(t))];
+        let mut shaded_frag = make_frag(None);
+        normalize_fragment(&doc, &at, &mut shaded_frag);
+        let shaded_p = shaded_frag.parts.get(&10).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(shaded_p.props_of_char(0).color, None);
     }
 }

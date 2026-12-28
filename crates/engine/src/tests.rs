@@ -3391,11 +3391,11 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
         }),
     );
     assert_eq!(props_at(&s, 0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
-    assert_eq!(
-        props_at(&s, 6).color,
-        Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)),
-        "black text on black page gets explicit contrasting colour"
-    );
+    let Some(wordcraft_doc::TextColor::Rgb(replaced)) = props_at(&s, 6).color else {
+        panic!("black text on black page gets an explicit contrasting colour: {:?}", props_at(&s, 6).color);
+    };
+    let ratio = cmd::accessibility::contrast_ratio(replaced, wordcraft_doc::Rgb::BLACK);
+    assert!(ratio >= 4.5, "replacement {replaced:?} on the black page: {ratio:.2}:1");
     let layout = s.layout();
     let draws = wordcraft_layout::display::page_display(&s.doc, &layout.pages[0], &Default::default());
     let drawn_colors: Vec<(&str, wordcraft_doc::Rgb)> = draws
@@ -3707,7 +3707,9 @@ fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
     s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("WhiteUl".into());
     run(&mut s, "edit.paste", json!({"text": "UL", "html": r#"<span style="text-decoration:underline">UL</span>"#}));
     let ul = props_at(&s, 0).underline_color;
-    assert_eq!(ul, Some(Rgb::BLACK), "inherited white underline color must be overridden to black: {ul:?}");
+    let ul = ul.expect("inherited white underline colour must be overridden by an explicit colour");
+    let ratio = cmd::accessibility::contrast_ratio(ul, Rgb::WHITE);
+    assert!(ratio >= 4.5, "underline {ul:?} on the white page: {ratio:.2}:1");
 
     // 9. Paste as Nested Table at MAX_TABLE_DEPTH flattens the table before contrast normalization.
     let mut s = self::s();
@@ -3818,27 +3820,32 @@ fn paste_contrast_canvas_and_nested_text_boxes() {
     }));
     assert_eq!(make_canvas_case(Some(grad), None), Some(TextColor::Rgb(Rgb::WHITE)));
 
-    // 2. Inline no-fill text box inside a black parent text box inherits parent backdrop.
-    let mut s = self::s();
-    let outer = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
-    s.doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("", CharProps::default())));
-    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1], "off": 0}}));
-    let inner = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
-    let mut inner_obj = s.doc.body.pop().unwrap().as_para().unwrap().objects[0].clone();
-    let body_p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
-    if let InlineObject::Shape { fill, .. } = &mut body_p.objects[0] {
-        *fill = Some(Fill::solid(Rgb::BLACK));
-    }
-    if let InlineObject::Shape { fill, float, .. } = &mut inner_obj {
-        *fill = None;
-        float.wrap = Wrap::Inline;
-    }
-    let outer_end = s.doc.end_of(wordcraft_doc::StoryRef::Part(outer));
-    s.doc.insert_object(&outer_end, inner_obj, &CharProps::default()).unwrap();
-    run(&mut s, "caret.set", json!({"pos": {"story": {"part": inner}, "path": [0], "off": 0}}));
-    run(&mut s, "edit.paste", json!({"text": "Inner", "html": r#"<span style="color:#ffffff">Inner</span>"#}));
-    let inner_p = s.doc.para(wordcraft_doc::StoryRef::Part(inner), &wordcraft_doc::Path::top(0)).unwrap();
-    assert_eq!(inner_p.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+    // 2. Inline no-fill text box inside a parent text box inherits the parent's backdrop: white
+    // text is kept in a black parent and cleared in a white one, so a black parent that was not
+    // found (unknown backdrop, text kept) cannot pass for a resolved one.
+    let nested_inline_case = |parent_fill: Rgb| {
+        let mut s = self::s();
+        let outer = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+        s.doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("", CharProps::default())));
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1], "off": 0}}));
+        let inner = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+        let mut inner_obj = s.doc.body.pop().unwrap().as_para().unwrap().objects[0].clone();
+        let body_p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        if let InlineObject::Shape { fill, .. } = &mut body_p.objects[0] {
+            *fill = Some(Fill::solid(parent_fill));
+        }
+        if let InlineObject::Shape { fill, float, .. } = &mut inner_obj {
+            *fill = None;
+            float.wrap = Wrap::Inline;
+        }
+        let outer_end = s.doc.end_of(wordcraft_doc::StoryRef::Part(outer));
+        s.doc.insert_object(&outer_end, inner_obj, &CharProps::default()).unwrap();
+        run(&mut s, "caret.set", json!({"pos": {"story": {"part": inner}, "path": [0], "off": 0}}));
+        run(&mut s, "edit.paste", json!({"text": "Inner", "html": r#"<span style="color:#ffffff">Inner</span>"#}));
+        s.doc.para(wordcraft_doc::StoryRef::Part(inner), &wordcraft_doc::Path::top(0)).unwrap().props_of_char(0).color
+    };
+    assert_eq!(nested_inline_case(Rgb::BLACK), Some(TextColor::Rgb(Rgb::WHITE)));
+    assert_eq!(nested_inline_case(Rgb::WHITE), None);
 
     // 3. Cyclic pair of no-fill text boxes (`cyc_a` inside white `outer` and `cyc_b`, `cyc_b` inside `cyc_a`)
     // cannot establish a backdrop and skips clearing white without infinite recursion.
