@@ -802,9 +802,24 @@ impl FormulaPass {
         let own = t.rows.get(r).and_then(|row| row.cells.get(c));
         let fallback = t.rows.iter().flat_map(|row| &row.cells).take(100);
         for cell in own.into_iter().chain(fallback) {
-            self.cell_bytes(cell)?;
-            if let Some(lang) = cell_lang(doc, cell) {
+            if let Some(lang) = self.lookup_cell_lang(doc, cell)? {
                 return Ok(Some(lang));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`cell_lang`], charging only the blocks examined up to the paragraph that supplies the language.
+    fn lookup_cell_lang(&self, doc: &Document, cell: &Cell) -> Result<Option<String>, CmdError> {
+        if cell.blocks.is_empty() {
+            self.visit(1)?;
+        }
+        for block in &cell.blocks {
+            self.visit(1)?;
+            let Some(para) = block.as_para() else { continue };
+            self.paragraph_bytes(para)?;
+            if contributes_text(para) {
+                return Ok(super::para_lang(doc, para));
             }
         }
         Ok(None)
@@ -839,11 +854,21 @@ fn bookmark_operand_lang(doc: &Document, para: &wordcraft_doc::Paragraph) -> Opt
 
 /// First paragraph contributing non-blank plain text, without expanding its field results.
 fn cell_lang(doc: &Document, cell: &Cell) -> Option<String> {
-    let para = cell.blocks.iter().filter_map(|b| b.as_para()).find(|p| {
-        p.text.chars().any(|ch| ch != wordcraft_doc::para::OBJ && !ch.is_whitespace())
-            || p.objects.iter().any(|obj| !obj.plain_text().trim().is_empty())
-    })?;
+    let para = cell.blocks.iter().filter_map(|b| b.as_para()).find(|p| contributes_text(p))?;
     super::para_lang(doc, para)
+}
+
+fn contributes_text(p: &wordcraft_doc::Paragraph) -> bool {
+    p.text.chars().any(|ch| ch != wordcraft_doc::para::OBJ && !ch.is_whitespace()) || p.objects.iter().any(|obj| !obj.plain_text().trim().is_empty())
+}
+
+/// The byte length of a paragraph's plain text, with each field result in place of its marker.
+/// Call it only after the paragraph has been charged to the pass.
+fn expanded_len(p: &wordcraft_doc::Paragraph) -> usize {
+    let obj = wordcraft_doc::para::OBJ;
+    let markers = p.text.chars().filter(|&ch| ch == obj).count();
+    let results = p.objects.iter().take(markers).fold(0usize, |n, o| n.saturating_add(o.plain_text().len()));
+    (p.len().saturating_sub(markers * obj.len_utf8())).saturating_add(results)
 }
 
 /// Where the formula's cell sits.
@@ -859,13 +884,23 @@ struct Here<'a> {
 
 impl Here<'_> {
     fn cell_number(&self, c: &Cell) -> Result<Option<f64>, CmdError> {
-        let bytes = self.pass.cell_bytes(c)?;
+        // The charge counts stored markers; the parsing limit below counts the text as read.
+        self.pass.cell_bytes(c)?;
         // A single paragraph can be read in place, even when padded with lots of whitespace.
         let plain = match c.blocks.as_slice() {
             [block] => block.as_para().filter(|p| p.objects.is_empty()).map(|p| p.text.trim()),
             _ => None,
         };
-        if plain.map_or(bytes, str::len) > 1024 {
+        let text_len = plain.map_or_else(
+            || {
+                // Paragraphs are joined by one separator each.
+                let paras = c.blocks.iter().filter_map(|b| b.as_para());
+                let (count, len) = paras.fold((0usize, 0usize), |(n, len), p| (n + 1, len.saturating_add(expanded_len(p))));
+                len.saturating_add(count.saturating_sub(1))
+            },
+            str::len,
+        );
+        if text_len > 1024 {
             return Ok(None);
         }
         let lang = self.doc.and_then(|doc| cell_lang(doc, c));
@@ -1849,6 +1884,45 @@ mod tests {
         pass.visit(MAX_CELL_VISITS - 4).unwrap();
         assert_eq!(evaluate_field_in(t, Some(&doc), None, 0, 1, "=1", &pass), Err(CmdError::Failed("Formula too complex".into())));
         assert_eq!(evaluate_field_with(t, Some(&doc), None, 0, 1, "=1"), Ok("1".into()));
+    }
+
+    fn doc_with_field_in_first_cell(result: String) -> Document {
+        let mut doc = Document::from_text("After");
+        doc.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(table(&[&["", ""]]))));
+        let pos = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0);
+        let field = InlineObject::Field { instr: "TITLE".into(), result, locked: true, dirty: false, code: false, form: String::new() };
+        doc.insert_object(&pos, field, &Default::default()).unwrap();
+        doc
+    }
+
+    #[test]
+    fn output_language_lookup_charges_only_the_paragraphs_it_examines() {
+        let doc = Document::from_text("x");
+        let mut cell = Cell::with_text("Hello");
+        cell.blocks.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&"x".repeat(1024 * 1024), Default::default())));
+        let pass = FormulaPass::default();
+        // Charging the whole cell would cost 1,024 units each time and exceed the limit.
+        for _ in 0..200 {
+            pass.lookup_cell_lang(&doc, &cell).unwrap();
+        }
+        // A blank paragraph the lookup has to pass is still charged.
+        let mut blank_first = Cell::with_text(&" ".repeat(1024 * 1024));
+        blank_first.blocks.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("x", Default::default())));
+        assert_eq!(
+            (0..200).try_for_each(|_| pass.lookup_cell_lang(&doc, &blank_first).map(drop)),
+            Err(CmdError::Failed("Formula too complex".into()))
+        );
+    }
+
+    #[test]
+    fn a_field_result_at_the_parsing_limit_is_read() {
+        let at_limit = format!("{}1", " ".repeat(1023));
+        let doc = doc_with_field_in_first_cell(at_limit);
+        let t = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(evaluate_field_with(t, Some(&doc), None, 0, 1, "=SUM(A1:A1)"), Ok("1".into()));
+        let past = doc_with_field_in_first_cell(format!("{}1", " ".repeat(1024)));
+        let t = past.table(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(evaluate_field_with(t, Some(&past), None, 0, 1, "=SUM(A1:A1)"), Ok("0".into()));
     }
 
     #[test]
