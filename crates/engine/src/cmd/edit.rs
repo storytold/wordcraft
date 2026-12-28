@@ -789,7 +789,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 // alone: a sequence that strands or duplicates a control boundary blocks
                 // the match, while a removal taking a whole control is allowed through.
                 // Blocked matches are skipped before counting or curling later quotes.
-                let blocked = !identity && control_sequence_blocked(s, story, &a, &b, &objects);
+                let blocked =
+                    !identity && (control_sequence_blocked(s, story, &a, &b, &objects) || perm_sequence_blocked(s, story, &a, &b, &objects));
                 let keep = smart && same_objects && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
                     if keep {
@@ -919,6 +920,85 @@ fn control_sequence_blocked(s: &Session, story: StoryRef, a: &Pos, b: &Pos, obje
     })
 }
 
+/// Whether the marker sequence a match's replacement would land strands a range-permission
+/// (Restrict Editing exception) start that stands outside the match. Fragment balancing
+/// judges permission markers within the fragment alone: an end captured without its start
+/// is dropped there, which is right for the copy — but when the end's own start stands
+/// before the match and survives it, dropping the end leaves that start open, and an open
+/// start runs to the end of the story, widening the exception it was captured from. Judge
+/// the landed sequence in document context, as for controls: the match is blocked when a
+/// start that was closed before it would land unclosed, or closed only by a later end.
+fn perm_sequence_blocked(s: &Session, story: StoryRef, a: &Pos, b: &Pos, objects: &[(usize, Pos)]) -> bool {
+    use wordcraft_doc::InlineObject;
+    // The story's permission markers in document order: (position, id, is_start).
+    let mut marks: Vec<(Pos, u32, bool)> = Vec::new();
+    for path in s.doc.para_paths(story) {
+        let Some(p) = s.doc.para(story, &path) else { continue };
+        for (off, o) in p.objects_with_offsets() {
+            match o {
+                InlineObject::PermStart { id, .. } => marks.push((Pos { story, path: path.clone(), off }, *id, true)),
+                InlineObject::PermEnd { id } => marks.push((Pos { story, path: path.clone(), off }, *id, false)),
+                _ => {}
+            }
+        }
+    }
+    if marks.is_empty() {
+        return false;
+    }
+    // Pair a marker sequence (indices into `marks`) the way Document::perm_ranges does —
+    // an end closes the latest open start of its id — returning, per slot holding a start,
+    // the slot of its end.
+    let pair = |seq: &[usize]| -> Vec<Option<usize>> {
+        let mut open: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+        let mut ends: Vec<Option<usize>> = vec![None; seq.len()];
+        for (slot, &mi) in seq.iter().enumerate() {
+            let (_, id, is_start) = marks[mi];
+            if is_start {
+                open.entry(id).or_default().push(slot);
+            } else if let Some(start_slot) = open.get_mut(&id).and_then(Vec::pop) {
+                ends[start_slot] = Some(slot);
+            }
+        }
+        ends
+    };
+    let all: Vec<usize> = (0..marks.len()).collect();
+    let orig_ends = pair(&all);
+    // The fragment's permission markers, balanced within the fragment the way
+    // balance_perm_markers leaves them: only markers forming complete pairs land.
+    let captured: Vec<usize> = objects.iter().filter_map(|(_, pos)| marks.iter().position(|(p, _, _)| p == pos)).collect();
+    let cap_ends = pair(&captured);
+    let mut paired = vec![false; captured.len()];
+    for (slot, end) in cap_ends.iter().enumerate() {
+        if let Some(e) = end {
+            paired[slot] = true;
+            paired[*e] = true;
+        }
+    }
+    let survivors: Vec<usize> = captured.iter().zip(&paired).filter(|(_, p)| **p).map(|(mi, _)| *mi).collect();
+    // The landed sequence: markers before the match, the fragment's survivors, markers
+    // from the match's end on. Markers the match takes and the fragment does not land
+    // are gone.
+    let mut landed: Vec<usize> = Vec::new();
+    landed.extend((0..marks.len()).filter(|&mi| marks[mi].0 < *a));
+    landed.extend(survivors);
+    landed.extend((0..marks.len()).filter(|&mi| marks[mi].0 >= *b));
+    let landed_ends = pair(&landed);
+    // A start that was closed before the match and still stands is harmed when it lands
+    // unclosed, or closed by an end that stood later than its own.
+    for (mi, orig_end) in orig_ends.iter().enumerate() {
+        let Some(orig_end) = orig_end else { continue };
+        if !marks[mi].2 {
+            continue;
+        }
+        let Some(slot) = landed.iter().position(|&m| m == mi) else { continue };
+        match landed_ends[slot] {
+            None => return true,
+            Some(e) if landed[e] > *orig_end => return true,
+            _ => {}
+        }
+    }
+    false
+}
 fn read_opts(s: &mut Session, v: &Value) {
     // A new search changes what Reading Highlight marks.
     s.find.highlights = None;

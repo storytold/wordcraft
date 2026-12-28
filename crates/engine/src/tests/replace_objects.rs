@@ -514,3 +514,23 @@ fn replace_all_object_match_spanning_paragraphs_preserves_following_paragraph_pr
     assert_eq!(s.doc.body[1].as_para().unwrap().props, p1_before);
     assert_eq!(s.doc.body[2].as_para().unwrap().props, p2_before);
 }
+
+#[test]
+fn captured_permission_end_keeps_its_start_closed() {
+    // Toaster: a capture holding a permission END but not its start — fragment
+    // balancing drops the unmatched end, which would leave the start standing before
+    // the match open, and an open start runs to the end of the story, widening the
+    // exception. The match is blocked instead, like a stranded control boundary.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"abcd tail"}));
+    s.doc.insert_object(&Pos::body(0, 3), InlineObject::PermEnd { id: 1 }, &Default::default()).unwrap();
+    s.doc
+        .insert_object(&Pos::body(0, 0), InlineObject::PermStart { id: 1, group: String::new(), editor: "a@x".into() }, &Default::default())
+        .unwrap();
+    let before = s.doc.perm_ranges();
+    assert_eq!(before.len(), 1);
+    let result = run(&mut s, "edit.replaceAll", json!({"text":"(c\\u{fffc})","with":"[$1]","regex":true}));
+    assert_eq!(result["replaced"], 0, "the match is blocked: {result}");
+    let ranges = s.doc.perm_ranges();
+    assert_eq!(ranges, before, "the exception still ends where it did");
+}
