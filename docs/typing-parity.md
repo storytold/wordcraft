@@ -495,11 +495,13 @@ address are checked (`address_after_a_wide_space_is_an_internet_token`, in craft
   paragraphs right to left; Ctrl with the left Shift key makes them left to right (the physical
   Control key on macOS too). The pair acts when it is let go, and not at all when another key,
   typed text, a pointer button or the wheel came while it was held, or with Alt or ⌘ down, so
-  Ctrl+Shift shortcuts and AltGr are unaffected; in paragraphs that already read that way it is no
+  Ctrl+Shift shortcuts and AltGr are unaffected: Ctrl+Shift+Z on Windows and Linux only redoes, and
+  a key held from before the pair counts too. In paragraphs that already read that way it is no
   edit. It runs `para.rtl` and `para.ltr`. As described for Word in #4553; not compared side by
   side, and where the system switches keyboard layout on Ctrl+Shift, both happen (#4553,
   `control_with_one_shift_key_sets_the_paragraph_direction`,
-  `control_shift_with_anything_in_between_leaves_the_direction_alone`).
+  `control_shift_with_anything_in_between_leaves_the_direction_alone`,
+  `control_shift_z_redoes_and_leaves_the_direction_alone`).
 - A table inserted in a right-to-left paragraph is a right-to-left table (its first cell at the
   right), as in Word, so Tab moves to the cell on the left (the next one in reading order) and
   Shift+Tab back; in a left-to-right table Tab still moves right (#2634,

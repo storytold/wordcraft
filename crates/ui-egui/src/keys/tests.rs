@@ -1890,3 +1890,114 @@ fn control_shift_under_a_dialog_leaves_the_document_alone() {
     control_shift(&mut h, Key::ShiftRight, |_, _| {});
     assert!(!reads_rtl(&h));
 }
+
+/// Control alone as egui reports it on Windows and Linux, where it is the Mod key.
+fn control_mod() -> Modifiers {
+    Modifiers { ctrl: true, command: true, ..Default::default() }
+}
+
+/// An app on `os`'s shell with the keyboard on the page and a typed word, right to left when `rtl`, with two
+/// undone steps to redo.
+fn redo_app(os: craft::host::target::Os, rtl: bool) -> H {
+    let mut h = alt_frame_app();
+    craft::ui::testing::windows::set_os(&h.ctx, os);
+    run(&mut h, "text.insert", json!({"text": "word"}));
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    crate::test_harness::frames(&mut h, 2);
+    if rtl {
+        run(&mut h, "para.rtl", json!({}));
+    }
+    run(&mut h, "format.bold", json!({}));
+    run(&mut h, "format.italic", json!({}));
+    run(&mut h, "edit.undo", json!({}));
+    run(&mut h, "edit.undo", json!({}));
+    assert!(h.state().session.can_redo());
+    h
+}
+
+/// #4553: off macOS Ctrl+Shift+Z is Redo, a press the key stage takes out of egui's input before the page reads it.
+/// The hold it was pressed in still sets no direction, whichever Shift key it is and whether the keys arrive a frame
+/// apart or in one batch: the paragraph keeps its direction, the press redoes one step and the rest can be redone.
+#[test]
+fn control_shift_z_redoes_and_leaves_the_direction_alone() {
+    use craft::host::target::Os;
+    let ctrl = control_mod();
+    let both = Modifiers { shift: true, ..ctrl };
+    for os in [Os::Windows, Os::Linux] {
+        for (shift, rtl) in [(Key::ShiftRight, false), (Key::ShiftLeft, true)] {
+            for batched in [false, true] {
+                let at = format!("{os:?} {shift:?} batched {batched}");
+                let mut h = redo_app(os, rtl);
+                let steps = h.state().session.undo_depth();
+                let events = vec![
+                    (ctrl, key_event(Key::ControlLeft, true, ctrl)),
+                    (both, key_event(shift, true, both)),
+                    (both, key_event(Key::Z, true, both)),
+                    (both, key_event(Key::Z, false, both)),
+                    (ctrl, key_event(shift, false, ctrl)),
+                    (Modifiers::NONE, key_event(Key::ControlLeft, false, Modifiers::NONE)),
+                ];
+                if batched {
+                    batch_frame(&mut h, events.into_iter().flat_map(|(m, e)| [egui::Event::ModifiersChanged(m), e]).collect());
+                } else {
+                    for (m, e) in events {
+                        mods_frame(&mut h, m, vec![e]);
+                    }
+                }
+                crate::test_harness::frames(&mut h, 2);
+                assert_eq!(reads_rtl(&h), rtl, "{at}: the direction");
+                assert_eq!(h.state().session.undo_depth(), steps + 1, "{at}: one step redone, none added");
+                assert!(h.state().session.can_redo(), "{at}: the rest can still be redone");
+            }
+        }
+    }
+}
+
+/// #4553: a key held from before the pair makes the hold that key's business, also when it is let go first.
+#[test]
+fn control_shift_over_a_held_key_leaves_the_direction_alone() {
+    let mut h = direction_app();
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ArrowLeft, true, Modifiers::NONE)]);
+    control_shift(&mut h, Key::ShiftRight, |h, both| mods_frame(h, both, vec![key_event(Key::ArrowLeft, false, both)]));
+    assert!(!reads_rtl(&h));
+    control_shift(&mut h, Key::ShiftRight, |_, _| {});
+    assert!(reads_rtl(&h), "the next hold, on its own, sets it");
+}
+
+/// #4553: the keys are followed while the window draws no page (Reading Mode) too. A Shift key let go there is let
+/// go for the page: the Ctrl key let go back on the page ends no pair. And a key pressed there makes the hold that
+/// key's, as on the page.
+#[test]
+fn control_shift_is_followed_off_the_page() {
+    let ctrl = control_held();
+    let both = Modifiers { shift: true, ..ctrl };
+    // Holds the pair on the page, runs `off_page` in Reading Mode and comes back to the page with the keyboard on it.
+    let hold_and_leave = |off_page: &dyn Fn(&mut H)| {
+        let mut h = direction_app();
+        mods_frame(&mut h, ctrl, vec![key_event(Key::ControlLeft, true, ctrl)]);
+        mods_frame(&mut h, both, vec![key_event(Key::ShiftRight, true, both)]);
+        run(&mut h, "view.readMode", json!({}));
+        crate::test_harness::frames(&mut h, 2);
+        assert!(h.state().session.view.read_mode);
+        off_page(&mut h);
+        run(&mut h, "view.printLayout", json!({}));
+        crate::test_harness::frames(&mut h, 2);
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        crate::test_harness::frames(&mut h, 2);
+        assert!(h.state().canvas.focused(&ctx), "the page has the keyboard again");
+        h
+    };
+    let mut h = hold_and_leave(&|h| mods_frame(h, ctrl, vec![key_event(Key::ShiftRight, false, ctrl)]));
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+    assert!(!reads_rtl(&h), "Shift let go off the page");
+    let mut h = hold_and_leave(&|h| mods_frame(h, both, vec![key_event(Key::F9, true, both), key_event(Key::F9, false, both)]));
+    mods_frame(&mut h, ctrl, vec![key_event(Key::ShiftRight, false, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+    assert!(!reads_rtl(&h), "a key pressed off the page");
+    // The same hold with nothing off the page does set it: the cases above were not refused for another reason.
+    let mut h = hold_and_leave(&|_| {});
+    mods_frame(&mut h, ctrl, vec![key_event(Key::ShiftRight, false, ctrl)]);
+    assert!(reads_rtl(&h));
+}

@@ -6,6 +6,10 @@
 //! came while it was held, so every shortcut that starts with Ctrl+Shift keeps its own meaning. The
 //! keymap has no binding for two modifiers alone, nor for one side of a modifier, so the pair is
 //! read here from the physical key events; it runs the registered `para.rtl` and `para.ltr`.
+//!
+//! A press the key stage takes out of egui's input (Redo's Ctrl+Shift+Z off macOS) is no event here, so
+//! the key stage is asked too (`keys::keyed`, `keys::held`). The keys are read in every frame the
+//! window draws; the pair acts only as the page is drawn.
 
 use egui::{Event, Key};
 use serde_json::json;
@@ -25,6 +29,11 @@ pub(crate) struct DirectionChord {
     spoiled: bool,
     /// The frame whose events were read last: a frame drawn in several passes is read once.
     frame: Option<u64>,
+    /// The last frame read knew nothing of a Ctrl or Shift key held here: neither its modifier nor an event of it.
+    ctrl_unseen: bool,
+    shift_unseen: bool,
+    /// The direction a pair let go in that frame asks for, until the page takes it; the next frame's reading drops it.
+    pending: Option<bool>,
 }
 
 impl DirectionChord {
@@ -56,6 +65,32 @@ impl DirectionChord {
 
     fn release_all(&mut self) {
         *self = Self { frame: self.frame, ..Self::default() };
+    }
+
+    /// Lets go of the Ctrl or Shift keys whose release was never read. `ctrl` and `shift` say whether the frame's
+    /// input still knows of the key: its modifier is reported down, or an event of the key came. A key is let go
+    /// after two frames in a row that know nothing of it, as a key's event and the change of the modifiers it makes
+    /// may arrive a frame apart, in either order.
+    fn keep(&mut self, ctrl: bool, shift: bool) {
+        let held = *self;
+        if !ctrl && std::mem::replace(&mut self.ctrl_unseen, true) {
+            self.ctrl_left = false;
+            self.ctrl_right = false;
+        }
+        if !shift && std::mem::replace(&mut self.shift_unseen, true) {
+            self.shift_left = false;
+            self.shift_right = false;
+        }
+        self.ctrl_unseen &= !ctrl && (self.ctrl_left || self.ctrl_right);
+        self.shift_unseen &= !shift && (self.shift_left || self.shift_right);
+        if !self.any_held() {
+            self.release_all();
+        } else if (self.ctrl_left, self.ctrl_right, self.shift_left, self.shift_right)
+            != (held.ctrl_left, held.ctrl_right, held.shift_left, held.shift_right)
+        {
+            // What is left of a hold that lost a key this way is no pair of its own.
+            self.armed = false;
+        }
     }
 
     /// Reads one event; the direction to set when it completes the pair.
@@ -125,31 +160,53 @@ fn is_modifier_key(key: Key) -> bool {
     matches!(key, Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight)
 }
 
-/// Reads this frame's keys for Ctrl+Shift on its own and sets the direction it asks for. Runs as
-/// the page is drawn; the page must have the keyboard for the pair to act.
-pub(crate) fn direction_chord(app: &mut WordApp, ctx: &egui::Context) {
+/// Reads this frame's keys for Ctrl+Shift on its own; a pair let go alone waits in `pending` for the page. Runs once
+/// a frame, in every frame the window draws, whatever it shows: a key let go while the page is not drawn (Reading
+/// Mode, a frame without metrics) is let go here too.
+pub(crate) fn read_direction_chord(app: &mut WordApp, ctx: &egui::Context) {
     let frame = ctx.cumulative_frame_nr();
     if app.canvas.direction_chord.frame == Some(frame) {
         return;
     }
     let mut chord = app.canvas.direction_chord;
     chord.frame = Some(frame);
-    let wanted = ctx.input(|i| {
+    // The key stage takes some presses out of egui's input before anything here reads them: a chord bound to an edit
+    // command the page lists (Redo's Ctrl+Shift+Z off macOS), a claimed chord, Tab, Escape. It still counts them:
+    // `keyed` is a key press, typed text or a clipboard event in this pass, and `held` the keys down, the ones it
+    // took included. Neither counts Ctrl or Shift.
+    let keyed = craft::ui::runtime::keys::keyed(ctx);
+    let key_down = !craft::ui::runtime::keys::held(ctx).is_empty();
+    chord.pending = ctx.input(|i| {
         let mut wanted = None;
+        let (mut ctrl, mut shift) = (i.modifiers.ctrl, i.modifiers.shift);
         for event in &i.events {
+            if let Event::Key { key, physical_key, .. } = event {
+                let sided = physical_key.unwrap_or(*key);
+                ctrl |= matches!(sided, Key::ControlLeft | Key::ControlRight);
+                shift |= matches!(sided, Key::ShiftLeft | Key::ShiftRight);
+            }
             if let Some(rtl) = chord.read(event) {
                 wanted = Some(rtl);
             }
         }
         // A release that never arrived (the window lost the keyboard mid-hold) must not leave a key held.
-        if !i.modifiers.ctrl && !i.modifiers.shift {
-            chord.release_all();
+        chord.keep(ctrl, shift);
+        // Another key in this frame, or one still down (held from before the pair too), makes the hold that key's
+        // business, also when the pair was let go earlier in the same frame.
+        let other = keyed || key_down || i.keys_down.iter().any(|k| !is_modifier_key(*k));
+        if other {
+            chord.spoil();
         }
-        // A letter held from before the pair makes it that letter's business.
-        wanted.filter(|_| i.keys_down.iter().all(|k| is_modifier_key(*k)))
+        wanted.filter(|_| !other)
     });
     app.canvas.direction_chord = chord;
-    let Some(rtl) = wanted else { return };
+}
+
+/// Sets the direction the pair let go in this frame asks for. Runs as the page is drawn; the page must have the
+/// keyboard for the pair to act.
+pub(crate) fn direction_chord(app: &mut WordApp, ctx: &egui::Context) {
+    read_direction_chord(app, ctx);
+    let Some(rtl) = app.canvas.direction_chord.pending.take() else { return };
     if app.keytips_active || app.modal_open() || !app.canvas.focused(ctx) {
         return;
     }

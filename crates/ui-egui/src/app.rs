@@ -493,6 +493,8 @@ impl WordApp {
         let t0 = monotonic_ms();
         let ctx = ui.ctx().clone();
         self.canvas.take_focus_after_pass(&ctx);
+        // Ctrl and Shift are followed in every frame the window draws, also the ones that draw no page (#4553).
+        crate::keys::read_direction_chord(self, &ctx);
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active
