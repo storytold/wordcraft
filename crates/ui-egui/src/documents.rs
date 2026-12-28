@@ -27,6 +27,9 @@ pub(crate) struct Parked {
     /// yet written to it.
     pub(crate) comments: craft::review::ui::CommentsPanelState,
     pub(crate) comment_draft_id: Option<u32>,
+    /// A dirty Visual Basic editor for this document, parked while another document is shown
+    /// (#8297), so it never becomes modal over the wrong document.
+    pub(crate) vba_editor: Option<crate::office_dialog::OfficeDialog>,
 }
 
 impl WordApp {
@@ -56,6 +59,17 @@ impl WordApp {
         if self.windows.native() {
             self.prune_windows();
         }
+        // A Visual Basic editor belonging to a document that is no longer open was explicitly
+        // discarded with that document (force close): drop it instead of keeping it modal.
+        if matches!(
+            &self.dialog,
+            Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
+                if e.document.is_some_and(|d| !self.session.is_open(d))
+        ) {
+            self.dialog = None;
+        }
+        let session = &self.session;
+        self.parked.retain(|d, _| session.is_open(*d));
         if id == self.shown_document {
             return;
         }
@@ -72,13 +86,16 @@ impl WordApp {
             let keep = matches!(
                 &self.dialog,
                 Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
-                    if (e.dirty || !e.parked.is_empty())
-                        && e.document.is_some_and(|d| d == self.session.document_id() || self.session.documents().iter().any(|x| x.id == d))
+                    if (e.dirty || !e.parked.is_empty()) && e.document == Some(self.session.document_id())
             );
             let kept = keep.then(|| self.dialog.take()).flatten();
-            let _ = crate::dialogs::host::close_all(self, &ctx);
+            let closed = crate::dialogs::host::close_all(self, &ctx);
             if kept.is_some() {
                 self.dialog = kept;
+            }
+            if let Err(e) = closed {
+                // A refused close must keep its dialog and say why rather than disappearing.
+                self.status(e);
             }
         }
         self.spelling_review = None;
@@ -116,12 +133,22 @@ impl WordApp {
         if from == to {
             return false;
         }
+        // A dirty editor belongs to the document it read its modules from; park it with that
+        // document (or drop it when the document was explicitly closed) so it never appears modal
+        // over another document (#8297).
+        let park_vba = matches!(
+            &self.dialog,
+            Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
+                if (e.dirty || !e.parked.is_empty()) && e.document.is_none_or(|d| d == from)
+        );
+        let vba_editor = park_vba.then(|| self.dialog.take()).flatten();
         let leaving = Parked {
             autosave_path: self.autosave_path.take(),
             autosave_choice: self.autosave_choice.take(),
             read_from: self.read_from.take(),
             comments: std::mem::take(&mut self.canvas.comments),
             comment_draft_id: self.canvas.comment_draft_id.take(),
+            vba_editor,
         };
         if self.session.is_open(from) {
             self.parked.insert(from, leaving);
@@ -134,6 +161,9 @@ impl WordApp {
         self.read_from = back.read_from;
         self.canvas.comments = back.comments;
         self.canvas.comment_draft_id = back.comment_draft_id;
+        if self.dialog.is_none() {
+            self.dialog = back.vba_editor;
+        }
         let session = &self.session;
         self.parked.retain(|d, _| session.is_open(*d));
         seen
@@ -195,7 +225,8 @@ impl WordApp {
             Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
                 if e.document == Some(id) && (e.dirty || !e.parked.is_empty())
         );
-        dirty || unconfirmed || vba_dirty || self.windows.dirty_vba_documents().contains(&id)
+        let parked_vba = self.parked.get(&id).and_then(|p| p.vba_editor.as_ref()).is_some_and(crate::office_dialog::OfficeDialog::dirty_vba);
+        dirty || unconfirmed || vba_dirty || parked_vba || self.windows.dirty_vba_documents().contains(&id)
     }
 
     /// Whether the open document `id` has comment or reply text typed but not yet written to
@@ -446,6 +477,46 @@ mod tests {
             a.handle_request(&req);
         }
         assert!(!a.ui.backstage, "Print for the other document left the window alone");
+    }
+
+    fn dirty_editor(doc: u64) -> crate::office_dialog::OfficeDialog {
+        use crate::dialogs::dialogs_developer::{DevDialog, Editor};
+        crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(Editor { dirty: true, document: Some(doc), ..Default::default() }))
+    }
+
+    /// A forced close explicitly discards the document's dirty Visual Basic editor with it,
+    /// leaving the replacement document usable (#8297).
+    #[test]
+    fn a_forced_close_discards_its_dirty_vba_editor() {
+        let mut a = app();
+        let first = a.session.document_id();
+        a.dialog = Some(dirty_editor(first));
+        a.run("file.close", json!({"force": true})).unwrap();
+        assert_ne!(a.session.document_id(), first);
+        assert!(a.dialog.is_none(), "the discarded document's editor is gone");
+        a.run("text.insert", json!({"text": "After"})).unwrap();
+        assert_eq!(text(&a), "After");
+    }
+
+    /// A dirty Visual Basic editor stays parked with its document instead of appearing modal over
+    /// another document (#8297).
+    #[test]
+    fn a_dirty_vba_editor_parks_with_its_document() {
+        use crate::dialogs::dialogs_developer::DevDialog;
+        use crate::office_dialog::OfficeDialog;
+        let mut a = app();
+        a.windows.single();
+        let first = a.session.document_id();
+        a.dialog = Some(dirty_editor(first));
+        a.run("file.new", json!({})).unwrap();
+        assert_ne!(a.session.document_id(), first);
+        assert!(a.dialog.is_none(), "the editor must not sit modal over the new document");
+        assert!(a.parked.get(&first).is_some_and(|p| p.vba_editor.is_some()), "the editor parks with its document");
+        a.run("view.switchWindows", json!({"id": first})).unwrap();
+        assert!(
+            matches!(&a.dialog, Some(OfficeDialog::Developer(DevDialog::VisualBasic(e))) if e.document == Some(first)),
+            "the editor returns when its document is active again"
+        );
     }
 
     #[test]

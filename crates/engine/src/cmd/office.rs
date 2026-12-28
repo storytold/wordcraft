@@ -24,6 +24,8 @@ use crate::{CmdError, CmdResult, CommandSpec, Session};
 
 /// Most items a collection load or a search answers.
 const MAX_ITEMS: usize = 10_000;
+/// Most steps a single Office object path may take (bounds repeated paragraph navigation).
+const MAX_PATH_STEPS: usize = 256;
 
 /// The `Font` properties (WordApi 1.1).
 const FONT_PROPS: &[&str] =
@@ -85,8 +87,9 @@ enum Edit {
     /// A multi-paragraph insert changed more of the topology than one path describes: ids given
     /// out before it cannot be reconciled safely.
     Reset,
-    /// A paragraph left the body: ids cannot be reconciled, but the saved selection still moves.
-    DeletePara(Path),
+    /// A paragraph left the body: ids cannot be reconciled, but the saved selection moves to
+    /// `to`/`off` (positions inside the deleted paragraph go to the deletion point).
+    DeletePara { at: Path, to: Path, off: usize },
     /// Paragraph count in a container changed by `delta` at `at`; moves saved selections while
     /// ids are still invalidated by [`Edit::Reset`].
     Topology(Path, i64),
@@ -123,6 +126,13 @@ fn note_topology(s: &Session, before: usize, at: &Path) {
 /// Moves a saved position through `edit`.
 fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
     if pos.story != StoryRef::Body {
+        return;
+    }
+    if let Edit::DeletePara { at, to, off } = edit
+        && pos.path == *at
+    {
+        pos.path = to.clone();
+        pos.off = *off;
         return;
     }
     if let Edit::Split { at: split_at, at_off, new } = edit {
@@ -165,7 +175,7 @@ fn shift_pos(pos: &mut Pos, edit: &Edit, at_end: bool) {
         }
     }
     let effective = match edit {
-        Edit::DeletePara(at) => Edit::RemovePara(at.clone()),
+        Edit::DeletePara { at, .. } => Edit::RemovePara(at.clone()),
         other => other.clone(),
     };
     shift_path(&mut pos.path, &effective);
@@ -196,7 +206,7 @@ fn shift_path(path: &mut Path, edit: &Edit) -> bool {
     let (at, delta) = match edit {
         Edit::InsertPara(at) => (at, 1i64),
         Edit::RemovePara(at) => (at, -1i64),
-        Edit::Reset | Edit::DeletePara(_) => return false,
+        Edit::Reset | Edit::DeletePara { .. } => return false,
         Edit::Text(..) | Edit::Topology(..) | Edit::Merge { .. } | Edit::Split { .. } => return true,
     };
     let n = at.0.len();
@@ -373,21 +383,14 @@ fn sync(s: &mut Session, v: &Value) -> CmdResult {
     // document back, and the file must not keep the failed edit (#8297).
     let outer = !s.defer_saves;
     s.defer_saves = true;
-    let results =
-        s.one_step("Office Add-in", |s| run_actions(s, &addin, office.permissions, &actions, outer).map_err(|e| CmdError::Failed(e.to_string())));
+    let results = s.one_step("Office Add-in", |s| run_actions(s, &addin, office.permissions, &actions).map_err(|e| CmdError::Failed(e.to_string())));
     s.defer_saves = !outer;
     Ok(json!({"results": results?}))
 }
 
 /// Runs `actions` in order for the add-in or plugin `addin`: their results, or the first failure
 /// as `{code, message, action}`. The caller makes them one step (and takes them back on failure).
-pub(crate) fn run_actions(
-    s: &mut Session,
-    addin: &str,
-    perm: Permission,
-    actions: &[Action],
-    flush_save: bool,
-) -> std::result::Result<Vec<Value>, Value> {
+pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, actions: &[Action]) -> std::result::Result<Vec<Value>, Value> {
     static SYNC_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let generation = SYNC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut results: Vec<Value> = Vec::with_capacity(actions.len());
@@ -480,13 +483,6 @@ pub(crate) fn run_actions(
         }
         if s.defer_saves {
             s.deferred_save = true;
-            if flush_save {
-                s.deferred_save = false;
-                if let Err(e) = run(s, "file.save", json!({})) {
-                    restore_settings(&settings_key, settings_had, settings_before.clone());
-                    return Err(json!({"code": e.0, "message": format!("the sync ran, but its save failed: {}", e.1), "action": at}));
-                }
-            }
         } else {
             match run(s, "file.save", json!({})) {
                 Ok(v) if v.get("saved").and_then(Value::as_bool) == Some(false) => {
@@ -703,6 +699,9 @@ fn text_of(s: &Session, a: &Pos, b: &Pos) -> R<String> {
 }
 
 fn resolve(s: &Session, path: &[Step]) -> R<Obj> {
+    if path.len() > MAX_PATH_STEPS {
+        return Err(invalid(format!("the object path has more than {MAX_PATH_STEPS} steps")));
+    }
     let mut obj = Obj::Root;
     for step in path {
         obj = match (&obj, step) {
@@ -1381,14 +1380,15 @@ fn delete_paragraph(s: &mut Session, path: &Path) -> R<()> {
         let r = on_range(s, &a, &b, "text.delete", json!({}));
         // Derive the selection move from the actual structure: a tracked or cross-container
         // delete can keep the paragraph mark, while an ordinary delete removes it (#8297).
-        note(if paths(s).len() < before { Edit::DeletePara(path.clone()) } else { Edit::Reset });
+        note(if paths(s).len() < before { Edit::DeletePara { at: path.clone(), to: path.clone(), off: 0 } } else { Edit::Reset });
         return r;
     }
     if let Some(prev) = s.doc.prev_para(StoryRef::Body, path) {
         let plen = para_len(s, &prev);
+        let dest = prev.clone();
         let (a, b) = (Pos::new(StoryRef::Body, prev, plen), Pos::new(StoryRef::Body, path.clone(), len));
         let r = on_range(s, &a, &b, "text.delete", json!({}));
-        note(if paths(s).len() < before { Edit::DeletePara(path.clone()) } else { Edit::Reset });
+        note(if paths(s).len() < before { Edit::DeletePara { at: path.clone(), to: dest, off: plen } } else { Edit::Reset });
         return r;
     }
     // The only paragraph: its text goes; a document always has one paragraph.

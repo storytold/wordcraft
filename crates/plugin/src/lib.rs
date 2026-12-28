@@ -1360,6 +1360,31 @@ pub fn set_enabled(id: &str, on: bool) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Retires every loaded plugin and stops its process without waiting on a hung worker, so
+/// plugins don't outlive the app on shutdown. Queued event workers can no longer restart a
+/// retired plugin because its `enabled` flag is cleared.
+pub fn retire_all() {
+    let plugins: Vec<Arc<Plugin>> = {
+        let mut all = lock(loaded());
+        std::mem::take(&mut *all)
+    };
+    if let Ok(mut set) = retired_disabled().lock() {
+        for p in &plugins {
+            set.insert(p.manifest.id.clone());
+        }
+    }
+    for p in &plugins {
+        p.enabled.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = p.state.try_lock() {
+            *lock(&p.notifier) = None;
+            if let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle) {
+                conn.shutdown();
+            }
+        }
+    }
+    refresh();
+}
+
 /// Unloads a plugin and asks its process to exit. True when it was loaded.
 pub fn unload(id: &str) -> bool {
     let removed = remove(id);

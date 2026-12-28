@@ -322,6 +322,15 @@ pub struct Replica {
     state_bytes: usize,
 }
 
+/// Result of checking an incoming update in a scratch document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preflight {
+    Valid,
+    /// The update references a parent/block not yet present; it is deferred until it arrives.
+    PendingParent,
+    Invalid,
+}
+
 impl Replica {
     /// An empty replica with Yjs client id `client_id` (below 2^53).
     pub fn new(client_id: u64) -> Replica {
@@ -614,17 +623,32 @@ impl Replica {
     // ------------------------------------------------------------ remote changes
 
     /// Validates an update against the current state in a scratch document so a rejected
-    /// block cannot leave earlier blocks integrated in the live Yrs document.
-    fn preflight_update(&self, update: &[u8]) -> bool {
+    /// block cannot leave earlier blocks integrated in the live Yrs document. An update whose
+    /// blocks wait for a parent it doesn't carry yet is `PendingParent`: held off the live
+    /// document until its prerequisite arrives or validation rejects it.
+    fn preflight_update(&self, update: &[u8]) -> Preflight {
         let full = self.full_state();
         let valid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let scratch = Doc::new();
-            let Ok(base) = Update::decode_v1(&full) else { return false };
-            let Ok(incoming) = Update::decode_v1(update) else { return false };
+            let Ok(base) = Update::decode_v1(&full) else { return Preflight::Invalid };
+            let Ok(incoming) = Update::decode_v1(update) else { return Preflight::Invalid };
             let mut txn = scratch.transact_mut();
-            txn.apply_update(base).is_ok() && txn.apply_update(incoming).is_ok() && !crate::schema::has_unrepresentable(&txn)
+            if txn.apply_update(base).is_err() || txn.apply_update(incoming).is_err() {
+                return Preflight::Invalid;
+            }
+            if crate::schema::has_unrepresentable(&txn) {
+                return Preflight::Invalid;
+            }
+            let store = txn.store();
+            if store.pending_update().is_some() || store.pending_ds().is_some() {
+                return Preflight::PendingParent;
+            }
+            Preflight::Valid
         }));
-        matches!(valid, Ok(true))
+        match valid {
+            Ok(p) => p,
+            Err(_) => Preflight::Invalid,
+        }
     }
 
     /// Remembers a received update hash with a bounded FIFO history.
@@ -665,52 +689,85 @@ impl Replica {
         let u = std::panic::catch_unwind(|| Update::decode_v1(update))
             .map_err(|_| CollabError::Corrupt("not an update".into()))?
             .map_err(|e| CollabError::Corrupt(e.to_string()))?;
-        // Validate every update against the current state in a scratch document first so a
-        // rejected block cannot leave earlier blocks integrated in the live Yrs document.
-        if !self.preflight_update(update) {
-            return Err(CollabError::Corrupt("the update couldn't be applied atomically".into()));
-        }
-        foreign_meta(update)?;
+        // A re-delivery (or a full state that repeats an earlier one byte-for-byte) adds no room
+        // state; discard duplicates before rebuilding the room in preflight.
         let mut hasher = DefaultHasher::new();
         update.hash(&mut hasher);
-        // A re-delivery (or a full state that repeats an earlier one byte-for-byte) adds no room
-        // state; do not count it against the 16 MiB budget.
         let hash = hasher.finish();
         if self.seen.contains(&hash) {
             return Ok(());
         }
+        foreign_meta(update)?;
+        // Validate every unseen update against the current state in a scratch document first so a
+        // rejected block cannot leave earlier blocks integrated in the live Yrs document.
+        match self.preflight_update(update) {
+            Preflight::Valid => {}
+            Preflight::PendingParent => return self.hold(update, charge, hash),
+            Preflight::Invalid => return Err(CollabError::Corrupt("the update couldn't be applied atomically".into())),
+        }
         if self.gap(&u) {
-            if self.held.len() >= MAX_HELD {
-                let (old, _) = self.held.remove(0);
-                self.held_bytes = self.held_bytes.saturating_sub(old.len());
-                let mut old_hash = DefaultHasher::new();
-                old.hash(&mut old_hash);
-                let old_hash = old_hash.finish();
-                self.seen.remove(&old_hash);
-                if let Some(pos) = self.seen_order.iter().position(|h| *h == old_hash) {
-                    self.seen_order.remove(pos);
-                }
-            }
-            if self.held_bytes.saturating_add(update.len()) > crate::MAX_UPDATE {
-                return Err(CollabError::TooLarge(self.held_bytes.saturating_add(update.len())));
-            }
-            self.held_bytes = self.held_bytes.saturating_add(update.len());
-            self.held.push((update.to_vec(), charge));
-            self.remember_seen(hash);
-            return Ok(());
+            return self.hold(update, charge, hash);
         }
         if charge {
             self.account(update.len())?;
         }
         self.integrate(u)?;
         self.remember_seen(hash);
+        self.drain_held()?;
+        Ok(())
+    }
+
+    /// Keeps an update waiting for an earlier clock or its missing parent, within the held set's
+    /// count and byte bounds.
+    fn hold(&mut self, update: &[u8], charge: bool, hash: u64) -> Result<(), CollabError> {
+        if self.held.len() >= MAX_HELD {
+            let (old, _) = self.held.remove(0);
+            self.held_bytes = self.held_bytes.saturating_sub(old.len());
+            let mut old_hash = DefaultHasher::new();
+            old.hash(&mut old_hash);
+            let old_hash = old_hash.finish();
+            self.seen.remove(&old_hash);
+            if let Some(pos) = self.seen_order.iter().position(|h| *h == old_hash) {
+                self.seen_order.remove(pos);
+            }
+        }
+        if self.held_bytes.saturating_add(update.len()) > crate::MAX_UPDATE {
+            return Err(CollabError::TooLarge(self.held_bytes.saturating_add(update.len())));
+        }
+        self.held_bytes = self.held_bytes.saturating_add(update.len());
+        self.held.push((update.to_vec(), charge));
+        self.remember_seen(hash);
+        Ok(())
+    }
+
+    /// Applies deferred updates whose dependencies have arrived and drops any that fail validation
+    /// once their prerequisite is present.
+    fn drain_held(&mut self) -> Result<(), CollabError> {
         loop {
-            let ready = self.held.iter().position(|(h, _)| Update::decode_v1(h).is_ok_and(|u| !self.gap(&u)));
-            let Some(i) = ready else { break };
+            let mut next: Option<(usize, bool)> = None;
+            for (i, (h, _)) in self.held.iter().enumerate() {
+                let Ok(u) = Update::decode_v1(h) else { continue };
+                if self.gap(&u) {
+                    continue;
+                }
+                match self.preflight_update(h) {
+                    Preflight::Valid => {
+                        next = Some((i, true));
+                        break;
+                    }
+                    Preflight::Invalid => {
+                        next = Some((i, false));
+                        break;
+                    }
+                    Preflight::PendingParent => continue,
+                }
+            }
+            let Some((i, apply)) = next else { break };
             let (h, charged) = self.held.remove(i);
             self.held_bytes = self.held_bytes.saturating_sub(h.len());
-            if !self.preflight_update(&h) {
-                return Err(CollabError::Corrupt("the held update couldn't be applied atomically".into()));
+            if !apply {
+                log::warn!("collab: dropping a deferred update that failed validation once its prerequisite arrived");
+                continue;
             }
             if let Ok(u) = Update::decode_v1(&h) {
                 match self.integrate(u) {
@@ -733,6 +790,16 @@ impl Replica {
     /// Applies a `sync2` answer exactly: after integrating, the counter is the encoded room state
     /// as it actually is, so state repeated from broadcasts is not counted twice (#8297).
     pub fn apply_sync2(&mut self, update: &[u8]) -> Result<(), CollabError> {
+        if update.len() > crate::MAX_UPDATE {
+            return Err(CollabError::TooLarge(update.len()));
+        }
+        // Measure the merged state in a scratch document before touching the live replica: a
+        // refused sync2 must leave the accepted prefix (and any earlier held updates) untouched.
+        if let Some(size) = self.merged_state_size(update)
+            && size > crate::MAX_UPDATE
+        {
+            return Err(CollabError::TooLarge(size));
+        }
         let before = self.state_bytes;
         // The reply already covers state this replica may have received by broadcast while its
         // sync1 was in flight; charge the result of the merge, not the reply's bytes.
@@ -745,6 +812,17 @@ impl Replica {
             return Err(CollabError::TooLarge(self.state_bytes));
         }
         Ok(())
+    }
+
+    fn merged_state_size(&self, update: &[u8]) -> Option<usize> {
+        let full = self.full_state();
+        let scratch = Doc::new();
+        let base = Update::decode_v1(&full).ok()?;
+        let incoming = Update::decode_v1(update).ok()?;
+        let mut txn = scratch.transact_mut();
+        txn.apply_update(base).ok()?;
+        txn.apply_update(incoming).ok()?;
+        Some(txn.encode_state_as_update_v1(&StateVector::default()).len())
     }
 
     /// Whether `u` starts past what we have of one of its clients.

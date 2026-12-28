@@ -468,7 +468,7 @@ mod office {
   <DisplayName DefaultValue="Acme Cite"/>
   <Description DefaultValue="Citations from the web."/>
   <Hosts><Host Name="Document"/></Hosts>
-  <Requirements><Sets DefaultMinVersion="1.1"><Set Name="WordApi" MinVersion="1.3"/></Sets></Requirements>
+  <Requirements><Sets DefaultMinVersion="1.1"><Set Name="Selection" MinVersion="1.1"/></Sets></Requirements>
   <DefaultSettings><SourceLocation DefaultValue="https://acme.example/pane.html"/></DefaultSettings>
   <Permissions>ReadWriteDocument</Permissions>
   <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="VersionOverridesV1_0">
@@ -514,7 +514,7 @@ mod office {
         assert_eq!(o.permissions, Permission::ReadWriteDocument);
         let cdata = MANIFEST.replace("<Permissions>ReadWriteDocument</Permissions>", "<Permissions><![CDATA[ReadWriteDocument]]></Permissions>");
         assert_eq!(parse_manifest(&cdata, "wordcraft").unwrap().office.unwrap().permissions, Permission::ReadWriteDocument);
-        assert_eq!(o.requirements, [("WordApi".to_string(), "1.3".to_string())]);
+        assert_eq!(o.requirements, [("Selection".to_string(), "1.1".to_string())]);
         assert_eq!((m.ui().ribbon[0].tab.as_str(), m.ui().ribbon[0].group.as_str()), ("References", "Acme"));
         assert_eq!(m.ui().menus[0].menu, MenuKind::Text);
         assert!(parse_manifest(MANIFEST, "gridcraft").is_err(), "a Word add-in isn't Excel's");
@@ -640,7 +640,7 @@ mod office {
     #[test]
     fn unmet_requirement_sets_block_the_add_in() {
         let xml = MANIFEST.replace("0d5c7a1e-2222-4bcd-9eaf-0123456789ab", "0d5c7a1e-3333-4bcd-9eaf-0123456789ab").replace(
-            r#"<Requirements><Sets DefaultMinVersion="1.1"><Set Name="WordApi" MinVersion="1.3"/></Sets></Requirements>"#,
+            r#"<Requirements><Sets DefaultMinVersion="1.1"><Set Name="Selection" MinVersion="1.1"/></Sets></Requirements>"#,
             r#"<Requirements><Sets DefaultMinVersion="1.9"><Set Name="WordApi"/><Set Name="Selection" MinVersion="1.1"/></Sets>
                <Methods><Method Name="Document.getSelectedDataAsync"/><Method Name="Document.goToByIdAsync"/></Methods></Requirements>"#,
         );

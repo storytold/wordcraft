@@ -148,6 +148,7 @@ impl Session {
             if result.is_ok()
                 && let Some(e) = self.collab.flush_error.take()
             {
+                self.deferred_save = false;
                 self.restore_undo(undo_before);
                 self.typing_open = typing_before;
                 self.sel = sel_before.clone();
@@ -156,6 +157,21 @@ impl Session {
                 }
                 self.dirty = dirty_before || self.doc.chat != chat_before;
                 return Err(CmdError::Failed(e));
+            }
+        }
+        if self.depth == 0 && !self.ime_batch {
+            if result.is_ok() && self.deferred_save {
+                // A document save requested by the command runs only after collaboration accepted
+                // the change (or when not in a room), so a rejected sync writes no file (#8297).
+                self.deferred_save = false;
+                self.depth = self.depth.saturating_add(1);
+                let saved = self.run("file.save", &serde_json::json!({}));
+                self.depth = self.depth.saturating_sub(1);
+                if let Err(e) = saved {
+                    return Err(e);
+                }
+            } else if result.is_err() {
+                self.deferred_save = false;
             }
         }
         result

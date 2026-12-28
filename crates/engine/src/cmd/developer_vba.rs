@@ -96,7 +96,7 @@ pub fn host_call(s: &mut Session, plugin: &str, method: &str, params: &Value) ->
             // A plugin is a program the user installed: the document is open to it. A failed sync
             // changes nothing; what a good one changes is part of the running command's step.
             let before = (s.doc.clone(), s.sel.clone(), s.pending.clone(), s.pending_at.clone(), s.pending_move.clone());
-            match super::office::run_actions(s, plugin, Permission::ReadWriteDocument, &actions, false) {
+            match super::office::run_actions(s, plugin, Permission::ReadWriteDocument, &actions) {
                 Ok(results) => Ok(json!({"results": results})),
                 Err(error) => {
                     (s.doc, s.sel, s.pending, s.pending_at, s.pending_move) = before;
@@ -179,15 +179,9 @@ fn call(s: &mut Session, label: &str, plugin: &str, method: &str, params: Value)
         r.map_err(CmdError::Failed)
     });
     s.defer_saves = !outer;
-    let deferred = if outer { std::mem::take(&mut s.deferred_save) } else { false };
-    if outer {
-        if r.is_ok() && deferred {
-            // The macro succeeded: the host-requested save runs now, outside the rolled-back step.
-            if let Err(e) = s.run("file.save", &json!({})) {
-                s.status = format!("the macro ran, but its save failed: {e}");
-                return Err(CmdError::Failed(format!("the macro ran, but its save failed: {e}")));
-            }
-        }
+    // A successful host-requested save runs after collaboration validation in `Session::run`.
+    if outer && r.is_err() {
+        s.deferred_save = false;
     }
     r
 }

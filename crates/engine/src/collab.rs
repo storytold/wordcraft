@@ -658,7 +658,7 @@ fn leave_room(s: &mut Session, reason: Option<&str>, tell: bool) {
     s.collab.flush_error = None;
     // Accepted remote changes still waiting for refresh must reach the document before the
     // room is discarded (for example an update followed by collab/leave in one poll).
-    if s.document_id() == r.document && r.refused.is_none() && r.replica.has_changes() {
+    if s.document_id() == r.document && (r.refused.is_none() || r.refresh_on_refusal) && r.replica.has_changes() {
         let doc = s.doc.clone();
         if let Ok(Ok(Some(out))) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.replica.refresh(&doc))) {
             apply_refreshed(s, &mut r, out, false);

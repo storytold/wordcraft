@@ -566,7 +566,7 @@ add-in is blocked.
 missing or out-of-range required add-ins that name `github` ("Reports needs craft-vba ^0.1.4 (Runs
 the report macros). Install it too?"), ticked; optional ones are offered unticked. For each it
 takes **the newest release whose tag is a version in range** (`v0.1.5` or `0.1.5`; drafts are
-skipped, and so are pre-releases unless the range names one; the newest 100 releases are looked
+skipped, and so are pre-releases unless the range names one; the newest 500 releases are looked
 at), not just the latest, and says which. What they need in turn is offered next. A blocked add-in
 whose missing add-ins name `github` shows **Install Missing** in Options › Add-ins and the Add-ins
 dialog.

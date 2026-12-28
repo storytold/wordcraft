@@ -509,6 +509,11 @@ pub struct Live {
     pending_origins: std::collections::HashMap<u64, SaveOrigin>,
     /// Successful user uploads whose provider `saved` echo should not settle another Save.
     upload_echo_pending: usize,
+    /// Socket connection generation, incremented for each new connection; upload echoes are
+    /// scoped to the connection that started the upload.
+    conn: u64,
+    /// The connection generation each in-flight upload started on.
+    upload_conn: std::collections::HashMap<u64, u64>,
     /// Save ids whose snapshot finished and whose HTTP upload is actually in flight.
     active_uploads: std::collections::HashSet<u64>,
     /// The last save went to a copy: the next Save writes over the file (`saveNow {force}`).
@@ -565,6 +570,8 @@ impl Live {
             save_origins: std::collections::VecDeque::new(),
             pending_origins: std::collections::HashMap::new(),
             upload_echo_pending: 0,
+            conn: 0,
+            upload_conn: std::collections::HashMap::new(),
             active_uploads: std::collections::HashSet::new(),
             copied: false,
             pending: Vec::new(),
@@ -854,6 +861,7 @@ impl Live {
         self.socket = Socket::Connecting;
         self.welcomed = false;
         self.closing = false;
+        self.conn = self.conn.wrapping_add(1);
         self.out.push(Action::Connect(self.cfg.socket_url()));
     }
 
@@ -940,6 +948,9 @@ impl Live {
         let ours = std::mem::replace(&mut self.closing, false) && self.socket == Socket::Down;
         self.socket = Socket::Down;
         self.welcomed = false;
+        // Echoes belong to the connection that received them; a closed socket's outstanding
+        // acknowledgements must not settle a later Shell Save.
+        self.upload_echo_pending = 0;
         if ours || matches!(self.phase, Phase::Closed | Phase::Expired | Phase::Failed) {
             return;
         }
@@ -1241,6 +1252,7 @@ impl Live {
         if !queued.is_empty() {
             self.out.retain(|a| !matches!(a, Action::Upload { save, .. } if queued.contains(save)));
             for id in queued {
+                self.upload_conn.remove(&id);
                 if self.active_uploads.remove(&id) {
                     self.inflight = self.inflight.saturating_sub(1);
                 }
@@ -1483,6 +1495,7 @@ impl Live {
         match file {
             Some(bytes) => {
                 self.active_uploads.insert(p.save);
+                self.upload_conn.insert(p.save, self.conn);
                 self.out.push(Action::Upload { save: p.save, url: p.url, token: self.cfg.token.clone(), name: pct(&name), bytes });
             }
             None => {
@@ -1524,6 +1537,7 @@ impl Live {
     }
 
     fn uploaded(&mut self, save: u64, r: Result<(u16, String), String>) {
+        let upload_conn = self.upload_conn.remove(&save);
         self.active_uploads.remove(&save);
         self.inflight = self.inflight.saturating_sub(1);
         let user_save = self.pending_user_saves.remove(&save);
@@ -1541,7 +1555,12 @@ impl Live {
                 }
                 if user_save {
                     self.settle_origin(save);
-                    self.upload_echo_pending += 1;
+                    // Only an echo expected on the still-open connection that started this upload
+                    // counts; a completion after close or reconnect cannot consume a later Save's
+                    // provider acknowledgement.
+                    if self.socket == Socket::Open && self.welcomed && upload_conn.is_none_or(|c| c == self.conn) {
+                        self.upload_echo_pending += 1;
+                    }
                     self.saved(true);
                 }
             }

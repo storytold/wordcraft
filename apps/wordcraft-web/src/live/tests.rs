@@ -1154,3 +1154,38 @@ fn terminal_transition_drops_queued_save_now_command() {
         "queued saveNow must not reach craft-live after terminal failure report"
     );
 }
+
+#[test]
+fn closing_the_connection_drops_stale_upload_echoes() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    // Drive a user upload through production snapshot_answer so its connection is recorded.
+    room.tabs[a].live.saves_outstanding = 1;
+    room.tabs[a].live.pending_user_saves.insert(31);
+    room.tabs[a].live.outstanding_save_ids.insert(31);
+    room.tabs[a].live.pending_origins.insert(31, SaveOrigin::File);
+    room.tabs[a].live.pending.push(PendingSave { request: "craft-live-save-31".into(), save: 31, url: "http://live.test/upload".into() });
+    room.tabs[a].live.inflight = 1;
+    let file = wordcraft_collab::b64_encode(b"payload");
+    room.tabs[a].live.snapshot_answer("craft-live-save-31", &json!({"result": {"file": file, "name": "Plan.docx"}}));
+    room.tabs[a].live.out.retain(|a| !matches!(a, Action::Upload { save, .. } if *save == 31));
+    // The connection closes while its HTTP upload is in flight.
+    room.tabs[a].events.push(Event::Closed { code: 1006, reason: "reset".into() });
+    room.step();
+    assert_eq!(room.tabs[a].live.upload_echo_pending, 0, "closing invalidates outstanding echoes");
+    // A late completion from the old connection must not recreate an acknowledgement.
+    room.tabs[a].events.push(Event::Uploaded { save: 31, result: Ok((200, "{}".into())) });
+    room.step();
+    assert_eq!(room.tabs[a].live.upload_echo_pending, 0, "late completion after close creates no stale echo");
+    // Reconnect on a new connection: the stale upload still cannot consume its provider saved.
+    room.tabs[a].events.push(Event::Open);
+    let t = &mut room.tabs[a];
+    t.live.connect();
+    t.live.socket = Socket::Open;
+    t.live.welcomed = true;
+    room.tabs[a].live.begin_save_origin(SaveOrigin::Shell);
+    room.control_all(json!({"type": "saved", "modified": false}));
+    room.settle();
+    assert_eq!(room.tabs[a].live.shell_saves_waiting, 0, "the shell Save settles on its own provider saved");
+}

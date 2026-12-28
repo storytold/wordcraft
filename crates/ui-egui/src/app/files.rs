@@ -556,6 +556,9 @@ impl WordApp {
         if !paths.is_empty() {
             wordcraft_plugin::wait_for_events(wordcraft_plugin::DocumentEvent::Closed.timeout());
         }
+        // Retire the add-ins after their close events: a process still running (a hung plugin that
+        // never read stdin) must not outlive WordCraft (#8297).
+        wordcraft_plugin::retire_all();
     }
 
     /// The window's close button (or the system) asked to quit. Returns true to let the window
@@ -675,7 +678,8 @@ impl WordApp {
             Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
                 if (e.document == Some(doc) || e.document.is_none()) && (e.dirty || !e.parked.is_empty())
         );
-        current || self.windows.dirty_vba_documents().contains(&doc)
+        let parked = self.parked.get(&doc).and_then(|p| p.vba_editor.as_ref()).is_some_and(crate::office_dialog::OfficeDialog::dirty_vba);
+        current || parked || self.windows.dirty_vba_documents().contains(&doc)
     }
 
     pub(crate) fn commit_vba_drafts(&mut self) -> Result<(), String> {

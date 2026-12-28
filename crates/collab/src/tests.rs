@@ -221,6 +221,53 @@ fn updates_out_of_order_wait_for_the_gap() {
 }
 
 #[test]
+fn a_deferred_child_update_does_not_block_its_prerequisite() {
+    use yrs::updates::decoder::Decode;
+    use yrs::{Doc, Text, Transact, Update, WriteTxn, Xml, XmlFragment, XmlOut};
+    let d = doc_of(&["Base"]);
+    let (mut ra, mut a, mut rb, b) = pair(&d);
+    // A creates a paragraph B hasn't received yet.
+    a.body.push(para_block(Paragraph::with_text("New", CharProps::default())));
+    let parent = ra.commit(&a, false).unwrap().unwrap();
+    // Another client inserts the raw object placeholder into that paragraph; its update references
+    // a parent B doesn't have, so it must be deferred rather than entering B's live document.
+    let child = {
+        let mut ydoc = Doc::with_client_id(4);
+        let full = ra.full_state();
+        let u = Update::decode_v1(&full).unwrap();
+        {
+            let mut txn = ydoc.transact_mut();
+            txn.apply_update(u).unwrap();
+        }
+        let mut txn = ydoc.transact_mut();
+        let f = txn.get_or_insert_xml_fragment("body");
+        let p = f
+            .children(&txn)
+            .find_map(|c| match c {
+                XmlOut::Element(e) if e.tag().as_ref() == "p" => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        let t = p
+            .children(&txn)
+            .find_map(|c| match c {
+                XmlOut::Text(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        t.push(&mut txn, "\u{FFFC}");
+        txn.encode_update_v1()
+    };
+    rb.apply_update(&child).unwrap();
+    assert!(rb.has_gaps(), "the pending-parent update waits instead of entering the live document");
+    rb.apply_update(&parent).unwrap();
+    assert!(!rb.has_gaps());
+    let b2 = rb.refresh(&b).unwrap().unwrap().doc;
+    assert_eq!(text(&b2, 0), "Base");
+    assert_eq!(text(&b2, 1), "New", "the prerequisite is accepted after the invalid child is discarded");
+}
+
+#[test]
 fn deeply_nested_content_any_is_rejected_without_stack_overflow() {
     let mut r = Replica::new(5);
     let d = yrs::Doc::with_client_id(9);

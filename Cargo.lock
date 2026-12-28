@@ -10197,6 +10197,7 @@ dependencies = [
  "sys-locale",
  "toml",
  "toml_edit",
+ "url",
  "web-time",
  "wordcraft-doc",
  "wordcraft-docx",

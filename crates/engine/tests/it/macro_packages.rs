@@ -16,6 +16,14 @@ const REL_VBA: &str = "http://schemas.microsoft.com/office/2006/relationships/vb
 const REL_VBA_DATA: &str = "http://schemas.microsoft.com/office/2006/relationships/wordVbaData";
 const VBA_DATA: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><wne:vbaSuppData xmlns:wne="http://schemas.microsoft.com/office/word/2006/wordml"><wne:mcds><wne:mcd wne:macroName="PROJECT.NEWMACROS.HELLO" wne:name="Project.NewMacros.Hello" wne:bEncrypt="00" wne:cmg="56"/></wne:mcds></wne:vbaSuppData>"#;
 
+/// Removes a test's scratch directory even when an assertion panics.
+struct Scratch(std::path::PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn unzip(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
     let mut z = craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).expect("zip");
     let names: Vec<String> = z.names().map(|n| n.into_owned()).collect();
@@ -477,6 +485,7 @@ fn save_turns_a_docx_with_macros_into_a_docm() {
     let doc = open_bytes("m.docm", &docm_package(&vba, CT_DOCM)).expect("open docm");
     let dir = std::env::temp_dir().join(format!("wordcraft-macro-save-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let _scratch = Scratch(dir.clone());
     std::fs::create_dir_all(&dir).expect("dir");
     for (asked, saved) in [("Notes.docx", "Notes.docm"), ("Plan.dotx", "Plan.dotm"), ("LOUD.DOCX", "LOUD.DOCM")] {
         let mut s = wordcraft_engine::Session::new(doc.clone());
@@ -508,5 +517,4 @@ fn save_turns_a_docx_with_macros_into_a_docm() {
     let mut s = wordcraft_engine::Session::new(Document::from_text("plain"));
     let r = s.run("file.save", &serde_json::json!({"path": dir.join("Plain.docx")})).expect("save");
     assert!(r["renamedFrom"].is_null() && dir.join("Plain.docx").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
