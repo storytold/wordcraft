@@ -7,7 +7,9 @@ name: Cache prune
 # prunes in ci.yml (craft-common-actions actions/cache-prune).
 on:
   workflow_run:
-    workflows: [CI]
+    # Printing too: a run on main that waited behind another one deletes only what is older than its
+    # own start, so the entry the first one saved meanwhile would stay beside the new one.
+    workflows: [CI, Printing]
     types: [completed]
     branches: [main]
 
