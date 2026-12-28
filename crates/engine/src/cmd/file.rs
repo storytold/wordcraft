@@ -433,6 +433,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(json!({"saved": false}));
         }
     };
+    crate::file_access::check_native_path(&path).map_err(CmdError::Params)?;
     if as_copy {
         check_copy_destination(s, &path)?;
     }

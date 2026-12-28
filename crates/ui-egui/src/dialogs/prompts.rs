@@ -90,6 +90,12 @@ impl StackDialog for PasswordPrompt {
         }
     }
 
+    #[cfg(test)]
+    fn confirm(&mut self, ctx: &egui::Context) -> Option<PasswordReply> {
+        let text = ctx.data_mut(|data| data.remove_temp::<String>(self.id()))?;
+        Some(PasswordReply { secret: Secret::new(text), ask: self.ask.clone() })
+    }
+
     fn json_fields(&self) -> Option<Value> {
         Some(match &self.ask {
             Ask::Open { name, then, params, .. } => json!({"name": name, "then": then, "params": params, "error": self.error}),
@@ -136,13 +142,20 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
     let DialogResult::Ok(PasswordReply { secret, ask }) = result else {
         return Settle::Done;
     };
-    answer_password(app, ask, secret.expose());
-    Settle::Done
-}
-
-fn answer_password(app: &mut WordApp, ask: Ask, secret: &str) {
+    let secret = secret.expose();
     match ask {
         Ask::Open { name, then, params, backing } => {
+            // The picker supplied bytes before the prompt. Do not attach stale bytes to
+            // a successor that appeared at that name while the password was being entered.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(path) = &backing
+                && !wordcraft_engine::io::read_document(path).is_ok_and(|bytes| {
+                    params.get("data").and_then(Value::as_str) == Some(wordcraft_engine::cmd::insert::base64_encode(&bytes).as_str())
+                })
+            {
+                app.report_open_failure(&name, tl!("The file changed or is no longer available. Open it again."));
+                return Settle::Done;
+            }
             let mut p = params.clone();
             if let Some(o) = p.as_object_mut() {
                 o.insert("password".into(), json!(secret));
@@ -163,6 +176,7 @@ fn answer_password(app: &mut WordApp, ask: Ask, secret: &str) {
                         e
                     };
                     open_prompt(app, None, Ask::Open { name, then, params, backing }, Some(error));
+                    return Settle::Keep;
                 }
             }
         }
@@ -177,17 +191,12 @@ fn answer_password(app: &mut WordApp, ask: Ask, secret: &str) {
                 }),
                 Err(e) => {
                     open_prompt(app, None, Ask::Encrypt, Some(e));
+                    return Settle::Keep;
                 }
             }
         }
     }
-}
-
-#[cfg(all(test, unix))]
-pub(crate) fn answer_open_password(app: &mut WordApp, password: &str) -> Option<()> {
-    let ask = app.dialog_host.get::<PasswordPrompt>()?.ask.clone();
-    answer_password(app, ask, password);
-    Some(())
+    Settle::Done
 }
 
 /// Asks whether to discard recovery copy `id` of the document called `name`.
