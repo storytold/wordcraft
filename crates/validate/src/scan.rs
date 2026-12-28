@@ -518,9 +518,12 @@ pub(crate) struct CustomXmlUsageScope {
     pub(crate) owner_selection_id: Option<crate::package::ManifestSelectionId>,
     /// Bitmask of `FACT_CAP_*` role predicates guaranteed by unambiguous relationship/main roles.
     pub(crate) established_role_caps: u8,
-    /// Union of `CAT_*` manifest content-type categories for a uniquely reached part on a complete
-    /// manifest (0 when undeclared, unreached, or manifest incomplete).
+    /// Union of `CAT_*` manifest content-type categories for this owner on a complete manifest
+    /// (0 when undeclared or manifest incomplete).
     pub(crate) declared_owner_cats: u16,
+    /// Whether this owner is uniquely reached on a complete manifest so manifest story content
+    /// types (`CAT_STORY`..`CAT_ENDNOTES`) grant story roles and story fact-cap predicates apply.
+    pub(crate) owner_is_reached: bool,
     /// Whether the manifest is unique and complete and this owner's `.rels` part is unique.
     pub(crate) manifest_and_rp_unique: bool,
     /// Whether any candidate `customXml` ID in `rel_id_flags` carries `REL_SHARES_OWNER_CT_KEY`.
@@ -666,7 +669,8 @@ impl CustomXmlUsageScope {
             let sel_overflow = entry.target_selection_id.and_then(|id| exemption_budget.per_selection_overflow.get(&id).copied()).unwrap_or(0);
             let effective_seen = entry.seen_flavors | sel_overflow | if ink_unviable { REL_NEED_NATIVE_INK } else { 0 };
             let unviable = if (flags & REL_SHARES_OWNER_CT_KEY) != 0 && self.declared_owner_cats != 0 {
-                all_shared_key_choices_unviable(self.declared_owner_cats, observed_caps, effective_seen)
+                let role_caps = if self.owner_is_reached { observed_caps } else { 0 };
+                all_shared_key_choices_unviable(self.declared_owner_cats, role_caps, effective_seen)
             } else {
                 let needed = flags & REL_EXEMPT_NEED_MASK;
                 needed != 0 && (effective_seen & needed) == needed
@@ -2385,6 +2389,9 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
 }
 
 fn alt_role_probes_for(scope: &CustomXmlUsageScope) -> u8 {
+    if !scope.owner_is_reached {
+        return 0;
+    }
     let uncappable_non_story = CAT_APP_XML | CAT_OTHER | if scope.owner_key_has_rel_target { 0 } else { CAT_TEXT_XML | CAT_INKML };
     if scope.has_shared_ct_key || (scope.declared_owner_cats & uncappable_non_story) == 0 {
         cats_to_story_role_alts(scope.declared_owner_cats)

@@ -646,6 +646,26 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         'lib.rs',
         lambda s: s + '\nfn local_not_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "local not polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let found = reached.contains(x); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
     )
+    mutations['matches true wrapper negated membership in closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn matches_true_not_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "matches true not polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let found = matches!(reached.contains(x), true); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['eq true wrapper negated membership in closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn eq_true_not_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "eq true not polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let found = reached.contains(x) == true; !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter any negated inside closure of tuple function'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_iter_any_absence_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure iter any absence test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| !reached.iter().any(|r| r == x); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter all inside closure of tuple function'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_iter_all_absence_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure iter all absence test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.iter().all(|r| r != x); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw get is_none inside closure of tuple function'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_get_is_none_absence_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure get is_none absence test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.get(x).is_none(); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
     return mutations
 
 
@@ -804,6 +824,7 @@ MUTATION_INVENTORY = (
     'destructured package read',
     'destructured parameter read',
     'enum discriminant body',
+    'eq true wrapper negated membership in closure',
     'exception leakage',
     'external module without supplied source',
     'glob import could hide standard macro shadow',
@@ -813,6 +834,7 @@ MUTATION_INVENTORY = (
     'local boolean alias negated membership alongside positive use',
     'macro-captured collection field',
     'macro-generated consumer',
+    'matches true wrapper negated membership in closure',
     'missing fallback',
     'mixed positive and negated membership on same receiver',
     'module registry alias and method pointer',
@@ -824,6 +846,9 @@ MUTATION_INVENTORY = (
     'parenthesized negated membership alongside positive use',
     'raw absence difference',
     'raw accessor',
+    'raw get is_none inside closure of tuple function',
+    'raw iter all inside closure of tuple function',
+    'raw iter any negated inside closure of tuple function',
     'raw membership bypass',
     'raw private representation',
     'raw registry function name',
@@ -1037,9 +1062,14 @@ EXPECTED_REJECTIONS = {
     'parenthesized negated membership alongside positive use': 'lib.rs::paren_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
     'turbofish negated membership alongside positive use': 'lib.rs::turbofish_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
     'statement debug_assert negated membership alongside positive use': 'lib.rs::stmt_assert_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
-    'statement matches guard negated membership alongside positive use': 'lib.rs::stmt_matches_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
-    'boolean comparison negated membership alongside positive use': 'lib.rs::cmp_false_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
-    'local boolean alias negated membership alongside positive use': 'lib.rs::local_not_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
+    'statement matches guard negated membership alongside positive use': 'lib.rs::stmt_matches_polarity_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'boolean comparison negated membership alongside positive use': 'lib.rs::cmp_false_polarity_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'local boolean alias negated membership alongside positive use': 'lib.rs::local_not_polarity_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'matches true wrapper negated membership in closure': 'lib.rs::matches_true_not_polarity_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'eq true wrapper negated membership in closure': 'lib.rs::eq_true_not_polarity_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'raw iter any negated inside closure of tuple function': 'lib.rs::closure_iter_any_absence_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'raw iter all inside closure of tuple function': 'lib.rs::closure_iter_all_absence_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'raw get is_none inside closure of tuple function': 'lib.rs::closure_get_is_none_absence_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
 }
 
 def inventory_check(actual, expected, kind):
@@ -1059,7 +1089,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 147 or inventory_digest() != 'f105c3ae024000dd693e0f6bb2742687c9fb43469787f7b734eee786331305f5':
+    if len(MUTATION_INVENTORY) != 152 or inventory_digest() != 'ebd3d4dd0ad627ddf2bd5574cb874b59e35b2f2c6b80e5dbfd45424885c0a00f':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 

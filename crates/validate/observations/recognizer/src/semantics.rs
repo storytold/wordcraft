@@ -187,6 +187,35 @@ fn receiver_name(expr: &Expr) -> String {
         other => tokens(other).replace(' ', ""),
     }
 }
+fn membership_origin(o: Origin) -> Origin {
+    if o.membership {
+        Origin { raw: o.raw, prefix: o.prefix, membership: true, raw_contains_recv: o.raw_contains_recv, ..Origin::default() }
+    } else {
+        Origin::default()
+    }
+}
+struct MatchInput {
+    expr: Expr,
+    pat: Pat,
+    guard: Option<Expr>,
+}
+impl syn::parse::Parse for MatchInput {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let expr = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let pat = Pat::parse_multi_with_leading_vert(input)?;
+        let guard = if input.peek(Token![if]) {
+            input.parse::<Token![if]>()?;
+            Some(input.parse()?)
+        } else {
+            None
+        };
+        if input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+        }
+        Ok(Self { expr, pat, guard })
+    }
+}
 #[derive(Clone)]
 struct Flow {
     names: Names,
@@ -305,12 +334,23 @@ impl Flow {
             Expr::Array(t) => self.merge_origins(t.elems.iter().map(|e| self.origin(e))),
             Expr::Index(i) => self.origin(&i.expr),
             Expr::Block(b) => self.block_origin(&b.block),
-            Expr::If(i) => {
-                self.merge_origins([self.block_origin(&i.then_branch), i.else_branch.as_ref().map(|(_, e)| self.origin(e)).unwrap_or_default()])
+            Expr::If(i) => self.merge_origins([
+                membership_origin(self.origin(&i.cond)),
+                self.block_origin(&i.then_branch),
+                i.else_branch.as_ref().map(|(_, e)| self.origin(e)).unwrap_or_default(),
+            ]),
+            Expr::Match(m) => {
+                self.merge_origins(std::iter::once(membership_origin(self.origin(&m.expr))).chain(m.arms.iter().map(|a| self.origin(&a.body))))
             }
-            Expr::Match(m) => self.merge_origins(m.arms.iter().map(|a| self.origin(&a.body))),
+            Expr::Binary(b) if matches!(b.op, BinOp::Eq(_) | BinOp::Ne(_) | BinOp::And(_) | BinOp::Or(_)) => {
+                self.merge_origins([membership_origin(self.origin(&b.left)), membership_origin(self.origin(&b.right))])
+            }
             Expr::Reference(r) => self.origin(&r.expr),
             Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => self.origin(&u.expr),
+            Expr::Unary(u) if matches!(u.op, UnOp::Not(_)) => membership_origin(self.origin(&u.expr)),
+            Expr::Macro(m) if last(&tokens(&m.mac.path)) == "matches" => {
+                syn::parse2::<MatchInput>(m.mac.tokens.clone()).map(|parsed| membership_origin(self.origin(&parsed.expr))).unwrap_or_default()
+            }
             Expr::Cast(c) => self.origin(&c.expr),
             Expr::Try(t) => self.origin(&t.expr),
             Expr::Paren(p) => self.origin(&p.expr),
@@ -412,33 +452,18 @@ impl Flow {
         let name = tokens(&mac.path);
         match last(&name) {
             "matches" => {
-                struct MatchInput {
-                    expr: Expr,
-                    pat: Pat,
-                    guard: Option<Expr>,
-                }
-                impl syn::parse::Parse for MatchInput {
-                    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
-                        let expr = input.parse()?;
-                        input.parse::<Token![,]>()?;
-                        let pat = Pat::parse_multi_with_leading_vert(input)?;
-                        let guard = if input.peek(Token![if]) {
-                            input.parse::<Token![if]>()?;
-                            Some(input.parse()?)
-                        } else {
-                            None
-                        };
-                        if input.peek(Token![,]) {
-                            input.parse::<Token![,]>()?;
-                        }
-                        Ok(Self { expr, pat, guard })
-                    }
-                }
                 if let Ok(m) = syn::parse2::<MatchInput>(mac.tokens.clone()) {
-                    if self.origin(&m.expr).outcome {
+                    let expr_origin = self.origin(&m.expr);
+                    if expr_origin.outcome {
                         self.pattern(&m.pat, m.guard.is_some(), false);
                     }
-                    let negative = tokens(&m.pat) != "true" && self.origin(&m.expr).membership;
+                    let positive_pat = m.guard.is_none()
+                        && (tokens(&m.pat) == "true"
+                            || matches!(&m.pat, Pat::TupleStruct(p) if last(&self.names.resolve(&tokens(&p.path))) == "Some"));
+                    let negative = !positive_pat && expr_origin.membership;
+                    if self.returns_absence && (self.negative || negative) && expr_origin.raw && expr_origin.membership {
+                        self.issue("raw absence through matches! requires completeness-carrying evidence");
+                    }
                     self.negative_expr(&m.expr, self.negative || negative);
                     if let Some(g) = m.guard {
                         self.visit_expr(&g);
@@ -644,7 +669,7 @@ impl<'ast> Visit<'ast> for Flow {
                 }
                 if self.returns_absence
                     && origin.raw
-                    && ((self.negative && matches!(method.as_str(), "any" | "contains" | "contains_key"))
+                    && ((self.negative && matches!(method.as_str(), "any" | "contains" | "contains_key" | "is_some"))
                         || matches!(method.as_str(), "is_none" | "all"))
                     && !(self.file == "package.rs" && self.function == "canonical")
                     && !(self.file == "lib.rs"
@@ -674,10 +699,14 @@ impl<'ast> Visit<'ast> for Flow {
                         self.pattern(&arm.pat, arm.guard.is_some(), false);
                     }
                 }
-                // A match on a retained membership bool is an absence-polarity spelling.
-                // Require CompleteSet instead of guessing how arbitrary arm bodies use false.
-                if self.origin(&m.expr).prefix && self.origin(&m.expr).membership {
+                // A match on a retained or raw-boolean membership value is an absence-polarity
+                // spelling. Require CompleteSet instead of guessing how arbitrary arm bodies use false.
+                let m_origin = self.origin(&m.expr);
+                if m_origin.prefix && m_origin.membership {
                     self.issue("boolean membership match on retained prefix requires CompleteSet");
+                }
+                if self.returns_absence && m_origin.raw && m_origin.raw_contains_recv.is_some() {
+                    self.issue("boolean membership match on raw collection requires CompleteSet");
                 }
                 visit::visit_expr(self, expr);
             }
@@ -685,6 +714,9 @@ impl<'ast> Visit<'ast> for Flow {
                 let cond = self.origin(&i.cond);
                 if i.else_branch.is_some() && cond.prefix && cond.membership {
                     self.issue("unmodeled retained-membership if/else polarity requires CompleteSet");
+                }
+                if self.returns_absence && i.else_branch.is_some() && cond.raw && cond.membership {
+                    self.issue("unmodeled raw-membership if/else polarity requires CompleteSet");
                 }
                 if i.else_branch.is_some() && self.conditional_outcome(&i.cond) {
                     self.issue("absence polarity: package lookup if-let/matches else collapse is unsupported; use explicit Resolution arms");
@@ -729,6 +761,38 @@ impl<'ast> Visit<'ast> for Flow {
                 } else {
                     visit::visit_expr(self, expr);
                 }
+            }
+            Expr::Closure(cl) => {
+                let old_returns_absence = self.returns_absence;
+                let closure_absence = match &cl.output {
+                    ReturnType::Type(_, _) => absence_return(&cl.output, &self.names, &self.self_type),
+                    ReturnType::Default => true,
+                };
+                self.returns_absence = old_returns_absence || closure_absence;
+                self.scopes.push(HashMap::new());
+                for input in &cl.inputs {
+                    let origin = match input {
+                        Pat::Type(p) => Origin {
+                            raw: raw_type(&self.names.resolve(&tokens(&p.ty))),
+                            outcome: resolution_type(&self.names.resolve(&tokens(&p.ty))),
+                            limits: self.names.resolve(&tokens(&p.ty)).split_whitespace().last() == Some("Limits"),
+                            ..Origin::default()
+                        },
+                        _ => Origin::default(),
+                    };
+                    self.bind(input, origin);
+                }
+                self.visit_expr(&cl.body);
+                if let Some(declared) = self.scopes.pop() {
+                    for (name, previous) in declared {
+                        if let Some(origin) = previous {
+                            self.bindings.insert(name, origin);
+                        } else {
+                            self.bindings.remove(&name);
+                        }
+                    }
+                }
+                self.returns_absence = old_returns_absence;
             }
             Expr::Macro(m) => self.visit_macro_tokens(&m.mac),
             Expr::Assign(a) => {
@@ -793,36 +857,89 @@ mod tests {
 
     #[test]
     fn statement_macros_and_closure_boolean_negations_record_negative_membership() {
-        let calls_of = |code: &str| {
+        let analyze_lib = |code: &str| {
             let item: ItemFn = syn::parse_str(code).unwrap();
             let names = Names::default();
             let value = analyze(&item.sig, &item.block, &names, "lib.rs", "");
-            assert!(value.get("positive_membership").is_none(), "unused positive_membership field must be removed");
-            value["membership_calls"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| (v[0].as_str().unwrap().to_string(), v[1].as_bool().unwrap()))
-                .collect::<Vec<_>>()
+            let calls: Vec<(String, bool)> =
+                value["membership_calls"].as_array().unwrap().iter().map(|v| (v[0].as_str().unwrap().to_string(), v[1].as_bool().unwrap())).collect();
+            let issues: Vec<String> = value["issues"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+            (calls, issues)
         };
-        let stmt_matches = calls_of(
-            "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { matches!(x, _ if { return !reached.contains(x) }); false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
-        );
-        assert!(stmt_matches.contains(&("reached".into(), false)), "statement matches! guard must record negative call: {stmt_matches:?}");
+        let count = |calls: &[(String, bool)], recv: &str, positive: bool| calls.iter().filter(|(r, p)| r == recv && *p == positive).count();
 
-        let stmt_assert = calls_of(
-            "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { debug_assert!(!reached.contains(id)); (usize::from(reached.contains(id)), 0) }",
-        );
-        assert!(stmt_assert.contains(&("reached".into(), false)), "statement debug_assert! must record negative call: {stmt_assert:?}");
+        for (label, code) in [
+            (
+                "stmt matches!",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { matches!(x, _ if { return !reached.contains(x) }); false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "stmt debug_assert!",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { debug_assert!(!reached.contains(id)); (usize::from(reached.contains(id)), 0) }",
+            ),
+            (
+                "stmt format!",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { format!(\"{}\", !reached.contains(id)); (usize::from(reached.contains(id)), 0) }",
+            ),
+            (
+                "stmt vec!",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { vec![!reached.contains(id)]; (usize::from(reached.contains(id)), 0) }",
+            ),
+        ] {
+            let (calls, _) = analyze_lib(code);
+            assert_eq!(count(&calls, "reached", false), 1, "{label}: negative call must be recorded once: {calls:?}");
+            assert_eq!(count(&calls, "reached", true), 1, "{label}: positive call must be preserved once: {calls:?}");
+        }
 
-        let cmp_false = calls_of(
-            "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.contains(x) == false; (usize::from(reached.contains(id)), usize::from(g(id))) }",
-        );
-        assert!(cmp_false.contains(&("reached".into(), false)), "== false inside closure must record negative call: {cmp_false:?}");
+        for (label, code) in [
+            (
+                "== false in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.contains(x) == false; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "local !found in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let found = reached.contains(x); !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "matches!(..., true) then !found in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let found = matches!(reached.contains(x), true); !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "== true then !found in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let found = reached.contains(x) == true; !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+        ] {
+            let (calls, issues) = analyze_lib(code);
+            assert!(calls.contains(&("reached".into(), false)), "{label}: must record negative membership call: {calls:?} / {issues:?}");
+        }
 
-        let local_not = calls_of(
-            "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let found = reached.contains(x); !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
-        );
-        assert!(local_not.contains(&("reached".into(), false)), "local !found inside closure must record negative call: {local_not:?}");
+        for (label, code) in [
+            (
+                "!iter().any() in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| !reached.iter().any(|r| r == x); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "iter().all() in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.iter().all(|r| r != x); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "get().is_none() in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.get(x).is_none(); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "inverted if/else contains in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| if reached.contains(x) { false } else { true }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "inverted match contains in closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| match reached.contains(x) { true => false, false => true }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+        ] {
+            let (_, issues) = analyze_lib(code);
+            assert!(
+                issues.iter().any(|i| i.contains("raw absence") || i.contains("raw-membership") || i.contains("raw collection")),
+                "{label}: must reject raw absence inside boolean closure: {issues:?}"
+            );
+        }
     }
 }

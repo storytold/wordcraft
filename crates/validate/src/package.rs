@@ -123,6 +123,16 @@ pub(crate) struct ManifestSelection {
     pub(crate) declared_cats: u16,
 }
 
+/// Combined manifest selection and effective `text/xml` / `application/inkml+xml` flags for one
+/// `contentPart` target, computed from a single path normalization and cached per first-bound
+/// relationship ID so repeated occurrences never re-normalize the target path.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExemptionTargetInfo {
+    pub(crate) selection: Option<ManifestSelection>,
+    pub(crate) is_text_xml: bool,
+    pub(crate) is_inkml: bool,
+}
+
 #[cfg(test)]
 pub(crate) mod manifest_selection_probe {
     use std::cell::Cell;
@@ -361,6 +371,32 @@ impl ContentTypes {
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
         self.defaults.get(ext).map(|entry| ManifestSelection { id: ManifestSelectionId(entry.selection_id), declared_cats: entry.declared_cats })
+    }
+
+    /// Resolve both the order-independent manifest selection (when complete) and the effective
+    /// `text/xml` / `application/inkml+xml` flags for a `contentPart` target with one path
+    /// normalization.
+    pub(crate) fn exemption_target_info(&self, part: &str) -> ExemptionTargetInfo {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "single-normalization manifest selection and effective text/xml or InkML flags for one contentPart target";
+            loss: "incomplete manifest suppresses selection while preserving Override effective types";
+            fallback: "return default flags when undeclared or unexamined";
+            package_loss: "independent";
+        }
+
+        #[cfg(test)]
+        manifest_selection_probe::record(part.len());
+        let Some(entry) = self.entry(part) else {
+            return ExemptionTargetInfo::default();
+        };
+        ExemptionTargetInfo {
+            selection: (!self.incomplete)
+                .then_some(ManifestSelection { id: ManifestSelectionId(entry.selection_id), declared_cats: entry.declared_cats }),
+            is_text_xml: entry.value.eq_ignore_ascii_case("text/xml"),
+            is_inkml: entry.value.eq_ignore_ascii_case("application/inkml+xml"),
+        }
     }
 }
 
