@@ -131,8 +131,8 @@ fn new_ctx<'a>(
 }
 
 /// Run `f` with a walk state of its own, to measure content outside a layout.
-pub(crate) fn with_measuring_ctx<T>(doc: &Document, f: impl FnOnce(&mut Ctx) -> T) -> T {
-    let (mut cache, opts) = (LayoutCache::new(), LayoutOptions::default());
+pub(crate) fn with_measuring_ctx<T>(doc: &Document, show_hidden: bool, f: impl FnOnce(&mut Ctx) -> T) -> T {
+    let (mut cache, opts) = (LayoutCache::new(), LayoutOptions { show_hidden, ..Default::default() });
     reset_cache(doc, &mut cache, &opts);
     f(&mut new_ctx(doc, &mut cache, &opts, (&HashMap::new(), None, &Totals::first_guess(1))))
 }

@@ -53,7 +53,11 @@ The following are deliberately unavailable rather than silently reconciled:
 - Automatically sized tables that a join could resize: without column widths, sized
   as a share of the page, with a column wider than declared for its contents, or with
   cells that ask for more than the table's width, in either table or in both together.
-  Every paragraph is measured, so tables with over 4,000 of them are refused too.
+  Hidden text counts whether it is shown or not. Paragraphs are measured down to eight
+  nested tables, as layout does, so tables with over 4,000 of them are refused too, and
+  so are those that show a page total (`NUMPAGES`, `SECTIONPAGES`). Without a table width,
+  layout can shrink the table to its room: those join only in the body's own text, when
+  they are at most one and a half times as wide as the narrowest column of the document.
   AutoFit looks at every row, so those columns could move. The others join.
 - Percentage cell widths, cell widths that change the columns when the rows are
   put together, and incompatible start origins from the first cell.

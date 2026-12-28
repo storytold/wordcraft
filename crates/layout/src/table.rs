@@ -260,6 +260,10 @@ pub fn cell_margins(doc: &wordcraft_doc::Document, t: &Table, row: usize, cell: 
 /// The most paragraphs [`measure_table_columns`] lays out: a huge table is measured by its first
 /// rows only, so AutoFit stays quick.
 const MEASURE_BUDGET: usize = 4000;
+
+/// How many times wider than its room an automatically sized table without a width of its own can
+/// be before it is shrunk to it.
+const MAX_OVERHANG: f32 = 1.5;
 /// The line length paragraphs are measured at: wide enough that nothing real wraps.
 pub(crate) const MEASURE_WIDE: f32 = 15_840.0;
 /// What an empty cell's text needs (about a paragraph mark), points.
@@ -711,33 +715,48 @@ fn scale_columns(grid: &mut [f32], tw: f32) {
 /// The columns of an automatically sized table when AutoFit leaves them as declared: scaled to
 /// the table's own width, with every column as wide as its longest word. `None` when its content
 /// or its cells' preferred widths size them, when they are a share of the page, or when the table
-/// has more than [`MEASURE_BUDGET`] paragraphs to look through.
-pub fn autofit_kept_columns(doc: &wordcraft_doc::Document, t: &Table) -> Option<Vec<f32>> {
-    if t.props.width_pct.is_some() || is_automatic(t) || !within_budget(t, &mut { MEASURE_BUDGET }, 0) {
+/// has more than [`MEASURE_BUDGET`] paragraphs to look through or shows a page total. `room` is the
+/// width it is laid out in, when known: a table without a width of its own may be shrunk to it.
+pub fn autofit_kept_columns(doc: &wordcraft_doc::Document, t: &Table, room: Option<f32>) -> Option<Vec<f32>> {
+    if t.props.width_pct.is_some() || is_automatic(t) || !measurable(t, &mut { MEASURE_BUDGET }, 0) {
         return None;
     }
     let mut grid = declared_columns(t);
+    let shrinks = room.is_none_or(|room| grid.iter().sum::<f32>() > room * MAX_OVERHANG);
+    if shrinks && t.props.width.is_none_or(|w| w <= 0.0) {
+        return None;
+    }
     if t.props.width.filter(|w| w.is_finite() && *w > 0.0).is_some_and(|tw| wider_cells(t, grid.len(), tw).is_some()) {
         return None;
     }
     scale_to_own_width(t, &mut grid);
     let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
-    let content = crate::pass::with_measuring_ctx(doc, |ctx| column_content(ctx, t, style.as_ref(), 1, (&grid, None)).0);
-    let fits = content.len() == grid.len() && content.iter().zip(&grid).all(|((min, _), w)| *min <= w + 0.01);
+    // Hidden text takes its room only while it is shown, and the view can change after this.
+    let fits = [false, true].into_iter().all(|show_hidden| {
+        let content = crate::pass::with_measuring_ctx(doc, show_hidden, |ctx| column_content(ctx, t, style.as_ref(), 1, (&grid, None)).0);
+        content.len() == grid.len() && shortfall(&grid, &content) < 0.01
+    });
     fits.then_some(grid)
 }
 
-/// Whether `t` and the tables in it have at most `budget` paragraphs, counted down.
-fn within_budget(t: &Table, budget: &mut usize, depth: usize) -> bool {
+/// How much `grid`'s columns together lack for their longest words.
+fn shortfall(grid: &[f32], content: &[(f32, f32)]) -> f32 {
+    grid.iter().zip(content).map(|(w, c)| (c.0 - *w).max(0.0)).sum()
+}
+
+/// Whether what `t` holds can be measured outside a layout: it and the tables in it have at most
+/// `budget` paragraphs, counted down, and none shows a page total, known only once the document is
+/// laid out.
+fn measurable(t: &Table, budget: &mut usize, depth: usize) -> bool {
     t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).all(|b| match &**b {
-        Block::Para(_) => match budget.checked_sub(1) {
+        Block::Para(p) => match budget.checked_sub(1) {
             Some(left) => {
                 *budget = left;
-                true
+                !crate::cache::has_total_fields(p)
             }
             None => false,
         },
-        Block::Table(nested) => depth < wordcraft_doc::table::MAX_TABLE_DEPTH && within_budget(nested, budget, depth + 1),
+        Block::Table(nested) => depth < wordcraft_doc::table::MAX_TABLE_DEPTH && measurable(nested, budget, depth + 1),
     })
 }
 
@@ -829,7 +848,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
         total = tw;
     }
     // A table with its own width keeps it, however far it runs past the margins (as in Word).
-    if target.is_none() && total > avail * 1.5 && !t.props.fixed {
+    if target.is_none() && total > avail * MAX_OVERHANG && !t.props.fixed {
         let k = avail / total.max(1.0);
         grid.iter_mut().for_each(|w| *w *= k);
         total = avail;
@@ -2710,7 +2729,7 @@ fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32, aske
         return;
     }
     let total: f32 = grid.iter().sum();
-    let short: f32 = grid.iter().zip(content).map(|(w, c)| (c.0 - *w).max(0.0)).sum();
+    let short = shortfall(grid, content);
     if let Some(asked) = asked.filter(|a| a.len() == grid.len()) {
         grid.copy_from_slice(asked);
     } else if short < 0.01 {

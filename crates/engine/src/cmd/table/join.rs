@@ -1,7 +1,7 @@
 //! An explicit, conservative table join. Moving rows keeps inline relationship markers and
 //! embedded-object ids; no paste/adoption or ordinary deletion semantics are involved.
 
-use super::{Block, CmdError, CmdResult, Document, Paragraph, Path, Pos, Selection, Session, Table, Value, sel_result};
+use super::{Block, CmdError, CmdResult, Document, Paragraph, Path, Pos, Selection, Session, StoryRef, Table, Value, sel_result};
 use std::sync::Arc;
 use wordcraft_doc::InlineObject;
 use wordcraft_doc::props::{CharProps, VMerge};
@@ -88,7 +88,7 @@ fn target(s: &Session) -> Result<Target, &'static str> {
     if first.props != second.props {
         return Err("the tables have different table settings or styles");
     }
-    stable_boundary(s, first, second, tp.0.len() > 1)?;
+    stable_boundary(s, first, second, (story, tp.0.len() > 1))?;
     if caption(&s.doc, tp.last().checked_sub(1).and_then(|i| blocks.get(i)).map(Arc::as_ref))
         || caption(&s.doc, blocks.get(ni.saturating_add(1)).map(Arc::as_ref))
     {
@@ -181,7 +181,7 @@ fn caption(doc: &Document, block: Option<&Block>) -> bool {
         })
 }
 
-fn stable_boundary(s: &Session, first: &Table, second: &Table, in_cell: bool) -> Result<(), &'static str> {
+fn stable_boundary(s: &Session, first: &Table, second: &Table, (story, in_cell): (StoryRef, bool)) -> Result<(), &'static str> {
     for t in [first, second] {
         if t.props.space_before.is_some_and(|v| v != 0.0) || t.props.space_after.is_some_and(|v| v != 0.0) {
             return Err("table spacing needs an explicit join policy first");
@@ -195,7 +195,10 @@ fn stable_boundary(s: &Session, first: &Table, second: &Table, in_cell: bool) ->
         }
         stable_width(t)?;
     }
-    same_columns(&s.doc, first, second)?;
+    // The narrowest column the tables can be in. Elsewhere than in the body's own text it isn't known.
+    let boxes = s.doc.sections().into_iter().flat_map(|(_, x)| x.column_boxes());
+    let room = (story == StoryRef::Body && !in_cell).then(|| boxes.map(|(_, w)| w).fold(f32::INFINITY, f32::min));
+    same_columns(&s.doc, (first, second), room)?;
     // Start-aligned tables can have different origins even with equal table properties:
     // the first row's borders or margins contribute to x, as layout resolves them.
     if !matches!(first.props.align, Some(wordcraft_doc::props::Align::Center | wordcraft_doc::props::Align::Right)) {
@@ -233,13 +236,13 @@ const CELL_WIDTHS: &str = "preferred cell widths must agree with the column grid
 /// joining can bring back a grid that one of the tables wasn't using. Widths that differ from the
 /// grid are fine as long as the columns stay where they were: word processors round each cell and
 /// each column to twips on their own, so most saved tables differ by one.
-fn same_columns(doc: &Document, first: &Table, second: &Table) -> Result<(), &'static str> {
+fn same_columns(doc: &Document, (first, second): (&Table, &Table), room: Option<f32>) -> Result<(), &'static str> {
     const TWO_TWIPS: f32 = 0.1;
     let mut joined = first.clone();
     joined.rows.extend(second.rows.iter().cloned());
-    let edges = column_edges(doc, &joined)?;
+    let edges = column_edges(doc, &joined, room)?;
     for t in [first, second] {
-        let own = column_edges(doc, t)?;
+        let own = column_edges(doc, t, room)?;
         if own.len() != edges.len() || own.iter().zip(&edges).any(|(a, b)| (a - b).abs() > TWO_TWIPS + 0.01) {
             return Err(CELL_WIDTHS);
         }
@@ -250,8 +253,8 @@ fn same_columns(doc: &Document, first: &Table, second: &Table) -> Result<(), &'s
 /// The right edges of the table's columns as layout resolves them, scaled to the table's own
 /// width. AutoFit considers all rows, so where it moves a column, joining could move it again:
 /// those tables aren't joined.
-fn column_edges(doc: &Document, t: &Table) -> Result<Vec<f32>, &'static str> {
-    let columns = if t.props.fixed { wordcraft_layout::fixed_columns(t) } else { wordcraft_layout::autofit_kept_columns(doc, t) };
+fn column_edges(doc: &Document, t: &Table, room: Option<f32>) -> Result<Vec<f32>, &'static str> {
+    let columns = if t.props.fixed { wordcraft_layout::fixed_columns(t) } else { wordcraft_layout::autofit_kept_columns(doc, t, room) };
     let columns = columns.ok_or(if t.props.fixed { CELL_WIDTHS } else { "automatic sizing could move the columns when joining these tables" })?;
     Ok(columns
         .iter()

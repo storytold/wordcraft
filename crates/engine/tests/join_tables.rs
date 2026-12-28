@@ -716,3 +716,62 @@ fn vertical_continuations_require_matching_start_columns() {
         assert_refused(&mut s, "vertical merge");
     }
 }
+
+#[test]
+fn automatic_sizing_refuses_what_layout_may_size_otherwise() {
+    let word = |hidden: bool| {
+        let chr = CharProps { hidden: Some(hidden), ..Default::default() };
+        para_block(Paragraph::with_text(&"unbreakable".repeat(6), chr))
+    };
+    // Hidden text sizes the columns while it is shown.
+    let mut s = autofit_fixture();
+    s.doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows[0].cells[0].blocks = vec![word(true)];
+    assert_refused(&mut s, "automatic");
+    // A page total is known only once the document is laid out.
+    let mut s = autofit_fixture();
+    let mut p = Paragraph::new();
+    p.insert_object(
+        0,
+        InlineObject::Field {
+            instr: r"NUMPAGES \* CardText".into(),
+            result: "one".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        },
+        &CharProps::default(),
+    )
+    .unwrap();
+    s.doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows[0].cells[0].blocks = vec![para_block(p)];
+    assert_refused(&mut s, "automatic");
+    // A table without a width much wider than its column is shrunk to it.
+    let mut s = autofit_fixture();
+    for i in [0, 1] {
+        s.doc.table_mut(StoryRef::Body, &Path::top(i)).unwrap().grid = vec![400.0, 400.0];
+        cell_widths(&mut s, i, [400.0, 400.0]);
+    }
+    assert_refused(&mut s, "automatic");
+}
+
+#[test]
+fn columns_a_little_short_together_are_not_joined() {
+    // Sixty-two columns, each less than a hundredth of a point too narrow in one of the tables.
+    let n = 63;
+    let mut s = autofit_fixture();
+    for i in [0, 1] {
+        let mut t = Table::new(1, n, 600.0);
+        t.props.width = Some(600.0);
+        t.grid = vec![8.0; n];
+        t.grid[n - 1] = 104.0;
+        for (c, cell) in t.rows[0].cells.iter_mut().enumerate() {
+            cell.props.width = Some(t.grid[c]);
+            let short = c < n - 1 && (c < 31) == (i == 0);
+            cell.props.margins = Some([0.0, 0.0, 0.0, if short { 8.009 } else { 0.0 }]);
+        }
+        t.rows[0].cells[n - 1].blocks = vec![para_block(Paragraph::with_text("a", CharProps::default()))];
+        *s.doc.table_mut(StoryRef::Body, &Path::top(i)).unwrap() = t;
+    }
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0));
+    assert_refused(&mut s, "automatic");
+}
