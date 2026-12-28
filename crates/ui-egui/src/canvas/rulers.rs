@@ -154,12 +154,16 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
 
 /// The (start, end) page x the ruler counts from: through a column gap drag the frame it began in, as the ruler counts
 /// the drag's steps there and keeps the dragged edge within the gaps it is given, else the caret's `column`. A frame
-/// saved in another paragraph is a drag whose ruler went away, so it no longer counts.
-fn shown_frame(app: &WordApp, column: (f32, f32)) -> (f32, f32) {
+/// saved in another paragraph is a drag whose ruler went away: it is dropped, so that it doesn't count again when the
+/// caret comes back.
+fn shown_frame(app: &mut WordApp, column: (f32, f32)) -> (f32, f32) {
     let focus = &app.session.sel.focus;
     match &app.canvas.gap_frame {
         Some((frame, story, path)) if *story == focus.story && *path == focus.path => *frame,
-        _ => column,
+        _ => {
+            app.canvas.gap_frame = None;
+            column
+        }
     }
 }
 
@@ -474,12 +478,13 @@ pub(crate) fn text_area(app: &WordApp, layout: &DocLayout, page: usize) -> Optio
 
 /// The text column the caret paragraph's indents count from on `page`, as (left edge, width) in page points: in a table
 /// the cell's text area; in a section of several columns (`cg`) the column the layout placed the caret's line in, as
-/// wide as the section makes it (#2196). `None` for the whole text area between the margins.
+/// wide as the section makes it (#2196). `None` for the whole text area between the margins, also in a section of turned
+/// text, whose columns don't stand side by side across the page.
 fn text_column(app: &WordApp, layout: &DocLayout, page: usize, cg: Option<&super::column_ruler::ColumnGaps>) -> Option<(f32, f32)> {
     if let Some(cell) = text_area(app, layout, page) {
         return Some(cell);
     }
-    let cg = cg?;
+    let cg = cg.filter(|cg| cg.sect.text_direction == wordcraft_doc::props::TextDirection::Horizontal)?;
     let focus = &app.session.sel.focus;
     // The left edge of the column the caret's line is in, as the layout placed it. On an even page a paragraph with
     // mirrored indents is placed over by its indents' difference (the inside indent is on the right there), which can
@@ -755,7 +760,7 @@ mod tests {
         assert!(moved.0 < begun.0, "the second column moved back with the drag: {moved:?} from {begun:?}");
         // The ruler's frame and gaps on the next pass, and the release clamped as the ruler clamps a start edge: from
         // the gap's other edge to past the column's end.
-        let shown = shown_frame(&app, moved);
+        let shown = shown_frame(&mut app, moved);
         let gaps = ruler_gaps(Some(&cg), shown, false);
         let release = to.clamp(gaps[0].0, f32::INFINITY);
         gap_step(&mut app, &cg, GapStep { position: release, ..step(GesturePhase::Commit) }, moved, false);
@@ -766,6 +771,43 @@ mod tests {
         values.left_indent = 18.0;
         let marker = shown.0 + reframe(&values, moved, shown, false).left_indent;
         assert!((marker - (moved.0 + 18.0)).abs() < 0.01, "the marker at {marker} in the column from {moved:?}");
+    }
+
+    /// #2196: a gap drag whose paragraph the caret left before the release is over: back in that paragraph the ruler counts
+    /// from the caret's column, not from the frame the drag began in.
+    #[test]
+    fn a_gap_drag_left_unfinished_does_not_come_back_with_the_caret() {
+        use super::super::column_ruler::{GapGrip, column_gaps};
+        use wordcraft_doc::{Document, Pos};
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(Document::from_text("First\nSecond")), Default::default());
+        app.run("layout.columns", json!({ "count": 2, "space": 36.0 })).unwrap();
+        let laid = app.session.layout();
+        let cg = column_gaps(&app, &laid, 0).unwrap();
+        let (begun, now) = ((10.0, 20.0), (30.0, 40.0));
+        let home = app.session.sel.clone();
+        gap_step(&mut app, &cg, GapStep { phase: GesturePhase::Begin, index: 0, grip: GapGrip::Start, position: 0.0 }, begun, false);
+        assert_eq!(shown_frame(&mut app, now), begun, "through the drag");
+        app.session.sel = wordcraft_engine::Selection::caret(Pos::body(if home.focus.path.last() == 0 { 1 } else { 0 }, 0));
+        assert_eq!(shown_frame(&mut app, now), now, "in the other paragraph");
+        app.session.sel = home;
+        assert_eq!(shown_frame(&mut app, now), now, "back in the first");
+    }
+
+    /// #2196: turned text's columns don't stand side by side across the page, so its indents keep counting from the whole
+    /// text area.
+    #[test]
+    fn turned_columns_leave_the_ruler_on_the_whole_text_area() {
+        use super::super::column_ruler::column_gaps;
+        use wordcraft_doc::Document;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(Document::from_text("First\nSecond")), Default::default());
+        app.run("layout.columns", json!({ "count": 2, "space": 36.0 })).unwrap();
+        let laid = app.session.layout();
+        assert!(text_column(&app, &laid, 0, column_gaps(&app, &laid, 0).as_ref()).is_some());
+        app.run("layout.textDirection", json!({ "value": "down" })).unwrap();
+        let laid = app.session.layout();
+        assert_eq!(text_column(&app, &laid, 0, column_gaps(&app, &laid, 0).as_ref()), None);
     }
 
     /// The (left, right) page x of the only space between the caret section's two columns on the first page.
