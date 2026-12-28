@@ -983,10 +983,13 @@ impl DocLayout {
         };
         let lines = lines_on(c.page);
         let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir) && !beside(&pos.path, l.path)).collect();
-        let across: Vec<&LineHit> = cands.iter().copied().filter(|l| gx >= l.left - 2.0 && gx <= l.right + 2.0).collect();
+        let spans_gx = |l: &LineHit| gx >= l.left - 2.0 && gx <= l.right + 2.0;
+        let across: Vec<&LineHit> = cands.iter().copied().filter(|l| spans_gx(l)).collect();
         let target = match nearest(&across, dir) {
-            // The nearest line across gx, unless a table row whose text gx misses
-            // comes first in document order (gx is left of the table or between cells).
+            // The nearest line across `gx`, unless lines between the caret's paragraph and that
+            // line's in document order come before it on the way: a table row whose cells' text
+            // `gx` misses (left of the table, or in the gap between two cells) is the next line,
+            // as in Word.
             Some(t) => {
                 let skipped: Vec<&LineHit> = cands
                     .iter()
@@ -998,7 +1001,9 @@ impl DocLayout {
             None => in_row(&cands, gx, dir),
         };
         let land = |page, lines: &[LineHit<'_>], line: &LineHit<'_>| {
-            let on_split_row = self.split_row_column(pos, line, gx, lines, page, dir);
+            // A line across gx is the cell drawn above or below the caret: keep it. Look for a
+            // split row's cell under gx on another page only when the line found misses gx.
+            let on_split_row = if spans_gx(line) { None } else { self.split_row_column(pos, line, gx, lines, page, dir) };
             let (line, page) = on_split_row.as_ref().map_or((line, page), |(hit, p)| (hit, *p));
             let off = line.para.off_at_x(line.li, gx - line.x);
             (Pos { story: line.story, path: line.path.clone(), off }, gx, page)
