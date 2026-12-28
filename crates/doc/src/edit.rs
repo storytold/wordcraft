@@ -2392,7 +2392,10 @@ impl Document {
     /// whole-document adopt path (edit.rs:1376) (#10123 round-7 review, edit.rs:1912).
     fn style_with_defaults(style: &crate::Style, styles: &crate::styles::StyleSheet) -> crate::Style {
         let mut out = style.clone();
-        if out.based_on.is_none() && out.kind != crate::styles::StyleKind::Character {
+        // #10123 review: an undefined parent (`based_on = "Missing"`) is a terminated chain —
+        // fold source defaults so the imported style doesn't resolve at the destination default.
+        let parent_defined = out.based_on.as_deref().map_or(true, |id| styles.get(id).is_some());
+        if (out.based_on.is_none() || !parent_defined) && out.kind != crate::styles::StyleKind::Character {
             let mut chr = styles.default_chr.clone();
             chr.overlay(&out.chr);
             out.chr = chr;

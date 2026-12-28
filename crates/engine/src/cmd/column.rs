@@ -397,7 +397,21 @@ fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Valu
         }
         if track_mapped {
             let (x, y) = s.sel.ordered();
+            // #10127 review: rebase earlier segments (j < idx) after this rewrite shifts
+            // text. A tracked replacement (e.g. uppercase with Track Changes) changes length,
+            // so saved offsets for earlier segments become stale.
+            let delta = (y.off as isize - x.off as isize) - (b.off as isize - a.off as isize);
             mapped[idx] = (x.clone(), y.clone());
+            if delta != 0 {
+                for j in 0..idx {
+                    if let Some((ma, mb)) = mapped.get_mut(j) {
+                        if mb.off as isize <= a.off as isize {
+                            ma.off = (ma.off as isize + delta).max(0) as usize;
+                            mb.off = (mb.off as isize + delta).max(0) as usize;
+                        }
+                    }
+                }
+            }
             last_mapped_sel = Some(s.sel.clone());
         }
         if a == b && visit_collapsed {
