@@ -1928,6 +1928,14 @@ fn password_retry_restores_the_native_backing_path() {
         assert!(app.dialog_host.confirm_by_id(&ctx, id));
         crate::dialogs::host::settle(app, &ctx);
     }
+    fn advance(app: &mut WordApp) {
+        let ctx = egui::Context::default();
+        let pending = app.native_open.as_ref().expect("background file check");
+        while !pending.check.is_finished() {
+            std::thread::yield_now();
+        }
+        crate::dialogs::prompts::poll_native_open(app, &ctx);
+    }
     struct Fixture(std::path::PathBuf);
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -1956,26 +1964,49 @@ fn password_retry_restores_the_native_backing_path() {
     assert_eq!(prompt(&a), Some("password"));
     assert_eq!(a.session.path, None);
     answer(&mut a, "incorrect");
+    advance(&mut a);
     assert_eq!(prompt(&a), Some("password"));
     assert_eq!(a.session.path, None);
     answer(&mut a, "sesame");
+    advance(&mut a);
+    assert!(a.session.path.is_none() && a.session.dirty);
+    advance(&mut a);
     assert_eq!(a.session.path.as_deref(), Some(path.as_path()));
     let error = a.execute("file.saveAs", json!({"path": alias, "copy": true})).unwrap_err();
     assert!(error.contains("working document"), "{error}");
 
     let mut other = app();
-    other.open_native_bytes(&path, &wordcraft_engine::cmd::insert::base64_encode(&bytes)).unwrap();
+    let data = wordcraft_engine::cmd::insert::base64_encode(&bytes);
+    other.open_native_bytes(&path, &data).unwrap();
+    let mut late = app();
+    late.open_native_bytes(&path, &data).unwrap();
+    answer(&mut late, "sesame");
+    advance(&mut late);
+    assert!(body_text(&late).contains("Locked document"));
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, b"successor").unwrap();
     answer(&mut other, "sesame");
+    advance(&mut other);
     assert_eq!(other.session.path, None);
-    // Simulate replacement after the preflight check but before adoption.
-    let params = json!({"data": wordcraft_engine::cmd::insert::base64_encode(&bytes)});
-    crate::dialogs::prompts::finish_native_open(&mut a, path.clone(), &params);
-    assert!(a.session.path.is_none() && a.session.dirty);
-    assert!(a.session.disk_stamp.is_none());
-    assert_eq!(a.execute("file.save", json!({})).unwrap()["saved"], false);
-    assert_eq!(std::fs::read(path).unwrap(), b"successor");
+    assert!(!body_text(&other).contains("Locked document"));
+
+    // A replacement after decoding must also prevent adoption.
+    advance(&mut late);
+    assert!(late.session.path.is_none() && late.session.dirty);
+    assert!(late.session.disk_stamp.is_none());
+    assert_eq!(late.execute("file.save", json!({})).unwrap()["saved"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), b"successor");
+
+    let plain = dir.join("plain.txt");
+    std::fs::write(&plain, b"successor").unwrap();
+    let mut changed = app();
+    changed.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"original")).unwrap();
+    assert!(changed.session.path.is_none() && changed.session.dirty);
+    assert_eq!(changed.execute("file.save", json!({})).unwrap()["saved"], false);
+    assert_eq!(std::fs::read(&plain).unwrap(), b"successor");
+    let mut unchanged = app();
+    unchanged.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"successor")).unwrap();
+    assert_eq!(unchanged.session.path.as_deref(), Some(plain.as_path()));
 }
 
 /// #3433: a protected template from the platform asks for its password, and the password box

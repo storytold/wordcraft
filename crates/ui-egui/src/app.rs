@@ -77,6 +77,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            native_open,
             open_with,
             info_editing,
             shown_document,
@@ -184,6 +185,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            native_open,
             open_with,
             info_editing,
             shown_document,
@@ -452,6 +454,8 @@ impl WordApp {
         self.clear_stale_change_picture();
         let _ = self.poll_file_dialog();
         self.poll_open_with();
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::dialogs::prompts::poll_native_open(self, ctx);
         self.autosave_tick(monotonic_ms());
         if self.autosaves() && self.session.dirty {
             ctx.request_repaint_after(std::time::Duration::from_millis(1000));
