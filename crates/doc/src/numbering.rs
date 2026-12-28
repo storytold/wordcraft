@@ -340,7 +340,7 @@ impl Numbering {
 }
 
 /// Running list counters while walking a document in order.
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct Counters {
     /// Per abstract list: current value per level.
     state: HashMap<u32, [u32; 9]>,
@@ -354,14 +354,16 @@ pub struct Counters {
     labels: HashMap<(u32, u8), CountedLabel>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct CountedLabel {
     label: Option<String>,
     levels: Vec<usize>,
+    /// Whether the template that rendered the label starts with literal text.
+    prefixed: bool,
 }
 
 /// Whether a level has counted yet, and the value its next item takes if a start override says so.
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
 struct LevelFlags {
     started: bool,
     first: Option<u32>,
@@ -484,9 +486,9 @@ impl Counters {
         // A "none" level shows its literal text, but has no number of its own for a reference to
         // show (#4985): it is kept as one that shows none.
         let counted = if def.format == NumFormat::None {
-            CountedLabel { label: None, levels: Vec::new() }
+            CountedLabel { label: None, levels: Vec::new(), prefixed: false }
         } else {
-            CountedLabel { label: numeric.then(|| label.clone()), levels: template_levels(&def.text) }
+            CountedLabel { label: numeric.then(|| label.clone()), levels: template_levels(&def.text), prefixed: template_prefixed(&def.text) }
         };
         self.labels.insert((abs.id, lv as u8), counted);
         Some((label, def))
@@ -526,6 +528,48 @@ impl Counters {
         }
         numbering.level(num, level.min(8)).map(|def| template_levels(&def.text)).unwrap_or_default()
     }
+
+    /// Whether the template that rendered the last label at `level` starts with literal text
+    /// ("Item %2"), or the current definition's for an implicit level.
+    pub fn current_template_prefixed(&self, numbering: &Numbering, num: u32, level: u8) -> bool {
+        if let Some(abs) = numbering.abstract_of(num)
+            && let Some(last) = self.labels.get(&(abs.id, level.min(8)))
+        {
+            return last.prefixed;
+        }
+        numbering.level(num, level.min(8)).is_some_and(|def| template_prefixed(&def.text))
+    }
+
+    /// Copy only the counter state needed to advance the list `num`s in `nums`, so replaying
+    /// those lists produces the same labels without retaining earlier unrelated lists.
+    pub fn subset(&self, numbering: &NumberingIndex<'_>, nums: &[u32]) -> Self {
+        if nums.is_empty() {
+            return Self::default();
+        }
+        let mut out = Self::default();
+        for &num in nums {
+            let Some(abs) = numbering.abstract_of(num) else { continue };
+            if let std::collections::hash_map::Entry::Vacant(e) = out.state.entry(abs.id) {
+                if let Some(&s) = self.state.get(&abs.id) {
+                    e.insert(s);
+                }
+                if let Some(&f) = self.flags.get(&abs.id) {
+                    out.flags.insert(abs.id, f);
+                }
+                for lv in 0..9u8 {
+                    if let Some(l) = self.labels.get(&(abs.id, lv)) {
+                        out.labels.insert((abs.id, lv), l.clone());
+                    }
+                }
+            }
+            for lv in 0..9u8 {
+                if let Some(&v) = self.seen.get(&(num, lv)) {
+                    out.seen.insert((num, lv), v);
+                }
+            }
+        }
+        out
+    }
 }
 
 fn placeholder_level(digit: char) -> Option<usize> {
@@ -547,6 +591,12 @@ pub fn template_levels(text: &str) -> Vec<usize> {
         }
     }
     out
+}
+
+/// Whether a label template starts with literal text rather than a `%1`-`%9` placeholder.
+fn template_prefixed(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c != '%' || chars.next().and_then(placeholder_level).is_none())
 }
 
 /// Render a list label without advancing counters, retaining the existing hostile-input caps.
@@ -1108,5 +1158,35 @@ mod tests {
         assert_eq!(indexed.next_label_indexed(&index, none, 0), linear.next_label(&n, none, 0));
         assert_eq!(indexed.current_label(&n, none, 0), None);
         assert_eq!(indexed.current_label(&n, a, 0), linear.current_label(&n, a, 0));
+    }
+
+    #[test]
+    fn subset_retains_only_requested_lists_and_replays_identically() {
+        let mut n = Numbering::default();
+        let earlier: Vec<u32> = (0..25).map(|_| n.add_list(ListKind::Numbered)).collect();
+        let target = n.add_list(ListKind::Numbered);
+        let shared_restart = n.restart(target).unwrap();
+        let index = NumberingIndex::new(&n);
+        let mut c = Counters::default();
+        for &id in &earlier {
+            c.next_label_indexed(&index, id, 0);
+        }
+        assert_eq!(c.next_label_indexed(&index, target, 0).unwrap().0, "1.");
+        assert_eq!(c.next_label_indexed(&index, target, 0).unwrap().0, "2.");
+
+        let empty = c.subset(&index, &[]);
+        assert!(empty.state.is_empty() && empty.flags.is_empty() && empty.seen.is_empty() && empty.labels.is_empty());
+
+        let mut replayed_target = c.subset(&index, &[target]);
+        assert_eq!(replayed_target.state.len(), 1);
+        assert_eq!(replayed_target.flags.len(), 1);
+        assert_eq!(replayed_target.seen.len(), 1);
+        assert_eq!(replayed_target.next_label_indexed(&index, target, 0).unwrap().0, "3.");
+        assert_eq!(replayed_target.next_label_indexed(&index, target, 0).unwrap().0, "4.");
+
+        let mut replayed_restart = c.subset(&index, &[shared_restart]);
+        assert_eq!(replayed_restart.state.len(), 1);
+        assert!(replayed_restart.seen.is_empty());
+        assert_eq!(replayed_restart.next_label_indexed(&index, shared_restart, 0).unwrap().0, "1.");
     }
 }

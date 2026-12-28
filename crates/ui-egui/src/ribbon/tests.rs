@@ -38,6 +38,121 @@ pub(super) fn tab_harness(app: WordApp, tab: &str) -> Harness {
     app_harness(app, vec2(2560.0, 900.0))
 }
 
+/// One active ribbon draw should inspect the owning paragraph's anchor only once, even though
+/// the tab strip and Shape Format controls ask for the same box.
+#[test]
+fn shape_format_pass_reuses_the_active_text_box_anchor() {
+    use wordcraft_doc::{Document, Path, Pos, StoryRef, para::OBJ, work::count_text_box_anchor_visits};
+    use wordcraft_engine::Selection;
+
+    let mut app = WordApp::new(Session::new(Document::from_text(&("Unrelated\n".repeat(384) + "Anchor"))), Default::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    let result = app.run("insert.textBox", json!({"text": "Inside", "width": 170, "height": 75})).unwrap();
+    let part: u32 = result["story"].as_u64().unwrap().try_into().unwrap();
+    let inside = Pos::new(StoryRef::Part(part), Path::top(0), 0);
+    let end = app.session.doc.text_box_anchor(part).unwrap();
+    let start = Pos { off: end.off - OBJ.len_utf8(), ..end.clone() };
+    let selected = Selection { anchor: start, focus: end };
+    let one_lookup = count_text_box_anchor_visits(|| {
+        assert!(app.session.doc.text_box_anchor(part).is_some());
+    });
+    assert!(one_lookup > 384);
+    app.ui.language = "en".into();
+    app.session.set_selection(Selection::caret(inside.clone()));
+    app.run("ui.tab", json!({"tab": "Shape Format"})).unwrap();
+
+    let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 300.0)).build_ui_state(
+        |ui, (app, visits): &mut (WordApp, usize)| {
+            app.logic(ui.ctx());
+            *visits = count_text_box_anchor_visits(|| {
+                super::show(app, ui);
+            });
+        },
+        (app, 0),
+    );
+    // Match the app frame lifecycle for this harness's tuple state.
+    let app_frame = |h: &mut egui_kittest::Harness<'_, (WordApp, usize)>| {
+        let ctx = h.ctx.clone();
+        craft::ui::shell::embed::before_input(&ctx, |out| h.state_mut().0.frame_input(out));
+        h.step();
+    };
+    app_frame(&mut h);
+    assert_eq!(h.state().0.ui.tab, "Shape Format");
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some());
+    assert!(h.query_by_label_contains("Rotation").is_some(), "the real Shape Format body drew");
+    assert_eq!(h.state().1, one_lookup, "the active ribbon inspected the anchor once");
+
+    let app = &mut h.state_mut().0;
+    app.session.set_selection(Selection::caret(Pos { off: 3, ..inside.clone() }));
+    assert_eq!(
+        count_text_box_anchor_visits(|| {
+            assert!(app.ribbon_slot_version().is_some());
+        }),
+        0,
+        "the active tab key uses the revision"
+    );
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    assert_eq!(
+        count_text_box_anchor_visits(|| {
+            assert!(app.ribbon_slot_version().is_some());
+        }),
+        one_lookup,
+        "the Home key inspected the anchor once"
+    );
+
+    h.state_mut().0.session.set_selection(selected);
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some(), "selected shapes still expose the tab");
+    assert_eq!(h.state().1, 0, "a direct selection needs no anchor search");
+
+    h.state_mut().0.session.set_selection(Selection::caret(Pos::body(0, 0)));
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_none(), "the tab disappears outside the box");
+
+    let app = &mut h.state_mut().0;
+    app.session.set_selection(Selection::caret(inside));
+    let previous = app.session.document_id();
+    app.session.add_document(Document::from_text("Another document"));
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_none(), "switching documents cannot keep the box tab");
+    h.state_mut().0.session.switch_document(previous).unwrap();
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some(), "the original document restores its box tab");
+}
+
+/// Inside one open read scope, an edit or another document must not be answered from the anchor
+/// the scope read before: the revision and document gate its reuse.
+#[test]
+fn text_box_anchor_reads_in_one_scope_follow_revision_and_document() {
+    use wordcraft_doc::{Document, Path, Pos, StoryRef, work::count_text_box_anchor_visits};
+    use wordcraft_engine::Selection;
+
+    let mut app = WordApp::new(Session::new(Document::from_text(&("Unrelated\n".repeat(64) + "Anchor"))), Default::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    let part: u32 = app.run("insert.textBox", json!({"text": "Inside"})).unwrap()["story"].as_u64().unwrap().try_into().unwrap();
+    let inside = Pos::new(StoryRef::Part(part), Path::top(0), 0);
+    let visits = |app: &WordApp| count_text_box_anchor_visits(|| assert!(contextual_tabs(&app.session).contains(&"Shape Format")));
+
+    let _scope = app.session.reuse_text_box_anchors();
+    app.session.set_selection(Selection::caret(inside.clone()));
+    assert!(visits(&app) > 0, "the first read searches the document");
+    assert_eq!(visits(&app), 0, "the same document and revision reuse the read");
+
+    app.session.set_selection(Selection::caret(Pos::body(0, 0)));
+    app.run("text.insert", json!({"text": "x"})).unwrap();
+    app.session.set_selection(Selection::caret(inside.clone()));
+    assert!(visits(&app) > 0, "an edit changes the revision, so the read is made again");
+    assert_eq!(visits(&app), 0);
+
+    let first = app.session.document_id();
+    app.session.add_document(Document::from_text("Another"));
+    app.run("insert.textBox", json!({"text": "Other"})).unwrap();
+    assert!(visits(&app) > 0, "another document does not reuse the first one's read");
+    app.session.switch_document(first).unwrap();
+    app.session.set_selection(Selection::caret(inside));
+    assert!(visits(&app) > 0, "coming back does not reuse the other document's read");
+}
+
 /// Click the ribbon button named `name` (role Button, exact name first).
 fn click_button(h: &mut Harness, name: &str) {
     let node = h
@@ -68,6 +183,34 @@ fn click_row(h: &mut Harness, name: &str) {
         .unwrap_or_else(|| panic!("a row named {name}"));
     node.click();
     crate::test_harness::frames(h, 3);
+}
+
+/// #10814: the caption group's one update command rebuilds generated caption lists beyond figures.
+#[test]
+fn references_ribbon_names_the_generated_list_update() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let mut h = tab_harness(app, "References");
+    assert!(
+        h.query_all(By::new().role(egui::accesskit::Role::Button).label("Update Generated Lists")).next().is_some(),
+        "the Captions ribbon exposes the all-generated-lists command with an accurate label"
+    );
+    let button_rect = {
+        let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Update Generated Lists");
+        let identity = button.accesskit_node().description().map(|s| s.to_string()).unwrap_or_default();
+        assert_eq!(identity, "References › Captions\nUpdate Generated Lists");
+        button.rect()
+    };
+    h.event(egui::Event::PointerMoved(button_rect.center()));
+    let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+    assert!(step_dt > 0.0, "the harness step time must be positive");
+    let frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
+    crate::test_harness::frames(&mut h, frames);
+    assert!(
+        h.query_all(By::new().label_contains("Refreshes generated caption lists for Figures, Tables, and Equations, plus the Bibliography, Index, and Table of Authorities. Heading-based Tables of Contents are updated separately."))
+            .next()
+            .is_some(),
+        "the separate hover tooltip keeps its detail"
+    );
 }
 
 /// The names of the checked rows and buttons now shown.
@@ -166,6 +309,34 @@ fn pointer_click(h: &mut Harness, at: egui::Pos2) {
     crate::test_harness::frames(h, 2);
 }
 
+/// The real ribbon measures a group before placing it. A standalone menu misses that extra pass.
+/// Drive the whole frame so sizing cannot erase the rows the pointer moves between (#9995).
+#[test]
+fn paragraph_tools_highlights_only_the_row_under_the_pointer() {
+    fn fills_row(shape: &egui::Shape, row: egui::Rect) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| fills_row(shape, row)),
+            egui::Shape::Rect(r) => {
+                r.fill.a() > 0 && r.rect.contains(row.center()) && row.contains(r.rect.center()) && r.rect.width() > row.width() / 2.0
+            }
+            _ => false,
+        }
+    }
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One\nTwo")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Paragraph Tools").rect().center();
+    pointer_click(&mut h, button);
+    let first = h.get(menu_row("Split Lines into Paragraphs")).rect();
+    let next = h.get(menu_row("Add Blank Paragraphs Between")).rect();
+    for (under, other) in [(first, next), (next, first)] {
+        h.event(egui::Event::PointerMoved(under.center()));
+        crate::test_harness::frame(&mut h);
+        let lit = |row: egui::Rect| h.output().shapes.iter().any(|s| s.clip_rect.contains(row.center()) && fills_row(&s.shape, row));
+        assert!(lit(under), "the row under the pointer should be highlighted");
+        assert!(!lit(other), "the highlight should move off the other row");
+    }
+}
+
 #[test]
 fn change_case_still_opens_and_dismisses_its_menu() {
     use crate::test_harness::frames;
@@ -221,21 +392,24 @@ fn shape_outline_weight_keeps_a_canvas_borders_colour() {
     assert_eq!(selected_outline(&h.state().session), blue.map(|c| (c, 3.0)), "a new weight keeps the border blue");
 }
 
-/// #4229: with a group selected the Group button stays on, so Ungroup in its menu can be
-/// reached; with nothing selected it is off, and with two objects it offers Group.
-#[test]
-fn the_group_menu_stays_on_for_a_selected_group() {
-    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::from_text("one\ntwo\nthree")), crate::Services::default());
-    assert!(a.session.why_disabled(group_menu_command(&a)).is_some(), "nothing selected");
+fn select_two_shapes(a: &mut WordApp) {
     a.run("insert.shape", json!({"kind": "rectangle", "width": 80, "height": 40})).unwrap();
     a.run("arrange.bounds", json!({"page": 0, "x": 100, "y": 150})).unwrap();
     a.run("select.collapse", json!({"end": true})).unwrap();
     a.run("insert.shape", json!({"kind": "ellipse", "width": 80, "height": 40})).unwrap();
     a.run("arrange.bounds", json!({"page": 0, "x": 300, "y": 150})).unwrap();
     a.run("select.addObject", json!({"index": 0})).unwrap();
+}
+
+/// #4229: with a group selected the Group button stays on, so Ungroup in its menu can be
+/// reached; with nothing selected it is off, and with two objects it offers Group.
+#[test]
+fn the_group_menu_stays_on_for_a_selected_group() {
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::from_text("one\ntwo\nthree")), crate::Services::default());
+    assert!(a.session.why_disabled(group_menu_command(&a)).is_some(), "nothing selected");
+    select_two_shapes(&mut a);
     assert_eq!(group_menu_command(&a), "arrange.group");
     assert!(a.session.why_disabled(group_menu_command(&a)).is_none(), "two objects to group");
-    // Layout › Arrange holds the Group button; Shape Format's Arrange group has none.
     let mut h = tab_harness(a, "Layout");
     let group_button_off = |h: &Harness| h.get_by_role_and_label(egui::accesskit::Role::Button, "Group").accesskit_node().is_disabled();
     assert!(!group_button_off(&h), "two objects: the Group button is on");
@@ -246,6 +420,30 @@ fn the_group_menu_stays_on_for_a_selected_group() {
     assert_eq!(group_menu_command(a), "arrange.ungroup");
     assert!(a.session.why_disabled(group_menu_command(a)).is_none(), "the menu reaches Ungroup");
     assert!(!group_button_off(&h), "a selected group: the Group button stays on to reach Ungroup");
+}
+
+/// #7018: making a group must leave Shape Format available so the same menu can split it again.
+#[test]
+fn shape_format_groups_and_ungroups_without_switching_tabs() {
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_engine::cmd::objects::selected;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("one\ntwo\nthree")), crate::Services::default());
+    select_two_shapes(&mut app);
+    let mut h = tab_harness(app, "Shape Format");
+    click_button(&mut h, "Group options");
+    assert!(h.get(menu_row("Ungroup")).accesskit_node().is_disabled());
+    click_row(&mut h, "Group");
+    let s = &h.state().session;
+    assert!(matches!(selected(s), Some((_, InlineObject::Group { children, .. })) if children.len() == 2));
+    assert!(contextual_tabs(s).contains(&"Shape Format"));
+    assert_eq!(h.state().ui.tab, "Shape Format");
+    click_button(&mut h, "Group options");
+    assert!(h.get(menu_row("Group")).accesskit_node().is_disabled());
+    click_row(&mut h, "Ungroup");
+    let s = &h.state().session;
+    assert!(matches!(selected(s), Some((_, InlineObject::Shape { .. }))));
+    assert!(s.why_disabled("arrange.group").is_none(), "both shapes remain selected");
 }
 
 /// #1206: Margins, Orientation, Size and Columns mark the caret section's setting, as Word
@@ -1057,6 +1255,55 @@ fn paste_button_face_and_arrow_are_separate_buttons() {
     assert_eq!(body(&h), "Copy me pasted", "opening the menu pastes nothing");
 }
 
+/// #12051: choosing Paste in the Home › Paste dropdown while a comment box holds focus routes
+/// through `EditCommands::Paste` into the comment box instead of inserting into the main text and
+/// stealing focus back to the page.
+#[test]
+fn paste_dropdown_item_inserts_into_focused_comment_box() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Body text")), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut h = app_harness_with(app, vec2(2560.0, 900.0), spec);
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text(std::sync::Arc::from(" pasted"))]).unwrap();
+    let id = u32::try_from(h.state_mut().run("review.newComment", json!({})).unwrap()["id"].as_u64().unwrap()).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    let field = h
+        .query_by_role_and_label(Role::MultilineTextInput, "Edit")
+        .or_else(|| h.query_by_role_and_label(Role::TextInput, "Edit"))
+        .expect("the new comment balloon shows its Edit field");
+    assert!(field.is_focused(), "the comment box has focus before opening Paste options");
+    let options = crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]);
+    assert!(!click_answering_paste(&mut h, &options), "opening Paste options does not paste");
+    let paste_item = h.query_all(By::new().role(Role::MenuItem).label(tl!("Paste"))).next().expect("the Paste menu item is open");
+    paste_item.click();
+    let mut asked = false;
+    for _ in 0..3 {
+        crate::test_harness::frame(&mut h);
+        if h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))) {
+            asked = true;
+            let text = ClipboardHandle::of(&h.ctx).read_text().ok().flatten().unwrap_or_default();
+            h.event(egui::Event::Paste(text));
+        }
+    }
+    crate::test_harness::frames(&mut h, 3);
+    assert!(asked, "Paste menu item routes through RequestPaste to the focused comment box");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Body text", "main text is untouched");
+    let draft = h.state().canvas.comments.editing.as_ref().map_or("", |(_, _, text)| text.as_str());
+    let part = h.state().session.doc.comments[&id].part;
+    let saved = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Part(part));
+    assert!(draft.contains("pasted") || saved.contains("pasted"), "comment got pasted text: draft={draft:?} saved={saved:?}");
+    let field = h
+        .query_by_role_and_label(Role::MultilineTextInput, "Edit")
+        .or_else(|| h.query_by_role_and_label(Role::TextInput, "Edit"))
+        .expect("the comment Edit field stays open");
+    assert!(field.is_focused(), "focus stays in the comment box");
+}
+
 #[test]
 fn table_styles_gallery_uses_large_landscape_thumbnails() {
     use egui::accesskit::Role;
@@ -1335,6 +1582,171 @@ fn the_width_box_for_a_merged_cell_commits_its_starting_column() {
     assert_eq!((grid(h.state()), h.state().session.undo_depth()), (expected, undo + 1), "commit changes the starting column in one step");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(grid(h.state()), before, "undo restores the width");
+}
+
+/// #9394: wheel notches resize the table while Width owns the keyboard.
+#[test]
+fn wheel_over_focused_table_width_resizes_before_the_gesture_commits() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("file.options", json!({"units": "points"})).unwrap();
+    app.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    let (path, _, _) = app.session.sel.focus.path.cell().unwrap();
+    let width = |h: &Harness| h.state().session.doc.table(wordcraft_doc::StoryRef::Body, &path).unwrap().grid[0];
+    let mut h = tab_harness(app, "Table Layout");
+    let at = h.get_by_role_and_label(Role::SpinButton, "Width:").rect().center();
+    h.get_by_role_and_label(Role::SpinButton, "Width:").click();
+    h.event(egui::Event::PointerMoved(at));
+    crate::test_harness::frames(&mut h, 2);
+    let focus = h.ctx.memory(|m| m.focused()).expect("Width took keyboard focus");
+    let before = width(&h);
+    let undo = h.state().session.undo_depth();
+
+    let start = h.ctx.input(|i| i.time);
+    h.input_mut().time = Some(start);
+    let mut last = before;
+    for _ in 0..2 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        crate::test_harness::frames(&mut h, 2);
+        let now = width(&h);
+        assert!(now > last, "each notch updates the column during the wheel gesture");
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(focus), "Width keeps keyboard focus");
+        last = now;
+    }
+    h.input_mut().time = Some(start + 1.0);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(width(&h), last);
+    assert_eq!(h.state().session.undo_depth(), undo + 1);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(width(&h), before);
+}
+
+/// #9593: the field displays hundredths of an inch but still accepts a finer stored measurement.
+#[test]
+fn the_width_box_distinguishes_its_displayed_value_from_a_finer_edit() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("file.options", json!({"units": "inches"})).unwrap();
+    app.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    app.run("table.columnWidth", json!({"width": 144.0})).unwrap();
+    let (path, _, _) = app.session.sel.focus.path.cell().unwrap();
+    let width = |h: &Harness| h.state().session.doc.table(wordcraft_doc::StoryRef::Body, &path).unwrap().grid[0];
+    let mut h = tab_harness(app, "Table Layout");
+    let undo = h.state().session.undo_depth();
+
+    for typed in ["2.00", "2.0000003"] {
+        h.get_by_role_and_label(Role::SpinButton, "Width:").click();
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(&mut h, 2);
+        h.event(egui::Event::Text(typed.into()));
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(width(&h), 144.0, "the table waits for Enter");
+        h.key_press(egui::Key::Enter);
+        crate::test_harness::frames(&mut h, 3);
+        if typed == "2.00" {
+            assert_eq!(width(&h), 144.0);
+            assert_eq!(h.state().session.undo_depth(), undo, "the displayed value is a no-op");
+        }
+    }
+
+    assert!(width(&h) > 144.0, "the finer value survives the field's display rounding");
+    assert_eq!(h.state().session.undo_depth(), undo + 1);
+
+    let (finer, undo) = (width(&h), h.state().session.undo_depth());
+    h.get_by_role_and_label(Role::SpinButton, "Width:").click();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("2.00".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Tab);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!((width(&h), h.state().session.undo_depth()), (finer, undo), "leaving with the displayed value is a no-op");
+}
+
+/// Typing the shown value and leaving the field by a click or a shortcut is as much a no-op as Enter or Tab.
+#[test]
+fn the_width_box_ignores_the_shown_value_when_left_by_a_click_or_shortcut() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("file.options", json!({"units": "inches"})).unwrap();
+    app.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    app.run("table.columnWidth", json!({"width": 143.8})).unwrap();
+    let (path, _, _) = app.session.sel.focus.path.cell().unwrap();
+    let width = |h: &Harness| h.state().session.doc.table(wordcraft_doc::StoryRef::Body, &path).unwrap().grid[0];
+    let mut h = tab_harness(app, "Table Layout");
+    let (stored, undo) = (width(&h), h.state().session.undo_depth());
+
+    for leave in ["click", "shortcut"] {
+        h.get_by_role_and_label(Role::SpinButton, "Width:").click();
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(&mut h, 2);
+        h.event(egui::Event::Text("2.00".into()));
+        crate::test_harness::frames(&mut h, 2);
+        if leave == "click" {
+            h.get_by_role_and_label(Role::SpinButton, "Height:").click();
+        } else {
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+        }
+        crate::test_harness::frames(&mut h, 3);
+        // The shortcut's own command, Bold, is an undo step of its own.
+        let steps = usize::from(leave == "shortcut");
+        assert_eq!((width(&h), h.state().session.undo_depth()), (stored, undo + steps), "leaving by a {leave} with the shown value is a no-op");
+    }
+}
+
+/// An arrow or wheel step that lands on the shown value still replaces the finer stored measurement.
+#[test]
+fn the_width_box_steps_through_a_stored_width_that_displays_rounded() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("file.options", json!({"units": "inches"})).unwrap();
+    app.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    app.run("table.columnWidth", json!({"width": 143.8})).unwrap();
+    let (path, _, _) = app.session.sel.focus.path.cell().unwrap();
+    let width = |h: &Harness| h.state().session.doc.table(wordcraft_doc::StoryRef::Body, &path).unwrap().grid[0];
+    let mut h = tab_harness(app, "Table Layout");
+    let stored = width(&h);
+    let at = h.get_by_role_and_label(Role::SpinButton, "Width:").rect().center();
+    h.get_by_role_and_label(Role::SpinButton, "Width:").click();
+    h.event(egui::Event::PointerMoved(at));
+    crate::test_harness::frames(&mut h, 2);
+
+    h.key_press(egui::Key::ArrowUp);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(width(&h), 144.0, "the arrow step goes through");
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(width(&h), stored);
+    let start = h.ctx.input(|i| i.time);
+    h.input_mut().time = Some(start);
+    // One gesture, a notch up and a notch back, ends on the shown value.
+    for (lines, expected) in [(1.0, 151.2), (-1.0, 144.0)] {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, lines),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        crate::test_harness::frames(&mut h, 2);
+        assert!((width(&h) - expected).abs() < 0.01, "each notch goes through");
+    }
+    h.input_mut().time = Some(start + 1.0);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(width(&h), 144.0, "the gesture's end keeps the step");
 }
 
 /// #9377: Height preserves automatic rows until the user commits a change, and scrubs live as one step.
@@ -1881,6 +2293,108 @@ fn the_styles_gallery_reads_from_the_right_in_a_right_to_left_interface() {
     }
 }
 
+/// Lay out the Home tab's Paragraph row in LTR or Arabic RTL and return the alignment and
+/// direction controls' rects and toggled states by accessible name.
+fn alignment_layout(interface_rtl: bool, paragraph_rtl: bool) -> std::collections::HashMap<String, (egui::Rect, Option<egui::accesskit::Toggled>)> {
+    use egui::accesskit::Role;
+
+    struct ResetLang;
+    impl Drop for ResetLang {
+        fn drop(&mut self) {
+            crate::i18n::apply_language(crate::i18n::Lang::EN);
+        }
+    }
+    let _reset = ResetLang;
+
+    let lang = if interface_rtl { crate::i18n::fixture_lang("ar", "\tHome\tالرئيسية\n") } else { crate::i18n::Lang::EN };
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    app.ui.language = "en".into();
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    if paragraph_rtl {
+        app.run("para.rtl", json!({})).unwrap();
+    }
+
+    let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 900.0)).build_ui_state(
+        move |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            if interface_rtl {
+                ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                crate::i18n::apply_language(lang);
+                ctx.global_style_mut(|s| s.right_to_left = true);
+                craft::ui::runtime::env::with_env(ui, |o| o.direction = Some(craft::i18n::Direction::Rtl), |ui| app.ui(ui));
+                ctx.global_style_mut(|s| s.right_to_left = false);
+                crate::i18n::apply_language(crate::i18n::Lang::EN);
+            } else {
+                app.ui(ui);
+            }
+        },
+        app,
+    );
+    crate::test_harness::frames(&mut h, 4);
+
+    ["Align Left", "Center", "Align Right", "Justify", "Left-to-Right Text Direction", "Right-to-Left Text Direction"]
+        .into_iter()
+        .map(|name| {
+            let node = h.get_by_role_and_label(Role::Button, name);
+            (name.to_string(), (node.rect(), node.accesskit_node().toggled()))
+        })
+        .collect()
+}
+
+#[test]
+fn alignment_buttons_keep_left_on_left_in_a_right_to_left_interface() {
+    use egui::accesskit::Toggled;
+
+    for (interface_rtl, paragraph_rtl) in [(false, false), (false, true), (true, false), (true, true)] {
+        let layout = alignment_layout(interface_rtl, paragraph_rtl);
+        let rect = |name: &str| layout.get(name).unwrap_or_else(|| panic!("missing {name}: {layout:?}")).0;
+        let toggled = |name: &str| layout.get(name).unwrap().1;
+        for (name, (rect, _)) in layout.iter() {
+            assert!(rect.is_positive(), "{interface_rtl}/{paragraph_rtl}: {name} rect {rect:?}");
+        }
+        let (left, center, right, justify) = (rect("Align Left"), rect("Center"), rect("Align Right"), rect("Justify"));
+        assert!(
+            left.center().x < center.center().x && center.center().x < right.center().x,
+            "interface_rtl={interface_rtl}, paragraph_rtl={paragraph_rtl}: left {left:?}, center {center:?}, right {right:?}"
+        );
+        if interface_rtl {
+            assert!(
+                justify.center().x < left.center().x,
+                "RTL interface: Justify {justify:?} sits at the reading end (mirrored end), left of Align Left {left:?}"
+            );
+            assert!(
+                rect("Right-to-Left Text Direction").center().x < rect("Left-to-Right Text Direction").center().x
+                    && rect("Left-to-Right Text Direction").center().x < justify.center().x,
+                "RTL interface text-direction order: {:?}",
+                layout
+            );
+        } else {
+            assert!(right.center().x < justify.center().x, "LTR interface: Justify {justify:?} stays right of Align Right {right:?}");
+            assert!(
+                justify.center().x < rect("Left-to-Right Text Direction").center().x
+                    && rect("Left-to-Right Text Direction").center().x < rect("Right-to-Left Text Direction").center().x,
+                "LTR interface text-direction order: {:?}",
+                layout
+            );
+        }
+        assert_eq!(
+            toggled("Align Left"),
+            Some(if paragraph_rtl { Toggled::False } else { Toggled::True }),
+            "interface_rtl={interface_rtl}, paragraph_rtl={paragraph_rtl}: Align Left selection"
+        );
+        assert_eq!(
+            toggled("Align Right"),
+            Some(if paragraph_rtl { Toggled::True } else { Toggled::False }),
+            "interface_rtl={interface_rtl}, paragraph_rtl={paragraph_rtl}: Align Right selection"
+        );
+        for rect in layout.values().map(|(rect, _)| *rect) {
+            assert!((rect.center().y - left.center().y).abs() <= 1.0, "alignment controls share one row: {layout:?}");
+        }
+    }
+}
+
 #[test]
 fn a_combo_field_reached_with_tab_shows_its_hint_after_a_delay() {
     use egui::accesskit::Role;
@@ -1960,6 +2474,29 @@ fn bullet_tiles_name_the_character_in_the_tip() {
 
     let tip = super::insert::symbol_tip("➢", "");
     assert!(tip.contains("U+27A2") && tip.contains("Dingbats"), "{tip}");
+}
+
+/// #11245: a full first row of the Bullet Library goes on in a second one, and the menu is as high as its rows: the
+/// room below its last row is the same with and without a defined bullet.
+#[test]
+fn the_bullets_menu_fits_a_library_of_two_rows() {
+    use egui::accesskit::Role;
+    let below_last_row = |defined: bool| {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+        if defined {
+            crate::bullet_library::add(&mut app.ui.bullet_library, &crate::dialogs_bullet::DefineBulletForm::plain("†"));
+        }
+        let mut h = tab_harness(app, "Home");
+        h.query_all(By::new().role(Role::Button).label("Bullets options")).next().expect("Bullets menu arrow").click();
+        crate::test_harness::frames(&mut h, 30);
+        let last = h.get_by_role_and_label(Role::ListItem, "–").rect();
+        let menu = h.get_by_role_and_label(Role::Menu, "Bullets").rect();
+        assert!(menu.contains_rect(last) && last.bottom() <= h.get_by_label("None").rect().top(), "{last} is not between {menu} and None");
+        (last.top() > h.get_by_role_and_label(Role::ListItem, "•").rect().top(), menu.bottom() - h.get_by_label("Define New Bullet…").rect().bottom())
+    };
+    let (one_row, two_rows) = (below_last_row(false), below_last_row(true));
+    assert!(!one_row.0 && two_rows.0, "the eighth bullet starts a second row");
+    assert!((one_row.1 - two_rows.1).abs() < 1.0, "room below the last row: {} and {}", one_row.1, two_rows.1);
 }
 
 /// Characters outside the common list still say what they are: code point and block.
@@ -2071,6 +2608,130 @@ fn picture_ribbon_shows_drawn_size_and_locks_its_proportions() {
     assert_ribbon_drawing_size(&h, before.0);
 }
 
+/// #11920: Chart Design › Chart Title › Edit Title… opens a one-field dialog on the title as it is, with the keyboard
+/// in the field. Enter sets the text through `chart.title` as one undo step; an emptied field takes the title away,
+/// and typing one into a chart without a title gives it one.
+#[test]
+fn chart_title_menu_edits_the_title_text() {
+    use egui::accesskit::Role;
+    let title = |h: &Harness| wordcraft_engine::cmd::chart::selected_chart(&h.state().session).and_then(|c| c.title.clone());
+    let is_open = |h: &Harness| h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("chartTitle"));
+    // Opens the dialog from the ribbon and returns what its focused field shows.
+    let open = |h: &mut Harness| {
+        click_button(h, "Chart Title");
+        click_row(h, "Edit Title…");
+        assert!(is_open(h), "Edit Chart Title is open");
+        let field = h.query_all(By::new().role(Role::TextInput)).find(|n| n.accesskit_node().is_focused()).expect("the title field has the focus");
+        assert!(field.accesskit_node().label().is_some_and(|l| l.starts_with("Title")), "the field is named for its label");
+        field.value().unwrap_or_default()
+    };
+    // Selects the field's text, types `text` over it (nothing: deletes it) and presses `end`.
+    let retype = |h: &mut Harness, text: &str, end: egui::Key| {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        if text.is_empty() {
+            h.key_press(egui::Key::Backspace);
+        } else {
+            h.event(egui::Event::Text(text.into()));
+        }
+        h.step();
+        h.key_press(end);
+        crate::test_harness::frames(h, 3);
+        assert!(!is_open(h), "{end:?} closes the dialog");
+    };
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Anchor")), crate::Services::default());
+    app.run("insert.chart", json!({"type": "pie", "title": "Sales"})).unwrap();
+    let mut h = tab_harness(app, "Chart Design");
+    let undo = h.state().session.undo_depth();
+    assert_eq!(open(&mut h), "Sales", "the field opens on the chart's title");
+    retype(&mut h, "Ventes par région", egui::Key::Enter);
+    assert_eq!(title(&h).as_deref(), Some("Ventes par région"));
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one undo step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(title(&h).as_deref(), Some("Sales"), "Undo brings the old title back");
+
+    // Enter on the title as it is adds no undo step, and Escape drops what was typed.
+    let undo = h.state().session.undo_depth();
+    assert_eq!(open(&mut h), "Sales");
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(!is_open(&h), "Enter closes the dialog");
+    assert_eq!(open(&mut h), "Sales");
+    retype(&mut h, "Dropped", egui::Key::Escape);
+    assert_eq!((title(&h).as_deref(), h.state().session.undo_depth()), (Some("Sales"), undo));
+
+    // Emptied: no title. Then a title typed into the chart that has none.
+    open(&mut h);
+    retype(&mut h, "", egui::Key::Enter);
+    assert_eq!(title(&h), None, "an empty field takes the title away");
+    assert_eq!(open(&mut h), "", "a chart without a title opens an empty field");
+    retype(&mut h, "Regions", egui::Key::Enter);
+    assert_eq!(title(&h).as_deref(), Some("Regions"));
+}
+
+/// #11920: Edit Chart Title belongs to the chart and the title it opened on. With the selection moved to another
+/// chart while it is open, OK is refused and neither chart changes; OK on the field as it opened changes nothing,
+/// whatever the title has become since and however a file spelled it.
+#[test]
+fn chart_title_dialog_keeps_to_the_chart_and_title_it_opened_on() {
+    let title = |h: &Harness| wordcraft_engine::cmd::chart::selected_chart(&h.state().session).and_then(|c| c.title.clone());
+    let is_open = |h: &Harness| h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("chartTitle"));
+    let open = |h: &mut Harness| {
+        click_button(h, "Chart Title");
+        click_row(h, "Edit Title…");
+        assert!(is_open(h), "Edit Chart Title is open");
+    };
+    let press = |h: &mut Harness, key: egui::Key| {
+        h.key_press(key);
+        crate::test_harness::frames(h, 3);
+    };
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Anchor")), crate::Services::default());
+    app.run("insert.chart", json!({"type": "pie", "title": "First"})).unwrap();
+    let first = app.session.sel.clone();
+    app.session.sel.anchor = first.focus.clone();
+    app.run("insert.chart", json!({"type": "pie", "title": "Second"})).unwrap();
+    let second = app.session.sel.clone();
+    app.session.sel = first.clone();
+    let mut h = tab_harness(app, "Chart Design");
+    let undo = h.state().session.undo_depth();
+
+    // The selection moves to the second chart, as a control client's request moves it, before OK.
+    open(&mut h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("Typed".into()));
+    h.step();
+    h.state_mut().session.sel = second.clone();
+    press(&mut h, egui::Key::Enter);
+    assert_eq!(title(&h).as_deref(), Some("Second"), "the other chart keeps its title");
+    assert!(is_open(&h), "the refused OK leaves the dialog open");
+    h.state_mut().session.sel = first.clone();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!((title(&h).as_deref(), h.state().session.undo_depth()), (Some("First"), undo), "nothing was edited");
+    press(&mut h, egui::Key::Escape);
+    assert!(!is_open(&h), "Escape closes the dialog");
+
+    // The title changes under the open dialog: OK on the untouched field does not put the old one back.
+    open(&mut h);
+    h.state_mut().run("chart.title", json!({"text": "Agent"})).unwrap();
+    let undo = h.state().session.undo_depth();
+    press(&mut h, egui::Key::Enter);
+    assert!(!is_open(&h), "Enter closes the dialog");
+    assert_eq!((title(&h).as_deref(), h.state().session.undo_depth()), (Some("Agent"), undo));
+
+    // A native file may spell a title with spaces at its ends: OK on it as shown leaves it and the undo stack alone.
+    let file = serde_json::to_string(&h.state().session.doc).unwrap().replace("\"Agent\"", "\" Agent \"");
+    let mut app = WordApp::new(Session::new(wordcraft_engine::io::open_bytes("charts.json", file.as_bytes()).unwrap()), crate::Services::default());
+    app.session.sel = first;
+    let mut h = tab_harness(app, "Chart Design");
+    let before = (title(&h), h.state().session.undo_depth());
+    open(&mut h);
+    press(&mut h, egui::Key::Enter);
+    assert!(!is_open(&h), "Enter closes the dialog");
+    assert_eq!((title(&h), h.state().session.undo_depth()), before);
+}
+
 #[test]
 fn chart_and_smart_art_ribbons_show_drawn_size_and_commit_one_side() {
     use wordcraft_doc::para::Wrap;
@@ -2179,6 +2840,28 @@ fn the_numbering_menu_offers_a_dot_b_dot_c_dot() {
     assert_eq!(label(&mut h).as_deref(), Some("A."), "another preset changes the list");
 }
 
+#[test]
+fn multilevel_menu_applies_padded_and_statute_headings() {
+    use egui_kittest::kittest::{By, Queryable};
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::from_text("Clause")), crate::Services::default());
+    a.run("para.style", json!({"style": "Heading2"})).unwrap();
+    let mut h = app_harness(a, vec2(2560.0, 900.0));
+    for (example, expected) in
+        [("1 Heading 1 / 1.01 Heading 2 / 1.01.01 Heading 3", "1.01"), ("1 Heading 1 / 1(a) Heading 2 / 1(a)(1) Heading 3", "1(a)")]
+    {
+        h.get(By::new().role(egui::accesskit::Role::Button).label("Multilevel List options")).click();
+        crate::test_harness::frames(&mut h, 3);
+        h.get(By::new().label(example)).click();
+        crate::test_harness::frames(&mut h, 3);
+        let l = h.state_mut().session.layout();
+        let label = l.pages.iter().flat_map(|p| &p.items).find_map(|i| match i {
+            wordcraft_layout::Placed::Lines { para, l0: 0, .. } => para.label.as_ref().map(|lb| lb.text.as_str()),
+            _ => None,
+        });
+        assert_eq!(label, Some(expected));
+    }
+}
+
 /// #8921: a size typed in the Font Size box and committed with Enter formats the selection.
 #[test]
 fn a_size_typed_in_the_font_size_box_formats_the_selection() {
@@ -2201,6 +2884,64 @@ fn a_size_typed_in_the_font_size_box_formats_the_selection() {
     let ctx = h.ctx.clone();
     let page = h.state().canvas.shown.canvas.expect("the page is shown");
     assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter");
+}
+
+/// #11066: Enter takes the typed size even when it matches the start of a listed size (1, 2, 4, 7).
+#[test]
+fn a_single_digit_prefix_typed_in_the_font_size_box_applies_on_enter() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    for typed in ["4", "4", "1", "2", "7", "16.5"] {
+        h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(&mut h, 2);
+        h.event(egui::Event::Text(typed.into()));
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press(egui::Key::Enter);
+        crate::test_harness::frames(&mut h, 3);
+        let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+        assert_eq!(st.get("size").and_then(Value::as_f64), typed.parse::<f64>().ok(), "Enter applies the typed size {typed}");
+        let ctx = h.ctx.clone();
+        let page = h.state().canvas.shown.canvas.expect("the page is shown");
+        assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter for {typed}");
+    }
+}
+
+/// #11066: an explicit arrow-key selection or click in the filtered Font Size list still applies that row.
+#[test]
+fn an_explicit_pick_from_the_filtered_font_size_box_applies() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("1".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(10.5));
+
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("4".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.get_by_label("48").click();
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(48.0));
 }
 
 /// #9233: Up and Down in the focused Font Size box step the size and leave the box focused, so a second press steps again.
@@ -2369,4 +3110,166 @@ fn the_wheel_in_the_font_size_box_steps_the_size_and_keeps_focus() {
     notch(&mut h);
     assert_ne!(size(&h), first, "a second notch steps again");
     assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
+}
+
+#[test]
+fn table_select_menu_exposes_expand_selection() {
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    a.run("text.insert", json!({"text": "A1"})).unwrap();
+    let mut h = tab_harness(a, "Table Layout");
+    let cells = |h: &Harness| {
+        let cr = h.state().session.cell_range()?;
+        Some((cr.rows, cr.cols))
+    };
+
+    for expected in [((0, 0), (0, 0)), ((0, 0), (0, 1)), ((0, 1), (0, 1))] {
+        click_button(&mut h, "Select");
+        click_row(&mut h, "Expand Selection");
+        assert_eq!(cells(&h), Some(expected), "Expand Selection should step to {expected:?}");
+    }
+}
+
+/// Click `at` in `h` (using `test_harness::frame` so command state stays current) and assert that
+/// the click inserts a `kind` shape in one undo step and `edit.undo` restores the prior document.
+fn assert_shape_click_and_undo(h: &mut Harness, at: egui::Pos2, label: &str, kind: &str) {
+    let before = h.state().session.undo_depth();
+    let doc_before = serde_json::to_string(&h.state().session.doc).unwrap();
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    crate::test_harness::frame(h);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    crate::test_harness::frame(h);
+    assert_eq!(h.state().session.undo_depth(), before + 1, "clicking {label} inserts a shape");
+    let doc = serde_json::to_string(&h.state().session.doc).unwrap();
+    assert!(doc.contains(&format!(r#""{kind}""#)), "{label} tile inserts a {kind} shape");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().session.undo_depth(), before, "undo removes {label} shape");
+    assert_eq!(serde_json::to_string(&h.state().session.doc).unwrap(), doc_before, "undo restores document after {label}");
+}
+
+/// #4349: Insert › Shapes offers its basic shapes as a grid of tiles (5 columns, wrapping into rows),
+/// not a vertical list. Each tile has an accessible name, a readable bounding box, and clicking it
+/// inserts that shape into the document.
+#[test]
+fn the_shapes_menu_offers_its_basic_shapes_as_a_grid_of_tiles() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Lanterns")), crate::Services::default());
+    app.ui.language = "en".into();
+    app.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+    let mut h = crate::test_harness::builder().with_max_steps(0).with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    crate::test_harness::cjk_stand_in(&h.ctx);
+    crate::test_harness::frames(&mut h, 1);
+
+    let shapes_btn = h.query_all(By::new().role(Role::Button).label("Shapes")).next().expect("a button named Shapes").rect().center();
+    h.event(egui::Event::PointerMoved(shapes_btn));
+    h.event(egui::Event::PointerButton { pos: shapes_btn, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    crate::test_harness::frame(&mut h);
+    h.event(egui::Event::PointerButton { pos: shapes_btn, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    crate::test_harness::frames(&mut h, 2);
+
+    let tiles = super::galleries::SHAPE_TILES;
+    let found: std::collections::HashMap<String, egui::Rect> =
+        h.query_all(By::new().role(Role::ListItem)).filter_map(|n| n.accesskit_node().label().map(|l| (l.to_owned(), n.rect()))).collect();
+    let rects: Vec<egui::Rect> = tiles.iter().map(|&(label, _, _)| *found.get(label).unwrap_or_else(|| panic!("shape tile {label}"))).collect();
+
+    // A grid, not a list: tiles sit side by side, wrapping into rows.
+    assert_eq!(rects[0].top(), rects[1].top(), "the first two shapes share a row");
+    assert!(rects[0].right() <= rects[1].left(), "side by side");
+    let rows = rects.iter().map(|r| r.top().round() as i32).collect::<std::collections::BTreeSet<_>>().len();
+    assert!(rows >= 2 && rows < tiles.len(), "{rows} rows for {} shapes", tiles.len());
+    assert!(rects.iter().all(|r| r.width() >= 24.0 && r.height() >= 24.0), "tiles are big enough to read and hit");
+
+    // Sample one tile through the real ribbon menu so this full UI-harness test stays under the
+    // 0.5 s CI limit; all nine `(label, kind)` pairs are covered in `the_shapes_menu_inserts_every_shape_kind`.
+    let &(label, kind, _) = &tiles[0];
+    assert_shape_click_and_undo(&mut h, rects[0].center(), label, kind);
+}
+
+/// #4349: every entry in `SHAPE_TILES` inserts its own shape kind and undoes cleanly.
+#[test]
+fn the_shapes_menu_inserts_every_shape_kind() {
+    use craft::ui::contract::ShowContainer as _;
+    use egui::accesskit::Role;
+
+    for &(label, kind, _) in &super::galleries::SHAPE_TILES {
+        let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Lanterns")), crate::Services::default());
+        let mut h = crate::test_harness::builder().with_max_steps(0).with_size(vec2(400.0, 300.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                craft::ui::menu::Menu::inline("Shapes").show(ui, |ui, cx| super::galleries::shapes(ui, cx, app));
+            },
+            app,
+        );
+        crate::test_harness::frames(&mut h, 2);
+        let at = h.query_all(By::new().role(Role::ListItem).label(label)).next().unwrap_or_else(|| panic!("shape tile {label}")).rect().center();
+        assert_shape_click_and_undo(&mut h, at, label, kind);
+    }
+}
+
+/// #11180: Insert › Page Break on the ribbon leaves the caret at the start of the new page with
+/// the page still holding the keyboard, so typing goes on there at once.
+#[test]
+fn typing_right_after_the_page_break_button_goes_on_the_new_page() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Short paragraph.")), crate::Services::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    let mut h = tab_harness(app, "Insert");
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    crate::test_harness::frames(&mut h, 4);
+    click_button(&mut h, "Page Break");
+    let focus = h.state().session.sel.focus.clone();
+    assert_eq!(focus, wordcraft_doc::Pos::body(2, 0), "the caret starts the paragraph after the break");
+    assert_eq!(h.state_mut().session.layout().caret(&focus).map(|c| c.page), Some(1), "on the new page");
+    assert!(h.state().canvas.focused(&ctx), "the page keeps the keyboard");
+    h.event(egui::Event::Text("Page two".into()));
+    crate::test_harness::frames(&mut h, 2);
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert_eq!(text.trim_end_matches(['\r', '\n']), format!("Short paragraph.\n{}\nPage two", wordcraft_doc::para::PAGE_BREAK));
+}
+
+/// #3943: showing a ribbon tab only shows its fields. A value outside a field's range (a −1000 pt
+/// indent, a column wider than 22 mm) stays as it is: no edit, no undo step, until the person changes it.
+#[test]
+fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
+    let show = |a: crate::WordApp| app_harness(a, vec2(2560.0, 900.0));
+    // Layout › Paragraph: a −1000 pt left indent (the field's range starts at −792 pt).
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("text.insert", json!({"text": "Indented"})).unwrap();
+    a.run("para.indents", json!({"left": -1000.0, "right": -900.0})).unwrap();
+    // Spacing above the field's 1584 pt limit, as a file can hold it (set on the document, as a command would clamp it).
+    let at = a.session.sel.focus.clone();
+    let props = &mut a.session.doc.para_mut(at.story, &at.path).expect("paragraph").props;
+    (props.space_before, props.space_after) = (Some(2000.0), Some(3000.0));
+    a.run("ui.tab", json!({"tab": "Layout"})).unwrap();
+    let (undo, rev) = (a.session.undo_depth(), a.session.rev());
+    let h = show(a);
+    let para = h.state().session.doc.para_at(&h.state().session.sel.focus).map(|p| (p.props.indent_left, p.props.indent_right));
+    assert_eq!(para, Some((Some(-1000.0), Some(-900.0))), "the indents are as they were");
+    let spacing = h.state().session.doc.para_at(&h.state().session.sel.focus).map(|p| (p.props.space_before, p.props.space_after));
+    assert_eq!(spacing, Some((Some(2000.0), Some(3000.0))), "the spacing is as it was");
+    assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
+
+    // Table Layout › Cell Size: a column wider than 22 mm, with millimetres as the unit.
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("file.options", json!({"units": "millimeters"})).unwrap();
+    a.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    a.run("table.columnWidth", json!({"width": 100.0})).unwrap();
+    a.run("ui.tab", json!({"tab": "Table Layout"})).unwrap();
+    let widths = |a: &crate::WordApp| {
+        let story = a.session.sel.focus.story;
+        a.session.sel.focus.path.cell().and_then(|(tp, _, _)| a.session.doc.table(story, &tp).map(|t| t.grid.clone()))
+    };
+    let (before, undo, rev) = (widths(&a), a.session.undo_depth(), a.session.rev());
+    assert!(before.as_ref().is_some_and(|g| g.iter().any(|w| *w > 70.0)), "a column wider than 22 mm: {before:?}");
+    let h = show(a);
+    assert_eq!(widths(h.state()), before, "the column keeps its width");
+    assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 }

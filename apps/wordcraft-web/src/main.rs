@@ -17,6 +17,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(any(target_arch = "wasm32", test))]
+mod copy_formats;
+#[cfg(any(target_arch = "wasm32", test))]
+mod font_order;
+#[cfg(any(target_arch = "wasm32", test))]
 mod prefs;
 
 #[cfg(target_arch = "wasm32")]

@@ -4,11 +4,10 @@
 # out for now: PdfCraft saw an intermittent access violation in egui UI tests there.)
 name: Windows ARM64
 
-# Nightly on main and on pushes to `release` (dependency and runner-image drift shows up within a
-# day, and always before a release ships), and on PRs that change the Windows packaging itself.
+# On pushes to `release`, so before a release ships, and on PRs that change the Windows packaging
+# itself. Not nightly: release.yml's nightly dry run already builds and packages ARM64 from main, and
+# a scheduled run here saved a 2 GB Cargo cache in the 10 GB that pull requests need.
 on:
-  schedule:
-    - cron: "13 6 * * *"
   push:
     branches: [release]
   pull_request:

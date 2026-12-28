@@ -471,6 +471,63 @@ fn find_replace_and_go_to_keys_like_word() {
     assert_eq!(h.state().session.find.results.len(), 2);
 }
 
+/// Repeating Find selects the displayed query even when the search field already owns the keyboard.
+#[test]
+fn find_selects_the_stored_query_once_when_invoked_again() {
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Kilns fire clay."})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(6);
+    let ctx = h.ctx.clone();
+    let find = |h: &mut Rig| press(h, egui::Key::F, egui::Modifiers::COMMAND);
+    let type_query = |h: &mut Rig, text: &str| {
+        h.event(egui::Event::Text(text.into()));
+        h.run_steps(2);
+    };
+    let caret = h.state().session.sel.clone();
+
+    find(&mut h);
+    assert!(h.state().session.view.nav_pane);
+    assert!(h.state().nav_query.is_empty());
+    type_query(&mut h, "quokka");
+    assert_eq!(h.state().nav_query, "quokka", "an empty Find field accepts typing");
+
+    h.state_mut().run("view.navigationPane", json!({"value": false})).unwrap();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.run_steps(2);
+    assert!(!h.state().session.view.nav_pane);
+    find(&mut h);
+    assert!(h.state().session.view.nav_pane, "the shortcut reopens the pane");
+    assert_eq!(h.state().nav_query, "quokka", "reopening keeps the displayed query until the user types");
+    type_query(&mut h, "x");
+    assert_eq!(h.state().nav_query, "x", "typing after reopening replaces the prior query");
+    type_query(&mut h, "y");
+    assert_eq!(h.state().nav_query, "xy", "ordinary typing continues at the caret");
+
+    press(&mut h, egui::Key::Home, egui::Modifiers::NONE);
+    h.state_mut().ui.nav_tab = "headings".into();
+    h.step();
+    find(&mut h);
+    assert_eq!(h.state().ui.nav_tab, "results", "the Find shortcut reached the command from the focused field");
+    type_query(&mut h, "z");
+    assert_eq!(h.state().nav_query, "z", "a repeated Find selects the query even though focus stayed in the field");
+
+    h.state_mut().canvas.focus_page(&ctx);
+    h.run_steps(2);
+    let field = h.get_by_label("Search document").rect();
+    let pos = egui::pos2(field.right() - 32.0, field.center().y);
+    h.event(egui::Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    type_query(&mut h, "q");
+    assert_eq!(h.state().nav_query, "zq", "a pointer focus places the caret without selecting the query");
+    assert_eq!(h.state().session.sel, caret, "testing the Find field keeps the document caret");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire clay.");
+}
+
 /// Inline-jobs Navigation pane harness: deterministic page picture renders without background-thread races.
 fn nav_pane_inline_harness() -> egui_kittest::Harness<'static, WordApp> {
     let jobs = Arc::new(craft::host::InlineJobs);
@@ -723,4 +780,120 @@ fn find_next_after_an_edit_keeps_the_nav_pane_highlights_and_results() {
     assert_ne!(h.state().session.find.results, before, "the edit moved the matches");
     assert_eq!(found_count(&mut h), 3, "the refreshed matches are still the pane's");
     assert!(h.query_by_label("3 results").is_some(), "the Results tab lists them");
+}
+
+/// Whether the Navigation pane's search field has the keyboard.
+fn nav_field_focused(h: &Rig) -> bool {
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").is_focused()
+}
+
+/// The Navigation pane open on a document of `text`, the caret at its start and the keyboard in the pane's search field.
+/// A `\u{c}` in `text` is a page break.
+fn nav_search_field(text: &str) -> Rig {
+    let mut a = app();
+    for (at, page) in text.split('\u{c}').enumerate() {
+        if at > 0 {
+            a.run("layout.break", json!({"kind": "page"})).unwrap();
+        }
+        a.run("text.insert", json!({"text": page})).unwrap();
+    }
+    a.run("caret.docStart", json!({})).unwrap();
+    a.session.view.nav_pane = true;
+    let mut h = harness(a);
+    h.run_steps(4);
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    assert!(nav_field_focused(&h));
+    h
+}
+
+/// Types `text` in one go.
+fn type_text(h: &mut Rig, text: &str) {
+    h.event(egui::Event::Text(text.into()));
+    h.run_steps(2);
+}
+
+/// The search result the selection is on, counted from 0.
+fn selected_result(h: &Rig) -> Option<usize> {
+    let s = &h.state().session;
+    s.find.results.iter().position(|result| *result == s.sel.ordered())
+}
+
+/// #5019: Enter in the Navigation pane's search field goes to the next result and Shift+Enter to the previous one, round
+/// at the ends, as Find Next and Find Previous do. The page follows, and the field keeps the keyboard for the next Enter.
+#[test]
+fn enter_in_the_nav_pane_search_field_steps_through_the_results() {
+    // One result on each page, so the page in view says which result the view is on.
+    let mut h = nav_search_field("cat\u{c}cat\u{c}cat");
+    type_text(&mut h, "cat");
+    let body = |h: &Rig| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    let text = body(&h);
+    assert_eq!((h.state().session.find.results.len(), selected_result(&h)), (3, Some(0)), "typing selects the first result");
+    let (enter, shift_enter) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+    for (modifiers, result, why) in [
+        (enter, 1, "Enter goes to the next result"),
+        (enter, 2, "and on from there"),
+        (enter, 0, "from the last result round to the first"),
+        (shift_enter, 2, "Shift+Enter goes back, from the first result round to the last"),
+        (shift_enter, 1, "and on back from there"),
+    ] {
+        h.key_press_modifiers(modifiers, egui::Key::Enter);
+        h.run_steps(4);
+        assert_eq!(selected_result(&h), Some(result), "{why}");
+        assert!(h.state().canvas.page_rects().any(|(page, _)| page == result), "{why}: its page is in view");
+        assert!(nav_field_focused(&h), "{why}: the field keeps the keyboard");
+    }
+    assert_eq!(body(&h), text, "Enter types nothing into the document");
+}
+
+/// #5019: Enter goes through the field's own results also after another search (Find Next in the Find dialog), and the
+/// Results list is the field's again. With the field empty it leaves that other search as it is.
+#[test]
+fn enter_in_the_nav_pane_search_field_searches_for_the_fields_text() {
+    let start = |h: &Rig| h.state().session.sel.ordered().0.off;
+    let mut h = nav_search_field("cat dog cat dog cat");
+    type_text(&mut h, "cat");
+    h.state_mut().run("edit.findNext", json!({"text": "dog"})).unwrap();
+    h.step();
+    assert_eq!(start(&h), 4);
+    assert!(h.query_by_label("0 results").is_some(), "the list doesn't show another search's results");
+    press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(start(&h), 8, "Enter goes to the next `cat`, not the next `dog`");
+    assert!(h.query_by_label("3 results").is_some(), "the list shows the field's results again");
+
+    press(&mut h, egui::Key::A, egui::Modifiers::COMMAND);
+    press(&mut h, egui::Key::Backspace, egui::Modifiers::NONE);
+    assert!(h.state().nav_query.is_empty());
+    h.state_mut().run("edit.findNext", json!({"text": "dog"})).unwrap();
+    press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!((start(&h), h.state().session.find.query.as_str()), (12, "dog"), "Enter in the empty field does nothing");
+}
+
+/// #5019: only Enter and Shift+Enter step. The field reports Ctrl+Enter too, but that is Page Break's key: a step to the
+/// next result would have Page Break replace that one instead of the one the user sees selected.
+#[test]
+fn ctrl_enter_in_the_nav_pane_search_field_does_not_step() {
+    let mut h = nav_search_field("cat one, cat two, cat three");
+    type_text(&mut h, "cat");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(4);
+    let body = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(body.contains("cat two, cat three"), "the results after the selected one stay as they are: {body:?}");
+}
+
+/// #5019: the Enter that confirms text composed with an input method (Japanese, Chinese, Korean) in the Navigation pane's
+/// search field only confirms it: the search runs and selects its first result. The next Enter goes on from there.
+#[test]
+fn an_enter_that_confirms_composed_text_in_the_nav_pane_search_field_does_not_step() {
+    let mut h = nav_search_field("にほん 1 にほん 2 にほん");
+    h.event(egui::Event::Ime(egui::ImeEvent::Preedit { text: "にほん".into(), active_range_chars: None }));
+    h.step();
+    // The confirmed text and its Enter in one frame, as an input method can send them.
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.extend([egui::Event::Ime(egui::ImeEvent::Commit("にほん".into())), enter(true), enter(false)]);
+    h.run_steps(3);
+    assert_eq!(h.state().nav_query, "にほん", "the composed text is searched for");
+    assert_eq!(selected_result(&h), Some(0), "its first result stays selected");
+    press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(selected_result(&h), Some(1), "the next Enter goes on");
 }

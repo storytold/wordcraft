@@ -134,6 +134,9 @@ pub struct Session {
     /// follows (`cmd::review`). It names its document and selection, so it is shared by the open
     /// documents and stops counting once either changes.
     pub(crate) review_target: Option<crate::cmd::review::ReviewTarget>,
+    /// Actual post-edit selection recorded by a command (e.g. `edit.replace`) before advancing
+    /// the caret to the next match, used to map scoped Find results accurately.
+    pub(crate) edit_after: Option<Selection>,
     /// Undo and redo steps. Shared so `run` can snapshot both stacks cheaply (a pointer per
     /// step) and put them back exactly when a command fails.
     history: Vec<Arc<Undo>>,
@@ -167,12 +170,21 @@ pub struct Session {
     untitled: u32,
     /// `rev` when the document was made, for [`Session::is_untouched_blank`].
     made_rev: u64,
+    /// Bumped by every password change ([`Session::password_rev`]); not a revision of the text.
+    password_rev: u64,
     /// What Restrict Editing's outright refusals depend on, for greying out commands
     /// ([`Session::why_disabled`]): computed once per document, revision and author instead of
     /// for every button on every frame.
     protect_facts: std::sync::Mutex<Option<((u64, u64, String), crate::cmd::protect::Facts)>>,
     /// Cached result of [`crate::cmd::format::cached_state`] and the state key it was made for.
     pub(crate) format_state: std::sync::Mutex<Option<crate::cmd::format::StateCache>>,
+    /// The text box anchor last read while a scope from [`Session::reuse_text_box_anchors`] is
+    /// open (one ribbon pass), keyed by document, revision, part and [`Self::text_box_anchor_epoch`].
+    /// `None` outside a scope, so nothing is reused between passes. Shared with the scope guard,
+    /// which restores the enclosing scope's reads when it drops.
+    text_box_anchor_reads: Arc<std::sync::Mutex<Option<query::TextBoxAnchorReads>>>,
+    /// A revision can be reused after rollback. Exhaustion disables scoped anchor reuse.
+    text_box_anchor_epoch: Option<u64>,
     /// How many times the document's body was replaced under the same [`Self::document_id`]
     /// (`document.setText`, version restore, compare, Undo/Redo). It is the body's IME
     /// replacement epoch: a composition must not survive the swap, even when the new body has

@@ -11,7 +11,7 @@ use wordcraft_doc::{Document, InlineObject, PartKind, Pos, RevisionKind, StoryRe
 
 use super::sel_result;
 use super::tools::{is_turkic, lower_char, upper_char};
-use crate::doc_state::{ColumnBlock, Selection};
+use crate::doc_state::{ColumnBlock, MathEdit, Selection};
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
 #[derive(Clone, PartialEq)]
@@ -23,6 +23,7 @@ struct StateKey {
     pending_at: Option<Pos>,
     column: Option<ColumnBlock>,
     font_gen: u64,
+    math: Option<MathEdit>,
 }
 
 /// Cached result of [`cached_state`] and the session inputs it depends on.
@@ -46,6 +47,7 @@ fn state_key(s: &Session) -> StateKey {
         pending_at: s.pending_at.clone(),
         column: s.column.clone(),
         font_gen: wordcraft_fonts::FontDb::global().generation(),
+        math: s.math.clone(),
     }
 }
 
@@ -56,16 +58,24 @@ pub const SIZES: [f32; 17] = [8.0, 9.0, 10.0, 10.5, 11.0, 12.0, 14.0, 16.0, 18.0
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("format.bold", "Bold", "Home › Font", |s, v| {
+            // In an equation being edited, bold is the math text's (#10462).
+            if s.math.is_some() {
+                return super::equation::bold_at_caret(s, v);
+            }
+            let on = match p::bool(v, "value") {
+                Some(b) => b,
+                None => turns_on(s, shown_bold),
+            };
             // The button formats both plain and complex-script text explicitly.
-            toggle(
-                s,
-                v,
-                shown_bold,
-                |c, on| {
-                    c.bold = Some(on);
-                    c.bold_cs = Some(on);
-                },
-            )
+            let res = apply(s, &|c| {
+                c.bold = Some(on);
+                c.bold_cs = Some(on);
+            })?;
+            // Equations take it in their math text, which is what draws them.
+            if column_rows(s).is_none() {
+                super::equation::bold_selected_equations(s, on)?;
+            }
+            Ok(res)
         })
         .key("Mod+B")
         .params(r#"{"value"?: bool}"#),
@@ -159,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("format.changeCase", "Change Case", "Home › Font", change_case)
             .key("Shift+F3")
             .params(r#"{"mode"?: "sentence|lower|upper|title|toggle"}"#),
-        CommandSpec::new("format.clear", "Clear All Formatting", "Home › Font", clear),
+        CommandSpec::new("format.clear", "Clear All Formatting", "Home › Font", |s, _| clear(s, false)),
         // Word's Ctrl+Space; ⌘Space is Spotlight, so Word for Mac uses ⌃Space.
         CommandSpec::new("format.resetChar", "Reset Character Formatting", "Home › Font", reset_char).key(super::mac_or("Ctrl+Space", "Mod+Space")),
         CommandSpec::new("format.spacing", "Character Spacing", "Home › Font › Font › Advanced", |s, v| {
@@ -233,7 +243,7 @@ fn selected_text_box(s: &Session) -> Option<(Pos, Pos)> {
 
 /// The non-empty rows of a column selection, if one is active. Of whole cells, every paragraph:
 /// an empty one's mark takes the formatting.
-fn column_rows(s: &Session) -> Option<Vec<(Pos, Pos)>> {
+pub(super) fn column_rows(s: &Session) -> Option<Vec<(Pos, Pos)>> {
     let segs = s.column_segments()?;
     let cells = s.cell_range().is_some();
     let rows: Vec<(Pos, Pos)> = segs
@@ -298,7 +308,8 @@ fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn
 }
 
 /// Resolved target formatting, sampled up to a paragraph/column-row boundary after 10,000 runs.
-/// Empty targets use pending caret formatting or the selected text box paragraph mark.
+/// A selection containing only paragraph breaks uses their marks. Empty targets use pending
+/// caret formatting or the selected text box paragraph mark.
 fn resolved(s: &Session) -> Vec<ResolvedChar> {
     let mut out = Vec::new();
     if let Some(rows) = column_rows(s) {
@@ -341,6 +352,15 @@ fn resolved(s: &Session) -> Vec<ResolvedChar> {
         }
         if out.len() > 10_000 {
             break;
+        }
+    }
+    if out.is_empty() && a.path != b.path && selected_text_box(s).is_none() {
+        // A break belongs to the paragraph it ends. The focus can be in the next paragraph,
+        // whose formatting would be unrelated, and several successive breaks can differ.
+        for path in s.doc.para_paths_in(&a, &b).into_iter().take(10_001) {
+            if let Some(p) = s.doc.para(a.story, &path) {
+                out.push(s.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark));
+            }
         }
     }
     if out.is_empty() {
@@ -886,18 +906,35 @@ fn convert_chars(src: &str, mode: &str, para_start: bool, turkic: &[bool]) -> Ve
     out
 }
 
-/// `format.clear` (Clear All Formatting): direct character formatting off and the paragraphs back
-/// to Normal, for the selection or a selected text box's text; at a caret, for what's typed next.
-fn clear(s: &mut Session, _: &Value) -> CmdResult {
-    match selected_text_box(s).or_else(|| target(s)) {
+/// The end of a proper text subrange of one paragraph. At the next paragraph's start,
+/// the selection includes the preceding break. End the character change before the next mark.
+fn partial_paragraph_end(doc: &Document, a: &Pos, b: &Pos) -> Option<Pos> {
+    if a.story != b.story {
+        return None;
+    }
+    let para = doc.para_at(a)?;
+    let end = if a.path == b.path {
+        b.off
+    } else if b.off == 0 && doc.para_paths_in(a, b).len() == 1 {
+        para.len()
+    } else {
+        return None;
+    };
+    (a.off < end && (a.off > 0 || end < para.len())).then(|| Pos { off: end, ..a.clone() })
+}
+
+/// Clear character formatting from the target. Ordinary partial selections keep paragraph
+/// formatting. Each row of a block selection uses the block's paragraph reset behavior.
+pub(super) fn clear(s: &mut Session, reset_paragraphs: bool) -> CmdResult {
+    let text_box = selected_text_box(s);
+    let ordinary_range = !reset_paragraphs && text_box.is_none() && !s.sel.is_collapsed();
+    match text_box.or_else(|| target(s)) {
         Some((a, b)) => {
-            s.doc.format_range(&a, &b, &|c| *c = c.cleared())?;
-            // Clear Formatting also resets the paragraph to Normal.
-            s.doc.format_paragraphs(&a, &b, &|p| {
-                let num = p.numbering;
-                *p = Default::default();
-                p.numbering = num.filter(|_| false);
-            })?;
+            let partial_end = if ordinary_range { partial_paragraph_end(&s.doc, &a, &b) } else { None };
+            s.doc.format_range(&a, partial_end.as_ref().unwrap_or(&b), &|c| *c = c.cleared())?;
+            if partial_end.is_none() {
+                s.doc.format_paragraphs(&a, &b, &|p| *p = Default::default())?;
+            }
         }
         None => {
             s.pending = Some(CharProps::default());
@@ -919,7 +956,21 @@ fn reset_char(s: &mut Session, _: &Value) -> CmdResult {
 
 fn char_style(s: &mut Session, v: &Value) -> CmdResult {
     let st = p::req_str(v, "style")?;
-    let id = s.doc.styles.find(st).map(|x| x.id.clone()).ok_or_else(|| CmdError::Params(format!("no style `{st}`")))?;
+    use wordcraft_doc::styles::StyleKind;
+    let style = s.doc.styles.find(st).ok_or_else(|| CmdError::Params(format!("no style `{st}`")))?;
+    // A run's style must be a character style (ECMA-376 §17.3.2.29); a linked paragraph style
+    // gives its character half, as Apply Styles does on part of a paragraph.
+    let linked = || style.linked.as_deref().and_then(|l| s.doc.styles.get(l)).filter(|l| l.kind == StyleKind::Character);
+    let id = match style.kind {
+        StyleKind::Character => style.id.clone(),
+        StyleKind::Paragraph if let Some(l) = linked() => {
+            let id = l.id.clone();
+            // The outer command checks the requested style; check the one applied as well.
+            crate::cmd::protect::check_before(s, "format.charStyle", &json!({"style": id}))?;
+            id
+        }
+        _ => return Err(CmdError::Params(format!("`{st}` is not a character style"))),
+    };
     apply(s, &|c| c.style = Some(id.clone()))
 }
 
@@ -1004,7 +1055,8 @@ fn compute_state(s: &Session) -> Value {
         "fontEastAsia": font_ea,
         "namedEastAsianFont": named_east_asian,
         "size": same(&|r| json!(r.size)),
-        "bold": all.iter().all(shown_bold),
+        // In an equation being edited, the math text's bold at the caret (#10462).
+        "bold": s.math.as_ref().map_or_else(|| all.iter().all(shown_bold), |m| super::equation::bold_shown(s, m)),
         "italic": all.iter().all(shown_italic),
         "underline": all.iter().all(|r| r.underline != Underline::None),
         "underlineColor": same(&|r| json!(r.underline_color.map_or_else(|| "auto".to_string(), |c| c.hex()))),
