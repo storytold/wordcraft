@@ -19319,6 +19319,14 @@ fn verified_native_rename_preserves_save_and_rejects_changed_bytes() {
     s.path = Some(path.clone());
     let data = crate::cmd::insert::base64_encode(b"first");
     s.disk_stamp = Some(crate::io::verify_native_data(&path, &data).unwrap().stamp());
+    // Both failed hard-link rename and successful move-aside rollback
+    // keep the original bytes and identity but may advance Unix ctime.
+    std::fs::hard_link(&path, &next).unwrap();
+    std::fs::remove_file(&next).unwrap();
+    assert!(s.disk_stamp.unwrap().matches_path(&path));
+    std::fs::rename(&path, &next).unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    assert!(s.disk_stamp.unwrap().matches_path(&path));
     run(&mut s, "file.rename", json!({"name": "renamed"}));
     let stamp = s.disk_stamp.unwrap();
     assert!(stamp.matches_path(&next));

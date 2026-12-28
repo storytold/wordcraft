@@ -1171,7 +1171,7 @@ impl FileStamp {
     pub(crate) fn matches_path(self, path: &std::path::Path) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if self.verified_native() {
-            return NativeVersion::open(path).is_some_and(|file| self.checked_handle(&file, false, cfg!(windows)).is_some());
+            return NativeVersion::open(path).is_some_and(|file| self.matches_save_handle(&file, false));
         }
         file_stamp(path) == Some(self)
     }
@@ -1225,17 +1225,21 @@ impl FileStamp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn after_rename(self, path: &std::path::Path) -> Option<Self> {
-        self.checked_handle(&NativeVersion::open(path)?, true, true)
+    fn matches_save_handle(self, file: &std::fs::File, moved: bool) -> bool {
+        // Link creation and rollback can both bump ctime, even if the command
+        // failed. Keep the original stamp. Only the save check may tolerate a
+        // changed ctime by proving that the same inode still has the same bytes.
+        if !moved && self.checked_handle(file, false, cfg!(windows)).is_some() {
+            return true;
+        }
+        (moved || cfg!(unix)) && self.checked_handle(file, true, true).is_some()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn matches_save(self, path: &std::path::Path, held: Option<safe_save::SaveFile<'_>>) -> bool {
         match held {
             None => self.matches_path(path),
-            Some(file) if self.verified_native() => {
-                file.handle.is_some_and(|handle| self.checked_handle(handle, file.moved, cfg!(windows)).is_some())
-            }
+            Some(file) if self.verified_native() => file.handle.is_some_and(|handle| self.matches_save_handle(handle, file.moved)),
             Some(file) => file.meta.is_file() && Self::of(file.meta) == self,
         }
     }
