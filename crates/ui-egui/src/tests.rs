@@ -1976,6 +1976,34 @@ fn password_retry_restores_the_native_backing_path() {
     assert!(error.contains("working document"), "{error}");
 
     let data = wordcraft_engine::cmd::insert::base64_encode(&bytes);
+    fn check_superseded_prompt(path: &std::path::Path, data: &str) {
+        let mut superseded = app();
+        superseded.open_native_bytes(path, data).unwrap();
+        answer(&mut superseded, "sesame");
+        assert!(superseded.native_open.is_some());
+        superseded.open_native_bytes(path, data).unwrap();
+        let ctx = egui::Context::default();
+        assert!(superseded.dialog_host.cancel_by_id(&ctx, craft::ui::dialog::dialog_id("password")));
+        crate::dialogs::host::settle(&mut superseded, &ctx);
+        assert!(superseded.native_open.is_none());
+        assert!(!body_text(&superseded).contains("Locked document"));
+    }
+    check_superseded_prompt(&path, &data);
+
+    fn check_switched_document(path: &std::path::Path, data: &str) {
+        let mut switched = app();
+        switched.open_native_bytes(path, data).unwrap();
+        answer(&mut switched, "sesame");
+        let original = switched.session.document_id();
+        // Change the session in this window. The UI command creates a separate window with its own pending open.
+        switched.session.run("file.new", &json!({})).unwrap();
+        assert_ne!(original, switched.session.document_id());
+        advance(&mut switched);
+        assert!(status_text(&switched).is_some_and(|text| text.contains("Open the file again")));
+        assert!(!body_text(&switched).contains("Locked document"));
+    }
+    check_switched_document(&path, &data);
+
     for decoded in [false, true] {
         let mut edited = app();
         edited.open_native_bytes(&path, &data).unwrap();
@@ -2022,6 +2050,8 @@ fn password_retry_restores_the_native_backing_path() {
     assert!(body_text(&late).contains("Locked document"));
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, b"successor").unwrap();
+    assert!(a.execute("file.save", json!({})).unwrap_err().contains("changed or removed"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"successor");
     answer(&mut other, "sesame");
     advance(&mut other);
     assert_eq!(other.session.path, None);
@@ -2034,16 +2064,20 @@ fn password_retry_restores_the_native_backing_path() {
     assert_eq!(late.execute("file.save", json!({})).unwrap()["saved"], false);
     assert_eq!(std::fs::read(&path).unwrap(), b"successor");
 
-    let plain = dir.join("plain.txt");
-    std::fs::write(&plain, b"successor").unwrap();
-    let mut changed = app();
-    changed.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"original")).unwrap();
-    assert!(changed.session.path.is_none() && changed.session.dirty);
-    assert_eq!(changed.execute("file.save", json!({})).unwrap()["saved"], false);
-    assert_eq!(std::fs::read(&plain).unwrap(), b"successor");
-    let mut unchanged = app();
-    unchanged.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"successor")).unwrap();
-    assert_eq!(unchanged.session.path.as_deref(), Some(plain.as_path()));
+    check_plain_open(dir);
+    fn check_plain_open(dir: &std::path::Path) {
+        let plain = dir.join("plain.txt");
+        std::fs::write(&plain, b"successor").unwrap();
+        let mut changed = app();
+        changed.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"original")).unwrap();
+        assert!(changed.session.path.is_none() && changed.session.dirty);
+        assert_eq!(changed.execute("file.save", json!({})).unwrap()["saved"], false);
+        assert_eq!(std::fs::read(&plain).unwrap(), b"successor");
+        let mut unchanged = app();
+        unchanged.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"successor")).unwrap();
+        assert_eq!(unchanged.session.path.as_deref(), Some(plain.as_path()));
+        assert_eq!(unchanged.execute("file.save", json!({})).unwrap()["saved"], true);
+    }
 }
 
 /// #3433: a protected template from the platform asks for its password, and the password box

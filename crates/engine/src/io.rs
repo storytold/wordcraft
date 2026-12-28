@@ -786,37 +786,51 @@ impl LocalImages {
 
 /// Identity and stamp for rejecting a stale native open after background verification.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(PartialEq)]
 pub struct NativeVersion {
-    identity: (u64, u64),
     stamp: FileStamp,
-    #[cfg(unix)]
-    changed: (i64, i64),
+    // Stable Windows std lacks ChangeTime. Deny writers until the UI has
+    // checked the name and adopted the path. Allow rename/delete.
+    #[cfg(windows)]
+    _guard: std::fs::File,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl NativeVersion {
-    fn read(path: &std::path::Path) -> Option<Self> {
+    fn open(path: &std::path::Path) -> Option<std::fs::File> {
         crate::file_access::check_native_path(path).ok()?;
         crate::file_access::check_read(&path.to_string_lossy()).ok()?;
-        let info = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+        open_regular_with(path, true).ok().map(|(file, _)| file)
+    }
+
+    fn snapshot(file: &std::fs::File) -> Option<FileStamp> {
+        let info = file.metadata().ok().filter(std::fs::Metadata::is_file)?;
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        Some(Self {
+        #[cfg(windows)]
+        let id = winapi_util::file::information(winapi_util::HandleRef::from_file(file)).ok()?;
+        let mut stamp = FileStamp::of(&info);
+        stamp.native = Some(NativeIdentity {
             #[cfg(unix)]
             identity: (info.dev(), info.ino()),
-            #[cfg(not(unix))]
-            identity: crate::file_access::file_identity(path).ok()?,
-            stamp: FileStamp::of(&info),
-            // Restoring mtime after an in-place edit still changes Unix ctime.
+            #[cfg(windows)]
+            identity: (id.volume_serial_number(), id.file_index()),
             #[cfg(unix)]
             changed: (info.ctime(), info.ctime_nsec()),
-        })
+        });
+        #[cfg(not(any(unix, windows)))]
+        return None;
+        #[cfg(any(unix, windows))]
+        Some(stamp)
     }
 
     /// Verify the name still selects the file that was compared.
     pub fn matches(&self, path: &std::path::Path) -> bool {
-        Self::read(path).as_ref() == Some(self)
+        self.stamp.matches_path(path)
+    }
+
+    /// Preserve the verified version for the first save to this native path.
+    pub fn stamp(&self) -> FileStamp {
+        self.stamp
     }
 }
 
@@ -824,9 +838,9 @@ impl NativeVersion {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn verify_native_data(path: &std::path::Path, mut data: &str) -> Option<NativeVersion> {
     use std::io::Read;
-    let version = NativeVersion::read(path)?;
-    let (mut file, meta) = open_regular_file(path).ok()?;
-    let mut remaining = meta.len();
+    let mut file = NativeVersion::open(path)?;
+    let stamp = NativeVersion::snapshot(&file)?;
+    let mut remaining = stamp.len;
     if remaining > MAX_DOCUMENT || remaining.div_ceil(3) * 4 != data.len() as u64 {
         return None;
     }
@@ -839,7 +853,14 @@ pub fn verify_native_data(path: &std::path::Path, mut data: &str) -> Option<Nati
         data = data.strip_prefix(&crate::cmd::insert::base64_encode(chunk))?;
         remaining -= len as u64;
     }
-    (data.is_empty() && file.read(&mut [0]).ok()? == 0 && version.matches(path)).then_some(version)
+    if !data.is_empty() || file.read(&mut [0]).ok()? != 0 || NativeVersion::snapshot(&file)? != stamp || !stamp.matches_path(path) {
+        return None;
+    }
+    Some(NativeVersion {
+        stamp,
+        #[cfg(windows)]
+        _guard: file,
+    })
 }
 
 /// Up to `limit + 1` bytes of the regular file at `path` (more than `limit` means too large), or
@@ -881,12 +902,22 @@ pub fn read_regular_file_within(_path: &std::path::Path, _limit: u64) -> Option<
 /// after (the path may have been swapped in between); anything but a regular file is "not a file".
 #[cfg(not(target_arch = "wasm32"))]
 fn open_regular_file(path: &std::path::Path) -> Result<(std::fs::File, std::fs::Metadata), String> {
+    open_regular_with(path, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_regular_with(path: &std::path::Path, _verify: bool) -> Result<(std::fs::File, std::fs::Metadata), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
+    #[cfg(windows)]
+    if _verify {
+        use std::os::windows::fs::OpenOptionsExt;
+        open.share_mode(1 | 4); // FILE_SHARE_READ | FILE_SHARE_DELETE
+    }
     // A path swapped for a named pipe since the check above would block `open`; non-blocking
     // opens it at once (no effect on a regular file) and the handle check below refuses it.
     #[cfg(unix)]
@@ -1098,6 +1129,14 @@ pub fn package_title(path: &std::path::Path, max_file: u64, max_part: u64) -> Op
     wordcraft_docx::package_title(std::io::BufReader::new(file), max_part)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeIdentity {
+    #[cfg(any(unix, windows))]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
 /// How a file looks on disk without reading it: its size and last-modified time. Another
 /// program's write changes one or both, so a document compares the stamp it took when it read or
 /// saved the file with the file's stamp now before AutoSave writes over it (#7069). A writer
@@ -1105,6 +1144,7 @@ pub fn package_title(path: &std::path::Path, max_file: u64, max_part: u64) -> Op
 /// content, so AutoSave costs no read of the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
+    native: Option<NativeIdentity>,
     len: u64,
     modified: Option<std::time::SystemTime>,
 }
@@ -1116,9 +1156,21 @@ pub fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
 }
 
 impl FileStamp {
+    pub(crate) fn verified_native(self) -> bool {
+        self.native.is_some()
+    }
+
+    pub(crate) fn matches_path(self, path: &std::path::Path) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.verified_native() {
+            return NativeVersion::open(path).and_then(|file| NativeVersion::snapshot(&file)) == Some(self);
+        }
+        file_stamp(path) == Some(self)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn of(meta: &std::fs::Metadata) -> FileStamp {
-        FileStamp { len: meta.len(), modified: meta.modified().ok() }
+        FileStamp { native: None, len: meta.len(), modified: meta.modified().ok() }
     }
 }
 
@@ -1159,6 +1211,7 @@ fn write_checked(
     let check = |meta: Option<&std::fs::Metadata>| match unchanged {
         Some(stamp) => {
             let current = match meta {
+                _ if stamp.verified_native() => stamp.matches_path(path).then_some(stamp),
                 Some(meta) if meta.is_file() => Some(FileStamp::of(meta)),
                 Some(_) => None,
                 None => file_stamp(path),
