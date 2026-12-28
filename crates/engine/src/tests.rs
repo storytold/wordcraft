@@ -7178,7 +7178,7 @@ fn updating_a_toc_keeps_the_section_break_it_ends_in() {
     let holder = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.section.is_some())).unwrap();
     let cover = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(holder)).unwrap().section.as_mut().unwrap();
     (cover.headers.default, cover.footers.first) = (Some(story), Some(story));
-    let (headers, footers) = (cover.headers.clone(), cover.footers.clone());
+    let (headers, footers) = (cover.headers, cover.footers);
     let read = s.doc.clone();
     // The second update starts from the engine's own table, and the third again from the file's:
     // the button for a new table refreshes the one there. The last two replace the table.
