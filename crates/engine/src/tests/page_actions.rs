@@ -295,3 +295,19 @@ fn delete_page_on_a_last_page_after_a_table_removes_a_break_its_style_gives() {
     s.run("page.delete", &json!({"page": 1})).unwrap();
     assert_eq!(texts(&mut s), ["Alpha"], "the page goes with its text");
 }
+
+#[test]
+fn delete_page_refuses_an_empty_last_page_that_no_break_made() {
+    // The table fills the first page, so the empty paragraph after it is pushed to the next one:
+    // it has no Page Break Before to take away, and the page would still be there.
+    let mut d = Document::new();
+    let mut table = Table::new(1, 1, 468.0);
+    table.rows[0].props.height = Some(640.0);
+    table.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+    d.body = vec![std::sync::Arc::new(Block::Table(table)), para_block(wordcraft_doc::Paragraph::new())];
+    let mut s = Session::new(d);
+    assert_eq!(pages(&mut s), 2, "the paragraph has no room under the table");
+    let refused = s.run("page.delete", &json!({"page": 1}));
+    assert!(matches!(refused, Err(CmdError::Failed(_))), "{refused:?}");
+    assert_eq!(pages(&mut s), 2);
+}

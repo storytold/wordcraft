@@ -213,8 +213,13 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
             end
         }
     };
-    // An empty last paragraph after a table: only its Page Break Before goes.
-    let only_break = drop_break && start == end && !s.doc.settings.track_changes;
+    // An empty last paragraph after a table: only its Page Break Before goes, its own or its
+    // style's. Without one the paragraph is on this page because the table fills the page before,
+    // and nothing here would take the page away.
+    let only_break = drop_break
+        && start == end
+        && !s.doc.settings.track_changes
+        && s.doc.para(StoryRef::Body, &start.path).is_some_and(|p| s.doc.styles.resolve_para(&p.props).page_break_before);
     if start >= end && !only_break {
         return Err(CmdError::Failed(format!("page {} has no text of its own to delete", k + 1)));
     }
