@@ -98,8 +98,15 @@ fn default_bindings(shortcut: &str) -> impl Iterator<Item = Binding> + '_ {
 /// spacing, typing and Clear Formatting (`format.resetChar`) chords; the page zooms with Ctrl+wheel
 /// and the View tab, as the old app did, so the canvas's defaults are dropped and the app's
 /// bindings take the keys.
+///
+/// The steps of the find bar (Ctrl+G, F3, Ctrl+Shift+G, Shift+F3) and the blend modes
+/// (Alt+Shift+letter) come with the framework's libraries, and the app has neither: the keys are its
+/// own Find Next, Change Case, Word Count, Insert Date Field and others, and on macOS
+/// Option+Shift+letter types a character. Their defaults are dropped too (#11908).
 fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
+    use craft::text::ui::find::FindStep;
     use craft::ui::canvas::{MomentaryCommands, ViewCommands};
+    use craft::ui::patterns::blend_keys::BlendShortcut;
     use craft::ui::runtime::commands::CommandSet as _;
     [
         ViewCommands::ZoomIn.id(),
@@ -110,8 +117,11 @@ fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
         MomentaryCommands::ZoomIn.id(),
         MomentaryCommands::ZoomOut.id(),
         MomentaryCommands::RotateView.id(),
+        FindStep::Next.id(),
+        FindStep::Previous.id(),
     ]
     .into_iter()
+    .chain(BlendShortcut::ALL.map(BlendShortcut::id))
     .fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()))
 }
 

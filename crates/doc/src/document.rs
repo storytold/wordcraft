@@ -83,6 +83,7 @@ impl Document {
             kept: Default::default(),
             missing_pictures: Default::default(),
             fit_state: None,
+            compare_hf: None,
         }
     }
 
@@ -162,6 +163,7 @@ impl Document {
             kept: _,
             missing_pictures: _,
             fit_state: _,
+            compare_hf,
         } = self;
         let Document {
             body: other_body,
@@ -184,6 +186,7 @@ impl Document {
             kept: _,
             missing_pictures: _,
             fit_state: _,
+            compare_hf: other_compare_hf,
         } = other;
         same_blocks(body, other_body)
             && same_parts(parts, other_parts)
@@ -201,6 +204,7 @@ impl Document {
             && same_bytes(media, other_media)
             && same_bytes(passthrough, other_passthrough)
             && same_glossary(glossary, other_glossary)
+            && compare_hf == other_compare_hf
     }
 
     pub fn story(&self, s: StoryRef) -> Option<&Blocks> {
@@ -306,13 +310,18 @@ impl Document {
         out
     }
 
-    /// First and last positions of a story.
+    /// First and last positions of a story. A new session only needs the first
+    /// paragraph for its initial caret, even in a long document (#12082).
+    fn edge_path(&self, s: StoryRef, last: bool) -> Path {
+        self.story(s).and_then(|blocks| edit::story_edge(blocks, last)).unwrap_or_else(|| Path::top(0))
+    }
+
     pub fn start_of(&self, s: StoryRef) -> Pos {
-        let path = self.para_paths(s).into_iter().next().unwrap_or_else(|| Path::top(0));
+        let path = self.edge_path(s, false);
         Pos { story: s, path, off: 0 }
     }
     pub fn end_of(&self, s: StoryRef) -> Pos {
-        let path = self.para_paths(s).pop().unwrap_or_else(|| Path::top(0));
+        let path = self.edge_path(s, true);
         let off = self.para(s, &path).map(|p| p.len()).unwrap_or(0);
         Pos { story: s, path, off }
     }
@@ -461,6 +470,9 @@ impl Document {
         let Some(before) = p.section.take() else { return false };
         p.touch();
         self.section_mut(block).absorb(&before);
+        if before.compare_title_page.0.is_some() || self.has_live_compare_title_page() {
+            self.sync_compare_hf_title_page();
+        }
         true
     }
 
