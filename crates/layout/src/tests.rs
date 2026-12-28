@@ -6933,7 +6933,6 @@ fn grouped_text_box_areas_turn_with_the_group_and_work_in_headers() {
         wrap: Default::default(),
         origin: Default::default(),
         group_boxes: vec![(wordcraft_geom::Rect::new(0.0, 40.0, 200.0, 60.0), id)],
-        host: None,
     };
     let mut g = group(wordcraft_geom::Rect::new(0.0, 0.0, 200.0, 100.0));
     g.turn(TextDirection::Down, 300.0, 50.0);
@@ -6963,7 +6962,6 @@ fn click_in_overlapping_grouped_text_boxes_enters_the_top_one() {
         wrap: Default::default(),
         origin: Default::default(),
         group_boxes: vec![(wordcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), low), (wordcraft_geom::Rect::new(50.0, 50.0, 100.0, 100.0), top)],
-        host: None,
     };
     let page = Page {
         items: vec![group(wordcraft_geom::Rect::new(100.0, 100.0, 150.0, 150.0))],
@@ -18842,7 +18840,6 @@ fn split_cell_moves_image_frame() {
             wrap: Wrap::Square,
             origin: wordcraft_geom::Point::new(3.0, 145.0),
             group_boxes: Vec::new(),
-            host: None,
         };
         let mut kept = image.clone();
         kept.translate(0.0, top - 150.0);
@@ -24607,4 +24604,83 @@ fn a_click_picks_the_object_drawn_on_top() {
         .count();
     assert!(copies == 1 && first.contains(wordcraft_geom::Point::new(x, y)), "in the second box only, over the first: {r:?} {first:?}");
     assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(held), "linked");
+}
+
+/// What a click at the middle of `over` picks, on the first page. Some copy of `under` is there too.
+fn click_where_covered(l: &DocLayout, under: &Pos, over: &Pos) -> Option<Pos> {
+    let areas = |pos: &Pos| -> Vec<wordcraft_geom::Rect> {
+        let area = |i: &Placed| match i {
+            Placed::Object { story, path, off, rect, .. } if (*story, path, *off) == (pos.story, &pos.path, pos.off) => Some(*rect),
+            _ => None,
+        };
+        l.pages[0].items.iter().filter_map(area).collect()
+    };
+    let r = *areas(over).first().unwrap_or_else(|| panic!("{over:?} laid out"));
+    let at = wordcraft_geom::Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+    assert!(areas(under).iter().any(|u| u.contains(at)), "{over:?} covers {under:?}: {r:?} {:?}", areas(under));
+    l.object_at(0, at.x, at.y, 4.0).map(|o| o.pos())
+}
+
+/// #11051: a table's header row repeated in the page's second column places its picture twice. The
+/// copy in the first column stays under a shape of a later row drawn over it there.
+#[test]
+fn a_click_ranks_each_copy_of_a_repeated_header_object() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    for wrap in [Wrap::InFrontOfText, Wrap::Inline] {
+        let mut d = Document::from_text("before\nafter");
+        d.last_section.columns.count = 2;
+        let mut t = wordcraft_doc::Table::new(60, 1, 200.0);
+        t.rows[0].props.header = true;
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        let cell = |row: u32| Pos { story: StoryRef::Body, path: Path(vec![1, row, 0, 0]), off: 0 };
+        let float = |wrap, y| Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 0.0, y, ..Default::default() };
+        d.insert_object(&cell(0), picture(100.0, 40.0, float(wrap, 0.0)), &Default::default()).unwrap();
+        d.insert_object(&cell(1), picture(30.0, 20.0, float(Wrap::InFrontOfText, 0.0)), &Default::default()).unwrap();
+        // Up over the header's picture, wherever that is.
+        let l = lay(&d);
+        let y = |row| {
+            let area = |i: &Placed| match i {
+                Placed::Object { path, rect, .. } if *path == cell(row).path => Some(rect.y),
+                _ => None,
+            };
+            l.pages[0].items.iter().find_map(area).unwrap()
+        };
+        let up = y(0) + 10.0 - y(1);
+        d.para_mut(StoryRef::Body, &cell(1).path).unwrap().objects[0] = picture(30.0, 20.0, float(Wrap::InFrontOfText, up));
+        let l = lay(&d);
+        let copies = l.pages[0].items.iter().filter(|i| matches!(i, Placed::Object { path, .. } if *path == cell(0).path)).count();
+        assert_eq!(copies, 2, "the header row repeats on the page");
+        assert_eq!(click_where_covered(&l, &cell(0), &cell(1)), Some(cell(1)), "{wrap:?}");
+    }
+}
+
+/// #11051: in a text box, a shape in front of the text is drawn over a picture in line with it,
+/// also when the picture comes after the shape in the same paragraph.
+#[test]
+fn a_click_in_a_text_box_picks_the_shape_over_a_later_picture_in_line() {
+    use wordcraft_doc::para::{Float, Wrap};
+    crate::test_fonts();
+    let mut d = Document::from_text("A");
+    let id = text_box(&mut d, 1, "", 400.0, 400.0, page_float(100.0, 100.0));
+    let at = |off: usize| Pos { story: StoryRef::Part(id), path: Path::top(0), off };
+    d.insert_object(&at(0), picture(200.0, 200.0, Float { wrap: Wrap::Inline, ..Default::default() }), &Default::default()).unwrap();
+    d.insert_object(&at(0), picture(50.0, 50.0, page_float(80.0, 80.0)), &Default::default()).unwrap();
+    let (shape, pic) = (at(0), at(wordcraft_doc::para::OBJ.len_utf8()));
+    assert_eq!(click_where_covered(&lay(&d), &pic, &shape), Some(shape));
+}
+
+/// #11051: what a text box in line with the text holds is drawn with the objects in front of the
+/// text, over those of the paragraphs before.
+#[test]
+fn a_click_picks_the_shape_in_a_text_box_in_line_over_an_earlier_shape() {
+    use wordcraft_doc::para::{Float, Wrap};
+    crate::test_fonts();
+    let mut d = Document::from_text("A\nB");
+    let id = text_box_at(&mut d, &Pos::body(1, 1), "x", 300.0, 200.0, Float { wrap: Wrap::Inline, ..Default::default() });
+    let held = Pos { story: StoryRef::Part(id), path: Path::top(0), off: 1 };
+    d.insert_object(&held, picture(50.0, 50.0, page_float(150.0, 150.0)), &Default::default()).unwrap();
+    let under = Pos::body(0, 1);
+    d.insert_object(&under, picture(200.0, 200.0, page_float(80.0, 80.0)), &Default::default()).unwrap();
+    assert_eq!(click_where_covered(&lay(&d), &under, &held), Some(held));
 }
