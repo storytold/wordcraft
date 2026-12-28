@@ -91,3 +91,51 @@ fn table_sort_keeps_horizontal_and_nested_merges() {
     let moved = t.rows[1].cells[0].blocks.iter().find(|b| matches!(b.as_ref(), Block::Table(_))).unwrap();
     assert_eq!(moved, &nested);
 }
+
+#[test]
+fn table_sort_breaks_ties_by_type_and_direction_and_undo_restores_all_rows() {
+    let mut s = table_from("Group\tScore\tName\tID\n2\t2\tA\ta\n10\t2\tC\tb\n10\t10\tZ\tc\n10\t2\tB\td\n10\t2\tB\te");
+    let before = s.doc.clone();
+    run(
+        &mut s,
+        "table.sort",
+        json!({
+            "header":true, "type":"text",
+            "thenBy":[{"column":1, "type":"number", "descending":true}, {"column":2, "type":"text"}]
+        }),
+    );
+    let rows = table_texts(&s);
+    assert_eq!(rows.iter().map(|r| r[3].as_str()).collect::<Vec<_>>(), ["ID", "c", "d", "e", "b", "a"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn table_sort_rejects_bad_secondary_keys_before_moving_any_row() {
+    let mut s = table_from("Zulu\t2\tA\nAlpha\t1\tB");
+    let before = (s.doc.clone(), s.undo_depth());
+    for keys in [
+        json!({"column":1}),
+        json!([{}]),
+        json!([{"column":3}]),
+        json!([{"column":0}]),
+        json!([{"column":1,"type":"other"}]),
+        json!([{"column":1,"descending":"false"}]),
+        json!([{"column":1},{"column":2},{"column":1}]),
+    ] {
+        assert!(s.run("table.sort", &json!({"thenBy":keys})).is_err(), "{keys}");
+        assert_eq!((&s.doc, s.undo_depth()), (&before.0, before.1));
+    }
+}
+
+#[test]
+fn explicit_table_sort_types_keep_unrecognized_cells_last_in_both_directions() {
+    for (kind, earlier, later, invalid) in [("number", "2", "10", "unknown"), ("date", "2024-02-29", "2025-03-01", "2025-02-29")] {
+        let mut s = table_from(&format!("{invalid}\n{later}\n{earlier}"));
+        for descending in [false, true] {
+            run(&mut s, "table.sort", json!({"header":false,"type":kind,"descending":descending}));
+            let (a, b) = if descending { (later, earlier) } else { (earlier, later) };
+            assert_eq!(table_texts(&s), [[a], [b], [invalid]]);
+        }
+    }
+}

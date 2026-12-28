@@ -111,14 +111,43 @@ impl WordForm for FormulaForm {
 // ---------------------------------------------------------------------------------------------
 // Sort
 
-/// The table Sort dialog's fields: the column to sort by, the order and whether the first row is
-/// a header (kept in place). `headers` is the first row's text, which names the columns when it
-/// is a header.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct SortLevel {
+    column: Option<usize>,
+    #[serde(rename = "type")]
+    kind: String,
+    descending: bool,
+}
+
+impl Default for SortLevel {
+    fn default() -> Self {
+        Self { column: None, kind: "auto".into(), descending: false }
+    }
+}
+
+impl SortLevel {
+    fn show(&mut self, ui: &mut Ui, title: &str, columns: &[Entry<Option<usize>>]) {
+        Section::new(title.to_string()).show(ui, |ui, _| {
+            Select::new(title.to_string(), Bind::bound(&mut self.column), columns).show(ui);
+            let kinds = [("auto", tl!("Automatic")), ("text", tl!("Text")), ("number", tl!("Number")), ("date", tl!("Date (YYYY-MM-DD)"))]
+                .map(|(value, label)| Entry::new(value.to_string(), label.to_string()));
+            labelled(ui, tl!("Type"), |name, ui| Select::new(name, Bind::bound(&mut self.kind), &kinds).enabled(self.column.is_some()).show(ui));
+            let orders = [Entry::new(false, tl!("Ascending")), Entry::new(true, tl!("Descending"))];
+            labelled(ui, tl!("Order"), |name, ui| {
+                Select::new(name, Bind::bound(&mut self.descending), &orders).enabled(self.column.is_some()).show(ui)
+            });
+        });
+    }
+}
+
+/// The first row supplies column names when it is a header and stays in place.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SortForm {
-    pub column: usize,
-    pub descending: bool,
+    #[serde(flatten)]
+    primary: SortLevel,
+    then_by: [SortLevel; 2],
     pub header: bool,
     pub headers: Vec<String>,
 }
@@ -134,7 +163,7 @@ impl SortForm {
             .iter()
             .map(|c| c.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect::<Vec<_>>().join(" ").trim().to_string())
             .collect();
-        Some(SortForm { column: 0, descending: false, header: first.props.header, headers })
+        Some(SortForm { primary: SortLevel { column: Some(0), ..Default::default() }, header: first.props.header, headers, ..Default::default() })
     }
 
     /// A column's name in Sort by: its header text, or `Column n`.
@@ -147,7 +176,10 @@ impl SortForm {
 
     /// `table.sort` parameters for OK.
     pub fn params(&self) -> Value {
-        json!({"column": self.column, "descending": self.descending, "header": self.header})
+        let mut v = json!(self.primary);
+        v["header"] = json!(self.header);
+        v["thenBy"] = json!(self.then_by.iter().take_while(|key| key.column.is_some()).collect::<Vec<_>>());
+        v
     }
 }
 
@@ -161,22 +193,29 @@ impl WordForm for SortForm {
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
-        Section::new(tl!("Sort by").to_string()).show(ui, |ui, _| {
-            let columns: Vec<Entry<String>> = (0..self.headers.len()).map(|i| Entry::new(i.to_string(), self.column_label(i))).collect();
-            let mut column = self.column.to_string();
-            Select::new(tl!("Sort by").to_string(), Bind::bound(&mut column), &columns).show(ui);
-            self.column = column.parse().unwrap_or(self.column);
-            let mut order = if self.descending { "descending" } else { "ascending" }.to_string();
-            let orders = [("ascending", tl!("Ascending")), ("descending", tl!("Descending"))];
-            RadioGroup::new(tl!("Order").to_string(), Bind::bound(&mut order)).show(ui, |ui, _| {
-                Stack::new().show(ui, |ui, cx| {
-                    for (at, (v, l)) in orders.iter().enumerate() {
-                        cx.labelled(ui, at, Label::from(*l), SideLabel::new().layout(FieldLayout::After), Radio::new((*v).to_string()));
-                    }
-                });
-            });
-            self.descending = order == "descending";
-        });
+        let mut columns: Vec<_> = (0..self.headers.len()).map(|i| (i, self.column_label(i))).collect();
+        let titles = [tl!("Sort by"), tl!("Then by"), tl!("Then by (third column)")];
+        let levels = std::iter::once(&mut self.primary).chain(&mut self.then_by);
+        for (i, (level, title)) in levels.zip(titles).enumerate() {
+            if columns.is_empty() {
+                level.column = None;
+                continue;
+            }
+            // An earlier choice can take a column previously selected as a tie-breaker.
+            if level.column.is_some_and(|c| !columns.iter().any(|(n, _)| *n == c)) {
+                level.column = None;
+            }
+            let mut entries = Vec::new();
+            if i != 0 {
+                entries.push(Entry::new(None, tl!("None")));
+            }
+            entries.extend(columns.iter().map(|(n, label)| Entry::new(Some(*n), label.clone())));
+            ui.push_id(i, |ui| level.show(ui, title, &entries));
+            match level.column {
+                Some(c) => columns.retain(|(n, _)| *n != c),
+                None => columns.clear(),
+            }
+        }
         Section::new(tl!("My list has").to_string()).show(ui, |ui, _| {
             let mut header = if self.header { "header" } else { "none" }.to_string();
             let headers = [("header", tl!("Header row")), ("none", tl!("No header row"))];

@@ -195,7 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"text"?: string, "title"?: string} (empty clears)"#)),
         t(CommandSpec::new("table.sort", "Sort", "Table Layout › Data", sort_table)
-            .params(r#"{"column"?: non-negative JSON integer (0-based, default 0; must name a column in the table), "descending"?: bool, "header"?: bool} (tables with vertically merged cells cannot be sorted)"#)),
+            .params(r#"{"column"?: non-negative integer (0-based, default 0), "descending"?: bool, "type"?: "auto|text|number|date", "header"?: bool, "thenBy"?: [{"column": n, "type"?: as above, "descending"?: bool}, …]} (up to two tie-breakers, distinct columns in this table. Auto sorts numbers then text. Number and date (YYYY-MM-DD) put unrecognized values last. Tables with vertically merged cells cannot be sorted)"#)),
         t(CommandSpec::new("table.toText", "Convert to Text", "Table Layout › Data", to_text)
             .params(r#"{"separator"?: "tab|comma|paragraph|other", "char"?: string (with other)} (the selected rows, or the whole table)"#)),
         t(CommandSpec::new("table.formula", "Formula", "Table Layout › Data", formula).params(r#"{"formula"?: "=SUM(ABOVE)"}"#)),
