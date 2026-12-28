@@ -353,6 +353,28 @@ impl ParaLayout {
         }
         best
     }
+    /// The bar follows the character just typed, or the first character at the start of a line.
+    /// Keep the line's own extent on empty lines and for non-text stops such as inline objects.
+    pub(crate) fn caret_metrics_at(&self, li: usize, off: usize) -> (f32, f32) {
+        let bounds = self.caret_metrics(li);
+        let Some(line) = self.lines.get(li) else { return bounds };
+        let Some(clusters) = self.clusters.get(line.c0..line.c1) else { return bounds };
+        let index = clusters.partition_point(|c| c.start < off).saturating_sub(1);
+        if let Some(c) = clusters.get(index)
+            && matches!(c.kind, ClKind::Text | ClKind::Space)
+            && let Some(run) = self.styles.get(c.style as usize)
+        {
+            // The font is measured from its own baseline. Clip both ends to the line as for
+            // exact spacing, even when the run is raised or lowered.
+            let asc = (run.ascent + run.shift).min(bounds.0);
+            let desc = (run.descent - run.shift).min(bounds.1);
+            if asc + desc > 0.0 {
+                return (asc, desc);
+            }
+        }
+        bounds
+    }
+
     /// The caret's ascent/descent on a line: the text's own, without line-spacing leading, kept inside the line box.
     pub fn caret_metrics(&self, li: usize) -> (f32, f32) {
         let Some(l) = self.lines.get(li) else { return (10.0, 3.0) };

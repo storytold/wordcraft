@@ -21652,6 +21652,31 @@ fn shared_band_grid_spans() {
 }
 
 #[test]
+fn caret_height_follows_the_typing_run_on_a_mixed_line() {
+    crate::test_fonts();
+    let font = |size| wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(size), ..Default::default() };
+    let mut p = wordcraft_doc::Paragraph::with_text("small", font(11.0));
+    p.insert_text(p.len(), "LARGE", &font(32.0)).unwrap();
+    p.insert_text(p.len(), "end", &font(11.0)).unwrap();
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let layout = lay(&d);
+    let at = |off| layout.caret(&Pos::body(0, off)).unwrap();
+    let large = at(8);
+    for off in [0, 3, 5, 12, 13] {
+        let small = at(off);
+        assert!(small.height < large.height && small.top > large.top, "offset {off}: {small:?} vs {large:?}");
+        let (run, baseline) = layout.typing_style(&Pos::body(0, off), 0).unwrap();
+        assert!((small.top + run.ascent - baseline).abs() < 0.01, "offset {off}: {small:?}");
+    }
+    assert_eq!(at(10).height, large.height, "the last large letter still supplies the typing style");
+
+    d.format_range(&Pos::body(0, 10), &Pos::body(0, 13), &|c| c.position = Some(5.0)).unwrap();
+    let raised = lay(&d).caret(&Pos::body(0, 12)).unwrap();
+    assert!(raised.top < at(12).top && (raised.height - at(12).height).abs() < 0.01);
+}
+
+#[test]
 fn caret_height_ignores_line_spacing() {
     crate::test_fonts();
     // #2920: extra line spacing is leading below the text; the caret stays the height of the font.
