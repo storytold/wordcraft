@@ -1,6 +1,5 @@
-//! `convert --strict` (#6005): exit 3 and a report when a PDF or PNG would silently lack a
+//! `convert --strict` (#6005): exit 1 and a report when a PDF or PNG would silently lack a
 //! character or a picture, nothing written; exit 0 otherwise.
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -64,11 +63,11 @@ fn uncovered() -> char {
 }
 
 fn png() -> Vec<u8> {
-    let mut out = Vec::new();
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 90, 200, 255]))
-        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .unwrap();
-    out
+    wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 90, 200, 255])).clone()),
+        image::ImageFormat::Png,
+    )
+    .unwrap()
 }
 
 fn pic(rid: &str) -> String {
@@ -105,8 +104,8 @@ fn package(document: &str, document_rels: &str, extra: &[(&str, &[u8])]) -> Vec<
     let rels = format!(
         r#"<Relationships xmlns="{RELS_NS}"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
     );
-    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let mut zip = craft_zip::Writer::new();
     let mut parts: Vec<(&str, &[u8])> = vec![
         ("[Content_Types].xml", types.as_bytes()),
         ("_rels/.rels", rels.as_bytes()),
@@ -115,10 +114,9 @@ fn package(document: &str, document_rels: &str, extra: &[(&str, &[u8])]) -> Vec<
     ];
     parts.extend_from_slice(extra);
     for (name, bytes) in parts {
-        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(bytes).unwrap();
+        zip.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
     }
-    zip.finish().unwrap().into_inner()
+    zip.finish().unwrap()
 }
 
 #[test]
@@ -147,9 +145,11 @@ fn an_uncovered_code_point_fails_strict_with_a_report_and_no_file() {
     for out in ["out.pdf", "out.png"] {
         let out = d.join(out);
         let r = convert(&input, &out, true);
-        assert_eq!(r.status.code(), Some(3), "{}", stderr(&r));
+        assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
         let text = stderr(&r);
-        assert!(text.contains(&format!("wordcraft-cli: strict: 1 character cannot be drawn: {cp} (×3)")), "{text}");
+        assert!(text.contains(&format!("error: strict: 1 character cannot be drawn: {cp} (×3)")), "{text}");
+        assert!(!text.contains("lines and pages may not match Word's"), "{text}");
+        assert!(r.stdout.is_empty());
         let json = report_json(&r);
         assert_eq!(json["schema"], 1);
         assert_eq!(json["strict"], "failed");
@@ -181,6 +181,47 @@ fn a_real_png_in_a_header_passes_strict() {
 }
 
 #[test]
+fn strict_exports_draw_cmyk_jpeg_as_yellow_and_keep_rgb_and_gray_jpeg_passthrough() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+
+    let d = dir("cmyk-jpeg");
+    for (name, layout, input_pixel, expected_rgb, passthrough) in [
+        ("yellow", ChannelLayout::Cmyk, &[0, 0, 255, 0][..], [255, 255, 0], false),
+        ("red", ChannelLayout::Rgb, &[220, 30, 40][..], [220, 30, 40], true),
+        ("gray", ChannelLayout::Gray, &[98][..], [98, 98, 98], true),
+    ] {
+        // Synthetic 16 × 16 swatches encoded locally by the pinned codec.
+        let image = Image::from_u8(16, 16, layout, input_pixel.repeat(256)).unwrap();
+        let jpeg = craft_image_codecs::encode(&image, Format::Jpeg, &EncodeOptions { jpeg_quality: 100, ..Default::default() }).unwrap();
+        let doc = format!(r#"<w:document {NS}><w:body><w:p>{}</w:p></w:body></w:document>"#, pic("rIdI"));
+        let rel =
+            format!(r#"<Relationships xmlns="{RELS_NS}"><Relationship Id="rIdI" Type="{REL}/image" Target="media/image.jpeg"/></Relationships>"#);
+        let input = d.join(format!("{name}.docx"));
+        std::fs::write(&input, package(&doc, &rel, &[("word/media/image.jpeg", &jpeg)])).unwrap();
+
+        let png = d.join(format!("{name}.png"));
+        let report = convert(&input, &png, true);
+        assert_eq!(report.status.code(), Some(0), "{name}: {}", stderr(&report));
+        let rendered = wordcraft_geom::picture::decode_memory(&std::fs::read(&png).unwrap()).unwrap().into_rgb8();
+        assert!(
+            rendered.pixels().any(|pixel| pixel.0.iter().zip(expected_rgb).all(|(actual, expected)| actual.abs_diff(expected) <= 8)),
+            "{name}: expected RGB {expected_rgb:?} in raster export"
+        );
+
+        let pdf = d.join(format!("{name}.pdf"));
+        let report = convert(&input, &pdf, true);
+        assert_eq!(report.status.code(), Some(0), "{name}: {}", stderr(&report));
+        let bytes = std::fs::read(&pdf).unwrap();
+        let original_jpeg = bytes.windows(jpeg.len()).any(|candidate| candidate == jpeg);
+        assert_eq!(original_jpeg, passthrough, "{name}: unexpected JPEG passthrough");
+        if !passthrough {
+            assert!(bytes.windows(b"/Subtype/Image".len()).any(|w| w == b"/Subtype/Image"), "{name}: PDF is missing the picture");
+        }
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn a_corrupt_header_picture_fails_strict_naming_the_part_and_the_header() {
     let d = dir("header-corrupt");
     let input = d.join("in.docx");
@@ -188,7 +229,7 @@ fn a_corrupt_header_picture_fails_strict_naming_the_part_and_the_header() {
     for out in ["out.pdf", "out.png"] {
         let out = d.join(out);
         let r = convert(&input, &out, true);
-        assert_eq!(r.status.code(), Some(3), "{}", stderr(&r));
+        assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
         let text = stderr(&r);
         assert!(text.contains("word/media/image2.bin (header2.xml): unsupported format"), "{text}");
         let json = report_json(&r);
@@ -220,7 +261,7 @@ fn an_external_picture_target_is_never_fetched_and_is_reported_under_strict() {
     assert_eq!(lenient.status.code(), Some(0), "{}", stderr(&lenient));
     let out = d.join("strict.pdf");
     let strict = convert(&input, &out, true);
-    assert_eq!(strict.status.code(), Some(3), "{}", stderr(&strict));
+    assert_eq!(strict.status.code(), Some(1), "{}", stderr(&strict));
     let json = report_json(&strict);
     assert_eq!(json["missing_pictures"][0]["reason"], "external_target");
     assert!(stderr(&strict).contains("external target"));
@@ -248,19 +289,19 @@ fn bad_input_exits_1_with_the_usual_message_with_and_without_strict() {
         assert_eq!(plain.status.code(), Some(1), "{}", stderr(&plain));
         assert_eq!(strict.status.code(), Some(1), "{}", stderr(&strict));
         assert_eq!(stderr(&plain), stderr(&strict));
-        assert!(stderr(&plain).starts_with("wordcraft-cli: "), "{}", stderr(&plain));
+        assert!(stderr(&plain).starts_with("error: "), "{}", stderr(&plain));
         assert!(!d.join("a.pdf").exists() && !d.join("b.pdf").exists());
     }
     std::fs::remove_dir_all(d).unwrap();
 }
 
 #[test]
-fn strict_with_another_output_type_exits_1_before_the_input_is_read() {
+fn strict_with_another_output_type_exits_2_before_the_input_is_read() {
     let d = dir("wrong-output");
     let missing = d.join("does-not-exist.docx");
     for out in ["out.docx", "out.txt", "out.odt"] {
         let r = convert(&missing, &d.join(out), true);
-        assert_eq!(r.status.code(), Some(1));
+        assert_eq!(r.status.code(), Some(2));
         let text = stderr(&r);
         assert!(text.contains("--strict needs a .pdf or .png output"), "{text}");
         assert!(!d.join(out).exists());
@@ -293,11 +334,11 @@ fn render_strict_refuses_an_uncovered_character_on_the_page_with_no_stdout_or_fi
     let input = two_page_input(&d, &format!("a{c}b"));
     let out = d.join("p1.png");
     let r = render(&input, &out, &["--strict"]);
-    assert_eq!(r.status.code(), Some(3), "{}", stderr(&r));
+    assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
     assert!(r.stdout.is_empty(), "{}", String::from_utf8_lossy(&r.stdout));
     assert!(!out.exists());
     let text = stderr(&r);
-    assert!(text.contains(&format!("wordcraft-cli: strict: 1 character cannot be drawn: {cp} (×1)")), "{text}");
+    assert!(text.contains(&format!("error: strict: 1 character cannot be drawn: {cp} (×1)")), "{text}");
     assert_eq!(report_json(&r)["missing_glyphs"][0]["cp"], cp.as_str());
     eprintln!("{text}");
 
@@ -325,7 +366,7 @@ fn render_strict_refuses_a_corrupt_header_picture_and_bad_input_still_exits_1() 
     std::fs::write(&input, docx_with_header_picture(b"corrupt bytes, not a picture")).unwrap();
     let out = d.join("out.png");
     let r = render(&input, &out, &["--strict"]);
-    assert_eq!(r.status.code(), Some(3), "{}", stderr(&r));
+    assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
     assert!(r.stdout.is_empty());
     assert!(stderr(&r).contains("word/media/image2.bin (header2.xml)"), "{}", stderr(&r));
     assert!(!out.exists());
@@ -343,16 +384,16 @@ fn a_picture_target_with_a_newline_and_a_bidi_override_cannot_forge_a_report_lin
     let d = dir("escape");
     let input = d.join("in.docx");
     // XML character references put a newline and U+202E in the target.
-    std::fs::write(&input, docx_with_external_picture("http://example.invalid/a&#10;wordcraft-cli: strict: forged&#x202E;gnp.png")).unwrap();
+    std::fs::write(&input, docx_with_external_picture("http://example.invalid/a&#10;error: strict: forged&#x202E;gnp.png")).unwrap();
     let out = d.join("out.pdf");
     let r = convert(&input, &out, true);
-    assert_eq!(r.status.code(), Some(3), "{}", stderr(&r));
+    assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
     let text = stderr(&r);
     let lines: Vec<&str> = text.lines().collect();
     // One human line for the picture, then the JSON line.
     assert_eq!(lines.len(), 2, "{text}");
-    assert!(lines[0].starts_with("wordcraft-cli: strict: 1 picture(s) left out: "), "{text}");
-    assert!(lines[0].contains("\\nwordcraft-cli: strict: forged\\u{202e}gnp.png"), "{text}");
+    assert!(lines[0].starts_with("error: strict: 1 picture(s) left out: "), "{text}");
+    assert!(lines[0].contains("\\nerror: strict: forged\\u{202e}gnp.png"), "{text}");
     assert!(!text.contains('\u{202e}'), "the raw bidi override reached the terminal");
     // The JSON keeps the raw value, escaped by the JSON encoder.
     let json = report_json(&r);
@@ -365,14 +406,14 @@ fn a_picture_target_with_a_newline_and_a_bidi_override_cannot_forge_a_report_lin
 fn run_with_strict_cannot_forge_an_error_line_either() {
     let d = dir("run-escape");
     let input = d.join("in.docx");
-    std::fs::write(&input, docx_with_external_picture("http://example.invalid/a&#10;wordcraft-cli: strict: forged&#x1B;[2J&#x202E;gnp.png")).unwrap();
+    std::fs::write(&input, docx_with_external_picture("http://example.invalid/a&#10;error: strict: forged&#x1B;[2J&#x202E;gnp.png")).unwrap();
     let out = d.join("out.pdf");
     let cmd = format!("file.exportPdf={}", serde_json::json!({"path": out, "strict": true}));
     let r = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("run").arg("--file").arg(&input).arg("--cmd").arg(cmd).output().unwrap();
     assert_eq!(r.status.code(), Some(1));
     let text = stderr(&r);
     assert_eq!(text.lines().count(), 1, "{text}");
-    assert!(text.contains("\\u{1b}") || text.contains("\\u{1b}[2J"), "{text}");
+    assert!(text.contains("\\nerror: strict: forged") && text.contains("\\u{202e}"), "{text}");
     assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'), "{text:?}");
     assert!(!out.exists());
     std::fs::remove_dir_all(d).unwrap();
@@ -380,19 +421,20 @@ fn run_with_strict_cannot_forge_an_error_line_either() {
 
 #[test]
 fn usage_errors_keep_their_line_breaks() {
-    // Errors go to stderr with the usage after a blank line (`missing argument`, `unknown command`).
+    // Errors go to stderr (clap's message, then its usage), exit 2.
     for args in [&["frobnicate"][..], &["convert"][..]] {
         let r = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).args(args).output().unwrap();
         let text = stderr(&r);
-        assert_eq!(r.status.code(), Some(1), "{args:?}: {text}");
-        assert!(text.lines().count() > 3, "{args:?}: {text}");
-        assert!(text.lines().any(|l| l == "USAGE:"), "{args:?}: {text}");
+        assert_eq!(r.status.code(), Some(2), "{args:?}: {text}");
+        assert!(text.lines().count() > 2, "{args:?}: {text}");
+        assert!(text.lines().any(|l| l.starts_with("Usage:")), "{args:?}: {text}");
         assert!(!text.contains("\\n"), "{args:?}: {text}");
     }
-    // No arguments at all prints the usage as help, on stdout.
+    // No arguments at all prints the help (on stderr, as clap does for a missing subcommand), exit 2.
     let r = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).output().unwrap();
+    assert_eq!(r.status.code(), Some(2));
     let all = format!("{}{}", String::from_utf8_lossy(&r.stdout), stderr(&r));
-    assert!(all.lines().count() > 3 && all.lines().any(|l| l == "USAGE:"), "{all}");
+    assert!(all.lines().count() > 3 && all.lines().any(|l| l.starts_with("Usage:")), "{all}");
 }
 
 /// A minimal EMF (88-byte header, 100 mm square frame) with one EMR_EXTTEXTOUTW record showing
@@ -446,7 +488,7 @@ fn a_character_in_a_metafile_pictures_text_fails_strict_like_the_pages_own() {
     for out in ["out.pdf", "out.png"] {
         let out = d.join(out);
         let r = convert(&input, &out, true);
-        assert_eq!(r.status.code(), Some(3), "{}", stderr(&r));
+        assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
         assert_eq!(report_json(&r)["missing_glyphs"][0]["cp"], cp.as_str(), "{}", stderr(&r));
         assert!(!out.exists(), "{} was written", out.display());
         // Without --strict it converts, the character a hollow box.
@@ -456,7 +498,7 @@ fn a_character_in_a_metafile_pictures_text_fails_strict_like_the_pages_own() {
     }
     let out = d.join("p1.png");
     let r = render(&input, &out, &["--strict"]);
-    assert_eq!(r.status.code(), Some(3), "{}", stderr(&r));
+    assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
     assert!(r.stdout.is_empty() && !out.exists());
     assert_eq!(report_json(&r)["missing_glyphs"][0]["cp"], cp.as_str());
     // Text the faces cover passes.
@@ -481,7 +523,7 @@ fn a_metafile_page_background_fails_strict_for_png_but_not_for_pdf() {
     std::fs::write(&input, serde_json::to_vec(&doc).unwrap()).unwrap();
     let png = d.join("out.png");
     let r = convert(&input, &png, true);
-    assert_eq!(r.status.code(), Some(3), "{}", stderr(&r));
+    assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
     let json = report_json(&r);
     assert_eq!(json["missing_pictures"][0]["part"], "bg.emf", "{}", stderr(&r));
     assert_eq!(json["missing_pictures"][0]["source_part"], "background");
