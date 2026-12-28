@@ -18670,6 +18670,37 @@ fn inline_document_name_becomes_protected_only_after_an_adopting_save() {
     assert!(s.run("file.saveAs", &json!({"path": path, "copy": true})).is_err());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_rename_adopts_an_inline_display_path() {
+    let temp = ExportTestDir::new("rename-inline");
+    let source = temp.0.join("original.txt");
+    let renamed = temp.0.join("renamed.txt");
+    std::fs::write(&source, "original").unwrap();
+    let mut session = Session::new(wordcraft_doc::Document::new());
+    run(&mut session, "file.open", json!({"path": source, "data": "aGk="}));
+    run(&mut session, "file.rename", json!({"name": "renamed"}));
+    assert!(session.run("file.saveAs", &json!({"path": renamed, "copy": true})).is_err());
+    assert_eq!(std::fs::read_to_string(renamed).unwrap(), "original");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn verified_native_data_compares_across_chunks_and_rejects_replacement() {
+    let temp = ExportTestDir::new("native-match");
+    let file = temp.0.join("draft.txt");
+    let mut bytes = vec![b'x'; 100_001];
+    let data = crate::cmd::insert::base64_encode(&bytes);
+    std::fs::write(&file, &bytes).unwrap();
+    let version = crate::io::verify_native_data(&file, &data).unwrap();
+    assert!(version.matches(&file));
+    std::fs::rename(&file, temp.0.join("old")).unwrap();
+    bytes[99_999] = b'y';
+    std::fs::write(&file, &bytes).unwrap();
+    assert!(!version.matches(&file));
+    assert!(crate::io::verify_native_data(&file, &data).is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn an_export_copy_cannot_replace_the_working_document_or_an_alias() {

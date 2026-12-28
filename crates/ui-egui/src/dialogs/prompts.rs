@@ -115,6 +115,11 @@ impl WordApp {
         let result = self.open_from_platform(&name, Some(data))?;
         if !crate::documents::is_word_template(&name) {
             match result.get("pending").and_then(Value::as_str) {
+                // Platform startup runs before the first UI frame and must return
+                // with the document ready for the next command-line file.
+                #[cfg(not(target_arch = "wasm32"))]
+                None => finish_native_open(self, path.to_owned(), wordcraft_engine::io::verify_native_data(path, data).is_some()),
+                #[cfg(target_arch = "wasm32")]
                 None => self.session.restore_backing_path(path.to_owned()),
                 Some("password") => {
                     let prompt = self.dialog_host.get_mut_by_id::<PasswordPrompt>(dialog_id("password"));
@@ -135,27 +140,98 @@ pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: V
     open_prompt(app, None, Ask::Open { name: name.to_owned(), then: then.to_owned(), params, backing: None }, None)
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) type NativeOpen = ();
+
 #[cfg(not(target_arch = "wasm32"))]
-fn pending_bytes_match(path: &std::path::Path, params: &Value) -> bool {
-    wordcraft_engine::io::read_document(path)
-        .is_ok_and(|bytes| params.get("data").and_then(Value::as_str) == Some(wordcraft_engine::cmd::insert::base64_encode(&bytes).as_str()))
+pub(crate) struct NativeOpen {
+    document: u64,
+    revision: u64,
+    password_revision: u64,
+    path: std::path::PathBuf,
+    // Only the pre-decode check needs a secret. It never goes to the worker.
+    password: Option<Secret>,
+    roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
+    pub(crate) check: std::thread::JoinHandle<(Value, Option<wordcraft_engine::io::NativeVersion>)>,
 }
 
-/// Decoding can take long enough for the file checked before the retry to change.
-pub(crate) fn finish_native_open(app: &mut WordApp, path: std::path::PathBuf, params: &Value) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if !pending_bytes_match(&path, params) {
-        // Keep the decoded document, but never save implicitly to either the
-        // replacement or the lossy display path supplied to file.open.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_native_open(app: &mut WordApp, ctx: &egui::Context, path: std::path::PathBuf, params: Value, password: Option<Secret>) {
+    use wordcraft_engine::file_access;
+    let roots = file_access::current();
+    let scope = roots.clone();
+    let source = path.clone();
+    let worker = std::thread::Builder::new().spawn(move || {
+        let version = file_access::confine(scope.as_ref(), || {
+            params.get("data").and_then(Value::as_str).and_then(|data| wordcraft_engine::io::verify_native_data(&source, data))
+        });
+        (params, version)
+    });
+    let Ok(check) = worker else {
+        app.status(tl!("The file could not be checked.").to_string());
+        return;
+    };
+    app.native_open = Some(NativeOpen {
+        document: app.session.document_id(),
+        revision: app.session.rev(),
+        password_revision: app.session.password_rev(),
+        path,
+        password,
+        roots,
+        check,
+    });
+    ctx.request_repaint();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
+    let Some(pending) = app.native_open.take() else { return };
+    if !pending.check.is_finished() {
+        app.native_open = Some(pending);
+        ctx.request_repaint_after(std::time::Duration::from_millis(25));
+        return;
+    }
+    if app.session.document_id() != pending.document
+        || app.session.rev() != pending.revision
+        || app.session.password_rev() != pending.password_revision
+        || app.dialog_host.get::<PasswordPrompt>().is_some()
+    {
+        return;
+    }
+    let NativeOpen { path, password, roots, check, .. } = pending;
+    let Ok((params, version)) = check.join() else {
+        app.status(tl!("The file could not be checked.").to_string());
+        return;
+    };
+    wordcraft_engine::file_access::confine(roots.as_ref(), || {
+        let matches = version.is_some_and(|v| v.matches(&path));
+        let Some(secret) = password else {
+            // A Save As while verification ran already chose a destination.
+            if app.session.path.is_none() {
+                finish_native_open(app, path, matches);
+            }
+            return;
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if !matches {
+            app.report_open_failure(&name, tl!("The file changed or is no longer available. Open it again."));
+            return;
+        }
+        retry_open(app, ctx, Ask::Open { name, then: "file.open".into(), params, backing: Some(path) }, secret);
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_native_open(app: &mut WordApp, path: std::path::PathBuf, matches: bool) {
+    if matches {
+        app.session.restore_backing_path(path);
+        app.session.dirty = false;
+    } else {
         app.session.path = None;
         app.session.disk_stamp = None;
         app.session.dirty = true;
         app.status(tl!("The file changed while opening. Save this document under a new name.").to_string());
-        return;
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = params;
-    app.session.restore_backing_path(path);
 }
 
 fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
@@ -165,18 +241,18 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
     let DialogResult::Ok(PasswordReply { secret, ask }) = result else {
         return Settle::Done;
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ask::Open { backing: Some(path), params, .. } = ask {
+        check_native_open(app, _ctx, path, params, Some(secret));
+        return Settle::Done;
+    }
+    retry_open(app, _ctx, ask, secret)
+}
+
+fn retry_open(app: &mut WordApp, _ctx: &egui::Context, ask: Ask, secret: Secret) -> Settle {
     let secret = secret.expose();
     match ask {
         Ask::Open { name, then, params, backing } => {
-            // The picker supplied bytes before the prompt. Do not attach stale bytes to
-            // a successor that appeared at that name while the password was being entered.
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(path) = &backing
-                && !pending_bytes_match(path, &params)
-            {
-                app.report_open_failure(&name, tl!("The file changed or is no longer available. Open it again."));
-                return Settle::Done;
-            }
             let mut p = params.clone();
             if let Some(o) = p.as_object_mut() {
                 o.insert("password".into(), json!(secret));
@@ -185,8 +261,14 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
             // asked runs again, so a protected template still starts a new document (#3433).
             match app.execute(&then, p) {
                 Ok(_) => {
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let Some(path) = backing {
-                        finish_native_open(app, path, &params);
+                        // Keep both the lossy display name and any successor off
+                        // the Save path until the second comparison completes.
+                        app.session.path = None;
+                        app.session.disk_stamp = None;
+                        app.session.dirty = true;
+                        check_native_open(app, _ctx, path, params, None);
                     }
                     app.ui.backstage = false;
                 }

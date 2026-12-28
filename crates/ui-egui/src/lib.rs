@@ -612,6 +612,8 @@ pub struct WordApp {
     /// Each window's name for the system's app chooser to open over, by viewport (`x11:<id>`),
     /// from the desktop host ([`WordApp::set_chooser_parents`]); empty where it gives none.
     chooser_parents: Vec<(egui::ViewportId, String)>,
+    /// Background verification for this window's native password open.
+    native_open: Option<dialogs::prompts::NativeOpen>,
     /// The Open With… choosers this window started that are still open, each shown off the UI
     /// thread (#8823): each reports how it went to this window. Per window.
     open_with: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,

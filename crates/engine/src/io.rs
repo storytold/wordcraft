@@ -786,6 +786,47 @@ impl LocalImages {
     }
 }
 
+/// Identity and stamp for rejecting a stale native open after background verification.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(PartialEq)]
+pub struct NativeVersion((u64, u64), FileStamp);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeVersion {
+    fn read(path: &std::path::Path) -> Option<Self> {
+        crate::file_access::check_native_path(path).ok()?;
+        crate::file_access::check_read(&path.to_string_lossy()).ok()?;
+        Some(Self(crate::file_access::file_identity(path).ok()?, file_stamp(path)?))
+    }
+
+    /// Verify the name still selects the file that was compared.
+    pub fn matches(&self, path: &std::path::Path) -> bool {
+        Self::read(path).as_ref() == Some(self)
+    }
+}
+
+/// Compare a platform open against its original base64 data without another file-sized allocation.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn verify_native_data(path: &std::path::Path, mut data: &str) -> Option<NativeVersion> {
+    use std::io::Read;
+    let version = NativeVersion::read(path)?;
+    let (mut file, meta) = open_regular_file(path).ok()?;
+    let mut remaining = meta.len();
+    if remaining > MAX_DOCUMENT || remaining.div_ceil(3) * 4 != data.len() as u64 {
+        return None;
+    }
+    // Whole triples ensure only the last block carries base64 padding.
+    let mut buffer = vec![0; 3 * 16384];
+    while remaining > 0 {
+        let len = remaining.min(buffer.len() as u64) as usize;
+        let chunk = buffer.get_mut(..len)?;
+        file.read_exact(chunk).ok()?;
+        data = data.strip_prefix(&crate::cmd::insert::base64_encode(chunk))?;
+        remaining -= len as u64;
+    }
+    (data.is_empty() && file.read(&mut [0]).ok()? == 0 && version.matches(path)).then_some(version)
+}
+
 /// Up to `limit + 1` bytes of the regular file at `path` (more than `limit` means too large), or
 /// `None` for anything else. A named pipe blocks when opened and a device reports a length of 0
 /// and may never end, so the path is checked before opening, the opened handle is checked again,

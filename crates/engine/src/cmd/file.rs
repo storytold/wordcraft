@@ -67,7 +67,9 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
         if destination != *path {
             #[cfg(not(target_arch = "wasm32"))]
             {
+                crate::file_access::check_native_path(path).map_err(CmdError::Params)?;
                 crate::io::rename_file(path, &destination).map_err(CmdError::Failed)?;
+                s.display_path_only = false;
             }
             // Renamed, the file is the same one, with the same size and modified time: the stamp
             // taken when it was read or saved still says whether another program changed it.
