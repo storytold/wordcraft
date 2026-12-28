@@ -2516,6 +2516,7 @@ fn indic_viramas_and_nuktas_stay_inside_words_for_caret_and_selection() {
     let second_start = "जन्माचे ".len();
     let third_start = "जन्माचे क्षेत्र ".len();
     let mut s = typed(text);
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
 
     run(&mut s, "caret.wordRight", json!({}));
     assert_eq!(s.sel.focus, Pos::body(0, first_end));
