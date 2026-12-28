@@ -148,7 +148,7 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     crate::dialogs_smart_art::end_typing_run(app, focused);
     // The page keeps the keyboard focus while another window is active, but the caret shows and blinks only in the
     // active window: a window in the background asks for no frames to blink it (#7674).
-    let active = focused && ctx.input(|input| input.focused);
+    let (active, activated) = ctx.input(|i| (focused && i.focused, i.events.contains(&egui::Event::WindowFocused(true))));
     let doc = app.session.layout();
     let Some(pl) = place(app, &doc, body.pages) else { return };
 
@@ -156,7 +156,14 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     // The glide runs in content space: where the document's origin lands on screen.
     let content_origin = body.view.to_screen(Point::ZERO);
     let now = craft::ui::runtime::pointer::frame(&ctx).time;
-    let since_ms = app.canvas.glide.since_restart_ms(craft::platform::clock::monotonic_ms());
+    let now_ms = craft::platform::clock::monotonic_ms();
+    #[cfg(test)]
+    let now_ms = app.canvas.glide.blink_now_ms.unwrap_or(now_ms);
+    // A window can become active again in the off half of its old blink, even with no intervening paint.
+    if activated {
+        app.canvas.glide.restart_blink(now_ms);
+    }
+    let since_ms = app.canvas.glide.since_blink_ms(now_ms);
     let on = ((since_ms / 530.0) as u64).is_multiple_of(2);
     let dim_body = dims_body(app, &doc);
     let frame_nr = ctx.cumulative_frame_nr();
