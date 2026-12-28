@@ -1,0 +1,1 @@
+- 2026-12-26 · In files from before Word 2013, a table without a table style lines its text up with the text around it, as in Word, when the file's default table style sets the indent.
