@@ -523,6 +523,79 @@ fn balance_list(bl: &mut Blocks) -> usize {
     removed
 }
 
+// A wrapper can span adjacent rows or cells. Opens apply before the item,
+// closes after it, and unlocked inner wrappers still occupy a stack entry.
+fn wrapped_lock<'a>(items: impl Iterator<Item = &'a ControlWrap>, at: usize) -> bool {
+    let mut stack = Vec::new();
+    for (index, wrap) in items.enumerate() {
+        stack.extend(wrap.open.iter().map(|c| !c.lock.can_edit()));
+        if index == at {
+            return stack.into_iter().any(|locked| locked);
+        }
+        stack.truncate(stack.len().saturating_sub(wrap.close as usize));
+    }
+    false
+}
+
+impl Document {
+    /// Check insertion at a caret, including table boundaries without a text offset.
+    /// Follow only the enclosing cells. Paragraph-only ranges cannot represent a
+    /// control starting or ending at a table, or a wrapper spanning sibling rows.
+    pub fn insertion_locked(&self, p: &Pos) -> bool {
+        let Some(mut blocks) = self.story(p.story) else { return false };
+        let mut path = p.path.0.as_slice();
+        while let Some((&index, rest)) = path.split_first() {
+            let index = index as usize;
+            let events = control_events(blocks);
+            let (pairs, _) = pair_events(&events);
+            for (o, c, _) in pairs {
+                let (Some(ControlEvent::Open { block: first, off: start, control }), Some(ControlEvent::Close { block: last, off: end })) =
+                    (events.get(o), events.get(c))
+                else {
+                    continue;
+                };
+                if !control.lock.can_edit()
+                    && (*first < index || (*first == index && start.is_none_or(|off| off.saturating_add(OBJ.len_utf8()) <= p.off)))
+                    && (*last > index || (*last == index && end.is_none_or(|off| p.off <= off)))
+                {
+                    return true;
+                }
+            }
+            let [r, c, next @ ..] = rest else { break };
+            let Some(Block::Table(table)) = blocks.get(index).map(|b| &**b) else { break };
+            let Some(row) = table.rows.get(*r as usize) else { break };
+            let Some(cell) = row.cells.get(*c as usize) else { break };
+            if wrapped_lock(table.rows.iter().map(|r| &r.controls), *r as usize) || wrapped_lock(row.cells.iter().map(|c| &c.controls), *c as usize) {
+                return true;
+            }
+            blocks = &cell.blocks;
+            path = next;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_caret_observes_table_row_and_cell_control_boundaries() {
+    let mut doc = Document::new();
+    let locked = ContentControl { lock: ControlLock::ContentLocked, ..Default::default() };
+    let at = |r, c| Pos::new(StoryRef::Body, Path(vec![0, r, c, 0]), 0);
+    let mut table = crate::Table::new(3, 3, 90.0);
+    table.controls = ControlWrap { open: vec![locked.clone()], close: 1 };
+    doc.body = vec![std::sync::Arc::new(Block::Table(table.clone()))];
+    assert!(doc.insertion_locked(&at(2, 2)));
+    table.controls = ControlWrap::default();
+    table.rows[0].controls.open.push(locked.clone());
+    table.rows[1].controls.close = 1;
+    table.rows[2].cells[0].controls.open.push(locked);
+    table.rows[2].cells[1].controls.close = 1;
+    doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    assert!(doc.insertion_locked(&at(1, 2)));
+    assert!(doc.insertion_locked(&at(2, 1)));
+    assert!(!doc.insertion_locked(&at(2, 2)));
+}
+
 impl Document {
     fn control_stories(&self) -> Vec<StoryRef> {
         std::iter::once(StoryRef::Body).chain(self.parts.keys().map(|k| StoryRef::Part(*k))).collect()
