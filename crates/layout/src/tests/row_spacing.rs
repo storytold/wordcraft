@@ -1557,3 +1557,36 @@ fn a_canvas_as_big_as_its_cell_goes_on_whole() {
         assert!(clips[0].is_empty() && clips[1].len() == 1 && near(clips[1][0].1 - clips[1][0].0, 90.0), "mode {mode}: {clips:?}");
     }
 }
+
+/// A continuous section that starts below other text changes none of this (#12250): its short part of
+/// the page isn't the top of one, so a row whose first line doesn't fit there moves on, and is raised
+/// or ends only with a whole page.
+#[test]
+fn a_row_at_the_top_of_a_continuous_section_moves_on_as_below_text() {
+    for mode in [14, 15] {
+        let low = tall(table(&[&[vec![para("B", 1).before(120.0)]]]), 900.0, HeightRule::AtLeast);
+        for (what, t, y) in [
+            ("space before that fits a page", table(&[&[vec![para("B", 1).before(120.0)]]]), 120.0),
+            ("space before taller than a page", table(&[&[vec![para("B", 1).before(700.0)]]]), 648.0 - LINE),
+            ("space after taller than a page", table(&[&[vec![para("B", 1).after(700.0)]]]), 0.0),
+            ("a minimum height taller than a page", low, 120.0),
+            ("a nested table", nesting(table(&[&[Vec::new()]]), table(&[&[vec![para("B", 1).before(700.0)]]])), 648.0 - LINE),
+        ] {
+            for columns in [0, 1, 2] {
+                let what = format!("mode {mode}, {what}, columns {columns}");
+                let (d, laid) = lay_changed(mode, Some(100.0), t.clone(), |d| {
+                    if columns > 0 {
+                        d.last_section.start = wordcraft_doc::section::SectionStart::Continuous;
+                        let section = d.last_section.clone();
+                        d.para_mut(StoryRef::Body, &Path::top(0)).expect("the text above").section = Some(Box::new(section));
+                        d.last_section.columns.count = columns;
+                    }
+                });
+                let p = page_lines(&d, &laid);
+                assert!(p[0].is_empty() && at(&p, 1, &[("B1", y)]), "{what}: {p:?}");
+                let short = |it: &&Placed| matches!(it, Placed::Cell { .. });
+                assert_eq!(laid.pages[0].items.iter().filter(short).count(), 0, "{what}: nothing of the row is left");
+            }
+        }
+    }
+}

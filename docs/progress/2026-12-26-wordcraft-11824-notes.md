@@ -1,0 +1,1 @@
+- 2026-12-26 · Track new footnote and endnote references. Reject All removes the new reference and returns the caret from a note that has lost its last reference (#11824).

@@ -973,7 +973,7 @@ pub(crate) fn language_data_tab() -> AboutAppTab {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::Ordering;
 
     use serde_json::{Value, json};
@@ -1079,8 +1079,9 @@ mod tests {
         assert_eq!(super::language_of("ja", "日本語"), "Japanese");
     }
 
-    /// Tests that set the process-wide pack backend take turns.
-    static BACKEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Tests that set the process-wide pack backend take turns, with each other and with the interface
+    /// audit (`i18n::audit`) while it checks the page that lists the packs.
+    pub(crate) static BACKEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Every locale of the published index (`language-packs-2/index.json`), with its own name.
     const INDEX_LOCALES: [(&str, &str); 75] = [
@@ -1490,6 +1491,47 @@ mod tests {
 
     fn has(tree: &egui::accesskit::TreeUpdate, label: &str) -> bool {
         labels(tree).iter().any(|l| l == label)
+    }
+
+    /// #8053: the Proofing page names English variants even before they are used,
+    /// and shows the same installed packs and actions as the Language page.
+    #[test]
+    fn proofing_shows_built_in_languages_and_installed_packs() {
+        let _g = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetBackend;
+        let (mut a, ctx, backend) = options_app("proofing", false);
+        let tree = settled(&mut a, &ctx);
+        let all = labels(&tree);
+        for language in ["English (Canada)", "English (United Kingdom)"] {
+            assert!(all.iter().any(|label| label.contains(language)), "{all:?}");
+        }
+        assert!(has(&tree, "Built in"));
+        assert!(has(&tree, "Add a language…"));
+        assert!(!backend.network_on(), "opening Options must not start a download");
+        assert!(!has(&tree, "Dutch"));
+        backend.network.store(true, Ordering::Relaxed);
+        install_nl(&mut a);
+        let tree = settled(&mut a, &ctx);
+        assert!(has(&tree, "Dutch") && has(&tree, "Installed"));
+        assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Remove")));
+    }
+
+    #[test]
+    fn proofing_opens_the_language_picker_by_keyboard() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let _g = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetBackend;
+        let (a, _, backend) = options_app("proofing", false);
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Add a language…").focus();
+        h.run_steps(3);
+        assert!(h.get_by_role_and_label(Role::Button, "Add a language…").is_focused());
+        assert!(!backend.network_on());
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(h.state().dialog_host.is_open::<super::AddLanguage>());
     }
 
     /// A fresh install lists English, built in and the default; with Dutch installed, Dutch is a

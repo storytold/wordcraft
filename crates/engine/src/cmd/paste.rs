@@ -179,7 +179,14 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             format!("the clipboard has no {fmt} content (available: {})", ids.join(", "))
         }));
     };
-    let frag = match fmt {
+    // This document's own copy as HTML or RTF, which can be what a tracked cut took away.
+    let own = owns_clipboard(v)
+        && match fmt {
+            "html" => html_matches_clipboard(&src, &s.clipboard_html),
+            "rtf" => src == s.clipboard_rtf,
+            _ => false,
+        };
+    let mut frag = match fmt {
         "text" => {
             super::paste_text_spaced(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
             let mut r = sel_result(s)?;
@@ -199,6 +206,10 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
+    // Not with text boxes: read from HTML or RTF, they have lost what their links are found by.
+    if own && frag.parts.is_empty() {
+        frag.source = s.clipboard.as_ref().and_then(|copy| copy.source);
+    }
     insert_spaced(s, frag)?;
     let mut r = sel_result(s)?;
     r["pastedAs"] = json!(fmt);
@@ -312,7 +323,14 @@ pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
 fn rich_document(v: &Value) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
     let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html, text).ok());
+    let doc = fits("html").and_then(|html| match import_html(html, text) {
+        Ok(d) => Some(d),
+        Err(_) => {
+            // The error can quote the clipboard's content, so it is not logged.
+            log::warn!("paste: html import failed");
+            None
+        }
+    });
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {

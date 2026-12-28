@@ -31,6 +31,7 @@ pub struct WindowView {
     typing: Option<TypedWord>,
     math: Option<MathEdit>,
     also_selected: Vec<Pos>,
+    member: Option<crate::cmd::canvas::CanvasMember>,
     column: Option<ColumnBlock>,
     column_mode: bool,
     widened: Option<Widened>,
@@ -57,6 +58,14 @@ impl WindowView {
 }
 
 impl Session {
+    /// The saved pen gallery belongs to the session. Keep it in the active slot even
+    /// while a window is parked, so restoring a view cannot undo a settings merge (#11710).
+    /// The selected tool and its settings still travel with the view.
+    pub(super) fn swap_view_state(&mut self, other: &mut ViewState) {
+        std::mem::swap(&mut self.view, other);
+        std::mem::swap(&mut self.view.draw.pens, &mut other.draw.pens);
+    }
+
     /// Take the active document's view out of the session, for a window that stops being drawn.
     /// The session is left with a caret at the start of the document and the default view
     /// until [`Session::put_view`] puts a view back.
@@ -64,9 +73,11 @@ impl Session {
         use std::mem::{replace, take};
         let in_header_footer = self.in_header_footer();
         let start = self.doc.start_of(StoryRef::Body);
+        let mut view = ViewState::default();
+        self.swap_view_state(&mut view);
         WindowView {
             sel: replace(&mut self.sel, Selection::caret(start)),
-            view: take(&mut self.view),
+            view,
             pending: self.pending.take(),
             pending_at: self.pending_at.take(),
             goal_x: self.goal_x.take(),
@@ -82,6 +93,7 @@ impl Session {
             typing: self.typing.take(),
             math: self.math.take(),
             also_selected: take(&mut self.also_selected),
+            member: self.member.take(),
             column: self.column.take(),
             column_mode: take(&mut self.column_mode),
             widened: self.widened.take(),
@@ -112,6 +124,7 @@ impl Session {
             // An equation editing session is an input method's owner: the new window's is its own.
             math: self.math.clone().and_then(|m| Some(MathEdit { session: next_math_session()?, ..m })),
             also_selected: self.also_selected.clone(),
+            member: self.member.clone(),
             column: self.column.clone(),
             column_mode: self.column_mode,
             widened: self.widened.clone(),
@@ -123,12 +136,12 @@ impl Session {
     /// Make `v` the active document's view. When the document changed since `v` was taken
     /// (another window edited it, or `v` is of another document), its positions are clamped into
     /// the document, what only made sense for the text it was taken from (a column block, a
-    /// widened table selection, more selected objects, the word being typed) is dropped, and the
-    /// window's typing no longer joins its last undo step.
+    /// widened table selection, more selected objects, a shape picked in a drawing canvas, the
+    /// word being typed) is dropped, and the window's typing no longer joins its last undo step.
     pub fn put_view(&mut self, v: WindowView) {
         let WindowView {
             sel,
-            view,
+            mut view,
             pending,
             pending_at,
             goal_x,
@@ -144,6 +157,7 @@ impl Session {
             typing,
             math,
             also_selected,
+            member,
             column,
             column_mode,
             widened,
@@ -152,7 +166,7 @@ impl Session {
         } = v;
         let current = document_id == self.document_id && rev == self.rev;
         self.sel = sel;
-        self.view = view;
+        self.swap_view_state(&mut view);
         self.view.follow_prefs(&self.prefs);
         self.pending = pending;
         self.pending_at = pending_at;
@@ -160,8 +174,6 @@ impl Session {
         self.page_hint = page_hint;
         self.column_mode = column_mode;
         self.math = math;
-        // A picked Drawing Canvas member (#2637) is not part of a view's saved selection.
-        self.member = None;
         if current {
             self.hf_return = hf_return;
             self.hf_section = hf_section;
@@ -171,6 +183,7 @@ impl Session {
             self.ime_text_join = ime_text_join;
             self.typing = typing;
             self.also_selected = also_selected;
+            self.member = member;
             self.column = column;
             self.widened = widened;
             return;
@@ -196,6 +209,7 @@ impl Session {
             self.pending = None;
         }
         self.also_selected = Vec::new();
+        self.member = None;
         self.column = None;
         self.widened = None;
         self.goal_x = None;
