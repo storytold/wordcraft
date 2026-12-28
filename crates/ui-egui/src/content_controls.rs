@@ -291,6 +291,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     let all = if design { shown.clone() } else { app.session.doc.control_ranges(story) };
     let mut checks = Vec::new();
     let mut check_at = Vec::new();
+    let perm_editable = matches!(app.session.doc.settings.protection.as_deref(), Some("readOnly" | "comments"))
+        .then(|| wordcraft_engine::cmd::protect::editable_ranges(&app.session).unwrap_or_default());
     for r in all.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { .. })).take(MAX_FRAMED) {
         if let Some(rect) = frames(app, layout, body, r).first().copied() {
             let checked = matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. });
@@ -302,7 +304,10 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
             } else {
                 tl!("Check box").to_string()
             };
-            let locked = !r.control.lock.can_edit();
+            let in_editable = perm_editable
+                .as_ref()
+                .is_none_or(|ranges| ranges.iter().any(|(start, end)| start.story == r.start.story && *start <= r.start && r.end <= *end));
+            let locked = !r.control.lock.can_edit() || !in_editable;
             checks.push(CheckTarget { rect, checked, label, locked, radio });
             check_at.push(r.content_start());
         }
@@ -689,6 +694,24 @@ mod tests {
         assert!(locked.accesskit_node().is_disabled(), "a locked check box is disabled in the access tree");
         assert!(!locked.accesskit_node().data().supports_action(Action::Click), "a locked check box offers no Click action");
         assert_eq!(locked.accesskit_node().toggled(), Some(Toggled::False));
+
+        // Read-only protection disables unlocked boxes outside editable ranges too.
+        h.state_mut().run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        let plain = h.get_by_role_and_label(Role::CheckBox, "Check box");
+        assert!(plain.accesskit_node().is_disabled(), "read-only protection disables an unlocked check box outside editable ranges");
+        assert!(!plain.accesskit_node().data().supports_action(Action::Click), "read-only protection removes Click from an uneditable box");
+
+        // In forms mode, unlocked boxes remain enabled while locked boxes stay disabled.
+        h.state_mut().run("review.restrict", json!({"stop": true})).unwrap();
+        h.state_mut().run("review.restrict", json!({"mode": "forms"})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        let plain = h.get_by_role_and_label(Role::CheckBox, "Check box");
+        assert!(!plain.accesskit_node().is_disabled(), "forms mode keeps an unlocked check box enabled");
+        assert!(plain.accesskit_node().data().supports_action(Action::Click), "forms mode keeps Click on an unlocked check box");
+        let locked = h.get_by_role_and_label(Role::CheckBox, "Accept terms");
+        assert!(locked.accesskit_node().is_disabled(), "forms mode keeps a locked check box disabled");
+        assert!(!locked.accesskit_node().data().supports_action(Action::Click), "forms mode offers no Click on a locked check box");
     }
 
     #[test]
