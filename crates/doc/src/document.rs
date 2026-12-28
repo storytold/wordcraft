@@ -653,7 +653,7 @@ impl Document {
         if !self.parts.values().any(|p| p.kind == PartKind::TextBox) {
             return 0;
         }
-        let live = self.live_text_boxes(&[], &BTreeMap::new());
+        let live = self.live_text_boxes(&[], &BTreeMap::new(), |s| self.story(s));
         let before = self.parts.len();
         self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(id));
         let gone = before - self.parts.len();
@@ -672,8 +672,14 @@ impl Document {
     /// The text box stories some box shows or links to, which [`Document::prune_text_boxes`]
     /// keeps: those the body, the other parts and the footnote and endnote separators show, and
     /// the boxes `extra` names (anchored in blocks about to join the document), with the boxes they link to.
-    /// `links` replaces the link some boxes have (`None` ends their chain).
-    pub(crate) fn live_text_boxes(&self, extra: &[u32], links: &BTreeMap<u32, Option<u32>>) -> std::collections::BTreeSet<u32> {
+    /// `links` replaces the link some boxes have (`None` ends their chain). `story` gives the
+    /// blocks of each story reached, and is asked once for each.
+    fn live_text_boxes<'a>(
+        &'a self,
+        extra: &[u32],
+        links: &BTreeMap<u32, Option<u32>>,
+        mut story: impl FnMut(StoryRef) -> Option<&'a Blocks>,
+    ) -> BTreeSet<u32> {
         let mut queue: Vec<StoryRef> = std::iter::once(StoryRef::Body)
             .chain(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)))
             .collect();
@@ -702,7 +708,7 @@ impl Document {
         while let Some(s) = queue.get(i).copied() {
             i += 1;
             let mut found = Vec::new();
-            for b in self.story(s).into_iter().flatten() {
+            for b in story(s).into_iter().flatten() {
                 edit::each_para(b, 0, &mut |p| {
                     for o in &p.objects {
                         found.extend(o.text_boxes());
@@ -763,16 +769,24 @@ impl Document {
     /// The stories whose controls are still in the document once `plan` is carried out and the
     /// unshown text boxes are pruned. `extra` as in [`Document::plan_text_box_repair`].
     pub(crate) fn stories_after_repair(&self, plan: &TextBoxRepair, extra: &[u32]) -> Vec<&Blocks> {
-        let mut links: BTreeMap<u32, Option<u32>> = plan.promote.iter().map(|&(head, _)| (head, None)).collect();
-        links.extend(plan.relink.iter().copied());
-        let live = self.live_text_boxes(extra, &links);
-        let mut stories = vec![&self.body];
-        stories.extend(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(_, p)| &p.blocks));
-        for id in live {
-            // The follower takes the head's text in place of its own.
-            let from = plan.promote.iter().find(|(_, succ)| *succ == id).map_or(id, |(head, _)| *head);
-            stories.extend(self.parts.get(&from).map(|p| &p.blocks));
+        let mut moved = BTreeMap::new();
+        let mut links = BTreeMap::new();
+        for &(head, succ) in &plan.promote {
+            // The follower takes the head's text and keeps its own link; the head keeps neither.
+            let from = StoryRef::Part(head);
+            moved.insert(StoryRef::Part(succ), self.story(from));
+            moved.insert(from, None);
+            links.insert(head, None);
         }
+        links.extend(plan.relink.iter().copied());
+        // A nested box comes and goes with the text that anchors it, so follow the text each box
+        // will then hold.
+        let mut stories = Vec::new();
+        self.live_text_boxes(extra, &links, |s| {
+            let blocks = moved.get(&s).copied().unwrap_or_else(|| self.story(s));
+            stories.extend(blocks);
+            blocks
+        });
         stories
     }
 

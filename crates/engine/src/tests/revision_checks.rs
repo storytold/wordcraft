@@ -647,9 +647,8 @@ fn a_tracked_move_of_a_wrapped_table_leaves_the_id_on_the_source_table() {
     }
 }
 
-/// Two text boxes linked head to follower, each anchored in its own paragraph, the head's text
-/// holding a control with id 11 and the follower's a control with id 12.
-fn linked_boxes_session() -> (Session, u32, u32) {
+/// Two separate text boxes, each anchored in its own paragraph, holding controls 11 and 12.
+fn boxes_session() -> (Session, u32, u32) {
     use wordcraft_doc::{CharProps, ContentControl, Document, Paragraph, PartKind, para_block};
 
     let story = |id: i64| {
@@ -673,10 +672,16 @@ fn linked_boxes_session() -> (Session, u32, u32) {
         extra: Default::default(),
     };
     let mut s = Session::new(Document::from_text("one\ntwo"));
-    let (head, follower) = (s.doc.add_part(PartKind::TextBox, story(11)), s.doc.add_part(PartKind::TextBox, story(12)));
+    let (first, second) = (s.doc.add_part(PartKind::TextBox, story(11)), s.doc.add_part(PartKind::TextBox, story(12)));
+    s.doc.insert_object(&Pos::body(0, 0), shape(first), &CharProps::default()).unwrap();
+    s.doc.insert_object(&Pos::body(1, 0), shape(second), &CharProps::default()).unwrap();
+    (s, first, second)
+}
+
+/// [`boxes_session`] with the first box linked to the second.
+fn linked_boxes_session() -> (Session, u32, u32) {
+    let (mut s, head, follower) = boxes_session();
     s.doc.parts.get_mut(&head).unwrap().body.next = Some(follower);
-    s.doc.insert_object(&Pos::body(0, 0), shape(head), &CharProps::default()).unwrap();
-    s.doc.insert_object(&Pos::body(1, 0), shape(follower), &CharProps::default()).unwrap();
     (s, head, follower)
 }
 
@@ -723,6 +728,43 @@ fn pasting_a_table_over_a_chain_follower_keeps_the_id_only_the_dropped_text_held
     assert!(!s.doc.parts.contains_key(&follower));
     assert_eq!(table(&s).unwrap().controls.open[0].id, Some(12));
     assert_eq!(control_ids(&s).iter().filter(|id| **id == Some(12)).count(), 1);
+}
+
+/// Link the first box to a new, empty one, move the box holding control 12 into the text of the
+/// head or the follower, and paste a table with that id over the head. Also returns the moved box.
+fn paste_over_head_with_nested_box(in_head: bool) -> (Session, u32) {
+    let (mut s, head, _) = boxes_session();
+    let target = s.doc.end_of(StoryRef::Body);
+    s.sel = Selection::caret(target.clone());
+    let follower = run(&mut s, "insert.textBox", json!({}))["story"].as_u64().unwrap() as u32;
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Part(head)));
+    run(&mut s, "shape.link", json!({"target": target}));
+
+    s.sel = Selection { anchor: Pos::body(1, 0), focus: Pos::body(1, OBJ.len_utf8()) };
+    run(&mut s, "edit.cut", json!({}));
+    let at = s.doc.start_of(StoryRef::Part(if in_head { head } else { follower }));
+    s.sel = Selection::caret(at.clone());
+    run(&mut s, "edit.paste", json!({}));
+    let nested = s.doc.para_at(&at).unwrap().objects.iter().find_map(InlineObject::text_box).unwrap();
+    assert_eq!(s.doc.control_ranges(StoryRef::Part(nested))[0].control.id, Some(12));
+
+    paste_wrapped_table_over(&mut s, 0, 12);
+    (s, nested)
+}
+
+#[test]
+fn pasting_over_a_chain_head_keeps_the_id_of_a_nested_box_in_the_displaced_text() {
+    let (s, nested) = paste_over_head_with_nested_box(false);
+    // The follower shows the head's text now, so the box in its own text is gone.
+    assert!(!s.doc.parts.contains_key(&nested));
+    assert_eq!(table(&s).unwrap().controls.open[0].id, Some(12));
+}
+
+#[test]
+fn pasting_over_a_chain_head_omits_the_id_of_a_nested_box_in_the_promoted_text() {
+    let (s, nested) = paste_over_head_with_nested_box(true);
+    assert_eq!(s.doc.control_ranges(StoryRef::Part(nested))[0].control.id, Some(12));
+    assert_eq!(table(&s).unwrap().controls.open[0].id, None);
 }
 
 /// A column through the merged title copies all the text. A tracked Paste should link
