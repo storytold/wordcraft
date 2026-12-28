@@ -4,7 +4,9 @@ use super::justify::{HYPHENATION_ZONE, hyphen_glyph, shrink_line_spaces, space_r
 use super::model::{ClKind, Cluster, Line, LineEnd, ParaEnv};
 use super::paragraph::word_widths;
 use super::tabs::{next_tab, pl_text_at, ptab_stop, resolve_tab};
-use super::{Align, Arc, Level, LevelSuffix, LineSpacing, MathJc, ParaLayout, TabAlign, TabLeader, TabStop, VecDeque, WrapText};
+use super::{
+    Align, Arc, InlineObject, Level, LevelSuffix, LineSpacing, MathJc, ParaLayout, Paragraph, TabAlign, TabLeader, TabStop, VecDeque, WrapText,
+};
 
 /// Narrow cells and float spans must retain their usable width.
 const MIN_LINE_WIDTH: f32 = 1.0;
@@ -38,6 +40,9 @@ struct Breaker<'e> {
     /// Word 2013+ layout (compatibility mode 15): the narrowest span beside a Tight or Through
     /// object is the same as beside any other ([`min_span`]).
     layout_2013: bool,
+    /// The paragraph's horizontal rules (object indices): each takes the line it is on, whatever
+    /// narrows it.
+    rules: Vec<usize>,
     /// Word 2003's indent rules (`w:doNotSuppressIndentation`) before Word 2013's layout, for an
     /// unnumbered paragraph: a row starts right after a floating object before the indent.
     tight_indent: bool,
@@ -171,6 +176,12 @@ struct DecimalScan {
     found: bool,
 }
 
+/// The indices of `p`'s objects that are horizontal rules.
+fn horizontal_rules(p: &Paragraph) -> Vec<usize> {
+    let is_rule = |o: &InlineObject| matches!(o, InlineObject::Shape { extra, .. } if extra.hr.is_some());
+    p.objects.iter().enumerate().filter(|(_, o)| is_rule(o)).map(|(k, _)| k).collect()
+}
+
 /// The objects' exclusions mirrored across a line of `width`, for a right-to-left paragraph.
 fn mirrored_exclusions(exclusions: &[Exclusion], width: f32) -> Vec<Exclusion> {
     exclusions
@@ -192,11 +203,11 @@ fn mirrored_exclusions(exclusions: &[Exclusion], width: f32) -> Vec<Exclusion> {
 
 /// Break a paragraph into lines, measure each line, apply the paragraph's alignment and place
 /// the list label. Fills `pl.lines`, `pl.height` and the label's position.
-pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Option<&Level>, text: &str) {
+pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Option<&Level>, p: &Paragraph) {
     let width = env.width.max(MIN_LINE_WIDTH);
     let mirrored = pl.rp.bidi.then(|| mirrored_exclusions(env.exclusions, width));
     let exclusions = mirrored.as_deref().unwrap_or(env.exclusions);
-    let mut bk = Breaker::new(pl, (env, exclusions), mark_style, level, text);
+    let mut bk = Breaker::new(pl, (env, exclusions), mark_style, level, p);
     loop {
         let mut sc = bk.begin_line(pl);
         sc.scan(&mut bk, pl);
@@ -220,7 +231,7 @@ impl<'e> Breaker<'e> {
         (env, exclusions): (&'e ParaEnv<'e>, &'e [Exclusion]),
         mark_style: u32,
         level: Option<&'e Level>,
-        text: &str,
+        p: &Paragraph,
     ) -> Self {
         let rp = pl.rp.clone();
         let width = env.width.max(MIN_LINE_WIDTH);
@@ -232,7 +243,8 @@ impl<'e> Breaker<'e> {
             .unwrap_or(14.0)
             .max(1.0);
         Breaker {
-            aksara_gaps: mark_aksara_gaps(pl, text),
+            aksara_gaps: mark_aksara_gaps(pl, &p.text),
+            rules: horizontal_rules(p),
             level,
             mark_style,
             exclusions,
@@ -1262,9 +1274,15 @@ impl Scan {
                 return true;
             }
             // In current layout the first text cluster must fit the indented span beside a
-            // float. Give it the next span or a full-width line when it fits there. Inline
-            // objects retain their separate first-item rule (including horizontal rules).
-            if c.kind == ClKind::Text && bk.layout_2013 && self.narrowed && bk.skipped < 50 && advance <= bk.base_right - self.row_lo + 0.01 {
+            // float. Give it the next span or a full-width line when it fits there. An inline
+            // object can't be broken, so it moves on whole in every layout, as a word does; only
+            // a horizontal rule stays on its line.
+            let moves_on = match c.kind {
+                ClKind::Text => bk.layout_2013,
+                ClKind::Object(k) => !bk.rules.contains(&k),
+                _ => false,
+            };
+            if moves_on && self.narrowed && bk.skipped < 50 && advance <= bk.base_right - self.row_lo + 0.01 {
                 self.skip = true;
                 return true;
             }
