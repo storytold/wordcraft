@@ -44,7 +44,7 @@ fn system_locales_map_to_languages() {
         ("pt-BR", Some(lang("pt-br"))),
         ("pt_BR.UTF-8", Some(lang("pt-br"))),
         ("pt", None),
-        ("pt-PT", None),
+        ("pt-PT", Some(lang("pt-pt"))),
         ("pt_AO.UTF-8", None),
         ("fr-FR", Some(lang("fr"))),
         ("C", Some(Lang::EN)),
@@ -54,7 +54,7 @@ fn system_locales_map_to_languages() {
     for (tag, expected) in cases {
         assert_eq!(lang_from_tag(tag), expected, "locale {tag}");
     }
-    assert_eq!(first_supported(["pt-PT", "fr-FR"]), Some(lang("fr")), "European Portuguese is skipped, not matched to Brazil's");
+    assert_eq!(first_supported(["pt-PT", "fr-FR"]), Some(lang("pt-pt")), "European Portuguese is the first supported tag");
     assert_eq!(first_supported([UNSUPPORTED, "de-DE"]), Some(lang("de")));
     assert_eq!(first_supported([]), None);
     // `auto` follows the system, which is English under test.
@@ -130,8 +130,9 @@ fn the_language_setting_is_a_ui_command_and_persists() {
 /// known, its name in itself.
 const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("uk", &["uk", "uk-UA", "uk_UA.UTF-8"], None),
-    ("pt-br", &["pt-BR", "pt_BR.UTF-8"], None),
-    ("sr", &["sr", "sr-RS", "sr-Cyrl-RS"], None),
+    ("pt-br", &["pt-BR", "pt_BR.UTF-8", "pt-BR-Latn", "pt-BR-fonipa"], None),
+    ("pt-pt", &["pt-PT", "pt_PT.UTF-8", "PT-pt", "pt-PT@euro", "pt_PT.UTF-8@euro", "pt-Latn-PT", "pt-PT-fonipa"], Some("Português (Portugal)")),
+    ("sr", &["sr", "sr-RS", "sr-Cyrl-RS", "sr_RS@cyrillic"], None),
     ("sr-latn", &["sr-Latn-RS", "sr-Latn"], None),
     ("cs", &["cs", "cs-CZ", "cs_CZ.UTF-8"], None),
     ("ru", &["ru", "ru-RU", "ru_RU.UTF-8", "RU-ru", "ru-Cyrl-RU"], Some("Русский")),
@@ -194,6 +195,12 @@ fn a_system_locale_and_a_saved_preference_pick_the_language_and_leave_the_docume
     assert_eq!(app.ui.language, AUTO);
     assert_eq!(lang_from_tag("bs-Cyrl-BA"), None, "Cyrillic Bosnian has no catalog: a script is never crossed");
     assert_eq!(lang_from_tag("sr-Latn-RS"), Some(lang("sr-latn")));
+    // A bare `pt`, the other regions and a private-use tag have no catalog: they stay in English
+    // rather than falling through to Brazil's.
+    for tag in ["pt", "pt-AO", "pt_AO.UTF-8", "pt-MZ", "pt-x-PT", "pt-AO-t-pt", "pt-AO-fonipa", "pt-Cyrl-PT", "pt-Cyrl-BR", "pt-BR@cyrillic"] {
+        assert_eq!(lang_from_tag(tag), None, "{tag}: a script is never crossed");
+    }
+    assert_eq!(first_supported(["pt-AO", "pt-AO.UTF-8", "fr-FR"]), Some(lang("fr")));
     if let Some(ar) = Lang::from_code("ar") {
         assert!(ar.rtl());
         assert!(Lang::all().filter(|l| l.rtl()).eq([ar]), "Arabic is the only right-to-left language");
@@ -205,8 +212,13 @@ fn a_system_locale_and_a_saved_preference_pick_the_language_and_leave_the_docume
 #[test]
 fn the_interface_language_sets_the_language_of_new_documents() {
     needs_catalogs!();
-    let rows =
-        [("pl", Some("pl-PL"), Some("Polish")), ("cs", Some("cs-CZ"), Some("Czech")), ("it", Some("it-IT"), Some("Italian")), ("de", None, None)];
+    let rows = [
+        ("pl", Some("pl-PL"), Some("Polish")),
+        ("cs", Some("cs-CZ"), Some("Czech")),
+        ("it", Some("it-IT"), Some("Italian")),
+        ("pt-pt", Some("pt-PT"), Some("Portuguese (Portugal)")),
+        ("de", None, None),
+    ];
     let ctx = egui::Context::default();
     embedded_host(&ctx);
     for (pref, editing, name) in rows {
@@ -243,7 +255,7 @@ fn the_interface_language_sets_the_language_of_new_documents() {
 #[test]
 fn the_editing_languages_are_the_ones_wordcraft_can_proof() {
     let with: Vec<(&str, &str)> = LANGUAGES.iter().filter_map(|l| l.editing_lang.map(|e| (l.code, e))).collect();
-    assert_eq!(with, [("pt-br", "pt-BR"), ("pl", "pl-PL"), ("cs", "cs-CZ"), ("tr", "tr-TR"), ("it", "it-IT")]);
+    assert_eq!(with, [("pt-br", "pt-BR"), ("pt-pt", "pt-PT"), ("pl", "pl-PL"), ("cs", "cs-CZ"), ("tr", "tr-TR"), ("it", "it-IT")]);
 }
 
 /// The framework's coverage check is each app's to run over its own catalogs: every shipped
