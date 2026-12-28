@@ -2,6 +2,50 @@ use super::properties::{new_property_value, text_result};
 use super::*;
 
 #[test]
+fn tracking_refuses_unrecorded_caption_and_contents_insertions() {
+    for protected in [false, true] {
+        let mut doc = wordcraft_doc::Document::from_text("before middle after");
+        if protected {
+            // Imported protection can require tracking independently of the flag.
+            doc.settings.protection = Some("trackedChanges".into());
+        } else {
+            doc.settings.track_changes = true;
+        }
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text":"middle"})).unwrap();
+        let before = serde_json::to_value(&s.doc).unwrap();
+        let selection = s.sel.clone();
+        let depth = s.undo_depth();
+        for (command, args) in
+            [("references.caption", json!({"text":"New caption"})), ("references.toc", json!({})), ("references.toc", json!({"levels":2}))]
+        {
+            let error = s.run(command, &args).unwrap_err();
+            assert!(matches!(error, CmdError::Disabled(_)) && error.to_string().contains("Track Changes"), "{command}: {error}");
+            assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+            assert_eq!(s.sel, selection);
+            assert_eq!(s.undo_depth(), depth);
+            assert!(!s.dirty);
+        }
+    }
+}
+
+#[test]
+fn tracking_allows_refresh_but_refuses_replacing_a_table_of_contents() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Heading\nTail"));
+    s.run("styles.apply", &json!({"style":"Heading 1"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    s.run("review.restrict", &json!({"mode":"trackedChanges"})).unwrap();
+    s.run("select.text", &json!({"text":"Heading"})).unwrap();
+    s.run("text.insert", &json!({"text":"Revised"})).unwrap();
+    let before = serde_json::to_value(&s.doc).unwrap();
+    assert!(matches!(s.run("references.toc", &json!({"title":"Other"})), Err(CmdError::Disabled(_))));
+    assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+    s.run("references.toc", &json!({})).unwrap();
+    assert!(toc1(&s).iter().any(|entry| entry.starts_with("Revised")));
+}
+
+#[test]
 fn a_toc_title_is_capped() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     let before = s.doc.body.len();
