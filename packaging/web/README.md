@@ -164,6 +164,16 @@ await init({ module_or_path: "./wordcraft-web-<hash>_bg.wasm" });
 
 The messages and both transports are the shared contract of [`craft-web-host`](https://github.com/storytold/craft-libs/tree/main/crates/web-host) (storytold/craft-libs#420), the same for every Craft app: its README lists every message, including `saved`, with the compatibility notes. In `wordcraft:ready`, `version` is the contract's (`"1"`) and `appVersion` is this app's release. WordCraft reads bytes, so a host sends `bytes`, not a `File`.
 
+### Status messages without permanent controls
+
+Use `?host=parent&statusBar=messages` on a same-origin iframe or `?statusBar=messages` on a
+page hosting the canvas with `data-host="page"`. The document uses the space normally taken by
+page and word counts, view buttons and zoom controls. The bar returns for messages such as a
+file error or a paused comment draft. The View tab still offers zoom.
+
+This option affects only the hosted editor on that visit. It leaves editing permissions and
+saved preferences alone. Standalone pages and unrecognised values keep the full status bar.
+
 ### Trust and limits
 
 - **Who is trusted.** In page host mode the page and WordCraft share one document, so any script on the page can drive the app: open files in it and receive what it saves. Use this mode only for a page you control. The iframe mode (`?host=parent`) answers only the parent window, on the page's own origin.
