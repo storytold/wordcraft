@@ -127,8 +127,8 @@ pub(crate) enum AfterPick {
     Object { document: u64 },
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
-    /// Save a copy there in this format (`pdf`, `docx`, `png`…).
-    Export { ext: String },
+    /// Save a copy there in this format (`pdf`, `docx`, `png`…) for `document`.
+    Export { ext: String, document: u64 },
     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
     PrintPdf { settings: Value, document: u64 },
     /// Save this embedded object's file there (#8823), if the window still shows `document`. The
@@ -142,6 +142,16 @@ pub(crate) enum AfterPick {
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
     Sources,
+}
+
+/// Whether exporting `ext` to `path` writes WordCraft's editable JSON: PNG and the XML formats
+/// write their own type whatever the destination is named; `file.saveAs` follows the path's
+/// extension otherwise.
+fn export_writes_json(ext: &str, path: &str) -> bool {
+    if matches!(ext, "png" | "xml" | crate::print_page::EXPORT_WORD_2003) {
+        return false;
+    }
+    std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json"))
 }
 
 /// What to do once Save As has written the document.
@@ -363,7 +373,7 @@ impl WordApp {
     pub(crate) fn give_up_file_dialog(&mut self) -> Option<String> {
         let d = self.file_dialog.take()?;
         self.forget_file_pick(d.pick);
-        let export = if let AfterPick::Export { ext } = &d.after { Some(ext.clone()) } else { None };
+        let export = if let AfterPick::Export { ext, .. } = &d.after { Some(ext.clone()) } else { None };
         let _ = self.finish_pick(d.after, None, d.background);
         export
     }
@@ -582,49 +592,24 @@ impl WordApp {
                 self.status(crate::i18n::fmt(tl!("Saved {path}"), &[("path", &interface_path(&path))]));
                 Ok(json!({"saved": true, "path": path, "bytes": bytes.len()}))
             }
-            AfterPick::Export { ext } => {
-                let Some(mut path) = picked else {
+            AfterPick::Export { ext, document } => {
+                let Some(path) = picked else {
                     // Cancelled: an earlier refusal is not news any more.
                     self.clear_export_error();
                     return Ok(json!({"cancelled": true}));
                 };
-                let r = if ext == "png" {
-                    self.run("file.exportPng", json!({"path": path, "copy": true}))
-                } else if ext == "xml" || ext == crate::print_page::EXPORT_WORD_2003 {
-                    // The engine takes an explicit format only for an .xml path, and a system Save
-                    // dialog lets the user type any name: give it the extension
-                    // (`notes.docx` becomes `notes.xml`, `notes.v2` `notes.v2.xml`).
-                    let named = crate::print_page::export_name(&path, "xml");
-                    if named != path {
-                        path = named;
-                        // The dialog only confirmed the name it was given, not this one.
-                        if std::path::Path::new(&path).exists() {
-                            // Callers drop the result, so say it where the person sees it.
-                            return Err(self.fail_export(format!("{path} already exists; choose another name")));
-                        }
-                    }
-                    // Word XML even over a Word 2003 XML file, which a save by path would keep.
-                    let format = if ext == "xml" { wordcraft_engine::cmd::file::FORMAT_FLAT_OPC } else { crate::print_page::EXPORT_WORD_2003 };
-                    // An export is a copy: the document keeps its own file and changes (#6131).
-                    self.run("file.saveAs", json!({"path": path, "format": format, "copy": true}))
-                } else {
-                    let suffix = std::path::Path::new(&path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
-                    if wordcraft_engine::io::is_word_package(&suffix.to_ascii_lowercase()) && self.session.doc.has_radio_controls() {
-                        self.clear_export_error();
-                        crate::dialogs::prompts::open_radio_export(self, path);
-                        return Ok(json!({"pending": "exportRadioChoices"}));
-                    }
-                    // An export is a copy: the document keeps its own file and changes (#6131).
-                    self.run("file.saveAs", json!({"path": path, "copy": true}))
-                };
-                match &r {
-                    Ok(result) if result.get("pendingSave").is_some() => self.clear_export_error(),
-                    Ok(result) => self.export_finished(&path, result.get("warning").and_then(Value::as_str)),
-                    Err(e) => {
-                        self.fail_export(e.clone());
-                    }
+                if document != self.session.document_id() {
+                    return Err(self.fail_export(tl!("The document changed. Choose Export again to export the current document.").to_string()));
                 }
-                r
+                // A destination typed with a `.json` extension writes the editable, unprotected
+                // JSON even when another format was chosen from the menu: confirm it for this
+                // document and destination before writing.
+                if self.session.password.is_some() && export_writes_json(&ext, &path) {
+                    self.clear_export_error();
+                    crate::dialogs::prompts::open_unprotected_json_export(self, ext, path);
+                    return Ok(json!({"pending": "exportUnprotectedJson"}));
+                }
+                self.write_export(&ext, path)
             }
             AfterPick::PrintPdf { settings, document } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -845,18 +830,15 @@ impl WordApp {
             self.fail_export(tl!("An export is still in progress. Try again when it finishes.").to_owned());
             return;
         }
-        // The editable JSON copy drops the document's password: make that explicit before the
-        // copy is handed to the destination.
-        if ext == "json" && self.session.password.is_some() {
-            crate::dialogs::prompts::open_unprotected_json_export(self, ext.to_owned());
-            return;
-        }
         self.export_now(ext);
     }
 
-    /// Carry out an export the user chose (and, for a protected document's JSON copy, confirmed).
-    pub(crate) fn export_now(&mut self, ext: &str) {
-        let after = AfterPick::Export { ext: ext.to_string() };
+    /// Carry out an export the user chose: the browser's destination name is known now, so a
+    /// protected document's JSON copy is confirmed before the host receives it; a native picker
+    /// carries the document and destination to `finish_pick`, which confirms before writing.
+    fn export_now(&mut self, ext: &str) {
+        let document = self.session.document_id();
+        let after = AfterPick::Export { ext: ext.to_string(), document };
         if self.browser_saves() {
             let file_ext = crate::print_page::export_file_ext(ext);
             let stem = self.title_stem();
@@ -867,19 +849,65 @@ impl WordApp {
             if opened_name.is_some_and(|opened| opened.eq_ignore_ascii_case(&name)) {
                 name = format!("{stem} (1).{file_ext}");
             }
+            if self.session.password.is_some() && export_writes_json(ext, &name) {
+                crate::dialogs::prompts::open_unprotected_json_export(self, ext.to_owned(), name);
+                return;
+            }
             let _ = self.finish_pick(after, Some(name), None);
         } else {
             let _ = self.ask_file(self.export_request(ext), after);
         }
     }
 
-    /// Finish an explicit JSON export once the unprotected-copy confirmation was accepted.
-    pub(crate) fn finish_unprotected_export(&mut self, document: u64, ext: &str) {
+    /// Write an export copy at `path` in the format `ext` chose.
+    fn write_export(&mut self, ext: &str, mut path: String) -> Result<Value, String> {
+        let r = if ext == "png" {
+            self.run("file.exportPng", json!({"path": path, "copy": true}))
+        } else if ext == "xml" || ext == crate::print_page::EXPORT_WORD_2003 {
+            // The engine takes an explicit format only for an .xml path, and a system Save
+            // dialog lets the user type any name: give it the extension
+            // (`notes.docx` becomes `notes.xml`, `notes.v2` `notes.v2.xml`).
+            let named = crate::print_page::export_name(&path, "xml");
+            if named != path {
+                path = named;
+                // The dialog only confirmed the name it was given, not this one.
+                if std::path::Path::new(&path).exists() {
+                    // Callers drop the result, so say it where the person sees it.
+                    return Err(self.fail_export(format!("{path} already exists; choose another name")));
+                }
+            }
+            // Word XML even over a Word 2003 XML file, which a save by path would keep.
+            let format = if ext == "xml" { wordcraft_engine::cmd::file::FORMAT_FLAT_OPC } else { crate::print_page::EXPORT_WORD_2003 };
+            // An export is a copy: the document keeps its own file and changes (#6131).
+            self.run("file.saveAs", json!({"path": path, "format": format, "copy": true}))
+        } else {
+            let suffix = std::path::Path::new(&path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+            if wordcraft_engine::io::is_word_package(&suffix.to_ascii_lowercase()) && self.session.doc.has_radio_controls() {
+                self.clear_export_error();
+                crate::dialogs::prompts::open_radio_export(self, path);
+                return Ok(json!({"pending": "exportRadioChoices"}));
+            }
+            // An export is a copy: the document keeps its own file and changes (#6131).
+            self.run("file.saveAs", json!({"path": path, "copy": true}))
+        };
+        match &r {
+            Ok(result) if result.get("pendingSave").is_some() => self.clear_export_error(),
+            Ok(result) => self.export_finished(&path, result.get("warning").and_then(Value::as_str)),
+            Err(e) => {
+                self.fail_export(e.clone());
+            }
+        }
+        r
+    }
+
+    /// Finish an explicit JSON export once the unprotected-copy confirmation was accepted for
+    /// `document` and `path`.
+    pub(crate) fn finish_unprotected_export(&mut self, document: u64, ext: &str, path: String) {
         if document != self.session.document_id() {
             self.fail_export(tl!("The document changed. Choose Export again to export the current document.").to_string());
             return;
         }
-        self.export_now(ext);
+        let _ = self.write_export(ext, path);
     }
 
     /// The request that asks where to save a copy in export format `ext`: the format's name and type,
@@ -1112,6 +1140,9 @@ mod picture_dispatch_tests {
     fn a_background_picture_picked_for_another_document_is_dropped() {
         let (mut app, files) = held_app();
         let picked_for = app.session.document_id();
+        // The pick is made from an open Format Background pane, so the document-id check is
+        // what drops the answer rather than the closed-pane guard.
+        app.session.view.format_background_pane = true;
         app.pick_background_picture();
         // The answer is in the service's hands when the window moves to another document (the
         // backstage switches documents without touching the window's open dialog).

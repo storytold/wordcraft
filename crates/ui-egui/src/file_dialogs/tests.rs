@@ -731,7 +731,13 @@ fn word_radio_export_requires_confirmation_for_the_picked_document() {
     a.session.doc.control_mut(&start).unwrap().radio = Some(RadioState { form: 1, group: "Direction".into(), default_selected: false });
 
     let ask = |app: &mut WordApp| {
-        let result = app.finish_pick(AfterPick::Export { ext: "docx".into() }, Some(output.to_string_lossy().into_owned()), None).unwrap();
+        let result = app
+            .finish_pick(
+                AfterPick::Export { ext: "docx".into(), document: app.session.document_id() },
+                Some(output.to_string_lossy().into_owned()),
+                None,
+            )
+            .unwrap();
         assert_eq!(result["pending"], "exportRadioChoices");
         assert!(!output.exists());
         app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportRadioChoices")).unwrap().id
@@ -774,7 +780,9 @@ fn a_confirmed_radio_export_surfaces_the_page_fill_loss_too() {
     a.session.doc.control_mut(&start).unwrap().radio = Some(RadioState { form: 1, group: "Direction".into(), default_selected: false });
     a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
 
-    let result = a.finish_pick(AfterPick::Export { ext: "docx".into() }, Some(output.to_string_lossy().into_owned()), None).unwrap();
+    let result = a
+        .finish_pick(AfterPick::Export { ext: "docx".into(), document: a.session.document_id() }, Some(output.to_string_lossy().into_owned()), None)
+        .unwrap();
     assert_eq!(result["pending"], "exportRadioChoices");
     let ctx = egui::Context::default();
     let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportRadioChoices")).unwrap().id;
@@ -796,9 +804,10 @@ fn exporting_word_xml_over_a_word_2003_file_writes_word_xml() {
     let path = dir.join("letter.xml").to_string_lossy().into_owned();
     let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
     a.run("text.insert", json!({"text": "Dear reader"})).unwrap();
-    a.finish_pick(AfterPick::Export { ext: crate::print_page::EXPORT_WORD_2003.into() }, Some(path.clone()), None).unwrap();
+    a.finish_pick(AfterPick::Export { ext: crate::print_page::EXPORT_WORD_2003.into(), document: a.session.document_id() }, Some(path.clone()), None)
+        .unwrap();
     assert!(std::fs::read_to_string(&path).unwrap().contains("w:wordDocument"));
-    a.finish_pick(AfterPick::Export { ext: "xml".into() }, Some(path.clone()), None).unwrap();
+    a.finish_pick(AfterPick::Export { ext: "xml".into(), document: a.session.document_id() }, Some(path.clone()), None).unwrap();
     let xml = std::fs::read_to_string(&path).unwrap();
     assert!(xml.contains("pkg:package") && !xml.contains("w:wordDocument"), "Word XML, not Word 2003 XML");
     let _ = std::fs::remove_dir_all(&dir);
@@ -812,19 +821,19 @@ fn exporting_word_xml_to_a_name_without_xml_appends_the_extension() {
     let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
     a.run("text.insert", json!({"text": "Dear reader"})).unwrap();
     let bare = dir.join("letter").to_string_lossy().into_owned();
-    a.finish_pick(AfterPick::Export { ext: "xml".into() }, Some(bare), None).unwrap();
+    a.finish_pick(AfterPick::Export { ext: "xml".into(), document: a.session.document_id() }, Some(bare), None).unwrap();
     let xml = std::fs::read_to_string(dir.join("letter.xml")).unwrap();
     assert!(xml.contains("pkg:package"), "Word XML written at letter.xml");
     // A known document extension gives way to .xml; an unknown one stays.
     let docx = dir.join("notes.docx").to_string_lossy().into_owned();
-    a.finish_pick(AfterPick::Export { ext: "xml".into() }, Some(docx), None).unwrap();
+    a.finish_pick(AfterPick::Export { ext: "xml".into(), document: a.session.document_id() }, Some(docx), None).unwrap();
     assert!(dir.join("notes.xml").is_file());
     let v2 = dir.join("notes.v2").to_string_lossy().into_owned();
-    a.finish_pick(AfterPick::Export { ext: "xml".into() }, Some(v2), None).unwrap();
+    a.finish_pick(AfterPick::Export { ext: "xml".into(), document: a.session.document_id() }, Some(v2), None).unwrap();
     assert!(dir.join("notes.v2.xml").is_file());
     // The resulting name already exists: the system dialog never confirmed it, so refuse.
     let bare = dir.join("letter").to_string_lossy().into_owned();
-    assert!(a.finish_pick(AfterPick::Export { ext: "xml".into() }, Some(bare), None).is_err());
+    assert!(a.finish_pick(AfterPick::Export { ext: "xml".into(), document: a.session.document_id() }, Some(bare), None).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -838,7 +847,7 @@ fn exporting_word_xml_to_a_dotfile_name_writes_the_file() {
     a.run("text.insert", json!({"text": "Dear reader"})).unwrap();
     for format in ["xml", crate::print_page::EXPORT_WORD_2003] {
         let typed = dir.join(".docx").to_string_lossy().into_owned();
-        a.finish_pick(AfterPick::Export { ext: format.into() }, Some(typed), None).unwrap();
+        a.finish_pick(AfterPick::Export { ext: format.into(), document: a.session.document_id() }, Some(typed), None).unwrap();
         let written = dir.join(".docx.xml");
         assert!(std::fs::read_to_string(&written).unwrap().contains(if format == "xml" { "pkg:package" } else { "w:wordDocument" }));
         let _ = std::fs::remove_file(&written);
@@ -1346,7 +1355,8 @@ fn a_fill_loss_warning_survives_export_completion() {
     typed(&mut a);
     a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
     let path = dir.join("copy.docx");
-    a.finish_pick(AfterPick::Export { ext: "docx".into() }, Some(path.to_string_lossy().into_owned()), None).unwrap();
+    a.finish_pick(AfterPick::Export { ext: "docx".into(), document: a.session.document_id() }, Some(path.to_string_lossy().into_owned()), None)
+        .unwrap();
     assert!(status_text(&a).contains("page gradient"), "status keeps the warning: {:?}", status_text(&a));
     assert!(a.export_error.contains("page gradient"), "Export page shows the warning: {:?}", a.export_error);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1419,9 +1429,9 @@ fn a_held_print_pdf_answer_for_another_document_writes_nothing() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Exporting the editable JSON copy of a password-protected document asks before any destination
-/// receives the unprotected file; cancelling writes nothing, confirming exports plain JSON and
-/// leaves the open document protected.
+/// Exporting the editable JSON copy of a password-protected document asks before writing the
+/// unprotected file; cancelling writes nothing, confirming exports plain JSON and leaves the open
+/// document protected.
 #[test]
 fn exporting_json_from_a_password_protected_document_asks_first() {
     let dir = scratch("export-protected-json");
@@ -1431,19 +1441,22 @@ fn exporting_json_from_a_password_protected_document_asks_first() {
     typed(&mut a);
     a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
     a.export_dialog("json");
-    assert!(files.requests().is_empty(), "no destination is asked before the confirmation");
+    assert_eq!(files.requests().len(), 1, "the destination picker opens");
+    answer(&files, Some(&output.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"], "exportUnprotectedJson");
+    assert!(!output.exists(), "nothing is written before the confirmation");
     let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
     assert!(a.dialog_host.cancel_by_id(&ctx, id));
     crate::dialogs::host::settle(&mut a, &ctx);
-    assert!(files.requests().is_empty(), "cancelling writes nothing");
+    assert!(!output.exists(), "cancelling writes nothing");
 
     a.export_dialog("json");
+    answer(&files, Some(&output.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"], "exportUnprotectedJson");
     let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
     assert!(a.dialog_host.confirm_by_id(&ctx, id));
     crate::dialogs::host::settle(&mut a, &ctx);
-    assert_eq!(files.requests().len(), 1, "the confirmed export asks for a destination");
-    answer(&files, Some(&output.to_string_lossy()));
-    a.poll_file_dialog().unwrap().unwrap();
+    assert!(output.is_file(), "the confirmed export writes the picked destination");
     assert_eq!(saved_text(&output), UNSAVED, "the JSON copy holds the editable text");
     assert!(a.session.password.is_some(), "the open document keeps its password");
     let _ = std::fs::remove_dir_all(dir);
@@ -1458,6 +1471,78 @@ fn exporting_json_from_a_password_protected_document_asks_first() {
     assert!(a.dialog_host.confirm_by_id(&ctx, id));
     crate::dialogs::host::settle(&mut a, &ctx);
     assert_eq!(files.requests().len(), 1, "after confirming, the browser export is handed to the host");
+    let name = files.requests()[0].file_name.clone().expect("the copy has a name");
+    files.answer(Picked::Saved { path: PathBuf::from(&name), file_type: None });
+    a.settle_saves();
+    let bytes = files.file(std::path::Path::new(&name)).expect("the host holds the copy");
+    let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
+    assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED, "the browser JSON copy has the text");
+    assert!(a.session.password.is_some(), "the open document keeps its password after browser delivery");
+}
+
+/// A destination typed with `.json` writes unprotected JSON even when another format was chosen
+/// from the menu: the confirmation runs before that copy is written.
+#[test]
+fn a_typed_json_destination_requires_confirmation_before_writing() {
+    let dir = scratch("export-typed-json");
+    let output = dir.join("copy.json");
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
+    a.export_dialog("docx");
+    assert_eq!(files.requests().len(), 1, "the chosen format's picker opens");
+    answer(&files, Some(&output.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"], "exportUnprotectedJson");
+    assert!(!output.exists(), "nothing is written before the confirmation");
+    let ctx = egui::Context::default();
+    let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
+    assert!(a.dialog_host.confirm_by_id(&ctx, id));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(output.is_file());
+    assert_eq!(saved_text(&output), UNSAVED, "the typed .json destination holds the JSON copy");
+    assert!(a.session.password.is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A held export answer for another document writes nothing: the document the export was for
+/// travels with the request.
+#[test]
+fn a_held_export_answer_for_another_document_writes_nothing() {
+    let dir = scratch("export-other-document");
+    let output = dir.join("copy.docx");
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.export_dialog("docx");
+    let original = a.session.document_id();
+    a.session.add_document(wordcraft_doc::Document::new());
+    assert_ne!(a.session.document_id(), original);
+    answer(&files, Some(&output.to_string_lossy()));
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert!(error.contains("document changed"), "{error}");
+    assert_eq!(a.export_error, error);
+    assert!(!output.exists(), "nothing was written for the other document");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A JSON confirmation given for one document cannot write after the window switched documents.
+#[test]
+fn a_confirmed_json_export_for_another_document_writes_nothing() {
+    let dir = scratch("json-other-document");
+    let output = dir.join("copy.json");
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
+    a.export_dialog("json");
+    answer(&files, Some(&output.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"], "exportUnprotectedJson");
+    a.session.add_document(wordcraft_doc::Document::new());
+    let ctx = egui::Context::default();
+    let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
+    assert!(a.dialog_host.confirm_by_id(&ctx, id));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(a.export_error.contains("document changed"), "{:?}", a.export_error);
+    assert!(!output.exists(), "nothing is written after the document changed");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #6131: File › Export to DOCX, ODT or RTF writes a copy. It ran a plain Save As, which made
@@ -1473,7 +1558,8 @@ fn export_writes_a_copy_and_keeps_the_documents_file() {
         a.run("file.save", json!({"path": original.to_string_lossy()})).unwrap();
         a.run("text.insert", json!({"text": " edited"})).unwrap();
         let copy = dir.join(format!("copy.{ext}"));
-        a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(copy.to_string_lossy().into_owned()), None).unwrap();
+        a.finish_pick(AfterPick::Export { ext: ext.into(), document: a.session.document_id() }, Some(copy.to_string_lossy().into_owned()), None)
+            .unwrap();
         assert_eq!(saved_text(&copy), "first edited", "{ext}: the copy has the edits");
         assert_eq!(a.session.path.as_deref(), Some(original.as_path()), "{ext}: the document keeps its file");
         assert!(a.session.dirty, "{ext}: the document keeps its unsaved changes");

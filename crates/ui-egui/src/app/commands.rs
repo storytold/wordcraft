@@ -464,11 +464,18 @@ impl WordApp {
             self.note_file_on_disk(id, &params, v);
         }
         // A Markdown file edited in the formatted view was written out again, not kept as it was.
+        // Keep any lossy-format warning too: a fill-loss warning is the only notice of what the
+        // save dropped and how to keep it in `.json`.
         if let Ok(v) = &r
             && matches!(id, "file.save" | "file.saveAs")
             && v.get("rewritten").and_then(Value::as_bool) == Some(true)
         {
-            self.status_long(tl!("Saved. Edits in the formatted view meant writing the Markdown out again, so its own layout wasn't kept."));
+            let rewrite = tl!("Saved. Edits in the formatted view meant writing the Markdown out again, so its own layout wasn't kept.");
+            let message = match v.get("warning").and_then(Value::as_str) {
+                Some(warning) => format!("{} {}", tl!(warning), rewrite),
+                None => rewrite.to_string(),
+            };
+            self.status_long(message);
         }
         // A renamed file is the same file: AutoSave keeps covering it, and Recent drops the old name.
         if r.is_ok()
@@ -1401,7 +1408,7 @@ impl WordApp {
             }
             "export" => {
                 let ext = pending.unwrap_or_else(|| "pdf".into());
-                (self.export_request(&ext), file_dialogs::AfterPick::Export { ext })
+                (self.export_request(&ext), file_dialogs::AfterPick::Export { ext, document })
             }
             _ => (PickRequest::open("document"), file_dialogs::AfterPick::OpenDocument { document }),
         };

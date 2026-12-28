@@ -221,10 +221,12 @@ mod tests {
     #[test]
     fn the_rewrite_warning_stays_longer_than_other_messages() {
         let (mut a, dir) = opened("warning");
+        a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
         a.run("text.insert", json!({"text": "Formatted edit. "})).unwrap();
         a.run("file.save", json!({})).unwrap();
         let status = a.status.as_ref().unwrap();
         assert!(status.text.contains("writing the Markdown out again"), "{}", status.text);
+        assert!(status.text.contains("page gradient"), "the fill-loss warning is kept beside the rewrite message: {}", status.text);
         let left = status.until - monotonic_ms();
         assert!(left > 15_000.0, "shown for about 20 seconds, {left} ms left");
         std::fs::remove_dir_all(&dir).unwrap();

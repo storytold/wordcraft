@@ -179,16 +179,16 @@ pub(crate) fn open_radio_export(app: &mut WordApp, path: String) -> DialogId {
     open_with(app, None, Keyed::new("exportRadioChoices", prompt), DialogHooks { prepare: None, settle: settle_radio_export })
 }
 
-/// Confirm an explicit JSON export of a password-protected document: the editable copy carries
-/// no password, while the open document keeps its own.
-pub(crate) fn open_unprotected_json_export(app: &mut WordApp, ext: String) -> DialogId {
+/// Confirm an explicit JSON export of a password-protected document to `path`: the editable
+/// copy carries no password, while the open document keeps its own.
+pub(crate) fn open_unprotected_json_export(app: &mut WordApp, ext: String, path: String) -> DialogId {
     let document = app.session.document_id();
     let prompt = StandardPrompt::custom(tl!("This document is password-protected. The JSON copy is not password-protected."))
         .title(tl!("Export unprotected copy"))
         .paragraph(tl!("Anyone with the JSON file can read and edit its contents. The open document keeps its password."))
         .button(PromptChoice::Proceed, tl!("Export unprotected copy"))
         .button(PromptChoice::Cancel, tl!("Cancel"))
-        .tag((document, ext));
+        .tag((document, ext, path));
     open_with(app, None, Keyed::new("exportUnprotectedJson", prompt), DialogHooks { prepare: None, settle: settle_unprotected_json_export })
 }
 
@@ -198,9 +198,9 @@ fn settle_unprotected_json_export(app: &mut WordApp, _ctx: &egui::Context, id: D
     };
     if let DialogResult::Ok(mut answer) = result
         && matches!(answer.choice, PromptChoice::Proceed)
-        && let Some((document, ext)) = answer.take_tag::<(u64, String)>()
+        && let Some((document, ext, path)) = answer.take_tag::<(u64, String, String)>()
     {
-        app.finish_unprotected_export(document, &ext);
+        app.finish_unprotected_export(document, &ext, path);
     }
     Settle::Done
 }
