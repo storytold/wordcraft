@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 
 use crate::print_page::{NO_SCALING, ORIENTATIONS, PAGES_PER_SHEET, PARITIES, PrintPage, RANGES};
 
+mod driver_options;
 mod papers;
+pub(crate) use driver_options::poll as poll_driver_options;
 #[cfg(any(windows, unix))]
 pub use papers::native_print_papers;
 pub(crate) use papers::{QueuePapers, update as update_papers};
@@ -251,16 +253,23 @@ pub(crate) fn printer_name(settings: &Settings) -> &str {
 pub(crate) struct DriverProperties {
     settings: Option<(u64, craft::print::DriverSettings)>,
     feedback: Option<(u64, String, String)>,
+    /// CUPS: the driver's options being read, those the open dialog shows, and what was accepted in it.
+    pending: Option<driver_options::PendingForm>,
+    form: Option<driver_options::DriverForm>,
+    options: Option<driver_options::AcceptedOptions>,
 }
 
 impl DriverProperties {
     pub(crate) fn discard_accepted_settings(&mut self) {
         self.settings = None;
+        self.options = None;
+        self.pending = None;
     }
 
     pub(crate) fn select_queue(&mut self, queue: &str) {
         self.settings = self.settings.take().filter(|(_, settings)| settings.printer() == queue);
         self.feedback = self.feedback.take().filter(|(_, printer, _)| printer == queue);
+        self.options = self.options.take().filter(|accepted| accepted.queue == queue);
     }
 
     fn take_settings_for(&mut self, document: u64, queue: Option<&str>) -> Option<craft::print::DriverSettings> {
@@ -278,7 +287,7 @@ pub(crate) struct PropertiesRequest {
 
 pub(crate) fn request_properties(app: &mut crate::WordApp, ctx: &egui::Context) {
     let queue = printer_name(&app.printing.settings);
-    if queue.is_empty() || !app.printing.ready() || app.services.print_properties.is_none() {
+    if queue.is_empty() || !app.printing.ready() || !app.services.has_print_properties() {
         return;
     }
     app.pending_print_properties = Some(PropertiesRequest {
@@ -304,7 +313,7 @@ impl crate::WordApp {
         (*document == self.session.document_id() && printer == printer_name(&self.printing.settings)).then_some(message.as_str())
     }
 
-    /// Lets the host present a requested Windows dialog after the frame. The viewport and
+    /// Lets the host present a requested driver dialog after the frame. The viewport and
     /// document that asked keep their own draft, even if another window was drawn last.
     pub fn show_print_properties(&mut self, ctx: &egui::Context) {
         let Some(request) = self.pending_print_properties.take() else { return };
@@ -322,6 +331,10 @@ impl crate::WordApp {
             || !self.printing.ready()
             || printer_name(&self.printing.settings) != request.queue
         {
+            return;
+        }
+        if let Some(read) = self.services.print_options {
+            driver_options::request(self, ctx, read, request.document, request.queue);
             return;
         }
         let Some(open) = self.services.print_properties.as_ref() else { return };
@@ -501,6 +514,9 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
             }
             job.driver_settings = Some(settings);
         }
+        if app.ui.backstage && app.ui.backstage_page == "print" {
+            job.options.extend(app.print.driver_properties.take_options_for(app.session.document_id(), job.printer.as_deref()));
+        }
         let receiver = spool.submit(bytes, job);
         app.printing.begin(receiver).map_err(|_| "A print job is already being submitted.".to_owned())?;
         app.print_feedback_seen = None;
@@ -536,6 +552,7 @@ mod tests {
         let mut props = DriverProperties {
             settings: Some((1, test_driver_settings("Test queue"))),
             feedback: Some((1, "Test queue".into(), "driver error".into())),
+            ..Default::default()
         };
         assert!(props.take_settings_for(2, Some("Test queue")).is_none());
         assert!(props.take_settings_for(1, Some("Other queue")).is_none());

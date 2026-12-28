@@ -17,6 +17,9 @@ pub struct Services {
     pub print: Option<craft::print::spool::Spool>,
     /// Windows: per-job printer properties. The host resolves the viewport's native owner.
     pub print_properties: Option<PrintProperties>,
+    /// Linux, BSD and macOS: reads the selected queue's driver options on a worker; Printer Properties shows them in the
+    /// app's own dialog, as CUPS drivers have none.
+    pub print_options: Option<fn(&str) -> Vec<craft::print::PrinterOption>>,
     /// Reads the selected queue's forms on a worker. Browser hosts leave this unset.
     pub print_papers: Option<fn(&str) -> Vec<PrintPaper>>,
     /// Web: told whether the document has unsaved changes after each pass, for the browser's
@@ -46,4 +49,11 @@ pub struct Services {
     pub intake: Option<craft::platform::open::FileIntake>,
     /// Desktop (Linux/BSD): publish `text` to the X11/Wayland primary selection (#6473).
     pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
+}
+
+impl Services {
+    /// Whether File › Print can show the selected printer's own settings.
+    pub(crate) fn has_print_properties(&self) -> bool {
+        self.print_properties.is_some() || self.print_options.is_some()
+    }
 }

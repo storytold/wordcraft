@@ -643,3 +643,69 @@ fn native_print_job_leaves_out_link_annotations() {
         assert!(annots(&saved), "a saved print PDF keeps its links");
     }
 }
+
+/// A driver with one option, Normal unless a job says Best.
+fn quality_driver(_: &str) -> Vec<print::PrinterOption> {
+    vec![print::PrinterOption {
+        key: "Quality".into(),
+        label: "Print Quality".into(),
+        group: String::new(),
+        choices: ["Normal", "Best"].map(|c| (c.to_owned(), c.to_owned())).to_vec(),
+        default: "Normal".into(),
+    }]
+}
+
+/// Printer Properties shows a CUPS driver's options; what is changed goes with one job, and Cancel changes nothing.
+#[test]
+fn printer_properties_send_the_changed_driver_options_with_one_job() {
+    use egui_kittest::kittest::{By, Queryable};
+    let fake = Fake::accepting();
+    let mut app = app_over(&fake);
+    app.services.print_options = Some(quality_driver);
+    app.ui.language = "en".into();
+    let mut h = crate::harness::builder().with_size(egui::vec2(1300.0, 1000.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+            app.show_print_properties(ui.ctx());
+        },
+        app,
+    );
+    let settle = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        for _ in 0..40 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    h.state_mut().run("file.print", json!({})).unwrap();
+    settle(&mut h);
+    let choose_best = |h: &mut egui_kittest::Harness<'static, WordApp>, button: &'static str| {
+        h.get_by_label("Printer Properties…").click();
+        settle(h);
+        h.get(By::new().role(egui::accesskit::Role::ComboBox).label("Print Quality")).click();
+        h.run_steps(4);
+        h.get_by_label("Best").click();
+        h.run_steps(4);
+        h.get(By::new().role(egui::accesskit::Role::Button).label(button)).click();
+        settle(h);
+        assert!(h.query_by_label("Print Quality").is_none(), "{button} closes the dialog");
+    };
+    let quality = |fake: &Fake| fake.last_options().into_iter().find(|(key, _)| key == "Quality").map(|(_, value)| value);
+    let submit = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+        settle(h);
+    };
+
+    choose_best(&mut h, "Cancel");
+    submit(&mut h);
+    assert_eq!(quality(&fake), None, "Cancel changes nothing");
+    h.state_mut().run("file.print", json!({})).unwrap();
+    settle(&mut h);
+    choose_best(&mut h, "OK");
+    submit(&mut h);
+    assert_eq!(quality(&fake).as_deref(), Some("Best"));
+    h.state_mut().run("file.print", json!({})).unwrap();
+    settle(&mut h);
+    submit(&mut h);
+    assert_eq!(quality(&fake), None, "the options were for one job");
+}

@@ -316,7 +316,7 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
         if let Some(discover) = app.services.print.as_ref().map(|spool| spool.discoverer()) {
             app.printing.run(ui, &discover);
         }
-        if app.services.print_properties.is_some() {
+        if app.services.has_print_properties() {
             let queue = crate::printing::printer_name(&app.printing.settings);
             app.print.driver_properties.select_queue(queue);
             if clicked(
@@ -324,6 +324,7 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
             ) {
                 crate::printing::request_properties(app, ui.ctx());
             }
+            crate::printing::poll_driver_options(app, ui.ctx());
             if let Some(error) = app.properties_error() {
                 Text::new(error.to_owned()).tone(Tone::Bad).show(ui);
             }

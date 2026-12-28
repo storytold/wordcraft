@@ -408,6 +408,8 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         print: Some(spool),
         #[cfg(any(windows, unix))]
         print_papers: Some(wordcraft_ui_egui::native_print_papers),
+        #[cfg(unix)]
+        print_options: Some(craft::print::printer_options),
         #[cfg(windows)]
         print_properties: Some(Box::new(|job, ctx, viewport| {
             let owner = WindowHost::of(ctx).native_window_handle(viewport).ok_or("the print window has no native owner")?;
