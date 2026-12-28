@@ -611,12 +611,15 @@ pub(super) fn confirmed_backup_marker(file: impl Read, meta: &fs::Metadata) -> i
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn retain_confirmed_backup(root: Option<&Path>, destination: &Path, file: &Path, sibling: &Path, marker: FileFingerprint) {
+pub(super) fn retain_confirmed_backup(root: Option<&Path>, destination: &Path, file: &Path, sibling: &Path, marker: FileFingerprint) -> bool {
     // Register the same private sibling backup used by the Unix fallback.
-    let Some(dir) = file.parent() else { return };
+    let Some(dir) = file.parent() else { return false };
     let holder = BackupHolder { dir: dir.to_owned(), file: file.to_owned() };
-    record_move_aside_backup(root, destination, &holder, Some(marker));
+    if !record_move_aside_backup(root, destination, &holder, Some(marker)) {
+        return false;
+    }
     prune_retained_backup_dirs(destination, Some(sibling), &RealOps);
+    true
 }
 
 fn fingerprint_file(path: &Path) -> io::Result<FileFingerprint> {
@@ -1483,9 +1486,9 @@ fn register_retained_move_aside_backup(
     routine_retention: bool,
     backup_fingerprint: Option<String>,
     ttl: std::time::Duration,
-) {
+) -> bool {
     let Some(recovery_root) = recovery_root else {
-        return;
+        return true;
     };
     let res = (|| -> io::Result<()> {
         let base = resolve_private_backup_base(Some(recovery_root))?;
@@ -1528,13 +1531,14 @@ fn register_retained_move_aside_backup(
     if res.is_ok() {
         note_recovery_record_event();
     }
-    if let Err(e) = res {
+    if let Err(e) = &res {
         log::warn!(
             "saved to {}, and retained backup at {}, but registering it with recovery failed ({e})",
             destination.display(),
             backup_file.display()
         );
     }
+    res.is_ok()
 }
 
 fn retain_move_aside_backup(
@@ -1548,15 +1552,20 @@ fn retain_move_aside_backup(
     prune_retained_backup_dirs(destination, Some(&holder.dir), ops);
 }
 
-fn record_move_aside_backup(recovery_root: Option<&Path>, destination: &Path, holder: &BackupHolder, verified_fp: Option<FileFingerprint>) {
+fn record_move_aside_backup(recovery_root: Option<&Path>, destination: &Path, holder: &BackupHolder, verified_fp: Option<FileFingerprint>) -> bool {
     let routine_retention = verified_fp.is_some();
     let encoded_fp = verified_fp.map(|fp| fp.encode());
+    // An undiscoverable backup must never become eligible for routine pruning.
+    if !register_retained_move_aside_backup(recovery_root, destination, holder.path(), routine_retention, encoded_fp.clone(), RETAINED_BACKUP_MAX_AGE)
+    {
+        return false;
+    }
     if let Some(fp_str) = &encoded_fp
         && let Ok(mut marker) = OpenOptions::new().write(true).create_new(true).open(holder.dir.join("committed"))
     {
         let _ = marker.write_all(fp_str.as_bytes());
     }
-    register_retained_move_aside_backup(recovery_root, destination, holder.path(), routine_retention, encoded_fp, RETAINED_BACKUP_MAX_AGE);
+    true
 }
 
 enum WriteNewError {

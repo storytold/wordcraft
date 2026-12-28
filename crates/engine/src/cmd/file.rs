@@ -550,6 +550,8 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         None => crate::io::save_path_checked_for_document(&path, doc, password, &opts, unchanged, target),
     };
     #[cfg(target_os = "linux")]
+    let mut unregistered_backup = None;
+    #[cfg(target_os = "linux")]
     let written = match confirmed {
         Some(output) if output.path() == path => (|| {
             // An exchange keeps the displaced inode for late writers. Its bytes may be plaintext.
@@ -564,7 +566,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
                 })?,
                 None => crate::io::save_bytes_with(&name, doc, password, &opts)?,
             };
-            crate::io::confirmed_output::write_captured(&output.with_recovery_root(recovery_root.as_deref()), &bytes)
+            let output = output.with_recovery_root(recovery_root.as_deref());
+            let stamp = crate::io::confirmed_output::write_captured(&output, &bytes)?;
+            unregistered_backup = output.unregistered_backup().map(|p| p.display().to_string());
+            Ok(stamp)
         })(),
         Some(_) => Err("The save destination did not match the confirmed output".into()),
         None => write(),
@@ -590,6 +595,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     let stamp = written.map_err(CmdError::Failed)?;
     let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
+    #[cfg(target_os = "linux")]
+    if let Some(backup) = unregistered_backup {
+        result["unregisteredBackup"] = json!(backup);
+    }
     if let Some(warning) = radio_warning {
         result["warning"] = json!(warning);
     }

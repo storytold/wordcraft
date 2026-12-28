@@ -87,6 +87,7 @@ mod native {
         entry: Option<CapturedEntry>,
         pub(super) password_loss_confirmed: bool,
         pub(super) recovery_root: Option<PathBuf>,
+        pub(super) unregistered: std::sync::OnceLock<PathBuf>,
     }
     fn entry(path: &Path) -> io::Result<Option<EntryFacts>> {
         match fs::symlink_metadata(path) {
@@ -123,7 +124,7 @@ mod native {
         if identity(&fs::metadata(parent)?) != identity(&directory.metadata()?) {
             return Err(io::Error::other("The output directory changed"));
         }
-        Ok(Captured { directory, entry, password_loss_confirmed: false, recovery_root: None })
+        Ok(Captured { directory, entry, password_loss_confirmed: false, recovery_root: None, unregistered: Default::default() })
     }
     impl Captured {
         fn validate(&self, directory: &File, target: &Path) -> io::Result<()> {
@@ -385,7 +386,11 @@ mod native {
                     // An open writer may still change the old inode even after
                     // our last check. Keep that inode linked for recovery.
                     if let Some(marker) = old.marker {
-                        safe_save::retain_confirmed_backup(captured.and_then(|c| c.recovery_root.as_deref()), &target, p, &stage.path, marker);
+                        if let Some(capture) = captured
+                            && !safe_save::retain_confirmed_backup(capture.recovery_root.as_deref(), &target, p, &stage.path, marker)
+                        {
+                            let _ = capture.unregistered.set(recovery_path(p));
+                        }
                         Ok(())
                     } else {
                         // A displaced symlink has no writable file contents.
@@ -1025,6 +1030,24 @@ mod native {
         }
 
         #[test]
+        fn failed_registration_reports_and_preserves_the_displaced_file() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let unavailable = root.path("unavailable");
+            fs::write(&unavailable, b"not a directory").unwrap();
+            fs::write(&path, b"old").unwrap();
+            let captured = super::super::capture_output(&path).unwrap().with_recovery_root(Some(&unavailable));
+            super::super::write_captured(&captured, b"new").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            let retained = captured.unregistered_backup().unwrap();
+            assert!(!retained.with_file_name("committed").exists());
+            for _ in 0..3 {
+                publish_captured(&path, b"later", &capture(&path).unwrap()).unwrap();
+            }
+            assert_eq!(fs::read(retained).unwrap(), b"old");
+        }
+
+        #[test]
         fn confirmed_ordinary_publication_preserves_existing_permissions() {
             let root = Fixture::new();
             let path = root.path("copy");
@@ -1080,6 +1103,11 @@ impl CapturedOutput {
     pub(crate) fn with_recovery_root(mut self, root: Option<&std::path::Path>) -> Self {
         self.captured.recovery_root = root.map(std::path::Path::to_owned);
         self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unregistered_backup(&self) -> Option<&std::path::Path> {
+        self.captured.unregistered.get().map(std::path::PathBuf::as_path)
     }
 
     pub fn path(&self) -> &std::path::Path {

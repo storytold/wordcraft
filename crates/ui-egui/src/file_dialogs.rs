@@ -624,6 +624,14 @@ impl WordApp {
                 self.canvas.focus_page(&ctx);
             }
             self.clear_save_as_error();
+            if let Some(Ok(value)) = &result
+                && let Some(path) = value.get("unregisteredBackup").and_then(Value::as_str)
+            {
+                self.status_long(crate::i18n::fmt(
+                    tl!("Saved. Recovery could not list the previous version. It is at {path}."),
+                    &[("path", &craft::i18n::path(path, crate::chrome::interface_direction()))],
+                ));
+            }
         }
         match after {
             AfterSave::Nothing => {

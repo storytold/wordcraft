@@ -694,6 +694,15 @@ fn explicit_autosave_off_while_format_warning_is_open_wins() {
     assert!(path.exists());
     assert!(!app.autosave && !app.session.autosave);
     assert_eq!(app.autosave_choice, Some(false));
+    let original = app.session.document_id();
+    app.run("file.new", json!({})).unwrap();
+    app.run("file.save", json!({"path": dir.join("other.docx")})).unwrap();
+    app.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(app.autosaves());
+    app.show_document(original).unwrap();
+    assert!(app.autosave);
+    assert_eq!(app.autosave_choice, Some(false));
+    assert!(!app.autosaves());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
