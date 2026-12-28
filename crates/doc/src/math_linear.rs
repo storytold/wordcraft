@@ -8,8 +8,9 @@
 //! limits. `/` `⁄` `∕` `¦` take the operands on either side (an operand is a run of atoms up to
 //! an operator or space; a parenthesised operand loses its parentheses). `^`/`_` with nothing
 //! before them are pre-scripts. `〖…〗` right before `^`/`_` only groups the script base and leaves no
-//! delimiter (`〖a^b〗^c`, `〖a+b〗^2`); elsewhere it is an invisible bracket group. A top-level `#`
-//! numbers the equation (`E=mc^2#(1)`).
+//! delimiter (`〖a^b〗^c`, `〖a+b〗^2`); elsewhere it is an invisible bracket group. Fraction bars, `▒`
+//! and U+2061 alone in `〖…〗` are those characters (`〖/〗^2`). A top-level `#` numbers the equation
+//! (`E=mc^2#(1)`).
 
 use crate::math::{
     Arg, FracKind, MAX_DEPTH, MClass, MNode, MRun, ScriptKind, WRAP_DEPTH, any_too_deep, is_nary_char, math_class, merge_runs, too_deep,
@@ -82,6 +83,26 @@ pub fn closer(c: char) -> Option<char> {
 
 pub(crate) fn is_closer(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '⟩' | '〉' | '⌉' | '⌋' | '⟧' | '〗' | '┤')
+}
+
+/// Whether `s` has a closer that no opener in it takes: it would end a `〖…〗` written around `s`.
+pub(crate) fn has_stray_closer(s: &str) -> bool {
+    let mut open: Vec<char> = Vec::new();
+    // Brackets inside `├…┤` belong to that delimiter.
+    let mut explicit = 0usize;
+    for c in s.chars() {
+        match c {
+            '├' => explicit += 1,
+            '┤' if explicit > 0 => explicit -= 1,
+            _ if explicit > 0 => {}
+            c if is_closer(c) => match open.iter().rposition(|&o| o == c) {
+                Some(k) => open.truncate(k),
+                None => return true,
+            },
+            c => open.extend(closer(c)),
+        }
+    }
+    false
 }
 
 /// Prefix characters that make a structure from the operand after them.
@@ -259,6 +280,11 @@ impl P {
 
     /// A bracket group after its opening character; `closers` end it.
     fn group(&mut self, open: Option<char>, closers: &[char]) -> MNode {
+        if open == Some('〖')
+            && let Some(literal) = self.literal_group()
+        {
+            return literal;
+        }
         let mut stops: Vec<char> = closers.to_vec();
         stops.extend(['┤', '│']);
         let mut elems = Vec::new();
@@ -288,6 +314,21 @@ impl P {
         let end = end.filter(|c| *c != '〗');
         let sep = if elems.len() > 1 { Some('|') } else { None };
         MNode::Delim { beg, end, sep, grow: true, shp_match: false, elems }
+    }
+
+    /// `〖/〗`: fraction bars, `▒` or U+2061 with nothing else in invisible brackets are those
+    /// characters, as `to_linear` writes such a script base. The cursor is just after `〖`; `None`
+    /// (cursor unchanged) for any other content. Not `│`: `〖│〗` is two empty elements.
+    fn literal_group(&mut self) -> Option<MNode> {
+        let rest = self.c.get(self.i..)?;
+        let n = rest.iter().take_while(|c| matches!(c, '/' | '⁄' | '∕' | '¦' | '▒' | '\u{2061}')).count();
+        if n == 0 || rest.get(n) != Some(&'〗') {
+            return None;
+        }
+        let t: String = rest.iter().take(n).collect();
+        self.i += n + 1;
+        let elems = vec![vec![MNode::Run(MRun::new(t))]];
+        Some(MNode::Delim { beg: None, end: None, sep: None, grow: true, shp_match: false, elems })
     }
 
     /// `├X … Y┤`: brackets given explicitly (any bracket characters, either side optional), the

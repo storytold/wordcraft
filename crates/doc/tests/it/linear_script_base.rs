@@ -2,7 +2,7 @@
 //! isn't simple in invisible brackets, `〖a^b〗^c`, as Word linearizes it, and the parser treats
 //! `〖…〗` as a script base as grouping only, as Word builds it: no delimiter is left.
 
-use wordcraft_doc::math::{MNode, MRun, ScriptKind, parse_linear, to_linear};
+use wordcraft_doc::math::{FracKind, MNode, MRun, ScriptKind, parse_linear, to_linear};
 
 fn a(t: &str) -> Vec<MNode> {
     vec![MNode::Run(MRun::new(t))]
@@ -77,13 +77,35 @@ fn a_closer_as_the_base_is_not_grouped() {
             assert_eq!(parse_linear(&linear), n, "{c}: {linear}");
         }
     }
+    // Nor is a longer base with a stray closer, or a script on one: no `〖…〗` can hold it.
+    for base in [a("))"), a("x)"), a(")+"), a("[x)"), vec![sup(a(")"), a("2"))]] {
+        let linear = to_linear(&[sup(base, a("3"))]);
+        assert!(!linear.contains('〖') && !linear.contains('〗'), "{linear}");
+    }
+    // A closer that its own opener takes is grouped as usual.
+    let n = vec![sup(a("f(x)"), a("2"))];
+    assert_eq!(to_linear(&n), "〖f(x)〗^2");
+}
+
+#[test]
+fn a_fraction_bar_or_separator_as_the_base_prints_back_the_same() {
+    // Bare, `/^2` is a fraction over `^2` and `▒^2` a pre-script; alone in `〖…〗` they are characters.
+    for c in ["/", "⁄", "∕", "¦", "▒", "\u{2061}", "//"] {
+        let subscript = MNode::Script { kind: ScriptKind::Sub, base: a(c), sub: a("i"), sup: Vec::new() };
+        for n in [vec![sup(a(c), a("2"))], vec![subscript]] {
+            assert_eq!(parse_linear(&to_linear(&n)), n, "{c}: {}", to_linear(&n));
+        }
+    }
+    // An empty fraction is still written and read as one.
+    let empty = vec![sup(vec![MNode::Frac { kind: FracKind::Bar, num: Vec::new(), den: Vec::new() }], a("2"))];
+    assert_eq!(parse_linear(&to_linear(&empty)), empty, "{}", to_linear(&empty));
 }
 
 #[test]
 fn a_fraction_bar_or_separator_as_the_base_keeps_its_script_without_brackets() {
-    // These don't read back as the character from any linear text (bare, `/^2` is a fraction over
-    // `^2`), but grouped the script stays on the base and no visible bracket appears, where the
-    // parenthesised base before #6075 read back inside a `(…)` delimiter.
+    // Grouped, the script stays on the base and no visible bracket appears, where the parenthesised
+    // base before #6075 read back inside a `(…)` delimiter. `│` doesn't read back as the character:
+    // `〖│〗` is two empty elements.
     for c in ["/", "⁄", "∕", "¦", "│"] {
         let n = [sup(a(c), a("2"))];
         let back = parse_linear(&to_linear(&n));
