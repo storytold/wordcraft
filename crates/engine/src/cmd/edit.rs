@@ -945,12 +945,20 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     // A match already curled as the replacement would curl it is left as it is (#7307).
     if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
         let rep = f.rep.unwrap_or_default();
-        let spanned = if !s.doc.settings.track_changes { capture_spanned_para_state(&s.doc, &f.a, &f.b) } else { Vec::new() };
-        let parts_count = rep.split(['\r', '\u{2029}']).count();
-        super::paste_text(s, &rep)?;
-        restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned);
-        if parts_count > 1 && spanned.len() > 1 {
-            direct_new_paras(s, &f.a);
+        if s.doc.settings.track_changes {
+            if f.a.path != f.b.path && rep.contains(['\r', '\u{2029}']) {
+                // Check the whole match before editing its paragraphs separately, as Replace All does.
+                super::controls::check_delete(s, &f.a, &f.b)?;
+            }
+            replace_tracked(s, &f.a, &f.b, &rep)?;
+        } else {
+            let spanned = capture_spanned_para_state(&s.doc, &f.a, &f.b);
+            let parts_count = rep.split(['\r', '\u{2029}']).count();
+            super::paste_text(s, &rep)?;
+            restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned);
+            if parts_count > 1 && spanned.len() > 1 {
+                direct_new_paras(s, &f.a);
+            }
         }
         s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
@@ -1137,14 +1145,42 @@ fn direct_new_paras(s: &mut Session, start: &Pos) {
     }
 }
 
+/// Keep the paragraph marks common to the match and its replacement. Pasting everything at
+/// the start would give every new paragraph the first one's properties. Restoring marks over
+/// that paste would lose the revisions needed to accept or reject the replacement.
+fn replace_tracked(s: &mut Session, a: &Pos, b: &Pos, with: &str) -> Result<(), CmdError> {
+    let mut start = a.clone();
+    let mut end = b.clone();
+    let mut rest = with;
+    // Search only spans consecutive sibling paragraphs. Keep the last part in the last
+    // paragraph, even when the replacement drops some intervening breaks.
+    while start.path.last() < end.path.last()
+        && let Some((part, tail)) = rest.split_once(['\r', '\u{2029}'])
+    {
+        let last = if tail.contains(['\r', '\u{2029}']) { start.path.last() } else { end.path.last() - 1 };
+        let path = start.path.with_last(last);
+        let len = s.doc.para(a.story, &path).map_or(0, |p| p.len());
+        let blocks = s.doc.container(a.story, &path).map_or(0, Vec::len);
+        s.sel = Selection { anchor: start, focus: Pos::new(a.story, path, len) };
+        super::paste_text(s, part)?;
+        // Deleting this author's own inserted breaks joins those paragraphs immediately.
+        let now = s.doc.container(a.story, &a.path).map_or(0, Vec::len);
+        let joined = blocks.saturating_sub(now);
+        end.path = end.path.with_last(end.path.last().saturating_sub(joined));
+        start = Pos::new(a.story, a.path.with_last((last + 1).saturating_sub(joined)), 0);
+        rest = tail;
+    }
+    s.sel = Selection { anchor: start, focus: end };
+    super::paste_text(s, rest)
+}
+
 /// Replace the matches of one story, last first.
 fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
     for Found { a, b, rep, .. } in results.into_iter().rev() {
         let with = rep.unwrap_or_default();
         if s.doc.settings.track_changes {
             // Same path as a single replace, so the change is a reviewable revision.
-            s.sel = Selection { anchor: a, focus: b };
-            super::paste_text(s, &with)?;
+            replace_tracked(s, &a, &b, &with)?;
             continue;
         }
         let spanned = capture_spanned_para_state(&s.doc, &a, &b);
