@@ -21,6 +21,8 @@ mod copy_formats;
 #[cfg(any(target_arch = "wasm32", test))]
 mod font_order;
 #[cfg(any(target_arch = "wasm32", test))]
+mod input_label;
+#[cfg(any(target_arch = "wasm32", test))]
 mod prefs;
 
 #[cfg(target_arch = "wasm32")]
