@@ -347,13 +347,10 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         # Traversal state of the TIFF directory graph, not an observed definition set.
         ('tiff_admission.rs', 'chain_path', 'self.followed'),
     }
-    pos_budget = Counter(semantic.get('positive_membership', []))
-    for access in re.finditer(MEMBERSHIP, code):
-        receiver=re.sub(r'\s+', '', access.group(1))
+    for receiver, positive_allowed in semantic.get('membership_calls', []):
         if (name,func,receiver) in structural_membership:
             continue
-        if decl and pos_budget[receiver] > 0:
-            pos_budget[receiver] -= 1
+        if decl and positive_allowed:
             continue
         errors.append(f'{name}::{func}: raw membership {receiver} bypasses CompleteSet or undeclared structural scope')
     if not bounded_uses and not decl and not re.search(r'\bacc\s*\.\s*(?:add|add_graded|ran)\s*\(', code):
@@ -619,10 +616,19 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
     mutations['R18 opaque function cannot collapse package Resolution'] = ('lib.rs', lambda s: re.sub(r'if match package::canonical_entry\(pkg, target\) \{.*?\n            \} \{', 'if opaque_verdict(package::canonical_entry(pkg, target)) {', s, count=1, flags=re.S)+'\nfn opaque_verdict<T>(_value: T) -> bool { true }')
     # The new-accessor mutation must introduce a different access kind to test exact declaration matching.
     mutations['new undeclared accessor']=('lib.rs', lambda s:s.replace('acc.ran("CUSTOMXML-SCHEMA");','acc.ran("CUSTOMXML-SCHEMA"); let _ = new_collection.retain_budget(n, cap);',1))
-    # A legitimate positive membership call on one receiver must not authorize a negated call on the same receiver.
+    # A legitimate positive membership call on one receiver must not authorize a negated call on
+    # the same receiver, including parenthesized receivers and turbofish method type arguments.
     mutations['mixed positive and negated membership on same receiver'] = (
         'lib.rs',
         lambda s: s + '\nfn mixed_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> usize { observation_contract! { rules: "-"; collections: "-"; scope: "mixed polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); usize::from(reached.contains(a) && !reached.contains(b)) }\n',
+    )
+    mutations['parenthesized negated membership alongside positive use'] = (
+        'lib.rs',
+        lambda s: s + '\nfn paren_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> usize { observation_contract! { rules: "-"; collections: "-"; scope: "paren polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); usize::from(reached.contains(a) && !(reached).contains(b)) }\n',
+    )
+    mutations['turbofish negated membership alongside positive use'] = (
+        'lib.rs',
+        lambda s: s + '\nfn turbofish_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> usize { observation_contract! { rules: "-"; collections: "-"; scope: "turbofish polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); usize::from(reached.contains(a) && !reached.contains::<PartId>(b)) }\n',
     )
     return mutations
 
@@ -797,6 +803,7 @@ MUTATION_INVENTORY = (
     'nested closure body',
     'nested struct closure pattern',
     'new undeclared accessor',
+    'parenthesized negated membership alongside positive use',
     'raw absence difference',
     'raw accessor',
     'raw membership bypass',
@@ -812,6 +819,7 @@ MUTATION_INVENTORY = (
     'standard macro shadow hides consuming expansion',
     'static callback body',
     'static fn-pointer destructured closure',
+    'turbofish negated membership alongside positive use',
     'type-level constant body',
     'undeclared array consumer',
     'undeclared consumer',
@@ -1006,6 +1014,8 @@ EXPECTED_REJECTIONS = {
     'R18 aliased bool cannot launder raw absence': 'package.rs::unregistered_return_alias: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     'R18 opaque function cannot collapse package Resolution': 'lib.rs::check_rels: absence polarity: package Resolution must be matched or locally bound; unmodeled callable/argument flow is forbidden',
     'mixed positive and negated membership on same receiver': 'lib.rs::mixed_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
+    'parenthesized negated membership alongside positive use': 'lib.rs::paren_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
+    'turbofish negated membership alongside positive use': 'lib.rs::turbofish_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
 }
 
 def inventory_check(actual, expected, kind):
@@ -1025,7 +1035,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 141 or inventory_digest() != '40639094447d4ecb9155a9fa1ccda88e4cd5574b899a052b242f8170a512a924':
+    if len(MUTATION_INVENTORY) != 143 or inventory_digest() != 'bdcdcc50bb05523ceaad6b83ead6b66cbbd29653eaa7cf272e78b0829b038cdf':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 

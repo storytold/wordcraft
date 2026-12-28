@@ -113,12 +113,12 @@ const CT_SEEN_OTHER_CUSTOM_XML: u8 = 1 << 4;
 /// `;...` parameters preserved verbatim), whether its last-wins essence denotes XML (`+xml`,
 /// `text/xml`, or `application/xml`), parse-time union flags accumulated across all declarations
 /// for the same key (for O(1) order-independent XML classification and exemption-need queries),
-/// and the union of `ROLE_ALT_*` role alternatives declared for that key.
+/// and the union of `scan::CAT_*` `(target-mismatch, owner-role)` categories declared for that key.
 struct ContentTypeEntry {
     value: String,
     is_xml: bool,
     flags: u8,
-    declared_role_alts: u8,
+    declared_cats: u16,
 }
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
@@ -296,23 +296,47 @@ impl ContentTypes {
         need
     }
 
-    /// Bitmask of `scan::ROLE_ALT_*` role alternatives across all selecting manifest declarations
-    /// for `part` on a complete manifest (returning 0 when the manifest is incomplete or `part`
-    /// is undeclared).
-    pub(crate) fn declared_role_alts(&self, part: &str) -> u8 {
+    /// Bitmask of `scan::CAT_*` categories across all selecting manifest declarations for `part`
+    /// on a complete manifest, plus whether the selecting declaration came from an `Override`
+    /// (`true`) or a `Default` (`false`). Returns `None` when the manifest is incomplete or `part`
+    /// is undeclared.
+    pub(crate) fn declared_cats_and_is_override(&self, part: &str) -> Option<(u16, bool)> {
         observation_contract! {
             rules: "-";
-            collections: "field.incomplete*1";
-            scope: "union of ROLE_ALT_* role alternatives across all selecting declarations for one package part";
+            collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
+            scope: "union of CAT_* manifest categories and Override-vs-Default selection kind for one package part";
             loss: "incomplete manifest or undeclared part";
-            fallback: "return 0 when manifest is incomplete or part is undeclared";
+            fallback: "return None when manifest is incomplete or part is undeclared";
             package_loss: "independent";
         }
 
         if self.incomplete {
-            return 0;
+            return None;
         }
-        self.entry(part).map_or(0, |entry| entry.declared_role_alts)
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        if let Some(entry) = self.overrides.get(&part) {
+            return Some((entry.declared_cats, true));
+        }
+        let ext = part.rsplit_once('.').map(|(_, e)| e)?;
+        self.defaults.get(ext).map(|entry| (entry.declared_cats, false))
+    }
+
+    /// Whether two parts `a` and `b` select the exact same manifest entry (either the same
+    /// `Override` key or the same `Default` extension when neither has an `Override`) on a
+    /// complete manifest.
+    pub(crate) fn shares_selecting_entry(&self, a: &str, b: &str) -> bool {
+        let Some((_, a_override)) = self.declared_cats_and_is_override(a) else {
+            return false;
+        };
+        let Some((_, b_override)) = self.declared_cats_and_is_override(b) else {
+            return false;
+        };
+        if a_override != b_override {
+            return false;
+        }
+        let a_norm = a.trim_start_matches('/').to_ascii_lowercase();
+        let b_norm = b.trim_start_matches('/').to_ascii_lowercase();
+        if a_override { a_norm == b_norm } else { a_norm.rsplit_once('.').map(|(_, e)| e) == b_norm.rsplit_once('.').map(|(_, e)| e) }
     }
 }
 
@@ -2906,7 +2930,7 @@ fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
     if let Some(prev) = map.insert(pending.key.clone(), pending.entry) {
         if let Some(curr) = map.get_mut(&pending.key) {
             curr.flags |= prev.flags;
-            curr.declared_role_alts |= prev.declared_role_alts;
+            curr.declared_cats |= prev.declared_cats;
         }
         dups.insert(pending.key);
     }
@@ -3058,15 +3082,23 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
             flags |= CT_SEEN_OTHER_CUSTOM_XML;
         }
     }
-    let declared_role_alts = match value.as_str() {
-        COMMENTS_CONTENT_TYPE => crate::scan::ROLE_ALT_COMMENTS,
-        FOOTNOTES_CONTENT_TYPE => crate::scan::ROLE_ALT_FOOTNOTES,
-        ENDNOTES_CONTENT_TYPE => crate::scan::ROLE_ALT_ENDNOTES,
-        HEADER_CONTENT_TYPE | FOOTER_CONTENT_TYPE => crate::scan::ROLE_ALT_STORY,
-        GLOSSARY_CONTENT_TYPE => crate::scan::ROLE_ALT_GLOSSARY,
-        _ => crate::scan::ROLE_ALT_NONE,
+    let declared_cats = if value == XML_CONTENT_TYPE {
+        crate::scan::CAT_APP_XML
+    } else if value.eq_ignore_ascii_case("text/xml") {
+        crate::scan::CAT_TEXT_XML
+    } else if value.eq_ignore_ascii_case("application/inkml+xml") {
+        crate::scan::CAT_INKML
+    } else {
+        match value.as_str() {
+            COMMENTS_CONTENT_TYPE => crate::scan::CAT_COMMENTS,
+            FOOTNOTES_CONTENT_TYPE => crate::scan::CAT_FOOTNOTES,
+            ENDNOTES_CONTENT_TYPE => crate::scan::CAT_ENDNOTES,
+            HEADER_CONTENT_TYPE | FOOTER_CONTENT_TYPE => crate::scan::CAT_STORY,
+            GLOSSARY_CONTENT_TYPE => crate::scan::CAT_GLOSSARY,
+            _ => crate::scan::CAT_OTHER,
+        }
     };
-    Some(ContentTypeEntry { value, is_xml, flags, declared_role_alts })
+    Some(ContentTypeEntry { value, is_xml, flags, declared_cats })
 }
 
 /// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.

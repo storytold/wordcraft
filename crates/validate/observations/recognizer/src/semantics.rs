@@ -132,6 +132,7 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
         accessors: vec![],
         scrub_paths: vec![],
         positive_membership: vec![],
+        membership_calls: vec![],
         scalar_reads: vec![],
         callable_context: 0,
         state_depth: 0,
@@ -157,7 +158,31 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
         }
     }
     audit.visit_block(block);
-    json!({"issues":audit.issues,"lookups":audit.calls,"state_predicates":audit.state_predicates,"accessors":audit.accessors,"scrub_paths":audit.scrub_paths,"positive_membership":audit.positive_membership,"scalar_reads":audit.scalar_reads})
+    json!({"issues":audit.issues,"lookups":audit.calls,"state_predicates":audit.state_predicates,"accessors":audit.accessors,"scrub_paths":audit.scrub_paths,"positive_membership":audit.positive_membership,"membership_calls":audit.membership_calls,"scalar_reads":audit.scalar_reads})
+}
+fn unwrap_receiver(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Paren(p) => expr = &p.expr,
+            Expr::Group(g) => expr = &g.expr,
+            Expr::Reference(r) => expr = &r.expr,
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => expr = &u.expr,
+            _ => return expr,
+        }
+    }
+}
+fn is_path_or_field(expr: &Expr) -> bool {
+    match unwrap_receiver(expr) {
+        Expr::Path(_) => true,
+        Expr::Field(f) => is_path_or_field(&f.base),
+        _ => false,
+    }
+}
+fn receiver_name(expr: &Expr) -> String {
+    match unwrap_receiver(expr) {
+        Expr::Path(p) => p.path.segments.last().map(|s| ident(&s.ident)).unwrap_or_else(|| tokens(p).replace(' ', "")),
+        other => tokens(other).replace(' ', ""),
+    }
 }
 #[derive(Clone)]
 struct Flow {
@@ -174,6 +199,7 @@ struct Flow {
     accessors: Vec<String>,
     scrub_paths: Vec<String>,
     positive_membership: Vec<String>,
+    membership_calls: Vec<(String, bool)>,
     scalar_reads: Vec<String>,
     callable_context: usize,
     state_depth: usize,
@@ -484,6 +510,20 @@ impl<'ast> Visit<'ast> for Flow {
                 self.callable_context += 1;
                 self.visit_expr(&c.func);
                 self.callable_context -= 1;
+                if let Expr::Path(p) = c.func.as_ref()
+                    && matches!(last(&self.path(p)), "contains" | "contains_key")
+                    && let Some(recv_arg) = c.args.first()
+                {
+                    let origin = self.origin(recv_arg);
+                    if origin.prefix || origin.raw {
+                        let recv = receiver_name(recv_arg);
+                        let positive_allowed = !self.negative;
+                        self.membership_calls.push((recv.clone(), positive_allowed));
+                        if positive_allowed {
+                            self.positive_membership.push(recv);
+                        }
+                    }
+                }
                 for arg in &c.args {
                     let origin = self.origin(arg);
                     if origin.prefix && origin.membership {
@@ -507,8 +547,16 @@ impl<'ast> Visit<'ast> for Flow {
                 {
                     self.issue("negative retained-prefix membership requires CompleteSet, regardless of contract or local binding");
                 }
-                if !self.negative && method != "is_none" && (origin.prefix || origin.raw) && matches!(method.as_str(), "contains" | "contains_key") {
-                    self.positive_membership.push(tokens(&m.receiver).replace(' ', ""));
+                if matches!(method.as_str(), "contains" | "contains_key") {
+                    let base = unwrap_receiver(&m.receiver);
+                    if is_path_or_field(base) || origin.prefix || origin.raw {
+                        let recv = receiver_name(base);
+                        let positive_allowed = !self.negative && (origin.prefix || origin.raw);
+                        self.membership_calls.push((recv.clone(), positive_allowed));
+                        if positive_allowed {
+                            self.positive_membership.push(recv);
+                        }
+                    }
                 }
                 if origin.outcome {
                     self.issue("unsupported package Resolution operation; match One/Absent/Unknown/Ambiguous explicitly");
