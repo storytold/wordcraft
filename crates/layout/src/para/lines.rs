@@ -966,12 +966,12 @@ struct Measure {
     leading: f32,
 }
 
-/// Where the line's content ends: trailing spaces and markers hang.
+/// Where the line's content ends: trailing spaces, markers and anchors of floating objects hang.
 fn content_end(pl: &ParaLayout, sc: &Scan, c1: usize) -> f32 {
     let mut content_end = sc.xs.last().copied().unwrap_or(sc.line_start_x);
     for k in (sc.c0..c1).rev() {
-        match pl.clusters.get(k).map(|c| c.kind) {
-            Some(ClKind::Space) | Some(ClKind::Marker) | Some(ClKind::LineBreak) | Some(ClKind::PageBreak) | Some(ClKind::ColumnBreak) => {
+        match pl.clusters.get(k) {
+            Some(c) if matches!(c.kind, ClKind::Space | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak) || !takes_room(c) => {
                 content_end = sc.xs.get(k - sc.c0).copied().unwrap_or(content_end);
             }
             _ => {
@@ -1255,9 +1255,10 @@ impl Scan {
         let fits = absorbs
             || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + 0.01
             || c.kind == ClKind::Space
-            // Takes no room: a floating object anchored after a picture as wide as the page stays
-            // on its line, and so on its page.
-            || !takes_room(c);
+            || c.kind == ClKind::Marker
+            // Takes no room, nor does a letter joined to it: a floating object anchored after a
+            // picture as wide as the page stays on its line, and so on its page.
+            || (!takes_room(c) && advance <= 0.0);
         if !fits && pl.is_edit_boundary(c.start) {
             if (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
                 self.wrap(bk, pl);
