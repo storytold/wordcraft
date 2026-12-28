@@ -2410,6 +2410,20 @@ fn assert_reports_grade_identically(label: &str, actual: &Report, expected: &Rep
     );
 }
 
+fn assert_utf16_utf8_disagreement_notes(label: &str, part: &str, enc_label: &str, actual: &[String], plain: &[String]) {
+    let expected_decl = format!("{part} declares UTF-8");
+    let expected_decoded = format!("decoded as {enc_label}");
+    let mut remaining = actual.to_vec();
+    let matches: Vec<usize> = remaining
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| (n.contains(&expected_decl) && n.contains(&expected_decoded) && n.contains("encoding disagreement")).then_some(i))
+        .collect();
+    assert_eq!(matches.len(), 1, "{label} ({enc_label}) expected exactly one encoding disagreement note for {part}: {actual:?}");
+    remaining.remove(matches[0]);
+    assert_eq!(remaining, plain, "{label} ({enc_label}) non-disagreement coverage_notes mismatch");
+}
+
 #[test]
 fn coreprop_timestamp_literal_crlf_grades_as_lf() {
     // Prefix, suffix, wrapped, and interior literal CRLF placements across Text and CDATA on both
@@ -2898,8 +2912,11 @@ fn coreprop_double_bom_with_doctype_matches_plain_and_single_bom() {
         prefix.into_iter().chain(xml.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() })).collect()
     };
 
-    // Bare DOCTYPE (with and without XML declaration), clean and refused timestamps:
-    // double UTF-8 BOM and double UTF-16LE/BE BOMs must match plain and single-BOM reports identically.
+    // Bare and subset DOCTYPE (with and without XML declaration), clean and refused timestamps:
+    // UTF-8 single/double BOMs (and UTF-16LE/BE without `encoding="UTF-8"`) match plain reports
+    // identically. When UTF-16LE/BE carries `encoding="UTF-8"`, double BOM matches single BOM
+    // identically and differs from plain only by the intentional encoding-disagreement note (and
+    // `Pass` -> `Incomplete`, preserving `Fail`).
     let decl = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
     let bare_clean_decl = format!("{decl}<!DOCTYPE cp:coreProperties>{}", core_body("2026-12-02T15:04:05Z"));
     let bare_clean_nodecl = format!("<!DOCTYPE cp:coreProperties>{}", core_body("2026-12-02T15:04:05Z"));
@@ -2940,14 +2957,7 @@ fn coreprop_double_bom_with_doctype_matches_plain_and_single_bom() {
                 let expected_verdict = if plain.verdict == Verdict::Fail { Verdict::Fail } else { Verdict::Incomplete };
                 assert_eq!(rep2.verdict, expected_verdict, "{label} ({enc_label}): {rep2:?}");
                 assert_eq!(rep2.coverage_notes.len(), plain.coverage_notes.len() + 1, "{label} ({enc_label}) notes: {:?}", rep2.coverage_notes);
-                assert!(
-                    rep2.coverage_notes.iter().any(|n| n.contains("docProps/core.xml")
-                        && n.contains("UTF-8")
-                        && n.contains(enc_label)
-                        && n.contains("encoding disagreement")),
-                    "{label} ({enc_label}) notes: {:?}",
-                    rep2.coverage_notes
-                );
+                assert_utf16_utf8_disagreement_notes(label, "docProps/core.xml", enc_label, &rep2.coverage_notes, &plain.coverage_notes);
             }
         } else {
             for (variant, rep) in
@@ -3283,13 +3293,7 @@ fn coreprop_rels_bom_multiplicity_preserves_selection_at_namespace_budget_bounda
                 assert_eq!(rep.findings, plain.findings, "{label} ({enc_label}) findings mismatch");
                 assert_eq!(rep.checks_run, plain.checks_run, "{label} ({enc_label}) checks_run mismatch");
                 assert_eq!(rep.coverage_notes.len(), plain.coverage_notes.len() + 1, "{label} ({enc_label}) notes: {:?}", rep.coverage_notes);
-                assert!(
-                    rep.coverage_notes
-                        .iter()
-                        .any(|n| n.contains("_rels/.rels") && n.contains("UTF-8") && n.contains(enc_label) && n.contains("encoding disagreement")),
-                    "{label} ({enc_label}) notes: {:?}",
-                    rep.coverage_notes
-                );
+                assert_utf16_utf8_disagreement_notes(label, "_rels/.rels", enc_label, &rep.coverage_notes, &plain.coverage_notes);
             }
             (le, be)
         });

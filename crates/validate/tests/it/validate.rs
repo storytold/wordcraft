@@ -10421,6 +10421,20 @@ fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
     }
 }
 
+fn assert_utf16_utf8_disagreement_notes(label: &str, part: &str, enc_label: &str, actual: &[String], plain: &[String]) {
+    let expected_decl = format!("{part} declares UTF-8");
+    let expected_decoded = format!("decoded as {enc_label}");
+    let mut remaining = actual.to_vec();
+    let matches: Vec<usize> = remaining
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| (n.contains(&expected_decl) && n.contains(&expected_decoded) && n.contains("encoding disagreement")).then_some(i))
+        .collect();
+    assert_eq!(matches.len(), 1, "{label} ({enc_label}) expected exactly one encoding disagreement note for {part}: {actual:?}");
+    remaining.remove(matches[0]);
+    assert_eq!(remaining, plain, "{label} ({enc_label}) non-disagreement coverage_notes mismatch");
+}
+
 #[test]
 fn rels_expand_content_entities_bom_multiplicity_matches_work_budget_boundary() {
     let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
@@ -10519,14 +10533,7 @@ fn rels_expand_content_entities_bom_multiplicity_matches_work_budget_boundary() 
                 assert_eq!(rep.findings, plain.findings, "{label} ({enc_label}) findings mismatch");
                 assert_eq!(rep.checks_run, plain.checks_run, "{label} ({enc_label}) checks_run mismatch");
                 assert_eq!(rep.coverage_notes.len(), plain.coverage_notes.len() + 1, "{label} ({enc_label}) notes: {:?}", rep.coverage_notes);
-                assert!(
-                    rep.coverage_notes.iter().any(|n| n.contains(footnotes_rels_part)
-                        && n.contains("UTF-8")
-                        && n.contains(enc_label)
-                        && n.contains("encoding disagreement")),
-                    "{label} ({enc_label}) notes: {:?}",
-                    rep.coverage_notes
-                );
+                assert_utf16_utf8_disagreement_notes(label, footnotes_rels_part, enc_label, &rep.coverage_notes, &plain.coverage_notes);
             }
             (le, be)
         });
