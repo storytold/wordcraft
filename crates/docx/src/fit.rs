@@ -19,39 +19,18 @@ pub(crate) const KIND: &str = "wordcraft-fit-v1";
 /// Serialize `fit` as the custom XML store.
 pub(crate) fn write(fit: &FitState) -> Result<Vec<u8>, DocxError> {
     let json = serde_json::to_string(fit).map_err(|e| DocxError::Xml(e.to_string()))?;
-    let esc_json = quick_xml::escape::escape(&json);
+    let esc_json = craft_xml::esc(&json);
     Ok(format!(r#"<?xml version="1.0" encoding="UTF-8"?><{ROOT} xmlns="{NS}" kind="{KIND}"><fitState>{}</fitState></{ROOT}>"#, esc_json).into_bytes())
 }
 
 /// Read the state from a custom XML part's bytes, if it is ours.
 pub(crate) fn read_from_bytes(bytes: &[u8]) -> Option<FitState> {
-    let mut reader = quick_xml::Reader::from_reader(bytes);
-    let mut buf = Vec::new();
-    let mut is_our_kind = false;
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(quick_xml::events::Event::Start(ref e)) => {
-                let name = e.local_name();
-                if name.as_ref() == ROOT.as_bytes() {
-                    for attr in e.attributes().flatten() {
-                        if attr.key.local_name().as_ref() == b"kind" && attr.value.as_ref() == KIND.as_bytes() {
-                            is_our_kind = true;
-                        }
-                    }
-                } else if name.as_ref() == b"fitState" && is_our_kind {
-                    let text = reader.read_text(e.to_end().name()).ok()?;
-                    let s = std::str::from_utf8(text.as_ref()).ok()?;
-                    let unescaped = quick_xml::escape::unescape(s).ok()?;
-                    return serde_json::from_str(&unescaped).ok();
-                }
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
+    let root = craft_xml::parse(bytes).ok()?;
+    if root.local() != ROOT || root.attr("kind") != Some(KIND) {
+        return None;
     }
-    None
+    let text = root.child_text("fitState")?;
+    serde_json::from_str(text.as_ref()).ok()
 }
 
 #[cfg(test)]
@@ -81,5 +60,20 @@ mod tests {
         let bytes = crate::write(&doc).expect("write docx");
         let back = crate::read(&bytes).expect("read docx");
         assert_eq!(back.fit_state, doc.fit_state);
+    }
+
+    /// A file that was read already lists the store in its manifests: saving it again must not
+    /// list it twice.
+    #[test]
+    fn saving_a_read_file_lists_the_store_once() {
+        let mut doc = wordcraft_doc::Document::from_text("Alpha");
+        doc.fit_state = Some(state());
+        let back = crate::read(&crate::write(&doc).expect("write docx")).expect("read docx");
+        let again = crate::model_bridge::to_shared_model(&back).expect("convert");
+        for key in ["wordcraft:embedded.parts", "wordcraft:customXml.roots"] {
+            let lines = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().filter(|l| l.split('\t').any(|f| f == PART)).count();
+            assert_eq!(back.passthrough.get(key).map(|b| lines(b)), Some(1), "read {key}");
+            assert_eq!(again.passthrough.get(key).map(|b| lines(b)), Some(1), "saved {key}");
+        }
     }
 }

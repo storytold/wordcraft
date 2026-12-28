@@ -1,7 +1,5 @@
 //! Run and style properties that must survive repeated DOCX saves.
 
-use std::io::{Read, Write};
-
 fn docx(body: &str, styles: &str) -> Vec<u8> {
     let root = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
     let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
@@ -9,24 +7,22 @@ fn docx(body: &str, styles: &str) -> Vec<u8> {
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:sectPr/></w:body></w:document>"#
     );
     let styles = format!(r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{styles}</w:styles>"#);
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut zip = craft_zip::Writer::new();
     for (name, xml) in [
         ("_rels/.rels", root.to_string()),
         ("word/document.xml", document),
         ("word/_rels/document.xml.rels", rels.to_string()),
         ("word/styles.xml", styles),
     ] {
-        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(xml.as_bytes()).unwrap();
+        zip.add(name, xml.as_bytes(), craft_zip::Compression::Deflated).unwrap();
     }
-    zip.finish().unwrap().into_inner()
+    zip.finish().unwrap()
 }
 
 fn part(bytes: &[u8], name: &str) -> String {
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-    let mut xml = String::new();
-    zip.by_name(name).unwrap().read_to_string(&mut xml).unwrap();
-    xml
+    let mut zip = craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+
+    String::from_utf8(zip.read(name, 16 << 20).unwrap().unwrap()).unwrap()
 }
 
 #[test]
@@ -94,6 +90,84 @@ fn run_and_style_snap_to_grid_and_web_hidden_survive_two_saves() {
         assert!(document_xml.contains("<w:vanish/>"), "pass {pass}: {document_xml}");
         assert!(document_xml.contains("visible in print"));
         doc = wordcraft_docx::read(&out).unwrap();
+    }
+}
+
+/// Keeps run and style emphasis values intact across repeated DOCX saves.
+#[test]
+fn run_and_style_emphasis_marks_survive_two_saves() {
+    use wordcraft_doc::props::EmphasisMark;
+
+    let styles = r#"
+        <w:style w:type="character" w:styleId="Dot"><w:rPr><w:em w:val="dot"/></w:rPr></w:style>
+        <w:style w:type="character" w:styleId="Comma"><w:rPr><w:em w:val="comma"/></w:rPr></w:style>
+        <w:style w:type="character" w:styleId="Circle"><w:rPr><w:em w:val="circle"/></w:rPr></w:style>
+        <w:style w:type="character" w:styleId="UnderDot"><w:rPr><w:em w:val="underDot"/></w:rPr></w:style>
+        <w:style w:type="character" w:styleId="NoMark"><w:rPr><w:em w:val="none"/></w:rPr></w:style>
+    "#;
+    let body = r#"
+        <w:p>
+          <w:r><w:rPr><w:rStyle w:val="Dot"/></w:rPr><w:t>default dot</w:t></w:r>
+          <w:r><w:rPr><w:rStyle w:val="Comma"/></w:rPr><w:t>comma</w:t></w:r>
+          <w:r><w:rPr><w:rStyle w:val="Circle"/></w:rPr><w:t>circle</w:t></w:r>
+          <w:r><w:rPr><w:rStyle w:val="UnderDot"/></w:rPr><w:t>under dot</w:t></w:r>
+          <w:r><w:rPr><w:rStyle w:val="Dot"/><w:em w:val="none"/></w:rPr><w:t>explicit none</w:t></w:r>
+          <w:r><w:rPr><w:rStyle w:val="NoMark"/></w:rPr><w:t>style none</w:t></w:r>
+          <w:r><w:rPr><w:em w:val="dot"/></w:rPr><w:t>run dot</w:t></w:r>
+          <w:r><w:rPr><w:em w:val="comma"/></w:rPr><w:t>run comma</w:t></w:r>
+          <w:r><w:rPr><w:em w:val="circle"/></w:rPr><w:t>run circle</w:t></w:r>
+          <w:r><w:rPr><w:em w:val="underDot"/></w:rPr><w:t>run under dot</w:t></w:r>
+          <w:r><w:rPr><w:em w:val="none"/></w:rPr><w:t>run none</w:t></w:r>
+          <w:r><w:t>inherit absent</w:t></w:r>
+        </w:p>
+    "#;
+    let mut doc = wordcraft_docx::read(&docx(body, styles)).unwrap();
+    let expected_styles = [
+        ("Dot", Some(EmphasisMark::Dot)),
+        ("Comma", Some(EmphasisMark::Comma)),
+        ("Circle", Some(EmphasisMark::Circle)),
+        ("UnderDot", Some(EmphasisMark::UnderDot)),
+        ("NoMark", Some(EmphasisMark::None)),
+    ];
+    let expected_runs = [
+        (Some("Dot"), None, EmphasisMark::Dot),
+        (Some("Comma"), None, EmphasisMark::Comma),
+        (Some("Circle"), None, EmphasisMark::Circle),
+        (Some("UnderDot"), None, EmphasisMark::UnderDot),
+        (Some("Dot"), Some(EmphasisMark::None), EmphasisMark::None),
+        (Some("NoMark"), None, EmphasisMark::None),
+        (None, Some(EmphasisMark::Dot), EmphasisMark::Dot),
+        (None, Some(EmphasisMark::Comma), EmphasisMark::Comma),
+        (None, Some(EmphasisMark::Circle), EmphasisMark::Circle),
+        (None, Some(EmphasisMark::UnderDot), EmphasisMark::UnderDot),
+        (None, Some(EmphasisMark::None), EmphasisMark::None),
+        (None, None, EmphasisMark::None),
+    ];
+    let assert_state = |doc: &wordcraft_doc::Document, stage: &str| {
+        for (id, mark) in expected_styles {
+            assert_eq!(doc.styles.get(id).and_then(|style| style.chr.emphasis), mark, "{stage}: style {id}");
+        }
+        let p = doc.body.iter().find_map(|b| b.as_para()).unwrap();
+        let actual: Vec<_> = p
+            .runs
+            .iter()
+            .map(|r| (r.props.style.as_deref(), r.props.emphasis, doc.styles.resolve_char(p.props.style.as_deref(), &r.props).emphasis))
+            .collect();
+        assert_eq!(actual, expected_runs, "{stage}");
+    };
+    assert_state(&doc, "initial read");
+
+    for pass in 0..2 {
+        let out = wordcraft_docx::write(&doc).unwrap();
+        let style_xml = part(&out, "word/styles.xml");
+        for value in ["dot", "comma", "circle", "underDot", "none"] {
+            assert!(style_xml.contains(&format!(r#"<w:em w:val="{value}"/>"#)), "pass {pass}: {style_xml}");
+        }
+        let document_xml = part(&out, "word/document.xml");
+        assert!(document_xml.contains(r#"<w:em w:val="none"/>"#), "pass {pass}: {document_xml}");
+        assert!(document_xml.contains("default dot"));
+        doc = wordcraft_docx::read(&out).unwrap();
+        assert_state(&doc, &format!("pass {pass}"));
     }
 }
 
