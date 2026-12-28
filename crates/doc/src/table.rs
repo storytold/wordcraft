@@ -228,10 +228,12 @@ impl Table {
         }
         let mut row = Row { props: src.props.clone(), cells: Vec::with_capacity(src.cells.len()), controls: ControlWrap::default() };
         row.props.header = false;
+        // The new row takes the current formatting, not the changes recorded on the old row.
+        row.props.fmt_change = None;
         for c in &src.cells {
             let mut nc = Cell::empty();
             nc.props = c.props.clone();
-            // A tracked merge or split is the source cell's own: the new one has none.
+            nc.props.fmt_change = None;
             nc.props.merge_change = None;
             if nc.props.vmerge == VMerge::Restart {
                 nc.props.vmerge = VMerge::None;

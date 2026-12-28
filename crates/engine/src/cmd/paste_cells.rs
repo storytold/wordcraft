@@ -344,6 +344,7 @@ fn insert_source_rows(t: &mut Table, src: &Table, at: usize, formatting: CellFor
         .map(|sr| {
             let mut row = Row { props: template.props.clone(), ..Row::default() };
             row.props.header = false;
+            row.props.fmt_change = None;
             row.cells = grid_starts(sr)
                 .into_iter()
                 .filter_map(|(start, sc)| {
