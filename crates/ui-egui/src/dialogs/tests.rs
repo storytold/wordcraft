@@ -3895,3 +3895,66 @@ fn special_characters_uses_the_dialog_width_for_names_and_shortcuts() {
     let right = dialog.right() - table.right();
     assert!(right <= left * 2.0, "table {table:?} leaves unused space in {dialog:?}");
 }
+
+#[test]
+fn chart_data_closes_when_its_target_changes_and_rejects_pending_edits() {
+    use super::dialogs_chart::ChartDataForm;
+    use super::host::WordForm;
+    use wordcraft_engine::cmd::chart::selected_chart;
+
+    let mut app = app_with("First\nSecond\nText");
+    app.run("insert.chart", json!({"type":"column"})).unwrap();
+    let first = app.session.sel.clone();
+    app.run("caret.set", json!({"pos":Pos::body(1,0)})).unwrap();
+    app.run("insert.chart", json!({"type":"column"})).unwrap();
+    let second = app.session.sel.clone();
+    let original = selected_chart(&app.session).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(3);
+
+    for next in [first, wordcraft_engine::Selection::caret(Pos::body(2, 1))] {
+        h.state_mut().session.sel = second.clone();
+        h.state_mut().run("chart.editData", json!({})).unwrap();
+        h.run_steps(3);
+        let id = id_of(h.state(), "chartData");
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "categories", json!(["Draft"])).unwrap();
+        let pending = h.state().dialog_host.get::<FormHost<ChartDataForm>>().unwrap().form().clone();
+        assert!(pending.check(h.state()).is_ok());
+        h.state_mut().session.sel = next;
+        assert!(pending.check(h.state()).is_err(), "an OK filed before the selection moved cannot edit the new target");
+        h.run_steps(3);
+        assert!(!is_open(h.state(), "chartData"));
+        if let Some(chart) = selected_chart(&h.state().session) {
+            assert_eq!(chart, original);
+        }
+    }
+    h.state_mut().session.sel = second;
+    h.state_mut().run("chart.editData", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("chart.editData", json!({"categories":["Updated"]})).unwrap();
+    h.run_steps(3);
+    assert!(!is_open(h.state(), "chartData"), "another edit replaced the model at the same position");
+    assert_eq!(selected_chart(&h.state().session).unwrap().categories[0], "Updated");
+}
+
+#[test]
+fn chart_data_is_modeless_and_ok_applies_to_the_unchanged_target() {
+    use craft::ui::runtime::overlay::{OpenFilter, any_open};
+    use wordcraft_engine::cmd::chart::selected_chart;
+
+    let mut app = app_with("Text");
+    app.run("insert.chart", json!({"type":"line"})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(3);
+    h.state_mut().run("chart.editData", json!({})).unwrap();
+    h.run_steps(4);
+    let id = id_of(h.state(), "chartData");
+    assert!(!h.state().modal_open() && !any_open(&h.ctx, OpenFilter::Modal));
+    let ctx = h.ctx.clone();
+    h.state_mut().dialog_host.set_json_field(&ctx, id, "categories", json!(["New", "Two", "Three", "Four"])).unwrap();
+    h.run_steps(2);
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "chartData"));
+    assert_eq!(selected_chart(&h.state().session).unwrap().categories[0], "New");
+}

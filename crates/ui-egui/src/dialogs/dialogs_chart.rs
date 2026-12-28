@@ -4,6 +4,7 @@
 //! without the dialog. Opened by name through [`open`].
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use craft::behavior::{ColumnKey, ColumnWidth, IconId, Selection, SelectionChange, keyed};
 use craft::table::ui::{ChartPrimitive, paint_chart};
@@ -29,7 +30,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::chart::{ChartSpec, ChartType, MAX_POINTS, MAX_SERIES};
 
 use crate::WordApp;
-use crate::dialogs::host::{Asks, WordForm, open_form};
+use crate::dialogs::host::{Asks, DialogHooks, Filed, FormHost, WordForm, open_form, open_form_with};
 
 /// Insert › Chart (`change` false) or Chart Design › Change Chart Type (`change` true).
 // PLAN: assumed `ChartType: Deserialize` (wordcraft-doc)
@@ -89,19 +90,41 @@ pub struct ChartDataForm {
     pub names: Vec<String>,
     /// `cells[row][series]`.
     pub cells: Vec<Vec<String>>,
+    #[serde(skip)]
+    target: Option<ChartTarget>,
+}
+
+/// Copies can share a chart model. A replacement at the same selection can
+/// instead have a new model with identical data. Check both identities.
+#[derive(Clone, Debug, PartialEq)]
+struct ChartTarget {
+    selection: wordcraft_engine::Selection,
+    member: Option<usize>,
+    chart: Arc<ChartSpec>,
+}
+
+impl ChartTarget {
+    fn current(&self, app: &WordApp) -> bool {
+        let session = &app.session;
+        self.selection == session.sel
+            && self.member == session.member.as_ref().map(|m| m.index)
+            && wordcraft_engine::cmd::chart::selected_chart(session).is_some_and(|c| Arc::ptr_eq(&c, &self.chart))
+    }
 }
 
 impl ChartDataForm {
     pub fn new(app: &WordApp) -> Option<ChartDataForm> {
         let c = wordcraft_engine::cmd::chart::selected_chart(&app.session)?;
-        Some(Self::of(&c))
+        let mut form = Self::of(&c);
+        form.target = Some(ChartTarget { selection: app.session.sel.clone(), member: app.session.member.as_ref().map(|m| m.index), chart: c });
+        Some(form)
     }
 
     pub fn of(c: &ChartSpec) -> ChartDataForm {
         let cells = (0..c.points())
             .map(|i| c.series.iter().map(|s| s.values.get(i).copied().flatten().map(|v| format!("{v}")).unwrap_or_default()).collect())
             .collect();
-        ChartDataForm { categories: c.categories.clone(), names: c.series.iter().map(|s| s.name.clone()).collect(), cells }
+        ChartDataForm { categories: c.categories.clone(), names: c.series.iter().map(|s| s.name.clone()).collect(), cells, target: None }
     }
 
     /// The `chart.editData` params, or the first cell that isn't a number.
@@ -337,6 +360,30 @@ impl WordForm for ChartDataForm {
         Label::from(tl!("Edit Data").to_string())
     }
 
+    fn modeless(&self) -> bool {
+        true
+    }
+
+    fn keep_on_set(&mut self, before: &Self) {
+        self.target.clone_from(&before.target);
+    }
+
+    // A filed OK can outlive the selection the grid showed during its last pass.
+    fn check(&self, app: &WordApp) -> Result<(), Label> {
+        if self.target.as_ref().is_some_and(|target| target.current(app)) {
+            Ok(())
+        } else {
+            Err(tl!("The selected chart changed. Open Edit Data again.").to_string().into())
+        }
+    }
+
+    fn applied(&mut self, _app: &mut WordApp, filed: Filed, outcome: Result<&[Value], &str>) {
+        if matches!(filed, Filed::Ok) && outcome.is_ok() {
+            // The edit itself replaces the model. Let the host finish accepting it.
+            self.target = None;
+        }
+    }
+
     /// OK is enabled while every cell is a number; the cell that is not is named under the grid.
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
         data_body(ui, self);
@@ -460,6 +507,16 @@ fn data_body(ui: &mut Ui, f: &mut ChartDataForm) {
     });
 }
 
+fn prepare_data(app: &mut WordApp, id: DialogId) {
+    if let Some(host) = app.dialog_host.get_by_id::<FormHost<ChartDataForm>>(id)
+        && let Some(target) = &host.form().target
+        && !target.current(app)
+    {
+        app.dialog_host.close_by_id(id);
+        app.status(tl!("Edit Data closed because the selected chart changed. Unapplied changes were discarded.").to_string());
+    }
+}
+
 /// Opens the dialog `name` names: `insertChart`, `changeChartType` (the selected chart) or `chartData` (the selected
 /// chart); `None` for another name or without a chart to change.
 pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
@@ -470,7 +527,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
         }
         "chartData" => {
             let form = ChartDataForm::new(app)?;
-            Some(open_form(app, parent, form))
+            Some(open_form_with(app, parent, form, DialogHooks::prepare_only(prepare_data)))
         }
         _ => None,
     }
