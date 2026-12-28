@@ -109,7 +109,9 @@ pub(super) fn references(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .label(crate::tl!("Manage Sources"))
                 .icon(IconId::new("sources"))
                 .show(ui);
-            let label = crate::i18n::fmt(crate::tl!("Style: {style}"), &[("style", &current)]);
+            // The button shows the style's name; the stored name stays the engine's identifier.
+            let shown = crate::tl!(&current);
+            let label = crate::i18n::fmt(crate::tl!("Style: {style}"), &[("style", shown)]);
             menu_button(
                 ui,
                 Button::new(label).icon(crate::icons::spec("styles")).tooltip(crate::tl!("Citation Style")),
