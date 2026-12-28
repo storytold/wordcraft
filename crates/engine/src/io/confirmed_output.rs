@@ -77,6 +77,11 @@ mod native {
         }
         Ok(Some(reader.hash.finalize().into()))
     }
+    impl Captured {
+        pub(super) fn replaces_entry(&self) -> bool {
+            self.entry.is_some()
+        }
+    }
     pub(super) struct Captured {
         directory: File,
         entry: Option<CapturedEntry>,
@@ -198,7 +203,7 @@ mod native {
         target: &Path,
         owned: (u64, u64),
         old: &CapturedEntry,
-        selected: impl FnOnce() -> bool,
+        mut selected: impl FnMut() -> bool,
         cleanup: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -227,7 +232,7 @@ mod native {
         // during selection is a conflict, not an ordinary cleanup failure.
         // Verify the displaced content once, after selection, then recheck
         // the public entry in case it changed during that potentially long read.
-        if !selected() || !matches() || !owns(target, owned) {
+        if !selected() || !matches() || !owns(target, owned) || !selected() {
             // Selection checks may have raced a replacement. Do not move
             // a known successor out of the public name during rollback.
             if !owns(target, owned) {
@@ -704,6 +709,48 @@ mod native {
         }
 
         #[test]
+        fn exchange_rechecks_selection_after_verification() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let stage = root.path("staging");
+            fs::write(&path, b"old").unwrap();
+            let captured = capture(&path).unwrap();
+            fs::write(&stage, b"new").unwrap();
+            let id = identity(&fs::metadata(&stage).unwrap());
+            let mut still_selected = true;
+            exchange_checked(
+                &stage,
+                &path,
+                id,
+                captured.entry.as_ref().unwrap(),
+                || std::mem::take(&mut still_selected),
+                |_| panic!("must not commit after the selected directory changes"),
+            )
+            .unwrap_err();
+            assert_eq!(fs::read(path).unwrap(), b"old");
+            assert_eq!(fs::read(stage).unwrap(), b"new");
+        }
+
+        #[test]
+        fn encrypted_confirmed_save_requires_a_new_filename() {
+            let root = Fixture::new();
+            let path = root.path("existing.odt");
+            fs::write(&path, b"original").unwrap();
+            let mut session = crate::Session::new(wordcraft_doc::Document::from_text("revised"));
+            session.confirmed_output = Some(super::super::capture_output(&path).unwrap());
+            let result = session.run("file.saveAs", &serde_json::json!({"path": path, "password": "sesame"}));
+            assert!(result.unwrap_err().to_string().contains("new filename"));
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+            let new = root.path("new.odt");
+            session.confirmed_output = Some(super::super::capture_output(&new).unwrap());
+            session.run("file.saveAs", &serde_json::json!({"path": new, "password": "sesame"})).unwrap();
+            let mut reader = crate::Session::new(wordcraft_doc::Document::new());
+            assert!(reader.run("file.open", &serde_json::json!({"path": new})).is_err());
+            reader.run("file.open", &serde_json::json!({"path": new, "password": "sesame"})).unwrap();
+        }
+
+        #[test]
         fn replacing_a_link_keeps_the_document_private() {
             let root = Fixture::new();
             let path = root.path("copy");
@@ -1019,6 +1066,11 @@ impl CapturedOutput {
     #[cfg(target_os = "linux")]
     pub(crate) fn password_loss_confirmed(&self) -> bool {
         self.captured.password_loss_confirmed
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replaces_entry(&self) -> bool {
+        self.captured.replaces_entry()
     }
 
     #[cfg(target_os = "linux")]

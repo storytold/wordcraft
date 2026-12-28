@@ -891,15 +891,19 @@ fn lock_backup_file_if_present(path: &Path) -> Result<Option<File>, ()> {
     }
 }
 
-fn revalidate_backup_file(path: &Path, guard: Option<File>, expected: FileFingerprint) -> bool {
+fn revalidate_backup_file(path: &Path, guard: Option<&mut File>, expected: FileFingerprint) -> bool {
     let actual = match guard {
-        Some(mut file) => fingerprint_open_file(&mut file),
+        Some(file) => fingerprint_open_file(file),
         None => fingerprint_file(path),
     };
     matches!(actual, Ok(fp) if fp == expected)
 }
 
 fn cleanup_backup_dir(dir: &Path, ops: &impl SaveOps) -> bool {
+    cleanup_checked(dir, ops, None)
+}
+
+fn cleanup_checked(dir: &Path, ops: &impl SaveOps, expected: Option<FileFingerprint>) -> bool {
     let Some(name) = dir.file_name() else {
         return false;
     };
@@ -912,9 +916,20 @@ fn cleanup_backup_dir(dir: &Path, ops: &impl SaveOps) -> bool {
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return false;
     }
-    let Ok(lock_guard) = lock_backup_file_if_present(&dir.join("backup.orig")) else {
+    let Ok(mut lock_guard) = lock_backup_file_if_present(&dir.join("backup.orig")) else {
         return false;
     };
+    // A writer can finish between the retention scan and deletion. Verify again
+    // while holding the deletion lock and keep that lock through the unlink.
+    if let Some(fp) = expected {
+        #[cfg(unix)]
+        if lock_guard.is_none() {
+            return false;
+        }
+        if !revalidate_backup_file(&dir.join("backup.orig"), lock_guard.as_mut(), fp) {
+            return false;
+        }
+    }
     for file_name in ["backup.orig", "probe-1", "probe-2", "committed"] {
         let file_path = dir.join(file_name);
         if let Err(e) = ops.remove_file(&file_path)
@@ -940,7 +955,7 @@ fn prune_retained_backup_dirs(destination: &Path, keep_dir: Option<&Path>, ops: 
         return;
     };
     let now = std::time::SystemTime::now();
-    let mut retained_with_orig: Vec<(std::time::SystemTime, Option<(u64, u64)>, PathBuf)> = Vec::new();
+    let mut retained_with_orig = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !is_backup_dir_name(&entry.file_name()) || keep_dir.is_some_and(|k| k == path) {
@@ -968,22 +983,23 @@ fn prune_retained_backup_dirs(destination: &Path, keep_dir: Option<&Path>, ops: 
                 let Some(expected_fp) = fs::read_to_string(&committed_path).ok().and_then(|s| FileFingerprint::decode(&s)) else {
                     continue;
                 };
-                let Ok(lock_guard) = lock_backup_file_if_present(&orig_path) else {
+                let Ok(mut lock_guard) = lock_backup_file_if_present(&orig_path) else {
                     continue;
                 };
-                if !revalidate_backup_file(&orig_path, lock_guard, expected_fp) {
+                if !revalidate_backup_file(&orig_path, lock_guard.as_mut(), expected_fp) {
                     let _ = ops.remove_file(&committed_path);
                     continue;
                 }
+                drop(lock_guard);
                 let activity_time = match (dir_meta.modified().ok(), orig_meta.modified().ok()) {
                     (Some(d), Some(f)) => d.max(f),
                     (Some(t), None) | (None, Some(t)) => t,
                     (None, None) => std::time::UNIX_EPOCH,
                 };
                 if now.duration_since(activity_time).is_ok_and(|age| age >= RETAINED_BACKUP_MAX_AGE) {
-                    let _ = cleanup_backup_dir(&path, ops);
+                    let _ = cleanup_checked(&path, ops, Some(expected_fp));
                 } else {
-                    retained_with_orig.push((activity_time, backup_dir_seq_key(&path), path));
+                    retained_with_orig.push((activity_time, backup_dir_seq_key(&path), path, expected_fp));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -996,8 +1012,8 @@ fn prune_retained_backup_dirs(destination: &Path, keep_dir: Option<&Path>, ops: 
     }
     retained_with_orig.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
     let keep_others = MAX_RETAINED_BACKUP_DIRS_PER_FOLDER.saturating_sub(usize::from(keep_dir.is_some()));
-    for (_, _, dir) in retained_with_orig.into_iter().skip(keep_others) {
-        let _ = cleanup_backup_dir(&dir, ops);
+    for (_, _, dir, expected) in retained_with_orig.into_iter().skip(keep_others) {
+        let _ = cleanup_checked(&dir, ops, Some(expected));
     }
 }
 
@@ -4207,6 +4223,20 @@ mod tests {
         fs::write(probe_and_orig.join("probe-2"), b"2").unwrap();
         assert!(cleanup_backup_dir(&probe_and_orig, &RealOps));
         assert!(!probe_and_orig.exists());
+    }
+
+    #[test]
+    fn retention_rechecks_the_backup_after_a_late_write() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join(".wordcraft-save-backup-dir-1-2.tmp");
+        fs::create_dir(&dir).unwrap();
+        let original = dir.join("backup.orig");
+        fs::write(&original, b"before").unwrap();
+        let scanned = fingerprint_file(&original).unwrap();
+        fs::write(dir.join("committed"), scanned.encode()).unwrap();
+        fs::write(&original, b"edited").unwrap();
+        assert!(!cleanup_checked(&dir, &RealOps, Some(scanned)));
+        assert_eq!(fs::read(original).unwrap(), b"edited");
     }
 
     #[test]

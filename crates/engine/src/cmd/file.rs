@@ -549,6 +549,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     #[cfg(target_os = "linux")]
     let written = match confirmed {
         Some(output) if output.path() == path => (|| {
+            // An exchange keeps the displaced inode for late writers. Its bytes may be plaintext.
+            if encrypted && output.replaces_entry() {
+                return Err("Choose a new filename to save this password-protected document.".to_owned());
+            }
             let name = path.to_string_lossy();
             let bytes = match &exact {
                 Some(text) => text.as_bytes().to_vec(),
