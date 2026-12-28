@@ -410,6 +410,26 @@ fn stored_recipient_numbers_keep_their_value_in_any_document_language() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "12.35|same\n12.35|same");
 }
 
+/// A percentage is not the bare number in front of its sign: a rule without a picture skips the
+/// record that shows `25%` for `25%` alone, in a German letter as in an English one.
+#[test]
+fn a_rule_without_a_picture_tells_a_percentage_from_a_number() {
+    for lang in ["en-US", "de-DE"] {
+        let merged = |skipped: &str| {
+            let mut s = Session::new(Document::new());
+            std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some(lang.into());
+            s.run("mailings.recipients", &json!({"rows": [{"Name": "Ana", "Rate": "25%"}, {"Name": "Bo", "Rate": "25"}]})).unwrap();
+            s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+            s.run("insert.field", &json!({"instr": format!("SKIPIF {{ MERGEFIELD Rate }} = \"{skipped}\""), "result": ""})).unwrap();
+            s.run("insert.field", &json!({"instr": "MERGEFIELD Name", "result": ""})).unwrap();
+            s.run("mailings.finish", &json!({})).unwrap();
+            s.doc.plain_text(StoryRef::Body)
+        };
+        assert_eq!(merged("25"), "Ana", "{lang}");
+        assert_eq!(merged("25%"), "Bo", "{lang}");
+    }
+}
+
 /// Edit Recipient List keeps the numbers the list stores in the cells it leaves as they were,
 /// even when records are renamed, moved or removed, while a typed amount is read in the
 /// document's language.

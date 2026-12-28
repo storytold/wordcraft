@@ -168,7 +168,14 @@ fn condition(s: &Session, t: &str, row: usize) -> (bool, Vec<String>) {
     let lang = crate::cmd::default_lang(s);
     let comma = wordcraft_doc::locale_number::decimal_separator(lang.as_deref()) == ',';
     let typed = |x: &str| {
-        if formatted || comma { crate::cmd::table_formula::parse_number(x, lang.as_deref()) } else { x.trim().parse::<f64>().ok() }
+        // Without a picture `25%` is text, not the amount 25.
+        if !formatted && x.contains('%') {
+            None
+        } else if formatted || comma {
+            crate::cmd::table_formula::parse_number(x, lang.as_deref())
+        } else {
+            x.trim().parse::<f64>().ok()
+        }
     };
     let shown = if formatted { crate::cmd::table_formula::parse_number(&v, None) } else { stored_number(s, row, &field).or_else(|| typed(&v)) };
     let ord = match (shown, typed(&cmp)) {
