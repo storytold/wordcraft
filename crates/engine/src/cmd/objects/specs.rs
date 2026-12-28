@@ -430,15 +430,28 @@ pub fn specs() -> Vec<CommandSpec> {
             .when(has_any_shape),
         CommandSpec::new("shape.change", "Change Shape", "Shape Format › Insert Shapes", |s, v| {
             let kind: wordcraft_doc::para::ShapeKind = serde_json::from_value(v.get("kind").cloned().unwrap_or(json!("rectangle"))).map_err(|e| CmdError::Params(e.to_string()))?;
+            let corner = if v.get("cornerPercent").is_some() {
+                let percent = p::req_f32(v, "cornerPercent")?;
+                if kind != wordcraft_doc::para::ShapeKind::RoundedRectangle || !(0.0..=50.0).contains(&percent) {
+                    return Err(CmdError::Params("cornerPercent needs a rounded rectangle and a radius from 0 to 50%".into()));
+                }
+                Some((percent * 1000.0).round() as u32)
+            } else {
+                None
+            };
             with_obj(s, |o| {
                 if let InlineObject::Shape { kind: k, extra, .. } = o {
+                    // A frame uses the same slot for border width. Never reuse that as a radius.
+                    if *k != kind || corner.is_some() {
+                        extra.corner = corner;
+                    }
                     *k = kind;
                     // A geometry kept from a file is no longer this shape's.
                     extra.odf_geometry = None;
                 }
             })
         })
-        .params(r#"{"kind": string}"#)
+        .params(r#"{"kind": string, "cornerPercent"?: 0..50 (roundedRectangle radius as a percentage of the shorter side)}"#)
         .when(has_shape),
         CommandSpec::new("shape.textDirection", "Text Direction", "Shape Format › Text", |s, v| {
             let dir = p::str(v, "dir").unwrap_or("horz");
