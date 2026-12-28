@@ -2044,8 +2044,12 @@ fn password_retry_restores_the_native_backing_path() {
         let id = crate::dialogs::open(&mut opened, "encryptPassword", &json!({})).unwrap();
         advance(&mut opened);
         assert!(opened.session.path.is_none());
+        assert!(matches!(opened.native_open.as_ref().unwrap().check, crate::dialogs::prompts::NativeCheck::Deferred(_)));
+        drop(std::fs::OpenOptions::new().write(true).open(path).unwrap());
         assert!(opened.dialog_host.cancel_by_id(&ctx, id));
         crate::dialogs::host::settle(&mut opened, &ctx);
+        advance(&mut opened);
+        assert!(opened.session.path.is_none());
         advance(&mut opened);
         assert_eq!(opened.session.path.as_deref(), Some(path));
     }
@@ -2158,6 +2162,20 @@ fn password_retry_restores_the_native_backing_path() {
         assert_eq!(std::fs::read(&plain).unwrap(), b"successor");
         assert_eq!(changed.execute("file.saveAs", json!({"path":dir.join("mine.docx")})).unwrap()["saved"], true);
         assert!(changed.session.pending_native_source.is_none());
+        #[cfg(unix)]
+        {
+            let mut inaccessible = app();
+            let source = dir.join("loop.txt");
+            std::os::unix::fs::symlink(&source, &source).unwrap();
+            inaccessible.open_native_bytes(&source, &wordcraft_engine::cmd::insert::base64_encode(b"original")).unwrap();
+            assert!(inaccessible.session.pending_native_source.is_some());
+            let output = dir.join("rescued.docx");
+            assert!(inaccessible.execute("file.saveAs", json!({"path":dir.join("mine.docx")})).is_err());
+            assert!(inaccessible.execute("file.saveAs", json!({"path":output,"copy":true})).is_err());
+            assert_eq!(inaccessible.execute("file.saveAs", json!({"path":output})).unwrap()["saved"], true);
+            assert_eq!(inaccessible.session.path.as_ref(), Some(&output));
+            assert!(inaccessible.session.pending_native_source.is_none());
+        }
         let mut unchanged = app();
         unchanged.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"successor")).unwrap();
         assert_eq!(unchanged.session.path.as_deref(), Some(plain.as_path()));

@@ -71,6 +71,8 @@ struct UndeletableInPlaceRecord {
 /// Fallback strategy when atomic rename replacement is refused by a share or filesystem (#10034).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FallbackPolicy {
+    /// An unverified source could alias any existing destination.
+    CreateOnly,
     /// Atomic rename replacement only (no sibling backup move, no in-place copy): used when
     /// encrypting with a password so a failed cleanup or interruption cannot leave plaintext behind.
     AtomicOnly,
@@ -2181,6 +2183,13 @@ impl Temporary {
     ) -> io::Result<fs::Metadata> {
         drop(self.file.take());
         let meta = fs::metadata(&self.path)?;
+        if save.fallback == FallbackPolicy::CreateOnly {
+            if let Err(err) = check(None).and_then(|()| ops.restore_no_replace(&self.path, destination)) {
+                return Err(self.discard_reporting(err, ops));
+            }
+            self.committed = true;
+            return Ok(meta);
+        }
         let replacing = fs::symlink_metadata(destination).is_ok();
         let err = match try_rename(&self.path, destination, replacing, check, ops) {
             Ok(()) => {
@@ -2600,6 +2609,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn create_only_save_preserves_a_competing_file_created_during_preparation() {
+        let d = Scratch::new();
+        let path = d.target();
+        let result = replace_with(&path, false, FallbackPolicy::CreateOnly, &mut |_| Ok(()), |file| {
+            file.write_all(b"Document")?;
+            fs::write(&path, b"Other writer")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"Other writer");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
     }
 
     #[test]

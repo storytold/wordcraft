@@ -157,7 +157,23 @@ pub(crate) struct NativeOpen {
     // Only the pre-decode check needs a secret. It never goes to the worker.
     password: Option<Secret>,
     roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
-    pub(crate) check: std::thread::JoinHandle<(Value, Option<wordcraft_engine::io::NativeVersion>)>,
+    pub(crate) check: NativeCheck,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum NativeCheck {
+    Running(std::thread::JoinHandle<(Value, Option<wordcraft_engine::io::NativeVersion>)>),
+    Deferred(Value),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeCheck {
+    pub(crate) fn is_finished(&self) -> bool {
+        match self {
+            Self::Running(worker) => worker.is_finished(),
+            Self::Deferred(_) => true,
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -183,14 +199,14 @@ fn check_native_open(app: &mut WordApp, ctx: &egui::Context, path: std::path::Pa
         path,
         password,
         roots,
-        check,
+        check: NativeCheck::Running(check),
     });
     ctx.request_repaint();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
-    let Some(pending) = app.native_open.take() else { return };
+    let Some(mut pending) = app.native_open.take() else { return };
     if !pending.check.is_finished() {
         app.native_open = Some(pending);
         ctx.request_repaint_after(std::time::Duration::from_millis(25));
@@ -205,8 +221,15 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
         return;
     }
     if app.dialog_host.get::<PasswordPrompt>().is_some() {
-        // Encryption is independent of opening a file. After cancel, resume
-        // verification. An accepted password change fails the revision guard.
+        // Never park a Windows write-denying handle behind a modal prompt.
+        // Keep only the input and verify again after cancellation.
+        if let NativeCheck::Running(worker) = pending.check {
+            let Ok((params, _)) = worker.join() else {
+                app.status(tl!("The file could not be checked.").to_string());
+                return;
+            };
+            pending.check = NativeCheck::Deferred(params);
+        }
         app.native_open = Some(pending);
         return;
     }
@@ -221,7 +244,14 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
         return;
     }
     let NativeOpen { path, password, roots, check, .. } = pending;
-    let Ok((params, version)) = check.join() else {
+    let worker = match check {
+        NativeCheck::Deferred(params) => {
+            wordcraft_engine::file_access::confine(roots.as_ref(), || check_native_open(app, ctx, path, params, password));
+            return;
+        }
+        NativeCheck::Running(worker) => worker,
+    };
+    let Ok((params, version)) = worker.join() else {
         app.status(tl!("The file could not be checked.").to_string());
         return;
     };
