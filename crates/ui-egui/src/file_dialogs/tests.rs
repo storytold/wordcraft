@@ -799,6 +799,22 @@ fn exporting_word_xml_to_a_name_without_xml_appends_the_extension() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The chosen page image type decides the format, whatever extension the name was typed with, and
+/// a file the dialog did not confirm is not replaced.
+#[test]
+fn exporting_a_page_image_writes_the_chosen_type() {
+    let dir = scratch("export_image_ext");
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    let typed = |name: &str| Some(dir.join(name).to_string_lossy().into_owned());
+    a.finish_pick(AfterPick::Export { ext: "jxl".into() }, typed("one.png")).unwrap();
+    a.finish_pick(AfterPick::Export { ext: "png".into() }, typed("two.jxl")).unwrap();
+    assert!(std::fs::read(dir.join("one.jxl")).unwrap().starts_with(b"\xff\x0a"));
+    assert!(std::fs::read(dir.join("two.png")).unwrap().starts_with(b"\x89PNG"));
+    assert!(!dir.join("one.png").exists() && !dir.join("two.jxl").exists());
+    assert!(a.finish_pick(AfterPick::Export { ext: "jxl".into() }, typed("one.png")).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A name that is only a known extension (`.docx`) is a stem for `Path::extension`, which the
 /// engine's explicit-format guard reads too: exporting Word XML to it must name a real
 /// `.xml` file and write it (a bare `.xml` would be refused, writing nothing).
@@ -1340,7 +1356,7 @@ fn web_export_buttons_save_copies_and_keep_unsaved_changes() {
     typed(&mut a);
     a.session.path = Some("draft.docx".into());
     let core = a.session.doc.core.clone();
-    for ext in ["docx", "odt", "rtf", "xml", crate::print_page::EXPORT_WORD_2003, "pdf", "png"] {
+    for ext in ["docx", "odt", "rtf", "xml", crate::print_page::EXPORT_WORD_2003, "pdf", "png", "jxl"] {
         a.export_dialog(ext);
         let request = files.requests().pop().expect("the browser received an export");
         let name = request.file_name.as_deref().unwrap();
@@ -1351,6 +1367,7 @@ fn web_export_buttons_save_copies_and_keep_unsaved_changes() {
         match ext {
             "pdf" => assert!(bytes.starts_with(b"%PDF-")),
             "png" => assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
+            "jxl" => assert!(bytes.starts_with(b"\xff\x0a")),
             _ => {
                 let back = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
                 assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED, "{ext}: the copy has the text");

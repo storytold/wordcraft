@@ -74,7 +74,7 @@ fn unknown_repeated_and_conflicting_options_are_usage_errors_before_file_access(
     usage(&["run", "--file", "a.docx", "--template", "blank"]);
     usage(&["info"]);
     usage(&["frobnicate"]);
-    assert!(usage(&["convert", "missing.docx", "out.docx", "--strict"]).contains("--strict needs a .pdf or .png output"));
+    assert!(usage(&["convert", "missing.docx", "out.docx", "--strict"]).contains("--strict needs a .pdf, .png or .jxl output"));
     // A valid single value reaches file access, rather than an option error.
     let (code, _, err) = exec(&["convert", "missing.docx", "out.xml", "--format", "flatopc"]);
     assert_eq!(code, 1);

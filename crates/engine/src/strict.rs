@@ -1,5 +1,6 @@
-//! Strict export (#6005): the report of what a PDF or PNG would leave out silently (characters no
-//! face can draw, pictures that are missing or can't be decoded), and the refusal built from it.
+//! Strict export (#6005): the report of what a PDF or page image (PNG or JPEG XL) would leave out
+//! silently (characters no face can draw, pictures that are missing or can't be decoded), and the
+//! refusal built from it.
 //!
 //! The check runs on the layout and display options the export itself uses, so what it reports is
 //! what the output lacks.
@@ -242,8 +243,7 @@ pub(crate) fn export_pdf(doc: &Document, opts: &ExportOptions, inspect: impl FnO
     Ok(bytes)
 }
 
-/// Is `path` a PDF or PNG output (the only outputs a strict export applies to)?
+/// Is `path` a PDF or page image output (the only outputs a strict export applies to)?
 pub(crate) fn is_strict_output(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".pdf") || lower.ends_with(".png")
+    path.to_ascii_lowercase().ends_with(".pdf") || crate::io::is_page_image(path)
 }

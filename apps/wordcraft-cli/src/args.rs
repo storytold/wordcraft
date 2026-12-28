@@ -23,12 +23,12 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
-    /// Convert between formats (docx, doc [read], pdf, odt, rtf, html, md, tex, txt, json, png, xml)
+    /// Convert between formats (docx, doc [read], pdf, odt, rtf, html, md, tex, txt, json, png, jxl, xml)
     ///
     /// `--update-fields` refreshes unlocked fields before saving (if protection blocks updates, they are skipped with a
     /// warning). An .xml file is a Word XML Document (Flat OPC), or with `--format wordml2003` a Word 2003 XML Document.
-    /// `--markup` (Print Markup) puts comments beside each page and tracked changes in pdf/png, and a comment list in
-    /// html/md/txt. `--strict` (pdf or png output only) writes nothing and exits 1 if a character can't be drawn or a
+    /// `--markup` (Print Markup) puts comments beside each page and tracked changes in pdf/png/jxl, and a comment list in
+    /// html/md/txt. `--strict` (pdf, png or jxl output only) writes nothing and exits 1 if a character can't be drawn or a
     /// picture is missing or undecodable; the report is on stderr, with one JSON line.
     #[command(after_help = EXIT_STATUS)]
     Convert(ConvertArgs),
@@ -41,7 +41,7 @@ pub(crate) enum Command {
     /// The document structure (JSON)
     #[command(after_help = EXIT_STATUS)]
     Inspect(FileArgs),
-    /// Render one page to a PNG
+    /// Render one page to a PNG, or to a lossless JPEG XL when the output ends in .jxl
     ///
     /// `--strict` writes nothing and exits 1 if a character on the page can't be drawn or a picture is missing or
     /// undecodable (the report is on stderr, as for `convert --strict`).
@@ -53,7 +53,7 @@ pub(crate) enum Command {
     /// {…}} | id, …], "save"?: [OUT, …]}; save formats follow the extension (docx and pdf in one run); relative paths
     /// resolve against the script's folder. `file.new` and `file.open` open another document and make it active; later
     /// commands and the saves work on the active one; `view.switchWindows` lists the open documents and with {"id": N}
-    /// makes one active. PNG saves use `--page` (1-based, default 1) and `--scale` (default 2).
+    /// makes one active. PNG and JPEG XL saves use `--page` (1-based, default 1) and `--scale` (default 2).
     #[command(after_help = EXIT_STATUS)]
     Run(RunArgs),
     /// List every command
@@ -145,7 +145,7 @@ pub(crate) struct ConvertArgs {
     /// Refresh unlocked fields before saving
     #[arg(long = "update-fields")]
     pub(crate) update_fields: bool,
-    /// For pdf or png output: write nothing and fail if a character can't be drawn or a picture is missing
+    /// For pdf, png or jxl output: write nothing and fail if a character can't be drawn or a picture is missing
     #[arg(long)]
     pub(crate) strict: bool,
     /// Write locked radio labels in a Word copy when editable radio groups cannot be preserved.
@@ -162,7 +162,7 @@ pub(crate) struct ConvertArgs {
 pub(crate) struct RenderArgs {
     /// The document
     pub(crate) input: PathBuf,
-    /// The PNG to write
+    /// The .png or .jxl file to write
     pub(crate) output: PathBuf,
     /// The page, from 1
     #[arg(long, value_name = "N", value_parser = page, default_value = "1")]
@@ -242,10 +242,10 @@ pub(crate) struct RunArgs {
     /// Save the result here (the extension names the format); repeatable, after the script's saves, in order
     #[arg(long, value_name = "OUT")]
     pub(crate) save: Vec<PathBuf>,
-    /// The page of a PNG save, from 1 (default 1)
+    /// The page of a PNG or JPEG XL save, from 1 (default 1)
     #[arg(long, value_name = "N", value_parser = page)]
     pub(crate) page: Option<u64>,
-    /// The scale of a PNG save (default 2)
+    /// The scale of a PNG or JPEG XL save (default 2)
     #[arg(long, value_name = "S", allow_negative_numbers = true, value_parser = scale)]
     pub(crate) scale: Option<f64>,
     /// Print each command's result

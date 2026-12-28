@@ -156,7 +156,7 @@ CRAFT_I18N_DIR="$PWD/../craft-i18n" cargo run --release -p wordcraft -- --sample
 Command line:
 
 ```sh
-wordcraft-cli convert report.docx report.pdf        # docx, pdf, odt, rtf, html, md, tex, txt, png
+wordcraft-cli convert report.docx report.pdf        # docx, pdf, odt, rtf, html, md, tex, txt, png, jxl
 wordcraft-cli convert report.docx report.pdf --strict   # exit 1, no file, if a character or picture would be left out
 wordcraft-cli text report.docx                      # body as plain text
 wordcraft-cli text report.docx --include-stories    # also label active headers and footers, their text boxes, and comments
@@ -186,7 +186,7 @@ wordcraft-cli run --file book.docx \
 
 See [character and paragraph properties](docs/mcp.md#character-and-paragraph-properties) for the supported field names.
 
-`convert --strict` (a `.pdf` or `.png` output only) and `render --strict` (a PNG of one page) refuse a silently incomplete render: they exit 1
+`convert --strict` (a `.pdf`, `.png` or `.jxl` output only) and `render --strict` (a PNG or JPEG XL of one page) refuse a silently incomplete render: they exit 1
 and write nothing if the output would draw a character no font has (an empty box) or leave out a
 picture. Exit codes are 0 (written) and 1 (unreadable input or a strict refusal); `--strict` with another
 output type is a usage error (2), checked before the input is read. On a strict refusal, stderr has one
@@ -217,7 +217,7 @@ count every distinct character and picture found, those past the cap included. O
 without `--markup`), and a character a fallback font draws is fine. Text inside a WMF or EMF picture counts too, shaped in the font the picture names with no fallback. A Private Use Area character
 fails only if no installed font maps it. The result depends on the fonts installed on the host
 (see #5624 for a fixed font set). An external picture target is never fetched: it is reported, not
-loaded. Pictures dropped when a DOCX is opened (a missing part, an external target, or a `link only` picture with no embedded copy) are reported for DOCX input only. They have no page, so a PNG of any page is also refused for a missing or external picture anywhere in the document, unused headers included. `render --strict` checks only the page it
+loaded. Pictures dropped when a DOCX is opened (a missing part, an external target, or a `link only` picture with no embedded copy) are reported for DOCX input only. They have no page, so an image of any page is also refused for a missing or external picture anywhere in the document, unused headers included. `render --strict` checks only the page it
 writes (`--page`; `--scale` doesn't matter), prints nothing on stdout when it refuses, and reports the
 same way. The engine takes `strict: true` on `file.save`, `file.saveAs`, `file.exportPdf` and
 `file.exportPng`, and `file.strictReport {markup?, page?}` returns the report without writing.

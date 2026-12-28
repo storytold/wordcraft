@@ -136,7 +136,7 @@ fn listed_tools() -> Value {
         tool(
             "save_document",
             "Save",
-            "Save (format from the extension: docx, pdf, odt, rtf, html, md, tex, txt, png).",
+            "Save (format from the extension: docx, pdf, odt, rtf, html, md, tex, txt, png, jxl).",
             with_doc(obj(json!({"path": s("File path; omit to save in place")}), &[])),
             false
         ),
@@ -311,8 +311,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
         "list_documents" => wrap(exec(b, "view.switchWindows", json!({}), None)),
         "save_document" => {
             let p = st("path");
-            let ext = p.and_then(|x| x.rsplit('.').next()).unwrap_or("").to_ascii_lowercase();
-            if ext == "png" {
+            if p.is_some_and(wordcraft_engine::io::is_page_image) {
                 wrap(exec(b, "file.exportPng", json!({"path": p}), doc))
             } else {
                 wrap(exec(
