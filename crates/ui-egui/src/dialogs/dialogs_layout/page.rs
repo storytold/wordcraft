@@ -12,6 +12,7 @@ use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use wordcraft_doc::section::ChapterSep;
 use wordcraft_engine::cmd::objects::{drawn_frame_size, fit_size};
 
 use super::{DialogId, WordApp, length_field, percent_field, points};
@@ -308,6 +309,11 @@ pub struct PageNumbersForm {
     pub format: String,
     pub cont: bool,
     pub start: u32,
+    pub include_chapter: bool,
+    pub chapter_style: u8,
+    pub chapter_sep: String,
+    #[serde(skip)]
+    original_chapter: (bool, u8, String),
     #[serde(skip)]
     before_edit: Option<(usize, u32, bool)>,
 }
@@ -316,7 +322,14 @@ impl PageNumbersForm {
     /// The section's numbering as it is at the caret.
     pub fn read(app: &WordApp) -> PageNumbersForm {
         let sp = wordcraft_engine::cmd::page::sect(&app.session);
+        let chapter = sp.chapter_style.filter(|n| (1..=9).contains(n));
+        let level = chapter.unwrap_or(1);
+        let sep = sp.chapter_sep.unwrap_or(ChapterSep::Hyphen).ooxml().to_string();
         PageNumbersForm {
+            include_chapter: chapter.is_some(),
+            chapter_style: level,
+            chapter_sep: sep.clone(),
+            original_chapter: (chapter.is_some(), level, sep),
             section: wordcraft_engine::cmd::page::section_index_of_focus(&app.session),
             format: sp.page_num_format.ooxml().to_string(),
             cont: sp.page_num_start.is_none(),
@@ -338,7 +351,20 @@ impl PageNumbersForm {
     /// section before.
     pub fn params(&self) -> Value {
         let start = if self.cont { Value::Null } else { json!(self.start) };
-        json!({"format": self.format, "start": start})
+        let mut v = json!({"format": self.format, "start": start});
+        // Leave omitted and unrecognized imported settings alone on a format-only edit.
+        let (was_on, level, sep) = &self.original_chapter;
+        if self.include_chapter {
+            if !was_on || *level != self.chapter_style {
+                v["chapterStyle"] = json!(self.chapter_style);
+            }
+            if !was_on || *sep != self.chapter_sep {
+                v["chapterSep"] = json!(self.chapter_sep);
+            }
+        } else if *was_on {
+            v["chapterStyle"] = Value::Null;
+        }
+        v
     }
 }
 
@@ -408,6 +434,22 @@ impl WordForm for PageNumbersForm {
         let formats: Vec<Entry<String>> =
             crate::dialogs_notes::FORMATS.iter().map(|(v, l)| Entry::new((*v).to_string(), tl!(l).to_string())).collect();
         labelled(ui, tl!("Number format").to_string(), |name, ui| Select::new(name, Bind::bound(&mut self.format), &formats).show(ui));
+        Checkbox::new(Bind::bound(&mut self.include_chapter)).label(tl!("Include chapter number").to_string()).show(ui);
+        let levels: Vec<_> = (1..=9u8).map(|n| Entry::new(n, crate::i18n::fmt(tl!("Heading {n}"), &[("n", &n.to_string())]))).collect();
+        labelled(ui, tl!("Chapters begin at:").to_string(), |name, ui| {
+            Select::new(name, Bind::bound(&mut self.chapter_style), &levels).enabled(self.include_chapter).show(ui)
+        });
+        let separators = [
+            (ChapterSep::Hyphen, tl!("- (hyphen)")),
+            (ChapterSep::Period, tl!(". (period)")),
+            (ChapterSep::Colon, tl!(": (colon)")),
+            (ChapterSep::EmDash, tl!("— (em dash)")),
+            (ChapterSep::EnDash, tl!("– (en dash)")),
+        ]
+        .map(|(sep, label)| Entry::new(sep.ooxml().to_string(), label.to_string()));
+        labelled(ui, tl!("Separator:").to_string(), |name, ui| {
+            Select::new(name, Bind::bound(&mut self.chapter_sep), &separators).enabled(self.include_chapter).show(ui)
+        });
         let cont_before_radio = self.cont;
         captioned(ui, tl!("Page numbering").to_string(), |name, ui| {
             RadioGroup::new(name, Bind::bound(&mut self.cont)).show(ui, |ui, _| {

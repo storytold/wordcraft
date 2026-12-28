@@ -331,6 +331,17 @@ impl StyleIndex {
         }
     }
 
+    /// The first heading of this level on the page, or the preceding one. Unlike
+    /// STYLEREF, a page number cannot borrow a later heading or an unnumbered
+    /// heading's ordinal.
+    pub(crate) fn page_chapter(&self, level: u8, at: At) -> Option<String> {
+        let At::Page { first, last } = at else { return None };
+        let end = last.map_or(first, |l| l.saturating_add(1));
+        let target = self.target(&level.to_string())?;
+        let (i, _) = Self::first_in_order(self.matches(&target), end, at, false)?;
+        visible_number(self.entries.get(i)?)
+    }
+
     /// The field's result.
     pub fn eval(&self, instr: &str, at: At) -> String {
         let code = parse(instr);
@@ -348,12 +359,8 @@ impl StyleIndex {
             // else, as for an unnumbered heading or a "none" level's `Note`, the heading's count.
             Number::Chapter => {
                 let own = e.levels.iter().any(|(k, ..)| *k == e.level);
-                e.label
-                    .as_deref()
-                    .and_then(|l| {
-                        let shown = l.split_whitespace().rev().find_map(|w| number_span(w, &e.levels));
-                        shown.map(|n| n.trim_matches(|c: char| !c.is_alphanumeric()).to_string()).or_else(|| own.then(|| chapter_number(l)))
-                    })
+                visible_number(e)
+                    .or_else(|| e.label.as_deref().filter(|_| own).map(chapter_number))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| e.ordinal.to_string())
             }
@@ -382,6 +389,12 @@ impl StyleIndex {
         }
         out
     }
+}
+
+fn visible_number(entry: &Entry) -> Option<String> {
+    let label = entry.label.as_deref()?;
+    let shown = label.split_whitespace().rev().find_map(|w| number_span(w, &entry.levels))?;
+    Some(chapter_number(shown))
 }
 
 /// The number part of a label (`Chapter 2.` → `2`).

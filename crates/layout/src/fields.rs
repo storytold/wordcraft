@@ -11,6 +11,8 @@ pub struct FieldCtx {
     /// Current page number (as numbered) and its format.
     pub page: u32,
     pub page_format: NumFormat,
+    /// Numbered heading label and separator for header and footer PAGE fields.
+    pub chapter_prefix: String,
     /// Total pages in the document.
     pub pages: u32,
     /// Pages in the current section.
@@ -76,7 +78,9 @@ impl FieldCtx {
     }
     /// A key for caches: the parts of the context a page-dependent paragraph depends on.
     pub fn page_key(&self) -> (u32, u32, u32, u32, u64, NumFormat) {
-        (self.page, self.pages, self.section_pages, self.section, self.bookmarks_key, self.page_format)
+        let references =
+            if self.chapter_prefix.is_empty() { self.bookmarks_key } else { crate::cache::hash_of(&(self.bookmarks_key, &self.chapter_prefix)) };
+        (self.page, self.pages, self.section_pages, self.section, references, self.page_format)
     }
     /// A key for caches of paragraph `p` with STYLEREF fields (0 when they show their stored
     /// result): a hash of the results its STYLEREF fields have on this page, so an edit to body
@@ -300,7 +304,11 @@ pub fn field_text_on(instr: &str, result: &str, ctx: &FieldCtx, page: u32) -> (S
     let name = field_name(instr);
     let fmt = format_switch(instr);
     match name.as_str() {
-        "PAGE" => (field_number(instr, format_switch(instr).unwrap_or(ctx.page_format), page), true),
+        "PAGE" => {
+            let mut n = field_number(instr, fmt.unwrap_or(ctx.page_format), page);
+            n.insert_str(0, &ctx.chapter_prefix);
+            (n, true)
+        }
         "NUMPAGES" => (field_number(instr, fmt.unwrap_or(NumFormat::Decimal), ctx.pages), true),
         "SECTIONPAGES" => (field_number(instr, fmt.unwrap_or(NumFormat::Decimal), ctx.section_pages), true),
         "SECTION" => (field_number(instr, fmt.unwrap_or(NumFormat::Decimal), ctx.section), true),

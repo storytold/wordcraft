@@ -483,7 +483,8 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
     let total = pages.len() as u32;
     let hf = Arc::clone(&ctx.hf);
     let even_odd = ctx.doc.settings.even_odd_headers;
-    let styles = styleref::headers_use_styleref(ctx.doc).then(|| ctx.cache.style_index(ctx.doc));
+    let chapters = sections.iter().any(|(_, s)| matches!(s.chapter_style, Some(1..=9)));
+    let styles = (chapters || styleref::headers_use_styleref(ctx.doc)).then(|| ctx.cache.style_index(ctx.doc));
     let first_of_section: HashSet<usize> = (0..pages.len())
         .filter(|&i| pages.get(i).is_some_and(|p| begins_section(sections, i.checked_sub(1).and_then(|k| pages.get(k)), p)))
         .collect();
@@ -507,6 +508,22 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
             });
             (ix.clone(), ix.page_at(paths, page.first_block))
         });
+        ctx.fields.chapter_prefix.clear();
+        if let Some(level) = sect.chapter_style
+            && let Some((ix, at)) = &ctx.fields.styleref
+            && let Some(mut number) = ix.page_chapter(level, *at)
+            && !number.is_empty()
+        {
+            use wordcraft_doc::section::ChapterSep;
+            number.push(match sect.chapter_sep.unwrap_or(ChapterSep::Hyphen) {
+                ChapterSep::Hyphen => '-',
+                ChapterSep::Period => '.',
+                ChapterSep::Colon => ':',
+                ChapterSep::EmDash => '—',
+                ChapterSep::EnDash => '–',
+            });
+            ctx.fields.chapter_prefix = number;
+        }
         let w = sect.text_width();
         let x = sect.margin_left + sect.gutter;
         if let Some(id) = hid
@@ -559,6 +576,7 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
         }
     }
     ctx.fields.styleref = None;
+    ctx.fields.chapter_prefix.clear();
 }
 
 /// Mirrored margins: even pages have the inside margin (and gutter) on the right, so their

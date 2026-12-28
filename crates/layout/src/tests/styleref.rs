@@ -392,3 +392,26 @@ fn field_results_mirror_brackets_with_their_bidi_runs() {
     }
     assert_eq!(got, ["{ PAGE }", "(Chapter 1)", "12", "Part 1 (קרפ)", "א קרפ"]);
 }
+
+#[test]
+fn chapter_page_numbers_use_only_a_numbered_heading_on_this_page_or_before() {
+    use wordcraft_doc::section::ChapterSep;
+    crate::test_fonts();
+    let paras = [("Normal", "Preface", false), ("Heading1", "Start", true), ("Normal", "More", true), ("Heading1", "Next", true)];
+    let mut d = doc(&paras, &["PAGE", "NUMPAGES"]);
+    d.last_section.chapter_style = Some(1);
+    d.last_section.chapter_sep = Some(ChapterSep::EnDash);
+    d.last_section.page_num_format = NumFormat::LowerRoman;
+    assert_eq!(headers(&d)[1], ["ii", "4"], "an unnumbered heading has no chapter label");
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    for i in [1, 3] {
+        d.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+    }
+    let h = headers(&d);
+    assert_eq!(h[0], ["i", "4"], "no lookahead from the preface");
+    assert_eq!(h[1], ["1–ii", "4"]);
+    assert_eq!(h[2], ["1–iii", "4"]);
+    assert_eq!(h[3], ["2–iv", "4"]);
+    d.last_section.chapter_style = Some(2);
+    assert_eq!(headers(&d)[3], ["iv", "4"], "another heading level does not count");
+}
