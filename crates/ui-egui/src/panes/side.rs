@@ -69,7 +69,7 @@ fn row_menu(
 
 pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    let st = wordcraft_engine::cmd::format::state(&app.session);
+    let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     let cur = st.get("style").and_then(Value::as_str).unwrap_or("Normal").to_string();
     let current_name = app
         .session
@@ -111,10 +111,12 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     let source = keyed(&names, |name: &(usize, String)| name.0).with_text(|name: &(usize, String)| Cow::Borrowed(name.1.as_str()));
     let current = list.iter().position(|s| s.0 == cur);
     // The task pane's body scrolls, and a collection owns its own scroll: the list shows this many styles and scrolls
-    // the rest itself.
+    // the rest itself. Only a primary press picks a style: a right-click asks for the row's menu and a middle press
+    // applies nothing.
     let out = List::<usize>::new(tl!("Styles").to_owned())
         .max_rows(18)
         .select(SelectMode::Single)
+        .primary_picks(true)
         .row_menu()
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &source, &mut |key, _| {
@@ -123,17 +125,19 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
             ListRow::new(name.clone()).trailing(if *is_char { "a" } else { "¶" })
         });
     let mut asked = None;
+    let mut picked_style = None;
     for event in &out.events {
         match event {
-            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
-                if let Some((id, ..)) = keys.first().and_then(|k| list.get(*k)) {
-                    let _ = app.run("para.style", json!({"style": id}));
-                    app.canvas.focus_page(&ctx);
-                }
-            }
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => picked_style = keys.first().copied(),
             CollectionEvent::ContextMenu(request) => asked = Some(request.key),
             _ => {}
         }
+    }
+    if asked.is_none()
+        && let Some((id, ..)) = picked_style.and_then(|k| list.get(k))
+    {
+        let _ = app.run("para.style", json!({"style": id}));
+        app.canvas.focus_page(&ctx);
     }
     let menu_id = app.window_id("styles_row_menu");
     let entries = |row: usize| {

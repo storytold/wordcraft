@@ -78,7 +78,8 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .label(crate::tl!("Effects"))
                 .icon(IconId::new("effectsDesign"))
                 .show(ui);
-            Button::command(CommandRef::with_params("design.setDefault", json!({})))
+            // Asks first, as Word does; `design.setDefault` itself never asks (#4237).
+            Button::command(CommandRef::with_params("ui.dialog", json!({"name": "designSetDefault"})))
                 .label(crate::tl!("Set as Default"))
                 .icon(IconId::new("setDefault"))
                 .show(ui);

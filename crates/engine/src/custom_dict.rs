@@ -273,7 +273,7 @@ pub fn save_custom_dictionary(path: &Path, removed: &[String]) -> Result<(), Str
 }
 
 #[cfg(test)]
-pub(crate) use tests::{DICT_TEST_LOCK, TestDir};
+pub(crate) use tests::{DICT_TEST_LOCK, TestDir, dict_test_lock};
 
 #[cfg(test)]
 mod tests {
@@ -281,6 +281,11 @@ mod tests {
 
     /// Test lock serializing tests that access the global proofing dictionary.
     pub(crate) static DICT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Acquire [`DICT_TEST_LOCK`], recovering cleanly if an earlier test panicked while holding it.
+    pub(crate) fn dict_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        DICT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// RAII guard for temporary directories in dictionary tests.
     pub(crate) struct TestDir(pub(crate) std::path::PathBuf);

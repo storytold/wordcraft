@@ -1,5 +1,10 @@
 use super::{Arc, CmdError, CmdResult, Document, Pos, Selection, Session, StoryRef, Value, delete_selection, json, p, sel_result};
+use crate::cmd::insert::MAX_TABLE_ROWS;
+use crate::cmd::mailings::{CsvLimits, MAX_TEXT_BYTES};
 use wordcraft_doc::CharProps;
+use wordcraft_doc::table::MAX_COLS;
+
+const TABLE_LIMITS: CsvLimits = CsvLimits { fields: MAX_COLS, cells: MAX_TABLE_ROWS * MAX_COLS, text: MAX_TEXT_BYTES };
 
 /// Options › Language › Set as default: only the saved default proofing language (what future
 /// blank documents are written in), as Word's Set as Preferred. A setting, like `file.options`: the
@@ -159,11 +164,31 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(n) = p::str(v, "run") {
         let steps = s.macros.get(n).cloned().ok_or_else(|| CmdError::Params(format!("no macro `{n}`")))?;
-        for (id, params) in steps.iter().take(10_000) {
+        let mut completed = 0;
+        let open_at_start = s.documents();
+        let start = open_at_start.iter().find(|d| d.active).map(|d| d.id);
+        let open_before: Vec<u64> = open_at_start.iter().map(|d| d.id).collect();
+        for (index, (id, params)) in steps.iter().take(10_000).enumerate() {
             if id == "tools.macros" {
                 continue;
             }
-            s.run(id, params)?;
+            s.run(id, params).map_err(|error| {
+                // A failed step has already dropped its own queue: what is left is the earlier
+                // steps' Normal template changes, which a failed macro never writes.
+                let unsaved =
+                    if s.pending_template.is_empty() { "" } else { " (the default formatting changes of the completed steps were not saved)" };
+                // The failed macro closes the documents its earlier steps opened, with their
+                // unsaved edits and undo history; the document it started in keeps its edits.
+                // That cleanup runs only while the starting document is still open (a step that
+                // closed or replaced it leaves the new documents open), so say it only then.
+                let closed = if start.is_some_and(|id| s.is_open(id)) && s.documents().iter().any(|d| !open_before.contains(&d.id)) {
+                    " (the documents the completed steps opened are closed again, with their unsaved edits)"
+                } else {
+                    ""
+                };
+                CmdError::Failed(format!("Macro `{n}` stopped at step {} ({completed} completed): {error}{unsaved}{closed}", index + 1))
+            })?;
+            completed += 1;
         }
         return Ok(json!({"ran": n, "steps": steps.len()}));
     }
@@ -182,7 +207,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
         if a == b {
             return Err(CmdError::Params("select the content to save".into()));
         }
-        let frag = s.doc.copy_range(&a, &b);
+        let mut frag = s.doc.copy_range(&a, &b);
         if in_document {
             if name.trim().is_empty() {
                 return Err(CmdError::Params("a building block needs a name".into()));
@@ -199,6 +224,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
                 }),
             }
         } else {
+            frag.record_radio_origin(s.document_id());
             s.building_blocks.insert(name.to_string(), frag);
         }
     }
@@ -210,13 +236,17 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
     }
     if let Some(name) = p::str(v, "insert") {
         let frag = match s.building_blocks.get(name) {
-            Some(f) => f.clone(),
+            Some(f) => {
+                let mut frag = f.clone();
+                s.remap_pasted_radio_forms(&mut frag)?;
+                frag
+            }
             None => {
                 let e = document_entry(&s.doc, name, gallery).and_then(|i| s.doc.glossary.get(i));
                 let e = e.ok_or_else(|| CmdError::Params(format!("no Quick Part `{name}`")))?;
                 let blocks: Vec<_> = e.blocks.iter().map(|b| (**b).clone()).collect();
                 let media = s.doc.media_of_blocks(&blocks);
-                wordcraft_doc::edit::Fragment { blocks, parts: Default::default(), media }
+                wordcraft_doc::edit::Fragment::new(blocks, Default::default(), media)
             }
         };
         let at = delete_selection(s)?;
@@ -256,28 +286,41 @@ pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
     sel_result(s)
 }
 
+/// The most ranges `select.similar` returns; `runs` still counts every match.
+const MAX_SIMILAR_RANGES: usize = 500;
+
+/// Until separate selections are supported, select only the first match. Return the first
+/// [`MAX_SIMILAR_RANGES`] ranges so a caller can act on the matches without selecting the
+/// differently formatted text between; `truncated` says when more matches were left out.
 pub(super) fn select_similar(s: &mut Session, _: &Value) -> CmdResult {
     let f = s.sel.ordered().0;
     let target = s.doc.para_at(&f).map(|p| p.props_of_char(f.off).clone()).unwrap_or_default();
-    let mut first: Option<Pos> = None;
-    let mut last: Option<Pos> = None;
-    let mut count = 0;
+    let mut ranges = Vec::new();
     for path in s.doc.para_paths(f.story) {
         let Some(p) = s.doc.para(f.story, &path) else { continue };
         for (r, c) in p.run_ranges() {
             if *c == target {
-                count += 1;
-                if first.is_none() {
-                    first = Some(Pos { story: f.story, path: path.clone(), off: r.start });
-                }
-                last = Some(Pos { story: f.story, path: path.clone(), off: r.end });
+                ranges.push(Selection {
+                    anchor: Pos { story: f.story, path: path.clone(), off: r.start },
+                    focus: Pos { story: f.story, path: path.clone(), off: r.end },
+                });
             }
         }
     }
-    if let (Some(a), Some(b)) = (first, last) {
-        s.sel = Selection { anchor: a, focus: b };
+    let runs = ranges.len();
+    if let Some(first) = ranges.first() {
+        s.sel = first.clone();
+        // The same corners can belong to an old column or table-cell selection.
+        s.column = None;
+        s.column_mode = false;
+        s.pending = None;
     }
-    Ok(json!({"runs": count}))
+    if runs > 1 {
+        s.status = format!("Selected the first of {runs} runs with similar formatting; the others are not selected.");
+    }
+    let truncated = runs > MAX_SIMILAR_RANGES;
+    ranges.truncate(MAX_SIMILAR_RANGES);
+    Ok(json!({"runs": runs, "ranges": ranges, "truncated": truncated}))
 }
 
 /// Tools › Customize Keyboard: read and change the custom keyboard shortcuts (the session's
@@ -458,7 +501,14 @@ pub(super) fn customize_ribbon(s: &mut Session, v: &Value) -> CmdResult {
 pub(super) fn spreadsheet_rows(v: &Value) -> Result<Vec<Vec<String>>, CmdError> {
     // The CSV fallback is for an absent `values`; an explicit null is a malformed argument.
     let Some(values) = v.get("values") else {
-        return Ok(crate::cmd::mailings::parse_csv(p::str(v, "csv").unwrap_or("A,B,C\n1,2,3\n4,5,6")));
+        let rows = crate::cmd::mailings::parse_csv(p::str(v, "csv").unwrap_or("A,B,C\n1,2,3\n4,5,6"), &TABLE_LIMITS)
+            .map_err(|e| CmdError::Failed(format!("{e}; a table holds at most {MAX_TABLE_ROWS} rows of {MAX_COLS} columns")))?;
+        // A table holds so many rows: a longer list would lose its records quietly, because
+        // the table the command inserts is shorter than the list.
+        if rows.len() > MAX_TABLE_ROWS {
+            return Err(CmdError::Failed(format!("a table holds at most {MAX_TABLE_ROWS} rows")));
+        }
+        return Ok(rows);
     };
     let list = values.as_array().ok_or_else(|| CmdError::Params("`values` must be an array of rows".into()))?;
     if list.is_empty() || list.len() > 1000 {
@@ -485,7 +535,7 @@ pub(super) fn spreadsheet_rows(v: &Value) -> Result<Vec<Vec<String>>, CmdError> 
                 Value::Number(x) => x.to_string(),
                 Value::Bool(x) => x.to_string(),
                 Value::Null => String::new(),
-                _ => return Err(CmdError::Params(format!("`values` row {} holds a cell that is not text, a number or a boolean", r + 1))),
+                _ => return Err(CmdError::Params(format!("`values` row {} holds a cell that is not text, a number, a boolean or null", r + 1))),
             });
         }
         rows.push(out);

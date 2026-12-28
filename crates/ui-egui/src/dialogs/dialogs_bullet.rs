@@ -6,10 +6,9 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::{Radio, RadioGroup};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::DialogId;
-use craft::ui::display::{Picture, Text};
-use craft::ui::form::FieldGroup;
+use craft::ui::display::{Picture, PictureSize, Text};
 use craft::ui::layout_components::Row;
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::FormCx;
 use craft::ui::primitives::{ContentPainterCx, TextureCache};
 use craft::ui::runtime::env::Label;
@@ -20,7 +19,7 @@ use wordcraft_doc::props::Align;
 
 use super::dialogs_insert::symbol::SymbolRequest;
 use super::font::FontRequest;
-use super::host::{Asks, ChildAnswer, WordForm, open_form};
+use super::host::{Asks, ChildAnswer, Filed, WordForm, captioned, open_form};
 use crate::WordApp;
 
 /// The alignments the dialog offers: `para.defineBullet`'s `align` and their names.
@@ -183,6 +182,7 @@ impl DefineBulletForm {
                 }
             },
         )
+        .extent(PictureSize::Sample(ThumbSize::Large))
     }
 }
 
@@ -210,8 +210,8 @@ impl WordForm for DefineBulletForm {
         });
         let entries: Vec<Entry<String>> = ALIGNMENTS.iter().map(|(k, n)| Entry::new((*k).to_string(), Label::from(tl!(n)))).collect();
         let current = if self.align.is_empty() { "left".to_string() } else { self.align.clone() };
-        FieldGroup::new(Label::from(tl!("Alignment:"))).show(ui, |ui, _| {
-            let group = RadioGroup::new(Label::from(tl!("Alignment:")), Bind::given(current.clone())).show(ui, |ui, _| {
+        let group = captioned(ui, Label::from(tl!("Alignment:")), |name, ui| {
+            RadioGroup::new(name, Bind::given(current.clone())).show(ui, |ui, _| {
                 Row::new().show(ui, |ui, _| {
                     for e in &entries {
                         if let (Some(id), label) = (e.value(), e.label()) {
@@ -219,12 +219,12 @@ impl WordForm for DefineBulletForm {
                         }
                     }
                 });
-            });
-            if let Some(a) = group.output.value().cloned() {
-                self.align = a;
-            }
+            })
         });
-        FieldGroup::new(Label::from(tl!("Preview"))).show(ui, |ui, _| {
+        if let Some(a) = group.and_then(|g| g.output.value().cloned()) {
+            self.align = a;
+        }
+        captioned(ui, Label::from(tl!("Preview")), |_, ui| {
             self.preview().show(ui);
         });
         self.ch.chars().count() == 1
@@ -233,6 +233,13 @@ impl WordForm for DefineBulletForm {
     fn commands(&self) -> Vec<(String, Value)> {
         // A bad size is the command's error: the dialog's held refusal shows it and stays open.
         vec![("para.defineBullet".into(), self.params())]
+    }
+
+    /// Once the bullet is applied it goes first in the Bullet Library (#11245).
+    fn applied(&mut self, app: &mut WordApp, filed: Filed, outcome: Result<&[Value], &str>) {
+        if filed == Filed::Ok && outcome.is_ok() {
+            crate::bullet_library::add(&mut app.ui.bullet_library, self);
+        }
     }
 
     fn answer(&mut self, answer: ChildAnswer) {
@@ -379,5 +386,28 @@ mod tests {
         assert_eq!(open.last().unwrap().id, id);
         let back = form_of(&h, id).unwrap();
         assert_eq!((back.ch.as_str(), back.align.as_str()), ("▪", "center"));
+    }
+
+    /// #11245: OK puts the bullet first in the Bullet Library; the same one again moves to the front
+    /// instead of repeating, and a refused definition adds nothing.
+    #[test]
+    fn ok_adds_the_bullet_to_the_library_once() {
+        let mut h = harness(app_with_bullet());
+        h.run_steps(3);
+        let mut define = |ch: &str, size: &str| {
+            let id = crate::dialogs::open(h.state_mut(), "defineBullet", &json!({})).unwrap();
+            h.run_steps(3);
+            set(&mut h, id, "ch", json!(ch));
+            set(&mut h, id, "size", json!(size));
+            confirm(&mut h, id);
+            crate::bullet_library::shown(&h.state().ui.bullet_library).into_iter().map(|d| d.ch).collect::<Vec<_>>()
+        };
+        define("†", "");
+        let two = define("‡", "");
+        assert_eq!(two[..2], ["‡", "†"]);
+        let again = define("†", "");
+        assert_eq!(again[..2], ["†", "‡"], "defined again: moved to the front");
+        assert_eq!(again.len(), two.len(), "and not repeated");
+        assert_eq!(define("§", "abc"), again, "a refused definition is not added");
     }
 }

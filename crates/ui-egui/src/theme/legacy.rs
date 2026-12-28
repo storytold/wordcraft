@@ -486,9 +486,6 @@ impl Tokens {
             page_line: Color32::from_rgb(0x6E, 0x6E, 0x6E),
         }
     }
-    pub fn get(ctx: &egui::Context) -> Tokens {
-        if ctx.global_style().visuals.dark_mode { Tokens::dark() } else { Tokens::light() }
-    }
 }
 
 /// Add `faces` after every other font of the interface families.

@@ -6,12 +6,19 @@ license.workspace = true
 publish = false
 description = "WordCraft command line: convert, inspect, render, run commands, MCP server"
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "wordcraft-cli"
 path = "src/main.rs"
 
 [lints]
 workspace = true
+
+# Files of other crates that this crate's tests read: a pull request that changes them runs these tests too.
+[package.metadata.craft]
+reads = ["crates/validate/corpus/calibration"]
 
 [dependencies]
 wordcraft-doc = { workspace = true }
@@ -22,9 +29,17 @@ wordcraft-zotero = { workspace = true }
 wordcraft-validate = { workspace = true }
 serde_json = { workspace = true }
 sys-locale = "0.3"
+# The system region's decimal mark (craft-i18n); already in the graph through wordcraft-mcp.
+craft = { workspace = true }
+thiserror = { workspace = true }
+clap = { workspace = true }
 
 [dev-dependencies]
+craft-image-codecs = { workspace = true }
 wordcraft-fonts = { workspace = true }
 wordcraft-geom = { workspace = true, features = ["image"] }
 image = { workspace = true }
 craft-zip = { workspace = true }
+# The completions and man pages (examples/man-and-completions.rs), generated from the clap definition.
+clap_complete = { workspace = true }
+clap_mangen = { workspace = true }

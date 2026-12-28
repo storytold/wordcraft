@@ -9,6 +9,7 @@ on:
       - 'craft-i18n.rev'
       - 'apps/wordcraft/**'
       - 'apps/wordcraft-web/**'
+      - 'crates/engine/src/file_access.rs'
       - 'crates/ui-egui/**'
       - '.github/workflows/printing.yml'
   push:
@@ -18,6 +19,7 @@ on:
       - 'craft-i18n.rev'
       - 'apps/wordcraft/**'
       - 'apps/wordcraft-web/**'
+      - 'crates/engine/src/file_access.rs'
       - 'crates/ui-egui/**'
       - '.github/workflows/printing.yml'
   workflow_dispatch:
@@ -25,37 +27,75 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR branch cancels its older run. On main the running one finishes, because only
+# a finished gate leg saves the dependency cache; of the runs waiting behind it, the newest is kept.
 concurrency:
   group: printing-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The print host and UI tests on Windows and macOS, through the suite's shared gate: it checks out
   # craft-i18n (craft-i18n.rev) and craft-fonts. Linux is not repeated here: ci.yml's gate runs
   # `cargo xtask ci` there, which already covers fmt, workspace clippy, every test and the wasm build.
-  native:
+  # Two jobs, because only the Windows one keeps compiled workspace crates: the shared gate sets their
+  # files' times with GNU `touch`, which macOS does not have.
+  windows:
     name: Print
+    # `cache-replace` needs `actions: write` to delete cache entries. The gate's jobs that run a pull
+    # request's code set `contents: read` themselves.
+    permissions:
+      contents: read
+      actions: write
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
-      os: '["windows-latest","macos-latest"]'
-      timeout-minutes: 90
+      os: '["windows-latest"]'
+      # A Windows gate leg without a cache can take over 90 minutes, and a leg that times out saves none.
+      timeout-minutes: 120
       # The catalogs include CJK interface languages, so the UI tests need the suite's fonts, as in
       # the gate (same commit as ci.yml and release.yml).
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      craft-fonts-ref: c1db6d1a8ed772191241c3d185e2104be84d8691
       # No nextest: the tests run with cargo test, as before.
       tools: ""
       # Its own cache, apart from ci.yml's gate, which builds the whole workspace.
       cache-version: v1-printing
+      # As in ci.yml: the cache also keeps the compiled workspace crates, and a run on main deletes the
+      # entry it replaces. The two crates' test programs are linked again for every change anyway.
+      cache-workspace-crates: true
+      cache-replace: true
+      cache-drop-executables: wordcraft wordcraft-ui-egui
+      # The lint legs keep no cache: a cold lint leg is still shorter than its gate leg.
+      lint-cache: false
       # Test binaries without debug info: they link faster and shrink to about a third, and panics
       # keep their file:line.
       dev-strip: true
       # Clippy on its own leg beside the tests, off their critical path. fmt is platform-independent
-      # and runs in ci.yml. The web app's wasm build, once: ci.yml's `cargo xtask wasm` checks the
-      # library crates and ui-egui, not apps/wordcraft-web.
+      # and runs in ci.yml.
+      lint-command: cargo clippy -p wordcraft -p wordcraft-ui-egui --all-targets --locked -- -D warnings
+      # Both test commands name the same packages, so the second one finds everything built. A leg that
+      # saves the cache lists the build units it used (`CRAFT_CACHE_UNITS`); the gate keeps only those.
+      command: |
+        record() { if [ -n "${CRAFT_CACHE_UNITS:-}" ]; then cargo "$@" --no-run --message-format json-render-diagnostics >> "$CRAFT_CACHE_UNITS"; fi; }
+        record test -p wordcraft -p wordcraft-ui-egui --locked
+        cargo test -p wordcraft -p wordcraft-ui-egui --locked
+        record test -p wordcraft -p wordcraft-ui-egui -p wordcraft-engine --lib --locked
+        cargo test -p wordcraft -p wordcraft-ui-egui -p wordcraft-engine --lib --locked -- file_access::tests
+
+  # As above, where the comments are; its cache keeps the dependencies only.
+  macos:
+    name: Print
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["macos-latest"]'
+      timeout-minutes: 120
+      craft-fonts-ref: c1db6d1a8ed772191241c3d185e2104be84d8691
+      tools: ""
+      cache-version: v1-printing
+      lint-cache: false
+      dev-strip: true
+      # The web app's wasm build, once: ci.yml's `cargo xtask wasm` checks the library crates and
+      # ui-egui, not apps/wordcraft-web.
       lint-command: |
         cargo clippy -p wordcraft -p wordcraft-ui-egui --all-targets --locked -- -D warnings
-        if [ "$RUNNER_OS" = macOS ]; then
-          cargo check -p wordcraft-web --target wasm32-unknown-unknown --locked
-        fi
+        cargo check -p wordcraft-web --target wasm32-unknown-unknown --locked
       command: cargo test -p wordcraft -p wordcraft-ui-egui --locked

@@ -149,6 +149,7 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("ro", &["ro", "ro-RO", "ro-MD"], Some("Română")),
     ("sl", &["sl", "sl-SI", "SL-si"], Some("Slovenščina")),
     ("bs", &["bs", "bs-BA", "bs-Latn-BA"], Some("Bosanski")),
+    ("hi", &["hi", "hi-IN", "hi_IN.UTF-8", "hi-Deva-IN"], Some("हिन्दी")),
     ("ar", &["ar", "ar-MA", "ar_EG.UTF-8", "AR-sa", "ar-Arab-AE"], None),
 ];
 
@@ -356,16 +357,42 @@ fn the_languages_offered_are_the_embedded_ones_of_the_list() {
 /// read the file; the manifest has to name it itself).
 #[test]
 fn the_flatpak_manifest_pins_the_craft_i18n_rev() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let rev = std::fs::read_to_string(root.join("craft-i18n.rev")).unwrap();
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let rev = std::fs::read_to_string(here.join("../../craft-i18n.rev")).unwrap();
     let rev = rev.trim();
     assert!(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()), "craft-i18n.rev holds one full SHA: {rev:?}");
-    let manifest = std::fs::read_to_string(root.join("packaging/linux/flatpak/ai.storyteller.wordcraft.yml")).unwrap();
+    let manifest = std::fs::read_to_string(here.join("../../packaging/linux/flatpak/ai.storyteller.wordcraft.yml")).unwrap();
     let source = manifest.split("url: https://github.com/storytold/craft-i18n").nth(1).expect("a craft-i18n git source");
     let source = source.split("- type:").next().unwrap_or(source);
     let commit = source.lines().find_map(|l| l.trim().strip_prefix("commit:")).expect("the craft-i18n source pins a commit");
     assert_eq!(commit.trim().trim_matches(['\'', '"']), rev);
     assert!(manifest.contains("CRAFT_I18N_DIR: /run/build/wordcraft/craft-i18n"), "the build embeds the catalogs");
+}
+
+/// The macOS bundle declares the registered UI languages for AppKit's system dialogs.
+#[test]
+fn the_macos_bundle_declares_the_registered_languages() {
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plist = std::fs::read_to_string(here.join("../../packaging/macos/Info.plist.in")).unwrap();
+    let (_, localizations) = plist.split_once("<key>CFBundleLocalizations</key>").expect("CFBundleLocalizations key");
+    let localizations = localizations.trim_start().strip_prefix("<array>").expect("CFBundleLocalizations array");
+    let (localizations, _) = localizations.split_once("</array>").expect("end of CFBundleLocalizations array");
+    let mut declared = std::collections::BTreeSet::new();
+    for entry in localizations.split("<string>").skip(1) {
+        let (tag, _) = entry.split_once("</string>").expect("end of localization tag");
+        assert!(declared.insert(tag), "duplicate CFBundleLocalizations entry: {tag}");
+    }
+    let expected: std::collections::BTreeSet<_> = LANGUAGES
+        .iter()
+        .map(|language| match language.code {
+            "zh-hans" => "zh-Hans",
+            "zh-hant" => "zh-Hant",
+            "pt-br" => "pt-BR",
+            "sr-latn" => "sr-Latn",
+            code => code,
+        })
+        .collect();
+    assert_eq!(declared, expected, "CFBundleLocalizations must match LANGUAGES");
 }
 
 /// A right-to-left test language whose catalog is `source`, bound as the current language.

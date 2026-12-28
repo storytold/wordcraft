@@ -1,0 +1,1 @@
+- 2026-12-10 · An invalid record range can no longer expand a merge to the whole list. Readiness estimates unchanged.
