@@ -283,6 +283,14 @@ impl Session {
         {
             result = Err(CmdError::Disabled(format!("{id}: only the editable regions of this protected document can change")));
         }
+        if !elsewhere
+            && result.is_ok()
+            && !replaces_document
+            && let Some((before, ..)) = &before_doc
+            && crate::cmd::references::manual_toc_change(id, before, &self.doc)
+        {
+            result = Err(CmdError::Disabled(format!("{id}: the table of contents is protected against manual changes")));
+        }
         // The undo baseline includes enforced tracking for a successful command.
         // When the command fails, restore the document's original tracking setting.
         if forced_tracking

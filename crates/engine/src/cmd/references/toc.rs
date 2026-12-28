@@ -274,9 +274,13 @@ fn tc_entries(p: &Paragraph, path: &Path, id: Option<&str>, levels: (u8, u8), v:
 /// The TOC block range in the body: the paragraph holding the TOC field and the TOC entries after
 /// it. A TOC with `\c` is a table of figures, kept by the generated lists.
 pub(super) fn toc_range(s: &Session) -> Option<(usize, usize)> {
-    let start = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| toc_field(p).is_some()))?;
+    toc_range_in(&s.doc)
+}
+
+fn toc_range_in(doc: &wordcraft_doc::Document) -> Option<(usize, usize)> {
+    let start = doc.body.iter().position(|b| b.as_para().is_some_and(|p| toc_field(p).is_some()))?;
     let mut end = start;
-    while let Some(Block::Para(p)) = s.doc.body.get(end + 1).map(|b| &**b) {
+    while let Some(Block::Para(p)) = doc.body.get(end + 1).map(|b| &**b) {
         if p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading") {
             end += 1;
         } else {
@@ -284,6 +288,17 @@ pub(super) fn toc_range(s: &Session) -> Option<(usize, usize)> {
         }
     }
     Some((start, end))
+}
+
+/// Compare the generated blocks even if an edit above the table moved it.
+/// Replace All can touch the table with the selection somewhere else.
+pub(crate) fn manual_toc_change(id: &str, before: &wordcraft_doc::Document, after: &wordcraft_doc::Document) -> bool {
+    if !before.settings.protect_toc || matches!(id, "references.toc" | "references.updateToc" | "references.removeToc" | "references.updateFields") {
+        return false;
+    }
+    let Some((start, end)) = toc_range_in(before) else { return false };
+    let Some((new_start, new_end)) = toc_range_in(after) else { return true };
+    before.body[start..=end] != after.body[new_start..=new_end]
 }
 
 /// The TOC title Word's table keeps above a section break (#4041): the TOC field's paragraph at
@@ -479,10 +494,20 @@ pub(super) fn cached_toc_tabs(s: &Session) -> Vec<(String, Vec<TabStop>)> {
 }
 
 pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
+    let Some(value) = v.get("protected") else { return build_toc(s, v) };
+    let protected = value.as_bool().ok_or_else(|| CmdError::Params("`protected` must be a boolean".into()))?;
+    let mut result = if v.as_object().is_some_and(|m| m.len() == 1) && toc_range(s).is_some() { sel_result(s)? } else { build_toc(s, v)? };
+    s.doc.settings.protect_toc = protected;
+    result["protected"] = Value::Bool(protected);
+    result["protectionFormat"] = Value::String("nativeJson".into());
+    Ok(result)
+}
+
+fn build_toc(s: &mut Session, v: &Value) -> CmdResult {
     let title = checked_title(v)?.unwrap_or("Contents").to_string();
     let tabs = cached_toc_tabs(s);
     range_toc_to_field(s)?;
-    let replace = v.as_object().is_some_and(|m| !m.is_empty());
+    let replace = v.as_object().is_some_and(|m| m.keys().any(|key| key != "protected"));
     // Replacing a table puts the new one where the old one was, in place of an empty paragraph.
     let mut placeholder = false;
     let at = match toc_range(s) {
