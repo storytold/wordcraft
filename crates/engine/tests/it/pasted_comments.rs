@@ -340,3 +340,116 @@ fn a_copy_of_a_comment_with_one_marker_has_a_comment_of_its_own() {
     let copy = the_copy(&mut s, 0);
     assert_eq!(copy["text"], "Original comment.");
 }
+
+/// Cut text takes its comment with it whatever happened to the comment in between: editing the
+/// comment's text gives its paragraphs new stamps, which says nothing about text that was moved.
+#[test]
+fn cut_text_keeps_its_comment_when_the_comment_was_edited_before_the_paste() {
+    let (mut s, original) = commented();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.cut", json!({}));
+    run(&mut s, "review.editComment", json!({"id": original, "text": "Changed."}));
+    run(&mut s, "edit.paste", json!({}));
+    let (on_text, replies) = listed(&mut s);
+    assert_eq!((ids(&on_text), on_text.len(), replies.len()), (BTreeSet::from([original]), 1, 1), "{on_text:?}");
+    assert!(!on_text[0]["anchor"].is_null(), "the comment is on the pasted text: {on_text:?}");
+    assert_eq!(on_text[0]["text"], "Changed.");
+}
+
+/// Where the markers of comment `id` are in the body's first paragraph: the start's offset and
+/// the offset after the end.
+fn range_of(s: &Session, id: u32) -> (usize, usize) {
+    let para = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let at = |want: &InlineObject| para.object_offsets().into_iter().find(|off| para.object_at(*off) == Some(want)).unwrap();
+    (at(&InlineObject::CommentStart { id }), at(&InlineObject::CommentEnd { id }) + '\u{fffc}'.len_utf8())
+}
+
+/// A copy's comment is a story outside every editable region; the paste that brings it is inside
+/// one, and goes through as it did when it brought only markers. A new comment is still refused.
+#[test]
+fn a_copy_pasted_inside_an_editable_region_of_a_protected_document_has_a_comment_of_its_own() {
+    let (mut s, original) = commented();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "review.restrict", json!({"exception": "add"}));
+    run(&mut s, "review.restrict", json!({"mode": "readOnly"}));
+    let (from, to) = range_of(&s, original as u32);
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": from}, "focus": {"block": 0, "off": to}}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.set", json!({"pos": wordcraft_doc::Pos::body(0, to)}));
+    run(&mut s, "edit.paste", json!({}));
+    the_copy(&mut s, original);
+
+    run(&mut s, "select.text", json!({"text": "Gamma"}));
+    assert!(s.run("review.newComment", &json!({"text": "Another."})).is_err(), "read only: no new comment");
+    let (on_text, _) = listed(&mut s);
+    assert_eq!(on_text.len(), 2);
+}
+
+/// A reply from a file can have a range of its own. A copy that holds it, and not the whole range
+/// of the comment it answers, brings no comment: the reply's copy would join the original
+/// discussion.
+#[test]
+fn a_reply_is_not_copied_without_the_comment_it_answers() {
+    use wordcraft_doc::{Comment, PartKind, Pos};
+    let mut doc = Document::from_text("Alpha Beta Gamma.");
+    for (id, text, parent) in [(0, "Original comment.", None), (1, "A reply.", Some(0))] {
+        let part = doc.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text(text, Default::default()))]);
+        doc.comments.insert(id, Comment { author: "Them".into(), part, parent, ..Comment::default() });
+    }
+    // The comment is on "Alpha Beta", the reply on "Beta".
+    for (off, marker) in [
+        (10, InlineObject::CommentEnd { id: 1 }),
+        (10, InlineObject::CommentEnd { id: 0 }),
+        (6, InlineObject::CommentStart { id: 1 }),
+        (0, InlineObject::CommentStart { id: 0 }),
+    ] {
+        doc.insert_object(&Pos::body(0, off), marker, &Default::default()).unwrap();
+    }
+    let mut s = Session::new(doc);
+    let (from, _) = range_of(&s, 1);
+    let end = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": from}, "focus": {"block": 0, "off": end}}));
+    run(&mut s, "edit.copy", json!({}));
+    paste_in_a_new_paragraph(&mut s);
+    let (on_text, replies) = listed(&mut s);
+    assert_eq!((on_text.len(), replies.len()), (1, 1), "the discussion is as it was: {on_text:?} {replies:?}");
+}
+
+/// Remove Header leaves the header's story in the document, where nothing shows it. Its markers
+/// are no other copy of the comment: text copied from it brings the one comment along.
+#[test]
+fn a_copy_from_a_header_that_was_removed_keeps_the_one_comment() {
+    let mut s = Session::new(Document::new());
+    run(&mut s, "text.insert", json!({"text": "Body."}));
+    run(&mut s, "insert.header", json!({"text": "Header words"}));
+    let original = comment_on(&mut s, "Header");
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "insert.closeHeader", json!({}));
+    run(&mut s, "insert.removeHeader", json!({}));
+    let (on_text, _) = listed(&mut s);
+    assert!(on_text[0]["anchor"].is_null(), "the header is gone: {on_text:?}");
+    paste_in_a_new_paragraph(&mut s);
+    let (on_text, replies) = listed(&mut s);
+    assert_eq!((ids(&on_text), on_text.len(), replies.len()), (BTreeSet::from([original]), 1, 1), "{on_text:?}");
+    assert_eq!(on_text[0]["anchor"]["story"], json!(StoryRef::Body), "{on_text:?}");
+}
+
+/// The Spike keeps what tells the collected comment from a later one with its id, as a copy does.
+#[test]
+fn the_spike_does_not_copy_a_later_comment_with_the_deleted_ones_id() {
+    let (mut s, original) = commented();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.spike", json!({}));
+    run(&mut s, "review.deleteComment", json!({"id": original}));
+    run(&mut s, "text.insert", json!({"text": "Other words."}));
+    run(&mut s, "select.text", json!({"text": "Other"}));
+    let later = run(&mut s, "review.newComment", json!({"text": "A later comment."}))["id"].as_u64().unwrap();
+    assert_eq!(later, original, "the id is used again");
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "edit.insertSpike", json!({}));
+    let (on_text, replies) = listed(&mut s);
+    assert_eq!((ids(&on_text), on_text.len(), replies.len()), (BTreeSet::from([later]), 1, 0), "{on_text:?}");
+    assert_eq!(on_text[0]["anchor"]["path"], json!([0]), "on its own text only: {on_text:?}");
+}

@@ -79,16 +79,19 @@ impl Document {
     /// text box stories `parts` that come with it), as Word does for a paste:
     ///
     /// - a marker whose comment this document doesn't have is taken out, so it can't attach
-    ///   itself to a later comment that gets the same id. A later comment that has the id already
-    ///   is told from the copied one by `marks`, the fragment's [`Fragment::comment_marks`];
+    ///   itself to a later comment that gets the same id;
     /// - markers this document's text has no other copy of stay as they are: the text was cut or
-    ///   moved, and its comment moves with it (text in a tracked deletion doesn't count, nor
-    ///   does the text of a text box that is in one or that nothing shows any more);
+    ///   moved, and its comment moves with it, also when the comment's text was changed since
+    ///   (text in a tracked deletion doesn't count, nor does the text of a text box that is in
+    ///   one, nor that of a story nothing shows any more, such as a removed header);
     /// - markers the document's text still has too are a copy. A copy that holds the whole
     ///   commented range (every marker the comment has here) gets a comment of its own: the same
     ///   author, date and text, and copies of the replies, under new ids. A copy that holds one
     ///   end of the range only leaves the comment behind, and the copied marker is taken out
-    ///   (Word 16.118 for Mac does both for a paste in the same document).
+    ///   (Word 16.118 for Mac does both for a paste in the same document). A comment here that
+    ///   isn't the one copied, a later one given its id, is told from it by `marks`, the
+    ///   fragment's [`Fragment::comment_marks`], and the copied markers are taken out. A reply
+    ///   with a range of its own is copied with the comment it answers only.
     ///
     /// Returns the new id of each comment copied, for [`Document::drop_unplaced_comments`].
     pub(super) fn own_pasted_comments(
@@ -111,9 +114,9 @@ impl Document {
         // Text cut while changes are tracked is still here, as a deletion: its markers don't
         // count, so pasting it moves its comment as an untracked cut and paste does. Nor does the
         // text of a text box that was cut so, or that this paste replaced (its story is here
-        // until the command ends).
-        let rooted = self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| *id);
-        let roots: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(rooted.map(StoryRef::Part)).collect();
+        // until the command ends), nor a story nothing shows (Remove Header leaves the header's).
+        let box_story = |s: &StoryRef| matches!(s, StoryRef::Part(id) if self.parts.get(id).is_some_and(|p| p.kind == PartKind::TextBox));
+        let roots: Vec<StoryRef> = self.shown_stories().into_iter().filter(|s| !box_story(s)).collect();
         let boxes = self.box_stories(roots.iter().filter_map(|s| self.story(*s)).flatten().map(Arc::as_ref), true);
         let stories = roots.iter().copied().chain(boxes.into_iter().map(StoryRef::Part));
         for b in stories.filter_map(|s| self.story(s)).flatten() {
@@ -126,7 +129,11 @@ impl Document {
             // The whole of what the comment hangs from: a comment from a file may have one marker.
             let whole = (pasted.starts.contains(&id) || !here.starts.contains(&id)) && (pasted.ends.contains(&id) || !here.ends.contains(&id));
             let text = self.comments.get(&id).map(|c| paragraph_stamps(self, c.part));
-            if text.is_none() || marks.get(&id).is_some_and(|m| text.as_ref() != Some(m)) {
+            // Only a copy is checked against the stamps: an edit to the comment's text changes
+            // them, and text that was cut keeps its comment all the same. A later comment given
+            // the id has markers of its own in the text, so its markers make this a copy.
+            let stale = again && marks.get(&id).is_some_and(|m| text.as_ref() != Some(m));
+            if text.is_none() || stale {
                 gone.insert(id);
             } else if again && whole {
                 copied.push(id);
@@ -134,7 +141,11 @@ impl Document {
                 gone.insert(id);
             }
         }
-        let new = self.copy_comments(&copied);
+        // A reply goes with the comment it answers, which `copy_comments` follows down from the
+        // comment: copied by itself it would answer the original.
+        let answers = |id: &u32| self.comments.get(id).and_then(|c| c.parent).is_some_and(|p| self.comments.contains_key(&p));
+        let roots: Vec<u32> = copied.iter().copied().filter(|id| !answers(id)).collect();
+        let new = self.copy_comments(&roots);
         gone.extend(copied.into_iter().filter(|id| !new.contains_key(id)));
         if new.is_empty() && gone.is_empty() {
             return new;
@@ -173,14 +184,19 @@ impl Document {
             each_para(b, 0, &mut |p| placed.add(&p.objects, None));
         }
         let made: BTreeSet<u32> = new.values().copied().collect();
-        let mut kept: BTreeSet<u32> = placed.ids().filter(|id| made.contains(id)).collect();
-        loop {
-            let answers = |id: &&u32| self.comments.get(id).and_then(|c| c.parent).is_some_and(|p| kept.contains(&p));
-            let more: Vec<u32> = made.iter().filter(|id| !kept.contains(id)).filter(answers).copied().collect();
-            if more.is_empty() {
-                break;
+        let mut replies: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for id in &made {
+            if let Some(parent) = self.comments.get(id).and_then(|c| c.parent) {
+                replies.entry(parent).or_default().push(*id);
             }
-            kept.extend(more);
+        }
+        // Each comment once, however long the chain of replies.
+        let mut kept = BTreeSet::new();
+        let mut queue: Vec<u32> = placed.ids().filter(|id| made.contains(id)).collect();
+        while let Some(id) = queue.pop() {
+            if kept.insert(id) {
+                queue.extend(replies.get(&id).into_iter().flatten().copied());
+            }
         }
         for id in made.difference(&kept) {
             if let Some(c) = self.comments.remove(id) {

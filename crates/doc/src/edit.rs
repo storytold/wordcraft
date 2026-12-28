@@ -48,7 +48,8 @@ pub struct Fragment {
     /// comment id. Comment ids are reused once a comment is deleted, and another document has ids
     /// of its own, so a paste takes a comment of this document for the one that was copied only
     /// when its text still has these stamps (#11741): a comment whose text was changed since the
-    /// copy isn't copied. A comment with no entry is known by its id.
+    /// copy isn't copied. Text that was cut keeps its markers whatever the stamps. A comment with
+    /// no entry is known by its id.
     #[serde(skip)]
     comment_marks: BTreeMap<u32, Vec<u64>>,
 }
@@ -279,6 +280,8 @@ impl Fragment {
                 self.parts.insert(*new, part);
             }
         }
+        // A comment id in both pieces keeps the later piece's stamps: the comment as it was last.
+        self.comment_marks.append(&mut piece.comment_marks);
         // The empty paragraph after the last mark is where the next piece starts.
         if self.blocks.len() >= 2 && matches!(self.blocks.last(), Some(Block::Para(p)) if p.is_empty()) {
             self.blocks.pop();
