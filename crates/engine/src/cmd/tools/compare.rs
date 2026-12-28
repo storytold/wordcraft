@@ -3524,7 +3524,14 @@ fn tok_source_props<'a>(t: Option<&Tok<'a>>) -> Option<&'a CharProps> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TOKEN_PROP_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn tok_props(t: Option<&Tok<'_>>, fallback: &CharProps) -> CharProps {
+    #[cfg(test)]
+    TOKEN_PROP_COPIES.with(|n| n.set(n.get() + 1));
     let c = match t {
         Some(Tok::Text { runs, .. }) => runs.first_props().unwrap_or(fallback),
         Some(Tok::Obj(_, props)) => props,
@@ -3752,6 +3759,44 @@ fn strip_char_props(c: &CharProps) -> CharProps {
     CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
 }
 
+/// Both sides already have revision marks stripped. Compare the owned formatting
+/// without cloning it again, leaving the revised link outside the tracked change.
+fn track_run_formatting(doc: &mut Document, ctx: &DiffCtx<'_>, mut old: CharProps, new: &mut CharProps) {
+    old.link = None;
+    let link = new.link.take();
+    new.fmt_change = fmt_prop_change(doc, ctx, old, new);
+    new.link = link;
+}
+
+/// Consecutive single-run matches from the same two source runs have identical
+/// output properties, including Combine's deletion marks. Reuse the tail directly
+/// so neither copying nor comparing formatting payloads costs work per word.
+fn extend_matched_run<'a>(
+    p: &mut Paragraph,
+    a: Option<&Tok<'a>>,
+    b: Option<&Tok<'a>>,
+    previous: Option<(&CharProps, &CharProps)>,
+    current: &mut Option<(&'a CharProps, &'a CharProps)>,
+) -> bool {
+    let (Some(Tok::Text { runs: TokRuns::Single(old), .. }), Some(Tok::Text { text, runs: TokRuns::Single(new) })) = (a, b) else {
+        return false;
+    };
+    if text.is_empty() || text.contains(OBJ) {
+        return false;
+    }
+    *current = Some((old, new));
+    if let Some((left, right)) = previous
+        && std::ptr::eq(left, *old)
+        && std::ptr::eq(right, *new)
+        && let Some(last) = p.runs.last_mut()
+    {
+        p.text.push_str(text);
+        last.len += text.len();
+        return true;
+    }
+    false
+}
+
 /// Emits an equal token (as compared) whose runs differ on either side: the revised text split at
 /// every run boundary of either side (original boundaries mapped through case folding and
 /// whitespace normalization), each slice with the revised run's formatting.
@@ -3805,7 +3850,7 @@ fn emit_same_multi(
         } else {
             let src = advance_run(runs_b, &mut idx_b, &mut acc_b, b0, fallback_b);
             let mut p_b = strip_char_props(src);
-            p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
+            track_run_formatting(doc, ctx, old_props, &mut p_b);
             let mut out_props = match mode {
                 Some(mode) => revised_seg_props(&p_b, src, mode),
                 None => p_b,
@@ -4001,7 +4046,11 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    let mut matched_runs = None;
     while let Some(&first) = ops.get(k) {
+        // Only the simple match below can renew this pair. Edits, objects, split
+        // runs and separator changes all end the previous stretch.
+        let previous = matched_runs.take();
         if first == Op::Same {
             let mode = revised_preserve_del.map(|del| RevisedDel { del, keep_ins: false });
             if keep_separators
@@ -4016,7 +4065,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             {
                 let (list_a, list_b) = (tok_run_list(text_a, runs_a), tok_run_list(text_b, runs_b));
                 emit_same_multi(doc, ctx, &mut p, (text_a, &list_a), (text_b, &list_b), (&fallback, &fallback_b), mode);
-            } else {
+            } else if !extend_matched_run(&mut p, ta.get(i), tb.get(j), previous, &mut matched_runs) {
                 // Equal as compared (perhaps up to case or spacing): the revised text, but the
                 // formatting of the run it stands for. For a document revised side that is the
                 // revised run, as issue #3749 prescribes ("Copy unchanged tokens from the revised
@@ -4030,7 +4079,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                     old_props
                 } else {
                     let mut p_b = tok_props(tb.get(j), &fallback_b);
-                    p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
+                    track_run_formatting(doc, ctx, old_props, &mut p_b);
                     let mut out_props = match (mode, tok_source_props(tb.get(j))) {
                         (Some(mode), Some(src)) => revised_seg_props(&p_b, src, mode),
                         _ => p_b,
@@ -4096,6 +4145,56 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #10835: many more matched words within the same runs should not copy their
+    /// properties for each word. A hunk or a change on either side ends a match.
+    #[test]
+    fn compare_matched_run_work_tracks_boundaries_instead_of_words() {
+        fn copies(words: usize) -> usize {
+            let prefix = "oak ".repeat(words);
+            let suffix = "pine ".repeat(words);
+            let old = CharProps { bold: Some(true), link: Some("#first".into()), ..Default::default() };
+            let new = CharProps { italic: Some(true), link: Some("#second".into()), ..Default::default() };
+            let mut a = Paragraph::with_text(&format!("{prefix}lost {suffix}end now"), old);
+            let mut b = Paragraph::with_text(&format!("{prefix}new {suffix}end now"), new);
+            a.format(a.text.len() - 7, a.text.len(), &|c| c.bold = None).unwrap();
+            b.format(b.text.len() - 3, b.text.len(), &|c| c.link = None).unwrap();
+            let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false, word_level_explicit: true };
+            let mut ctx = DiffCtx {
+                ins: 0,
+                del: 1,
+                preserve_del: None,
+                opts: &opts,
+                author: "Editor",
+                date: "2026-01-01T00:00:00Z",
+                budget: &mut 1_000_000,
+                char_fallbacks: &mut 0,
+                table_fallbacks: &mut 0,
+                changes: 0,
+                plain_revised: false,
+            };
+            TOKEN_PROP_COPIES.set(0);
+            let out = word_diff(&mut Document::new(), &a, &b, &mut ctx);
+            let mut kept = String::new();
+            for (range, props) in out.run_ranges() {
+                if props.ins.is_some() || props.del.is_some() {
+                    continue;
+                }
+                let text = &out.text[range];
+                kept.push_str(text);
+                let baseline = &props.fmt_change.as_ref().expect("changed formatting").old;
+                assert!(baseline.link.is_none());
+                for word in text.split_whitespace() {
+                    assert_eq!(baseline.bold == Some(true), matches!(word, "oak" | "pine"));
+                    assert_eq!(props.link.as_deref(), (word != "now").then_some("#second"));
+                }
+            }
+            assert_eq!(kept, format!("{prefix}{suffix}end now"));
+            TOKEN_PROP_COPIES.get()
+        }
+        let (short, long) = (copies(8), copies(128));
+        assert_eq!(long, short, "more words in the same runs should not require more token property copies");
+    }
 
     #[test]
     fn dropped_leading_whitespace_maps_onto_the_other_sides_whitespace() {
