@@ -636,8 +636,24 @@ impl WordApp {
             return;
         }
 
-        // The browser's picker needs the document bytes with the request.
-        match self.run("file.saveAs", json!({})) {
+        self.web_save_as_dialog(json!({}));
+    }
+
+    /// Save As with OpenDocument Text suggested for this request only (#3130).
+    pub(crate) fn save_as_odt_dialog(&mut self) {
+        let suggested = self.default_save_name();
+        let stem = suggested.rsplit_once('.').map_or(suggested.as_str(), |(stem, _)| stem);
+        let name = format!("{stem}.odt");
+        if self.browser_saves() {
+            self.web_save_as_dialog(json!({"path": name}));
+        } else {
+            let _ = self.save_as_named(name, AfterSave::Nothing);
+        }
+    }
+
+    // The browser's picker needs the document bytes with the request.
+    fn web_save_as_dialog(&mut self, params: Value) {
+        match self.run("file.saveAs", params) {
             Ok(_) => {
                 self.clear_save_as_error();
                 self.ui.backstage = false;
@@ -709,7 +725,10 @@ impl WordApp {
 
     /// Ask where to save, save there, then do `after`.
     pub(crate) fn save_as(&mut self, after: AfterSave) -> Asked {
-        let name = self.default_save_name();
+        self.save_as_named(self.default_save_name(), after)
+    }
+
+    fn save_as_named(&mut self, name: String, after: AfterSave) -> Asked {
         let mut req = PickRequest::save("document").file_name(name.clone()).save_as(true);
         req.filters = crate::save_types::save_filters(&name);
         let req = self.in_document_folder(req);

@@ -982,6 +982,45 @@ fn backstage_save_browse_native_dialog_lands_on_the_document() {
     assert!(h.state().has_document(), "the document stays open after Save");
 }
 
+/// #3130: ODT is visible before a picker opens. Choosing it applies to this save only.
+#[test]
+fn save_as_opendocument_from_the_keyboard_on_desktop_and_web() {
+    use egui::accesskit::Role;
+
+    for browser in [false, true] {
+        let files = Arc::new(if browser { ScriptedFiles::new().in_browser().saving_suggested() } else { ScriptedFiles::held() });
+        let mut a = app_with_files(&files);
+        a.run("text.insert", json!({"text": "Trip notes"})).unwrap();
+        let mut h = file_page(a, "saveAs");
+        let label = "OpenDocument Text (.odt)…";
+        h.get_by_role_and_label(Role::Button, label).focus();
+        h.run_steps(2);
+        assert!(h.get_by_role_and_label(Role::Button, label).is_focused());
+        h.key_press(egui::Key::Enter);
+        h.run_steps(5);
+        let requests = files.requests();
+        assert_eq!(requests.len(), 1);
+        let name = "Trip notes.odt";
+        assert_eq!(requests[0].file_name.as_deref(), Some(name));
+        assert!(requests[0].save_as);
+        if browser {
+            let bytes = files.file(std::path::Path::new(name)).expect("the browser received the document");
+            let saved = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
+            assert_eq!(saved.plain_text(wordcraft_doc::StoryRef::Body), "Trip notes");
+            assert!(!h.state().session.dirty);
+        } else {
+            assert_eq!(requests[0].filters[0].extensions, ["odt"]);
+            assert!(files.answer(Picked::Cancelled).is_some());
+            h.run_steps(4);
+            assert!(h.state().session.dirty);
+            assert!(h.state().session.path.is_none());
+            h.get_by_label("Browse…").click();
+            h.run_steps(3);
+            assert_eq!(files.requests()[1].file_name.as_deref(), Some("Trip notes.docx"));
+        }
+    }
+}
+
 /// The Web Browse button hands off one Save As with the document bytes. A cancelled
 /// browser request leaves the original document and its unsaved changes intact.
 #[test]

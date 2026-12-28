@@ -81,6 +81,10 @@ pub(super) fn save_as(ui: &mut Ui, app: &mut WordApp) {
     if clicked(&Button::new(label("Browse in WordCraft…")).id_salt("save-as-browse-own").show(ui)) {
         let _ = app.run("ui.fileBrowser", json!({"purpose": "save"}));
     }
+    let _ = Text::new(label("Choose OpenDocument Text to save in an open standard format.")).show(ui);
+    if clicked(&Button::new(label("OpenDocument Text (.odt)…")).id_salt("save-as-odt").show(ui)) {
+        app.save_as_odt_dialog();
+    }
     // A Word template in the user templates folder, which File › New lists under Personal (#2852).
     if clicked(
         &Button::new(label("Save as Word Template…"))
