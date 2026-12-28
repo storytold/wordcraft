@@ -376,6 +376,35 @@ fn typing_while_a_border_is_held_ends_the_drag() {
     assert_eq!(h.state().session.undo_depth(), depth, "the release applied no resize");
 }
 
+/// #10118: Tab, Shift+Tab, an arrow key or Select All while a border is held ends the drag too: each can move the
+/// selection, which picks the rows the release resizes, and Tab in the last cell adds a row.
+#[test]
+fn a_key_that_moves_the_selection_while_a_border_is_held_ends_the_drag() {
+    use egui::{Key, Modifiers};
+    for (modifiers, key) in
+        [(Modifiers::NONE, Key::Tab), (Modifiers::SHIFT, Key::Tab), (Modifiers::NONE, Key::ArrowDown), (Modifiers::COMMAND, Key::A)]
+    {
+        let mut h = table_window();
+        h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+        let a = cell(&mut h, 0, 0);
+        let y = a.y + a.h / 2.0;
+        let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+        h.event(egui::Event::PointerMoved(start));
+        steps(&mut h, 2);
+        button(&h, start, true);
+        h.app_frame();
+        h.event(egui::Event::PointerMoved(end));
+        steps(&mut h, 2);
+        assert!(h.state().canvas.table_resize.is_some(), "a drag is in progress");
+        h.key_press_modifiers(modifiers, key);
+        h.app_frame();
+        assert!(h.state().canvas.table_resize.is_none(), "{modifiers:?} {key:?} ended the drag");
+        button(&h, end, false);
+        steps(&mut h, 3);
+        assert_eq!(cell(&mut h, 0, 0).w, a.w, "{modifiers:?} {key:?}: the release applied no resize");
+    }
+}
+
 /// The table's left edge, under the resize arrow just outside it, drags the table in; the
 /// first column makes up the difference. The horizontal ruler has a marker on it too.
 #[test]

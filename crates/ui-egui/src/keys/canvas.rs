@@ -102,13 +102,17 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
             crate::crop::leave(app);
             continue;
         }
-        if drop_refused_replacement(app, e, &mut batch) || equation_input(app, ctx, pass, e, &mut batch) {
+        if drop_refused_replacement(app, e, &mut batch) {
             continue;
         }
         // Typing and editing keys reach the page while a border drag holds the press (#10118): the drag's release
-        // would look its border up again in the changed document, so the edit ends it.
-        if edits_document(e) {
+        // would look its border up again, in the rows selected then, so an input that changes either ends it. This
+        // comes before the equation takes its keys, which change the document too.
+        if outdates_border_drag(e) {
             crate::table_resize::drop_page_drag(app);
+        }
+        if equation_input(app, ctx, pass, e, &mut batch) {
+            continue;
         }
         handle_input(app, ctx, pass, e, &mut batch);
     }
@@ -182,16 +186,22 @@ fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> boo
     false
 }
 
-/// Whether the input changes the document's text: typed text, a deletion, a new paragraph, or an editing command
-/// that cuts, pastes, deletes, undoes or redoes.
-fn edits_document(e: &EditorInput) -> bool {
+/// Whether the input can change the document or the selection: typed text, a deletion, a new paragraph, Tab,
+/// Shift+Tab, a caret move, Escape, or an editing command other than Copy.
+fn outdates_border_drag(e: &EditorInput) -> bool {
     matches!(
         e,
         EditorInput::Text(_)
             | EditorInput::Delete { .. }
             | EditorInput::DeleteSurrounding { .. }
             | EditorInput::Newline { .. }
-            | EditorInput::Edit(EditCommand::Cut | EditCommand::Paste | EditCommand::Delete | EditCommand::Undo | EditCommand::Redo)
+            | EditorInput::Tab
+            | EditorInput::BackTab
+            | EditorInput::Move(..)
+            | EditorInput::Cancel
+            | EditorInput::Edit(
+                EditCommand::Cut | EditCommand::Paste | EditCommand::Delete | EditCommand::SelectAll | EditCommand::Undo | EditCommand::Redo
+            )
     )
 }
 
