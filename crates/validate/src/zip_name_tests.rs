@@ -64,3 +64,30 @@ fn unicode_comment_crc_matches_the_decoded_reader_bytes() {
         assert_eq!(name_crc32(&raw[..end]), raw_zip::crc32(&raw[..end]));
     }
 }
+
+/// Each Unicode Comment field checks the comment as the earlier ones replaced it, as the reader does.
+#[test]
+fn unicode_comment_fields_chain_like_zip() {
+    for (second_checks, accepted) in [(b"b", true), (b"a", false)] {
+        let mut record = Record::new(b"n", 0, b"");
+        for (current, replacement) in [(b"a", b"b"), (second_checks, b"c")] {
+            record.extra.extend(0x6375u16.to_le_bytes());
+            record.extra.extend(6u16.to_le_bytes());
+            record.extra.push(1);
+            record.extra.extend(raw_zip::crc32(current).to_le_bytes());
+            record.extra.extend(replacement);
+        }
+        // The writer emits no comments: splice one byte in after the single central record.
+        let mut bytes = build(&[record]);
+        let start = u32_at(&bytes, bytes.len() - 6).unwrap();
+        bytes.insert(bytes.len() - 22, b'a');
+        bytes[start as usize + 32] = 1;
+        let size_at = bytes.len() - 10;
+        let size = u32_at(&bytes, size_at).unwrap() + 1;
+        bytes[size_at..size_at + 4].copy_from_slice(&size.to_le_bytes());
+
+        let central = central_record(&bytes, start as usize).unwrap();
+        assert_eq!(reader_accepts_central_record(&central, u64::from(start)).is_some(), accepted);
+        assert_eq!(zip::ZipArchive::new(Cursor::new(bytes)).is_ok(), accepted);
+    }
+}

@@ -2869,13 +2869,18 @@ fn load_collided_content_types(entries: &[Entry], content_types: &mut ContentTyp
         if guard.exhausted() {
             // Keep the existing coverage note when the unanimity scan itself hits the limit.
             if can_merge {
-                acc.note(format!("[Content_Types].xml exceeded the XML {} budget; later declarations were not recorded", guard.budget()));
+                acc.note(format!(
+                    "scanning the competing [Content_Types].xml manifests exceeded the XML {} budget; later declarations were not recorded",
+                    guard.budget()
+                ));
                 acc.set_incomplete();
             }
             return;
         }
         if capped {
-            acc.note(format!("a competing [Content_Types].xml declares more than {declaration_cap} entries; later ones were not recorded"));
+            acc.note(format!(
+                "the competing [Content_Types].xml manifests declare more than {declaration_cap} entries between them; later ones were not recorded"
+            ));
             acc.set_incomplete();
             return;
         }
@@ -3021,19 +3026,22 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
     let mut count = 0usize;
     let mut capped = false;
     let mut seen = required_duplicate_keys.then(HashSet::new);
-    let (complete, _) = parse_opc_children(text, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
-        if !matches!(e.local_name().as_ref(), b"Default" | b"Override") {
-            return true;
-        }
-        if count >= cap {
-            capped = true;
-        } else {
-            record_content_type(e, ct, seen.as_mut());
-            count += 1;
-        }
-        !capped
-    });
-    ct.incomplete |= capped || !complete;
+    let (complete, inventory_complete) =
+        parse_opc_children(text, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
+            if !matches!(e.local_name().as_ref(), b"Default" | b"Override") {
+                return true;
+            }
+            if count >= cap {
+                capped = true;
+            } else {
+                record_content_type(e, ct, seen.as_mut());
+                count += 1;
+            }
+            !capped
+        });
+    // A competing manifest supplies duplicate evidence and merged types only when its inventory is
+    // certified (one `Types` root, no lost declaration). A lone manifest keeps what was delivered.
+    ct.incomplete |= capped || !complete || (required_duplicate_keys && !inventory_complete);
     (capped, count)
 }
 

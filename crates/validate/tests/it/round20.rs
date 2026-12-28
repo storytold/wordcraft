@@ -103,7 +103,7 @@ fn duplicate_orders(base: Vec<Record>, pair: Vec<Record>, keys: &[&str], extra: 
         let all: Vec<_> = base
             .iter()
             .chain(if reverse { pair.iter().rev().collect::<Vec<_>>() } else { pair.iter().collect() })
-            .map(|r| Record { name: r.name.clone(), flags: r.flags, extra: r.extra.clone(), body: r.body.clone() })
+            .map(|r| Record { name: r.name.clone(), flags: r.flags, method: r.method, extra: r.extra.clone(), body: r.body.clone() })
             .collect();
         let report = validate_bytes(&zipit(&all));
         assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
@@ -212,7 +212,13 @@ fn h6_negative_controls_p1n_p1o_p1u_p2d_p4_p5_p6_p11() {
         for reverse in [false, true] {
             let mut base = records(Doc::minimal());
             let pair = if reverse { [&b, &a] } else { [&a, &b] };
-            base.extend(pair.map(|r| Record { name: r.name.clone(), flags: r.flags, extra: r.extra.clone(), body: r.body.clone() }));
+            base.extend(pair.map(|r| Record {
+                name: r.name.clone(),
+                flags: r.flags,
+                method: r.method,
+                extra: r.extra.clone(),
+                body: r.body.clone(),
+            }));
             let report = validate_bytes(&zipit(&base));
             assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
             exact_rules(&report, &[]);

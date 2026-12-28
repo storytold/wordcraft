@@ -5,7 +5,7 @@
 //! verdict, finding multiset `(rule, part, message)`, `checks_run`, and coverage-note outcome.
 
 use crate::common::*;
-use crate::raw_zip::{self, Record};
+use crate::raw_zip::{self, Record, build_with_cd_order};
 use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
 
 fn rel(id: &str, kind: &str, target: &str) -> String {
@@ -67,69 +67,6 @@ fn suffix_manifest_displacement_keeps_prefix_relationships_in_both_orders() {
     for report in [&first, &last] {
         assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some(RELS)));
     }
-}
-
-/// Build a stored ZIP keeping local headers, offsets, and payloads fixed in `records` order while
-/// emitting central-directory headers in `cd_order`.
-fn build_with_cd_order(records: &[Record], cd_order: &[usize]) -> Vec<u8> {
-    assert_eq!(records.len(), cd_order.len());
-    let mut out = Vec::new();
-    let mut locals: Vec<(u32, u32, u32)> = Vec::with_capacity(records.len());
-    for r in records {
-        let offset = u32::try_from(out.len()).unwrap();
-        let size = u32::try_from(r.body.len()).unwrap();
-        let crc = raw_zip::crc32(&r.body);
-        let n = u16::try_from(r.name.len()).unwrap();
-        let e = u16::try_from(r.extra.len()).unwrap();
-        out.extend(0x04034b50u32.to_le_bytes());
-        for value in [20u16, r.flags, 0, 0, 0] {
-            out.extend(value.to_le_bytes());
-        }
-        for value in [crc, size, size] {
-            out.extend(value.to_le_bytes());
-        }
-        for value in [n, e] {
-            out.extend(value.to_le_bytes());
-        }
-        out.extend(&r.name);
-        out.extend(&r.extra);
-        out.extend(&r.body);
-        locals.push((offset, size, crc));
-    }
-    let cd_offset = u32::try_from(out.len()).unwrap();
-    let mut central = Vec::new();
-    for &idx in cd_order {
-        let r = &records[idx];
-        let (offset, size, crc) = locals[idx];
-        let n = u16::try_from(r.name.len()).unwrap();
-        let e = u16::try_from(r.extra.len()).unwrap();
-        central.extend(0x02014b50u32.to_le_bytes());
-        for value in [20u16, 20, r.flags, 0, 0, 0] {
-            central.extend(value.to_le_bytes());
-        }
-        for value in [crc, size, size] {
-            central.extend(value.to_le_bytes());
-        }
-        for value in [n, e, 0, 0, 0] {
-            central.extend(value.to_le_bytes());
-        }
-        central.extend(0u32.to_le_bytes());
-        central.extend(offset.to_le_bytes());
-        central.extend(&r.name);
-        central.extend(&r.extra);
-    }
-    let cd_size = u32::try_from(central.len()).unwrap();
-    out.extend(central);
-    out.extend(0x06054b50u32.to_le_bytes());
-    let count = u16::try_from(records.len()).unwrap();
-    for value in [0u16, 0, count, count] {
-        out.extend(value.to_le_bytes());
-    }
-    for value in [cd_size, cd_offset] {
-        out.extend(value.to_le_bytes());
-    }
-    out.extend(0u16.to_le_bytes());
-    out
 }
 
 fn permutations(items: &[usize]) -> Vec<Vec<usize>> {
@@ -1049,63 +986,11 @@ fn minor2_checks_run_sole_obligation_vs_partial_coverage() {
     }
 }
 
-/// Build a ZIP with per-record compression methods (stored local/CD bodies), emitting central
-/// directory headers in `cd_order` while keeping local headers, offsets, and payloads fixed.
+/// Build a ZIP with per-record compression methods, emitting central directory headers in
+/// `cd_order`.
 fn build_with_cd_order_and_methods(records: &[(&str, u16, &[u8])], cd_order: &[usize]) -> Vec<u8> {
-    assert_eq!(records.len(), cd_order.len());
-    let mut out = Vec::new();
-    let mut locals: Vec<(u32, u32, u32)> = Vec::with_capacity(records.len());
-    for &(name, method, body) in records {
-        let offset = u32::try_from(out.len()).unwrap();
-        let size = u32::try_from(body.len()).unwrap();
-        let crc = raw_zip::crc32(body);
-        let n = u16::try_from(name.len()).unwrap();
-        out.extend(0x04034b50u32.to_le_bytes());
-        for value in [20u16, 0, method, 0, 0] {
-            out.extend(value.to_le_bytes());
-        }
-        for value in [crc, size, size] {
-            out.extend(value.to_le_bytes());
-        }
-        for value in [n, 0u16] {
-            out.extend(value.to_le_bytes());
-        }
-        out.extend(name.as_bytes());
-        out.extend(body);
-        locals.push((offset, size, crc));
-    }
-    let cd_offset = u32::try_from(out.len()).unwrap();
-    let mut central = Vec::new();
-    for &idx in cd_order {
-        let (name, method, _) = records[idx];
-        let (offset, size, crc) = locals[idx];
-        let n = u16::try_from(name.len()).unwrap();
-        central.extend(0x02014b50u32.to_le_bytes());
-        for value in [20u16, 20, 0, method, 0, 0] {
-            central.extend(value.to_le_bytes());
-        }
-        for value in [crc, size, size] {
-            central.extend(value.to_le_bytes());
-        }
-        for value in [n, 0u16, 0, 0, 0] {
-            central.extend(value.to_le_bytes());
-        }
-        central.extend(0u32.to_le_bytes());
-        central.extend(offset.to_le_bytes());
-        central.extend(name.as_bytes());
-    }
-    let cd_size = u32::try_from(central.len()).unwrap();
-    out.extend(central);
-    out.extend(0x06054b50u32.to_le_bytes());
-    let count = u16::try_from(records.len()).unwrap();
-    for value in [0u16, 0, count, count] {
-        out.extend(value.to_le_bytes());
-    }
-    for value in [cd_size, cd_offset] {
-        out.extend(value.to_le_bytes());
-    }
-    out.extend(0u16.to_le_bytes());
-    out
+    let records: Vec<Record> = records.iter().map(|&(name, method, body)| Record { method, ..Record::new(name, 0, body) }).collect();
+    build_with_cd_order(&records, cd_order)
 }
 
 /// Round-3 Major A: package relationships (`_rels/.rels` + `/_rels/.rels`, no case collision) must
@@ -2932,4 +2817,179 @@ fn fix8_ref_header_bounded_content_type_rendering() {
             findings.first()
         );
     }
+}
+
+/// Validate `twins` after `base` in both archive orders and require one report.
+fn twin_report(base: &Doc, twins: [(&str, Vec<u8>); 2], label: &str) -> Report {
+    let [first, second] = twins;
+    let forward = validate_bytes(&build_with_pair(base, first.clone(), second.clone(), false));
+    let reverse = validate_bytes(&build_with_pair(base, first, second, true));
+    assert_order_invariant(&forward, &reverse, label);
+    forward
+}
+
+fn found(report: &Report, rule: &str) -> bool {
+    report.findings.iter().any(|f| f.rule == rule)
+}
+
+/// What one body of a colliding main part proves on its own is reported even when the other,
+/// empty body is the selected one (`word/Document.xml` sorts first).
+#[test]
+fn non_selected_twin_keeps_its_own_positive_evidence() {
+    let r = r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    let drawing = r#"<w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:docPr id="1" name="x"/></wp:inline></w:drawing></w:r>"#;
+    let blip = format!(
+        r#"<w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" {r} r:embed="rH"/></w:drawing></w:r></w:p>"#
+    );
+    let cases = [
+        ("ID-DOCPR-DUP", format!("<w:p>{drawing}{drawing}</w:p>")),
+        (
+            "ID-BOOKMARK-DUP",
+            r#"<w:p><w:bookmarkStart w:id="5" w:name="a"/><w:bookmarkEnd w:id="5"/><w:bookmarkStart w:id="5" w:name="b"/><w:bookmarkEnd w:id="5"/></w:p>"#
+                .to_string(),
+        ),
+        (
+            "ID-REVISION-DUP",
+            r#"<w:p><w:ins w:id="7" w:author="a"><w:r><w:t>x</w:t></w:r></w:ins><w:ins w:id="7" w:author="a"><w:r><w:t>y</w:t></w:r></w:ins></w:p>"#
+                .to_string(),
+        ),
+        ("REL-TYPED", blip),
+        ("CONTENTPART-TYPE", format!(r#"<w:p><w:r><w:contentPart {r} r:id="rC"/></w:r></w:p>"#)),
+        ("REF-HEADER", format!(r#"<w:sectPr><w:headerReference {r} w:type="default" r:id="rC"/></w:sectPr>"#)),
+    ];
+    let mut base = Doc::minimal();
+    base.set("word/data.xml", b"<a/>".to_vec());
+    base.set_doc_rels(
+        &(rel("rC", "customXml", "data.xml")
+            + r#"<Relationship Id="rH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="http://example.com/" TargetMode="External"/>"#),
+    );
+    for (rule, body) in cases {
+        let report = twin_report(&base, [("word/document.xml", document_xml(&body)), ("word/Document.xml", document_xml("<w:p/>"))], rule);
+        assert!(found(&report, rule), "{rule} proven by the non-selected body must be reported: {report:?}");
+    }
+}
+
+/// Colliding package relationships leave the document roots unproven, but a duplicate id inside
+/// one notes part needs no root.
+#[test]
+fn colliding_package_relationships_keep_within_part_duplicates() {
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+    base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+    let notes = r#"<w:footnote w:id="1"><w:p/></w:footnote>"#.repeat(2);
+    base.set("word/footnotes.xml", format!("<w:footnotes {NS}>{notes}</w:footnotes>"));
+    let root = rels_xml(&rel("rDoc", "officeDocument", "word/document.xml"));
+
+    let report = twin_report(&base, [("_rels/.rels", root.clone()), ("_rels/.Rels", root)], "root twins");
+
+    assert!(found(&report, "NOTE-DUP") && report.checks_run.contains(&"NOTE-DUP"), "{report:?}");
+    assert!(!report.checks_run.contains(&"REF-NOTE"), "owner joins stay skipped: {report:?}");
+}
+
+/// Checks confined to the part that both `.rels` twins name still run; twins that disagree select
+/// nothing.
+#[test]
+fn agreeing_relationship_twins_keep_checks_confined_to_the_named_part() {
+    let mut base = Doc::minimal();
+    base.set(
+        "[Content_Types].xml",
+        content_types_xml(
+            &[],
+            &[
+                ("/word/styles.xml", CT_STYLES),
+                ("/word/fontTable.xml", CT_FONT_TABLE),
+                ("/word/numbering.xml", CT_NUMBERING),
+                ("/word/commentsExtended.xml", CT_COMMENTS_EXT),
+            ],
+        ),
+    );
+    base.set("word/styles.xml", format!(r#"<w:styles {NS}><w:style w:styleId="a"/><w:style w:styleId="a"/></w:styles>"#));
+    base.set("word/fontTable.xml", format!(r#"<w:fonts {NS}><w:font w:name="F"/><w:font w:name="F"/></w:fonts>"#));
+    base.set("word/numbering.xml", format!(r#"<w:numbering {NS}><w:num w:numId="1"><w:abstractNumId w:val="9"/></w:num></w:numbering>"#));
+    base.set(
+        "word/commentsExtended.xml",
+        r#"<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w15:commentEx w15:paraId="00000001" w15:paraIdParent="00000002"/></w15:commentsEx>"#,
+    );
+    let all = rels_xml(
+        &(rel("rS", "styles", "styles.xml")
+            + &rel("rF", "fontTable", "fontTable.xml")
+            + &rel("rN", "numbering", "numbering.xml")
+            + &rel("rX", "commentsExtended", "commentsExtended.xml")),
+    );
+    let rules = ["STYLE-DUP-ID", "FONT-DUP-NAME", "NUM-DANGLING", "COMMENTEX-LINK"];
+    let names = ["word/_rels/document.xml.rels", "word/_rels/Document.xml.rels"];
+
+    let agreeing = twin_report(&base, [(names[0], all.clone()), (names[1], all.clone())], "agreeing twins");
+    let disagreeing = twin_report(&base, [(names[0], all), (names[1], rels_xml(""))], "disagreeing twins");
+
+    for rule in rules {
+        assert!(found(&agreeing, rule), "{rule}: {agreeing:?}");
+        assert!(!found(&disagreeing, rule), "{rule}: {disagreeing:?}");
+    }
+}
+
+/// An edge only one `.rels` twin declares leaves the footer's owner unknown, so its note
+/// references were never joined. With no such edge the empty scope is established.
+#[test]
+fn references_behind_a_one_sided_edge_withhold_the_note_join_credit() {
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER), ("/word/footer1.xml", CT_FOOTER)]));
+    base.set_doc_rels(&rel("rH", "header", "header1.xml"));
+    base.set("word/header1.xml", format!(r#"<w:hdr {NS}><w:p/></w:hdr>"#));
+    base.set("word/footer1.xml", format!(r#"<w:ftr {NS}><w:p><w:r><w:endnoteReference w:id="3"/></w:r></w:p></w:ftr>"#));
+    let names = ["word/_rels/header1.xml.rels", "word/_rels/Header1.xml.rels"];
+    let linked = rels_xml(&rel("rF", "footer", "footer1.xml"));
+
+    let one_sided = twin_report(&base, [(names[0], linked), (names[1], rels_xml(""))], "one-sided edge");
+    let unlinked = twin_report(&base, [(names[0], rels_xml("")), (names[1], rels_xml(""))], "no edge");
+
+    assert!(!one_sided.checks_run.contains(&"REF-NOTE"), "{one_sided:?}");
+    assert!(unlinked.checks_run.contains(&"REF-NOTE"), "{unlinked:?}");
+}
+
+/// Competing manifests that give a part the same type still establish it. Where they disagree the
+/// type is unknown, and a rule that could make no comparison is not credited.
+#[test]
+fn competing_manifests_type_only_what_they_agree_on() {
+    let r = r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    let mut base = Doc::minimal();
+    base.set_doc_rels(&(rel("rI", "image", "media/a.png") + &rel("rC", "customXml", "data.dat")));
+    base.set("word/media/a.png", b"\x89PNG\r\n\x1a\n".to_vec());
+    base.set("word/data.dat", b"<a/>".to_vec());
+    base.set_document(&format!(
+        r#"<w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" {r} r:embed="rI"/></w:drawing><w:contentPart {r} r:id="rC"/></w:r></w:p>"#
+    ));
+    let manifest = |main: &str, png: &str, dat: &str| {
+        String::from_utf8(content_types_xml(&[("png", png), ("dat", dat)], &[])).unwrap().replace(CT_MAIN, main).into_bytes()
+    };
+    let names = ["[Content_Types].xml", "[content_types].xml"];
+    let wrong = manifest("application/xml", "application/xml", "application/xml");
+    let right = manifest(CT_MAIN, "image/png", "text/xml");
+
+    let agreeing = twin_report(&base, [(names[0], wrong.clone()), (names[1], wrong.clone())], "agreeing manifests");
+    let disagreeing = twin_report(&base, [(names[0], right), (names[1], wrong)], "disagreeing manifests");
+
+    for rule in ["CT-MAIN-TYPE", "REL-TYPED", "CONTENTPART-TYPE"] {
+        assert!(found(&agreeing, rule) && agreeing.checks_run.contains(&rule), "{rule}: {agreeing:?}");
+        assert!(!found(&disagreeing, rule) && !disagreeing.checks_run.contains(&rule), "{rule}: {disagreeing:?}");
+    }
+    assert!(!agreeing.checks_run.contains(&"CT-UNDECLARED"), "absence checks stay withheld: {agreeing:?}");
+}
+
+/// A manifest twin with a second `Types` root has no certified inventory, so it proves no
+/// duplicate declaration.
+#[test]
+fn competing_manifest_with_a_second_root_supplies_no_duplicate_evidence() {
+    let dup = r#"<Default Extension="dat" ContentType="a/b"/>"#.repeat(2);
+    let one_root = String::from_utf8(content_types_xml(&[], &[])).unwrap().replace("</Types>", &format!("{dup}</Types>"));
+    let two_roots = format!("{one_root}<Types/>");
+    let base = Doc::minimal();
+    let names = ["[Content_Types].xml", "[content_types].xml"];
+    let clean = content_types_xml(&[], &[]);
+
+    let certified = twin_report(&base, [(names[0], clean.clone()), (names[1], one_root.into_bytes())], "one root");
+    let uncertified = twin_report(&base, [(names[0], clean), (names[1], two_roots.into_bytes())], "two roots");
+
+    assert!(found(&certified, "CT-DUP-DEFAULT"), "{certified:?}");
+    assert!(!found(&uncertified, "CT-DUP-DEFAULT") && !uncertified.checks_run.contains(&"CT-DUP-DEFAULT"), "{uncertified:?}");
 }
