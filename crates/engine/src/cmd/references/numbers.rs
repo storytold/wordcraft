@@ -71,10 +71,7 @@ pub(super) fn para_numbers(doc: &wordcraft_doc::Document) -> std::collections::H
             num.started.push(started.get(k).copied().unwrap_or(false));
             num.labels.push(counters.current_label(&doc.numbering, n.num, k as u8));
             num.shows.push(counters.current_template_levels(&doc.numbering, n.num, k as u8));
-            num.prefixed.push(doc.numbering.level(n.num, k as u8).is_some_and(|d| {
-                let mut chars = d.text.chars();
-                chars.next().is_some_and(|c| c != '%' || !chars.next().is_some_and(|p| ('1'..='9').contains(&p)))
-            }));
+            num.prefixed.push(counters.current_template_prefixed(&doc.numbering, n.num, k as u8));
         }
         out.insert(path, num);
     }
@@ -135,7 +132,9 @@ pub(super) fn ref_number(numbers: &std::collections::HashMap<Path, ParaNumber>, 
                     return None;
                 }
             }
-            head = k;
+            if !prefix.is_empty() {
+                head = k;
+            }
             out.insert_str(0, prefix);
             shown.extend(t.shows.get(k).into_iter().flatten().copied());
         }
