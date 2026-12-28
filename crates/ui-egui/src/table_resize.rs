@@ -261,10 +261,13 @@ pub(crate) fn screen_area(placed: &PlacedPage, a: &wordcraft_geom::Rect) -> Opti
 }
 
 /// The slot value of a press this control owns: a drag held in `CanvasState::table_resize` is this control's
-/// (a ruler drag also writes it, and has no press here). `index` names the press's own part again while it is held.
+/// (a ruler drag also writes it, and has no press here). `index` and `key` name the press's own part again while it
+/// is held, also when the drag itself was dropped (`drop_page_drag`): the part stays declared so the release or
+/// cancel reaches `update` and ends the press.
 #[derive(Clone, Copy, Debug, Default)]
 struct Grab {
     index: u64,
+    key: Option<PartKey>,
 }
 
 /// The colours of the borders' handle and preview.
@@ -311,14 +314,14 @@ impl<'a> TableBorders<'a> {
     }
 
     /// A press went down at `origin` on `target`, the border of part `index` on `page`: the drag starts there.
-    fn press(&mut self, cx: &mut Cx<'_, Self>, origin: Pos2, page: usize, index: u64, mut target: ResizeTarget) {
+    fn press(&mut self, cx: &mut Cx<'_, Self>, origin: Pos2, page: usize, key: PartKey, index: u64, mut target: ResizeTarget) {
         // The page keeps the keyboard, as in `TableMouse::press` (#10118).
         self.app.canvas.focus_page(&cx.response.ctx);
         let Some(placed) = self.pages.iter().find(|placed| placed.page == page).cloned() else { return };
         let from = page_point(&placed, origin);
         target.limit_to_selection(&self.app.session, from.1);
         self.app.canvas.table_resize = Some(ResizeDrag { page, from, to: from, target, ruler: false });
-        *cx.press_slot::<Grab>() = Some(Grab { index });
+        *cx.press_slot::<Grab>() = Some(Grab { index, key: Some(key) });
     }
 
     /// The drag follows the pointer to `pos` while this control holds the press.
@@ -402,15 +405,23 @@ impl Component for TableBorders<'_> {
         self.declared.clear();
         let priority = HitPriority::new(HitLevel::Handle, 1);
         if let Some(grab) = cx.press_slot::<Grab>() {
-            let Some(d) = &self.app.canvas.table_resize else { return };
-            let key = key_of(d.target.edge);
-            cx.part(key.at(grab.index), rect)
-                .sense(Sense::DRAG)
-                .priority(priority)
-                .cursor(resize_cursor(&d.target))
-                .drag_cursor(resize_cursor(&d.target))
-                .pointer_only("the table.resizeDrag command sets the same borders");
-            self.declared.push((key, grab.index, d.page, None));
+            let Some(key) = grab.key else { return };
+            // The drag can be gone while the press is held (`drop_page_drag`): the part is still declared, so the
+            // release or cancel reaches `update` and takes the slot; a later press then finds its border again.
+            let part = cx.part(key.at(grab.index), rect).sense(Sense::DRAG).priority(priority);
+            let page = match &self.app.canvas.table_resize {
+                Some(d) => {
+                    part.cursor(resize_cursor(&d.target))
+                        .drag_cursor(resize_cursor(&d.target))
+                        .pointer_only("the table.resizeDrag command sets the same borders");
+                    d.page
+                }
+                None => {
+                    part.pointer_only("the table.resizeDrag command sets the same borders");
+                    0
+                }
+            };
+            self.declared.push((key, grab.index, page, None));
             return;
         }
         if !available(self.app) || self.app.canvas.table_resize.is_some() {
@@ -443,7 +454,7 @@ impl Component for TableBorders<'_> {
             match press.phase {
                 PressPhase::Down { start, .. } if start.button == PointerButton::Primary => {
                     if let Some(t) = target {
-                        self.press(cx, start.origin, *page, *index, t.clone());
+                        self.press(cx, start.origin, *page, *key, *index, t.clone());
                     }
                 }
                 PressPhase::Held { pos, .. } | PressPhase::DragStart { pos, .. } | PressPhase::Drag { pos, .. } => self.follow(cx, pos),

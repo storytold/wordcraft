@@ -405,6 +405,35 @@ fn a_key_that_moves_the_selection_while_a_border_is_held_ends_the_drag() {
     }
 }
 
+/// #10118: a border drag ended by a key still leaves the press held; its release clears it, so the next border drag
+/// starts and resizes.
+#[test]
+fn a_border_drag_starts_after_a_key_ended_the_held_one() {
+    let mut h = table_window();
+    h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+    let a = cell(&mut h, 0, 0);
+    let y = a.y + a.h / 2.0;
+    let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+    h.event(egui::Event::PointerMoved(start));
+    steps(&mut h, 2);
+    button(&h, start, true);
+    h.app_frame();
+    h.event(egui::Event::PointerMoved(end));
+    steps(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::NONE, egui::Key::Tab);
+    h.app_frame();
+    assert!(h.state().canvas.table_resize.is_none(), "Tab ended the drag");
+    steps(&mut h, 2);
+    button(&h, end, false);
+    steps(&mut h, 3);
+    assert_eq!(cell(&mut h, 0, 0).w, a.w, "the release applied no resize");
+    let a = cell(&mut h, 0, 0);
+    let y = a.y + a.h / 2.0;
+    let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+    drag(&mut h, start, end);
+    assert!(cell(&mut h, 0, 0).w > a.w + 20.0, "the next border drag resized the column");
+}
+
 /// The table's left edge, under the resize arrow just outside it, drags the table in; the
 /// first column makes up the difference. The horizontal ruler has a marker on it too.
 #[test]
