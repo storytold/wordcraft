@@ -13,7 +13,7 @@
 //! are clipped to the page, and when a page has more comments than its markup area can hold the
 //! ones that find no room are left out.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::{Border, BorderStyle, CharProps, Rgb, TextColor};
@@ -50,12 +50,22 @@ mod anchor_tests;
 /// One comment's balloon before it is positioned: items relative to the card's top-left.
 struct Card {
     page: usize,
-    /// The anchor: the comment's start, at the foot of its line.
+    /// The anchor: the end of the commented range (or its start when no end is shown), at the foot
+    /// of its line.
     ax: f32,
     ay: f32,
     items: Vec<Placed>,
     h: f32,
     color: Rgb,
+}
+
+struct Anchor {
+    id: u32,
+    primary: Pos,
+    fallback: Option<Pos>,
+    has_start: bool,
+    has_end_after_start: bool,
+    seq: usize,
 }
 
 /// The thread a comment belongs to: the comment at the top of its parent chain.
@@ -71,26 +81,55 @@ fn root(doc: &Document, id: u32) -> u32 {
     cur
 }
 
-/// Each top-level comment anchored in the body, with where it starts, in document order. Replies
-/// have no balloon of their own: they go under the comment they answer.
-pub fn anchors(doc: &Document) -> Vec<(u32, Pos)> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+fn anchor_entries(doc: &Document) -> Vec<Anchor> {
+    let mut by_id: HashMap<u32, usize> = HashMap::new();
+    let mut entries: Vec<Anchor> = Vec::new();
+    let mut seq = 0usize;
     for path in doc.para_paths(StoryRef::Body) {
         let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
         for (off, object) in p.objects_with_offsets() {
-            let InlineObject::CommentStart { id } = object else { continue };
+            let (is_start, id) = match object {
+                InlineObject::CommentStart { id } => (true, *id),
+                InlineObject::CommentEnd { id } => (false, *id),
+                _ => continue,
+            };
             crate::work::steps(1);
-            if !doc.comments.contains_key(id) || root(doc, *id) != *id || !seen.insert(*id) {
+            let at = seq;
+            seq += 1;
+            let pos = || Pos { story: StoryRef::Body, path: path.clone(), off };
+            if let Some(&idx) = by_id.get(&id) {
+                let entry = &mut entries[idx];
+                if is_start {
+                    if !entry.has_start {
+                        // A stray end marker came before the start marker; prefer the start unless
+                        // an end marker follows it.
+                        entry.primary = pos();
+                        entry.has_start = true;
+                        entry.seq = at;
+                    }
+                } else if entry.has_start && !entry.has_end_after_start {
+                    entry.fallback = Some(std::mem::replace(&mut entry.primary, pos()));
+                    entry.has_end_after_start = true;
+                    entry.seq = at;
+                }
                 continue;
             }
-            out.push((*id, Pos { story: StoryRef::Body, path: path.clone(), off }));
-            if out.len() >= MAX_BALLOONS {
-                return out;
+            if entries.len() >= MAX_BALLOONS || !doc.comments.contains_key(&id) || root(doc, id) != id {
+                continue;
             }
+            by_id.insert(id, entries.len());
+            entries.push(Anchor { id, primary: pos(), fallback: None, has_start: is_start, has_end_after_start: false, seq: at });
         }
     }
-    out
+    entries.sort_by_key(|a| a.seq);
+    entries
+}
+
+/// Each top-level comment anchored in the body, with where its balloon attaches (the end of its
+/// range when present, otherwise its start or lone end marker), in document order. Replies have no
+/// balloon of their own: they go under the comment they answer.
+pub fn anchors(doc: &Document) -> Vec<(u32, Pos)> {
+    anchor_entries(doc).into_iter().map(|a| (a.id, a.primary)).collect()
 }
 
 /// Replies by the top-level comment they belong to, oldest (lowest id) first.
@@ -118,7 +157,7 @@ pub(crate) fn add(ctx: &mut Ctx, lay: &mut DocLayout) {
     if doc.comments.is_empty() || lay.pages.is_empty() {
         return;
     }
-    let anchors = anchors(doc);
+    let anchors = anchor_entries(doc);
     if anchors.is_empty() {
         return;
     }
@@ -128,12 +167,12 @@ pub(crate) fn add(ctx: &mut Ctx, lay: &mut DocLayout) {
     let mut cards: Vec<Card> = Vec::new();
     // The comment authors in order of first appearance (for their colours), once for every card.
     let authors = author_order(doc.comments.values().map(|c| c.author.as_str()));
-    for (id, pos) in anchors {
-        let Some(caret) = lay.caret_on(&pos, 0) else { continue };
-        let Some(c) = doc.comments.get(&id) else { continue };
+    for a in anchors {
+        let Some(caret) = lay.caret_on(&a.primary, 0).or_else(|| a.fallback.as_ref().and_then(|p| lay.caret_on(p, 0))) else { continue };
+        let Some(c) = doc.comments.get(&a.id) else { continue };
         let color = revision_color(authors.get(c.author.as_str()).copied().unwrap_or(0));
-        let mut thread = vec![id];
-        thread.extend(threads.get(&id).into_iter().flatten().copied());
+        let mut thread = vec![a.id];
+        thread.extend(threads.get(&a.id).into_iter().flatten().copied());
         let x = STRIPE + PAD;
         let mut items = Vec::new();
         let mut y = PAD;

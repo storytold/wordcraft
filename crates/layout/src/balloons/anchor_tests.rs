@@ -123,3 +123,22 @@ fn anchors_keep_the_existing_limit_in_document_order() {
     assert_eq!(got.first(), Some(&(0, Pos::body(0, 0))));
     assert_eq!(got.last(), Some(&((MAX_BALLOONS - 1) as u32, Pos::body(0, (MAX_BALLOONS - 1) * wordcraft_doc::para::OBJ.len_utf8()))));
 }
+
+#[test]
+fn anchors_prefer_range_end_and_fall_back_to_lone_markers() {
+    let mut doc = Document::from_text("First paragraph\nSecond paragraph\nThird paragraph");
+    for id in [0, 1, 2] {
+        doc.comments.insert(id, Comment::default());
+    }
+    let p0 = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let start_only = p0.len();
+    push(p0, InlineObject::CommentStart { id: 1 });
+    push(p0, InlineObject::CommentStart { id: 0 });
+    let p1 = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let lone_end = p1.len();
+    push(p1, InlineObject::CommentEnd { id: 2 });
+    let p2 = doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+    let range_end = p2.len();
+    push(p2, InlineObject::CommentEnd { id: 0 });
+    assert_eq!(anchors(&doc), vec![(1, Pos::body(0, start_only)), (2, Pos::body(1, lone_end)), (0, Pos::body(2, range_end))]);
+}

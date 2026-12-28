@@ -15645,7 +15645,7 @@ fn comment_balloons_widen_pages_beside_their_anchors() {
     assert!(lines.iter().all(|(_, x, _)| *x > pw && *x < w), "{lines:?}");
     assert!(lines.windows(2).all(|p| p[0].2 < p[1].2), "stacked top to bottom: {lines:?}");
     // The card sits by the commented line.
-    let anchor = l.caret(&Pos::body(1, 5)).unwrap();
+    let anchor = l.caret(&Pos::body(1, 16)).unwrap();
     assert!((lines[0].2 - anchor.top).abs() < 30.0, "{lines:?} vs {anchor:?}");
     // The body is laid out exactly as without balloons.
     assert_eq!(lines_of(&plain), lines_of(&l) - 4);
@@ -15694,6 +15694,62 @@ fn comment_balloons_survive_hostile_comments() {
             assert!(rect.y >= 0.0 && rect.bottom() <= page.h + 0.5, "{rect:?}");
         }
     }
+}
+
+/// #12475: a Print Markup balloon attaches to the end of its commented range across paragraphs
+/// and page breaks, falling back to its start if the end is in a hidden deletion.
+#[test]
+fn comment_balloons_anchor_at_the_end_of_a_multiparagraph_range() {
+    crate::test_fonts();
+    let mut d = Document::from_text("First inserted paragraph\nSecond inserted paragraph\nThird inserted paragraph");
+    let part = d.add_part(wordcraft_doc::PartKind::Comment, vec![wordcraft_doc::para_block(Paragraph::with_text("A note", CharProps::default()))]);
+    d.comments.insert(0, wordcraft_doc::Comment { author: "Ana Example".into(), part, ..Default::default() });
+    let end_pos = Pos::body(2, "Third inserted paragraph".len());
+    d.insert_object(&end_pos, InlineObject::CommentEnd { id: 0 }, &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
+
+    let l = balloon_layout(&d);
+    let pw = l.pages[0].w - balloons::MARKUP_AREA;
+    let first = l.caret(&Pos::body(0, 0)).unwrap();
+    let end = l.caret(&end_pos).unwrap();
+    assert!(end.top > first.top + first.height, "third paragraph sits below the first: {first:?} vs {end:?}");
+    let leader = l.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Rule { x0, y0, x1, y1, .. } if (*x1 - pw).abs() < 0.5 && (*y0 - *y1).abs() < 0.5 => Some((*x0, *y0)),
+            _ => None,
+        })
+        .expect("horizontal leader segment to the page edge");
+    assert!((leader.0 - end.x).abs() < 0.5 && (leader.1 - (end.top + end.height)).abs() < 0.5, "leader at end: {leader:?} vs {end:?}");
+    let lines = comment_lines(&l, 0);
+    assert!((lines[0].2 - end.top).abs() < 30.0, "balloon sits beside the end paragraph: {lines:?} vs {end:?}");
+
+    // Across a page break: the balloon appears on the page where the comment ends.
+    let mut across = Document::from_text("Page one start\n\u{c}Page two end");
+    let part =
+        across.add_part(wordcraft_doc::PartKind::Comment, vec![wordcraft_doc::para_block(Paragraph::with_text("Across", CharProps::default()))]);
+    across.comments.insert(0, wordcraft_doc::Comment { author: "Ana".into(), part, ..Default::default() });
+    across.insert_object(&Pos::body(1, "\u{c}Page two end".len()), InlineObject::CommentEnd { id: 0 }, &CharProps::default()).unwrap();
+    across.insert_object(&Pos::body(0, 0), InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
+    let l_across = balloon_layout(&across);
+    assert_eq!(l_across.pages.len(), 2);
+    assert!(comment_lines(&l_across, 0).is_empty());
+    assert!(!comment_lines(&l_across, 1).is_empty());
+
+    // Hidden deleted end: falls back to the visible start so the comment is not lost.
+    let mut hidden_end = Document::from_text("Kept start\nGone end");
+    let del_props = CharProps { del: Some(0), ..Default::default() };
+    let gone = hidden_end.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    gone.runs = vec![wordcraft_doc::para::Run { len: gone.len(), props: del_props.clone() }];
+    gone.mark = del_props;
+    let part =
+        hidden_end.add_part(wordcraft_doc::PartKind::Comment, vec![wordcraft_doc::para_block(Paragraph::with_text("Kept", CharProps::default()))]);
+    hidden_end.comments.insert(0, wordcraft_doc::Comment { author: "Ana".into(), part, ..Default::default() });
+    hidden_end.insert_object(&Pos::body(1, "Gone end".len()), InlineObject::CommentEnd { id: 0 }, &CharProps::default()).unwrap();
+    hidden_end.insert_object(&Pos::body(0, 0), InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
+    let l_hidden = layout(&hidden_end, &mut LayoutCache::new(), &LayoutOptions { hide_deleted: true, comment_balloons: true, ..Default::default() });
+    assert!(!comment_lines(&l_hidden, 0).is_empty());
 }
 
 /// The first paragraph's lines on page one: (top, bottom, left, right), relative to its column.
