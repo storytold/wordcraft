@@ -233,6 +233,48 @@ fn execute(id: u64, command: &str, params: Value) -> Value {
 }
 
 #[test]
+fn headless_repeated_roots_allow_each_folder_but_not_their_parent() {
+    let first = Folders::new("one");
+    let second = Folders::new("two");
+    let mut args = vec!["--headless".to_string()];
+    for folder in [&first, &second] {
+        args.extend(["--automation-read-root".into(), s(&folder.0.join("in")), format!("--automation-write-root={}", s(&folder.0.join("out")))]);
+    }
+    let requests = [
+        tool(1, "agent_folders", json!({})),
+        tool(2, "open_document", json!({"path": s(&first.0.join("in/a.txt"))})),
+        tool(3, "save_document", json!({"path": s(&first.0.join("out/first.docx"))})),
+        tool(4, "open_document", json!({"path": s(&second.0.join("outside/secret.txt"))})),
+        tool(5, "save_document", json!({"path": s(&second.0.join("in/denied.docx"))})),
+        tool(6, "open_document", json!({"path": s(&second.0.join("in/a.txt"))})),
+        tool(7, "save_document", json!({"path": s(&second.0.join("out/second.docx"))})),
+    ];
+    let out = mcp(&args, &requests);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let replies: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    for request in &requests {
+        let reply = replies.iter().find(|r| r["id"] == request["id"]).expect("missing reply");
+        let result = &reply["result"];
+        assert!(result.is_object(), "{reply}");
+        assert_eq!(result["isError"] == true, matches!(request["id"].as_u64(), Some(4 | 5)), "{reply}");
+        if request["id"] == 1 {
+            let folders: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            for (i, root) in [&first, &second].iter().enumerate() {
+                for (key, name) in [("read_folders", "in"), ("write_folders", "out")] {
+                    let reported = Path::new(folders[key][i].as_str().unwrap());
+                    assert_eq!(reported.canonicalize().unwrap(), root.0.join(name).canonicalize().unwrap());
+                }
+            }
+        }
+    }
+    assert!(first.0.join("out/first.docx").is_file());
+    assert!(second.0.join("out/second.docx").is_file());
+    assert!(!second.0.join("in/denied.docx").exists());
+    args.push(format!("--automation-read-root={}", s(&second.0.join("missing"))));
+    refused_at_start(&args, &["cannot open the automation read root"]);
+}
+
+#[test]
 fn mcp_with_both_roots_refuses_files_outside_them() {
     let folders = Folders::new("files");
     let base = folders.0.clone();

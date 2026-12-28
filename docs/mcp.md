@@ -92,8 +92,19 @@ Give a folder the agent may read from and one it may write to (the same folder m
   "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
 ```
 
-The server runs a headless session (no window). Its commands read files only inside the read root
-and write only inside the write root: see [Confining file access](#confining-file-access). Without
+With `--headless`, repeat either flag to grant access to more folders without granting access to
+their parent. Give each folder its own flag. All folders must exist at startup.
+
+```sh
+wordcraft-cli mcp --headless --automation-read-root /work/drafts --automation-read-root /work/notes --automation-write-root /work/out
+```
+
+With several folders, `agent_folders` lists them in argument order in `read_folders` and
+`write_folders`. The original `read_folder` and `write_folder` fields give the first of each.
+Without `--headless`, each flag still takes a single folder because the window uses one pair.
+
+The server runs a headless session (no window). Its commands read files only inside the read roots
+and write only inside the write roots. See [Confining file access](#confining-file-access). Without
 both roots it stops with an error naming the two flags (shared rule 18, #7124). Without
 `--headless`, while agents are let into the window and the roots are its agent folders, `mcp` goes
 to the window instead.
@@ -218,27 +229,26 @@ a document that was saved with it on. `wordcraft-cli run` takes `--author` too.
 The two flags (VectorCraft, PhotoCraft and the other Craft apps take the same ones, so one client
 config works across the suite) keep the agent to the folders you give it:
 
-- Every file a command reads must lie inside the **read root**: `open_document` and `file.open`,
+- Every file a command reads must lie inside a **read root**. This applies to `open_document` and `file.open`,
   `file.newFromTemplate`, `insert.textFromFile` and `insert.object`, `insert.picture` and
   `picture.change` with a `path`, `mailings.recipients` with a `path` (csv, tsv, txt, xlsx, xlsm,
   ods), `review.compare` (`path` and `original`), the templates and documents `tools.updateStyles`,
   `styles.organizer` and `styles.copyFrom` read, and the folders `file.options` takes
   (`dictionariesFolder`, `userTemplatesFolder`, `defaultFileLocation`). The pictures an opened HTML
-  file names are read from beside that file and must be inside the read root too, even when the
+  file names are read from beside that file and must be inside a read root too, even when the
   file was opened through a link (#3736).
-- Every file a command writes must lie inside the **write root**: `save_document`, `file.save`,
+- Every file a command writes must lie inside a **write root**. This applies to `save_document`, `file.save`,
   `file.saveAs`, `file.rename` (the file and its new name), `file.exportPdf`, `file.exportPng`, `file.printPdf`,
   `file.saveTemplate`, `mailings.finish` with a `path`, and `object.saveEmbedded` with a `path`. `font.add` and `font.remove` change the
-  user font folder, so they are refused when it is outside the write root (#3692), and so are
+  user font folder, so they are refused when it is outside all write roots (#3692), and so are
   `proof.installPack` and `proof.removePack`, which change the font store's `language-packs`
-  folder. A save replaces
-  the name it is given, so that name must be inside the write root as well as what it leads to:
-  a link outside the root pointing in is refused (#3735).
+  folder. A save replaces the name it is given. That name and its target must each be inside
+  a write root. A link outside all write roots pointing in is refused (#3735).
 - Read and write access are separate. Give the same folder twice for both; a root left out grants
   none of its access at the engine level. A headless `wordcraft-cli mcp` needs both flags and
   refuses to start with one or neither.
-- A path is made absolute against the server's working directory, then its links are followed: a
-  file (or folder) link that leads out of a root is outside it. For a file that doesn't exist yet,
+- A path is made absolute against the server's working directory, then its links are followed.
+  The target must be inside one of the permitted roots. For a file that doesn't exist yet,
   its nearest existing folder's links are followed and the rest must be plain names, so `..` below a
   folder that doesn't exist is refused, as is a link that leads nowhere (writing through it would
   create its target). The result is compared with the root by whole folder names: `/work2/x` is not

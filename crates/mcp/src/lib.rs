@@ -121,11 +121,15 @@ impl Backend for Headless {
         "headless session (no window)".into()
     }
     fn agent_folders(&mut self) -> Result<Value, String> {
-        let shown = |p: Option<&std::path::Path>| p.map(|p| p.to_string_lossy().into_owned());
         let roots = self.roots.as_deref();
-        Ok(
-            json!({"read_folder": shown(roots.and_then(AutomationRoots::read_root)), "write_folder": shown(roots.and_then(AutomationRoots::write_root))}),
-        )
+        let read: Vec<_> = roots.into_iter().flat_map(AutomationRoots::read_roots).map(std::path::Path::to_string_lossy).collect();
+        let write: Vec<_> = roots.into_iter().flat_map(AutomationRoots::write_roots).map(std::path::Path::to_string_lossy).collect();
+        let mut answer = json!({"read_folder": read.first(), "write_folder": write.first()});
+        if read.len() > 1 || write.len() > 1 {
+            answer["read_folders"] = json!(read);
+            answer["write_folders"] = json!(write);
+        }
+        Ok(answer)
     }
 }
 

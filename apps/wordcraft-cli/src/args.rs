@@ -286,12 +286,12 @@ pub(crate) struct ValidateArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct McpArgs {
-    /// The folder the agent may read in (links followed); the same folder may be the write root
+    /// A folder the agent may read in (links followed). Repeat with --headless for more folders
     #[arg(long = "automation-read-root", value_name = "DIR", value_parser = folder)]
-    pub(crate) read_root: Option<PathBuf>,
-    /// The folder the agent may write in (links followed)
+    pub(crate) read_roots: Vec<PathBuf>,
+    /// A folder the agent may write in (links followed). Repeat with --headless for more folders
     #[arg(long = "automation-write-root", value_name = "DIR", value_parser = folder)]
-    pub(crate) write_root: Option<PathBuf>,
+    pub(crate) write_roots: Vec<PathBuf>,
     /// Work in a headless session in the roots, even while WordCraft's open window could take the calls
     #[arg(long)]
     pub(crate) headless: bool,

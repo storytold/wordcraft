@@ -838,8 +838,15 @@ fn mcp(a: McpArgs, io: &mut Io) -> Result<()> {
     if a.connect.is_some() {
         errln!(io, "{MCP_CONNECT_DEPRECATED}");
     }
-    let roots = wordcraft_engine::file_access::AutomationRoots::new(a.read_root.as_deref(), a.write_root.as_deref())
-        .map_err(|e| CliError::Failed(format!("mcp: {e}")))?;
+    // A window can enforce only one pair. Never send it just the first of several folders.
+    if !a.headless && (a.read_roots.len() > 1 || a.write_roots.len() > 1) {
+        return Err(CliError::Usage("mcp: use --headless to repeat --automation-read-root or --automation-write-root".into()));
+    }
+    let roots = wordcraft_engine::file_access::AutomationRoots::from_paths(
+        a.read_roots.iter().map(std::path::PathBuf::as_path),
+        a.write_roots.iter().map(std::path::PathBuf::as_path),
+    )
+    .map_err(|e| engine_error(format!("mcp: {e}")))?;
     // The roots are shown escaped: a folder name can hold a newline or a terminal escape.
     let show = |root: Option<&Path>| root.map_or_else(|| "none".to_string(), |r| escape_output_path(&r.display().to_string()));
     let (flag, switch) = agents_state();
@@ -862,7 +869,9 @@ fn mcp(a: McpArgs, io: &mut Io) -> Result<()> {
             // Shared rule 18 (#7124): an agent entry point never runs unconfined. Every thread of this process, not only
             // the server's: nothing reaches past the roots.
             wordcraft_engine::file_access::confine_process(roots.clone());
-            errln!(io, "wordcraft-cli: files confined: read root {}, write root {}", show(roots.read_root()), show(roots.write_root()));
+            let read = roots.read_roots().map(|p| show(Some(p))).collect::<Vec<_>>().join(", ");
+            let write = roots.write_roots().map(|p| show(Some(p))).collect::<Vec<_>>().join(", ");
+            errln!(io, "wordcraft-cli: files confined: read root(s) {read}, write root(s) {write}");
             Box::new(headless_mcp(roots, a.author.as_deref()).map_err(CliError::Failed)?)
         }
         McpPlan::Live(roots) => {
