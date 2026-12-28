@@ -145,19 +145,28 @@ pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::
     crate::file_access::check_native_path(source)?;
     let path = source.to_string_lossy();
     if !crate::file_access::source_identity_available(&path)? {
-        // A dangling link may still name an authorized missing destination.
-        // Never follow the link for comparison without checking that target.
+        // Each dangling leaf needs its own authority check. Stop at the
+        // first missing target, even when several relative links lead to it.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(link) = std::fs::read_link(source)
-            && let Some(parent) = source.parent()
         {
-            let target = parent.join(link);
-            if let Some(name) = target.to_str()
-                && (crate::file_access::check_write(name).is_ok() || crate::file_access::check_read(name).is_ok())
-            {
-                return Ok(is_a_missing_open_file(output, &[target]));
+            let mut target = source.to_path_buf();
+            for _ in 0..40 {
+                let link = match std::fs::read_link(&target) {
+                    Ok(link) => link,
+                    // A broken directory link leaves no leaf to follow.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e.to_string()),
+                };
+                target.pop();
+                target.push(link);
+                crate::file_access::check_native_path(&target)?;
+                if crate::file_access::source_identity_available(&target.to_string_lossy())? {
+                    return Ok(is_a_missing_open_file(output, &[target]));
+                }
             }
+            return Err("Too many links in the working document path".into());
         }
+        #[cfg(target_arch = "wasm32")]
         return Ok(false);
     }
     // Canonical names alone miss independent hard links on Windows.

@@ -1969,6 +1969,12 @@ fn password_retry_restores_the_native_backing_path() {
     std::fs::write(&path, b"successor").unwrap();
     answer(&mut other, "sesame");
     assert_eq!(other.session.path, None);
+    // Simulate replacement after the preflight check but before adoption.
+    let params = json!({"data": wordcraft_engine::cmd::insert::base64_encode(&bytes)});
+    crate::dialogs::prompts::finish_native_open(&mut a, path.clone(), &params);
+    assert!(a.session.path.is_none() && a.session.dirty);
+    assert!(a.session.disk_stamp.is_none());
+    assert_eq!(a.execute("file.save", json!({})).unwrap()["saved"], false);
     assert_eq!(std::fs::read(path).unwrap(), b"successor");
 }
 
