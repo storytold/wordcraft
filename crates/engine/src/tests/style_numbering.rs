@@ -119,3 +119,50 @@ fn a_style_created_from_a_list_item_numbers_text_and_survives_docx() {
     assert_eq!(list.level, 0);
     assert!(back.numbering.level(list.num, 0).is_some());
 }
+
+#[test]
+fn update_to_match_leaves_a_paragraph_the_selection_only_touches_at_its_start() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "one\ntwo"}));
+    select(&mut s, 0, 1);
+    run(&mut s, "para.numbering", json!({}));
+    let item = direct(&s, 0).expect("a list item");
+    assert_eq!(direct(&s, 1), Some(item));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 0)}));
+    run(&mut s, "styles.updateToMatch", json!({"style": "Heading2"}));
+    assert_eq!(s.doc.styles.get("Heading2").unwrap().para.numbering, Some(item));
+    assert_eq!(direct(&s, 0), None, "the selected item follows the style");
+    assert_eq!(direct(&s, 1), Some(item), "the item the selection ends before keeps its own number");
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().props.style.as_deref(), Some("ListParagraph"), "and its style");
+}
+
+#[test]
+fn rejecting_a_tracked_update_gives_the_style_back_its_inherited_list() {
+    let mut s = list_then_plain();
+    let item = direct(&s, 0).expect("a list item");
+    let other = NumRef { num: item.num + 100, level: 0 };
+    {
+        let sheet = std::sync::Arc::make_mut(&mut s.doc.styles);
+        sheet.get_mut("Heading1").unwrap().para.numbering = Some(other);
+        sheet.get_mut("Heading1").unwrap().numbering_from_base = false;
+        let h2 = sheet.get_mut("Heading2").unwrap();
+        h2.based_on = Some("Heading1".into());
+        h2.para.numbering = Some(NumRef { num: other.num, level: 1 });
+        h2.numbering_from_base = true;
+    }
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    select(&mut s, 0, 0);
+    run(&mut s, "styles.updateToMatch", json!({"style": "Heading2"}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert_eq!((h2.para.numbering, h2.numbering_from_base), (Some(item), false));
+    assert!(h2.para_change.is_some() && h2.old_numbering_from_base);
+
+    run(&mut s, "review.rejectAll", json!({}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert_eq!(h2.para.numbering, Some(NumRef { num: other.num, level: 1 }));
+    assert!(h2.numbering_from_base && !h2.old_numbering_from_base, "the style follows its base's list again");
+    let next = NumRef { num: other.num + 1, level: 0 };
+    run(&mut s, "review.trackChanges", json!({"value": false}));
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": next}}));
+    assert_eq!(s.doc.styles.get("Heading2").unwrap().para.numbering, Some(NumRef { num: next.num, level: 1 }));
+}

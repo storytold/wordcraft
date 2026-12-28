@@ -625,7 +625,7 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
     }
     if target.kind == StyleKind::Paragraph {
         // The selected paragraphs take the style; what it now gives them needn't stay direct.
-        let paths = s.doc.paths_between(&a, &b);
+        let paths = s.doc.para_paths_in(&a, &b);
         for path in paths {
             let p = s.doc.para_mut(a.story, &path)?;
             p.props.style = Some(id.clone());
