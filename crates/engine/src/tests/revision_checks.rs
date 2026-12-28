@@ -507,26 +507,29 @@ fn pasting_a_table_keeps_the_control_id_on_the_original_or_moves_it_with_the_tab
     }
 }
 
+fn inline_field(id: i64) -> wordcraft_doc::Paragraph {
+    use wordcraft_doc::{ContentControl, Paragraph};
+
+    let mut p = Paragraph::with_text("entry", Default::default());
+    let control = ContentControl { id: Some(id), tag: "other".into(), ..Default::default() };
+    p.insert_object(0, InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+    p.insert_object(p.len(), InlineObject::ControlEnd, &Default::default()).unwrap();
+    p
+}
+
 #[test]
 fn pasting_a_table_checks_each_wrapper_against_other_stories_and_the_paste_itself() {
     use std::sync::Arc;
     use wordcraft_doc::edit::Fragment;
     use wordcraft_doc::{Block, ContentControl, ControlWrap, Document, Paragraph, PartKind, para_block};
 
-    let field = |id| {
-        let mut p = Paragraph::with_text("entry", Default::default());
-        let control = ContentControl { id: Some(id), tag: "other".into(), ..Default::default() };
-        p.insert_object(0, InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
-        p.insert_object(p.len(), InlineObject::ControlEnd, &Default::default()).unwrap();
-        p
-    };
     // The paste replaces the entire field, freeing its id for the incoming cell.
     let mut s = Session::new(Document::new());
-    let replaced = field(11);
+    let replaced = inline_field(11);
     s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, replaced.len()) };
     s.doc.body = vec![para_block(replaced)];
     // As in a deep table opened from DOCX, the field is below the editing limit.
-    let mut block = para_block(field(-9));
+    let mut block = para_block(inline_field(-9));
     for _ in 0..=wordcraft_doc::table::MAX_TABLE_DEPTH {
         let mut outer = Table::new(1, 1, 100.0);
         outer.rows[0].cells[0].blocks.insert(0, block);
@@ -694,8 +697,10 @@ fn paste_wrapped_table_over(s: &mut Session, para: usize, id: i64) {
     s.sel = Selection { anchor: Pos::body(para, 0), focus: Pos::body(para, len) };
     let mut t = Table::new(1, 1, 100.0);
     t.controls = ControlWrap { open: vec![ContentControl { id: Some(id), tag: "same".into(), ..Default::default() }], close: 1 };
-    s.clipboard = Some(Fragment::new(vec![Block::Table(t)], Default::default(), Default::default()));
+    let clip = Fragment::new(vec![Block::Table(t)], Default::default(), Default::default());
+    s.clipboard = Some(clip.clone());
     run(s, "edit.paste", json!({}));
+    assert_eq!(s.clipboard, Some(clip));
 }
 
 fn control_ids(s: &Session) -> Vec<Option<i64>> {
@@ -944,16 +949,27 @@ enum Slot {
     FootnoteSeparator,
     EndnoteSeparator,
     FootnoteContinuationSeparator,
+    EndnoteContinuationSeparator,
+    FootnoteContinuationNotice,
     EndnoteContinuationNotice,
 }
 
-const SLOTS: [Slot; 4] = [Slot::FootnoteSeparator, Slot::EndnoteSeparator, Slot::FootnoteContinuationSeparator, Slot::EndnoteContinuationNotice];
+const SLOTS: [Slot; 6] = [
+    Slot::FootnoteSeparator,
+    Slot::EndnoteSeparator,
+    Slot::FootnoteContinuationSeparator,
+    Slot::EndnoteContinuationSeparator,
+    Slot::FootnoteContinuationNotice,
+    Slot::EndnoteContinuationNotice,
+];
 
 fn slot_mut(doc: &mut wordcraft_doc::Document, slot: Slot) -> &mut Option<wordcraft_doc::Blocks> {
     match slot {
         Slot::FootnoteSeparator => &mut doc.footnote_separators.separator,
         Slot::EndnoteSeparator => &mut doc.endnote_separators.separator,
         Slot::FootnoteContinuationSeparator => &mut doc.footnote_separators.continuation_separator,
+        Slot::EndnoteContinuationSeparator => &mut doc.endnote_separators.continuation_separator,
+        Slot::FootnoteContinuationNotice => &mut doc.footnote_separators.continuation_notice,
         Slot::EndnoteContinuationNotice => &mut doc.endnote_separators.continuation_notice,
     }
 }
@@ -976,6 +992,38 @@ fn tracked_separator_session(slot: Slot) -> Session {
 
 fn separator_para(s: &mut Session, slot: Slot) -> wordcraft_doc::Paragraph {
     slot_mut(&mut s.doc, slot).as_ref().and_then(|b| b.iter().find_map(|b| b.as_para())).expect("separator").clone()
+}
+
+#[test]
+fn pasting_a_table_respects_control_ids_in_note_separators() {
+    use wordcraft_doc::{Document, para_block};
+
+    for slot in SLOTS {
+        let note = match slot {
+            Slot::FootnoteSeparator | Slot::FootnoteContinuationSeparator | Slot::FootnoteContinuationNotice => "references.footnote",
+            Slot::EndnoteSeparator | Slot::EndnoteContinuationSeparator | Slot::EndnoteContinuationNotice => "references.endnote",
+        };
+        let mut s = Session::new(Document::from_text("Keep the note\nReplace this"));
+        run(&mut s, note, json!({"text": "Note"}));
+        *slot_mut(&mut s.doc, slot) = Some(vec![para_block(inline_field(12))]);
+        let before = s.doc.clone();
+        for (id, expected) in [(12, None), (13, Some(13))] {
+            paste_wrapped_table_over(&mut s, 1, id);
+            let check = |s: &mut Session| {
+                let p = separator_para(s, slot);
+                let [InlineObject::ControlStart { control }, InlineObject::ControlEnd] = p.objects.as_slice() else {
+                    panic!("missing control in {slot:?}");
+                };
+                assert_eq!(control.id, Some(12), "{slot:?}");
+                assert_eq!(table(s).unwrap().controls.open[0].id, expected, "{slot:?}");
+            };
+            check(&mut s);
+            let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+            check(&mut Session::new(reopened));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, before, "{slot:?}");
+        }
+    }
 }
 
 #[test]

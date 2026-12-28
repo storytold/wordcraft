@@ -787,6 +787,11 @@ impl Document {
             stories.extend(blocks);
             blocks
         });
+        // The walk follows boxes anchored in note separators, but the separators themselves
+        // have no StoryRef. Their own controls survive the paste too.
+        for sep in [&self.footnote_separators, &self.endnote_separators] {
+            stories.extend([&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten());
+        }
         stories
     }
 
