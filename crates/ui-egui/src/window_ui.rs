@@ -264,6 +264,8 @@ impl WordApp {
             date_time_format: _,
             date_time_language: _,
             date_time_update: _,
+            find_options: _,
+            find_options_expanded: _,
             recent_colors: _,
             font_picker: _,
             theme: _,
