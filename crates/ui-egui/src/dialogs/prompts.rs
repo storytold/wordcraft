@@ -210,7 +210,9 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
         app.native_open = Some(pending);
         return;
     }
-    if app.session.rev() != pending.revision || app.session.password_rev() != pending.password_revision {
+    // Widget typing precedes the periodic Markdown apply and revision bump.
+    let editing_source = pending.password.is_some() && app.session.md_source.as_ref().is_some_and(|source| source.is_pending());
+    if editing_source || app.session.rev() != pending.revision || app.session.password_rev() != pending.password_revision {
         if pending.password.is_some() {
             app.status_long(tl!("The document changed while checking the file. Open the file again."));
         } else if app.session.path.is_none() {
@@ -248,6 +250,9 @@ fn finish_native_open(app: &mut WordApp, path: std::path::PathBuf, version: Opti
         app.session.restore_backing_path(path);
         app.session.dirty = app.session.md_source.as_ref().is_some_and(|source| source.is_pending());
     } else {
+        // Also guard immediate (non-password) opens. The unverified name is
+        // never a default save destination, even while protecting its aliases.
+        app.session.pending_native_source = Some(path);
         app.session.path = None;
         app.session.disk_stamp = None;
         app.session.dirty = true;
@@ -484,7 +489,13 @@ pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, i
         } else {
             None
         };
+        // A failed exchange can leave the only recoverable version in private
+        // staging. Preserve the full diagnostic even when a retry clears status.
+        let failure = result.as_ref().and_then(|r| r.as_ref().err()).cloned();
         let _ = app.finish_save_as(pending.after, result);
+        if let Some(message) = failure {
+            show_unlisted_backup(app, message);
+        }
     } else if owns_close {
         let _ = app.continue_after_save(None, false);
     }
@@ -592,7 +603,14 @@ fn verified_native_markdown_keeps_pending_edits_dirty() {
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     let mut file = std::fs::File::create_new(&path).unwrap();
+    let _cleanup = Cleanup(path.clone());
     std::io::Write::write_all(&mut file, b"Example\n").unwrap();
     drop(file);
     let data = wordcraft_engine::cmd::insert::base64_encode(b"Example\n");
@@ -606,5 +624,4 @@ fn verified_native_markdown_keeps_pending_edits_dirty() {
     app.session.path = None;
     finish_native_open(&mut app, path.clone(), Some(version));
     assert!(app.session.dirty);
-    std::fs::remove_file(path).unwrap();
 }

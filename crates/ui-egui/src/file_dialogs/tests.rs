@@ -581,7 +581,7 @@ fn save_before_close_keeps_the_unregistered_backup_location_visible() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    for (name, closing) in [("copy.txt", true), ("converted.odt", true), ("ordinary.odt", false)] {
+    for (name, closing) in [("copy.txt", true), ("converted.odt", true), ("ordinary.odt", false), ("conflict.odt", false)] {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("wordcraft-close-backup-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -600,8 +600,19 @@ fn save_before_close_keeps_the_unregistered_backup_location_visible() {
         let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
         let id = crate::dialogs::prompts::open_save_format_loss(&mut app, after, output, false);
         let context = egui::Context::default();
+        if name == "conflict.odt" {
+            std::fs::write(&path, b"external change").unwrap();
+        }
         assert!(app.dialog_host.confirm_by_id(&context, id));
         crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        if name == "conflict.odt" {
+            assert_eq!(std::fs::read(&path).unwrap(), b"external change");
+            let notice = crate::dialogs::prompts::unlisted_backup_message(&mut app).unwrap();
+            assert!(!notice.is_empty());
+            app.finish_save_as(AfterSave::Nothing, Some(Ok(json!({"saved":true})))).unwrap();
+            assert_eq!(crate::dialogs::prompts::unlisted_backup_message(&mut app), Some(notice));
+            continue;
+        }
         let backup = std::fs::read_dir(&dir.0).unwrap().flatten().find(|e| e.path().is_dir()).unwrap().path().join("backup.orig");
         assert_eq!(std::fs::read(&backup).unwrap(), b"previous");
         assert!(status_text(&app).contains(backup.to_str().unwrap()), "{}", status_text(&app));
