@@ -844,14 +844,6 @@ struct CorepropAbstainNotes {
     summary: String,
 }
 
-/// Tracks header-withholding coverage notes emitted into [`Acc::coverage`] so notes arriving at a
-/// full note budget can reclaim those duplicate slots once multi-bucket `COREPROP-TIMESTAMP`
-/// compaction is spent; the structured records remain in [`Acc::header_withholdings`].
-struct HeaderWithholdingNotes {
-    slot_start: usize,
-    slot_count: usize,
-}
-
 /// Sealed report accumulator. All mutable collections (`findings`, `coverage`, `checks`,
 /// `incomplete`, `rule_counts`, `unknown_unreadable`) are private to `grades`, and no accessor
 /// exposes `findings` outside this module. Findings can enter `findings` exclusively through
@@ -874,9 +866,10 @@ pub(crate) struct Acc {
     /// Active `COREPROP-TIMESTAMP` abstention note group for on-demand compaction and marker
     /// preservation under note-budget pressure.
     coreprop_abstains: Option<CorepropAbstainNotes>,
-    /// Active header-withholding coverage-note range for on-demand compaction under note-budget
-    /// pressure (the structured records stay in `header_withholdings`).
-    header_withholding_notes: Option<HeaderWithholdingNotes>,
+    /// Sorted slot indices in `coverage` currently holding duplicate header-withholding notes,
+    /// tracked for on-demand compaction under note-budget pressure (the structured records stay in
+    /// `header_withholdings`).
+    header_withholding_notes: Vec<usize>,
     pub(crate) limits: Limits,
     rule_counts: HashMap<&'static str, usize>,
     /// An entry was found whose identity could not be recovered. It could be any part, so no
@@ -1091,7 +1084,7 @@ impl Acc {
     fn compact_coreprop_abstains(&mut self) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.coverage*3";
+            collections: "field.coverage*3,field.header_withholding_notes*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1117,24 +1110,25 @@ impl Acc {
         let removed = group.slot_count - 1;
         self.coverage.drain(start + 1..end);
         group.slot_count = 1;
-        if let Some(headers) = self.header_withholding_notes.as_mut()
-            && headers.slot_start >= end
-        {
-            headers.slot_start = headers.slot_start.saturating_sub(removed);
+        for slot in &mut self.header_withholding_notes {
+            if *slot >= end {
+                *slot = slot.saturating_sub(removed);
+            }
         }
         true
     }
 
-    /// Reclaim duplicate header-withholding coverage-note slots from [`Acc::coverage`] when a
-    /// note arrives at a full note budget and no multi-bucket abstain compaction remains. Every
-    /// withheld rule remains preserved in [`Acc::header_withholdings`] (serialized in JSON and
-    /// emitted as a `note:` line by the CLI renderer when absent from `coverage_notes`), so
-    /// freeing the duplicate slot preserves all disclosures within `limits.notes`. Returns `true`
-    /// when at least one slot was freed.
+    /// Reclaim one duplicate header-withholding coverage-note slot (oldest first) from
+    /// [`Acc::coverage`] when a note arrives at a full note budget and no multi-bucket abstain
+    /// compaction remains. Every withheld rule remains preserved in [`Acc::header_withholdings`]
+    /// (serialized in JSON and emitted as a `note:` line by the CLI renderer when absent from
+    /// `coverage_notes`), so freeing the duplicate slot preserves all disclosures within
+    /// `limits.notes` while retaining any remaining withholding notes as long as budget permits.
+    /// Returns `true` when a slot was freed.
     fn compact_header_withholdings(&mut self) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.coverage*2,field.header_withholdings*1";
+            collections: "field.coverage*2,field.header_withholding_notes*3,field.header_withholdings*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1144,22 +1138,24 @@ impl Acc {
         if self.header_withholdings.is_empty() {
             return false;
         }
-        let Some(group) = self.header_withholding_notes.take() else {
+        let &[slot, ..] = self.header_withholding_notes.as_slice() else {
             return false;
         };
-        if group.slot_count == 0 {
+        if slot >= self.coverage.len() {
             return false;
         }
-        let end = group.slot_start.saturating_add(group.slot_count);
-        if end > self.coverage.len() {
-            return false;
+        self.header_withholding_notes.remove(0);
+        self.coverage.remove(slot);
+        for tracked in &mut self.header_withholding_notes {
+            if *tracked > slot {
+                *tracked = tracked.saturating_sub(1);
+            }
         }
-        self.coverage.drain(group.slot_start..end);
         if let Some(abstains) = self.coreprop_abstains.as_mut()
             && let Some(start) = abstains.slot_start
-            && start >= end
+            && start > slot
         {
-            abstains.slot_start = Some(start.saturating_sub(group.slot_count));
+            abstains.slot_start = Some(start.saturating_sub(1));
         }
         true
     }
@@ -1170,7 +1166,7 @@ impl Acc {
     fn install_exhaustion_marker(&mut self) {
         observation_contract! {
             rules: "-";
-            collections: "field.coverage*2,field.incomplete*1";
+            collections: "field.coverage*2,field.header_withholding_notes*1,field.incomplete*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1186,15 +1182,7 @@ impl Acc {
         let Some(last) = self.coverage.len().checked_sub(1) else {
             return;
         };
-        if let Some(headers) = self.header_withholding_notes.as_mut() {
-            let end = headers.slot_start.saturating_add(headers.slot_count);
-            if last >= headers.slot_start && last < end {
-                headers.slot_count = last.saturating_sub(headers.slot_start);
-                if headers.slot_count == 0 {
-                    self.header_withholding_notes = None;
-                }
-            }
-        }
+        self.header_withholding_notes.retain(|&slot| slot != last);
         let suffix = match self.coreprop_abstains.as_mut() {
             Some(group) => {
                 if let Some(start) = group.slot_start
@@ -1262,8 +1250,10 @@ impl Acc {
 
     /// Record `COREPROP-TIMESTAMP` abstention coverage notes alongside their compact single-note
     /// summary. Below the note budget every per-bucket note is emitted in order; under pressure
-    /// the group collapses to `summary` (1 slot) or folds into the surviving exhaustion marker so
-    /// no abstaining timestamp value's name is lost and no later truncation disclosure is displaced.
+    /// duplicate header-withholding notes are reclaimed on demand before declaring budget
+    /// exhaustion, and the group collapses to `summary` (1 slot) or folds into the surviving
+    /// exhaustion marker so no abstaining timestamp value's name is lost and no later truncation
+    /// disclosure is displaced.
     pub(crate) fn note_coreprop_abstains(&mut self, notes: &mut [String], summary: String) {
         observation_contract! {
             rules: "-";
@@ -1278,12 +1268,13 @@ impl Acc {
             return;
         }
         self.incomplete = true;
-        if self.notes_exhausted || self.coverage.len() >= self.limits.notes {
+        let exhausted = self.notes_exhausted || (self.coverage.len() >= self.limits.notes && !self.compact_header_withholdings());
+        let start = self.coverage.len();
+        if exhausted || start >= self.limits.notes {
             self.coreprop_abstains = Some(CorepropAbstainNotes { slot_start: None, slot_count: 0, summary });
             self.install_exhaustion_marker();
             return;
         }
-        let start = self.coverage.len();
         if start.saturating_add(notes.len()) <= self.limits.notes {
             let slot_count = notes.len();
             self.coverage.extend(notes.iter_mut().map(std::mem::take));
@@ -1302,7 +1293,7 @@ impl Acc {
     pub(crate) fn withhold_header(&mut self, rule: &'static str, row: Option<&'static str>, reason: &'static str) {
         observation_contract! {
             rules: "-";
-            collections: "field.header_withholdings*1";
+            collections: "field.header_withholding_notes*1,field.header_withholdings*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1313,15 +1304,7 @@ impl Acc {
         let note = sol_b::format_header_withholding(&entry);
         self.header_withholdings.push(entry);
         if let Some(slot) = self.push_note(note) {
-            match self.header_withholding_notes.as_mut() {
-                Some(group) if group.slot_start.saturating_add(group.slot_count) == slot => {
-                    group.slot_count = group.slot_count.saturating_add(1);
-                }
-                None => {
-                    self.header_withholding_notes = Some(HeaderWithholdingNotes { slot_start: slot, slot_count: 1 });
-                }
-                Some(_) => {}
-            }
+            self.header_withholding_notes.push(slot);
         }
     }
 
@@ -1497,6 +1480,212 @@ mod tests {
         assert_eq!(chained_report.header_withholdings.len(), 2, "{chained_report:?}");
         assert_eq!(chained_report.header_withholdings[0].row, Some("R4"));
         assert_eq!(chained_report.header_withholdings[1].row, Some("R5"));
+    }
+
+    #[test]
+    fn note_coreprop_abstains_reclaims_duplicate_header_withholding_note_before_exhausting_budget() {
+        // 1. Single-bucket abstain at full budget with a duplicate header-withholding note:
+        //    reclaims the withholding slot instead of installing the exhaustion marker and
+        //    overwriting the surviving ordinary note, while preserving the structured withholding.
+        let mut single = Acc::with_limits(Limits { notes: 2, ..Limits::default() });
+        single.ran("PKG-NOT-ZIP");
+        single.withhold_header("PKG-ZIP-VERSION-NEEDED", None, sol_b::OUTSIDE_MEASURED_SCOPE_REASON);
+        single.note("ordinary note 1".into());
+        let mut one_abstain = ["abstain bucket 1".to_string()];
+        single.note_coreprop_abstains(&mut one_abstain, "abstain bucket 1".into());
+        let single_report = single.finish();
+        assert_eq!(single_report.verdict, Verdict::Incomplete, "{single_report:?}");
+        assert!(!single_report.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")), "{single_report:?}");
+        assert_eq!(single_report.coverage_notes, ["ordinary note 1", "abstain bucket 1"]);
+        assert_eq!(single_report.header_withholdings.len(), 1, "{single_report:?}");
+        assert_eq!(single_report.header_withholdings[0].rule, "PKG-ZIP-VERSION-NEEDED");
+        assert_eq!(single_report.header_withholdings[0].row, None);
+        assert_eq!(single_report.header_withholdings[0].reason, sol_b::OUTSIDE_MEASURED_SCOPE_REASON);
+
+        // 2. Multi-bucket abstain at full budget with a duplicate header-withholding note:
+        //    reclaims the withholding slot and fits the combined summary without exhaustion; a
+        //    subsequent ordinary note then installs the exhaustion marker with the folded summary.
+        let build_multi = |extra_ordinary: bool| {
+            let mut a = Acc::with_limits(Limits { notes: 2, ..Limits::default() });
+            a.ran("PKG-NOT-ZIP");
+            a.withhold_header("PKG-ZIP-VERSION-NEEDED", None, sol_b::OUTSIDE_MEASURED_SCOPE_REASON);
+            a.note("ordinary note 1".into());
+            let mut two_abstains = ["abstain bucket 1".to_string(), "abstain bucket 2".to_string()];
+            a.note_coreprop_abstains(&mut two_abstains, "abstain combined summary".into());
+            if extra_ordinary {
+                a.note("ordinary note 2".into());
+            }
+            a.finish()
+        };
+        let multi_fit = build_multi(false);
+        assert_eq!(multi_fit.verdict, Verdict::Incomplete, "{multi_fit:?}");
+        assert!(!multi_fit.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")), "{multi_fit:?}");
+        assert_eq!(multi_fit.coverage_notes, ["ordinary note 1", "abstain combined summary"]);
+        assert_eq!(multi_fit.header_withholdings.len(), 1, "{multi_fit:?}");
+
+        let multi_over = build_multi(true);
+        assert_eq!(multi_over.verdict, Verdict::Incomplete, "{multi_over:?}");
+        assert_eq!(
+            multi_over.coverage_notes,
+            ["ordinary note 1", "coverage-note budget exhausted; additional explanations omitted; abstain combined summary"]
+        );
+        assert_eq!(multi_over.header_withholdings.len(), 1, "{multi_over:?}");
+
+        // 3. Full budget without a reclaimable withholding note still installs the exhaustion
+        //    marker with the folded summary, and zero note capacity keeps the structured record.
+        let mut no_withholding = Acc::with_limits(Limits { notes: 2, ..Limits::default() });
+        no_withholding.ran("PKG-NOT-ZIP");
+        no_withholding.note("ordinary note 1".into());
+        no_withholding.note("ordinary note 2".into());
+        let mut abstain = ["abstain bucket 1".to_string()];
+        no_withholding.note_coreprop_abstains(&mut abstain, "abstain bucket 1".into());
+        let no_withholding_report = no_withholding.finish();
+        assert_eq!(no_withholding_report.verdict, Verdict::Incomplete, "{no_withholding_report:?}");
+        assert_eq!(
+            no_withholding_report.coverage_notes,
+            ["ordinary note 1", "coverage-note budget exhausted; additional explanations omitted; abstain bucket 1"]
+        );
+
+        let mut zero_cap = Acc::with_limits(Limits { notes: 0, ..Limits::default() });
+        zero_cap.ran("PKG-NOT-ZIP");
+        zero_cap.withhold_header("PKG-ZIP-VERSION-NEEDED", Some("R4"), "first withholding reason");
+        let mut zero_abstain = ["abstain bucket 1".to_string()];
+        zero_cap.note_coreprop_abstains(&mut zero_abstain, "abstain bucket 1".into());
+        let zero_report = zero_cap.finish();
+        assert_eq!(zero_report.verdict, Verdict::Incomplete, "{zero_report:?}");
+        assert!(zero_report.coverage_notes.is_empty(), "{zero_report:?}");
+        assert_eq!(zero_report.header_withholdings.len(), 1, "{zero_report:?}");
+        assert_eq!(zero_report.header_withholdings[0].row, Some("R4"));
+
+        // 4. Once notes_exhausted is already set, note_coreprop_abstains does not resurrect and
+        //    folds its summary into the surviving exhaustion marker while keeping withholdings.
+        let mut already_exhausted = Acc::with_limits(Limits { notes: 2, ..Limits::default() });
+        already_exhausted.ran("PKG-NOT-ZIP");
+        already_exhausted.note("ordinary note 1".into());
+        already_exhausted.note("ordinary note 2".into());
+        already_exhausted.note("ordinary note 3".into());
+        already_exhausted.withhold_header("PKG-ZIP-VERSION-NEEDED", Some("R4"), "first withholding reason");
+        let mut late_abstain = ["abstain bucket 1".to_string()];
+        already_exhausted.note_coreprop_abstains(&mut late_abstain, "abstain bucket 1".into());
+        let exhausted_report = already_exhausted.finish();
+        assert_eq!(exhausted_report.verdict, Verdict::Incomplete, "{exhausted_report:?}");
+        assert_eq!(
+            exhausted_report.coverage_notes,
+            ["ordinary note 1", "coverage-note budget exhausted; additional explanations omitted; abstain bucket 1"]
+        );
+        assert_eq!(exhausted_report.header_withholdings.len(), 1, "{exhausted_report:?}");
+        assert_eq!(exhausted_report.header_withholdings[0].row, Some("R4"));
+
+        // 5. With two tracked withholding notes and a 2-bucket abstain at full budget, reclaiming
+        //    only the oldest withholding note fits the combined summary while keeping the second
+        //    withholding note tracked for a subsequent ordinary note.
+        let r5_note = sol_b::format_header_withholding(&HeaderWithholding {
+            rule: "PKG-ZIP-VERSION-NEEDED",
+            row: Some("R5"),
+            reason: "second withholding reason",
+        });
+        let build_two_withholdings = |extra_ordinary: bool| {
+            let mut a = Acc::with_limits(Limits { notes: 3, ..Limits::default() });
+            a.ran("PKG-NOT-ZIP");
+            a.withhold_header("PKG-ZIP-VERSION-NEEDED", Some("R4"), "first withholding reason");
+            a.withhold_header("PKG-ZIP-VERSION-NEEDED", Some("R5"), "second withholding reason");
+            a.note("ordinary note 1".into());
+            let mut abstains = ["abstain bucket 1".to_string(), "abstain bucket 2".to_string()];
+            a.note_coreprop_abstains(&mut abstains, "abstain combined summary".into());
+            if extra_ordinary {
+                a.note("ordinary note 2".into());
+            }
+            a.finish()
+        };
+        let keep_second = build_two_withholdings(false);
+        assert_eq!(keep_second.coverage_notes, [r5_note.as_str(), "ordinary note 1", "abstain combined summary"]);
+        assert_eq!(keep_second.header_withholdings.len(), 2, "{keep_second:?}");
+        let reclaim_second = build_two_withholdings(true);
+        assert_eq!(reclaim_second.coverage_notes, ["ordinary note 1", "abstain combined summary", "ordinary note 2"]);
+        assert!(!reclaim_second.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")), "{reclaim_second:?}");
+        assert_eq!(reclaim_second.header_withholdings.len(), 2, "{reclaim_second:?}");
+    }
+
+    #[test]
+    fn non_contiguous_header_withholding_notes_stay_tracked_for_compaction() {
+        let r4_note = sol_b::format_header_withholding(&HeaderWithholding {
+            rule: "PKG-ZIP-VERSION-NEEDED",
+            row: Some("R4"),
+            reason: "first withholding reason",
+        });
+        let r5_note = sol_b::format_header_withholding(&HeaderWithholding {
+            rule: "PKG-ZIP-VERSION-NEEDED",
+            row: Some("R5"),
+            reason: "second withholding reason",
+        });
+
+        // 1. Non-contiguous withholding notes (R4 at slot 0, ordinary at slot 1, R5 at slot 2)
+        //    both stay tracked and reclaim oldest-first as ordinary notes arrive.
+        let build_non_contiguous = |extra_notes: usize| {
+            let mut a = Acc::with_limits(Limits { notes: 3, ..Limits::default() });
+            a.ran("PKG-NOT-ZIP");
+            a.withhold_header("PKG-ZIP-VERSION-NEEDED", Some("R4"), "first withholding reason");
+            a.note("ordinary 1".into());
+            a.withhold_header("PKG-ZIP-VERSION-NEEDED", Some("R5"), "second withholding reason");
+            for i in 2..2 + extra_notes {
+                a.note(format!("ordinary {i}"));
+            }
+            a.finish()
+        };
+
+        let after_one = build_non_contiguous(1);
+        assert_eq!(after_one.verdict, Verdict::Pass, "{after_one:?}");
+        assert_eq!(after_one.coverage_notes, ["ordinary 1", r5_note.as_str(), "ordinary 2"]);
+        assert_eq!(after_one.header_withholdings.len(), 2, "{after_one:?}");
+
+        let after_two = build_non_contiguous(2);
+        assert_eq!(after_two.verdict, Verdict::Pass, "{after_two:?}");
+        assert!(!after_two.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")), "{after_two:?}");
+        assert_eq!(after_two.coverage_notes, ["ordinary 1", "ordinary 2", "ordinary 3"]);
+        assert_eq!(after_two.header_withholdings.len(), 2, "{after_two:?}");
+        assert_eq!(after_two.header_withholdings[0].row, Some("R4"));
+        assert_eq!(after_two.header_withholdings[1].row, Some("R5"));
+
+        let after_three = build_non_contiguous(3);
+        assert_eq!(after_three.verdict, Verdict::Incomplete, "{after_three:?}");
+        assert_eq!(after_three.coverage_notes, ["ordinary 1", "ordinary 2", "coverage-note budget exhausted; additional explanations omitted"]);
+        assert_eq!(after_three.header_withholdings.len(), 2, "{after_three:?}");
+
+        // 2. Non-contiguous withholding notes bracketing multi-bucket COREPROP-TIMESTAMP abstains
+        //    keep indices synchronized across abstain compaction, FIFO withholding reclaim, and
+        //    eventual exhaustion-marker installation.
+        let build_bracketed = |extra_notes: usize| {
+            let mut a = Acc::with_limits(Limits { notes: 4, ..Limits::default() });
+            a.ran("PKG-NOT-ZIP");
+            a.withhold_header("PKG-ZIP-VERSION-NEEDED", Some("R4"), "first withholding reason");
+            let mut abstain_notes = ["abstain bucket 1".to_string(), "abstain bucket 2".to_string()];
+            a.note_coreprop_abstains(&mut abstain_notes, "abstain combined summary".into());
+            a.withhold_header("PKG-ZIP-VERSION-NEEDED", Some("R5"), "second withholding reason");
+            for i in 1..=extra_notes {
+                a.note(format!("ordinary {i}"));
+            }
+            a.finish()
+        };
+
+        let b1 = build_bracketed(1);
+        assert_eq!(b1.coverage_notes, [r4_note.as_str(), "abstain combined summary", r5_note.as_str(), "ordinary 1"]);
+        assert_eq!(b1.header_withholdings.len(), 2, "{b1:?}");
+
+        let b2 = build_bracketed(2);
+        assert_eq!(b2.coverage_notes, ["abstain combined summary", r5_note.as_str(), "ordinary 1", "ordinary 2"]);
+        assert_eq!(b2.header_withholdings.len(), 2, "{b2:?}");
+
+        let b3 = build_bracketed(3);
+        assert_eq!(b3.coverage_notes, ["abstain combined summary", "ordinary 1", "ordinary 2", "ordinary 3"]);
+        assert!(!b3.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")), "{b3:?}");
+        assert_eq!(b3.header_withholdings.len(), 2, "{b3:?}");
+
+        let b4 = build_bracketed(4);
+        assert_eq!(
+            b4.coverage_notes,
+            ["abstain combined summary", "ordinary 1", "ordinary 2", "coverage-note budget exhausted; additional explanations omitted"]
+        );
+        assert_eq!(b4.header_withholdings.len(), 2, "{b4:?}");
     }
 
     fn doctype_roles() -> impl Iterator<Item = DoctypeRole> {
