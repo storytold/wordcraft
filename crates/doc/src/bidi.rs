@@ -24,12 +24,30 @@ pub fn is_complex_script(c: char) -> bool {
 
 /// A character that belongs to a word for word selection and Ctrl+arrow movement: letters,
 /// digits, `_` and `'`, plus what sits inside Persian and Arabic words: the zero-width non-joiner
-/// (نیم‌فاصله, as in «می‌خواهم»), the zero-width joiner, tatweel and the Arabic combining marks.
+/// (نیم‌فاصله, as in «می‌خواهم»), the zero-width joiner, tatweel and the Arabic combining marks;
+/// and the signs of the Indic scripts ([`is_indic_word_sign`]).
 pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric()
         || c == '_'
         || c == '\''
         || matches!(u32::from(c), 0x200C | 0x200D | 0x0640 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E8 | 0x06EA..=0x06ED | 0x08D3..=0x08FF | 0x0300..=0x036F)
+        || is_indic_word_sign(c)
+}
+
+/// A character of the Indic blocks (Devanagari … Sinhala, U+0900–U+0DFF) that Unicode doesn't
+/// class as a letter or digit but that sits inside a word: viramas, nuktas and vowel signs. Their
+/// punctuation, currency signs and other symbols aren't part of a word.
+fn is_indic_word_sign(c: char) -> bool {
+    matches!(u32::from(c), 0x0900..=0x0DFF)
+        && !matches!(
+            u32::from(c),
+            // Punctuation (Po).
+            0x0964 | 0x0965 | 0x0970 | 0x09FD | 0x0A76 | 0x0AF0 | 0x0C77 | 0x0C84 | 0x0DF4
+            // Currency signs (Sc).
+            | 0x09F2 | 0x09F3 | 0x09FB | 0x0AF1 | 0x0BF9
+            // Other symbols (So).
+            | 0x09FA | 0x0B70 | 0x0BF3..=0x0BF8 | 0x0BFA | 0x0C7F | 0x0D4F | 0x0D79
+        )
 }
 
 /// A character that attaches to the one before it in one grapheme cluster (a combining mark:
@@ -96,6 +114,12 @@ mod tests {
         assert!(has_rtl("Word ورد 2024") && !has_rtl("Word 2024"));
         assert!("می‌خواهم".chars().all(is_word_char), "ZWNJ is inside the word");
         assert!("کِتاب".chars().all(is_word_char), "so are harakat");
+        for word in ["जन्माचे", "क्षेत्र", "ज़मीन"] {
+            assert!(word.chars().all(is_word_char), "Indic signs stay inside {word}");
+        }
+        assert!(is_word_char('\u{094D}'), "Devanagari virama");
+        assert!(is_word_char('\u{093C}'), "Devanagari nukta");
+        assert!(!is_word_char('।'), "the danda ends a word");
         assert!(!is_word_char(' ') && !is_word_char('،'));
         assert!(first_strong_is_rtl("سلام"));
         assert!(first_strong_is_rtl("من ناوم هێڤاره"));
