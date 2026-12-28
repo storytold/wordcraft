@@ -947,6 +947,19 @@ fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// Keep ordinary spaces inside French guillemets and between paired em dashes (#8502).
+/// A » starting a word or a « ending one can be a reversed quotation mark (»Wort«).
+fn splits_spaced_punctuation(text: &str, i: usize) -> bool {
+    let Some((left, right)) = text.split_at_checked(i) else { return false };
+    if !left.ends_with(' ') || right.starts_with(' ') {
+        return false;
+    }
+    let left = left.trim_end_matches(' ');
+    left.strip_suffix('«').is_some_and(|s| !s.ends_with(char::is_alphanumeric))
+        || right.strip_prefix('»').is_some_and(|s| !s.starts_with(char::is_alphanumeric))
+        || left.ends_with('—') && right.starts_with('—')
+}
+
 /// The places a line of `text` may break after. `cs_slash(i)`: whether the slash at offset `i` is in
 /// a complex-script run (`w:cs`).
 fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_slash: &dyn Fn(usize) -> bool) -> Vec<usize> {
@@ -1003,7 +1016,7 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
         let prev = text.get(..i).and_then(|t| t.chars().next_back());
         cs_slash(i) && thai(next_char(i + 1)) && prev.is_some_and(|c| c.is_alphanumeric() && !thai(Some(c)))
     }));
-    // Word breaks after a space whatever follows it, where UAX #14 keeps a space with a closing
+    // Allow a break after a space where UAX #14 keeps a space with a closing
     // bracket or punctuation after it (LB13: "x :=", "false );", "JDK} ,") and an opening bracket
     // with the space after it (LB14: "( word"). Measured in Word for Mac and Windows: the next line
     // starts with ":=", ";", ",", ".", ")", "]", "}", "!", "?", "%", or with "word" after "( ". Not
@@ -1053,6 +1066,9 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
     // UAX #14 breaks between a full stop and an opening parenthesis; Word keeps
     // "2023.(Example" whole and wraps it at the space before.
     found.retain(|&i| !(text.get(..i).is_some_and(|t| t.ends_with('.')) && text.get(i..).is_some_and(|t| t.starts_with('('))));
+    // The Unicode iterator itself offers breaks inside « Bonjour », while the extra space
+    // breaks above can split an em dash pair. Filter both sets together.
+    found.retain(|&i| !splits_spaced_punctuation(text, i));
     // Asian typography: kinsoku and breaking Latin words anywhere.
     crate::kinsoku::apply(text, &mut found, rp.kinsoku, rp.word_wrap);
     found

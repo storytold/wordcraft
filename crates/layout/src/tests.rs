@@ -13319,6 +13319,26 @@ fn a_line_breaks_after_the_space_of_an_opening_bracket() {
     assert!(lines.iter().any(|l| l.trim_end().ends_with('(')), "no line ends with the bracket: {lines:?}");
 }
 
+/// A space inside guillemets or a pair of em dashes must not strand either mark (#8502).
+#[test]
+fn spaced_guillemets_and_paired_dashes_wrap_with_their_neighbours() {
+    for (prefix, group) in [("Introduction ", "« Bonjour »"), ("Introduction ", "—  —"), ("»Einleitung« ", "»Hallo«")] {
+        let text = format!("{prefix}{group}");
+        let mut d = Document::from_text(&text);
+        let mut wrapped = false;
+        // Vary the space left for the group, keeping the group itself narrower than a line.
+        for width in (80..160).step_by(6) {
+            d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + width as f32;
+            let lines = body_lines(&lay(&d), &text);
+            if lines.len() > 1 {
+                wrapped = true;
+                assert_eq!(lines, [prefix, group], "unexpected wrap at {width} pt");
+            }
+        }
+        assert!(wrapped, "{text:?} never wrapped");
+    }
+}
+
 /// The text of every laid-out line.
 fn body_lines(l: &DocLayout, text: &str) -> Vec<String> {
     l.pages
