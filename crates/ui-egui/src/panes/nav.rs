@@ -152,7 +152,14 @@ pub(crate) fn results_match(app: &WordApp) -> bool {
 }
 
 fn results(app: &mut WordApp, ui: &mut Ui) {
-    let results = if results_match(app) { app.session.find_results().to_vec() } else { Vec::new() };
+    // Refresh after edits before borrowing the ranges alongside the document. Copying all
+    // ranges here can duplicate up to 100,000 matches on each repaint of the first 500 rows.
+    let results = if results_match(app) {
+        app.session.find_results();
+        app.session.find.results.as_slice()
+    } else {
+        &[]
+    };
     Text::new(format!("{} results", results.len())).show(ui);
     // Each hit with its surrounding text, the hit itself marked.
     let mut hits: Vec<Hit> = Vec::new();
