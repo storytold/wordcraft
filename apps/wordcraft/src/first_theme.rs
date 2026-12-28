@@ -19,9 +19,14 @@ pub struct FirstTheme {
     reader: SystemReader,
     /// Tells when the desktop has answered, also when its answer is "no preference", which the
     /// reader can't tell from no answer yet. `None` when the interface does not follow the system.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    first: Option<Watcher>,
+    first: Option<First>,
 }
+
+#[cfg(all(unix, not(target_os = "macos")))]
+type First = Watcher;
+/// Windows and macOS have no auxiliary watcher.
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+type First = ();
 
 impl FirstTheme {
     /// Starts reading. `follows_system`: the interface theme is "Use system setting".
@@ -32,6 +37,8 @@ impl FirstTheme {
             reader: SystemReader::start(wake),
             #[cfg(all(unix, not(target_os = "macos")))]
             first: follows_system.then(|| Watcher::start(|| {})).flatten(),
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            first: None,
         }
     }
 
@@ -41,8 +48,17 @@ impl FirstTheme {
         if let Some(first) = &self.first {
             settle(PATIENCE, |patience| first.wait_first(patience), || self.reader.read().theme);
         }
+        drop_apart(self.first);
         self.reader
     }
+}
+
+/// Drops `value` on a thread of its own. Dropping a [`Watcher`] waits up to 100 ms for its worker,
+/// which would add to [`PATIENCE`] on the first window's path.
+fn drop_apart<T: Send + 'static>(value: Option<T>) {
+    let Some(value) = value else { return };
+    // When no thread can be made, the closure, and so the value, is dropped here instead.
+    let _ = std::thread::Builder::new().name("first-theme-cleanup".into()).spawn(move || drop(value));
 }
 
 /// Waits until `answer` has the desktop's first answer and, when that is a choice, until `read`
@@ -87,6 +103,19 @@ mod tests {
     #[test]
     fn a_theme_that_is_already_known_is_not_waited_for() {
         settle(LONG, |_| panic!("asked again"), || Some(Theme::Light));
+    }
+
+    #[test]
+    fn dropping_the_first_watcher_does_not_hold_the_window() {
+        struct Slow;
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        let start = Instant::now();
+        drop_apart(Some(Slow));
+        assert!(start.elapsed() < Duration::from_millis(250));
     }
 
     #[test]
