@@ -1308,6 +1308,32 @@ fn a_dialog_an_agent_opened_keeps_its_folders_for_the_answer() {
     assert!(kept.is_file(), "saved inside it");
 }
 
+/// A fill-loss warning survives a native and a browser export completion instead of being
+/// replaced by the success status, and is shown on the Export page.
+#[test]
+fn a_fill_loss_warning_survives_export_completion() {
+    let dir = scratch("export-fill-warning");
+    let (mut a, _files) = async_app();
+    typed(&mut a);
+    a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
+    let path = dir.join("copy.docx");
+    a.finish_pick(AfterPick::Export { ext: "docx".into() }, Some(path.to_string_lossy().into_owned()), None).unwrap();
+    assert!(status_text(&a).contains("page gradient"), "status keeps the warning: {:?}", status_text(&a));
+    assert!(a.export_error.contains("page gradient"), "Export page shows the warning: {:?}", a.export_error);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    let mut a = app_over(&files, wordcraft_doc::Document::new());
+    typed(&mut a);
+    a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
+    a.export_dialog("docx");
+    assert_eq!(files.requests().len(), 1);
+    files.answer(Picked::Saved { path: PathBuf::from("novel.docx"), file_type: None });
+    a.settle_saves();
+    assert!(status_text(&a).contains("page gradient"), "browser status keeps the warning: {:?}", status_text(&a));
+    assert!(a.export_error.contains("page gradient"), "browser Export page shows the warning: {:?}", a.export_error);
+}
+
 /// #6131: File › Export to DOCX, ODT or RTF writes a copy. It ran a plain Save As, which made
 /// the copy the document's file and cleared its unsaved changes, so the next Save updated the
 /// copy and the original kept its old text.
@@ -1340,7 +1366,8 @@ fn web_export_buttons_save_copies_and_keep_unsaved_changes() {
     typed(&mut a);
     a.session.path = Some("draft.docx".into());
     let core = a.session.doc.core.clone();
-    for ext in ["docx", "odt", "rtf", "xml", crate::print_page::EXPORT_WORD_2003, "pdf", "png"] {
+    assert!(crate::print_page::EXPORT_FORMATS.iter().any(|&(_, f)| f == "json"), "File › Export offers a faithful JSON copy");
+    for ext in ["docx", "odt", "rtf", "xml", crate::print_page::EXPORT_WORD_2003, "json", "pdf", "png"] {
         a.export_dialog(ext);
         let request = files.requests().pop().expect("the browser received an export");
         let name = request.file_name.as_deref().unwrap();

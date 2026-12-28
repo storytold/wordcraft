@@ -561,10 +561,9 @@ impl Exporter<'_> {
         }
     }
 
-    /// The page's picture or texture fill: tiled at 96 dpi for a `tile` fill (when that is a sane
-    /// number of tiles), else stretched over the page.
+    /// The page's picture or texture fill: tiled at 96 dpi for a `tile` fill as a PDF tiling
+    /// pattern, else stretched over the page.
     pub(super) fn page_picture(&mut self, s: &mut Surface, pic: &wordcraft_doc::PagePicture, w: f32, h: f32) {
-        const MAX_TILES: f32 = 4096.0;
         if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
             return;
         }
@@ -577,16 +576,21 @@ impl Exporter<'_> {
         }
         if let Some((pw, ph)) = dims.filter(|_| pic.fill_type.eq_ignore_ascii_case("tile")) {
             let (tw, th) = (pw as f32 * 0.75, ph as f32 * 0.75);
-            if tw >= 1.0 && th >= 1.0 && (w / tw).ceil() * (h / th).ceil() <= MAX_TILES {
-                let mut y = 0.0;
-                while y < h {
-                    let mut x = 0.0;
-                    while x < w {
-                        self.picture(s, &Rect::new(x, y, tw, th), &pic.media, &[0.0; 4], 1.0, PicFx::default());
-                        x += tw;
-                    }
-                    y += th;
-                }
+            if tw > 0.0 && th > 0.0 && tw.is_finite() && th.is_finite() {
+                let Some(rect) = rect_path(&Rect::new(0.0, 0.0, w, h)) else { return };
+                // A tiling pattern repeats the one tile in the viewer: it handles tiny tiles and
+                // pages needing more than any fixed tile budget without stretching the picture.
+                let stream = {
+                    let mut builder = s.stream_builder();
+                    let mut pattern_surface = builder.surface();
+                    self.picture(&mut pattern_surface, &Rect::new(0.0, 0.0, tw, th), &pic.media, &[0.0; 4], 1.0, PicFx::default());
+                    pattern_surface.finish();
+                    builder.finish()
+                };
+                let pattern = krilla::paint::Pattern { stream, transform: Transform::default(), width: tw, height: th };
+                s.set_fill(Some(Fill { paint: pattern.into(), opacity: NormalizedF32::ONE, rule: FillRule::NonZero }));
+                s.draw_path(&rect);
+                s.set_fill(None);
                 return;
             }
         }

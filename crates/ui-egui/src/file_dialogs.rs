@@ -618,8 +618,13 @@ impl WordApp {
                     self.run("file.saveAs", json!({"path": path, "copy": true}))
                 };
                 match &r {
-                    Ok(result) if result.get("pendingSave").is_some() => self.clear_export_error(),
-                    Ok(_) => self.export_finished(&path),
+                    Ok(result) if result.get("pendingSave").is_some() => {
+                        self.clear_export_error();
+                        if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+                            self.export_error = tl!(warning).to_string();
+                        }
+                    }
+                    Ok(result) => self.export_finished(&path, result.get("warning").and_then(Value::as_str)),
                     Err(e) => {
                         self.fail_export(e.clone());
                     }
@@ -740,14 +745,21 @@ impl WordApp {
         self.export_error.clear();
     }
 
-    fn export_finished(&mut self, path: &str) {
-        self.clear_export_error();
-        self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(path))]));
+    fn export_finished(&mut self, path: &str, warning: Option<&str>) {
+        let warning = warning.map(|w| tl!(w).to_string()).or_else(|| (!self.export_error.is_empty()).then(|| self.export_error.clone()));
+        if let Some(warning) = warning {
+            self.export_error = warning.clone();
+            self.status_long(warning);
+            crate::announce::say(self, self.export_error.clone());
+        } else {
+            self.clear_export_error();
+            self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(path))]));
+        }
     }
 
     pub(crate) fn settle_browser_export(&mut self, name: &str, picked: Picked) {
         match picked {
-            Picked::Saved { .. } | Picked::Downloaded(_) => self.export_finished(name),
+            Picked::Saved { .. } | Picked::Downloaded(_) => self.export_finished(name, None),
             Picked::Failed(error) | Picked::Unavailable(error) => {
                 self.fail_export(crate::i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", name), ("error", &error)]));
             }
@@ -823,6 +835,7 @@ impl WordApp {
 
     /// File › Export: save a copy in this format through the host's file service.
     pub(crate) fn export_dialog(&mut self, ext: &str) {
+        self.clear_export_error();
         let after = AfterPick::Export { ext: ext.to_string() };
         if self.browser_saves() {
             if self.saves_in_flight.iter().any(|save| save.export_copy) {

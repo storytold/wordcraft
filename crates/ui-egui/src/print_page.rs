@@ -451,6 +451,7 @@ pub(crate) const EXPORT_FORMATS: &[(&str, &str)] = &[
     ("Markdown (*.md)", "md"),
     ("LaTeX (*.tex)", "tex"),
     ("Plain text (*.txt)", "txt"),
+    ("WordCraft JSON document (*.json)", "json"),
     ("Page image (*.png)", "png"),
 ];
 

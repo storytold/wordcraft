@@ -4591,6 +4591,22 @@ fn a_translucent_pattern_fades_its_completed_group() {
     assert!(!form.contains(" gs"), "they are drawn opaque: the group carries the opacity, not each fill");
 }
 
+/// A tiled page picture is a PDF tiling pattern even when its tile is tiny enough to need more
+/// than 4,096 repetitions on the page.
+#[test]
+fn a_tiny_tiled_page_picture_is_a_pattern() {
+    let mut d = Document::new();
+    d.last_section.page_w = 612.0;
+    d.last_section.page_h = 792.0;
+    let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 120, 200, 255]));
+    let bytes = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img), image::ImageFormat::Png).unwrap();
+    let media = d.add_media(bytes, "png");
+    d.settings.page_picture = Some(wordcraft_doc::PagePicture { media, fill_type: "tile".into(), title: String::new(), transparency: 0.0 });
+    let opts = PdfOptions { tagged: false, compress: false, ..Default::default() };
+    let raw = String::from_utf8_lossy(&export(&d, &opts).unwrap()).into_owned();
+    assert!(raw.contains("/PatternType"), "the tiled picture is a tiling pattern, not stretched over the page");
+}
+
 /// A page too large for the pattern's tiles still shows its back colour: the page colour is the
 /// pattern's fallback, not painted, so bailing out without it would lose the background.
 #[test]
