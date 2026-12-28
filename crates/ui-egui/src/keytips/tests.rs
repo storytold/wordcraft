@@ -492,6 +492,25 @@ fn fast_backstage_harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp>
     h
 }
 
+#[test]
+fn hosted_ribbon_without_file_keeps_the_other_tab_keytips() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = app();
+    a.services.hide_file_tab = true;
+    let mut h = harness(a);
+    assert!(h.query_by_role_and_label(Role::Tab, "File").is_none());
+    h.get_by_role_and_label(Role::Tab, "Home");
+    h.input_mut().events.push(key_event(egui::Key::F10, true, egui::Modifiers::NONE));
+    crate::test_harness::frame(&mut h);
+    assert!(h.state().keytips_active);
+    h.input_mut().events.extend([key_event(egui::Key::N, true, egui::Modifiers::NONE), egui::Event::Text("n".into())]);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().ui.tab, "Insert");
+    assert!(!h.state().ui.backstage);
+}
+
 fn activate_and_file(h: &mut egui_kittest::Harness<'static, WordApp>, use_alt: bool) {
     if use_alt && !cfg!(target_os = "macos") {
         let alt = egui::Modifiers { alt: true, ..Default::default() };

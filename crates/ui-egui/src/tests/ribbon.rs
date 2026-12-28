@@ -1,5 +1,19 @@
 use super::*;
 
+#[test]
+fn hiding_the_file_tab_keeps_the_host_save_shortcut() {
+    let (mut a, saves) = host_app(false);
+    a.services.hide_file_tab = true;
+    host_open(&mut a, "draft.docx");
+    let mut h = harness(a);
+    h.run_steps(4);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run_steps(4);
+    let saved = saves.borrow();
+    assert!(matches!(saved.as_slice(), [(name, false, size)] if name == "draft.docx" && *size > 0), "{saved:?}");
+    assert!(!h.state().session.dirty);
+}
+
 /// #3045: on the empty window (no document behind the Start screen) the ribbon is greyed
 /// out, but the tab strip works: File reaches the Start screen again, where a document can
 /// be made. Disabling the Share / Editing / Comments row disabled the whole line, the tab

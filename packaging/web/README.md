@@ -103,6 +103,13 @@ and guard leaving the page while changes are unsaved. `&author=` on the iframe's
 user for the comments and tracked changes the app creates. Opening `?host=parent` outside an
 iframe gives the normal app with downloads.
 
+Both host modes start in the editor while waiting for the first document. If your page
+provides its own file controls, add `file=hidden` to the URL to hide the ribbon's File tab
+and its KeyTip. For example, use `?host=parent&file=hidden` in an iframe or `?file=hidden`
+on a page with `data-host="page"`. Ctrl+S still sends the save to the host. File commands
+remain available through other shortcuts and the command API. A standalone visit ignores
+this option.
+
 ## Same-document host mode (no iframe)
 
 A host application can also run WordCraft from its own document: it loads the wasm-bindgen module

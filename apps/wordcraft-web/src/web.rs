@@ -125,6 +125,7 @@ pub fn start() {
                     let messages = Rc::new(RefCell::new(Vec::new()));
                     let mut services = services(&host, ctx.clone(), dirty, messages.clone(), intake);
                     if let Some(bridge) = &app_bridge {
+                        services.hide_file_tab = query_param("file").as_deref() == Some("hidden");
                         bridge.connect(&mut services, sender.clone());
                     }
                     let requests = crate::api::install(ctx.clone());
@@ -139,8 +140,8 @@ pub fn start() {
                         let doc = app.session.normal_document();
                         app.session.set_document(doc);
                     }
-                    // No document to show: start on File › Home, as the desktop app does (#766).
-                    if !sample {
+                    // A host supplies the document. Leave the editor ready for its open message.
+                    if !sample && app_bridge.is_none() {
                         app.start_screen();
                     }
                     // The host's name for the user signs this visit's work, but isn't stored as the
