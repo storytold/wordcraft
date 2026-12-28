@@ -646,9 +646,36 @@ fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String,
 }
 
 /// Regenerate the TOC entries with page numbers (two layout passes: entries change pagination).
+///
+/// A section break on one of the old entries, or on the paragraph the table ends in, moves to the
+/// last new entry: with it would go the section's page setup, headers and footers.
 pub fn update_toc(s: &mut Session) -> Result<(), CmdError> {
     let tabs = cached_toc_tabs(s);
-    regenerate_toc(s, None, &tabs)
+    let breaks = |s: &Session| s.doc.body.iter().filter(|b| b.as_para().is_some_and(|p| p.section.is_some())).count();
+    let before = breaks(s);
+    let ending =
+        toc_blocks(s).and_then(|(start, end)| (start.saturating_add(1)..=end).rev().find_map(|i| s.doc.body.get(i)?.as_para()?.section.clone()));
+    regenerate_toc(s, None, &tabs)?;
+    if let Some(section) = ending
+        && breaks(s) < before
+        && let Some((_, end)) = toc_range(s)
+    {
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(end))?;
+        if p.section.is_none() {
+            p.section = Some(section);
+            s.touch();
+        }
+    }
+    Ok(())
+}
+
+/// The body blocks of the table of contents, as the engine keeps it or as a file's range field:
+/// the block its field starts in and the last one.
+fn toc_blocks(s: &Session) -> Option<(usize, usize)> {
+    toc_range(s).or_else(|| {
+        let r = s.doc.field_ranges(StoryRef::Body).into_iter().find(|r| convertible_toc_range(s, r))?;
+        Some((r.start.path.last(), r.end.path.last()))
+    })
 }
 
 /// Rebuild the entries the TOC field's switches ask for. The tab leader is `leader`, or the one

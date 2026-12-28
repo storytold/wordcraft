@@ -7147,6 +7147,42 @@ fn toc_in_columns_with_localized_styles_keeps_its_layout_through_update_table() 
     assert_eq!(titles(&s), 0, "{}", text(&s));
 }
 
+/// The paragraph an imported TOC ends in also ends the cover's section. Update Table keeps the
+/// break, on the last entry, so the section doesn't lose its page setup, headers and footers.
+#[test]
+fn updating_a_toc_keeps_the_section_break_it_ends_in() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-1" \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let sect = r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>"#;
+    let body = [
+        p("TOCHeading", &t("Contents")),
+        p("TOC1", &format!("{begin}{}", t("Chapter One\t2"))),
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/>{sect}</w:pPr><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#),
+        p("Heading1", &t("Chapter One")),
+        p("Heading1", &t("Chapter Two")),
+        r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#.to_string(),
+    ]
+    .concat();
+    let styles = [
+        style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
+        style_xml("TOCHeading", "TOC Heading", "", ""),
+        style_xml("TOC1", "toc 1", "", ""),
+    ]
+    .concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    // The second update starts from the engine's own table.
+    for _ in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        let sections = s.doc.sections();
+        assert_eq!(sections.len(), 2, "{}", text(&s));
+        assert!(sections[0].1.page_w > sections[0].1.page_h);
+        let breaks: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.section.is_some()).map(|p| p.plain_text()).collect();
+        assert_eq!(breaks.len(), 1);
+        assert!(breaks[0].starts_with("Chapter Two"), "{breaks:?}");
+    }
+}
+
 /// #4041: Word's TOC over entries in columns (#3889): its control holds the TOC Heading title in a
 /// one-column section, a blank paragraph ending that section, and the entries in a continuous
 /// two-column section. `title_style` is the title paragraph's style. Update Table has run.
