@@ -446,7 +446,7 @@ fn range_toc_to_field(s: &mut Session) -> Result<Option<Box<SectionProps>>, CmdE
         // deleted with the old entries.
         let p = s.doc.para_mut(StoryRef::Body, &tail.path)?;
         let content = p.text.chars().any(|c| c != OBJ) || p.objects.iter().any(|o| !o.is_marker());
-        if content && p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC")) {
+        if content && p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading") {
             p.props.style = None;
         }
     }
@@ -748,7 +748,10 @@ fn regenerate_toc(
     };
     // The break is back while the headings are numbered: lists can start over after it.
     if ending.is_some() {
-        s.doc.insert_block(StoryRef::Body, &Path::top(start + 1), Block::Para(Paragraph { section: ending.clone(), ..Paragraph::new() }))?;
+        let mut holder = Paragraph { section: ending.clone(), ..Paragraph::new() };
+        // It takes no number, though Normal may give one.
+        holder.props.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+        s.doc.insert_block(StoryRef::Body, &Path::top(start + 1), Block::Para(holder))?;
     }
     let mut entries = toc_entries(s, &f);
     if ending.is_some() {

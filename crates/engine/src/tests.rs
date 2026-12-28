@@ -7171,6 +7171,14 @@ fn updating_a_toc_keeps_the_section_break_it_ends_in() {
     ]
     .concat();
     let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    let story = s.doc.add_part(
+        wordcraft_doc::PartKind::Header,
+        vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Header", Default::default()))],
+    );
+    let holder = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.section.is_some())).unwrap();
+    let cover = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(holder)).unwrap().section.as_mut().unwrap();
+    (cover.headers.default, cover.footers.first) = (Some(story), Some(story));
+    let (headers, footers) = (cover.headers.clone(), cover.footers.clone());
     let read = s.doc.clone();
     // The second update starts from the engine's own table, and the third again from the file's:
     // the button for a new table refreshes the one there. The last two replace the table.
@@ -7191,6 +7199,7 @@ fn updating_a_toc_keeps_the_section_break_it_ends_in() {
         let sections = s.doc.sections();
         assert_eq!(sections.len(), 2, "{i}: {}", text(&s));
         assert!(sections[0].1.page_w > sections[0].1.page_h);
+        assert_eq!((&sections[0].1.headers, &sections[0].1.footers), (&headers, &footers));
         let breaks: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.section.is_some()).map(|p| p.plain_text()).collect();
         assert_eq!(breaks.len(), 1);
         assert!(breaks[0].starts_with("Chapter Two"), "{breaks:?}");
@@ -7218,36 +7227,43 @@ fn updating_a_toc_numbers_its_entries_as_after_the_break() {
     ]
     .concat();
     let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
-    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
-    let numbering = std::sync::Arc::make_mut(&mut s.doc.numbering);
-    let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
-    let list = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
-    numbering.abstracts.iter_mut().find(|a| a.id == list).unwrap().restart_after_section_break = true;
-    let headings = |s: &mut Session, style: Option<&str>| {
-        for i in 0..s.doc.body.len() {
-            let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
-            if ["Before", "One", "Two"].contains(&p.plain_text().as_str()) {
-                p.props.style = style.map(str::to_owned);
-                p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
-            }
+    for restart in [true, false] {
+        let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+        let numbering = std::sync::Arc::make_mut(&mut s.doc.numbering);
+        let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let list = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|a| a.id == list).unwrap().restart_after_section_break = restart;
+        // Plain paragraphs are numbered too, but the table's own aren't.
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        for (id, num) in [("Normal", num), ("TOC1", 0)] {
+            styles.styles.iter_mut().find(|s| s.id == id).unwrap().para.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
         }
-    };
-    let entries = |s: &Session| -> Vec<String> {
-        let own = |p: &&wordcraft_doc::Paragraph| p.props.style.as_deref() == Some("TOC1") && p.objects.is_empty();
-        s.doc.body.iter().filter_map(|b| b.as_para()).filter(own).map(|p| p.plain_text()).collect()
-    };
-    let expected = ["1.\tBefore\t1", "1.\tOne\tii", "2.\tTwo\tii"];
-    headings(&mut s, Some("Heading1"));
-    for _ in 0..2 {
+        let headings = |s: &mut Session, style: Option<&str>| {
+            for i in 0..s.doc.body.len() {
+                let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+                if ["Before", "One", "Two"].contains(&p.plain_text().as_str()) {
+                    p.props.style = style.map(str::to_owned);
+                    p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+                }
+            }
+        };
+        let entries = |s: &Session| -> Vec<String> {
+            let own = |p: &&wordcraft_doc::Paragraph| p.props.style.as_deref() == Some("TOC1") && p.objects.is_empty();
+            s.doc.body.iter().filter_map(|b| b.as_para()).filter(own).map(|p| p.plain_text()).collect()
+        };
+        let expected = if restart { ["1.\tBefore\t1", "1.\tOne\tii", "2.\tTwo\tii"] } else { ["1.\tBefore\t1", "2.\tOne\tii", "3.\tTwo\tii"] };
+        headings(&mut s, Some("Heading1"));
+        for _ in 0..2 {
+            run(&mut s, "references.updateToc", json!({}));
+            assert_eq!(entries(&s), expected);
+        }
+        headings(&mut s, None);
         run(&mut s, "references.updateToc", json!({}));
-        assert_eq!(entries(&s), expected);
+        assert_eq!((entries(&s), s.doc.sections().len()), (vec![String::new()], 2));
+        headings(&mut s, Some("Heading1"));
+        run(&mut s, "references.updateToc", json!({}));
+        assert_eq!((entries(&s), s.doc.sections().len()), (expected.map(str::to_owned).to_vec(), 2));
     }
-    headings(&mut s, None);
-    run(&mut s, "references.updateToc", json!({}));
-    assert_eq!((entries(&s), s.doc.sections().len()), (vec![String::new()], 2));
-    headings(&mut s, Some("Heading1"));
-    run(&mut s, "references.updateToc", json!({}));
-    assert_eq!((entries(&s), s.doc.sections().len()), (expected.map(str::to_owned).to_vec(), 2));
 }
 
 /// Text after the table's end in the same paragraph is the writer's, not an entry.
@@ -7267,6 +7283,13 @@ fn updating_a_toc_keeps_the_text_after_its_end() {
     .concat();
     let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
     let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    // Styled as the table's title, which isn't an entry either, it stays so.
+    let mut titled = s.doc.clone();
+    titled.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("TOCHeading".into());
+    let mut titled = Session::new(titled);
+    run(&mut titled, "references.updateToc", json!({}));
+    let style = titled.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.plain_text() == "Trailing").unwrap().props.style.clone();
+    assert_eq!(style.as_deref(), Some("TOCHeading"));
     for _ in 0..2 {
         run(&mut s, "references.updateToc", json!({}));
         let kept: Vec<_> = s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.plain_text() == "Trailing").collect();
