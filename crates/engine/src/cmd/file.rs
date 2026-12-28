@@ -442,6 +442,21 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         }
     };
     crate::file_access::check_native_path(&path).map_err(CmdError::Params)?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let document_format = ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
+    #[cfg(not(target_arch = "wasm32"))]
+    let create_only = if !as_copy
+        && document_format
+        && let Some(source) = s.pending_native_source.as_deref()
+    {
+        crate::io::requires_new_destination(source, &path).map_err(CmdError::Params)?
+    } else {
+        if as_copy || s.pending_native_source.is_some() {
+            check_copy_destination(s, &path)?;
+        }
+        false
+    };
+    #[cfg(target_arch = "wasm32")]
     if as_copy || s.pending_native_source.is_some() {
         check_copy_destination(s, &path)?;
     }
@@ -497,7 +512,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     if !as_copy && !confirmed_loss {
         check_keeps_password(s, &name()).map_err(CmdError::Params)?;
     }
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+
     let mut opts = export_options(s, v);
     match v.get("format").filter(|f| !f.is_null()) {
         None => {
@@ -529,8 +544,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
     let own_file = s.path.as_deref() == Some(path.as_path());
     let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
-    let saves_document =
-        own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
+    let saves_document = own_file || markdown_to_markdown || document_format;
     #[cfg(not(target_arch = "wasm32"))]
     let recovery_root = s.recovery_root().map(std::path::Path::to_path_buf);
     #[cfg(not(target_arch = "wasm32"))]
@@ -538,7 +552,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
     let allow_in_place = false;
     #[cfg(not(target_arch = "wasm32"))]
-    let target = crate::io::DocumentSaveTarget { allow_in_place, recovery_root: recovery_root.as_deref() };
+    let target = crate::io::DocumentSaveTarget { create_only, allow_in_place, recovery_root: recovery_root.as_deref() };
     #[cfg(not(target_arch = "wasm32"))]
     let recovery_events_before = crate::io::recovery_record_events();
     // A captured destination has to stay on the descriptor-anchored atomic path.

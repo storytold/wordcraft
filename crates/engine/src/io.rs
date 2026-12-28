@@ -192,6 +192,19 @@ pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::
     Ok(false)
 }
 
+/// An inaccessible source cannot authorize replacement. A new document
+/// can still be adopted if publication itself excludes every existing name.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn requires_new_destination(source: &std::path::Path, path: &std::path::Path) -> Result<bool, String> {
+    crate::file_access::check_write(&path.to_string_lossy())?;
+    match copy_aliases_source(source, path) {
+        Ok(false) => Ok(false),
+        Ok(true) => Err("An export copy cannot replace the working document".into()),
+        Err(_) if matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// The canonical form of `path` (symbolic links and `.`/`..` resolved), for telling whether two
 /// spellings name one file; `None` when it can't be resolved or is outside the readable roots.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1270,6 +1283,7 @@ impl std::error::Error for ChangedOnDisk {}
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 pub(crate) struct DocumentSaveTarget<'a> {
+    pub(crate) create_only: bool,
     pub(crate) allow_in_place: bool,
     pub(crate) recovery_root: Option<&'a std::path::Path>,
 }
@@ -1497,7 +1511,14 @@ pub fn save_path_checked(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
 ) -> Result<FileStamp, String> {
-    save_path_checked_for_document(path, doc, password, opts, unchanged, DocumentSaveTarget { allow_in_place: false, recovery_root: None })
+    save_path_checked_for_document(
+        path,
+        doc,
+        password,
+        opts,
+        unchanged,
+        DocumentSaveTarget { create_only: false, allow_in_place: false, recovery_root: None },
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1509,7 +1530,9 @@ pub(crate) fn save_path_checked_for_document(
     unchanged: Option<FileStamp>,
     target: DocumentSaveTarget<'_>,
 ) -> Result<FileStamp, String> {
-    let policy = if password.is_some() && can_encrypt(&path.to_string_lossy()) {
+    let policy = if target.create_only {
+        safe_save::FallbackPolicy::CreateOnly
+    } else if password.is_some() && can_encrypt(&path.to_string_lossy()) {
         safe_save::FallbackPolicy::AtomicOnly
     } else if target.allow_in_place {
         safe_save::FallbackPolicy::AllowInPlace
@@ -1588,7 +1611,7 @@ pub fn save_text_path(path: &std::path::Path, text: &str) -> Result<(), String> 
 /// file that still has that stamp (see [`write_checked`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_text_path_checked(path: &std::path::Path, text: &str, unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
-    save_text_path_checked_for_document(path, text, unchanged, DocumentSaveTarget { allow_in_place: false, recovery_root: None })
+    save_text_path_checked_for_document(path, text, unchanged, DocumentSaveTarget { create_only: false, allow_in_place: false, recovery_root: None })
 }
 
 #[cfg(not(target_arch = "wasm32"))]

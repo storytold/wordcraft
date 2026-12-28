@@ -142,6 +142,54 @@ fn is_valid_external_backup_path(path: &Path) -> bool {
     }
     true
 }
+#[cfg(target_os = "linux")]
+fn retained_metadata(path: &Path, expected: Option<&str>) -> Option<io::Result<fs::Metadata>> {
+    let metadata = fs::symlink_metadata(path);
+    if !matches!(&metadata, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return Some(metadata);
+    }
+    if let Err(err) = restore_interrupted_retirement(path, expected) {
+        log::warn!("recovery: retaining registration for {}: {err}", path.display());
+        return None;
+    }
+    Some(fs::symlink_metadata(path))
+}
+
+// Linux pruning briefly quarantines backup.orig to verify the moved inode.
+// If interrupted, restore only the registered bytes, under lock and without
+// replacing a concurrent restoration. An active retirement must keep its registration.
+#[cfg(target_os = "linux")]
+fn restore_interrupted_retirement(path: &Path, expected: Option<&str>) -> io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Some(dir) = path.parent() else { return Ok(()) };
+    let parent = match OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_str().and_then(|n| n.strip_prefix(".retiring-")).is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit())) {
+            continue;
+        }
+        let Some(mut file) = open_external_backup_for_check(&entry.path(), false)? else { continue };
+        file.try_lock().map_err(io::Error::from)?;
+        let meta = file.metadata()?;
+        if meta.len() > MAX_IN_PLACE_BACKUP_BYTES || Some(crate::io::backup_open_file_fingerprint(&mut file)?.as_str()) != expected {
+            return Err(io::Error::other("retiring backup needs manual inspection"));
+        }
+        let selected = rustix::fs::statat(&parent, &name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        if selected.st_dev != meta.dev() || selected.st_ino != meta.ino() {
+            return Err(io::Error::other("retiring backup changed"));
+        }
+        renameat_with(&parent, &name, &parent, "backup.orig", RenameFlags::NOREPLACE)?;
+        break;
+    }
+    Ok(())
+}
+
 enum ExternalBackupCleanup {
     Removed,
     PreservedModified,
@@ -614,7 +662,11 @@ impl Store {
                 drop(guard);
                 return Err(());
             }
-            match fs::symlink_metadata(&ext_path) {
+            #[cfg(target_os = "linux")]
+            let Some(metadata) = retained_metadata(&ext_path, manifest.backup_fingerprint.as_deref()) else { return Ok(None) };
+            #[cfg(not(target_os = "linux"))]
+            let metadata = fs::symlink_metadata(&ext_path);
+            match metadata {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     let parent_folder_exists = ext_path.parent().and_then(Path::parent).is_some_and(Path::exists);
                     let expired = manifest.expires_at_unix_secs.is_some_and(|exp| unix_secs_now() >= exp);
@@ -683,16 +735,9 @@ impl Store {
                             return Err(());
                         }
                     },
-                    Ok(None) => {
-                        let parent_folder_exists = ext_path.parent().and_then(Path::parent).is_some_and(Path::exists);
-                        drop(guard);
-                        if (parent_folder_exists || is_expired)
-                            && let Err(err) = self.discard_in_place_dir_checked(id, dir, true, Some(&expected_fp))
-                        {
-                            log::warn!("recovery: cannot clean stale retained backup registration: {err}");
-                        }
-                        return Ok(None);
-                    }
+                    // It was present at the start of this scan. A concurrent
+                    // retirement may still restore it. Reconcile on the next scan.
+                    Ok(None) => return Ok(None),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => {
                         drop(guard);

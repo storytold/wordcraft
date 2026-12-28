@@ -1013,6 +1013,27 @@ fn scan_in_place_ignores_would_block_and_reports_non_contention_lock_errors() {
     assert!(store_reg_err.scan().is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_retirement_restores_only_after_the_pruner_releases_its_lock() {
+    let files = Temp::new();
+    let orig = files.0.join("backup.orig");
+    let retired = files.0.join(".retiring-1234567890abcdef");
+    fs::write(&retired, b"retained").unwrap();
+    let fingerprint = crate::io::backup_file_fingerprint(&retired).unwrap();
+    let guard = File::open(&retired).unwrap();
+    guard.try_lock().unwrap();
+    assert!(restore_interrupted_retirement(&orig, Some(&fingerprint)).is_err());
+    drop(guard);
+    assert!(restore_interrupted_retirement(&orig, Some("different")).is_err());
+    fs::write(&orig, b"successor").unwrap();
+    assert!(restore_interrupted_retirement(&orig, Some(&fingerprint)).is_err());
+    assert_eq!(fs::read(&orig).unwrap(), b"successor");
+    fs::remove_file(&orig).unwrap();
+    restore_interrupted_retirement(&orig, Some(&fingerprint)).unwrap();
+    assert_eq!(fs::read(&orig).unwrap(), b"retained");
+}
+
 #[test]
 fn retained_move_aside_backup_expires_on_scan_and_is_reclaimable_via_file_recover() {
     let profile = Temp::new();
