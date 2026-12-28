@@ -167,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed."#),
         CommandSpec::new("edit.goto", "Go To", "Home › Editing › Find", goto)
             .key("Mod+Alt+G / F5")
-            .params(r#"{"page"?: n, "pageBy"?: int (pages forward, negative back, from the caret's page), "bookmark"?: string (selects its text), "paragraph"?: n}; none opens Find and Replace on its Go To tab"#)
+            .params(r#"{"page"?: n, "pageBy"?: int (pages forward, negative back, from the caret's page), "bookmark"?: string (selects its text, or goes to a Markdown heading by fragment without the leading #), "paragraph"?: n}; none opens Find and Replace on its Go To tab"#)
             .pure(),
         CommandSpec::new("edit.goBack", "Go Back", "Navigation", |s, _| {
             let p = s.go_back().ok_or_else(|| CmdError::Failed("no edits to go back to yet".into()))?;
@@ -1224,8 +1224,13 @@ fn goto(s: &mut Session, v: &Value) -> CmdResult {
             return sel_result(s);
         }
         // As in Word, the bookmark's text is selected (a caret for an empty bookmark).
-        let (from, to) = super::insert::bookmark_range(&s.doc, name).ok_or_else(|| CmdError::Failed(format!("no bookmark `{name}`")))?;
-        s.sel = Selection { anchor: from, focus: to };
+        s.sel = if let Some((anchor, focus)) = super::insert::bookmark_range(&s.doc, name) {
+            Selection { anchor, focus }
+        } else if let Some(pos) = super::md_source::heading_target(s, name) {
+            Selection::caret(pos)
+        } else {
+            return Err(CmdError::Failed(format!("no bookmark `{name}`")));
+        };
         return sel_result(s);
     }
     if let Some(n) = p::u64(v, "paragraph") {
