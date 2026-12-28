@@ -6387,6 +6387,46 @@ fn track_changes_and_set_author_list_their_params() {
 }
 
 #[test]
+fn line_and_page_break_toggles_read_the_selected_paragraphs_effective_setting() {
+    type Setting = fn(&wordcraft_doc::resolve::ResolvedPara) -> bool;
+    let cases: [(&str, Setting); 4] = [
+        ("para.keepNext", |p| p.keep_next),
+        ("para.keepLines", |p| p.keep_lines),
+        ("para.pageBreakBefore", |p| p.page_break_before),
+        ("para.widowControl", |p| p.widow_control),
+    ];
+    for (id, setting) in cases {
+        for reverse in [false, true] {
+            let mut s = s();
+            run(&mut s, "document.setText", json!({"text": "One\nTwo\nBody"}));
+            let (a, b) = (Pos::body(0, 0), Pos::body(2, 0));
+            let (anchor, focus) = if reverse { (b, a) } else { (a, b) };
+            run(&mut s, "select.range", json!({"anchor": anchor, "focus": focus}));
+            run(&mut s, "para.heading1", json!({}));
+            // The headings inherit both keep options and widow control. Give them a
+            // direct page break too. The body at the selection boundary is not selected.
+            run(&mut s, "para.pageBreakBefore", json!({"value": true}));
+            let values = |s: &Session| {
+                [0, 1, 2].map(|i| {
+                    let p = s.doc.para_at(&Pos::body(i, 0)).unwrap();
+                    setting(&s.doc.styles.resolve_para(&p.props))
+                })
+            };
+            let before = values(&s);
+            assert_eq!(before[..2], [true, true]);
+            let selection = s.sel.clone();
+            run(&mut s, id, json!({}));
+            assert_eq!(values(&s), [false, false, before[2]], "{id}, reverse={reverse}");
+            assert_eq!(s.sel, selection);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(values(&s), before);
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(values(&s), [false, false, before[2]]);
+        }
+    }
+}
+
+#[test]
 fn line_and_page_break_toggles_take_an_explicit_value() {
     // #967: a script sets keep with next on a heading and clears it on the paragraph after,
     // which inherits it through Enter, without tracking the toggle state.

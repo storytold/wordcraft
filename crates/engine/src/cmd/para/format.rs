@@ -88,13 +88,8 @@ pub(super) fn direction(s: &mut Session, v: &Value, rtl: bool) -> CmdResult {
     fmt(s, &|p| p.bidi = Some(want))
 }
 
-pub(super) fn tog(s: &mut Session, v: &Value, get: fn(&ParaProps) -> Option<bool>, set: fn(&mut ParaProps, bool)) -> CmdResult {
-    let on = p::bool(v, "value").unwrap_or_else(|| {
-        let r = cur(s);
-        let props = s.doc.para_at(&s.sel.focus).map(|p| p.props.clone()).unwrap_or_default();
-        let _ = r;
-        !get(&props).unwrap_or(false)
-    });
+pub(super) fn tog(s: &mut Session, v: &Value, get: fn(&wordcraft_doc::resolve::ResolvedPara) -> bool, set: fn(&mut ParaProps, bool)) -> CmdResult {
+    let on = p::bool(v, "value").unwrap_or_else(|| !get(&cur(s)));
     fmt(s, &|p| set(p, on))
 }
 
