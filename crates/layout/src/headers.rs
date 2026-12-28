@@ -479,12 +479,52 @@ pub(crate) fn marks_key(marks: Option<&fields::BookmarkPages>) -> u64 {
     hash_of(&v).max(1)
 }
 
-pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(usize, &SectionProps)], totals: &Totals) {
+/// Add the separator only to a numbered chapter.
+fn prefix(sect: &SectionProps, number: Option<String>) -> String {
+    use wordcraft_doc::section::ChapterSep;
+    let Some(mut number) = number.filter(|s| !s.is_empty()) else { return String::new() };
+    number.push(match sect.chapter_sep.unwrap_or(ChapterSep::Hyphen) {
+        ChapterSep::Hyphen => '-',
+        ChapterSep::Period => '.',
+        ChapterSep::Colon => ':',
+        ChapterSep::EmDash => '—',
+        ChapterSep::EnDash => '–',
+    });
+    number
+}
+
+/// Per-pass chapter lookups shared by section measurement and the final pages.
+#[derive(Default)]
+pub(crate) struct Chapters {
+    headings: HashMap<u8, Vec<usize>>,
+    pub samples: Vec<String>,
+}
+
+impl Chapters {
+    pub fn new(ctx: &mut Ctx, sections: &[(usize, &SectionProps)]) -> Self {
+        let mut out = Self::default();
+        if !sections.iter().any(|(_, s)| matches!(s.chapter_style, Some(1..=9))) {
+            return out;
+        }
+        let ix = ctx.cache.style_index(ctx.doc);
+        let mut first = 0;
+        for &(last, sect) in sections {
+            let sample = sect.chapter_style.and_then(|level| {
+                let headings = out.headings.entry(level).or_insert_with(|| ix.chapter_headings(level, ctx));
+                ix.chapter_sample(headings, first, last)
+            });
+            out.samples.push(prefix(sect, sample));
+            first = last.saturating_add(1);
+        }
+        out
+    }
+}
+
+pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(usize, &SectionProps)], totals: &Totals, chapters: &Chapters) {
     let total = pages.len() as u32;
     let hf = Arc::clone(&ctx.hf);
     let even_odd = ctx.doc.settings.even_odd_headers;
-    let chapters = sections.iter().any(|(_, s)| matches!(s.chapter_style, Some(1..=9)));
-    let styles = (chapters || styleref::headers_use_styleref(ctx.doc)).then(|| ctx.cache.style_index(ctx.doc));
+    let styles = (!chapters.headings.is_empty() || styleref::headers_use_styleref(ctx.doc)).then(|| ctx.cache.style_index(ctx.doc));
     let first_of_section: HashSet<usize> = (0..pages.len())
         .filter(|&i| pages.get(i).is_some_and(|p| begins_section(sections, i.checked_sub(1).and_then(|k| pages.get(k)), p)))
         .collect();
@@ -508,22 +548,11 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
             });
             (ix.clone(), ix.page_at(paths, page.first_block))
         });
-        ctx.fields.chapter_prefix.clear();
-        if let Some(level) = sect.chapter_style
-            && let Some((ix, at)) = &ctx.fields.styleref
-            && let Some(mut number) = ix.page_chapter(level, *at)
-            && !number.is_empty()
-        {
-            use wordcraft_doc::section::ChapterSep;
-            number.push(match sect.chapter_sep.unwrap_or(ChapterSep::Hyphen) {
-                ChapterSep::Hyphen => '-',
-                ChapterSep::Period => '.',
-                ChapterSep::Colon => ':',
-                ChapterSep::EmDash => '—',
-                ChapterSep::EnDash => '–',
-            });
-            ctx.fields.chapter_prefix = number;
-        }
+        let chapter = sect.chapter_style.and_then(|level| {
+            let (ix, at) = ctx.fields.styleref.as_ref()?;
+            ix.page_chapter(chapters.headings.get(&level)?, *at)
+        });
+        ctx.fields.chapter_prefix = prefix(sect, chapter);
         let w = sect.text_width();
         let x = sect.margin_left + sect.gutter;
         if let Some(id) = hid

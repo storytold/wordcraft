@@ -1151,3 +1151,27 @@ fn page_numbers_dialog_chapter_toggle_updates_the_second_section_footer() {
         }
     }
 }
+
+#[test]
+fn page_numbers_dialog_automation_can_remove_an_existing_chapter_prefix() {
+    let mut a = app();
+    a.run("layout.pageNumberFormat", json!({"chapterStyle":2,"chapterSep":"period"})).unwrap();
+    a.run("ui.dialog", json!({"name":"pageNumbers"})).unwrap();
+    let id = craft::ui::dialog::dialog_id("pageNumbers");
+    a.dialog_host.set_json_field(&egui::Context::default(), id, "includeChapter", json!(false)).unwrap();
+    let f: PageNumbersForm = form(&mut a);
+    a.run("layout.pageNumberFormat", f.params()).unwrap();
+    let section = &a.session.doc.last_section;
+    assert_eq!((section.chapter_style, section.chapter_sep), (None, None));
+}
+
+#[test]
+fn page_numbers_dialog_refuses_a_stale_chapter_edit() {
+    let mut a = app();
+    a.run("layout.pageNumberFormat", json!({"chapterStyle":2})).unwrap();
+    let mut f = PageNumbersForm::read(&a);
+    f.chapter_sep = "period".into();
+    assert!(f.check(&a).is_ok());
+    a.run("layout.pageNumberFormat", json!({"chapterStyle":null})).unwrap();
+    assert!(f.check(&a).is_err());
+}

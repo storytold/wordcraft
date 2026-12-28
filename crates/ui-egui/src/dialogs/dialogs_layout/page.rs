@@ -426,6 +426,18 @@ impl WordForm for PageNumbersForm {
         "pageNumbers"
     }
 
+    fn keep_on_set(&mut self, before: &Self) {
+        self.original_chapter.clone_from(&before.original_chapter);
+    }
+
+    fn check(&self, app: &WordApp) -> Result<(), Label> {
+        let current = Self::read(app);
+        if self.section != current.section || self.original_chapter != current.original_chapter {
+            return Err(tl!("The section or chapter settings changed. Reopen Page Number Format to review them.").to_string().into());
+        }
+        Ok(())
+    }
+
     fn title(&self) -> Label {
         tl!("Page Number Format").to_string().into()
     }

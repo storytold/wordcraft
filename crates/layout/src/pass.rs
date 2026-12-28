@@ -6,7 +6,7 @@ use super::fields::{BOOKMARK_NOT_DEFINED, BookmarkPages};
 use super::floats::{EarlyFloats, WrapArea, early_covered, left_out_objects};
 use super::flow::{OutlinePass, place_outline_para, place_para};
 use super::headers::{
-    HfLinks, bookmark_names, bookmark_pages, headers_footers, headers_footers_refer_to_pages, marks_key, mirror_even_pages, section_side,
+    Chapters, HfLinks, bookmark_names, bookmark_pages, headers_footers, headers_footers_refer_to_pages, marks_key, mirror_even_pages, section_side,
 };
 use super::notes::{MAX_NOTE_PAGES, NoteSeps, note_info, place_endnotes};
 use super::page::{PageBuilder, body_top_for, foot_top_for, item_bottom};
@@ -298,13 +298,16 @@ fn endnote_queue(ctx: &Ctx) -> VecDeque<(u32, usize)> {
 }
 
 /// Vertical sections are laid out on their pages turned on their side (see `vertical`).
-fn turned_sections(ctx: &mut Ctx, sections: &[(usize, &SectionProps)], web: bool) -> Vec<Option<SectionProps>> {
+fn turned_sections(ctx: &mut Ctx, sections: &[(usize, &SectionProps)], web: bool, chapters: &Chapters) -> Vec<Option<SectionProps>> {
     sections
         .iter()
-        .map(|(_, s)| {
+        .enumerate()
+        .map(|(si, (_, s))| {
             (!web && s.text_direction.is_turned()).then(|| {
                 ctx.fields.page_format = s.page_num_format;
+                ctx.fields.chapter_prefix = chapters.samples.get(si).cloned().unwrap_or_default();
                 let top = body_top_for(ctx, s, s.headers.default);
+                ctx.fields.chapter_prefix.clear();
                 vertical::unturned_sect(s, top)
             })
         })
@@ -590,6 +593,7 @@ fn fill_headers_footers(
     pages: &mut [Page],
     sections: &[(usize, &SectionProps)],
     (totals, may_repeat): (&Totals, bool),
+    chapters: &Chapters,
 ) -> Option<Totals> {
     let found = Totals::of(pages, sections);
     if ctx.uses_totals && may_repeat && found != *totals {
@@ -603,7 +607,7 @@ fn fill_headers_footers(
         // The pages are known now: output shows a reference to a missing bookmark as Word does.
         ctx.fields.output = ctx.opts.output_page_refs;
     }
-    headers_footers(ctx, pages, sections, &found);
+    headers_footers(ctx, pages, sections, &found, chapters);
     if ctx.doc.settings.mirror_margins {
         mirror_even_pages(pages, sections);
     }
@@ -681,7 +685,8 @@ pub(crate) fn layout_pass(
     // Text boxes laid out in balancing attempts that were thrown away.
     let mut boxes_discarded = 0usize;
     let mut block = 0usize;
-    let turned = turned_sections(&mut ctx, sections, mode.web);
+    let chapters = if mode.web { Chapters::default() } else { Chapters::new(&mut ctx, sections) };
+    let turned = turned_sections(&mut ctx, sections, mode.web, &chapters);
     let mut prev_turn = TextDirection::Horizontal;
     // The section before ended with its endnotes, below its last paragraph.
     let mut noted = false;
@@ -703,7 +708,9 @@ pub(crate) fn layout_pass(
         // This section's fields and separators, without the previous section's grid, before its
         // header and footer room is measured; its own grid once that room is known (#4501).
         begin_section_state(&mut ctx, &mut pb, (si, sect, page_format), totals, mode.web);
+        ctx.fields.chapter_prefix = chapters.samples.get(si).cloned().unwrap_or_default();
         let tops = section_tops(&mut ctx, &hf, (si, sect), mode.reflow || turn.is_turned());
+        ctx.fields.chapter_prefix.clear();
         // Measuring the room took the (reflow) section's own number format; the body keeps the
         // document section's.
         ctx.fields.page_format = page_format;
@@ -742,7 +749,7 @@ pub(crate) fn layout_pass(
         return Pass::Rewrap(found);
     }
     if !mode.reflow
-        && let Some(found) = fill_headers_footers(&mut ctx, &mut pages, sections, (totals, may_repeat))
+        && let Some(found) = fill_headers_footers(&mut ctx, &mut pages, sections, (totals, may_repeat), &chapters)
     {
         return Pass::Again(found);
     }

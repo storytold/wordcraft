@@ -415,3 +415,41 @@ fn chapter_page_numbers_use_only_a_numbered_heading_on_this_page_or_before() {
     d.last_section.chapter_style = Some(2);
     assert_eq!(headers(&d)[3], ["iv", "4"], "another heading level does not count");
 }
+
+#[test]
+fn chapter_prefix_follows_hidden_text_visibility() {
+    crate::test_fonts();
+    let mut d = doc(&[("Heading1", "Hidden", false), ("Normal", "Body", false)], &["PAGE"]);
+    d.last_section.chapter_style = Some(1);
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.numbering = Some(NumRef { num, level: 0 });
+    p.mark.hidden = Some(true);
+    for r in &mut p.runs {
+        r.props.hidden = Some(true);
+    }
+    let mut cache = LayoutCache::new();
+    for (show_hidden, expected) in [(false, "1"), (true, "1-1")] {
+        let pages = layout(&d, &mut cache, &LayoutOptions { show_hidden, ..Default::default() });
+        assert_eq!(shown(&pages.pages[0].header), [expected]);
+    }
+}
+
+#[test]
+fn wrapped_chapter_page_number_keeps_the_body_below_the_header() {
+    crate::test_fonts();
+    let mut d = doc(&[("Heading1", "Start", false)], &["PAGE"]);
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+    let id = d.last_section.headers.default.unwrap();
+    let p = d.para_mut(StoryRef::Part(id), &Path::top(0)).unwrap();
+    p.insert_text(0, "Page ", &CharProps::default()).unwrap();
+    d.last_section.chapter_style = Some(1);
+    d.last_section.margin_top = d.last_section.header;
+    d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + 38.0;
+    let pages = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &pages.pages[0];
+    let Placed::Lines { y, para, .. } = &page.header[0] else { panic!("header") };
+    assert!(para.lines.len() > 1, "the chapter prefix wraps the field");
+    assert!(page.body.y + 0.01 >= y + para.height, "the header should end above the body");
+}

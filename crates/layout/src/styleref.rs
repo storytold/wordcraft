@@ -331,15 +331,36 @@ impl StyleIndex {
         }
     }
 
-    /// The first heading of this level on the page, or the preceding one. Unlike
-    /// STYLEREF, a page number cannot borrow a later heading or an unnumbered
-    /// heading's ordinal.
-    pub(crate) fn page_chapter(&self, level: u8, at: At) -> Option<String> {
+    /// Keep a sorted list per requested heading level. Filtering here avoids
+    /// searching through the same hidden headings again on every page.
+    pub(crate) fn chapter_headings(&self, level: u8, ctx: &crate::ctx::Ctx) -> Vec<usize> {
+        let Some(target) = self.target(&level.to_string()) else { return Vec::new() };
+        self.matches(&target)
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let Some(e) = self.entries.get(i) else { return false };
+                ctx.doc.para(StoryRef::Body, &e.path).is_some_and(|p| !ctx.mark_hidden(p, None) || !ctx.text_hidden(p, None))
+            })
+            .collect()
+    }
+
+    /// The first heading on the page, or the preceding one. Unlike STYLEREF,
+    /// never borrow a later heading or an unnumbered heading's ordinal.
+    pub(crate) fn page_chapter(&self, headings: &[usize], at: At) -> Option<String> {
         let At::Page { first, last } = at else { return None };
         let end = last.map_or(first, |l| l.saturating_add(1));
-        let target = self.target(&level.to_string())?;
-        let (i, _) = Self::first_in_order(self.matches(&target), end, at, false)?;
+        let (i, _) = Self::first_in_order(headings, end, at, false)?;
         visible_number(self.entries.get(i)?)
+    }
+
+    /// Before pagination, sample the longest chapter number that could occur
+    /// in this section, including a chapter continuing from the one before.
+    pub(crate) fn chapter_sample(&self, headings: &[usize], first: usize, last: usize) -> Option<String> {
+        let block = |&i: &usize| self.entries.get(i).and_then(|e| e.path.0.first()).copied().unwrap_or_default() as usize;
+        let start = headings.partition_point(|i| block(i) < first).saturating_sub(1);
+        let end = headings.partition_point(|i| block(i) <= last);
+        headings.get(start..end)?.iter().filter_map(|&i| visible_number(self.entries.get(i)?)).max_by_key(|s| s.chars().count())
     }
 
     /// The field's result.
