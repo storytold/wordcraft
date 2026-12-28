@@ -159,7 +159,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     // The strip folds its last actions to icons first, then the search itself, before tabs overflow.
     let mut ends = Vec::with_capacity(4);
     if crate::chrome::search::in_strip(app) {
-        let command = CommandRef::with_params("ui.dialog", json!({"name": "commands"}));
+        let command = crate::chrome::search::command();
         let mut label = tl!("Search").to_string();
         if let Some(chord) = craft::ui::runtime::commands::chord(ui.ctx(), &command) {
             label = format!("{label} ({})", chord.display(craft::ui::runtime::windows::os_of(ui.ctx())));

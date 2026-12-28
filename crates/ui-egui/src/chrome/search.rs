@@ -89,6 +89,11 @@ pub(crate) fn in_strip(app: &WordApp) -> bool {
     app.chrome.integrated_frame && !app.session.view.read_mode && app.screen_mode() == craft::ui::shell::ScreenMode::Standard
 }
 
+/// The ribbon button and its replacement in the title bar open the same palette.
+pub(crate) fn command() -> CommandRef {
+    CommandRef::with_params("ui.dialog", json!({"name": "commands"}))
+}
+
 /// Shows Search as the inspected region the keytips badge; returns the rect it took. `magnifier` puts a button
 /// in the bar when the field would not fit (#5886) or the ribbon's own button is hidden.
 pub(super) fn show(app: &mut WordApp, ui: &mut Ui, magnifier: bool) -> egui::Rect {
@@ -103,8 +108,11 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, magnifier: bool) -> egui::Rec
     let ((rect, out, cache), _) = inspect::record(ui, crate::keytips::search_region(), |ui| {
         let mut rect = None;
         if magnifier {
-            let button = IconButton::new(IconId::new("wordcraft.search")).label(name.clone()).tooltip(TooltipSpec::new(name.clone())).show(ui);
-            if button.response.clicked() {
+            // Dispatch the strip's command after the click has returned focus to the page, so Escape can restore it.
+            let icon = IconId::new("wordcraft.search");
+            let button = if strip { IconButton::command(icon, command()) } else { IconButton::new(icon) };
+            let button = button.label(name.clone()).tooltip(TooltipSpec::new(name.clone())).show(ui);
+            if !strip && button.response.clicked() {
                 open = true;
             }
             rect = Some(button.response.rect);
