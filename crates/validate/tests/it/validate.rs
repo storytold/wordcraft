@@ -3057,6 +3057,30 @@ fn fld_end_in_a_nested_block_after_an_uncertain_begin_is_undecided() {
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
 }
 
+/// An uncertain begin joins the ones before the block: with two visible begins, three ends in each branch of a later
+/// nested block close every begin only if the earlier nested block opened one, so the pairing is undecided (#11454).
+#[test]
+fn fld_ends_in_a_nested_block_after_visible_and_uncertain_begins_are_undecided() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/><w:fldChar w:fldCharType=\"begin\"/></w:r>",
+        "<w:r><mc:AlternateContent><mc:Choice Requires=\"w\">",
+        "<mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:t/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent>",
+        "<mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/><w:fldChar w:fldCharType=\"end\"/><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"end\"/><w:fldChar w:fldCharType=\"end\"/><w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent>",
+        "</mc:Choice><mc:Fallback><w:fldChar w:fldCharType=\"end\"/><w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
 /// The same holds between top-level blocks: after a block that leaves a begin open in one outcome only, an end in
 /// every branch of the next block may close nothing (#11454).
 #[test]
