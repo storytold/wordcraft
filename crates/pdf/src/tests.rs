@@ -427,6 +427,38 @@ fn tracked_deletions_are_left_out_without_markup() {
     assert_eq!(text, "Keep DELETEDTEXT INSERTED");
 }
 
+/// #12476: separate paragraph tags must not break a change bar at paragraph spacing.
+#[test]
+fn change_bars_span_neighbouring_revisions_in_the_margin() {
+    use wordcraft_doc::{Revision, RevisionKind};
+    let mut d = Document::new();
+    d.last_section.margin_left = 72.0;
+    d.last_section.margin_right = 48.0;
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    let paragraph = |ins| {
+        let mut p = Paragraph::with_text("Line", CharProps { ins, ..Default::default() });
+        p.props.space_after = Some(12.0);
+        para_block(p)
+    };
+    let bars = |doc: &Document, tagged, include_markup| {
+        let bytes = export(doc, &PdfOptions { tagged, include_markup, compress: false, ..Default::default() }).unwrap();
+        stroked_segments(&bytes).into_iter().filter(|(a, b, _)| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() > 1.0).collect::<Vec<_>>()
+    };
+    d.body = vec![paragraph(Some(0)), paragraph(Some(0)), paragraph(Some(0))];
+    let joined = bars(&d, true, true);
+    let [(a, b, _)] = joined.as_slice() else { panic!("expected one continuous bar: {joined:?}") };
+    assert!((a.x - f64::from(d.last_section.margin_left) / 2.0).abs() < 0.01);
+    assert!(bars(&d, true, false).is_empty());
+    let untagged = bars(&d, false, true);
+    assert_eq!(untagged, joined);
+
+    d.body = vec![paragraph(Some(0)), paragraph(None), paragraph(Some(0))];
+    let split = bars(&d, true, true);
+    let [(first, end, _), (start, last, _)] = split.as_slice() else { panic!("an unchanged line separates the bars: {split:?}") };
+    assert!((first.y - a.y).abs() < 0.01 && (last.y - b.y).abs() < 0.01, "the joined bar spans the full run");
+    assert!((start.y - end.y).abs() > 1.0, "leave the unchanged line clear");
+}
+
 /// #5232: the Track Changes Options colours (blue insertions, red deletions) reach the PDF instead
 /// of every revision taking its author's colour.
 #[test]

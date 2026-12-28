@@ -78,6 +78,14 @@ impl<'a> ItemDisplay<'a> {
         ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps, turned }
     }
 
+    /// The body's change bars for the whole page. When drawing items separately, set
+    /// `changed_lines` to [`ChangeBar::None`] for those items so each bar is painted only once.
+    pub fn change_bars(&self, opts: &DisplayOptions) -> Vec<Draw> {
+        let mut bars = Vec::new();
+        body_change_bars(self.doc, self.page, &self.page.items, opts, dimming(opts).1, &mut bars);
+        bars
+    }
+
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
     /// (and, for a line in a clipped cell, the cell's clip).
     pub fn draws(&self, it: &Placed, opts: &DisplayOptions) -> Vec<Draw> {
@@ -431,13 +439,17 @@ fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions,
         ChangeBar::Outside => doc.settings.mirror_margins && page.number % 2 == 1,
         _ => false,
     };
-    let bx = if right { page.body.right() + 9.0 } else { page.body.x - 9.0 };
+    // Halfway across the margin of the sheet, excluding any extra space for balloons.
+    let bx = if right { (page.body.right() + (page.w - page.markup)) * 0.5 } else { page.body.x * 0.5 };
     let color = m.changed_lines_color.unwrap_or(CHANGE_BAR);
+    let mut previous = None;
     for it in items {
-        let Placed::Lines { story, path, para: pl, l0, l1, y, turn, .. } = it else { continue };
+        let Placed::Lines { story, path, para: pl, l0, l1, x, y, turn, .. } = it else { continue };
         if turn.is_turned() {
+            previous = None;
             continue;
         }
+        let flow = (*story, path.parent(), *x);
         let Some(first) = pl.lines.get(*l0) else { continue };
         let (text, fmt) = (m.insertions_deletions, m.formatting);
         let para = doc.para(*story, path);
@@ -451,20 +463,22 @@ fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions,
                     .filter_map(|k| pl.clusters.get(k).and_then(|c| pl.styles.get(c.style as usize)))
                     .any(|st| (text && (st.rc.ins.is_some() || st.rc.del.is_some())) || (fmt && st.rc.fmt.is_some()))
                 || (mark_rev && line.end == LineEnd::Para);
-            if changed {
-                let top = y + (line.top - first.top);
-                out.push(Draw::Line {
-                    x0: bx,
-                    y0: top,
-                    x1: bx,
-                    y1: top + line.height,
-                    width: 0.75,
-                    color,
-                    stroke: Stroke::Solid,
-                    alpha,
-                    text_bg: None,
-                });
+            if !changed {
+                previous = None;
+                continue;
             }
+            // Bridge paragraph spacing only between consecutive changed lines in the same
+            // story, cell and column. A new page starts its own pass.
+            let top = y + (line.top - first.top);
+            let bottom = top + line.height;
+            if previous.replace(flow) == Some(flow)
+                && let Some(Draw::Line { y0, y1, .. }) = out.last_mut()
+                && top >= *y0
+            {
+                *y1 = y1.max(bottom);
+                continue;
+            }
+            out.push(Draw::Line { x0: bx, y0: top, x1: bx, y1: bottom, width: 0.75, color, stroke: Stroke::Solid, alpha, text_bg: None });
         }
     }
 }
@@ -594,6 +608,38 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
         Placed::Lines { story, path, para, l0, l1, x, y, .. } => {
             lines(LineRender { doc, story: *story, path, pl: para, range: *l0..*l1, origin: (*x, *y), opts, authors, alpha, down: false }, out)
         }
+    }
+}
+
+#[test]
+fn change_bars_follow_the_outer_margin_on_each_sheet() {
+    use crate::{LayoutCache, LayoutOptions, layout};
+    use wordcraft_doc::{Path, Revision, RevisionKind};
+
+    let mut doc = Document::from_text("First\nSecond");
+    doc.settings.mirror_margins = true;
+    doc.last_section.margin_left = 48.0;
+    doc.last_section.margin_right = 24.0;
+    doc.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    for i in 0..2 {
+        let p = doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+        p.mark.ins = Some(0);
+        p.props.page_break_before = Some(i == 1);
+    }
+    let mut laid = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
+    assert_eq!(laid.pages.len(), 2);
+    let opts = DisplayOptions::default();
+    let filtered = DisplayOptions { revisions: MarkupOptions { insertions_deletions: false, ..Default::default() }, ..Default::default() };
+    for page in &mut laid.pages {
+        // The balloon area widens the canvas, never the right margin.
+        page.markup = 120.0;
+        page.w += page.markup;
+        let (edge, text) = if page.number % 2 == 1 { (page.w - page.markup, page.body.right()) } else { (0.0, page.body.x) };
+        let shown = ItemDisplay::new(&doc, page);
+        let bars = shown.change_bars(&opts);
+        let [Draw::Line { x0, x1, .. }] = bars.as_slice() else { panic!("one bar per sheet: {bars:?}") };
+        assert!((x0 - x1).abs() < 0.01 && (x0 - edge - (text - x0)).abs() < 0.01);
+        assert!(shown.change_bars(&filtered).is_empty(), "a filtered paragraph mark leaves no bar");
     }
 }
 
