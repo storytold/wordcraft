@@ -120,6 +120,12 @@ pub(super) fn type_with_overtype_caret(s: &mut Session, text: &str, overtyped: b
 /// AutoFormat run on their own keyboard trigger. Rewrites get a separate undo step.
 pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     let text = p::req_str(v, "text")?;
+    p::only_keys(v, &["text", "raw", "paragraphs"])?;
+    for key in ["raw", "paragraphs"] {
+        if v.get(key).is_some_and(|x| !x.is_null() && !x.is_boolean()) {
+            return Err(CmdError::Params(format!("`{key}` must be a boolean")));
+        }
+    }
     let raw = p::bool(v, "raw").unwrap_or(false);
     if p::bool(v, "paragraphs").unwrap_or(false) {
         return insert_paragraphs(s, text);
