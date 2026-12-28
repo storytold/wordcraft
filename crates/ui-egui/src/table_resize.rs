@@ -185,6 +185,15 @@ pub(crate) fn available(app: &WordApp) -> bool {
     !crate::table_mouse::dragging(app) && !app.canvas.drag_selecting() && app.canvas.object_gesture().is_none()
 }
 
+/// The document is about to change under a border drag started on the page: the drag is dropped with its preview.
+/// Its release looks the border up again at the point it started from, and an edit can have moved or removed that
+/// border by then (#10118). A drag started on a ruler marker is not the page's to drop.
+pub(crate) fn drop_page_drag(app: &mut WordApp) {
+    if app.canvas.table_resize.as_ref().is_some_and(|d| !d.on_ruler()) {
+        app.canvas.table_resize = None;
+    }
+}
+
 /// The page whose shown part holds screen point `p`.
 pub(crate) fn page_at(pages: &[PlacedPage], p: Pos2) -> Option<&PlacedPage> {
     pages.iter().find(|placed| {

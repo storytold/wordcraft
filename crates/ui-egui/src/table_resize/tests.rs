@@ -349,6 +349,33 @@ fn typing_goes_on_after_a_column_border_drag() {
     assert_eq!(text.split('\t').next(), Some("Products"));
 }
 
+/// #10118: text typed while a border is held ends the drag with its preview, so the release does not look the border
+/// up again in the changed document. The text goes in, and the release changes no width.
+#[test]
+fn typing_while_a_border_is_held_ends_the_drag() {
+    let mut h = table_window();
+    h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+    let a = cell(&mut h, 0, 0);
+    let y = a.y + a.h / 2.0;
+    let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+    h.event(egui::Event::PointerMoved(start));
+    steps(&mut h, 2);
+    button(&h, start, true);
+    h.app_frame();
+    h.event(egui::Event::PointerMoved(end));
+    steps(&mut h, 2);
+    assert!(h.state().canvas.table_resize.is_some(), "a drag is in progress");
+    h.event(egui::Event::Text("s".into()));
+    h.app_frame();
+    assert!(h.state().canvas.table_resize.is_none(), "the typed text ended the drag");
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.contains('s'), "the text went in");
+    let depth = h.state().session.undo_depth();
+    button(&h, end, false);
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.undo_depth(), depth, "the release applied no resize");
+}
+
 /// The table's left edge, under the resize arrow just outside it, drags the table in; the
 /// first column makes up the difference. The horizontal ruler has a marker on it too.
 #[test]

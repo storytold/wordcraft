@@ -105,6 +105,11 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         if drop_refused_replacement(app, e, &mut batch) || equation_input(app, ctx, pass, e, &mut batch) {
             continue;
         }
+        // Typing and editing keys reach the page while a border drag holds the press (#10118): the drag's release
+        // would look its border up again in the changed document, so the edit ends it.
+        if edits_document(e) {
+            crate::table_resize::drop_page_drag(app);
+        }
         handle_input(app, ctx, pass, e, &mut batch);
     }
     // A request refused during this pass leaves the platform's surrounding snapshot stale: the page asks the
@@ -175,6 +180,19 @@ fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> boo
         return true;
     }
     false
+}
+
+/// Whether the input changes the document's text: typed text, a deletion, a new paragraph, or an editing command
+/// that cuts, pastes, deletes, undoes or redoes.
+fn edits_document(e: &EditorInput) -> bool {
+    matches!(
+        e,
+        EditorInput::Text(_)
+            | EditorInput::Delete { .. }
+            | EditorInput::DeleteSurrounding { .. }
+            | EditorInput::Newline { .. }
+            | EditorInput::Edit(EditCommand::Cut | EditCommand::Paste | EditCommand::Delete | EditCommand::Undo | EditCommand::Redo)
+    )
 }
 
 /// Whether the input is a key's, not text or an input method's.
