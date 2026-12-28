@@ -1095,26 +1095,69 @@ fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
     })
 }
 
+/// Whether the text typed in `a` closes a bracket it doesn't open (`+c)` on a line whose bracket
+/// opened on the line before). Structures, delimiters among them, are complete groups.
+fn closes_unopened(a: &[MNode]) -> bool {
+    let mut depth = 0usize;
+    for c in a.iter().filter_map(|n| if let MNode::Run(r) = n { Some(r.text.chars()) } else { None }).flatten() {
+        if c == '├' || crate::math_linear::closer(c).is_some() {
+            depth += 1;
+        } else if crate::math_linear::is_closer(c) {
+            let Some(d) = depth.checked_sub(1) else {
+                return true;
+            };
+            depth = d;
+        }
+    }
+    false
+}
+
 /// Build up the linear text before the caret in its argument (`latex`: read it as LaTeX).
+/// After a manual line break it starts no earlier than the run carrying the break, and the run built first takes
+/// that break (a line that would start with a structure is left as typed).
 /// Returns the new caret when the structure changed.
 pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     let pos = clamp(root, pos);
     let upright = upright_at(root, &pos.path);
     let a = arg_at_mut(root, &pos.path)?;
     let at = split_at(a, pos.off);
-    // Rewrite from after the last formatted run (its formatting would be lost) to the caret.
-    let start = a.get(..at)?.iter().rposition(|n| !plain(n)).map(|k| k + 1).unwrap_or(0);
+    // Rewrite from after the last formatted run (its formatting would be lost) to the caret. LaTeX
+    // reads the region's linear text, so there a structure it would not build back the same (a
+    // fraction, read as `a/b`) ends the rewrite as well, and one it would (`x_1`) can take a script.
+    // Bold is left out of that: the linear text doesn't carry it, and it is put back below.
+    let lost = |n: &MNode, latex: bool| {
+        if matches!(n, MNode::Run(_)) {
+            return false;
+        }
+        let lin = to_linear(std::slice::from_ref(n));
+        let mut back = if latex { crate::math_latex::parse_latex(&lin) } else { crate::math_linear::parse(&lin) };
+        let mut was = vec![n.clone()];
+        set_bold_all(&mut back, false);
+        set_bold_all(&mut was, false);
+        back != was
+    };
+    let start = a.get(..at)?.iter().rposition(|n| !plain(n) || (latex && lost(n, true))).map(|k| k + 1).unwrap_or(0);
+    // A manual break stays on the run that starts its line: rewrite from the last such run on,
+    // and give its break to the run built first there (#11090).
+    let broken = a.get(..at)?.iter().rposition(|n| matches!(n, MNode::Run(r) if r.brk.is_some())).filter(|&k| k >= start);
+    let start = broken.unwrap_or(start);
+    let brk = broken.and_then(|k| match a.get(k) {
+        Some(MNode::Run(r)) => r.brk,
+        _ => None,
+    });
     let region: Arg = a.get(start..at)?.to_vec();
     if region.is_empty() {
         tidy(root);
         return None;
     }
-    if region.iter().any(|n| matches!(n, MNode::Run(r) if r.brk.is_some())) {
-        tidy(root);
-        return None;
-    }
     let text = to_linear(&region);
-    if !latex && !builds(&text) {
+    // Text the parser would not read all of is left as typed rather than cut short, and so is a
+    // line after a break that closes a bracket opened before the break or holds a structure its
+    // linear text wouldn't build back the same.
+    if (!latex && !builds(&text))
+        || text.chars().nth(crate::math_linear::MAX_PARSE_CHARS).is_some()
+        || (!latex && broken.is_some() && (closes_unopened(&region) || region.iter().any(|n| lost(n, false))))
+    {
         tidy(root);
         return None;
     }
@@ -1136,7 +1179,15 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
         tidy(root);
         return None;
     }
-    let built = merge_runs(built);
+    let mut built = merge_runs(built);
+    if let Some(brk) = brk {
+        // Only a run carries a break: a line that would now start with a structure is left as typed.
+        let Some(MNode::Run(first)) = built.first_mut() else {
+            tidy(root);
+            return None;
+        };
+        first.brk = Some(brk);
+    }
     let unchanged = merge_runs(region.clone()) == built;
     if unchanged || (!latex && unbalanced(&built, 0)) || (latex && text.matches('{').count() != text.matches('}').count()) {
         tidy(root);
@@ -1680,6 +1731,136 @@ mod tests {
         let original = eq.clone();
         assert_eq!(build_up(&mut eq, &MathPos::new(vec![], 3), false), None);
         assert_eq!(eq, original);
+    }
+
+    /// #11090: typing after a manual break still builds up, and the break stays where it was: on
+    /// the run that starts the line, with the text before it untouched. Also past a structure that
+    /// follows the break, and only the last of two breaks is rewritten.
+    #[test]
+    fn build_up_after_a_manual_break_builds_and_keeps_the_break() {
+        let breaks = |a: &Arg| -> Vec<(String, u8)> {
+            a.iter().filter_map(|n| if let MNode::Run(r) = n { r.brk.map(|b| (r.text.clone(), b)) } else { None }).collect()
+        };
+        // Typed into the run that carries the break.
+        let mut eq = vec![MNode::Run(MRun::new("a+b")), MNode::Run(MRun { brk: Some(1), ..MRun::new("=c") })];
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
+        let p = build_up(&mut eq, &p, false).expect("builds after the break");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+        assert_eq!(eq.first(), Some(&MNode::Run(MRun::new("a+b"))), "before the break untouched");
+        assert_eq!(breaks(&eq), [("=c+".to_string(), 1)], "{eq:#?}");
+        assert_eq!(lin(&eq), "a+b=c+x/y");
+        assert_eq!(p.off, units(&eq));
+        // Past a structure after the break, with an earlier break left alone.
+        let mut eq = vec![MNode::Run(MRun { brk: Some(0), ..MRun::new("=a") }), MNode::Run(MRun { brk: Some(2), ..MRun::new("+b+") })];
+        eq.extend(parse_linear("c/d"));
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
+        build_up(&mut eq, &p, false).expect("builds after the break");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+        assert_eq!(breaks(&eq), [("=a".to_string(), 0), ("+b+".to_string(), 2)], "{eq:#?}");
+        assert_eq!(lin(&eq), "=a+b+c/d+x/y");
+        // A formatted run after the break still ends what is rewritten: it keeps its colour, and
+        // the break before it is left as it is.
+        let red = MRun { color: Some(crate::props::Rgb(200, 0, 0)), ..MRun::new("q") };
+        let mut eq = vec![MNode::Run(MRun { brk: Some(1), ..MRun::new("=a") }), MNode::Run(red.clone()), MNode::Run(MRun::new("+x/y"))];
+        let end = MathPos::new(vec![], units(&eq));
+        build_up(&mut eq, &end, false).expect("builds after the formatted run");
+        assert_eq!(eq.get(..2), Some(&[MNode::Run(MRun { brk: Some(1), ..MRun::new("=a") }), MNode::Run(red)][..]), "{eq:#?}");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+    }
+
+    /// A bracket opened before a manual break and closed after it is left as typed: what follows
+    /// the break alone has no opening bracket for it.
+    #[test]
+    fn build_up_after_a_break_leaves_a_bracket_opened_before_it() {
+        let mut eq = vec![MNode::Run(MRun::new("(a+b")), MNode::Run(MRun { brk: Some(1), ..MRun::new("+c") })];
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, ")/d", TypeStyle::default());
+        let typed = eq.clone();
+        assert_eq!(build_up(&mut eq, &p, false), None);
+        assert_eq!(eq, typed, "{}", lin(&eq));
+        // Brackets opened and closed after the break still build.
+        let mut eq = vec![MNode::Run(MRun::new("(a+b")), MNode::Run(MRun { brk: Some(1), ..MRun::new("+(c+e)/d") })];
+        let end = MathPos::new(vec![], units(&eq));
+        build_up(&mut eq, &end, false).expect("builds after the break");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+        // So do typed brackets after a delimiter built there (`├|a|┤` in linear text).
+        let mut eq = vec![MNode::Run(MRun { brk: Some(1), ..MRun::new("=") })];
+        eq.extend(parse_linear("├|a|┤"));
+        assert!(matches!(eq.last(), Some(MNode::Delim { .. })), "{eq:#?}");
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
+        build_up(&mut eq, &p, false).expect("builds after the delimiter");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+        assert!(eq.iter().any(|n| matches!(n, MNode::Delim { .. })), "{eq:#?}");
+        // And after a delimiter with only a closing bracket (`rcases`).
+        let mut eq = vec![MNode::Run(MRun { brk: Some(1), ..MRun::new("=") })];
+        eq.extend(crate::math_latex::parse_latex("\\begin{rcases}a\\end{rcases}"));
+        assert!(matches!(eq.last(), Some(MNode::Delim { .. })), "{eq:#?}");
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
+        build_up(&mut eq, &p, false).expect("builds after the right-only delimiter");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+        assert!(eq.iter().any(|n| matches!(n, MNode::Delim { .. })), "{eq:#?}");
+        // A structure after the break that its linear text wouldn't build back (a numerator `a)`)
+        // is not rewritten.
+        let frac =
+            MNode::Frac { kind: crate::math::FracKind::default(), num: vec![MNode::Run(MRun::new("a)"))], den: vec![MNode::Run(MRun::new("b"))] };
+        let mut eq = vec![MNode::Run(MRun { brk: Some(1), ..MRun::new("=") }), frac.clone()];
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
+        build_up(&mut eq, &p, false);
+        assert!(eq.contains(&frac), "{eq:#?}");
+    }
+
+    /// Text longer than the parsers read is not built up over: none of it is lost, after a manual
+    /// break or not, in linear format or LaTeX.
+    #[test]
+    fn build_up_keeps_text_longer_than_the_parser_reads() {
+        let long = "a".repeat(20_000);
+        for (brk, latex, tail) in [(Some(1), false, "+x/y"), (None, false, "+x/y"), (Some(1), true, "+\\frac{x}{y}")] {
+            let mut eq = vec![MNode::Run(MRun { brk, ..MRun::new("=") }), MNode::Run(MRun::new(format!("{long}{tail}")))];
+            let typed = lin(&eq);
+            let end = MathPos::new(vec![], units(&eq));
+            build_up(&mut eq, &end, latex);
+            assert_eq!(lin(&eq), typed, "brk {brk:?}, latex {latex}");
+        }
+    }
+
+    /// LaTeX build-up keeps the structures before the caret: a fraction already built stays a
+    /// fraction, after a manual break or not, and what is typed after it still builds. A script
+    /// typed after a script still joins it.
+    #[test]
+    fn latex_build_up_keeps_the_structures_before_it() {
+        for (brk, bold) in [(None, false), (Some(1), false), (None, true), (Some(1), true)] {
+            let mut eq = vec![MNode::Run(MRun { brk, ..MRun::new("=") })];
+            let mut script = crate::math_latex::parse_latex("x_1");
+            set_bold_all(&mut script, bold);
+            eq.extend(script);
+            let end = MathPos::new(vec![], units(&eq));
+            let p = insert_text(&mut eq, &end, "^2", TypeStyle::default());
+            build_up(&mut eq, &p, true).expect("joins the scripts");
+            assert!(matches!(eq.as_slice(), [_, MNode::Script { kind: ScriptKind::SubSup, .. }]), "brk {brk:?}, bold {bold}: {eq:#?}");
+            assert_eq!(eq.first(), Some(&MNode::Run(MRun { brk, ..MRun::new("=") })), "brk {brk:?}, bold {bold}: {eq:#?}");
+            let mut src = Vec::new();
+            bold_chars(&eq, &mut src, 0);
+            assert_eq!(src.iter().filter(|&&(_, b)| b).count(), if bold { 2 } else { 0 }, "x and 1 keep their bold: {eq:#?}");
+        }
+        let fracs = |a: &Arg| a.iter().filter(|n| matches!(n, MNode::Frac { .. })).count();
+        for brk in [None, Some(1)] {
+            let mut eq = vec![MNode::Run(MRun { brk, ..MRun::new("=") })];
+            eq.extend(parse_linear("a/b"));
+            eq.push(MNode::Run(MRun::new("+z")));
+            let end = MathPos::new(vec![], units(&eq));
+            build_up(&mut eq, &end, true);
+            assert_eq!((fracs(&eq), lin(&eq)), (1, "=a/b+z".to_string()), "brk {brk:?}: {eq:#?}");
+            let end = MathPos::new(vec![], units(&eq));
+            let p = insert_text(&mut eq, &end, "+\\frac{x}{y}", TypeStyle::default());
+            build_up(&mut eq, &p, true).expect("builds after the fraction");
+            assert_eq!(fracs(&eq), 2, "brk {brk:?}: {eq:#?}");
+            assert_eq!(eq.first(), Some(&MNode::Run(MRun { brk, ..MRun::new("=") })), "brk {brk:?}: {eq:#?}");
+        }
     }
 
     #[test]
