@@ -210,7 +210,9 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
         app.native_open = Some(pending);
         return;
     }
-    if app.session.rev() != pending.revision || app.session.password_rev() != pending.password_revision {
+    // Widget typing precedes the periodic Markdown apply and revision bump.
+    let editing_source = pending.password.is_some() && app.session.md_source.as_ref().is_some_and(|source| source.is_pending());
+    if editing_source || app.session.rev() != pending.revision || app.session.password_rev() != pending.password_revision {
         if pending.password.is_some() {
             app.status_long(tl!("The document changed while checking the file. Open the file again."));
         } else if app.session.path.is_none() {
@@ -248,6 +250,9 @@ fn finish_native_open(app: &mut WordApp, path: std::path::PathBuf, version: Opti
         app.session.restore_backing_path(path);
         app.session.dirty = app.session.md_source.as_ref().is_some_and(|source| source.is_pending());
     } else {
+        // Also guard immediate (non-password) opens. The unverified name is
+        // never a default save destination, even while protecting its aliases.
+        app.session.pending_native_source = Some(path);
         app.session.path = None;
         app.session.disk_stamp = None;
         app.session.dirty = true;

@@ -2065,6 +2065,23 @@ fn password_retry_restores_the_native_backing_path() {
     }
     check_switched_document(&path, &data);
 
+    fn check_widget_edit(path: &std::path::Path, data: &str) {
+        let mut editing = app();
+        editing.session.path = Some(path.with_file_name("draft.md"));
+        editing.session.run("view.markdownSource", &json!({"value":true})).unwrap();
+        editing.open_native_bytes(path, data).unwrap();
+        answer(&mut editing, "sesame");
+        let revision = editing.session.rev();
+        editing.session.md_source.as_mut().unwrap().text.push_str("widget edit");
+        editing.session.dirty = true;
+        assert_eq!(editing.session.rev(), revision);
+        advance(&mut editing);
+        assert!(status_text(&editing).is_some_and(|text| text.contains("Open the file again")));
+        assert!(editing.session.md_source.as_ref().unwrap().text.ends_with("widget edit"));
+        assert!(editing.session.dirty && editing.native_open.is_none());
+    }
+    check_widget_edit(&path, &data);
+
     for decoded in [false, true] {
         let mut edited = app();
         edited.open_native_bytes(&path, &data).unwrap();
@@ -2133,7 +2150,14 @@ fn password_retry_restores_the_native_backing_path() {
         changed.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"original")).unwrap();
         assert!(changed.session.path.is_none() && changed.session.dirty);
         assert_eq!(changed.execute("file.save", json!({})).unwrap()["saved"], false);
+        let alias = dir.join("plain-alias.txt");
+        std::fs::hard_link(&plain, &alias).unwrap();
+        for dest in [&plain, &alias] {
+            assert!(changed.execute("file.saveAs", json!({"path": dest, "copy": true})).unwrap_err().contains("working document"));
+        }
         assert_eq!(std::fs::read(&plain).unwrap(), b"successor");
+        assert_eq!(changed.execute("file.saveAs", json!({"path":dir.join("mine.docx")})).unwrap()["saved"], true);
+        assert!(changed.session.pending_native_source.is_none());
         let mut unchanged = app();
         unchanged.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"successor")).unwrap();
         assert_eq!(unchanged.session.path.as_deref(), Some(plain.as_path()));
