@@ -272,10 +272,10 @@ pub(crate) fn math_thumbnails(ctx: &egui::Context) -> Thumbnails<u64> {
     Thumbnails::in_context(ctx, "wordcraft.math", ThumbnailOptions::new())
 }
 
-/// The picture request for a tile `rect`: sized by its short side. The picture is fitted into the rect, so a
-/// request from the long side of a tall tile (24 x 52 pt in the ribbon) shrinks the symbol to a speck.
+/// A symbol fits the strip tile's short side. Request that exact pixel size since rounding
+/// an 18 px tile up to a 32 px texture shrinks even an ordinary equals sign when painted.
 pub(crate) fn cell_request(rect: egui::Rect, pixels_per_point: f32) -> ThumbRequest {
-    ThumbRequest::for_cell(rect.width().min(rect.height()), pixels_per_point)
+    ThumbRequest::exact(rect.width().min(rect.height()), pixels_per_point)
 }
 
 /// Paints the equation picture `key` in a rect, asked for at the size it is painted, for a `GalleryFace::Paint`. The
