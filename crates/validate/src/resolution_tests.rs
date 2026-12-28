@@ -249,7 +249,7 @@ fn check_custom_xml_binding_coverage(cap_header_usage: bool) {
         if cap_header_usage {
             let usage = &mut xml.parts.get_mut(&PartId::new("word/header.xml")).unwrap().custom_xml_usage;
             assert!(!usage.binding_ids.is_empty());
-            usage.charge_package_budget(&mut 0);
+            usage.clear_pooled(true);
         }
 
         let mut acc = Acc::with_limits(Limits::default());

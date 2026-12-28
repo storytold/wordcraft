@@ -224,6 +224,50 @@ impl ContentTypes {
         let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
         self.default_values.get(ext).is_some_and(|values| values.len() == 1 && values.contains(ct))
     }
+
+    /// Whether the selecting manifest declaration for `part` establishes its XML status:
+    /// `Some(true)` when every recorded selecting value denotes XML (`+xml`, `text/xml`, or
+    /// `application/xml`), `Some(false)` when every recorded selecting value is non-XML, and
+    /// `None` when the manifest is incomplete, undeclared, or carries conflicting XML and
+    /// non-XML values.
+    pub(crate) fn established_xml_status(&self, part: &str) -> Option<bool> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.default_values*1,field.incomplete*1,field.override_values*1";
+            scope: "declared XML vs non-XML classification for one package part from a complete manifest";
+            loss: "incomplete manifest, missing declaration, or conflicting XML and non-XML values";
+            fallback: "return None so callers withhold XML or non-XML certainty when declarations conflict or are incomplete";
+            package_loss: "independent";
+        }
+
+        if self.incomplete {
+            return None;
+        }
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        let values = if let Some(values) = self.override_values.get(&part) {
+            values
+        } else {
+            let ext = part.rsplit_once('.').map(|(_, e)| e)?;
+            self.default_values.get(ext)?
+        };
+        if values.is_empty() {
+            return None;
+        }
+        let mut has_xml = false;
+        let mut has_non_xml = false;
+        for value in values {
+            if is_xml_content_type_value(value) {
+                has_xml = true;
+            } else {
+                has_non_xml = true;
+            }
+        }
+        match (has_xml, has_non_xml) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// Recognized relationship classification, parsed once when loading the declaration.
@@ -1010,7 +1054,7 @@ pub(crate) fn is_text_part(name: &str) -> bool {
 /// Relationship kinds whose target is an XML part, for the single XML-part classification (J4).
 /// Package-level `core-properties` is handled separately in [`classified_xml_parts`] so only
 /// `_rels/.rels` can grant that role.
-fn is_xml_relationship_kind(kind: &str) -> bool {
+pub(crate) fn is_xml_relationship_kind(kind: &str) -> bool {
     relationship_kind(kind).is_some_and(|kind| {
         matches!(
             kind,
@@ -2926,6 +2970,15 @@ fn valid_extension(raw: &str) -> bool {
 fn is_xml_media_type(ty: &str, subtype: &str) -> bool {
     subtype.as_bytes().last_chunk::<4>().is_some_and(|s| s.eq_ignore_ascii_case(b"+xml"))
         || (subtype.eq_ignore_ascii_case("xml") && (ty.eq_ignore_ascii_case("text") || ty.eq_ignore_ascii_case("application")))
+}
+
+/// Whether a normalized `ST_ContentType` string stored in `ContentTypes` denotes XML.
+fn is_xml_content_type_value(value: &str) -> bool {
+    let media = match value.find(';') {
+        Some(semi) => value[..semi].trim_end_matches(|c: char| c.is_ascii_whitespace()),
+        None => value,
+    };
+    media.split_once('/').is_some_and(|(ty, subtype)| is_xml_media_type(ty, subtype))
 }
 
 /// Validate an OPC `ST_ContentType` value, lowercase its `type/subtype` essence while preserving

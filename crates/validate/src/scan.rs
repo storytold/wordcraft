@@ -408,20 +408,26 @@ pub(crate) enum DmlWarnEvidence {
 #[derive(Default)]
 pub(crate) struct CustomXmlUsage {
     rel_ids: HashSet<RelId>,
-    pub(crate) binding_ids: Vec<String>,
+    pub(crate) binding_ids: HashSet<String>,
     pub(crate) store_id: Option<String>,
     pub(crate) uncertain_binding: bool,
     pub(crate) capped: bool,
 }
 
 impl CustomXmlUsage {
-    pub(crate) fn charge_package_budget(&mut self, remaining: &mut usize) {
-        let facts = self.len();
-        if facts > *remaining {
-            *self = Self { capped: true, ..Self::default() };
-        } else {
-            *remaining -= facts;
+    pub(crate) fn clear_pooled(&mut self, mark_capped: bool) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.binding_ids*1,field.rel_ids*1";
+            scope: "Clear pooled custom XML usage facts on one source while retaining its ds:itemID";
+            loss: "Unrelated source filtering or package custom XML usage budget eviction";
+            fallback: "Drop pooled relationship and binding facts and mark evicted relevant sources capped";
+            package_loss: "independent";
         }
+
+        self.rel_ids.clear();
+        self.binding_ids.clear();
+        self.capped |= mark_capped;
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -504,7 +510,7 @@ impl CustomXmlUsage {
     fn observe_binding(&mut self, id: &ElemId<'_>, root: bool, attrs: &[Attribute], resolver: &NamespaceResolver, cap: usize) {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_ids*1";
+            collections: "field.binding_ids*2";
             scope: "WordprocessingML store bindings and custom XML item-properties roots";
             loss: "Unresolved namespace or binding ID, or source-local allocation cap";
             fallback: "Retain positive matches and withhold uncertain binding absence";
@@ -524,8 +530,8 @@ impl CustomXmlUsage {
             let value = attr_ns_value(attrs, resolver, namespace, b"storeItemID")
                 .or_else(|| (namespace != NS_W).then(|| attr_ns_value(attrs, resolver, NS_W, b"storeItemID")).flatten());
             if let Some(binding) = value.and_then(AttrValue::into_operative).and_then(|v| normalize_store_id(&v)) {
-                if self.reserve(cap) {
-                    self.binding_ids.push(binding);
+                if !self.binding_ids.contains(&binding) && self.reserve(cap) {
+                    self.binding_ids.insert(binding);
                 }
             } else {
                 self.uncertain_binding = true;
