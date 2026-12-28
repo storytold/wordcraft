@@ -135,6 +135,29 @@ pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: V
     open_prompt(app, None, Ask::Open { name: name.to_owned(), then: then.to_owned(), params, backing: None }, None)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn pending_bytes_match(path: &std::path::Path, params: &Value) -> bool {
+    wordcraft_engine::io::read_document(path)
+        .is_ok_and(|bytes| params.get("data").and_then(Value::as_str) == Some(wordcraft_engine::cmd::insert::base64_encode(&bytes).as_str()))
+}
+
+/// Decoding can take long enough for the file checked before the retry to change.
+pub(crate) fn finish_native_open(app: &mut WordApp, path: std::path::PathBuf, params: &Value) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !pending_bytes_match(&path, params) {
+        // Keep the decoded document, but never save implicitly to either the
+        // replacement or the lossy display path supplied to file.open.
+        app.session.path = None;
+        app.session.disk_stamp = None;
+        app.session.dirty = true;
+        app.status(tl!("The file changed while opening. Save this document under a new name.").to_string());
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = params;
+    app.session.restore_backing_path(path);
+}
+
 fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     let Some(result) = app.dialog_host.take_by_id::<PasswordPrompt>(id) else {
         return Settle::Keep;
@@ -149,9 +172,7 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
             // a successor that appeared at that name while the password was being entered.
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = &backing
-                && !wordcraft_engine::io::read_document(path).is_ok_and(|bytes| {
-                    params.get("data").and_then(Value::as_str) == Some(wordcraft_engine::cmd::insert::base64_encode(&bytes).as_str())
-                })
+                && !pending_bytes_match(path, &params)
             {
                 app.report_open_failure(&name, tl!("The file changed or is no longer available. Open it again."));
                 return Settle::Done;
@@ -165,7 +186,7 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
             match app.execute(&then, p) {
                 Ok(_) => {
                     if let Some(path) = backing {
-                        app.session.restore_backing_path(path);
+                        finish_native_open(app, path, &params);
                     }
                     app.ui.backstage = false;
                 }

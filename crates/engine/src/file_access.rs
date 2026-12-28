@@ -490,6 +490,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn missing_link_chain_protects_only_authorized_targets() {
+        use std::os::unix::fs::symlink;
+        let temp = crate::tests::ExportTestDir::new("link-chain");
+        let (base, _) = setup_folders(temp.0.clone());
+        let dir = base.join("out");
+        let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap().unwrap();
+        let source = dir.join("working.txt");
+        let middle = dir.join("middle.txt");
+        let target = dir.join("target.txt");
+        let other = dir.join("other.txt");
+        symlink("middle.txt", &source).unwrap();
+        symlink("target.txt", &middle).unwrap();
+        std::fs::write(&target, "draft").unwrap();
+        confine(Some(&roots), || {
+            let mut session = crate::Session::new(wordcraft_doc::Document::new());
+            session.run("file.open", &serde_json::json!({"path": source})).unwrap();
+            std::fs::remove_file(&target).unwrap();
+            let error = session.run("file.saveAs", &serde_json::json!({"path": target, "copy": true})).unwrap_err();
+            assert!(error.to_string().contains("working document"), "{error}");
+            assert!(!target.exists());
+            session.run("file.saveAs", &serde_json::json!({"path": other, "copy": true})).unwrap();
+            assert_eq!(std::fs::read_to_string(&other).unwrap(), "draft");
+            std::fs::remove_file(&middle).unwrap();
+            symlink(base.join("outside/missing.txt"), &middle).unwrap();
+            assert!(crate::io::copy_aliases_source(&source, &other).is_err());
+            assert!(crate::io::copy_aliases_source(&source, &base.join("outside/missing.txt")).is_err());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn losing_a_source_link_target_does_not_block_unrelated_copies() {
         let temp = crate::tests::ExportTestDir::new("copy-link");
         let (base, roots) = setup_folders(temp.0.clone());
