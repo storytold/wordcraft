@@ -815,6 +815,45 @@ fn every_proofing_language_is_picked_from_the_language_menu() {
     }
 }
 
+/// #1894: each colour row shows the picture and keeps its accessible name.
+#[test]
+fn picture_color_menu_previews_before_applying() {
+    fn sample(shape: &egui::Shape, row: egui::Rect) -> Option<egui::TextureId> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| sample(s, row)),
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                let bounds = shape.visual_bounding_rect();
+                (bounds.is_positive() && row.contains_rect(bounds)).then_some(mesh.texture_id)
+            }
+            _ => None,
+        }
+    }
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("insert.picture", json!({"data": png_data()})).unwrap();
+    let before = app.session.undo_depth();
+    let mut h = tab_harness(app, "Picture Format");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Color").click();
+    crate::test_harness::frames(&mut h, 3);
+    let shown = |h: &Harness, name| {
+        let row = h.get(menu_row(name)).rect();
+        h.output().shapes.iter().find_map(|s| sample(&s.shape, row.intersect(s.clip_rect))).expect("a thumbnail inside the menu row")
+    };
+    let sepia = shown(&h, "Sepia");
+    assert_ne!(sepia, shown(&h, "Grayscale"));
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(shown(&h, "Sepia"), sepia, "reuse the thumbnail across frames");
+    assert_eq!(h.state().session.undo_depth(), before);
+    h.get(menu_row("Black and White")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().session.undo_depth(), before + 1);
+    let (_, wordcraft_doc::para::InlineObject::Image { media, .. }) = wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap() else {
+        panic!("picture");
+    };
+    let image = wordcraft_geom::picture::decode_memory(&h.state().session.doc.media[&media]).unwrap().to_rgba8();
+    assert!(image.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+    assert!(image.pixels().any(|p| p[0] == 0));
+}
+
 #[test]
 fn picture_format_offers_multi_picture_commands_for_a_shape_first_selection() {
     use egui::accesskit::Role;
