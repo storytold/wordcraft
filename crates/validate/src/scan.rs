@@ -430,6 +430,16 @@ pub(crate) const FACT_CAP_COMMENTS: u8 = 1 << 4;
 pub(crate) const FACT_CAP_FOOTNOTES: u8 = 1 << 5;
 pub(crate) const FACT_CAP_ENDNOTES: u8 = 1 << 6;
 
+/// Bitmask of cap-bearing manifest content-type role alternatives declared for one part, used to
+/// decide whether every manifest selection loses `contentPart` pairing coverage without depending
+/// on declaration order.
+pub(crate) const ROLE_ALT_NONE: u8 = 1 << 0;
+pub(crate) const ROLE_ALT_STORY: u8 = 1 << 1;
+pub(crate) const ROLE_ALT_GLOSSARY: u8 = 1 << 2;
+pub(crate) const ROLE_ALT_COMMENTS: u8 = 1 << 3;
+pub(crate) const ROLE_ALT_FOOTNOTES: u8 = 1 << 4;
+pub(crate) const ROLE_ALT_ENDNOTES: u8 = 1 << 5;
+
 /// Per-part candidate scope restricting custom XML relationship-ID and store-binding collection
 /// during XML scanning. Only relationship IDs that downstream checks can actually query are
 /// retained, and `contentPart` references whose observed exemption flavors cover every selecting
@@ -440,9 +450,11 @@ pub(crate) struct CustomXmlUsageScope {
     pub(crate) rel_id_flags: HashMap<RelId, u8>,
     /// Bitwise OR of `REL_CUSTOM_XML | REL_CT_PROPS | REL_EMPTY_STORE` across `rel_id_flags`.
     pub(crate) present_rel_kinds: u8,
-    /// Bitmask of `FACT_CAP_*` role predicates guaranteed to hold for this owner in every
-    /// manifest declaration order and ZIP entry order.
-    pub(crate) guaranteed_role_caps: u8,
+    /// Bitmask of `FACT_CAP_*` role predicates guaranteed by unambiguous relationship/main roles.
+    pub(crate) established_role_caps: u8,
+    /// Union of `ROLE_ALT_*` manifest role alternatives for a uniquely reached part on a complete
+    /// manifest (0 when undeclared, unreached, or manifest incomplete).
+    pub(crate) declared_role_alts: u8,
     /// Whether this owner's `dataBinding` GUIDs are consumed (established story or incoming source
     /// of an inventory-eligible zero-byte custom XML item).
     pub(crate) track_bindings: bool,
@@ -538,13 +550,17 @@ pub(crate) struct CustomXmlUsage {
     pub(crate) rescan_passes: usize,
 }
 
-/// Per-scan tracker of observed `contentPart` exemption flavors and fully covered candidate
-/// `customXml` relationship IDs in the current XML part, consumed and dropped when
-/// `CustomXmlUsageBudget::admit` settles the part's relationship IDs.
+/// Bit stored in [`ExemptTracker::flavors`] once the observed `contentPart` flavors for a
+/// candidate `customXml` relationship ID satisfy all of its `REL_NEED_*` requirements.
+const EXEMPT_SETTLED: u8 = 1 << 7;
+
+/// Per-scan bounded tracker of observed `contentPart` exemption flavors for candidate `customXml`
+/// relationship IDs in the current XML part, bounded to the local fact limit (`cap`) and dropped
+/// when `CustomXmlUsageBudget::admit` settles the part's relationship IDs.
 #[derive(Default)]
 pub(crate) struct ExemptTracker {
-    observed_flavors: HashMap<RelId, u8>,
-    pub(crate) exempt_cp_ids: HashSet<RelId>,
+    flavors: HashMap<RelId, u8>,
+    settled_any: bool,
     pub(crate) removed_any: bool,
 }
 
@@ -552,27 +568,32 @@ impl ExemptTracker {
     fn is_exempt(&self, id: &RelId) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.exempt_cp_ids*1";
-            scope: "Positive membership of one candidate customXml relationship ID whose observed contentPart flavors cover every selecting target type";
-            loss: "None";
-            fallback: "False unless observed exemption flavors cover every selecting declaration";
+            collections: "field.flavors*1";
+            scope: "Positive lookup of one candidate customXml relationship ID whose observed contentPart flavors cover every selecting target type";
+            loss: "Local fact cap bounds tracked entries; unrecorded IDs remain conservatively non-exempt";
+            fallback: "False unless observed exemption flavors settled full coverage within the tracker bound";
             package_loss: "independent";
         }
 
-        self.exempt_cp_ids.contains(id)
+        self.flavors.get(id).is_some_and(|&bits| (bits & EXEMPT_SETTLED) != 0)
     }
 
     fn has_exempt(&self) -> bool {
+        self.settled_any
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_len(&self) -> usize {
         observation_contract! {
             rules: "-";
-            collections: "field.exempt_cp_ids*1";
-            scope: "Whether any candidate customXml relationship ID achieved full contentPart exemption coverage during this scan";
+            collections: "field.flavors*1";
+            scope: "Test-only inspection of bounded ExemptTracker entry count before admission drops it";
             loss: "None";
-            fallback: "False when no exemption settled";
+            fallback: "Return live tracked key count for fact-cap storage bound tests";
             package_loss: "independent";
         }
 
-        !self.exempt_cp_ids.is_empty()
+        self.flavors.len()
     }
 }
 
@@ -630,15 +651,15 @@ impl CustomXmlUsage {
     }
 
     /// Retain only relationship IDs matching `keep`, compacting into a freshly allocated table
-    /// (capacity 0 when empty) regardless of `rel_ids_capped` so dropped pairing IDs never leave
-    /// oversized backing storage behind.
+    /// (capacity 0 when empty) regardless of `rel_ids_capped` so dropped pairing, empty-store, or
+    /// settled-exemption IDs never leave oversized backing storage behind.
     pub(crate) fn retain_rel_ids(&mut self, keep: impl Fn(&RelId) -> bool) {
         observation_contract! {
             rules: "-";
             collections: "field.rel_ids*2,type.HashSet*1";
-            scope: "Compact customXml relationship IDs on a locally incomplete contentPart owner while retaining non-exempt IDs";
+            scope: "Compact customXml relationship IDs after incomplete contentPart pruning, empty-store loss, or settled exemptions";
             loss: "None; preserves rel_ids_capped and uncertainty flags";
-            fallback: "Rebuild into a minimal table (or empty table with zero capacity) containing only non-exempt IDs";
+            fallback: "Rebuild into a minimal table (or empty table with zero capacity) containing only retained usable IDs";
             package_loss: "independent";
         }
 
@@ -714,10 +735,10 @@ impl CustomXmlUsage {
     ) {
         observation_contract! {
             rules: "-";
-            collections: "field.exempt_cp_ids*1,field.observed_flavors*1,field.rel_ids*3";
+            collections: "field.flavors*3,field.rel_ids*3";
             scope: "Namespace-qualified candidate relationship references, dataBinding GUIDs, and datastoreItem identities in one XML element";
             loss: "Unresolved namespace or attribute value, or source-local allocation cap";
-            fallback: "Accumulate observed contentPart exemption flavors per customXml ID, skip IDs whose union of flavors covers every selecting type when not needed for properties or empty stores, and retain the observed prefix while withholding negative consumption when uncertain or capped";
+            fallback: "Accumulate relevant contentPart exemption flavors per customXml ID up to cap, skip IDs whose union of flavors covers every selecting type when not needed for properties or empty stores, and retain the observed prefix while withholding negative consumption when uncertain or capped";
             package_loss: "independent";
         }
 
@@ -766,9 +787,9 @@ impl CustomXmlUsage {
                 continue;
             }
             // Match `collect_content_part` / `collect_ink_content_part` (first `r:id` attribute
-            // on the element): accumulate observed exemption flavors and settle exemption coverage
-            // once their union covers every selecting target type, while preserving every
-            // `customXmlProps` and live empty-store ID.
+            // on the element): accumulate relevant exemption flavors within the local fact cap and
+            // settle exemption coverage once their union covers every selecting target type, while
+            // preserving every `customXmlProps` and live empty-store ID.
             if is_first_cp_r_id && (flags & REL_CT_PROPS) == 0 && (flags & REL_CUSTOM_XML) != 0 {
                 let flavor = if is_active_w_cp {
                     REL_EXEMPT_NEED_MASK
@@ -778,23 +799,33 @@ impl CustomXmlUsage {
                     REL_NEED_NATIVE_INK
                 };
                 let needed = flags & REL_EXEMPT_NEED_MASK;
-                let covered_by_cp = if exempt.is_exempt(&rel_id) {
-                    true
-                } else {
-                    let seen = exempt.observed_flavors.entry(rel_id.clone()).or_default();
-                    *seen |= flavor;
-                    if needed != 0 && (*seen & needed) == needed {
-                        exempt.exempt_cp_ids.insert(rel_id.clone());
-                        true
+                if needed != 0 && (flavor & needed) != 0 {
+                    let covered_by_cp = if let Some(seen) = exempt.flavors.get_mut(&rel_id) {
+                        *seen |= flavor;
+                        if (*seen & needed) == needed {
+                            *seen |= EXEMPT_SETTLED;
+                            exempt.settled_any = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if exempt.flavors.len() < cap {
+                        let settled = (flavor & needed) == needed;
+                        let stored = if settled { flavor | EXEMPT_SETTLED } else { flavor };
+                        exempt.flavors.insert(rel_id.clone(), stored);
+                        if settled {
+                            exempt.settled_any = true;
+                        }
+                        settled
                     } else {
                         false
+                    };
+                    if covered_by_cp && (flags & REL_EMPTY_STORE) == 0 {
+                        if self.rel_ids.remove(&rel_id) {
+                            exempt.removed_any = true;
+                        }
+                        continue;
                     }
-                };
-                if covered_by_cp && (flags & REL_EMPTY_STORE) == 0 {
-                    if self.rel_ids.remove(&rel_id) {
-                        exempt.removed_any = true;
-                    }
-                    continue;
                 }
             }
             if ((flags & (REL_CT_PROPS | REL_EMPTY_STORE)) == 0 && exempt.is_exempt(&rel_id)) || self.rel_ids.contains(&rel_id) {
@@ -1082,6 +1113,9 @@ pub(crate) struct PartScan {
     pub fact_capped: bool,
     /// Bitmask of [`FACT_CAP_*`] causes that triggered [`Self::fact_capped`].
     pub(crate) fact_cap_causes: u8,
+    /// Bitmask of [`FACT_CAP_*`] causes that would also overflow under declared competing manifest
+    /// role alternatives outside the last-wins scan role.
+    pub(crate) alt_fact_cap_causes: u8,
     /// The per-part reference budget dropped at least one `r:id`/`r:embed`/`r:link`.
     pub refs_capped: bool,
     /// Deferred `DML-COORDINATE` warning `(evidence, message)` pairs collected during this part
@@ -1472,6 +1506,22 @@ impl TcBindingEnds {
     }
 }
 
+/// Bounded overflow probe for declared competing manifest story roles outside the last-wins
+/// scan role, so admission pruning can detect when every manifest alternative loses `contentPart`
+/// pairing coverage (e.g., competing comments and footnotes Overrides where both families overflow).
+#[derive(Default)]
+struct AltRoleCapProbe {
+    probes: u8,
+    caps: u8,
+    comment_defs: usize,
+    comment_para_ids: usize,
+    footnote_defs: usize,
+    endnote_defs: usize,
+    range_starts: BTreeSet<DecimalId>,
+    range_ends: BTreeSet<DecimalId>,
+}
+
+/// Bitmask of [`FACT_CAP_*`] causes that set [`Self::fact_capped`].
 #[derive(Default)]
 struct State {
     /// Checks whose judgement depended on the identity of an element of unresolved namespace and so were not made
@@ -1584,6 +1634,8 @@ struct State {
     fact_capped: bool,
     /// Bitmask of [`FACT_CAP_*`] causes that set [`Self::fact_capped`].
     fact_cap_causes: u8,
+    /// Overflow probe for competing manifest story role alternatives outside the scan role.
+    alt_role_probe: AltRoleCapProbe,
     /// The reference budget was exhausted; no further `r:id`/`r:embed`/`r:link` values are kept.
     refs_capped: bool,
     facts: StoryFacts,
@@ -2173,7 +2225,16 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
 
     let mut buf = Vec::new();
     let mut exempt_cp = ExemptTracker::default();
-    let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
+    let alt_role_probes = if (usage_scope.declared_role_alts & ROLE_ALT_NONE) != 0 {
+        0
+    } else {
+        usage_scope.declared_role_alts & (ROLE_ALT_COMMENTS | ROLE_ALT_FOOTNOTES | ROLE_ALT_ENDNOTES | ROLE_ALT_GLOSSARY)
+    };
+    let mut state = State {
+        fact_cap: acc.limits.facts,
+        alt_role_probe: AltRoleCapProbe { probes: alt_role_probes, ..AltRoleCapProbe::default() },
+        ..State::default()
+    };
     let mut out = PartScan {
         custom_xml_usage: CustomXmlUsage::default(),
         malformed: None,
@@ -2196,6 +2257,7 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
         note_loss: 0,
         fact_capped: false,
         fact_cap_causes: 0,
+        alt_fact_cap_causes: 0,
         refs_capped: false,
         dml_coordinate_warnings: Vec::new(),
         facts_complete: false,
@@ -2516,6 +2578,7 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
     out.content_part_unresolved = state.content_part_unresolved;
     out.fact_capped = state.fact_capped;
     out.fact_cap_causes = state.fact_cap_causes;
+    out.alt_fact_cap_causes = state.alt_role_probe.caps;
     out.refs_capped = state.refs_capped;
     out.unknown_prefixes.sort_unstable();
     out.unknown_prefixes.dedup();
@@ -4626,6 +4689,9 @@ fn record_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespa
     }
     record_revision_ids(state, id, attrs, res, part);
     record_reference_ids(state, id, attrs, res, role, part);
+    if state.alt_role_probe.probes != 0 {
+        record_alt_role_caps(state, id, attrs, res, role);
+    }
     if id.wp() && id.local == "docPr" {
         let cap = state.fact_cap;
         let mut capped = false;
@@ -4680,6 +4746,81 @@ fn collect_range_id(set: &mut BTreeSet<DecimalId>, cap: usize, capped: &mut bool
         } else {
             set.insert(x);
         }
+    }
+}
+
+/// Track whether declared competing story role alternatives outside `role` would also overflow
+/// their role-specific fact caps on this markup (mirroring `push_capped` and `collect_range_id`
+/// without mutating active story facts or emitting findings).
+fn record_alt_role_caps(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.comment_defs*2,field.comment_para_ids*2,field.endnote_defs*2,field.footnote_defs*2,field.frames*4,field.range_ends*1,field.range_starts*1";
+        scope: "Bounded role-specific cap probes for competing manifest story declarations outside the selected scan role";
+        loss: "Per-category fact cap";
+        fallback: "Record only proven overflow bits for competing manifest story roles; never alter active facts or findings";
+        package_loss: "independent";
+    }
+
+    if !id.w() {
+        return;
+    }
+    let cap = state.fact_cap;
+    let probes = state.alt_role_probe.probes;
+    match id.local.as_str() {
+        "comment" if (probes & ROLE_ALT_COMMENTS) != 0 && !role.is_comments() => {
+            if state.alt_role_probe.comment_defs >= cap {
+                state.alt_role_probe.caps |= FACT_CAP_COMMENTS;
+            } else if attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse).is_some() {
+                state.alt_role_probe.comment_defs += 1;
+            }
+        }
+        "p" if (probes & ROLE_ALT_COMMENTS) != 0 && !role.is_comments() => {
+            if state.alt_role_probe.comment_para_ids >= cap {
+                state.alt_role_probe.caps |= FACT_CAP_COMMENTS;
+            } else if attr_ns_legacy(attrs, res, NS_W14, b"paraId").map(HexId::parse).is_some() {
+                state.alt_role_probe.comment_para_ids += 1;
+            }
+        }
+        "footnote" if (probes & ROLE_ALT_FOOTNOTES) != 0 && !role.is_footnotes() => {
+            if state.alt_role_probe.footnote_defs >= cap {
+                state.alt_role_probe.caps |= FACT_CAP_FOOTNOTES;
+            } else if attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse).is_some() {
+                state.alt_role_probe.footnote_defs += 1;
+            }
+        }
+        "endnote" if (probes & ROLE_ALT_ENDNOTES) != 0 && !role.is_endnotes() => {
+            if state.alt_role_probe.endnote_defs >= cap {
+                state.alt_role_probe.caps |= FACT_CAP_ENDNOTES;
+            } else if attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse).is_some() {
+                state.alt_role_probe.endnote_defs += 1;
+            }
+        }
+        "commentRangeStart"
+            if (probes & ROLE_ALT_GLOSSARY) != 0
+                && !(role.is_main() || role.is_glossary())
+                && !state.frames.iter().any(|f| f.is_txbx_content)
+                && !state.frames.iter().any(|f| f.unresolved & U_TXBX != 0) =>
+        {
+            let mut capped = false;
+            collect_range_id(&mut state.alt_role_probe.range_starts, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse));
+            if capped {
+                state.alt_role_probe.caps |= FACT_CAP_MAIN_OR_GLOSSARY;
+            }
+        }
+        "commentRangeEnd"
+            if (probes & ROLE_ALT_GLOSSARY) != 0
+                && !(role.is_main() || role.is_glossary())
+                && !state.frames.iter().any(|f| f.is_txbx_content)
+                && !state.frames.iter().any(|f| f.unresolved & U_TXBX != 0) =>
+        {
+            let mut capped = false;
+            collect_range_id(&mut state.alt_role_probe.range_ends, cap, &mut capped, attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse));
+            if capped {
+                state.alt_role_probe.caps |= FACT_CAP_MAIN_OR_GLOSSARY;
+            }
+        }
+        _ => {}
     }
 }
 

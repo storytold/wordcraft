@@ -1377,7 +1377,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                     !scanned.content_part_exemptions_capped,
                     !ambiguous_exemption,
                 ],
-                scanned.fact_cap_causes,
+                scanned.fact_cap_causes | scanned.alt_fact_cap_causes,
                 scanned.ink_content_part_capped,
             ),
         );
@@ -2123,33 +2123,34 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
     rows_indexed
 }
 
-/// Compute normalized part identities (`PartId`) reachable strictly through unique, non-collapsed
-/// relationships files, independent of ZIP entry order and leading-slash target spelling. A path
-/// supported only by case-colliding or duplicate `.rels` files is withheld so disputed parts never
-/// grade as `Error` in one ZIP order and `Warning` in the other or displace independently reachable
-/// malformed errors under a finding cap.
+/// Compute normalized part identities (`PartId`) reachable strictly through relationships files
+/// whose archive identity is established as unique under complete entry and directory discovery,
+/// independent of ZIP entry order and leading-slash target spelling. Under truncated entry or
+/// central-directory discovery, or across case-colliding or collapsed `.rels` files, paths are
+/// withheld so disputed parts never grade as `Error` in one duplicate/ZIP order and `Warning` in
+/// the other or displace independently reachable malformed errors under a finding cap.
 fn established_malformed_reachability(pkg: &Package) -> HashSet<PartId> {
     observation_contract! {
         rules: "-";
         collections: "field.rels*3,type.HashMap*2,type.HashSet*3,type.Vec*2";
-        scope: "Normalized part reachability across unique, non-collapsed relationships files only";
-        loss: "Case-colliding or collapsed relationships parts are treated as disputed and withheld from established reachability";
-        fallback: "Retain every path supported by unique relationships files; disputed parts fall to the unused grade with reachability uncertainty disclosed in flush_malformed";
+        scope: "Normalized part reachability across uniquely established, non-collapsed relationships files under complete entry and directory discovery";
+        loss: "Truncated entry/directory discovery or case-colliding/collapsed relationships parts are treated as disputed and withheld from established reachability";
+        fallback: "Retain every path supported by uniquely established relationships files; unestablished parts fall to the unused grade with reachability uncertainty disclosed in flush_malformed";
         package_loss: "independent";
     }
 
+    let mut seen: HashSet<PartId> = HashSet::new();
+    seen.insert(PartId::new("[Content_Types].xml"));
+    seen.insert(PartId::new("_rels/.rels"));
     let mut by_name: HashMap<String, Option<&RelsPart>> = HashMap::new();
     for rp in &pkg.rels {
         let key = rp.name.trim_start_matches('/').to_ascii_lowercase();
-        if !package::has_unique_entry(pkg, &rp.name) || package::has_collapsed_name(pkg, &rp.name) {
+        if !has_unique_rels_owner(pkg, &rp.name) {
             by_name.insert(key, None);
         } else {
             by_name.entry(key).and_modify(|slot| *slot = None).or_insert(Some(rp));
         }
     }
-    let mut seen: HashSet<PartId> = HashSet::new();
-    seen.insert(PartId::new("[Content_Types].xml"));
-    seen.insert(PartId::new("_rels/.rels"));
     let mut queue: Vec<PartId> = Vec::new();
     if let Some(Some(root_rp)) = by_name.get("_rels/.rels") {
         for r in &root_rp.rels {
@@ -2264,20 +2265,114 @@ impl MalformedGrade {
     }
 }
 
+#[cfg(test)]
+mod malformed_flush_probe {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static FILTER_VISITS: Cell<usize> = const { Cell::new(0) };
+        static FILTER_BYTES: Cell<usize> = const { Cell::new(0) };
+        static SORT_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        FILTER_VISITS.with(|c| c.set(0));
+        FILTER_BYTES.with(|c| c.set(0));
+        SORT_CALLS.with(|c| c.set(0));
+    }
+
+    pub(crate) fn record_filter(bytes: usize) {
+        FILTER_VISITS.with(|c| c.set(c.get() + 1));
+        FILTER_BYTES.with(|c| c.set(c.get() + bytes));
+    }
+
+    pub(crate) fn record_sort() {
+        SORT_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn counts() -> (usize, usize, usize) {
+        (FILTER_VISITS.with(Cell::get), FILTER_BYTES.with(Cell::get), SORT_CALLS.with(Cell::get))
+    }
+}
+
+/// Summarize once per package why an unused `XML-MALFORMED` grade's reachability is not
+/// established (incomplete relationship inventories, colliding or duplicated `.rels` parts, or
+/// truncated archive entry/directory discovery). Returns `None` when reachability is fully settled.
+fn summarize_uncertain_reachability(pkg: &Package) -> Option<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,lookup.canonical_entry*1,type.Vec*2";
+        scope: "Package-wide relationship inventory completeness, uniqueness/collision status, and archive entry/directory discovery completeness for unused XML-MALFORMED grading";
+        loss: "Dropped relationship declarations, colliding or duplicated relationships parts, or truncated entry/directory discovery";
+        fallback: "Scan, sort, and format the bounded summary at most once per package; reuse it for all unused XML-MALFORMED coverage notes";
+        package_loss: "independent";
+    }
+
+    let mut discovery_incomplete = pkg.directory_truncated;
+    if !discovery_incomplete && pkg.rels.is_empty() {
+        discovery_incomplete = match canonical_entry(pkg, "_rels/.rels") {
+            Resolution::Unknown(_) => true,
+            Resolution::One(_) | Resolution::Absent | Resolution::Ambiguous(_) => false,
+        };
+    }
+    let mut has_incomplete_inventory = false;
+    let mut has_disputed_rels = false;
+    let mut uncertain_sources: Vec<&str> = Vec::new();
+    for rp in &pkg.rels {
+        #[cfg(test)]
+        malformed_flush_probe::record_filter(rp.name.len());
+        let incomplete = !rp.inventory_complete;
+        let disputed = !package::has_unique_entry(pkg, &rp.name) || package::has_collapsed_name(pkg, &rp.name);
+        if !disputed && !has_unique_rels_owner(pkg, &rp.name) {
+            discovery_incomplete = true;
+        }
+        has_incomplete_inventory |= incomplete;
+        has_disputed_rels |= disputed;
+        if incomplete || disputed {
+            uncertain_sources.push(rp.name.as_str());
+        }
+    }
+    if uncertain_sources.is_empty() {
+        return discovery_incomplete.then(|| {
+            "archive entry or directory discovery was incomplete, so missing or duplicate relationships files cannot be ruled out".to_string()
+        });
+    }
+    #[cfg(test)]
+    malformed_flush_probe::record_sort();
+    uncertain_sources.sort_unstable();
+    uncertain_sources.dedup();
+    const MAX_NAMED_SOURCES: usize = 50;
+    let shown = &uncertain_sources[..uncertain_sources.len().min(MAX_NAMED_SOURCES)];
+    let suffix = if uncertain_sources.len() > MAX_NAMED_SOURCES {
+        format!(" (and {} more)", uncertain_sources.len() - MAX_NAMED_SOURCES)
+    } else {
+        String::new()
+    };
+    let reason = match (has_incomplete_inventory, has_disputed_rels) {
+        (true, false) => "did not yield a complete relationship inventory",
+        (true, true) => "did not yield a complete relationship inventory (including colliding or duplicate relationships parts)",
+        (false, _) => "collided or duplicated, so its relationship inventory is ambiguous",
+    };
+    let disc_suffix = if discovery_incomplete { "; archive entry or directory discovery was also incomplete" } else { "" };
+    Some(format!("{}{suffix} {reason}{disc_suffix}", shown.join(", ")))
+}
+
 /// Record the held `XML-MALFORMED` findings, Corrupt first, then Error, then Warning, so a main
 /// or reachable part's finding is never displaced by a Warning from an unused part, whatever the
 /// part order or the budget.
 ///
-/// The unused grade is a negative conclusion drawn from the parsed relationship inventory, so
-/// while any relationships part's inventory is incomplete it is reported as unestablished: the
-/// Warning is still emitted, but the run is marked incomplete.
+/// The unused grade is a negative conclusion drawn from established relationship reachability, so
+/// whenever any relationships part's inventory is incomplete, any `.rels` file collides or
+/// duplicates, or archive entry/directory discovery is incomplete, it is reported as unestablished:
+/// the Warning is still emitted, but the run is marked incomplete (with the affected-source summary
+/// computed at most once per package).
 fn flush_malformed(pkg: &Package, mut pending: Vec<PendingMalformed>, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-MALFORMED";
-        collections: "field.rels*1,type.Vec*2";
-        scope: "Held XML parse defects from every part, graded main, reachable or unused; the unused grade reads every relationships part's inventory completeness, including declarations dropped from any of them";
-        loss: "Per-rule finding budget; dropped relationship declarations";
-        fallback: "Record Corrupt and Error findings before Warnings so the budget never displaces them; while any inventory is incomplete, retain each unused Warning and mark the run incomplete, with a coverage note naming the part and, the first time, the incomplete sources (up to 50 named, the rest counted); later parts reference the earlier note";
+        collections: "type.Vec*1";
+        scope: "Held XML parse defects from every part, graded main, independently reachable, or unused; the unused grade reads once-per-package relationship inventory completeness, colliding/duplicated relationships parts, and archive entry/directory discovery completeness";
+        loss: "Per-rule finding budget; dropped relationship declarations; colliding or duplicated relationships parts; truncated archive entry or directory discovery";
+        fallback: "Record Corrupt and Error findings before Warnings so the budget never displaces them; whenever relationship inventories or archive discovery are incomplete or disputed, compute the summary once, retain each unused Warning, and mark the run incomplete with a coverage note naming the part and (once, up to 50 named) the affected sources";
         package_loss: "independent";
     }
 
@@ -2287,51 +2382,18 @@ fn flush_malformed(pkg: &Package, mut pending: Vec<PendingMalformed>, acc: &mut 
         Severity::Warning => 2,
     };
     pending.sort_by_key(|p| (rank(p.grade.severity()), p.ordinal));
+    let mut reachability_summary: Option<Option<String>> = None;
     for p in pending {
         match p.grade {
             MalformedGrade::Main => acc.add(&XML_MALFORMED, Some(p.name), p.message),
             MalformedGrade::Reachable => acc.add_graded(&XML_MALFORMED_REACHABLE, Some(p.name), p.message),
             MalformedGrade::Unused => {
-                let mut has_incomplete_inventory = false;
-                let mut has_disputed_rels = false;
-                let mut uncertain_sources: Vec<&str> = pkg
-                    .rels
-                    .iter()
-                    .filter(|rp| {
-                        let incomplete = !rp.inventory_complete;
-                        let disputed = !package::has_unique_entry(pkg, &rp.name) || package::has_collapsed_name(pkg, &rp.name);
-                        has_incomplete_inventory |= incomplete;
-                        has_disputed_rels |= disputed;
-                        incomplete || disputed
-                    })
-                    .map(|rp| rp.name.as_str())
-                    .collect();
-                uncertain_sources.sort_unstable();
-                uncertain_sources.dedup();
-                if !uncertain_sources.is_empty() {
-                    // Reachability is computed from unique, complete relationship inventories; when
-                    // any relationships part lost declarations or collided/duplicated, absence from
-                    // the established reachable set does not prove that this part is unused, so the
-                    // Warning below is not a settled conclusion: the run is marked incomplete.
+                let summary = reachability_summary.get_or_insert_with(|| summarize_uncertain_reachability(pkg));
+                if let Some(detail) = summary.as_deref() {
                     acc.set_incomplete();
                     let name = &p.name;
                     if !acc.reachability_sources_noted() {
-                        const MAX_NAMED_SOURCES: usize = 50;
-                        let shown = &uncertain_sources[..uncertain_sources.len().min(MAX_NAMED_SOURCES)];
-                        let suffix = if uncertain_sources.len() > MAX_NAMED_SOURCES {
-                            format!(" (and {} more)", uncertain_sources.len() - MAX_NAMED_SOURCES)
-                        } else {
-                            String::new()
-                        };
-                        let reason = match (has_incomplete_inventory, has_disputed_rels) {
-                            (true, false) => "did not yield a complete relationship inventory",
-                            (true, true) => "did not yield a complete relationship inventory (including colliding or duplicate relationships parts)",
-                            (false, _) => "collided or duplicated, so its relationship inventory is ambiguous",
-                        };
-                        acc.note(format!(
-                            "reachability of {name} is not established: {}{suffix} {reason}; the unused grade rests on incomplete evidence",
-                            shown.join(", ")
-                        ));
+                        acc.note(format!("reachability of {name} is not established: {detail}; the unused grade rests on incomplete evidence"));
                         acc.mark_reachability_sources_noted();
                     } else {
                         acc.note(format!(
@@ -2952,44 +3014,70 @@ fn role_cap_mask(role: scan::PartRole) -> u8 {
     mask
 }
 
-/// Whether `name` resolves to a unique, decodable XML entry that `check_xml` will insert into
-/// `xml.parts` (purely from package inventory, independent of XML scan order).
-fn is_decodable_unique_xml(pkg: &Package, xml_roles: &XmlRoleIndex, name: &str) -> bool {
+/// Whether `name` resolves to a unique, decodable, non-empty XML entry that can yield complete
+/// XML usage in `check_xml` (purely from package inventory, independent of XML scan order).
+/// Zero-byte XML parts always fail XML well-formedness (`syntax_complete == false`), so they can
+/// never yield complete story bindings or complete incoming-source usage.
+fn is_nonempty_decodable_unique_xml(pkg: &Package, xml_roles: &XmlRoleIndex, name: &str) -> bool {
     observation_contract! {
         rules: "-";
         collections: "lookup.entry_by_name*1";
-        scope: "Package-inventory check for a unique, established-XML, decodable entry";
-        loss: "Colliding, undecodable, non-XML, or absent entry";
-        fallback: "False unless the entry is uniquely resolved, classified as XML, and decoded";
+        scope: "Package-inventory check for a unique, established-XML, decodable, non-empty entry";
+        loss: "Colliding, undecodable, zero-byte, non-XML, or absent entry";
+        fallback: "False unless the entry is uniquely resolved, classified as XML, decoded, and non-empty";
         package_loss: "independent";
     }
 
     has_unique_rels_owner(pkg, name)
         && matches!(xml_roles.classify(pkg, name), XmlClassification::EstablishedXml)
-        && matches!(entry_by_name(pkg, name), Resolution::One(e) if e.decode_error.is_none() && e.decoded.is_some() && package::is_xml_part(pkg, &e.name))
+        && matches!(
+            entry_by_name(pkg, name),
+            Resolution::One(e)
+                if e.decode_error.is_none()
+                    && e.decoded.as_deref().is_some_and(|text| !text.is_empty())
+                    && package::is_xml_part(pkg, &e.name)
+        )
 }
 
 /// Precompute the set of zero-byte custom XML store items that remain eligible for local usage
-/// tracking after ruling out every per-item exclusion already guaranteed by the package and
-/// relationship inventory (non-unique item entry, colliding incoming `.rels`, invalid `TargetMode`
-/// targeting the item, implicit relationships from independently reached owners, or
-/// non-XML/undecodable/colliding incoming sources).
-fn eligible_empty_store_items(pkg: &Package, xml_roles: &XmlRoleIndex, is_est_reached: impl Fn(&PartId) -> bool) -> HashSet<PartId> {
+/// tracking after checking every package-wide prerequisite for sealing `StoreConsumption::excluded`
+/// and every per-item exclusion already guaranteed by the package and relationship inventory
+/// (non-unique item entry, colliding/incomplete `.rels`, invalid `TargetMode`, implicit edge from
+/// an independently reached owner, or non-XML/undecodable/zero-byte/colliding incoming source).
+fn eligible_empty_store_items(
+    pkg: &Package,
+    xml_roles: &XmlRoleIndex,
+    roles: &std::collections::BTreeMap<PartId, scan::PartRole>,
+    paths_complete: bool,
+    is_est_reached: impl Fn(&PartId) -> bool,
+) -> HashSet<PartId> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*4,type.HashSet*3";
-        scope: "Zero-byte custom XML store items not already excluded by package or relationship inventory";
-        loss: "Non-unique item entry, colliding incoming .rels, invalid TargetMode targeting the item, implicit edge from an independently reached owner, or non-XML/undecodable/colliding incoming source";
-        fallback: "Drop inventory-excluded empty items before constructing local usage scopes so unusable empty-store IDs and local-only bindings never charge local or pooled budgets";
+        collections: "field.collapsed_names*1,field.incomplete*1,field.rels*4,type.BTreeMap*1,type.HashSet*7";
+        scope: "Zero-byte custom XML store items eligible to seek the unused-store exemption under package-wide and per-item inventory prerequisites";
+        loss: "Any package-wide exclusion-sealing loss (incomplete story paths, discovery/collapsed loss, non-unique/incomplete/dropped-declaration .rels, invalid TargetMode, or undecodable/zero-byte story) or per-item implicit/non-internal/incomplete incoming source";
+        fallback: "Withhold empty-store-only rel_ids and non-story local bindings whenever package-wide or per-item inventory already prevents sealing the unused-store exemption";
         package_loss: "independent";
     }
 
+    if !paths_complete || discovery_unavailable(pkg, None) || !pkg.collapsed_names.is_empty() {
+        return HashSet::new();
+    }
+    for (story_id, &role) in roles {
+        if role.is_story() && !is_nonempty_decodable_unique_xml(pkg, xml_roles, story_id.as_str()) {
+            return HashSet::new();
+        }
+    }
     let mut items: HashSet<PartId> = HashSet::new();
     for rp in &pkg.rels {
-        if !has_unique_rels_owner(pkg, &rp.name) {
-            continue;
+        let rp_unique = has_unique_rels_owner(pkg, &rp.name);
+        if !rp_unique || rp.incomplete || !rp.inventory_complete {
+            return HashSet::new();
         }
         for rel in &rp.rels {
+            if rel.target_mode == package::TargetMode::Invalid {
+                return HashSet::new();
+            }
             if rel.role.kind() == Some("customXml")
                 && rel.target_mode == package::TargetMode::Internal
                 && let Some(target) = &rel.target_abs
@@ -3004,11 +3092,10 @@ fn eligible_empty_store_items(pkg: &Package, xml_roles: &XmlRoleIndex, is_est_re
         return items;
     }
     for rp in &pkg.rels {
-        let rp_unique = has_unique_rels_owner(pkg, &rp.name);
         let is_root_rels = rp.name.eq_ignore_ascii_case("_rels/.rels");
         let owner = canonical_rels_owner_name(&rp.name);
         let owner_est_reached = owner.as_deref().is_some_and(|o| is_est_reached(&PartId::new(o)));
-        let source_inv_ok = rp_unique && owner.as_deref().is_some_and(|o| is_decodable_unique_xml(pkg, xml_roles, o));
+        let source_inv_ok = owner.as_deref().is_some_and(|o| is_nonempty_decodable_unique_xml(pkg, xml_roles, o));
         for rel in &rp.rels {
             let Some(target) = &rel.target_abs else { continue };
             if !source_inv_ok
@@ -3022,24 +3109,50 @@ fn eligible_empty_store_items(pkg: &Package, xml_roles: &XmlRoleIndex, is_est_re
     items
 }
 
-/// Per-part candidate custom XML usage scopes (`rel_id_flags`, `guaranteed_role_caps`, and
-/// `track_bindings`) for unique, established-XML parts. Acquires each owner's scope once per
-/// relationships part, pre-filters inventory-excluded empty stores, enables `track_bindings` on
-/// every internal edge to a still-eligible zero-byte store (including shadowed links), and tags
-/// first-bound queryable relationship IDs with order-independent exemption-flavor need masks.
+/// Whether every manifest role alternative declared for an owner loses `contentPart` pairing
+/// coverage under the observed `FACT_CAP_*` overflow bitmask (combining the scan role's own caps
+/// with any competing manifest role overflow probes).
+fn all_declared_role_alts_capped(established_role_caps: u8, declared_role_alts: u8, observed_caps: u8) -> bool {
+    if (observed_caps & (scan::FACT_CAP_UNCONDITIONAL | established_role_caps)) != 0 {
+        return true;
+    }
+    if declared_role_alts == 0 {
+        return false;
+    }
+    for &(alt, extra_caps) in &[
+        (scan::ROLE_ALT_NONE, 0u8),
+        (scan::ROLE_ALT_STORY, scan::FACT_CAP_STORY),
+        (scan::ROLE_ALT_GLOSSARY, scan::FACT_CAP_STORY | scan::FACT_CAP_MAIN_OR_GLOSSARY),
+        (scan::ROLE_ALT_COMMENTS, scan::FACT_CAP_STORY | scan::FACT_CAP_COMMENTS),
+        (scan::ROLE_ALT_FOOTNOTES, scan::FACT_CAP_STORY | scan::FACT_CAP_FOOTNOTES),
+        (scan::ROLE_ALT_ENDNOTES, scan::FACT_CAP_STORY | scan::FACT_CAP_ENDNOTES),
+    ] {
+        if (declared_role_alts & alt) != 0 && (observed_caps & (established_role_caps | extra_caps)) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Per-part candidate custom XML usage scopes (`rel_id_flags`, `established_role_caps`,
+/// `declared_role_alts`, and `track_bindings`) for unique, established-XML parts. Acquires each
+/// owner's scope once per relationships part, pre-filters inventory-excluded empty stores, enables
+/// `track_bindings` on every internal edge to a still-eligible zero-byte store (including shadowed
+/// links), and tags first-bound queryable relationship IDs with order-independent exemption-flavor
+/// need masks.
 fn relevant_custom_xml_usage_parts(pkg: &Package, xml_roles: &XmlRoleIndex) -> (HashMap<PartId, scan::CustomXmlUsageScope>, usize) {
     observation_contract! {
         rules: "-";
         collections: "field.content_types*3,field.incomplete*1,field.local_empty_targets*1,field.rel_id_flags*1,field.rels*2,type.HashMap*7,type.Vec*1";
         scope: "Unique established stories (bindings), unique incoming sources of inventory-eligible zero-byte custom XML items (bindings on all internal edges; empty-store rel_ids on first-bound edges), and unique owners of first-bound potentially mistyped customXml/customXmlProps edges";
         loss: "Colliding, collapsed, uncertainly-classified, shadowed, inventory-excluded, or truncated entries excluded by unique-owner, first-binding, inventory-exclusion, and XML-classification resolution";
-        fallback: "Acquire each owner scope once per relationships part, precompute guaranteed role-cap predicates across all selecting declarations, and tag customXml IDs with order-independent exemption-flavor need masks";
+        fallback: "Acquire each owner scope once per relationships part, precompute established role caps and declared manifest role alternatives, and tag customXml IDs with order-independent exemption-flavor need masks";
         package_loss: "independent";
     }
 
     let mut scopes: HashMap<PartId, scan::CustomXmlUsageScope> = HashMap::new();
     let mut owner_key_bytes = 0usize;
-    let (roles, established_reached, _) = established_story_roles(pkg);
+    let (roles, established_reached, paths_complete) = established_story_roles(pkg);
     for (story_id, &role) in &roles {
         if role.is_story()
             && has_unique_rels_owner(pkg, story_id.as_str())
@@ -3051,7 +3164,7 @@ fn relevant_custom_xml_usage_parts(pkg: &Package, xml_roles: &XmlRoleIndex) -> (
             scope.is_story_binding_source = true;
         }
     }
-    let eligible_empty_items = eligible_empty_store_items(pkg, xml_roles, |id| established_reached.contains(id));
+    let eligible_empty_items = eligible_empty_store_items(pkg, xml_roles, &roles, paths_complete, |id| established_reached.contains(id));
     let manifest_complete = has_unique_rels_owner(pkg, "[Content_Types].xml") && !pkg.content_types.incomplete;
     for rp in &pkg.rels {
         let Some(owner) = canonical_rels_owner_name(&rp.name) else { continue };
@@ -3112,11 +3225,10 @@ fn relevant_custom_xml_usage_parts(pkg: &Package, xml_roles: &XmlRoleIndex) -> (
         }
     }
     for (owner_id, scope) in &mut scopes {
-        let mut caps = roles.get(owner_id).copied().map_or(0, role_cap_mask);
+        scope.established_role_caps = roles.get(owner_id).copied().map_or(0, role_cap_mask);
         if manifest_complete && established_reached.contains(owner_id) {
-            caps |= pkg.content_types.shared_role_caps(owner_id.as_str());
+            scope.declared_role_alts = pkg.content_types.declared_role_alts(owner_id.as_str());
         }
-        scope.guaranteed_role_caps = caps;
     }
     (scopes, owner_key_bytes)
 }
@@ -3237,7 +3349,7 @@ impl CustomXmlUsageBudget {
             return false;
         }
         let scope = self.scope(part_id);
-        if (fact_cap_causes & (scan::FACT_CAP_UNCONDITIONAL | scope.guaranteed_role_caps)) != 0 {
+        if all_declared_role_alts_capped(scope.established_role_caps, scope.declared_role_alts, fact_cap_causes) {
             return false;
         }
         let manifest_complete = has_unique_rels_owner(pkg, "[Content_Types].xml") && !pkg.content_types.incomplete;
@@ -3546,7 +3658,7 @@ impl StoreConsumption {
     fn from_document(pkg: &Package, xml: &XmlScan, work_budget: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "access.into_complete_set*1,field.collapsed_names*1,field.excluded*1,field.items*2,field.source_usage_capped*1,type.BTreeSet*2,type.HashMap*2,type.HashSet*4,type.Observed*1,type.Vec*1";
+            collections: "access.into_complete_set*1,field.collapsed_names*1,field.excluded*1,field.identity_unestablished*1,field.incomplete*1,field.items*2,field.source_usage_capped*1,type.BTreeSet*2,type.HashMap*2,type.HashSet*4,type.Observed*1,type.Vec*1";
             scope: "Custom XML item identities, local usage and bindings from every incoming internal relationship source, and GUID consumption from all observed unambiguous stories";
             loss: "Incomplete source syntax, unavailable or uncertain usage, ambiguous story path, relationship discovery, or declaration retention in any relationships part";
             fallback: "Retain positive bindings from unambiguous paths; withhold the unused-store exemption when consumption is uncertain";
@@ -3580,6 +3692,12 @@ impl StoreConsumption {
         for item in &stores.items {
             if is_empty_entry(pkg, item.as_str()) {
                 empty_items.insert(item.clone());
+                if properties
+                    .get(item)
+                    .is_some_and(|rps| rps.iter().any(|rp| !has_unique_rels_owner(pkg, &rp.name) || rp.incomplete || !rp.inventory_complete))
+                {
+                    stores.identity_unestablished.insert(item.clone());
+                }
             } else {
                 excluded.insert(item.clone());
             }
@@ -18793,10 +18911,7 @@ mod round5_completeness_tests {
         let limits = Limits { facts: 4, ..Limits::default() };
         let filler_xml = format!(r#"<root xmlns:r="{NS_R}"><x r:dm="f0"/><x r:dm="f1"/><x r:dm="f2"/></root>"#);
         let filler_rels = relationships(
-            r#"<Relationship Id="f0" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="filler_empty.xml"/><Relationship Id="f1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="filler_empty.xml"/><Relationship Id="f2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="filler_empty.xml"/>"#,
-        );
-        let holder_rels = relationships(
-            r#"<Relationship Id="fe" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="filler_empty.xml"/>"#,
+            r#"<Relationship Id="f0" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="filler_props.xml"/><Relationship Id="f1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="filler_props.xml"/><Relationship Id="f2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="filler_props.xml"/>"#,
         );
         // `word/a.xml` carries 1 explicit `r:dm="s"` to mistyped `x.xml` PLUS 5 distinct valid
         // `w14:paraId` values, which trips `fact_capped` ONLY when its last-wins Override is
@@ -18831,11 +18946,9 @@ mod round5_completeness_tests {
             entries.extend([
                 ("word/c.xml", filler_xml.as_str()),
                 ("word/_rels/c.xml.rels", filler_rels.as_str()),
-                ("word/z_holder.xml", "<h/>"),
-                ("word/_rels/z_holder.xml.rels", holder_rels.as_str()),
+                ("word/filler_props.xml", "<fp/>"),
                 ("word/_rels/a.xml.rels", a_rels.as_str()),
                 ("word/_rels/document.xml.rels", doc_rels.as_str()),
-                ("word/filler_empty.xml", ""),
                 ("word/x.xml", "<x/>"),
                 ("word/item.xml", "<item/>"),
             ]);
@@ -20274,6 +20387,562 @@ mod round5_completeness_tests {
             assert!(
                 !report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/main_item.xml")),
                 "J7 disputed {label}: uncertain comments cap must not prune a.xml and toggle main: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_directory_duplicate_rels_grades_malformed_consistently() {
+        let crc32 = |bytes: &[u8]| {
+            let mut crc = !0u32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 0 { crc >> 1 } else { (crc >> 1) ^ 0xedb8_8320 };
+                }
+            }
+            !crc
+        };
+        let build_raw_zip = |entries: &[(&str, &str)]| {
+            let mut out = Vec::new();
+            let mut central = Vec::new();
+            for (name, body) in entries {
+                let offset = u32::try_from(out.len()).unwrap();
+                let nb = name.as_bytes();
+                let bb = body.as_bytes();
+                let size = u32::try_from(bb.len()).unwrap();
+                let crc = crc32(bb);
+                let nlen = u16::try_from(nb.len()).unwrap();
+                out.extend(0x0403_4b50u32.to_le_bytes());
+                for v in [20u16, 0, 0, 0, 0] {
+                    out.extend(v.to_le_bytes());
+                }
+                for v in [crc, size, size] {
+                    out.extend(v.to_le_bytes());
+                }
+                for v in [nlen, 0u16] {
+                    out.extend(v.to_le_bytes());
+                }
+                out.extend(nb);
+                out.extend(bb);
+                central.extend(0x0201_4b50u32.to_le_bytes());
+                for v in [20u16, 20, 0, 0, 0, 0] {
+                    central.extend(v.to_le_bytes());
+                }
+                for v in [crc, size, size] {
+                    central.extend(v.to_le_bytes());
+                }
+                for v in [nlen, 0u16, 0, 0, 0] {
+                    central.extend(v.to_le_bytes());
+                }
+                central.extend(0u32.to_le_bytes());
+                central.extend(offset.to_le_bytes());
+                central.extend(nb);
+            }
+            let cd_offset = u32::try_from(out.len()).unwrap();
+            let cd_size = u32::try_from(central.len()).unwrap();
+            let count = u16::try_from(entries.len()).unwrap();
+            out.extend(central);
+            out.extend(0x0605_4b50u32.to_le_bytes());
+            for v in [0u16, 0, count, count] {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend(cd_size.to_le_bytes());
+            out.extend(cd_offset.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out
+        };
+
+        let root_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        );
+        let doc_xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#);
+        let doc_rels = relationships(
+            r#"<Relationship Id="ha" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="a.xml"/><Relationship Id="hb" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="bad.xml"/>"#,
+        );
+        let a_xml = format!(r#"<root xmlns:r="{NS_R}"><x r:dm="e"/></root>"#);
+        let alt_rels = relationships(
+            r#"<Relationship Id="h" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="ok.xml"/>"#,
+        );
+
+        for target in ["item.xml", "/%2Fword/item.xml"] {
+            let store_rels = relationships(&format!(
+                r#"<Relationship Id="e" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="{target}"/>"#
+            ));
+            let build = |store_last: bool| {
+                let (first_body, second_body) =
+                    if store_last { (alt_rels.as_str(), store_rels.as_str()) } else { (store_rels.as_str(), alt_rels.as_str()) };
+                // 10 distinct names + 11th exact duplicate at record 11: at Limits { entries: 10 },
+                // entries_truncated == false and directory_truncated == true (unseen duplicate).
+                build_raw_zip(&[
+                    ("[Content_Types].xml", ct.as_str()),
+                    ("_rels/.rels", root_rels.as_str()),
+                    ("word/document.xml", doc_xml.as_str()),
+                    ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                    ("word/a.xml", a_xml.as_str()),
+                    ("word/_rels/a.xml.rels", first_body),
+                    ("word/ok.xml", "<ok/>"),
+                    ("word/item.xml", ""),
+                    ("word/bad.xml", "<bad>"),
+                    ("pad/", ""),
+                    ("word/_rels/a.xml.rels", second_body),
+                ])
+            };
+
+            // Under directory_truncated (entries: 10): swapping duplicate bodies MUST NOT flip
+            // Incomplete/Warning to Fail/Error or toggle which malformed part survives a 1-finding cap.
+            let mut trunc_outcomes = Vec::new();
+            let mut trunc_capped_parts = Vec::new();
+            for store_last in [false, true] {
+                let bytes = build(store_last);
+                let report = validate_bytes_limited(&bytes, Limits { entries: 10, ..Limits::default() });
+                assert_eq!(report.verdict, Verdict::Incomplete, "K1 truncated {target} store_last={store_last}: {report:?}");
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/item.xml") && f.severity == Severity::Warning),
+                    "K1 truncated {target} store_last={store_last}: {report:?}"
+                );
+                assert!(
+                    report.coverage_notes.iter().any(|n| n.contains("reachability of word/item.xml is not established")),
+                    "K1 truncated {target} store_last={store_last}: must disclose unestablished reachability: {report:?}"
+                );
+                let summary: Vec<_> = report.findings.iter().map(|f| (f.rule, f.part.clone(), f.severity)).collect();
+                trunc_outcomes.push((report.verdict, summary));
+
+                let capped = validate_bytes_limited(&bytes, Limits { entries: 10, findings_per_rule: 1, ..Limits::default() });
+                let kept: Vec<_> = capped.findings.iter().filter(|f| f.rule == "XML-MALFORMED").map(|f| (f.part.clone(), f.severity)).collect();
+                trunc_capped_parts.push(kept);
+            }
+            assert_eq!(trunc_outcomes[0], trunc_outcomes[1], "K1 truncated {target}: duplicate body order must not change verdict/findings");
+            assert_eq!(
+                trunc_capped_parts[0], trunc_capped_parts[1],
+                "K1 truncated capped {target}: duplicate body order must not toggle kept finding"
+            );
+
+            // Non-truncated boundary (entries: 11): duplicate discovery sees both records, reports
+            // PKG-DUP-ENTRY, keeps item.xml Warning with reachability note, and keeps bad.xml Error.
+            for store_last in [false, true] {
+                let bytes = build(store_last);
+                let capped = validate_bytes_limited(&bytes, Limits { entries: 11, findings_per_rule: 1, ..Limits::default() });
+                assert!(capped.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "K1 full {target}: {capped:?}");
+                let malformed: Vec<_> = capped.findings.iter().filter(|f| f.rule == "XML-MALFORMED").collect();
+                assert_eq!(malformed.len(), 1, "K1 full capped {target}: {capped:?}");
+                assert_eq!(malformed[0].part.as_deref(), Some("word/bad.xml"), "K1 full capped {target}: {capped:?}");
+                assert_eq!(malformed[0].severity, Severity::Error, "K1 full capped {target}: {capped:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_unused_flush_scans_and_sorts_rels_once_per_package() {
+        let dir = "d".repeat(256);
+        let root_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        );
+        let doc_xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#);
+        let empty_rels = relationships("");
+
+        for n in [16usize, 32, 64] {
+            let mut owned: Vec<(String, String)> = vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), root_rels.clone()),
+                ("word/document.xml".to_string(), doc_xml.clone()),
+            ];
+            let mut expected_rels_bytes = "_rels/.rels".len();
+            for i in 0..n {
+                owned.push((format!("word/unused_{i:03}.xml"), "<broken>".to_string()));
+                let lower = format!("{dir}/_rels/p{i:03}.xml.rels");
+                let upper = format!("{dir}/_rels/P{i:03}.xml.rels");
+                expected_rels_bytes += lower.len() + upper.len();
+                owned.push((lower, empty_rels.clone()));
+                owned.push((upper, empty_rels.clone()));
+            }
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, body) in &owned {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            let bytes = zip.finish().unwrap().into_inner();
+
+            malformed_flush_probe::reset();
+            let report = validate_bytes(&bytes);
+            let (visits, filter_bytes, sorts) = malformed_flush_probe::counts();
+            let rels_count = 2 * n + 1;
+            assert_eq!(visits, rels_count, "K2 N={n}: flush_malformed must scan pkg.rels once, not once per Warning");
+            assert_eq!(filter_bytes, expected_rels_bytes, "K2 N={n}: filename bytes scanned must be 1x total rels bytes");
+            assert_eq!(sorts, 1, "K2 N={n}: flush_malformed must sort uncertain rels once per package");
+            let warnings = report.findings.iter().filter(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Warning).count();
+            assert_eq!(warnings, n, "K2 N={n}: all unused Warnings preserved");
+            let notes = report.coverage_notes.iter().filter(|note| note.contains("reachability of")).count();
+            assert_eq!(notes, n, "K2 N={n}: all reachability uncertainty notes preserved");
+        }
+    }
+
+    #[test]
+    fn competing_story_role_overrides_prune_when_every_alternative_overflows() {
+        let limits = Limits { facts: 1, ..Limits::default() };
+        let root_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let doc_xml = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><x r:dm="m"/></w:p></w:body></w:document>"#);
+        let doc_rels = relationships(
+            r#"<Relationship Id="m" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="item.xml"/><Relationship Id="ha" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="a.xml"/>"#,
+        );
+        let a_rels = relationships(
+            r#"<Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="x.xml"/>"#,
+        );
+
+        let run = |ct_first: &str, ct_second: &str, a_xml: &str| {
+            let ct = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/item.xml" ContentType="text/xml"/><Override PartName="/word/x.xml" ContentType="text/xml"/><Override PartName="/word/a.xml" ContentType="{ct_first}"/><Override PartName="/word/a.xml" ContentType="{ct_second}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE
+            );
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, body) in [
+                ("[Content_Types].xml", ct.as_str()),
+                ("_rels/.rels", root_rels.as_str()),
+                ("word/a.xml", a_xml),
+                ("word/_rels/a.xml.rels", a_rels.as_str()),
+                ("word/document.xml", doc_xml.as_str()),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("word/item.xml", "<item/>"),
+                ("word/x.xml", "<x/>"),
+            ] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            validate_bytes_limited(&zip.finish().unwrap().into_inner(), limits)
+        };
+
+        let comments_and_footnotes = format!(
+            r#"<w:root xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:comment w:id="1"/><w:comment w:id="2"/><w:footnote w:id="1"/><w:footnote w:id="2"/><x r:dm="s"/></w:root>"#
+        );
+        let comments_and_glossary = format!(
+            r#"<w:glossaryDocument xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:comment w:id="1"/><w:comment w:id="2"/><w:commentRangeStart w:id="1"/><w:commentRangeStart w:id="2"/><x r:dm="s"/></w:glossaryDocument>"#
+        );
+        let comments_only = format!(r#"<w:root xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:comment w:id="1"/><w:comment w:id="2"/><x r:dm="s"/></w:root>"#);
+
+        for (label, first, second, xml, expect_main) in [
+            (
+                "comments+footnotes both overflow (comments first)",
+                package::COMMENTS_CONTENT_TYPE,
+                package::FOOTNOTES_CONTENT_TYPE,
+                comments_and_footnotes.as_str(),
+                true,
+            ),
+            (
+                "comments+footnotes both overflow (footnotes first)",
+                package::FOOTNOTES_CONTENT_TYPE,
+                package::COMMENTS_CONTENT_TYPE,
+                comments_and_footnotes.as_str(),
+                true,
+            ),
+            (
+                "comments+glossary both overflow (comments first)",
+                package::COMMENTS_CONTENT_TYPE,
+                package::GLOSSARY_CONTENT_TYPE,
+                comments_and_glossary.as_str(),
+                true,
+            ),
+            (
+                "comments+glossary both overflow (glossary first)",
+                package::GLOSSARY_CONTENT_TYPE,
+                package::COMMENTS_CONTENT_TYPE,
+                comments_and_glossary.as_str(),
+                true,
+            ),
+            ("one-family control (comments first)", package::COMMENTS_CONTENT_TYPE, package::FOOTNOTES_CONTENT_TYPE, comments_only.as_str(), false),
+            ("one-family control (footnotes first)", package::FOOTNOTES_CONTENT_TYPE, package::COMMENTS_CONTENT_TYPE, comments_only.as_str(), false),
+        ] {
+            let report = run(first, second, xml);
+            assert!(report.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"), "K3 {label}: {report:?}");
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/item.xml")),
+                expect_main,
+                "K3 {label}: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_wide_inventory_loss_and_zero_byte_source_withhold_empty_store_budgets() {
+        let limits = Limits { facts: 1, ..Limits::default() };
+        const G_MAIN: &str = "{66666666-6666-6666-6666-000000000066}";
+        const G_EMPTY: &str = "{77777777-7777-7777-7777-000000000077}";
+        const G_OTHER: &str = "{88888888-8888-8888-8888-000000000088}";
+        let root_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/item.xml" ContentType="text/xml"/><Override PartName="/word/props_main.xml" ContentType="application/xml"/><Override PartName="/word/props_empty.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::CUSTOM_XML_PROPS_CONTENT_TYPE
+        );
+        let doc_explicit = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><x r:dm="m"/></w:p></w:body></w:document>"#);
+        let doc_bound = format!(
+            r#"<w:document xmlns:w="{NS_W}"><w:body><w:sdt><w:sdtPr><w:dataBinding w:storeItemID="{G_MAIN}"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:body></w:document>"#
+        );
+        let doc_rels = relationships(
+            r#"<Relationship Id="m" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="item.xml"/><Relationship Id="ce" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="e.xml"/><Relationship Id="ha" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="a.xml"/>"#,
+        );
+        let a_rel_xml = format!(r#"<root xmlns:r="{NS_R}"><x r:dm="h"/></root>"#);
+        let a_bind_xml = format!(r#"<root xmlns:w="{NS_W}"><w:dataBinding w:storeItemID="{G_OTHER}"/></root>"#);
+        let a_rels_link = relationships(
+            r#"<Relationship Id="h" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="e.xml"/>"#,
+        );
+        let a_rels_cxml = relationships(
+            r#"<Relationship Id="c" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="e.xml"/>"#,
+        );
+        let item_rels = relationships(&rel("customXmlProps", "props_main.xml"));
+        let empty_rels = relationships(&rel("customXmlProps", "props_empty.xml"));
+        let props_main = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{G_MAIN}"/>"#);
+        let props_empty = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{G_EMPTY}"/>"#);
+
+        let z_bad_mode = relationships(
+            r#"<Relationship Id="zb" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="ok.xml" TargetMode="bad"/>"#,
+        );
+        let z_dropped =
+            relationships(r#"<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="ok.xml"/>"#);
+        let z_link_empty = relationships(
+            r#"<Relationship Id="ze" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="e.xml"/>"#,
+        );
+
+        let build = |binding_mode: bool, z_xml: &str, z_rels: &str, a_first: bool| {
+            let (doc_body, a_body, a_rels) = if binding_mode {
+                (doc_bound.as_str(), a_bind_xml.as_str(), a_rels_cxml.as_str())
+            } else {
+                (doc_explicit.as_str(), a_rel_xml.as_str(), a_rels_link.as_str())
+            };
+            let mut entries = vec![("[Content_Types].xml", ct.as_str()), ("_rels/.rels", root_rels.as_str())];
+            if a_first {
+                entries.push(("word/a.xml", a_body));
+                entries.push(("word/document.xml", doc_body));
+            } else {
+                entries.push(("word/document.xml", doc_body));
+                entries.push(("word/a.xml", a_body));
+            }
+            entries.extend([
+                ("word/_rels/a.xml.rels", a_rels),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("word/z.xml", z_xml),
+                ("word/_rels/z.xml.rels", z_rels),
+                ("word/ok.xml", "<ok/>"),
+                ("word/item.xml", "<item/>"),
+                ("word/_rels/item.xml.rels", item_rels.as_str()),
+                ("word/props_main.xml", props_main.as_str()),
+                ("word/e.xml", ""),
+                ("word/_rels/e.xml.rels", empty_rels.as_str()),
+                ("word/props_empty.xml", props_empty.as_str()),
+            ]);
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, body) in entries {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+
+        for (label, z_xml, z_rels, expect_main_survives) in [
+            ("K4 unrelated TargetMode=bad", "<z/>", z_bad_mode.as_str(), true),
+            ("K4 unrelated dropped rel decl", "<z/>", z_dropped.as_str(), true),
+            ("K5 zero-byte incoming source Z", "", z_link_empty.as_str(), true),
+            ("K5 well-formed incoming source Z control", "<z/>", z_link_empty.as_str(), false),
+        ] {
+            for (zip_label, a_first) in [("a first", true), ("doc first", false)] {
+                let rel_report = validate_bytes_limited(&build(false, z_xml, z_rels, a_first), limits);
+                assert_eq!(
+                    rel_report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/item.xml")),
+                    expect_main_survives,
+                    "{label} rel-pool ({zip_label}): {rel_report:?}"
+                );
+                if expect_main_survives {
+                    assert!(
+                        rel_report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/e.xml")),
+                        "{label} rel-pool ({zip_label}): e.xml keeps XML-MALFORMED: {rel_report:?}"
+                    );
+                }
+
+                let bind_report = validate_bytes_limited(&build(true, z_xml, z_rels, a_first), limits);
+                assert_eq!(
+                    bind_report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/item.xml")),
+                    expect_main_survives,
+                    "{label} bind-pool item ({zip_label}): {bind_report:?}"
+                );
+                assert_eq!(
+                    bind_report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/props_main.xml")),
+                    expect_main_survives,
+                    "{label} bind-pool props ({zip_label}): {bind_report:?}"
+                );
+                if expect_main_survives {
+                    assert!(
+                        bind_report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/e.xml")),
+                        "{label} bind-pool ({zip_label}): e.xml keeps XML-MALFORMED: {bind_report:?}"
+                    );
+                    assert!(
+                        !bind_report.coverage_notes.iter().any(|n| n.contains("Story bindings were not fully examined")),
+                        "{label} bind-pool ({zip_label}): no story-budget loss expected: {bind_report:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exempt_tracker_respects_local_fact_cap_before_admission() {
+        let mut scope = scan::CustomXmlUsageScope::default();
+        for i in 0..20 {
+            let id: RelId = format!("s{i}").into();
+            scope.rel_id_flags.insert(id, scan::REL_CUSTOM_XML | scan::REL_NEED_SKIPPED_CP);
+        }
+        scope.present_rel_kinds = scan::REL_CUSTOM_XML;
+
+        let native_only: String = (0..20).map(|i| format!(r#"<w14:contentPart r:id="s{i}"/>"#)).collect();
+        let active_refs: String = (0..20).map(|i| format!(r#"<w:contentPart r:id="s{i}"/>"#)).collect();
+        let skipped_refs: String = (0..20).map(|i| format!(r#"<w:contentPart r:id="s{i}"/>"#)).collect();
+        let native_xml = format!(r#"<root xmlns:w14="{NS_W14}" xmlns:r="{NS_R}">{native_only}</root>"#);
+        let active_xml = format!(r#"<root xmlns:w="{NS_W}" xmlns:r="{NS_R}">{active_refs}</root>"#);
+        let skipped_xml = format!(
+            r#"<root xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="urn:unsupported"/><mc:Fallback>{skipped_refs}</mc:Fallback></mc:AlternateContent></root>"#
+        );
+
+        for cap in [1usize, 3] {
+            let mut acc_n = Acc::with_limits(Limits { facts: cap, ..Limits::default() });
+            let scan_n = scan::scan_part_with_usage("word/a.xml", &native_xml, scan::PartRole::Unknown, &scope, &mut acc_n);
+            assert_eq!(scan_n.exempt_tracker.tracked_len(), 0, "K6 cap={cap}: irrelevant native refs must allocate 0 tracker entries");
+
+            let mut acc_a = Acc::with_limits(Limits { facts: cap, ..Limits::default() });
+            let scan_a = scan::scan_part_with_usage("word/a.xml", &active_xml, scan::PartRole::Unknown, &scope, &mut acc_a);
+            assert!(
+                scan_a.exempt_tracker.tracked_len() <= cap,
+                "K6 cap={cap}: active refs tracker len {} exceeded local fact cap",
+                scan_a.exempt_tracker.tracked_len()
+            );
+
+            let mut acc_s = Acc::with_limits(Limits { facts: cap, ..Limits::default() });
+            let scan_s = scan::scan_part_with_usage("word/a.xml", &skipped_xml, scan::PartRole::Unknown, &scope, &mut acc_s);
+            assert!(
+                scan_s.exempt_tracker.tracked_len() <= cap,
+                "K6 cap={cap}: skipped refs tracker len {} exceeded local fact cap",
+                scan_s.exempt_tracker.tracked_len()
+            );
+        }
+
+        // Recovery still preserves positive customXmlProps after 20 capped active contentParts.
+        let mut a_rels = (0..20)
+            .map(|i| {
+                format!(
+                    r#"<Relationship Id="s{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="x.xml"/>"#
+                )
+            })
+            .collect::<String>();
+        a_rels.push_str(
+            r#"<Relationship Id="p" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="p.xml"/>"#,
+        );
+        let a_xml = format!(r#"<root xmlns:w="{NS_W}" xmlns:r="{NS_R}">{active_refs}<x r:dm="p"/></root>"#);
+        let bytes = package(
+            vec![
+                ("word/a.xml", "application/xml", a_xml),
+                ("word/_rels/a.xml.rels", "", relationships(&a_rels)),
+                ("word/x.xml", "text/xml", "<x/>".to_string()),
+                ("word/p.xml", "application/xml", "<p/>".to_string()),
+            ],
+            &rel("hyperlink", "a.xml"),
+        );
+        let report = validate_bytes_limited(&bytes, Limits { facts: 1, ..Limits::default() });
+        assert!(
+            report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/p.xml")),
+            "K6 recovery must preserve positive customXmlProps after capped active contentParts: {report:?}"
+        );
+    }
+
+    #[test]
+    fn complete_source_empty_store_overflow_in_mixed_recovery_retains_xml_error() {
+        let limits = Limits { facts: 1, ..Limits::default() };
+        let root_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/p.xml" ContentType="application/xml"/><Override PartName="/word/x.xml" ContentType="text/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        );
+        let doc_xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#);
+        let doc_rels = relationships(
+            r#"<Relationship Id="ce" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="e.xml"/><Relationship Id="ha" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="a.xml"/>"#,
+        );
+        let a_rels = relationships(
+            r#"<Relationship Id="h1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="e.xml"/><Relationship Id="h2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="e.xml"/><Relationship Id="p" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="p.xml"/><Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="x.xml"/>"#,
+        );
+
+        let build = |a_xml: &str, a_first: bool| {
+            let mut entries = vec![("[Content_Types].xml", ct.as_str()), ("_rels/.rels", root_rels.as_str())];
+            if a_first {
+                entries.push(("word/a.xml", a_xml));
+                entries.push(("word/document.xml", doc_xml.as_str()));
+            } else {
+                entries.push(("word/document.xml", doc_xml.as_str()));
+                entries.push(("word/a.xml", a_xml));
+            }
+            entries.extend([
+                ("word/_rels/a.xml.rels", a_rels.as_str()),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("word/e.xml", ""),
+                ("word/p.xml", "<p/>"),
+                ("word/x.xml", "<x/>"),
+            ]);
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, body) in entries {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+
+        let overflow_xml = format!(r#"<root xmlns:r="{NS_R}"><x r:dm="h1"/><x r:dm="h2"/></root>"#);
+        let clean_recovered_xml = format!(
+            r#"<root xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><x r:dm="s"/><x r:dm="h1"/><mc:AlternateContent><mc:Choice Requires="urn:unsupported"/><mc:Fallback><w:contentPart r:id="s"/></mc:Fallback></mc:AlternateContent></root>"#
+        );
+
+        for (zip_label, a_first) in [("a first", true), ("doc first", false)] {
+            // Complete-source overflow on two empty-store hyperlinks alongside unused customXmlProps
+            // exercises mixed prefix recovery and must retain e.xml's XML-MALFORMED + budget note.
+            let report = validate_bytes_limited(&build(&overflow_xml, a_first), limits);
+            assert_eq!(report.verdict, Verdict::Fail, "K8 overflow ({zip_label}): {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/e.xml") && f.severity == Severity::Error),
+                "K8 overflow ({zip_label}): empty e.xml must retain XML-MALFORMED Error: {report:?}"
+            );
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("relationship or binding usage exceeded the fact budget")),
+                "K8 overflow ({zip_label}): must disclose unused-store budget loss: {report:?}"
+            );
+
+            // Control: removing both empty-store uses exempts e.xml cleanly.
+            let control = validate_bytes_limited(&build("<root/>", a_first), limits);
+            assert_eq!(control.verdict, Verdict::Pass, "K8 control ({zip_label}): {control:?}");
+            assert!(control.findings.is_empty(), "K8 control ({zip_label}): {control:?}");
+            assert!(control.coverage_notes.is_empty(), "K8 control ({zip_label}): {control:?}");
+
+            // Clean mixed recovery: exempted `s` frees slot 1 for `h1`, retaining e.xml Error
+            // without false budget-loss disclosure.
+            let recovered = validate_bytes_limited(&build(&clean_recovered_xml, a_first), limits);
+            assert_eq!(recovered.verdict, Verdict::Fail, "K8 recovered ({zip_label}): {recovered:?}");
+            assert!(
+                recovered.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/e.xml")),
+                "K8 recovered ({zip_label}): recovered h1 must retain e.xml XML-MALFORMED: {recovered:?}"
+            );
+            assert!(
+                !recovered.coverage_notes.iter().any(|n| n.contains("relationship or binding usage exceeded the fact budget")),
+                "K8 recovered ({zip_label}): clean recovery must not falsely report budget loss: {recovered:?}"
             );
         }
     }

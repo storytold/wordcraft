@@ -321,7 +321,6 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('lib.rs', 'classify', 'self.established_roles'),
         ('scan.rs', 'uses', 'self.rel_ids'),
         ('scan.rs', 'observe', 'self.rel_ids'),
-        ('scan.rs', 'is_exempt', 'self.exempt_cp_ids'),
         ('scan.rs', 'rescan_rel_ids_prefix', 'type_ids'),
         ('scan.rs', 'rescan_rel_ids_prefix', 'empty_only_ids'),
         ('scan.rs', 'observe_binding', 'self.binding_ids'),
@@ -348,10 +347,15 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         # Traversal state of the TIFF directory graph, not an observed definition set.
         ('tiff_admission.rs', 'chain_path', 'self.followed'),
     }
+    pos_budget = Counter(semantic.get('positive_membership', []))
     for access in re.finditer(MEMBERSHIP, code):
         receiver=re.sub(r'\s+', '', access.group(1))
-        if (name,func,receiver) not in structural_membership and not (decl and receiver in semantic.get('positive_membership', [])):
-            errors.append(f'{name}::{func}: raw membership {receiver} bypasses CompleteSet or undeclared structural scope')
+        if (name,func,receiver) in structural_membership:
+            continue
+        if decl and pos_budget[receiver] > 0:
+            pos_budget[receiver] -= 1
+            continue
+        errors.append(f'{name}::{func}: raw membership {receiver} bypasses CompleteSet or undeclared structural scope')
     if not bounded_uses and not decl and not re.search(r'\bacc\s*\.\s*(?:add|add_graded|ran)\s*\(', code):
         return record()
     if not decl:
@@ -615,6 +619,11 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
     mutations['R18 opaque function cannot collapse package Resolution'] = ('lib.rs', lambda s: re.sub(r'if match package::canonical_entry\(pkg, target\) \{.*?\n            \} \{', 'if opaque_verdict(package::canonical_entry(pkg, target)) {', s, count=1, flags=re.S)+'\nfn opaque_verdict<T>(_value: T) -> bool { true }')
     # The new-accessor mutation must introduce a different access kind to test exact declaration matching.
     mutations['new undeclared accessor']=('lib.rs', lambda s:s.replace('acc.ran("CUSTOMXML-SCHEMA");','acc.ran("CUSTOMXML-SCHEMA"); let _ = new_collection.retain_budget(n, cap);',1))
+    # A legitimate positive membership call on one receiver must not authorize a negated call on the same receiver.
+    mutations['mixed positive and negated membership on same receiver'] = (
+        'lib.rs',
+        lambda s: s + '\nfn mixed_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> usize { observation_contract! { rules: "-"; collections: "-"; scope: "mixed polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); usize::from(reached.contains(a) && !reached.contains(b)) }\n',
+    )
     return mutations
 
 
@@ -781,6 +790,7 @@ MUTATION_INVENTORY = (
     'macro-captured collection field',
     'macro-generated consumer',
     'missing fallback',
+    'mixed positive and negated membership on same receiver',
     'module registry alias and method pointer',
     'module registry method pointer',
     'module registry type alias',
@@ -995,6 +1005,7 @@ EXPECTED_REJECTIONS = {
     'R18 Resolution Self collapse': 'resolution.rs::unregistered_resolution_absence: absence polarity: package lookup Unknown must have an explicit separate unguarded arm; catch-all/Absent collapse is forbidden',
     'R18 aliased bool cannot launder raw absence': 'package.rs::unregistered_return_alias: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     'R18 opaque function cannot collapse package Resolution': 'lib.rs::check_rels: absence polarity: package Resolution must be matched or locally bound; unmodeled callable/argument flow is forbidden',
+    'mixed positive and negated membership on same receiver': 'lib.rs::mixed_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
 }
 
 def inventory_check(actual, expected, kind):
@@ -1014,8 +1025,8 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 140 or inventory_digest() != 'cb823adedb87fc9ba64516406abdf954635f7579ed2e695ae42599fcbd7f51d7':
-        raise ValueError('pinned round-18 mutation inventory changed')
+    if len(MUTATION_INVENTORY) != 141 or inventory_digest() != '40639094447d4ecb9155a9fa1ccda88e4cd5574b899a052b242f8170a512a924':
+        raise ValueError('pinned mutation inventory changed')
     return mutations
 
 

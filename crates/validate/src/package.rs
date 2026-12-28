@@ -113,12 +113,12 @@ const CT_SEEN_OTHER_CUSTOM_XML: u8 = 1 << 4;
 /// `;...` parameters preserved verbatim), whether its last-wins essence denotes XML (`+xml`,
 /// `text/xml`, or `application/xml`), parse-time union flags accumulated across all declarations
 /// for the same key (for O(1) order-independent XML classification and exemption-need queries),
-/// and the intersection of `FACT_CAP_*` role predicates shared by every selecting declaration.
+/// and the union of `ROLE_ALT_*` role alternatives declared for that key.
 struct ContentTypeEntry {
     value: String,
     is_xml: bool,
     flags: u8,
-    shared_role_caps: u8,
+    declared_role_alts: u8,
 }
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
@@ -296,14 +296,14 @@ impl ContentTypes {
         need
     }
 
-    /// Bitmask of `scan::FACT_CAP_*` role predicates shared by every selecting manifest
-    /// declaration for `part` on a complete manifest (e.g., competing header and footer Overrides
-    /// both guarantee `FACT_CAP_STORY` while leaving specific roles uncertain).
-    pub(crate) fn shared_role_caps(&self, part: &str) -> u8 {
+    /// Bitmask of `scan::ROLE_ALT_*` role alternatives across all selecting manifest declarations
+    /// for `part` on a complete manifest (returning 0 when the manifest is incomplete or `part`
+    /// is undeclared).
+    pub(crate) fn declared_role_alts(&self, part: &str) -> u8 {
         observation_contract! {
             rules: "-";
             collections: "field.incomplete*1";
-            scope: "intersection of FACT_CAP_* role predicates across all selecting declarations for one package part";
+            scope: "union of ROLE_ALT_* role alternatives across all selecting declarations for one package part";
             loss: "incomplete manifest or undeclared part";
             fallback: "return 0 when manifest is incomplete or part is undeclared";
             package_loss: "independent";
@@ -312,7 +312,7 @@ impl ContentTypes {
         if self.incomplete {
             return 0;
         }
-        self.entry(part).map_or(0, |entry| entry.shared_role_caps)
+        self.entry(part).map_or(0, |entry| entry.declared_role_alts)
     }
 }
 
@@ -2906,7 +2906,7 @@ fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
     if let Some(prev) = map.insert(pending.key.clone(), pending.entry) {
         if let Some(curr) = map.get_mut(&pending.key) {
             curr.flags |= prev.flags;
-            curr.shared_role_caps &= prev.shared_role_caps;
+            curr.declared_role_alts |= prev.declared_role_alts;
         }
         dups.insert(pending.key);
     }
@@ -3058,15 +3058,15 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
             flags |= CT_SEEN_OTHER_CUSTOM_XML;
         }
     }
-    let shared_role_caps = match value.as_str() {
-        COMMENTS_CONTENT_TYPE => crate::scan::FACT_CAP_STORY | crate::scan::FACT_CAP_COMMENTS,
-        FOOTNOTES_CONTENT_TYPE => crate::scan::FACT_CAP_STORY | crate::scan::FACT_CAP_FOOTNOTES,
-        ENDNOTES_CONTENT_TYPE => crate::scan::FACT_CAP_STORY | crate::scan::FACT_CAP_ENDNOTES,
-        HEADER_CONTENT_TYPE | FOOTER_CONTENT_TYPE => crate::scan::FACT_CAP_STORY,
-        GLOSSARY_CONTENT_TYPE => crate::scan::FACT_CAP_STORY | crate::scan::FACT_CAP_MAIN_OR_GLOSSARY,
-        _ => 0,
+    let declared_role_alts = match value.as_str() {
+        COMMENTS_CONTENT_TYPE => crate::scan::ROLE_ALT_COMMENTS,
+        FOOTNOTES_CONTENT_TYPE => crate::scan::ROLE_ALT_FOOTNOTES,
+        ENDNOTES_CONTENT_TYPE => crate::scan::ROLE_ALT_ENDNOTES,
+        HEADER_CONTENT_TYPE | FOOTER_CONTENT_TYPE => crate::scan::ROLE_ALT_STORY,
+        GLOSSARY_CONTENT_TYPE => crate::scan::ROLE_ALT_GLOSSARY,
+        _ => crate::scan::ROLE_ALT_NONE,
     };
-    Some(ContentTypeEntry { value, is_xml, flags, shared_role_caps })
+    Some(ContentTypeEntry { value, is_xml, flags, declared_role_alts })
 }
 
 /// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.
