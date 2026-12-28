@@ -4172,22 +4172,22 @@ impl CustomXmlUsageBudget {
         &mut self,
         pkg: &Package,
         parts: &std::collections::BTreeMap<PartId, PartFacts>,
-        state: (&mut HashSet<StoreIdKey>, &[&PartId], &mut StoreIdInterner<'_>),
+        state: (&mut HashSet<StoreIdKey>, usize, &mut StoreIdInterner<'_>),
         limits: Limits,
     ) {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_ids*2,field.positive_story_bound_props*1,field.story_with_bindings*1,type.BTreeMap*1,type.BTreeSet*1,type.HashSet*2,type.Vec*2";
+            collections: "field.binding_ids*2,field.story_with_bindings*1,type.BTreeMap*1,type.BTreeSet*1,type.HashSet*2";
             scope: "Key-filtered streaming positive-match check for pool-evicted stories in deterministic PartId order with zero local probe cost and zero retained nonmatching IDs";
             loss: "Story scan loss disables streaming";
-            fallback: "Track outstanding story keys independently of item settlement so every matched key across all evicted stories is preserved once via its representative properties part without hash-order dependence";
+            fallback: "Track outstanding story keys independently of item settlement so every matched key across all evicted stories is collected without hash-order dependence";
             package_loss: "independent";
         }
 
         if !self.binding_ids.evicted_any || self.story_scan_vetoed_empty {
             return;
         }
-        let (matched_story_keys, key_to_rep_prop, interner) = state;
+        let (matched_story_keys, key_count, interner) = state;
         let evicted_stories: std::collections::BTreeSet<PartId> = self
             .story_with_bindings
             .iter()
@@ -4202,11 +4202,10 @@ impl CustomXmlUsageBudget {
             return;
         }
         let mut story_target_keys: HashSet<StoreIdKey> =
-            (0..key_to_rep_prop.len()).map(StoreIdKey).filter(|key| !positive_hash_has(matched_story_keys, key)).collect();
+            (0..key_count).map(StoreIdKey).filter(|key| !positive_hash_has(matched_story_keys, key)).collect();
         if story_target_keys.is_empty() {
             return;
         }
-        let mut evicted_matched: Vec<usize> = Vec::new();
         for story_id in evicted_stories {
             if story_target_keys.is_empty() {
                 break;
@@ -4215,15 +4214,8 @@ impl CustomXmlUsageBudget {
             for &key in &matched {
                 if matched_story_keys.insert(key) {
                     story_target_keys.remove(&key);
-                    evicted_matched.push(key.0);
                 }
             }
-        }
-        evicted_matched.sort_unstable();
-        for key_idx in evicted_matched {
-            #[cfg(test)]
-            custom_xml_pass_probe::record_pass1_story_props_insert();
-            self.positive_story_bound_props.push(key_to_rep_prop[key_idx].clone());
         }
     }
 
@@ -4395,7 +4387,7 @@ impl CustomXmlUsageBudget {
     fn resolve_pass1_positive_binding_matches(&mut self, pkg: &Package, parts: &std::collections::BTreeMap<PartId, PartFacts>, limits: Limits) {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_ids*2,field.capped_empty_owner_targets*1,field.interned_ids*1,field.props_to_items*1,field.rel_ids*1,field.story_with_bindings*1,type.BTreeMap*1,type.HashSet*1";
+            collections: "field.binding_ids*2,field.capped_empty_owner_targets*1,field.interned_ids*1,field.positive_story_bound_props*1,field.props_to_items*1,field.rel_ids*1,field.story_with_bindings*1,type.BTreeMap*1,type.HashSet*1,type.Vec*1";
             scope: "Positive, order-independent, budget-bounded story and targeting non-story GUID matches against valid Pass-1 empty-store properties parts";
             loss: "Exhausted local_binding_probes budget preserves uncertainty and never treats omission as a nonmatch";
             fallback: "Skip extra matching when no pool eviction or local cap occurred; otherwise intern each active properties ID once, settle retained and pool-evicted story hits with zero local probes, bound retained and streamed non-story probes by limits.facts using dense owner indices and StoreIdKey filters, and preserve partial nonmatch progress for finalization";
@@ -4418,8 +4410,15 @@ impl CustomXmlUsageBudget {
             .flat_map(|part| part.custom_xml_usage.binding_ids.iter())
             .filter_map(|b| interner.lookup(b.as_str()))
             .collect();
-        self.probe_evicted_story_bindings(pkg, parts, (&mut matched_story_keys, &key_to_rep_prop, &mut interner), limits);
+        self.probe_evicted_story_bindings(pkg, parts, (&mut matched_story_keys, key_to_rep_prop.len(), &mut interner), limits);
         if !matched_story_keys.is_empty() {
+            let mut sorted_keys: Vec<usize> = matched_story_keys.iter().map(|k| k.0).collect();
+            sorted_keys.sort_unstable();
+            for key_idx in sorted_keys {
+                #[cfg(test)]
+                custom_xml_pass_probe::record_pass1_story_props_insert();
+                self.positive_story_bound_props.push(key_to_rep_prop[key_idx].clone());
+            }
             for idx in 0..active.len() {
                 if active[idx] && item_keys[idx].iter().any(|key| positive_hash_has(&matched_story_keys, key)) {
                     active[idx] = false;
@@ -25395,17 +25394,16 @@ mod round5_completeness_tests {
         let f_rels = relationships(&rel("customXmlProps", "pf.xml"));
         let pf = props(G_F);
 
-        // 20.1a: Same evicted story binds BOTH P0 (mistyped application/xml) and P1 (valid props
-        // type) on empty E. Repeated validation on the exact same ZIP bytes must deterministically
-        // report P0's CT-MISMATCH (Fail) every time, never alternating with Incomplete by HashSet
-        // iteration order.
-        // 20.1b: Split across two evicted stories (document.xml binds P1, header1.xml binds P0) —
-        // settling E on the first story must not drop P0's key for the second story.
+        // 20.1a & 21.2: Same evicted story binds BOTH mistyped P0 and mistyped P1 (application/xml)
+        // on empty E. Repeated validation on the exact same ZIP bytes must deterministically report
+        // BOTH P0's and P1's CT-MISMATCH (Fail) every time, never dropping the second key or
+        // alternating by HashSet iteration order.
+        // 20.1b & 21.2: Split across two evicted stories (document.xml binds P1, header1.xml binds
+        // P0) — settling E on the first story must not drop either key for the second story.
         let ct_20_1 = format!(
-            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/><Override PartName="/word/p0.xml" ContentType="application/xml"/><Override PartName="/word/p1.xml" ContentType="{}"/><Override PartName="/word/pf.xml" ContentType="{}"/></Types>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/><Override PartName="/word/p0.xml" ContentType="application/xml"/><Override PartName="/word/p1.xml" ContentType="application/xml"/><Override PartName="/word/pf.xml" ContentType="{}"/></Types>"#,
             package::MAIN_CONTENT_TYPE,
             package::HEADER_CONTENT_TYPE,
-            package::CUSTOM_XML_PROPS_CONTENT_TYPE,
             package::CUSTOM_XML_PROPS_CONTENT_TYPE
         );
         let e_rels_both = relationships(&format!("{}{}", rel("customXmlProps", "p0.xml"), rel("customXmlProps", "p1.xml")));
@@ -25458,7 +25456,11 @@ mod round5_completeness_tests {
                     assert_eq!(report.verdict, Verdict::Fail, "20.1 {mode_label} ({zip_label}, run={run}): {report:?}");
                     assert!(
                         report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/p0.xml")),
-                        "20.1 {mode_label} ({zip_label}, run={run}): P0 must retain CT-MISMATCH: {report:?}"
+                        "20.1/21.2 {mode_label} ({zip_label}, run={run}): P0 must retain CT-MISMATCH: {report:?}"
+                    );
+                    assert!(
+                        report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/p1.xml")),
+                        "20.1/21.2 {mode_label} ({zip_label}, run={run}): P1 must retain CT-MISMATCH: {report:?}"
                     );
                 }
             }
@@ -25637,6 +25639,93 @@ mod round5_completeness_tests {
                 "20.4 N={n}: long empty item path must be settled ONCE (got {settle_clone_bytes}, want {})",
                 long_path.len()
             );
+        }
+    }
+
+    #[test]
+    fn retained_story_match_survives_when_pass2_recollection_evicts_story() {
+        // 21.1: At facts = 1, A links to empty E whose properties pe.xml is mistyped
+        // (application/xml) and bound by main. B has 1 nonmatching binding, an unused customXml
+        // link to empty G, and 2 explicit refs to empty F (overflowing B's local rel_ids in Pass 1
+        // so B drops its binding and main stays retained). X also explicitly references F, so Pass
+        // 1 settles F and E. In Pass 2, F is dropped from B, G still keeps B live, and B re-admits
+        // its binding, evicting main. Pass 1 must persist representatives for BOTH retained and
+        // streamed story matches so pe.xml retains its CT-MISMATCH (Fail) in both ZIP orders.
+        const G_E: &str = "{51515151-0000-0000-0000-000000000001}";
+        const G_FG: &str = "{51515151-0000-0000-0000-000000000002}";
+        const G_OTHER: &str = "{51515151-0000-0000-0000-000000000099}";
+        let root_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/pe.xml" ContentType="application/xml"/><Override PartName="/word/pfg.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::CUSTOM_XML_PROPS_CONTENT_TYPE
+        );
+        let doc_xml = format!(
+            r#"<w:document xmlns:w="{NS_W}"><w:body><w:sdt><w:sdtPr><w:dataBinding w:storeItemID="{G_E}"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:body></w:document>"#
+        );
+        let a_rels = relationships(
+            r#"<Relationship Id="e" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="e.xml"/>"#,
+        );
+        let b_rels = relationships(&format!(
+            r#"<Relationship Id="g" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="g.xml"/><Relationship Id="f" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="f.xml"/><Relationship Id="f2" Type="{NS_R}/hyperlink" Target="f.xml"/>"#
+        ));
+        let x_xml = format!(r#"<root xmlns:r="{NS_R}"><x r:dm="f"/></root>"#);
+        let x_rels = relationships(
+            r#"<Relationship Id="f" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="f.xml"/>"#,
+        );
+        let e_rels = relationships(&rel("customXmlProps", "pe.xml"));
+        let fg_rels = relationships(&rel("customXmlProps", "pfg.xml"));
+        let pe = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{G_E}"/>"#);
+        let pfg = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{G_FG}"/>"#);
+        let b_both_and_bind =
+            format!(r#"<root xmlns:r="{NS_R}" xmlns:w="{NS_W}"><w:dataBinding w:storeItemID="{G_OTHER}"/><x r:dm="f"/><x r:dm="f2"/></root>"#);
+        let b_no_bind = format!(r#"<root xmlns:r="{NS_R}"><x r:dm="f"/><x r:dm="f2"/></root>"#);
+        let b_one_ref_and_bind = format!(r#"<root xmlns:r="{NS_R}" xmlns:w="{NS_W}"><w:dataBinding w:storeItemID="{G_OTHER}"/><x r:dm="f"/></root>"#);
+        let limits = Limits { facts: 1, ..Limits::default() };
+
+        for (label, b_xml) in [
+            ("Pass1 retained -> Pass2 evicted", b_both_and_bind.as_str()),
+            ("control: no B binding", b_no_bind.as_str()),
+            ("control: Pass1 already evicted", b_one_ref_and_bind.as_str()),
+        ] {
+            for (zip_label, rev) in [("forward", false), ("reverse", true)] {
+                let mut entries = vec![
+                    ("[Content_Types].xml", ct.as_str()),
+                    ("_rels/.rels", root_rels.as_str()),
+                    ("word/document.xml", doc_xml.as_str()),
+                    ("word/a.xml", "<root/>"),
+                    ("word/_rels/a.xml.rels", a_rels.as_str()),
+                    ("word/b.xml", b_xml),
+                    ("word/_rels/b.xml.rels", b_rels.as_str()),
+                    ("word/x.xml", x_xml.as_str()),
+                    ("word/_rels/x.xml.rels", x_rels.as_str()),
+                    ("word/e.xml", ""),
+                    ("word/_rels/e.xml.rels", e_rels.as_str()),
+                    ("word/pe.xml", pe.as_str()),
+                    ("word/f.xml", ""),
+                    ("word/_rels/f.xml.rels", fg_rels.as_str()),
+                    ("word/g.xml", ""),
+                    ("word/_rels/g.xml.rels", fg_rels.as_str()),
+                    ("word/pfg.xml", pfg.as_str()),
+                ];
+                if rev {
+                    entries.reverse();
+                }
+                let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+                for (name, body) in entries {
+                    zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                    zip.write_all(body.as_bytes()).unwrap();
+                }
+                let bytes = zip.finish().unwrap().into_inner();
+                let report = validate_bytes_limited(&bytes, limits);
+                assert_eq!(report.verdict, Verdict::Fail, "21.1 {label} ({zip_label}): {report:?}");
+                assert!(
+                    report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/pe.xml")),
+                    "21.1 {label} ({zip_label}): pe.xml must retain CT-MISMATCH: {report:?}"
+                );
+            }
         }
     }
 
