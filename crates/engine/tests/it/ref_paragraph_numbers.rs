@@ -290,6 +290,26 @@ fn numeric_refs_in_headers_use_the_body_target_number() {
     assert_eq!(result, "1(a)");
 }
 
+/// A parent's period separates its number from the literal prefix of a child label.
+#[test]
+fn full_context_keeps_the_parent_period_before_a_prefixed_child() {
+    let mut s = open(
+        &[
+            para(Some((1, 0)), &text("First")),
+            para(Some((1, 0)), &text("Second")),
+            para(Some((1, 1)), &marked("_Target", 69, "Target")),
+            para(None, &field(r"REF _Target \w", "STALE")),
+            para(None, &field(r"REF _Target \n", "STALE")),
+        ]
+        .concat(),
+    );
+    let abs = std::sync::Arc::make_mut(&mut s.doc.numbering).abstracts.iter_mut().find(|a| a.id == 0).unwrap();
+    abs.levels[1].text = "Item %2".into();
+    s.run("references.updateFields", &json!({"all":true})).unwrap();
+    let got: Vec<_> = fields(&s).into_iter().map(|(_, s)| s).collect();
+    assert_eq!(got, ["2.Item 1", "Item 1"]);
+}
+
 /// Separate bare numeric level labels cannot be concatenated without inventing a delimiter.
 #[test]
 fn ambiguous_numeric_label_join_keeps_the_cached_full_context() {

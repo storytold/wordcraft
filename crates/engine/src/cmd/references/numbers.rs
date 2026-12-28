@@ -116,11 +116,15 @@ pub(super) fn ref_number(numbers: &std::collections::HashMap<Path, ParaNumber>, 
         if shown.contains(&k) || !used(k) {
             continue;
         }
-        if t.labels.get(k).is_some_and(Option::is_some) {
-            let prefix = ref_part(t.labels.get(k)?.as_deref()?);
-            // Without a delimiter, joining separate numeric labels would invent a number.
+        if let Some(label) = t.labels.get(k)?.as_deref() {
+            let mut prefix = ref_part(label);
+            // Keep the parent's period between alphanumeric parts ("2.Item 1"), but never
+            // invent a separator for two bare numbers or turn them into a single number.
             if prefix.chars().next_back().is_some_and(char::is_alphanumeric) && out.chars().next().is_some_and(char::is_alphanumeric) {
-                return None;
+                prefix = label.trim();
+                if !prefix.ends_with('.') {
+                    return None;
+                }
             }
             out.insert_str(0, prefix);
             shown.extend(t.shows.get(k).into_iter().flatten().copied());
