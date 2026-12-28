@@ -3,6 +3,7 @@ use super::{
     StoryRef, TabAlign, TabLeader, TabStop, Value, delete_selection, p, page_at, page_formats, page_text, sel_result,
 };
 use crate::cmd::citations::leading_breaks;
+use wordcraft_doc::SectionProps;
 
 /// A table-of-contents title is a heading, not document body: longer titles are rejected
 /// instead of laying out megabytes of text (#3720).
@@ -385,17 +386,21 @@ fn convertible_toc_range(s: &Session, r: &wordcraft_doc::FieldRange) -> bool {
 /// so Update Table refreshes it rather than adding a second one: an empty `TOC` field where the
 /// range started, its old result gone, and the regenerated entries after that paragraph (text
 /// that followed the range moves below them). Only an unlocked, top-level TOC that isn't inside
-/// another range field, and only when the body has no engine TOC already.
-fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
+/// another range field, and only when the body has no engine TOC already. Returns the section break
+/// the range ended in, for the last new entry.
+fn range_toc_to_field(s: &mut Session) -> Result<Option<Box<SectionProps>>, CmdError> {
     if toc_range(s).is_some() {
-        return Ok(());
+        return Ok(None);
     }
     let Some(r) = s.doc.field_ranges(StoryRef::Body).into_iter().find(|r| convertible_toc_range(s, r)) else {
-        return Ok(());
+        return Ok(None);
     };
-    let Some(after_end) = r.end.off.checked_add(OBJ.len_utf8()) else { return Ok(()) };
+    let Some(after_end) = r.end.off.checked_add(OBJ.len_utf8()) else { return Ok(None) };
     let end = Pos { off: after_end, ..r.end.clone() };
     let props = s.doc.para_at(&r.start).map(|p| p.props_of_char(r.start.off).clone()).unwrap_or_default();
+    // Text after the range keeps its paragraph's break.
+    let followed = s.doc.para_at(&end).is_some_and(|p| after_end < p.len());
+    let section = take_breaks(s, r.start.path.last()..r.end.path.last() + usize::from(!followed))?;
     let mut at = s.doc.delete_range(&r.start, &end)?;
     // A range that filled its own paragraphs right under a TOC heading (as Word and other writers
     // lay it out) leaves an empty paragraph behind, which would show as a blank line above the
@@ -439,7 +444,7 @@ fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
         s.doc.split_paragraph(&after)?;
     }
     s.clamp_selection();
-    Ok(())
+    Ok(section)
 }
 
 /// The TOC field instruction in `p` (not a table of figures).
@@ -654,42 +659,34 @@ fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String,
 }
 
 /// Regenerate the TOC entries with page numbers (two layout passes: entries change pagination).
-///
-/// A section break on one of the old entries, or on the paragraph the table ends in, moves to the
-/// last new entry: with it would go the section's page setup, headers and footers.
 pub fn update_toc(s: &mut Session) -> Result<(), CmdError> {
     let tabs = cached_toc_tabs(s);
-    let breaks = |s: &Session| s.doc.body.iter().filter(|b| b.as_para().is_some_and(|p| p.section.is_some())).count();
-    let before = breaks(s);
-    let ending =
-        toc_blocks(s).and_then(|(start, end)| (start.saturating_add(1)..=end).rev().find_map(|i| s.doc.body.get(i)?.as_para()?.section.clone()));
-    regenerate_toc(s, None, &tabs)?;
-    if let Some(section) = ending
-        && breaks(s) < before
-        && let Some((_, end)) = toc_range(s)
-    {
-        let p = s.doc.para_mut(StoryRef::Body, &Path::top(end))?;
-        if p.section.is_none() {
-            p.section = Some(section);
-            s.touch();
-        }
-    }
-    Ok(())
+    regenerate_toc(s, None, &tabs)
 }
 
-/// The body blocks of the table of contents, as the engine keeps it or as a file's range field:
-/// the block its field starts in and the last one.
-fn toc_blocks(s: &Session) -> Option<(usize, usize)> {
-    toc_range(s).or_else(|| {
-        let r = s.doc.field_ranges(StoryRef::Body).into_iter().find(|r| convertible_toc_range(s, r))?;
-        Some((r.start.path.last(), r.end.path.last()))
-    })
+/// Take the section breaks off body blocks `blocks`, which are about to be deleted: the last one,
+/// with what the sections before it hand down to it. Deleting a break takes the section's page
+/// setup, headers and footers with it.
+fn take_breaks(s: &mut Session, blocks: std::ops::Range<usize>) -> Result<Option<Box<SectionProps>>, CmdError> {
+    let mut last: Option<Box<SectionProps>> = None;
+    for i in blocks.rev() {
+        if s.doc.body.get(i).and_then(|b| b.as_para()).is_none_or(|p| p.section.is_none()) {
+            continue;
+        }
+        let Some(section) = s.doc.para_mut(StoryRef::Body, &Path::top(i))?.section.take() else { continue };
+        match &mut last {
+            Some(last) => last.absorb(&section),
+            None => last = Some(section),
+        }
+    }
+    Ok(last)
 }
 
 /// Rebuild the entries the TOC field's switches ask for. The tab leader is `leader`, or the one
-/// the entries had (Word keeps it in the entries' tab stops, not in the field).
+/// the entries had (Word keeps it in the entries' tab stops, not in the field). A section break the
+/// table ends in goes on the last new entry.
 fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, Vec<TabStop>)]) -> Result<(), CmdError> {
-    range_toc_to_field(s)?;
+    let converted = range_toc_to_field(s)?;
     let Some((start, end)) = toc_range(s) else { return Ok(()) };
     let Some(instr) = s.doc.body.get(start).and_then(|b| b.as_para()).and_then(toc_field) else { return Ok(()) };
     // A TOC field imported with an inline placeholder/cached result must have its result cleared so
@@ -714,17 +711,28 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             .find_map(|p| p.props.tabs.as_ref()?.iter().rev().find(|t| matches!(t.align, TabAlign::Right)).map(|t| t.leader))
             .unwrap_or(TabLeader::Dot)
     });
+    let ending = take_breaks(s, start + 1..end + 1)?.or(converted);
     for i in (start + 1..=end).rev() {
         s.doc.remove_block(StoryRef::Body, &Path::top(i))?;
     }
     // The column width of the TOC's own section, not the caret's: after Select All the caret sits
     // at the end of the document, possibly in a wider (landscape) section. In columns, the first
-    // column's, as Word does (#3889); after a field paragraph ending a section, the next section's.
+    // column's, as Word does (#3889); after a field paragraph ending a section, the next section's. The
+    // break the TOC ends in is off the document until the entries are back.
     let after_break = s.doc.body.get(start).and_then(|b| b.as_para()).is_some_and(|p| p.section.is_some());
     let section = s.doc.section_index_of(start + usize::from(after_break));
-    let column = |x: &wordcraft_doc::SectionProps| x.column_boxes().first().map_or(x.text_width(), |(_, w)| *w);
-    let width = s.doc.sections().get(section).map_or_else(|| column(&crate::cmd::page::sect(s)), |(_, x)| column(x));
+    let column = |x: &SectionProps| x.column_boxes().first().map_or(x.text_width(), |(_, w)| *w);
+    let width = match &ending {
+        Some(own) => column(own),
+        None => s.doc.sections().get(section).map_or_else(|| column(&crate::cmd::page::sect(s)), |(_, x)| column(x)),
+    };
     let entries = toc_entries(s, &f);
+    if entries.is_empty() && ending.is_some() {
+        let field = s.doc.para_mut(StoryRef::Body, &Path::top(start))?;
+        if field.section.is_none() {
+            field.section.clone_from(&ending);
+        }
+    }
     for level in entries.iter().map(|e| e.level + 1).collect::<std::collections::BTreeSet<_>>() {
         crate::cmd::para::ensure_builtin_style(s, &format!("TOC{level}"));
     }
@@ -749,6 +757,7 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
         let l = s.page_layout();
         if pass == 1 {
             // Replace the page numbers now that the entries exist.
+            take_breaks(s, start + 1..start + 1 + entries.len())?;
             for _ in 0..entries.len() {
                 s.doc.remove_block(StoryRef::Body, &Path::top(start + 1))?;
             }
@@ -787,6 +796,9 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             if show_page && sep.contains('\t') {
                 let right = TabStop { pos: width - 0.5, align: TabAlign::Right, leader };
                 para.props.tabs = Some(entry_tabs(s, &para.props, &e.text, right));
+            }
+            if k + 1 == entries.len() {
+                para.section.clone_from(&ending);
             }
             s.doc.insert_block(StoryRef::Body, &Path::top(start + 1 + k), Block::Para(para))?;
         }
