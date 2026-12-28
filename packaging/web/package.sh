@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the browser version and zip it:  $DIST/wordcraft-web-<version>.zip
 #
-# Usage: packaging/web/package.sh [--skip-build]
+# Usage: packaging/web/package.sh [--skip-build] [--static]
 #
 # Needs: trunk (brew install trunk / cargo install trunk --locked) and the wasm32-unknown-unknown
 # target. The zip holds a self-contained static site in wordcraft-web-<version>/ that works
@@ -11,7 +11,17 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 HERE="$ROOT/packaging/web"
 
-if [[ "${1:-}" != "--skip-build" ]]; then
+skip_build=false
+precompress=false
+for arg in "$@"; do
+  case "$arg" in
+    --skip-build) skip_build=true ;;
+    --static) precompress=true ;;
+    *) echo "usage: packaging/web/package.sh [--skip-build] [--static]" >&2; exit 1 ;;
+  esac
+done
+
+if [[ "$skip_build" == false ]]; then
   command -v trunk >/dev/null || { echo "error: trunk not found (cargo install trunk --locked)" >&2; exit 1; }
   (cd "$ROOT/apps/wordcraft-web" && trunk build --release)
 fi
@@ -29,6 +39,9 @@ WORK="$CARGO_TARGET_DIR/web-package"
 rm -rf "$WORK"
 mkdir -p "$WORK/$NAME"
 cp -R "$SITE/." "$WORK/$NAME/"
+if [[ "$precompress" == true ]]; then
+  cargo run --locked --manifest-path "$ROOT/xtask/Cargo.toml" --features web-compression -- wasm-br "$WORK/$NAME"
+fi
 # Sample server configs (MIME type, caching, compression); harmless where unused.
 cp "$HERE/_headers" "$HERE/.htaccess" "$WORK/$NAME/"
 cp "$HERE/README.md" "$WORK/$NAME/HOSTING.md"
