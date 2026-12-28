@@ -592,7 +592,12 @@ fn date_time_dialog_controls_insert_portuguese_fixed_text() {
     let picture = "d 'de' MMMM 'de' yyyy";
     for (language, update) in [("pt-BR", false), ("en-US", true)] {
         let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
-        let form = DateTimeForm { format: if language == "pt-BR" { picture.into() } else { "M/d/yyyy".into() }, language: language.into(), update };
+        let form = DateTimeForm {
+            format: if language == "pt-BR" { picture.into() } else { "M/d/yyyy".into() },
+            language: language.into(),
+            update,
+            time_zone: None,
+        };
         let mut h = testing::harness(a);
         let id = open_form(h.state_mut(), None, form);
         h.run_steps(2);
@@ -628,7 +633,7 @@ fn date_time_open_restores_custom_default_and_inserts_the_picture() {
 #[test]
 fn date_time_dialog_keeps_open_and_displays_invalid_picture_error() {
     let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
-    let form = DateTimeForm { format: "invalid\\picture".into(), language: "en-US".into(), update: false };
+    let form = DateTimeForm { format: "invalid\\picture".into(), language: "en-US".into(), update: false, time_zone: None };
     let mut h = testing::harness(a);
     let id = open_form(h.state_mut(), None, form);
     h.run_steps(2);

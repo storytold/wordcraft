@@ -283,6 +283,7 @@ impl<'a> OptionsModel<'a> {
         match page {
             "general" => vec![
                 ("general.theme", Choice(ui.theme.code().to_string())),
+                ("general.timeZone", Choice("auto".to_string())),
                 ("general.interfaceSize", Choice(size)),
                 ("general.paperColor", Choice(id_of(&prefs.paper_color))),
                 ("general.textSmoothing", Choice(id_of(&prefs.text_smoothing))),
@@ -412,6 +413,17 @@ impl PreferencesModel for OptionsModel<'_> {
                     vec![
                         RowSpec::new("general.userName", tl!("User name:"), RowKind::Text(&app.session.author)).enabled(!protected),
                         RowSpec::new("general.initials", tl!("Initials:"), RowKind::Text(&app.session.initials)).placeholder(&s.initials_hint),
+                        RowSpec::new(
+                            "general.timeZone",
+                            tl!("Time zone:"),
+                            RowKind::choice(
+                                prefs.time_zone.map_or("auto", |z| z.name()),
+                                entries(std::iter::once(("auto", tl!("Use system time zone"))).chain(
+                                    wordcraft_engine::cmd::options::time_zone_names().map(|name| (name, name)),
+                                )),
+                            ),
+                        )
+                        .help(tl!("Applies when you insert a date or update date and time fields. File timestamps stay in UTC.")),
                     ],
                 ),
             ],
@@ -710,6 +722,7 @@ impl PreferencesModel for OptionsModel<'_> {
     fn set(&mut self, key: &str, value: PrefValue) {
         use PrefValue::{Bool, Choice, Float, Int, Text};
         match (key, value) {
+            ("general.timeZone", Choice(c)) => self.options(json!({"timeZone": c})),
             ("general.theme", Choice(c)) => self.run("ui.theme", json!({"value": c})),
             ("general.interfaceSize", Choice(c)) => match c.parse::<u16>() {
                 Ok(percent) => self.run("ui.interfaceSize", json!({"percent": percent})),

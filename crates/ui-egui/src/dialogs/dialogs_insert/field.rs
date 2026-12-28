@@ -192,6 +192,8 @@ pub struct FieldForm {
     #[serde(skip)]
     bookmarks: Vec<String>,
     #[serde(skip)]
+    time_zone: Option<wordcraft_engine::cmd::insert::DateZone>,
+    #[serde(skip)]
     merge_fields: Vec<String>,
     /// Paragraph and character style names, for STYLEREF.
     #[serde(skip)]
@@ -215,6 +217,7 @@ impl FieldForm {
             codes: false,
             code: String::new(),
             bookmarks,
+            time_zone: app.session.prefs.time_zone,
             merge_fields: app.session.merge.headers.clone(),
             style_switches: String::new(),
             styles: {
@@ -380,7 +383,13 @@ impl FieldForm {
                 let formats: Vec<_> = std::iter::once("").chain(DATE_FORMATS.iter().copied()).collect();
                 let samples = formats
                     .iter()
-                    .map(|p| if p.is_empty() { tl!("Default (field language)").to_string() } else { wordcraft_engine::cmd::insert::format_date(p) })
+                    .map(|p| {
+                        if p.is_empty() {
+                            tl!("Default (field language)").to_string()
+                        } else {
+                            wordcraft_engine::cmd::insert::format_date_in_zone(p, None, self.time_zone)
+                        }
+                    })
                     .collect::<Vec<_>>();
                 let current = formats.iter().position(|p| *p == self.date_format.trim());
                 if let Some(at) = list_index(ui, &word("Date formats:"), &samples, current).selected

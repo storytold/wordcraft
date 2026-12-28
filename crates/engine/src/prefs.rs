@@ -52,6 +52,9 @@ pub struct Prefs {
     /// The region the user chose for new documents, units and the decimal separator (a locale
     /// tag like `pl-PL`, File › Options › Advanced › Region); `None` follows the system.
     pub region: Option<String>,
+    /// Civil time for inserted dates and date fields. None follows the system.
+    #[serde(deserialize_with = "lenient_time_zone")]
+    pub time_zone: Option<chrono_tz::Tz>,
     /// A folder searched for Hunspell dictionaries before the system locations (File › Options ›
     /// Language, #1063): an app started from Finder or the Dock doesn't see
     /// `WORDCRAFT_DICTIONARIES`. `None` means no configured folder.
@@ -103,6 +106,7 @@ impl Default for Prefs {
             override_document_zoom: false,
             units: Default::default(),
             region: None,
+            time_zone: None,
             dictionaries_folder: None,
             custom_dictionary: None,
             user_templates_folder: None,
@@ -119,6 +123,12 @@ impl Default for Prefs {
             autocorrect: Default::default(),
         }
     }
+}
+
+/// A zone unknown to this version falls back to the system without losing the other settings.
+fn lenient_time_zone<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<chrono_tz::Tz>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_str().and_then(|name| name.parse().ok()))
 }
 
 /// A damaged saved zoom must not discard the remaining editing preferences.
