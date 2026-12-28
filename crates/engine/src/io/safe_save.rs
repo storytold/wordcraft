@@ -612,10 +612,10 @@ pub(super) fn confirmed_backup_marker(file: impl Read, meta: &fs::Metadata) -> i
 
 #[cfg(target_os = "linux")]
 pub(super) fn retain_confirmed_backup(root: Option<&Path>, destination: &Path, file: &Path, sibling: &Path, marker: FileFingerprint) -> bool {
-    // Register the same private sibling backup used by the Unix fallback.
-    let Some(dir) = file.parent() else { return false };
+    // Without a store, report the path and keep the unlisted backup out of routine pruning.
+    let (Some(root), Some(dir)) = (root, file.parent()) else { return false };
     let holder = BackupHolder { dir: dir.to_owned(), file: file.to_owned() };
-    if !record_move_aside_backup(root, destination, &holder, Some(marker)) {
+    if !record_move_aside_backup(Some(root), destination, &holder, Some(marker)) {
         return false;
     }
     prune_retained_backup_dirs(destination, Some(sibling), &RealOps);

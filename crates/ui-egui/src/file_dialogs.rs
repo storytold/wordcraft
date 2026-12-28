@@ -627,10 +627,23 @@ impl WordApp {
             if let Some(Ok(value)) = &result
                 && let Some(path) = value.get("unregisteredBackup").and_then(Value::as_str)
             {
-                self.status_long(crate::i18n::fmt(
-                    tl!("Saved. Recovery could not list the previous version. It is at {path}."),
-                    &[("path", &craft::i18n::path(path, crate::chrome::interface_direction()))],
-                ));
+                // A close could discard the only visible location of the previous version,
+                // or replace it with the format-loss status. Leave the document open.
+                let closing = matches!(after, AfterSave::Closing);
+                if closing {
+                    self.continue_after_save(None, false)?;
+                }
+                let message = if self.session.dirty {
+                    tl!("Saved a copy. The document still has unsaved changes. Recovery could not list the previous version. It is at {path}.")
+                } else if closing {
+                    tl!("Saved and kept the document open. Recovery could not list the previous version. It is at {path}.")
+                } else {
+                    tl!("Saved. Recovery could not list the previous version. It is at {path}.")
+                };
+                self.status_long(crate::i18n::fmt(message, &[("path", &craft::i18n::path(path, crate::chrome::interface_direction()))]));
+                if closing {
+                    return Ok(json!({"done": false, "saved": true, "unregisteredBackup": path}));
+                }
             }
         }
         match after {

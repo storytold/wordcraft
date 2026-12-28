@@ -574,6 +574,39 @@ fn save_as_format_loss_checks_pending_markdown_and_password_consent() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn save_before_close_keeps_the_unregistered_backup_location_visible() {
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    for name in ["copy.txt", "converted.odt"] {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordcraft-close-backup-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = Directory(dir);
+        let path = dir.0.join(name);
+        std::fs::write(&path, b"previous").unwrap();
+        let (mut app, _) = async_app();
+        typed(&mut app);
+        let document = app.session.document_id();
+        app.run("file.close", json!({})).unwrap();
+        let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
+        let id = crate::dialogs::prompts::open_save_format_loss(&mut app, AfterSave::Closing, output, false);
+        let context = egui::Context::default();
+        assert!(app.dialog_host.confirm_by_id(&context, id));
+        crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        let backup = std::fs::read_dir(&dir.0).unwrap().flatten().find(|e| e.path().is_dir()).unwrap().path().join("backup.orig");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"previous");
+        assert!(status_text(&app).contains(backup.to_str().unwrap()), "{}", status_text(&app));
+        assert!(app.closing.is_none() && app.session.is_open(document));
+        assert_eq!(app.session.dirty, name.ends_with(".txt"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn format_prompt_only_controls_its_own_close() {
     for action in ["standalone", "replaced", "own"] {
         let dir = scratch(&format!("format-close-{action}"));

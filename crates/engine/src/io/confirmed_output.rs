@@ -921,7 +921,14 @@ mod native {
             let root = Fixture::new();
             let path = root.path("copy");
             fs::write(&path, b"old").unwrap();
-            let captured = capture(&path).unwrap();
+            // Exercise bounded retention with a working recovery store.
+            let recovery = Fixture::new();
+            let capture_registered = || {
+                let mut output = capture(&path).unwrap();
+                output.recovery_root = Some(recovery.0.clone());
+                output
+            };
+            let captured = capture_registered();
             let mut writer = OpenOptions::new().write(true).open(&path).unwrap();
             publish_captured(&path, b"new", &captured).unwrap();
             writer.write_all(b"late edit").unwrap();
@@ -929,7 +936,7 @@ mod native {
             drop(writer);
             // Routine saves must not prune another writer's changed backup.
             for _ in 0..3 {
-                publish_captured(&path, b"next", &capture(&path).unwrap()).unwrap();
+                publish_captured(&path, b"next", &capture_registered()).unwrap();
             }
             assert_eq!(fs::read(path).unwrap(), b"next");
             let backups: Vec<_> = fs::read_dir(&root.0).unwrap().flatten().map(|e| e.path().join("backup.orig")).filter(|p| p.is_file()).collect();
@@ -1030,6 +1037,19 @@ mod native {
         }
 
         #[test]
+        fn confirmed_overwrite_without_recovery_reports_the_previous_version() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            fs::write(&path, b"previous").unwrap();
+            let captured = super::super::capture_output(&path).unwrap();
+            super::super::write_captured(&captured, b"saved").unwrap();
+            let retained = captured.unregistered_backup().expect("the user needs the backup location");
+            assert_eq!(fs::read(retained).unwrap(), b"previous");
+            assert!(!retained.with_file_name("committed").exists());
+            assert_eq!(fs::read(path).unwrap(), b"saved");
+        }
+
+        #[test]
         fn failed_registration_reports_and_preserves_the_displaced_file() {
             let root = Fixture::new();
             let path = root.path("copy");
@@ -1041,8 +1061,10 @@ mod native {
             assert_eq!(fs::read(&path).unwrap(), b"new");
             let retained = captured.unregistered_backup().unwrap();
             assert!(!retained.with_file_name("committed").exists());
+            let recovery = Fixture::new();
             for _ in 0..3 {
-                publish_captured(&path, b"later", &capture(&path).unwrap()).unwrap();
+                let next = super::super::capture_output(&path).unwrap().with_recovery_root(Some(&recovery.0));
+                super::super::write_captured(&next, b"later").unwrap();
             }
             assert_eq!(fs::read(retained).unwrap(), b"old");
         }
