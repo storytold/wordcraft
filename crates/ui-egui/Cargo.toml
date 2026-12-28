@@ -67,6 +67,8 @@ wordcraft-doc = { workspace = true, features = ["test-support"] }
 # Producer tests simulate a globally exhausted IME revision allocator through the engine's
 # explicit test-support feature; production builds of this crate never enable it.
 wordcraft-engine = { workspace = true, features = ["test-support"] }
+# The same features as wordcraft-engine's own tests, so that Printing's two test commands share one build.
+wordcraft-formats = { workspace = true, features = ["test-support"] }
 # kittest's own dev-dependencies do not propagate their font features. Declare the fonts the
 # interface tests lay out explicitly: default faces plus monochrome emoji fallbacks.
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
