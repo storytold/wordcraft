@@ -232,10 +232,23 @@ pub(super) fn break_lines_from(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u
         bk.top = top;
         bk.first = false;
         bk.row_first = lines.len();
+        // A tab the last line had no room for goes on as one that wrapped, unless a break ended it.
+        let before = jc.checked_sub(1).and_then(|k| pl.clusters.get(k)).map(|c| c.kind);
+        bk.wrapped_tab = (pl.clusters.get(jc).is_some_and(|c| c.kind == ClKind::Tab)
+            && !matches!(before, None | Some(ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak)))
+        .then_some(jc);
         bk.lines = lines;
         bk.run(pl);
         bk.finish(pl);
     } else {
+        // Only the empty line after a closing line break is left: it starts at `top`, however
+        // many lines the text before it takes at this width.
+        if let Some(last) = prefix.lines.last_mut().filter(|l| l.start == resume && l.stop == resume) {
+            let by = top - last.top;
+            last.top += by;
+            last.baseline += by;
+            prefix.top += by;
+        }
         prefix.finish(pl);
     }
 }
