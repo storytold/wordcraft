@@ -2244,6 +2244,12 @@ fn a_page_click_beside_cross_reference_moves_the_caret_but_font_blocks_it() {
     let page_focused = h.state().canvas.focused(&h.ctx);
     assert_eq!(h.state().session.sel, landed, "modal: host={host_modal}, layer={layer_modal}; page press={page_pressed}; row focus={row_focused}");
     assert!(page_focused && !row_focused, "caret moved, but focus: row={row_focused}, page={page_focused}");
+
+    assert!(!body_of(h.state()).contains('x'), "the text has no x yet");
+    h.event(Event::Text("x".into()));
+    h.run_steps(2);
+    assert!(body_of(h.state()).contains('x'), "typing after the page click reaches the document");
+    assert!(is_open(h.state(), "crossReference"), "the form is still open after typing");
 }
 
 /// Which dialogs leave the window working (#3859, Word for Mac 16.114.1): `shows_modal` and
