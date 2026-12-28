@@ -46,6 +46,39 @@ fn tracking_allows_refresh_but_refuses_replacing_a_table_of_contents() {
 }
 
 #[test]
+fn tracking_refreshes_an_imported_range_toc_but_refuses_replacing_it() {
+    use wordcraft_doc::props::CharProps;
+    let mut d = wordcraft_doc::Document::from_text("Before.\nOld entry\t9\nAlpha\nBeta");
+    {
+        let p = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        let n = p.len();
+        p.insert_object(n, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \o "1-2" \h"#.into(), locked: false, dirty: false }, &CharProps::default())
+            .unwrap();
+    }
+    d.settings.track_changes = true;
+    let mut s = Session::new(d);
+    s.run("select.text", &json!({"text": "Alpha"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "an imported range field");
+    let before = serde_json::to_value(&s.doc).unwrap();
+    // Replacing is refused before the range is converted, so nothing changes.
+    let error = s.run("references.toc", &json!({"title": "Other"})).unwrap_err();
+    assert!(matches!(error, CmdError::Disabled(_)), "{error}");
+    assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+    assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "the range is not converted");
+    // A refresh converts the range and rebuilds the entries as the one table of contents.
+    s.run("references.toc", &json!({})).unwrap();
+    assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "now the engine's TOC");
+    assert_eq!(toc1(&s).iter().filter(|entry| entry.starts_with("Alpha")).count(), 1);
+    assert!(!s.doc.body.iter().filter_map(|b| b.as_para()).any(|p| p.plain_text().contains("Old entry")));
+    let refreshed = serde_json::to_value(&s.doc).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    assert_eq!(serde_json::to_value(&s.doc).unwrap(), refreshed, "a second refresh finds the same table");
+    assert!(matches!(s.run("references.toc", &json!({"title": "Other"})), Err(CmdError::Disabled(_))));
+}
+
+#[test]
 fn a_toc_title_is_capped() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     let before = s.doc.body.len();
