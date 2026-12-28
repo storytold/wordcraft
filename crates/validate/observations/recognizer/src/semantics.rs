@@ -202,6 +202,59 @@ fn raw_type(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|w| matches!(w, "Package" | "Entry" | "ContentTypes" | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet"))
 }
+fn raw_param_type(resolved_ty: &str, generics: &Generics) -> bool {
+    if raw_type(resolved_ty) {
+        return true;
+    }
+    let words: Vec<&str> = resolved_ty.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
+    let is_fn_trait = |w: &str| matches!(w, "Fn" | "FnMut" | "FnOnce");
+    let is_raw_trait = |w: &str| {
+        matches!(w, "IntoIterator" | "Iterator" | "AsRef" | "Borrow" | "Deref" | "Debug" | "Display" | "PartialEq" | "Eq" | "PartialOrd" | "Ord")
+    };
+    if words.iter().any(|w| is_raw_trait(w)) && !words.iter().any(|w| is_fn_trait(w)) {
+        return true;
+    }
+    let bounds_non_fn = |bounds: &Punctuated<TypeParamBound, Token![+]>| {
+        let bwords: Vec<String> = bounds
+            .iter()
+            .flat_map(|b| tokens(b).split(|c: char| !c.is_alphanumeric() && c != '_').map(str::to_string).collect::<Vec<_>>())
+            .filter(|w| !w.is_empty())
+            .collect();
+        !bwords.iter().any(|w| is_fn_trait(w)) && bwords.iter().any(|w| is_raw_trait(w))
+    };
+    for gp in &generics.params {
+        if let GenericParam::Type(tp) = gp {
+            let name = ident(&tp.ident);
+            if words.contains(&name.as_str()) && bounds_non_fn(&tp.bounds) {
+                return true;
+            }
+        }
+    }
+    if let Some(wc) = &generics.where_clause {
+        for pred in &wc.predicates {
+            if let WherePredicate::Type(pt) = pred {
+                let bounded = tokens(&pt.bounded_ty);
+                if bounded.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| words.contains(&w)) && bounds_non_fn(&pt.bounds) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+fn is_builder_status_tuple_fn(file: &str, function: &str, top_level: bool) -> bool {
+    top_level
+        && ((file == "lib.rs"
+            && matches!(
+                function,
+                "evaluate_owner_exemptions"
+                    | "collect_active_item_store_keys"
+                    | "established_story_roles"
+                    | "collect_story_bindings"
+                    | "collect_incoming_store_sources"
+            ))
+            || (file == "tiff_admission.rs" && function == "children"))
+}
 fn single_entry_type(raw_ty: &str, names: &Names, file: &str, function: &str, top_level: bool) -> bool {
     if !top_level
         || file != "lib.rs"
@@ -259,7 +312,7 @@ fn single_package_type(raw_ty: &str, names: &Names, file: &str, top_level: bool)
     let pkg_not_shadowed = names.aliases.get("package").is_none_or(|t| t.replace(' ', "") == "crate::package");
     let type_not_shadowed = names.aliases.get("Package").is_none_or(|t| {
         let c: String = t.chars().filter(|ch| !ch.is_whitespace()).collect();
-        matches!(c.as_str(), "package::Package" | "crate::package::Package")
+        matches!(c.as_str(), "package::Package" | "crate::package::Package" | "crate::Package")
     });
     (compact == "Package" && type_not_shadowed) || (pkg_not_shadowed && matches!(compact.as_str(), "package::Package" | "crate::package::Package"))
 }
@@ -300,7 +353,7 @@ fn is_real_resolution_variant_path(p: &Path, names: &Names, file: &str) -> bool 
     if p.segments.len() == 2 {
         names.aliases.get("Resolution").is_none_or(|t| {
             let c: String = t.chars().filter(|ch| !ch.is_whitespace()).collect();
-            matches!(c.as_str(), "resolution::Resolution" | "crate::resolution::Resolution")
+            matches!(c.as_str(), "resolution::Resolution" | "crate::resolution::Resolution" | "crate::Resolution")
         })
     } else {
         let prefix = p.segments.get(p.segments.len() - 3).map(|s| ident(&s.ident)).unwrap_or_default();
@@ -308,10 +361,57 @@ fn is_real_resolution_variant_path(p: &Path, names: &Names, file: &str) -> bool 
     }
 }
 fn is_producer_name(name: &str) -> bool {
-    matches!(name, "once" | "repeat" | "repeat_n" | "once_with" | "repeat_with" | "from_fn" | "successors" | "from")
+    matches!(
+        name,
+        "once"
+            | "repeat"
+            | "repeat_n"
+            | "once_with"
+            | "repeat_with"
+            | "from_fn"
+            | "successors"
+            | "from"
+            | "into"
+            | "try_into"
+            | "from_ref"
+            | "from_mut"
+    )
 }
 fn is_bidirectional_mutator_name(name: &str) -> bool {
     matches!(name, "swap" | "swap_with_slice" | "clone_into" | "clone_from" | "copy_from_slice" | "clone_from_slice")
+}
+fn is_direct_insert_call(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::MethodCall(m) => ident(&m.method) == "insert",
+        Expr::Call(c) => matches!(
+            unwrap_receiver(&c.func),
+            Expr::Path(p) if p.path.segments.last().is_some_and(|s| ident(&s.ident) == "insert")
+        ),
+        _ => false,
+    }
+}
+fn is_rest_binding_pat(pat: &Pat) -> bool {
+    match pat {
+        Pat::Rest(_) => true,
+        Pat::Ident(p) => p.subpat.as_ref().is_some_and(|(_, sub)| is_rest_binding_pat(sub)),
+        Pat::Paren(p) => is_rest_binding_pat(&p.pat),
+        Pat::Reference(p) => is_rest_binding_pat(&p.pat),
+        Pat::Type(p) => is_rest_binding_pat(&p.pat),
+        _ => false,
+    }
+}
+fn is_known_single_int_index(expr: &Expr, origin: &Origin) -> bool {
+    if origin.is_range {
+        return false;
+    }
+    match unwrap_receiver(expr) {
+        Expr::Lit(ExprLit { lit: Lit::Int(_), .. }) => true,
+        Expr::Cast(c) => {
+            matches!(tokens(&c.ty).trim(), "usize" | "u8" | "u16" | "u32" | "u64" | "u128" | "isize" | "i8" | "i16" | "i32" | "i64" | "i128")
+        }
+        Expr::Binary(b) => matches!(b.op, BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_) | BinOp::Rem(_)),
+        _ => false,
+    }
 }
 fn is_allowed_raw_derived_call(name: &str) -> bool {
     is_allowed_raw_derived_method(name) || is_producer_name(name) || matches!(name, "Some" | "Ok" | "Err" | "identity")
@@ -384,12 +484,9 @@ fn is_allowed_raw_derived_method(name: &str) -> bool {
             | "zip"
             | "for_each"
             | "inspect"
-            | "fold"
-            | "rfold"
             | "try_fold"
             | "try_rfold"
             | "try_for_each"
-            | "reduce"
             | "try_reduce"
             | "sum"
             | "product"
@@ -441,8 +538,11 @@ fn format_implicit_capture_idents(fmt_lit: &str) -> Vec<String> {
                 if ch.is_alphanumeric() || ch == '_' {
                     word.push(ch);
                 } else {
-                    if ch == '$' && !word.is_empty() && word.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
-                        out.push(word.clone());
+                    if ch == '$' {
+                        let ident_part = word.trim_start_matches(|c: char| c.is_ascii_digit());
+                        if !ident_part.is_empty() && ident_part.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+                            out.push(ident_part.to_string());
+                        }
                     }
                     word.clear();
                 }
@@ -597,6 +697,7 @@ struct Origin {
     mutated: bool,
     non_monotone_count: bool,
     filtered_count: bool,
+    is_range: bool,
     closure_return: Option<Box<Origin>>,
     has_mutation: bool,
     has_conditional_mutation: bool,
@@ -610,35 +711,72 @@ struct Origin {
 fn resolution_type(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "Resolution")
 }
-fn bool_return(output: &ReturnType, names: &Names, self_type: &str) -> bool {
+fn type_may_carry_bool(ty: &Type, names: &Names, self_type: &str, generics: Option<&Generics>, depth: usize) -> bool {
+    if depth >= 16 {
+        return true;
+    }
+    match ty {
+        Type::Infer(_) | Type::ImplTrait(_) | Type::TraitObject(_) => true,
+        Type::Paren(p) => type_may_carry_bool(&p.elem, names, self_type, generics, depth + 1),
+        Type::Group(g) => type_may_carry_bool(&g.elem, names, self_type, generics, depth + 1),
+        Type::Reference(r) => type_may_carry_bool(&r.elem, names, self_type, generics, depth + 1),
+        Type::Ptr(p) => type_may_carry_bool(&p.elem, names, self_type, generics, depth + 1),
+        Type::Array(a) => type_may_carry_bool(&a.elem, names, self_type, generics, depth + 1),
+        Type::Slice(s) => type_may_carry_bool(&s.elem, names, self_type, generics, depth + 1),
+        Type::Tuple(t) => t.elems.iter().any(|e| type_may_carry_bool(e, names, self_type, generics, depth + 1)),
+        Type::BareFn(f) => match &f.output {
+            ReturnType::Type(_, out) => type_may_carry_bool(out, names, self_type, generics, depth + 1),
+            ReturnType::Default => false,
+        },
+        Type::Path(p) => {
+            if p.qself.is_some() {
+                return true;
+            }
+            if p.path.segments.len() == 1
+                && let Some(gens) = generics
+            {
+                let seg_ident = ident(&p.path.segments[0].ident);
+                if gens.params.iter().any(|gp| matches!(gp, GenericParam::Type(tp) if ident(&tp.ident) == seg_ident)) {
+                    return true;
+                }
+            }
+            for seg in &p.path.segments {
+                if ident(&seg.ident) == "CompleteSet" {
+                    continue;
+                }
+                if let PathArguments::AngleBracketed(ab) = &seg.arguments {
+                    for arg in &ab.args {
+                        if let GenericArgument::Type(inner) = arg
+                            && type_may_carry_bool(inner, names, self_type, generics, depth + 1)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            let raw = tokens(p).replace("Self", self_type);
+            let resolved = names.resolve(&raw);
+            if resolved.trim() == "bool" || last(&resolved) == "bool" {
+                return true;
+            }
+            if resolved != raw
+                && let Ok(parsed) = syn::parse_str::<Type>(&resolved)
+            {
+                return type_may_carry_bool(&parsed, names, self_type, generics, depth + 1);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+fn bool_return(output: &ReturnType, names: &Names, self_type: &str, generics: Option<&Generics>) -> bool {
     let ReturnType::Type(_, ty) = output else {
         return false;
     };
-    if is_inferred_type(ty) {
-        return true;
-    }
-    let resolved = names.resolve(&tokens(ty).replace("Self", self_type));
-    let resolved = resolved.trim().trim_start_matches('(').trim_end_matches(')').trim();
-    if resolved.trim_end_matches(',').trim() == "bool" {
-        return true;
-    }
-    if let Some(inner) = resolved.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-        && inner.split(';').next().is_some_and(|e| e.trim() == "bool")
-    {
-        return true;
-    }
-    let compact: String = resolved.chars().filter(|c| !c.is_whitespace()).collect();
-    if let Some(inner) = compact.strip_prefix("Result<").or_else(|| compact.rsplit_once("::Result<").map(|(_, r)| r))
-        && let Some(args) = inner.strip_suffix('>')
-        && args.split(',').next().is_some_and(|e| e == "bool")
-    {
-        return true;
-    }
-    let head = resolved.split('<').next().unwrap_or_default();
-    head.rsplit("::").next().unwrap_or_default().trim() == "bool"
+    type_may_carry_bool(ty, names, self_type, generics, 0)
 }
-fn absence_return(output: &ReturnType, names: &Names, self_type: &str) -> bool {
-    if bool_return(output, names, self_type) {
+fn absence_return(output: &ReturnType, names: &Names, self_type: &str, generics: Option<&Generics>) -> bool {
+    if bool_return(output, names, self_type, generics) {
         return true;
     }
     let ReturnType::Type(_, ty) = output else {
@@ -652,6 +790,7 @@ fn absence_return(output: &ReturnType, names: &Names, self_type: &str) -> bool {
 
 pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str, self_type: &str, top_level: bool) -> Value {
     let function = ident(&sig.ident);
+    let builder_status_tuple = is_builder_status_tuple_fn(file, &function, top_level);
     let mut audit = Flow {
         names: names.clone(),
         bindings: HashMap::new(),
@@ -659,8 +798,8 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
         issues: vec![],
         calls: vec![],
         file: file.into(),
-        returns_absence: absence_return(&sig.output, names, self_type),
-        returns_bool: bool_return(&sig.output, names, self_type),
+        returns_absence: !builder_status_tuple && absence_return(&sig.output, names, self_type, Some(&sig.generics)),
+        returns_bool: !builder_status_tuple && bool_return(&sig.output, names, self_type, Some(&sig.generics)),
         function: function.clone(),
         self_type: self_type.into(),
         negative: false,
@@ -686,7 +825,7 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
                 audit.bind(
                     &p.pat,
                     Origin {
-                        raw: raw_type(&resolved_ty),
+                        raw: raw_param_type(&resolved_ty, &sig.generics),
                         single_entry: single_entry_type(&raw_ty, names, file, &function, top_level),
                         is_package: single_package_type(&raw_ty, names, file, top_level),
                         outcome: resolution_type(&resolved_ty),
@@ -1790,6 +1929,7 @@ fn merge_origins_slice(values: impl IntoIterator<Item = Origin>) -> Origin {
         result.mutated |= v.mutated;
         result.non_monotone_count |= v.non_monotone_count;
         result.filtered_count |= v.filtered_count;
+        result.is_range |= v.is_range;
         result.has_mutation |= v.has_mutation;
         result.has_conditional_mutation |= v.has_conditional_mutation;
         result.mutates_true.extend(v.mutates_true);
@@ -1817,6 +1957,7 @@ fn merge_assigned_origin(old: Origin, next: Origin) -> Origin {
         mutated: old.mutated || next.mutated,
         non_monotone_count: old.non_monotone_count || next.non_monotone_count,
         filtered_count: old.filtered_count || next.filtered_count,
+        is_range: old.is_range || next.is_range,
         closure_return: match (old.closure_return, next.closure_return) {
             (Some(a), Some(b)) => Some(Box::new(merge_origins_slice([*a, *b]))),
             (None, b) => b,
@@ -1883,9 +2024,13 @@ impl OriginEnv<'_> {
                 }
             }
             Pat::Slice(p) => {
-                let elem = Origin { container_depth: origin.container_depth.saturating_sub(1), is_package: false, ..origin };
-                for p in &p.elems {
-                    self.bind(p, elem.clone());
+                let elem = Origin { container_depth: origin.container_depth.saturating_sub(1), is_package: false, ..origin.clone() };
+                for sub in &p.elems {
+                    if is_rest_binding_pat(sub) {
+                        self.bind(sub, Origin { is_package: false, ..origin.clone() });
+                    } else {
+                        self.bind(sub, elem.clone());
+                    }
                 }
             }
             Pat::TupleStruct(p) => {
@@ -1959,7 +2104,7 @@ impl OriginEnv<'_> {
         let old_in_bool = self.in_bool_fn;
         let closure_bool = match &cl.output {
             ReturnType::Type(_, ty) if is_inferred_type(ty) => true,
-            ReturnType::Type(_, _) => bool_return(&cl.output, &self.names, self.self_type),
+            ReturnType::Type(_, _) => bool_return(&cl.output, &self.names, self.self_type, None),
             ReturnType::Default => true,
         };
         self.in_bool_fn = old_in_bool || closure_bool;
@@ -2105,10 +2250,12 @@ impl OriginEnv<'_> {
                 let name = name_owned.as_str();
                 let predicate_callable = (qualified && is_modeled_predicate_name(name)).then(|| name.into());
                 let producer_callable = (is_producer_name(name) && (qualified || name == "from")).then(|| name.into());
+                let is_range = matches!(name, "RangeFull" | "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive");
                 Origin {
                     callable: (lookup(name) || (accessor(name) && qualified) || name == "canonical").then(|| name.into()),
                     predicate_callable,
                     producer_callable,
+                    is_range,
                     ..Origin::default()
                 }
             }
@@ -2252,12 +2399,18 @@ impl OriginEnv<'_> {
                         }
                         if let Expr::Path(p) = unwrap_receiver(&c.func) {
                             let (ctor, _) = expr_path_last_ident(p, &self.names, self.self_type);
-                            if ctor == "owner_scopes"
+                            if (ctor == "owner_scopes"
                                 && p.qself.is_none()
                                 && p.path.segments.len() == 1
                                 && !self.bindings.contains_key("owner_scopes")
                                 && self.file == "lib.rs"
-                                && matches!(self.function, "owner_roots_supported" | "check_custom_xml")
+                                && matches!(self.function, "owner_roots_supported" | "check_custom_xml"))
+                                || (matches!(ctor.as_str(), "possible_drawing_targets" | "media_kind")
+                                    && p.qself.is_none()
+                                    && p.path.segments.len() == 1
+                                    && !self.bindings.contains_key(ctor.as_str())
+                                    && self.file == "lib.rs"
+                                    && self.function == "check_media")
                             {
                                 return Origin::default();
                             }
@@ -2276,6 +2429,9 @@ impl OriginEnv<'_> {
                                 && value.raw
                             {
                                 value.container_depth = value.container_depth.saturating_add(1);
+                                if matches!(ctor, "from_fn" | "successors" | "repeat_with" | "repeat" | "repeat_n") && carries_raw_query(&value) {
+                                    value.non_monotone_count = true;
+                                }
                             }
                         }
                         if let Some(ret) = func_origin.closure_return {
@@ -2283,7 +2439,9 @@ impl OriginEnv<'_> {
                         }
                         if let Some(call_name) = call_name {
                             let name = call_name.as_str();
-                            if matches!(name, "map" | "map_err" | "then" | "then_some" | "ok_or" | "ok_or_else" | "zip") && value.raw {
+                            if (matches!(name, "map" | "map_err" | "then" | "then_some" | "ok_or" | "ok_or_else" | "zip") && value.raw)
+                                || (name == "enumerate" && (value.container_depth > 0 || value.bool_membership || value.wrapped_in_option))
+                            {
                                 value.container_depth = value.container_depth.saturating_add(1);
                             } else if matches!(name, "and_then" | "or" | "or_else" | "and" | "xor") && value.raw {
                                 value.container_depth = value.container_depth.max(1);
@@ -2421,6 +2579,7 @@ impl OriginEnv<'_> {
                             }
                             if matches!(name, "sum" | "product") {
                                 value.filtered_count |= value.filtered || value.membership || value.raw_iter;
+                                value.non_monotone_count |= value.prefix || value.raw;
                                 value.scalar = true;
                             }
                             if matches!(
@@ -2495,6 +2654,9 @@ impl OriginEnv<'_> {
             Expr::Tuple(t) => {
                 let vals: Vec<Origin> = t.elems.iter().map(|e| self.eval_expr(e, returns_out, breaks_out)).collect();
                 let mut out = merge_origins_slice(vals);
+                if t.elems.len() > 1 && (carries_raw_query(&out) || (out.raw && out.container_depth > 0)) {
+                    out.non_monotone_count = true;
+                }
                 if out.raw || out.prefix {
                     out.container_depth = out.container_depth.saturating_add(1);
                 }
@@ -2503,6 +2665,9 @@ impl OriginEnv<'_> {
             Expr::Array(t) => {
                 let vals: Vec<Origin> = t.elems.iter().map(|e| self.eval_expr(e, returns_out, breaks_out)).collect();
                 let mut out = merge_origins_slice(vals);
+                if t.elems.len() > 1 && (carries_raw_query(&out) || (out.raw && out.container_depth > 0)) {
+                    out.non_monotone_count = true;
+                }
                 if out.raw || out.prefix {
                     out.container_depth = out.container_depth.saturating_add(1);
                 }
@@ -2511,7 +2676,9 @@ impl OriginEnv<'_> {
             Expr::Index(i) => {
                 let idx = self.eval_expr(&i.index, returns_out, breaks_out);
                 let mut base = self.eval_expr(&i.expr, returns_out, breaks_out);
-                base.container_depth = base.container_depth.saturating_sub(1);
+                if is_known_single_int_index(&i.index, &idx) {
+                    base.container_depth = base.container_depth.saturating_sub(1);
+                }
                 if carries_raw_query(&idx) {
                     let mut out = merge_origins_slice([base, idx]);
                     out.membership = true;
@@ -2780,8 +2947,13 @@ impl OriginEnv<'_> {
                     }
                     elem
                 } else if let Ok(args) = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(ts.clone()) {
+                    let multi = args.len() > 1;
                     let vals: Vec<Origin> = args.iter().map(|a| self.eval_expr(a, returns_out, breaks_out)).collect();
-                    merge_origins_slice(vals)
+                    let mut merged = merge_origins_slice(vals);
+                    if multi && (carries_raw_query(&merged) || (merged.raw && merged.container_depth > 0)) {
+                        merged.non_monotone_count = true;
+                    }
+                    merged
                 } else {
                     Origin::default()
                 };
@@ -2859,7 +3031,12 @@ impl OriginEnv<'_> {
                 if let Some(rest) = &s.rest {
                     vals.push(self.eval_expr(rest, returns_out, breaks_out));
                 }
-                merge_origins_slice(vals)
+                let mut out = merge_origins_slice(vals);
+                let (sname, _) = path_last_ident(&s.path, &self.names, self.self_type);
+                if matches!(sname.as_str(), "RangeFull" | "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive") {
+                    out.is_range = true;
+                }
+                out
             }
             Expr::Repeat(r) => {
                 let mut elem = self.eval_expr(&r.expr, returns_out, breaks_out);
@@ -2884,6 +3061,7 @@ impl OriginEnv<'_> {
                     vals.push(self.eval_expr(end, returns_out, breaks_out));
                 }
                 let mut out = merge_origins_slice(vals);
+                out.is_range = true;
                 if out.raw && (out.filtered_count || out.membership) {
                     out.filtered = true;
                     out.raw_iter = true;
@@ -3020,6 +3198,28 @@ impl OriginEnv<'_> {
                         }
                         merged
                     }
+                    "enumerate" => {
+                        let mut out = origin_with_cb;
+                        if out.container_depth > 0 || out.bool_membership || out.wrapped_in_option {
+                            out.container_depth = out.container_depth.saturating_add(1);
+                        }
+                        out
+                    }
+                    "split_at" | "split_at_mut" | "split_at_checked" | "chunks" | "chunks_exact" | "rchunks" | "rchunks_exact" | "windows"
+                    | "split_inclusive" | "unzip" => {
+                        let mut out = origin_with_cb;
+                        if out.container_depth > 0 {
+                            out.container_depth = out.container_depth.saturating_add(1);
+                        }
+                        out
+                    }
+                    "into" | "try_into" => {
+                        let mut out = origin_with_cb;
+                        if carries_raw_non_scalar(&out) {
+                            out.container_depth = out.container_depth.saturating_add(1);
+                        }
+                        out
+                    }
                     "skip" | "step_by" | "cycle" => Origin { non_monotone_count: origin_with_cb.prefix || origin_with_cb.raw, ..origin_with_cb },
                     "unwrap" | "expect" => Origin { container_depth: origin_with_cb.container_depth.saturating_sub(1), ..origin_with_cb },
                     "contains" | "contains_key" | "remove" | "insert" => Origin {
@@ -3091,6 +3291,10 @@ impl OriginEnv<'_> {
                             bool_membership: origin_with_cb.bool_membership,
                             container_depth: if cb_returns_raw_collection && method == "find_map" {
                                 origin_with_cb.container_depth.max(1)
+                            } else if matches!(method.as_str(), "split_first" | "split_first_mut" | "split_last" | "split_last_mut")
+                                && origin_with_cb.container_depth > 0
+                            {
+                                origin_with_cb.container_depth.saturating_add(1)
                             } else {
                                 origin_with_cb.container_depth
                             },
@@ -3116,6 +3320,7 @@ impl OriginEnv<'_> {
                     },
                     "sum" | "product" => Origin {
                         filtered_count: origin_with_cb.filtered || origin_with_cb.membership || origin_with_cb.raw_iter,
+                        non_monotone_count: origin_with_cb.non_monotone_count || origin_with_cb.prefix || origin_with_cb.raw,
                         scalar: true,
                         ..origin_with_cb
                     },
@@ -3212,12 +3417,12 @@ impl Flow {
         let old_returns_bool = self.returns_bool;
         let closure_absence = match &cl.output {
             ReturnType::Type(_, ty) if is_inferred_type(ty) => true,
-            ReturnType::Type(_, _) => absence_return(&cl.output, &self.names, &self.self_type),
+            ReturnType::Type(_, _) => absence_return(&cl.output, &self.names, &self.self_type, None),
             ReturnType::Default => true,
         };
         let closure_bool = match &cl.output {
             ReturnType::Type(_, ty) if is_inferred_type(ty) => true,
-            ReturnType::Type(_, _) => bool_return(&cl.output, &self.names, &self.self_type),
+            ReturnType::Type(_, _) => bool_return(&cl.output, &self.names, &self.self_type, None),
             ReturnType::Default => true,
         };
         self.returns_absence = old_returns_absence || closure_absence;
@@ -3327,9 +3532,13 @@ impl Flow {
                 }
             }
             Pat::Slice(p) => {
-                let elem = Origin { container_depth: origin.container_depth.saturating_sub(1), is_package: false, ..origin };
-                for p in &p.elems {
-                    self.bind(p, elem.clone());
+                let elem = Origin { container_depth: origin.container_depth.saturating_sub(1), is_package: false, ..origin.clone() };
+                for sub in &p.elems {
+                    if is_rest_binding_pat(sub) {
+                        self.bind(sub, Origin { is_package: false, ..origin.clone() });
+                    } else {
+                        self.bind(sub, elem.clone());
+                    }
                 }
             }
             Pat::TupleStruct(p) => {
@@ -3633,8 +3842,10 @@ impl<'ast> Visit<'ast> for Flow {
                 }
                 if self.returns_bool
                     && init_origin.raw
-                    && (init_origin.membership || init_origin.filtered_count)
+                    && (init_origin.membership || init_origin.filtered_count || init_origin.non_monotone_count || init_origin.mutated)
                     && (init_origin.filtered_count
+                        || init_origin.non_monotone_count
+                        || init_origin.mutated
                         || !is_some_pattern(&local.pat, &self.names, init_origin.wrapped_in_option || init_origin.bool_membership)
                         || !is_return_literal_false(diverge))
                 {
@@ -3763,19 +3974,11 @@ impl<'ast> Visit<'ast> for Flow {
                         self.membership_calls.push((recv, positive_allowed));
                     }
                     let raw_option_fallback_absence = origin.membership
-                        && (matches!(name, "or" | "or_else" | "xor" | "ok_or" | "ok_or_else")
+                        && (matches!(name, "or" | "or_else" | "xor" | "ok_or" | "ok_or_else" | "unwrap_or_default")
                             || (self.negative
                                 && matches!(
                                     name,
-                                    "map_or"
-                                        | "map_or_else"
-                                        | "unwrap_or"
-                                        | "unwrap_or_else"
-                                        | "unwrap_or_default"
-                                        | "fold"
-                                        | "try_fold"
-                                        | "rfold"
-                                        | "try_rfold"
+                                    "map_or" | "map_or_else" | "unwrap_or" | "unwrap_or_else" | "fold" | "try_fold" | "rfold" | "try_rfold"
                                 ))
                             || (matches!(name, "map_or" | "unwrap_or" | "fold" | "try_fold" | "rfold" | "try_rfold")
                                 && c.args.iter().nth(1).is_some_and(|a| !is_literal_false(a)))
@@ -3856,8 +4059,10 @@ impl<'ast> Visit<'ast> for Flow {
                                     ))
                                     || (!direct_neg_here && !discarded_here && name == "insert")
                                     || matches!(name, "is_none" | "all")
-                                    || (matches!(name, "is_none_or" | "is_err" | "is_err_and" | "not")
-                                        && (origin.membership || origin.filtered_count))
+                                    || (matches!(name, "is_none_or" | "is_err" | "is_err_and") && (origin.membership || origin.filtered_count))
+                                    || (name == "not"
+                                        && (origin.membership || origin.filtered_count)
+                                        && !(!self.negative && is_direct_insert_call(recv_arg)))
                                     || (name == "is_empty"
                                         && (origin.membership || origin.filtered || origin.filtered_count || origin.container_depth > 0))
                                     || raw_option_fallback_absence)))
@@ -3872,8 +4077,11 @@ impl<'ast> Visit<'ast> for Flow {
                         && (matches!(
                             name,
                             "try_for_each"
+                                | "fold"
+                                | "rfold"
                                 | "try_fold"
                                 | "try_rfold"
+                                | "reduce"
                                 | "try_reduce"
                                 | "retain"
                                 | "clear"
@@ -3886,8 +4094,7 @@ impl<'ast> Visit<'ast> for Flow {
                                 | "pop_last"
                                 | "remove_entry"
                         ) || (matches!(name, "collect" | "try_collect") && carries_raw_query(&origin))
-                            || (matches!(name, "sum" | "product") && (origin.filtered || origin.membership || origin.raw_iter))
-                            || (matches!(name, "fold" | "rfold") && (self.negative || c.args.iter().nth(1).is_some_and(|a| !is_literal_false(a)))))
+                            || (matches!(name, "sum" | "product") && (origin.filtered || origin.membership || origin.raw_iter)))
                     {
                         self.issue(
                             "raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness",
@@ -3968,6 +4175,21 @@ impl<'ast> Visit<'ast> for Flow {
                         existing.has_conditional_mutation |= origin.has_conditional_mutation;
                         existing.mutates_true.extend(origin.mutates_true.iter().cloned());
                     }
+                    if ((call_is_mutator && arg_idx > 0) || call_is_bidirectional_mutator)
+                        && ((carries_raw_non_scalar(&origin) && !origin.is_package) || closure_carries_raw_non_scalar(&origin))
+                    {
+                        let mut transferred = origin.clone();
+                        transferred.container_depth = transferred.container_depth.max(1);
+                        for (dst_idx, dst_arg) in c.args.iter().enumerate() {
+                            if dst_idx != arg_idx
+                                && (call_is_bidirectional_mutator || dst_idx == 0)
+                                && let Some(dst_root) = assigned_root_binding(unwrap_receiver(dst_arg))
+                            {
+                                let old = self.bindings.get(&dst_root).cloned().unwrap_or_default();
+                                self.bindings.insert(dst_root, merge_assigned_origin(old, transferred.clone()));
+                            }
+                        }
+                    }
                     if origin.prefix && origin.membership {
                         self.issue("unmodeled retained-membership callable flow requires CompleteSet");
                     }
@@ -3984,15 +4206,30 @@ impl<'ast> Visit<'ast> for Flow {
                                 || origin.filtered
                                 || origin.filtered_count
                                 || origin.container_depth > 0
-                                || origin.non_monotone_count)
+                                || origin.non_monotone_count
+                                || origin.raw_iter)
                             && !call_is_local_callable
                             && !call_is_mutator
                             && !call_is_bidirectional_mutator
                             && !call_is_resolution_ctor
                             && let Some(fn_name) = call_fn_name.as_deref()
-                            && !is_allowed_raw_derived_call(fn_name)
+                            && (!is_allowed_raw_derived_call(fn_name)
+                                || (origin.non_monotone_count
+                                    && !matches!(fn_name, "iter" | "into_iter" | "flatten" | "count" | "len" | "size_hint")))
                         {
                             self.issue("raw absence through unmodeled method on tracked value requires CompleteSet");
+                        }
+                        if carries_raw_non_scalar(&origin)
+                            && !origin.is_package
+                            && modeled_call_name.is_none()
+                            && !call_is_local_callable
+                            && !call_is_mutator
+                            && !call_is_bidirectional_mutator
+                            && !call_is_resolution_ctor
+                            && let Some(fn_name) = call_fn_name.as_deref()
+                            && matches!(fn_name, "into" | "try_into" | "from_ref" | "from_mut")
+                        {
+                            self.issue("unmodeled raw-membership callable flow requires CompleteSet");
                         }
                         if closure_carries_raw_query(&origin)
                             && !(matches!(modeled_call_name.as_deref(), Some("any" | "is_some_and")) && !self.negative)
@@ -4100,19 +4337,11 @@ impl<'ast> Visit<'ast> for Flow {
                     self.issue("unsupported package Resolution operation; match One/Absent/Unknown/Ambiguous explicitly");
                 }
                 let raw_option_fallback_absence = origin.membership
-                    && (matches!(method.as_str(), "or" | "or_else" | "xor" | "ok_or" | "ok_or_else")
+                    && (matches!(method.as_str(), "or" | "or_else" | "xor" | "ok_or" | "ok_or_else" | "unwrap_or_default")
                         || (self.negative
                             && matches!(
                                 method.as_str(),
-                                "map_or"
-                                    | "map_or_else"
-                                    | "unwrap_or"
-                                    | "unwrap_or_else"
-                                    | "unwrap_or_default"
-                                    | "fold"
-                                    | "try_fold"
-                                    | "rfold"
-                                    | "try_rfold"
+                                "map_or" | "map_or_else" | "unwrap_or" | "unwrap_or_else" | "fold" | "try_fold" | "rfold" | "try_rfold"
                             ))
                         || (matches!(method.as_str(), "map_or" | "unwrap_or" | "fold" | "try_fold" | "rfold" | "try_rfold")
                             && m.args.first().is_some_and(|a| !is_literal_false(a)))
@@ -4188,11 +4417,17 @@ impl<'ast> Visit<'ast> for Flow {
                 }
                 if self.returns_bool
                     && origin.raw
-                    && (origin.membership || origin.filtered || origin.filtered_count || origin.container_depth > 0 || origin.non_monotone_count)
-                    && !container_element_search
-                    && (!is_allowed_raw_derived_method(method.as_str())
-                        || (origin.non_monotone_count
-                            && matches!(method.as_str(), "is_some_and" | "is_ok_and" | "map_or" | "map_or_else" | "and_then")))
+                    && ((origin.membership
+                        || origin.filtered
+                        || origin.filtered_count
+                        || origin.container_depth > 0
+                        || origin.non_monotone_count
+                        || origin.raw_iter)
+                        && !container_element_search
+                        && (!is_allowed_raw_derived_method(method.as_str())
+                            || (origin.non_monotone_count
+                                && !matches!(method.as_str(), "iter" | "into_iter" | "flatten" | "count" | "len" | "size_hint")))
+                        || (carries_raw_non_scalar(&origin) && !origin.is_package && matches!(method.as_str(), "into" | "try_into")))
                 {
                     self.issue("raw absence through unmodeled method on tracked value requires CompleteSet");
                 }
@@ -4203,8 +4438,11 @@ impl<'ast> Visit<'ast> for Flow {
                     && (matches!(
                         method.as_str(),
                         "try_for_each"
+                            | "fold"
+                            | "rfold"
                             | "try_fold"
                             | "try_rfold"
+                            | "reduce"
                             | "try_reduce"
                             | "retain"
                             | "clear"
@@ -4217,8 +4455,7 @@ impl<'ast> Visit<'ast> for Flow {
                             | "pop_last"
                             | "remove_entry"
                     ) || (matches!(method.as_str(), "collect" | "try_collect") && carries_raw_query(&origin))
-                        || (matches!(method.as_str(), "sum" | "product") && (origin.filtered || origin.membership || origin.raw_iter))
-                        || (matches!(method.as_str(), "fold" | "rfold") && (self.negative || m.args.first().is_some_and(|a| !is_literal_false(a)))));
+                        || (matches!(method.as_str(), "sum" | "product") && (origin.filtered || origin.membership || origin.raw_iter)));
                 if self.returns_absence
                     && (raw_count_cmp_absence
                         || set_rel_raw_absence
@@ -4231,8 +4468,11 @@ impl<'ast> Visit<'ast> for Flow {
                                 ))
                                 || (!direct_neg_here && !discarded_here && method == "insert")
                                 || matches!(method.as_str(), "is_none" | "all")
-                                || (matches!(method.as_str(), "is_none_or" | "is_err" | "is_err_and" | "not")
+                                || (matches!(method.as_str(), "is_none_or" | "is_err" | "is_err_and")
                                     && (origin.membership || origin.filtered_count))
+                                || (method == "not"
+                                    && (origin.membership || origin.filtered_count)
+                                    && !(!self.negative && is_direct_insert_call(&m.receiver)))
                                 || (method == "is_empty"
                                     && (origin.membership || origin.filtered || origin.filtered_count || origin.container_depth > 0))
                                 || raw_option_fallback_absence
@@ -4256,14 +4496,42 @@ impl<'ast> Visit<'ast> for Flow {
                 }
                 let method_elem_origin = callback_element_origin(&origin, method.as_str());
                 if let Some(root) = assigned_root_binding(unwrap_receiver(&m.receiver)) {
-                    let arg_effects: Vec<Origin> = m.args.iter().map(|a| self.origin(a)).filter(has_writer_effects).collect();
+                    let arg_origins_here: Vec<Origin> = m.args.iter().map(|a| self.origin(a)).collect();
+                    let arg_effects: Vec<&Origin> = arg_origins_here.iter().filter(|a| has_writer_effects(a)).collect();
                     if !arg_effects.is_empty()
                         && let Some(existing) = self.bindings.get_mut(&root)
                     {
                         for ao in arg_effects {
                             existing.has_mutation |= ao.has_mutation;
                             existing.has_conditional_mutation |= ao.has_conditional_mutation;
-                            existing.mutates_true.extend(ao.mutates_true);
+                            existing.mutates_true.extend(ao.mutates_true.iter().cloned());
+                        }
+                    }
+                    if is_unconditional_mutator_name(method.as_str())
+                        || is_collection_mutator_name(method.as_str())
+                        || is_bidirectional_mutator_name(method.as_str())
+                    {
+                        let raw_args: Vec<Origin> = arg_origins_here
+                            .into_iter()
+                            .filter(|a| (carries_raw_non_scalar(a) && !a.is_package) || closure_carries_raw_non_scalar(a))
+                            .collect();
+                        if !raw_args.is_empty() {
+                            let mut merged = merge_origins_slice(raw_args);
+                            merged.container_depth = merged.container_depth.max(1);
+                            let old = self.bindings.get(&root).cloned().unwrap_or_default();
+                            self.bindings.insert(root, merge_assigned_origin(old, merged));
+                        }
+                    }
+                }
+                if is_bidirectional_mutator_name(method.as_str()) && carries_raw_non_scalar(&origin) && !origin.is_package {
+                    let mut transferred = origin.clone();
+                    if matches!(method.as_str(), "swap_with_slice" | "copy_from_slice" | "clone_from_slice") {
+                        transferred.container_depth = transferred.container_depth.max(1);
+                    }
+                    for a in &m.args {
+                        if let Some(dst_root) = assigned_root_binding(unwrap_receiver(a)) {
+                            let old = self.bindings.get(&dst_root).cloned().unwrap_or_default();
+                            self.bindings.insert(dst_root, merge_assigned_origin(old, transferred.clone()));
                         }
                     }
                 }
@@ -4447,15 +4715,19 @@ impl<'ast> Visit<'ast> for Flow {
                             }
                         }
                     }
-                    let mut has_raw_guard = false;
-                    for arm in &m.arms {
+                    let mut arm_has_raw_guard = vec![false; m.arms.len()];
+                    let mut first_raw_guard_idx = None;
+                    for (arm_idx, arm) in m.arms.iter().enumerate() {
                         if let Some((_, g)) = &arm.guard {
                             self.scopes.push(HashMap::new());
                             self.bind(&arm.pat, m_origin.clone());
                             self.check_if_let_raw_absence(g, None);
                             let go = self.cond_membership_origin(g);
                             if go.raw && go.membership {
-                                has_raw_guard = true;
+                                arm_has_raw_guard[arm_idx] = true;
+                                if first_raw_guard_idx.is_none() {
+                                    first_raw_guard_idx = Some(arm_idx);
+                                }
                             }
                             if let Some(declared) = self.scopes.pop() {
                                 for (name, previous) in declared {
@@ -4468,8 +4740,14 @@ impl<'ast> Visit<'ast> for Flow {
                             }
                         }
                     }
-                    if has_raw_guard {
-                        if self.negative || m.arms.iter().any(|a| a.guard.is_none() && !is_literal_false(&a.body)) {
+                    if let Some(first_raw) = first_raw_guard_idx {
+                        let earlier_non_true = |idx: usize| (0..idx).any(|j| arm_has_raw_guard[j] && !is_literal_true(&m.arms[j].body));
+                        if self.negative
+                            || m.arms.iter().enumerate().any(|(idx, a)| {
+                                !is_literal_false(&a.body)
+                                    && (a.guard.is_none() || (idx > first_raw && (!arm_has_raw_guard[idx] || earlier_non_true(idx))))
+                            })
+                        {
                             self.issue("guarded membership match on raw collection requires CompleteSet");
                         }
                         if self.returns_bool {
@@ -4531,9 +4809,12 @@ impl<'ast> Visit<'ast> for Flow {
                     && !(self.file == "package.rs"
                         && matches!(
                             self.function.as_str(),
-                            "could_be" | "established" | "directory_matches_reader" | "competing_footers_unreachable"
+                            "could_be" | "established" | "directory_matches_reader" | "competing_footers_unreachable" | "competing_targets"
                         ))
                 {
+                    if iter_origin.non_monotone_count || iter_origin.mutated {
+                        self.issue("raw absence through mutated collection requires CompleteSet");
+                    }
                     let effects = scan_branch_effects_block(
                         &f.body,
                         &self.bindings,
@@ -4695,11 +4976,6 @@ impl<'ast> Visit<'ast> for Flow {
             }
             Expr::Return(r) => {
                 if let Some(e) = &r.expr {
-                    self.with_polarity(e, false, false);
-                }
-            }
-            Expr::Break(b) => {
-                if let Some(e) = &b.expr {
                     self.with_polarity(e, false, false);
                 }
             }
@@ -4916,6 +5192,7 @@ impl<'ast> Visit<'ast> for Flow {
 #[cfg(test)]
 fn analyze_with_eval_count(sig: &Signature, block: &Block, names: &Names, file: &str, self_type: &str) -> (Value, usize, usize) {
     let function = ident(&sig.ident);
+    let builder_status_tuple = is_builder_status_tuple_fn(file, &function, true);
     let mut audit = Flow {
         names: names.clone(),
         bindings: HashMap::new(),
@@ -4923,8 +5200,8 @@ fn analyze_with_eval_count(sig: &Signature, block: &Block, names: &Names, file: 
         issues: vec![],
         calls: vec![],
         file: file.into(),
-        returns_absence: absence_return(&sig.output, names, self_type),
-        returns_bool: bool_return(&sig.output, names, self_type),
+        returns_absence: !builder_status_tuple && absence_return(&sig.output, names, self_type, Some(&sig.generics)),
+        returns_bool: !builder_status_tuple && bool_return(&sig.output, names, self_type, Some(&sig.generics)),
         function: function.clone(),
         self_type: self_type.into(),
         negative: false,
@@ -6072,7 +6349,7 @@ mod tests {
             ),
             (
                 "27.4 r.range(x..=x).chain([x]).count() == 1",
-                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.range(x..=x).chain([x]).count() == 1; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.range::<String, _>(x..=x).chain([x]).count() == 1; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
             (
                 "27.5 s.insert(x); s.iter().nth(n).is_some()",
@@ -6084,11 +6361,11 @@ mod tests {
             ),
             (
                 "27.6 -(r.range(x..=x).count() as isize) == 0",
-                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| -(reached.range(x..=x).count() as isize) == 0; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| -(reached.range::<String, _>(x..=x).count() as isize) == 0; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
             (
                 "27.6 [true, false][!!n] on filtered range count",
-                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let n = reached.range(x..=x).count(); [true, false][!!n] }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let n = reached.range::<String, _>(x..=x).count(); [true, false][!!n] }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
             (
                 "27.7 [Some(&r)].swap_with_slice(&mut a) then a[0].unwrap().get(x).is_none()",
@@ -6164,7 +6441,7 @@ mod tests {
             ),
             (
                 "27.4 [r.range(x..=x).next(), Some(x)].into_iter().flatten().count() == 1",
-                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| [reached.range(x..=x).next(), Some(x)].into_iter().flatten().count() == 1; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| [reached.range::<String, _>(x..=x).next(), Some(x)].into_iter().flatten().count() == 1; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
             (
                 "27.9 tuple struct Wrap(Some(&r)) field w.0.is_some_and(|s| s.get(x).is_none())",
@@ -6180,7 +6457,7 @@ mod tests {
             ),
             (
                 "27.8 local wrapper closure run(|| &r).get(x).is_none()",
-                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let run = |f: fn() -> _| f(); run(|| reached).get(x).is_none() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let run = |f: &dyn Fn() -> _| f(); run(&|| reached).get(x).is_none() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
             (
                 "27.3 array-returning helper fn probe(...) -> [bool; 1]",
@@ -6208,11 +6485,11 @@ mod tests {
             ),
             (
                 "red-team if let Some(0) = r.range(x..=x).map(|_| 1).chain([0]).next()",
-                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { if let Some(0) = reached.range(x..=x).map(|_| 1usize).chain([0usize]).next() { return true; } false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { if let Some(0) = reached.range::<String, _>(x..=x).map(|_| 1usize).chain([0usize]).next() { return true; } false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
             (
                 "red-team matches!(r.range(x..=x).map(|_| 1).chain([0]).next(), Some(0))",
-                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| matches!(reached.range(x..=x).map(|_| 1usize).chain([0usize]).next(), Some(0)); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| matches!(reached.range::<String, _>(x..=x).map(|_| 1usize).chain([0usize]).next(), Some(0)); (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
             (
                 "red-team match Some(&r) { Some(s) if s.contains(x) => false, _ => true }",
@@ -6229,6 +6506,142 @@ mod tests {
             (
                 "red-team format!({r:?}) == {} and strip_prefix",
                 "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let _ = x; format!(\"{reached:?}\").strip_prefix(\"{}\").is_some() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.1 !loop { break r.contains(x); }",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| !loop { break reached.contains(x); }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.1 !'done: { break 'done r.get(x).is_some(); }",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| !'done: { break 'done reached.get(x).is_some(); }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.1 !loop { break !s.insert(x.clone()); }",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut s = reached.clone(); !loop { break !s.insert(x.clone()); } }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.2 [&r][..].iter().any(|s| s.get(x).is_none())",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| [reached][..].iter().any(|s| s.get(x).is_none()); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.2 let [ref rest @ ..] = [&r]; rest.iter().any(|s| s.get(x).is_none())",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let [ref rest @ ..] = [reached]; rest.iter().any(|s| s.get(x).is_none()) }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.3 r.range(x..=x).map(|_| 1).chain([0]).next().map(|n| n == 0).unwrap()",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.range::<String, _>(x..=x).map(|_| 1usize).chain([0usize]).next().map(|n| n == 0).unwrap(); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.3 r.range(x..=x).map(|_| false).chain([true]).next().unwrap_or(false)",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.range::<String, _>(x..=x).map(|_| false).chain([true]).next().unwrap_or(false); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.3 let Some(0) = r.range(x..=x).map(|_| 1).chain([0]).next() else return false",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let Some(0) = reached.range::<String, _>(x..=x).map(|_| 1usize).chain([0usize]).next() else { return false; }; true }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.3 Option::is_some_and(r.range(x..=x).map(|_| false).chain([true]).next(), |v| v)",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| Option::is_some_and(reached.range::<String, _>(x..=x).map(|_| false).chain([true]).next(), |v| v); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.3 [r.get(x).map(|_| false), Some(true)].into_iter().flatten().next().unwrap()",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| [reached.get(x).map(|_| false), Some(true)].into_iter().flatten().next().unwrap(); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.5 [Some(&r)].into_iter().enumerate().any(|(_, o)| o.is_some_and(|s| s.get(x).is_none()))",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| [Some(reached)].into_iter().enumerate().any(|(_, o)| o.is_some_and(|s| s.get(x).is_none())); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.6 let o: Option<_> = (&r).into(); o.is_some_and(|s| s.get(x).is_none())",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let o: Option<_> = reached.into(); o.is_some_and(|s| s.get(x).is_none()) }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.6 std::slice::from_ref(&r).iter().any(|s| s.get(x).is_none())",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| std::slice::from_ref(&reached).iter().any(|s| s.get(x).is_none()); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.6 Into::<Option<_>>::into(&r).is_some_and(|s| s.get(x).is_none())",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| Into::<Option<_>>::into(reached).is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.7 projected return |x| -> <bool as std::ops::Not>::Output { r.get(x).is_none() }",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| -> <bool as std::ops::Not>::Output { reached.get(x).is_none() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.7 multi-tuple helper fn probe2(...) -> (bool, bool)",
+                "fn probe2(reached: &HashSet<String>, x: &String) -> (bool, bool) { (reached.get(x).is_none(), reached.is_empty()) }",
+            ),
+            (
+                "28.7 Result<(), bool> helper carrying miss in Err",
+                "fn probe_err(reached: &HashSet<String>, x: &String) -> Result<(), bool> { Err(reached.get(x).is_none()) }",
+            ),
+            (
+                "28.8 generic impl IntoIterator helper hiding find().is_none()",
+                "fn miss<'a>(set: impl IntoIterator<Item = &'a String>, key: &String) -> bool { set.into_iter().find(|v| *v == key).is_none() }",
+            ),
+            (
+                "28.8 where-clause IntoIterator helper hiding all()",
+                "fn miss_where<'a, I>(set: I, key: &String) -> bool where I: IntoIterator<Item = &'a String> { set.into_iter().all(|v| v != key) }",
+            ),
+            (
+                "28.8 impl Debug helper hiding format! absence",
+                "fn miss_dbg(set: &impl std::fmt::Debug, key: &String) -> bool { let _ = key; format!(\"{set:?}\") == \"{}\" }",
+            ),
+            (
+                "28.9 second guarded arm hides true fallback after raw guard",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| match x { y if reached.contains(y) => false, _ if x.starts_with(\"word/\") => true, _ => false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.10 zero-padded dynamic width format!({:0n$}, \"\")",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let n = reached.range::<String, _>(x..=x).count(); format!(\"{:0n$}\", \"\").is_empty() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.11 r.is_empty() || r.iter().map(|y| y != x).min().unwrap_or(false)",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.is_empty() || reached.iter().map(|y| y != x).min().unwrap_or(false); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.11 r.iter().is_sorted_by(|a, b| *a != x && *b != x)",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| (reached.len() != 1 || reached.iter().any(|y| y != x)) && reached.iter().is_sorted_by(|a, b| *a != x && *b != x); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.11 r.iter().map(|y| y != x).reduce(|a, b| a && b).unwrap_or(false)",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.is_empty() || reached.iter().map(|y| y != x).reduce(|a, b| a && b).unwrap_or(false); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.11 r.iter().map(|y| if y == x { 0usize } else { 1 }).product::<usize>() == 1",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.iter().map(|y| if y == x { 0usize } else { 1usize }).product::<usize>() == 1; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.12 nested !s.insert(x.clone()).not() remains rejected",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut s = reached.clone(); !std::ops::Not::not(s.insert(x.clone())) }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.12 double s.insert(x.clone()).not().not() remains rejected",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { use std::ops::Not; let mut s = reached.clone(); s.insert(x.clone()).not().not() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "red-team R29-B split_at outside closure preserves slice depth",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let arr = [reached]; let (sl, _) = arr.split_at(1); let g = |x: &String| sl.iter().any(|s| s.get(x).is_none()); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "red-team R29-D from_fn sentinel generator into flatten next unwrap",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let hit = reached.get(x).map(|_| false); let mut step = 0u8; std::iter::from_fn(|| { step += 1; if step == 1 { Some(hit) } else { Some(Some(true)) } }).flatten().next().unwrap() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "red-team R29-F Option::replace outside closure propagates raw into later closure",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let mut o = None; o.replace(reached); let g = |x: &String| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "red-team R29-G generic return fn probe_gen<T> -> T",
+                "fn probe_gen<T>(reached: &HashSet<String>, x: &String, wrap: impl Fn(bool) -> T) -> T { wrap(reached.get(x).is_none()) }",
+            ),
+            (
+                "red-team R29-H second raw-guarded arm returning true after false raw-guarded arm",
+                "fn f(reached: &HashSet<String>, id: &String, known: &String) -> (usize, usize) { let g = |x: &String| match x { y if reached.contains(y) => false, _ if reached.contains(known) => true, _ => false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "red-team R29-I r.iter().fold(false, |_, y| y != x)",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.iter().fold(false, |_, y| y != x); (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
         ] {
             let (_, issues) = analyze_lib(code);
@@ -6297,7 +6710,7 @@ mod tests {
             ),
             (
                 "24.8 positive BTreeSet::range(x..=x).count() > 0",
-                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.range(x..=x).count() > 0; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.range::<String, _>(x..=x).count() > 0; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
             (
                 "24.6 positive closure let Some(_) = get() else return false; true without negation",
@@ -6318,6 +6731,18 @@ mod tests {
             (
                 "25.10 positive !s.insert(x.clone()) presence check",
                 "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut s = reached.clone(); !s.insert(x.clone()) }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.11 positive ordinary r.iter().any(|y| y == x) presence search",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.iter().any(|y| y == x); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.12 positive s.insert(x.clone()).not() presence check",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { use std::ops::Not; let mut s = reached.clone(); s.insert(x.clone()).not() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "28.12 positive std::ops::Not::not(s.insert(x.clone())) presence check",
+                "fn f(reached: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut s = reached.clone(); std::ops::Not::not(s.insert(x.clone())) }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
         ] {
             let (_, issues) = analyze_lib(code);
