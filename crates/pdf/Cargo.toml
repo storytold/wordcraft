@@ -8,6 +8,10 @@ description = "WordCraft PDF export (craft-pdf / Krilla): embedded font subsets 
 [lints]
 workspace = true
 
+[features]
+default = ["bundled-fonts"]
+bundled-fonts = ["wordcraft-fonts/bundled-fonts", "wordcraft-layout/bundled-fonts"]
+
 [dependencies]
 wordcraft-doc = { workspace = true }
 wordcraft-geom = { workspace = true, features = ["image"] }
@@ -26,6 +30,7 @@ chrono = { workspace = true }
 js-sys = "0.3"
 
 [dev-dependencies]
+wordcraft-fonts = { workspace = true, features = ["bundled-fonts"] }
 hayro-syntax = "0.7.2"
 hayro-interpret = { version = "0.7.0", default-features = false, features = ["embed-fonts"] }
 hayro-cmap = "0.1"

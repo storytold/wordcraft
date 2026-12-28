@@ -11,6 +11,8 @@ impl FontDb {
     /// Source Sans 3 Regular. `family` is a typographic family ("Roboto") or a face's legacy family
     /// name ("Roboto Light", whose styles are Light and Light Italic). Installed system fonts are
     /// found by name whatever ran before. An exact full or PostScript name selects its face.
+    /// Without bundled fonts, try an installed face before returning a missing face
+    /// with empty data, no glyph coverage and no [`FontFace::shaper_font`].
     pub fn face(&self, family: &str, style: &str) -> Arc<FontFace> {
         if let Some(f) = self.find(family, style) {
             return f;
@@ -33,6 +35,18 @@ impl FontDb {
                 self.load_cataloged(&en);
                 if let Some(f) = self.find(&en, style) {
                     return f;
+                }
+            }
+        }
+        // With no built-in faces, even the fallback may still be on disk.
+        #[cfg(not(any(test, feature = "bundled-fonts", target_arch = "wasm32")))]
+        if self.read_faces().is_empty() {
+            self.load_cataloged(FALLBACK_FAMILY);
+            if self.read_faces().is_empty() {
+                for name in self.families() {
+                    if self.load_cataloged(&name) {
+                        break;
+                    }
                 }
             }
         }

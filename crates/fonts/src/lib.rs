@@ -202,8 +202,12 @@ fn shape_dir(
     rtl: bool,
     around: ShapeContext<'_>,
 ) -> Vec<ShapedGlyph> {
+    let Some(hb) = face.shaper_font() else {
+        let x_advance = face.advance(0) as i32;
+        return text.char_indices().map(|(cluster, _)| ShapedGlyph { gid: 0, cluster, x_advance, x_offset: 0, y_offset: 0 }).collect();
+    };
     let mut out = Vec::with_capacity(text.len());
-    let sf = ShaperFont::new(&face.hb);
+    let sf = ShaperFont::new(hb);
     // One script per shaping call: the shaper picks its script engine (Myanmar, Khmer,
     // Indic, USE reordering…) from the run's script, so "Hi မြန်မာ" in one face must not be
     // shaped as Latin. Runs come in text order; right-to-left callers regroup by cluster.
@@ -291,14 +295,15 @@ fn shape_plan(face: &FontFace, buf: &Buffer, features: &[Feature]) -> Option<std
     if direction == Direction::Invalid {
         return None;
     }
-    let key = ShapePlanKey::new(&face.hb, script, direction).language(language).features(features);
+    let hb = face.shaper_font()?;
+    let key = ShapePlanKey::new(hb, script, direction).language(language).features(features);
     let of = PlanFace::of(face);
     SHAPE_PLANS.with(|cell| {
         let mut plans = cell.try_borrow_mut().ok()?;
         if let Some((_, plan)) = plans.iter().find(|(f, plan)| *f == of && key.matches(plan)) {
             return Some(plan.clone());
         }
-        let plan = std::rc::Rc::new(ShapePlan::new(&face.hb, direction, script, language, features));
+        let plan = std::rc::Rc::new(ShapePlan::new(hb, direction, script, language, features));
         if plans.len() >= MAX_SHAPE_PLANS {
             plans.remove(0);
         }

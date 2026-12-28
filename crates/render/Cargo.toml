@@ -8,6 +8,10 @@ description = "WordCraft rasteriser: pages and thumbnails from the layout displa
 [lints]
 workspace = true
 
+[features]
+default = ["bundled-fonts"]
+bundled-fonts = ["wordcraft-fonts/bundled-fonts", "wordcraft-layout/bundled-fonts"]
+
 [dependencies]
 wordcraft-geom = { workspace = true, features = ["image"] }
 wordcraft-doc = { workspace = true }
@@ -20,3 +24,6 @@ log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 vello_cpu = { workspace = true, features = ["multithreading"] }
+
+[dev-dependencies]
+wordcraft-fonts = { workspace = true, features = ["bundled-fonts"] }
