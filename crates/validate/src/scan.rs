@@ -404,17 +404,21 @@ pub(crate) enum DmlWarnEvidence {
 
 /// Per-relationship-ID candidacy flags for [`CustomXmlUsageScope`].
 pub(crate) const REL_CUSTOM_XML: u8 = 1 << 0;
-/// `customXmlProps` or unique zero-byte store incoming edge: never exempted by `contentPart`.
-pub(crate) const REL_NON_EXEMPT: u8 = 1 << 1;
-/// Every selecting manifest declaration for this `customXml` target is `application/xml` or `text/xml`.
-pub(crate) const REL_SKIPPED_CP_EXEMPT: u8 = 1 << 2;
-/// Every selecting manifest declaration for this `customXml` target is `application/xml` or `application/inkml+xml`.
-pub(crate) const REL_NATIVE_INK_EXEMPT: u8 = 1 << 3;
+/// `customXmlProps` with potential `CT-MISMATCH`: never exempted by `contentPart`, and still
+/// queried for positive consumption even from incomplete owners.
+pub(crate) const REL_CT_PROPS: u8 = 1 << 1;
+/// First-bound internal edge to an inventory-eligible zero-byte custom XML store: never exempted
+/// by `contentPart`, but needed only while the owning source remains locally complete.
+pub(crate) const REL_EMPTY_STORE: u8 = 1 << 2;
+/// `customXml` target has a selecting `text/xml` declaration (covered by skipped or active `w:contentPart`).
+pub(crate) const REL_NEED_SKIPPED_CP: u8 = 1 << 3;
+/// `customXml` target has a selecting `application/inkml+xml` declaration (covered by native `w14:contentPart` or active `w:contentPart`).
+pub(crate) const REL_NEED_NATIVE_INK: u8 = 1 << 4;
+/// `customXml` target has a declaration not covered by skipped/native exemptions, or manifest is incomplete/ambiguous (requires active `w:contentPart`).
+pub(crate) const REL_NEED_ACTIVE_CP: u8 = 1 << 5;
+/// Bitmask of all exemption-flavor need bits.
+pub(crate) const REL_EXEMPT_NEED_MASK: u8 = REL_NEED_SKIPPED_CP | REL_NEED_NATIVE_INK | REL_NEED_ACTIVE_CP;
 
-/// Per-part candidate scope restricting custom XML relationship-ID and store-binding collection
-/// during XML scanning. Only relationship IDs that downstream checks can actually query are
-/// retained, and `contentPart` references whose targets are already covered by an exemption are
-/// skipped at scan time without consuming local or pooled relationship-ID slots.
 /// Bitmask of fact-budget overflow causes recorded in [`PartScan::fact_cap_causes`], separating
 /// unconditional structural caps from role-gated story/part caps so admission pruning never
 /// depends on disputed last-wins or colliding roles.
@@ -426,24 +430,30 @@ pub(crate) const FACT_CAP_COMMENTS: u8 = 1 << 4;
 pub(crate) const FACT_CAP_FOOTNOTES: u8 = 1 << 5;
 pub(crate) const FACT_CAP_ENDNOTES: u8 = 1 << 6;
 
-/// First-bound queryable relationship IDs mapped to their `REL_*` flags.
+/// Per-part candidate scope restricting custom XML relationship-ID and store-binding collection
+/// during XML scanning. Only relationship IDs that downstream checks can actually query are
+/// retained, and `contentPart` references whose observed exemption flavors cover every selecting
+/// target type are skipped at scan time without consuming local or pooled relationship-ID slots.
 #[derive(Default)]
 pub(crate) struct CustomXmlUsageScope {
     /// First-bound queryable relationship IDs mapped to their `REL_*` flags.
     pub(crate) rel_id_flags: HashMap<RelId, u8>,
-    /// Whether any candidate ID in `rel_id_flags` carries [`REL_NON_EXEMPT`].
-    pub(crate) has_non_exempt: bool,
+    /// Bitwise OR of `REL_CUSTOM_XML | REL_CT_PROPS | REL_EMPTY_STORE` across `rel_id_flags`.
+    pub(crate) present_rel_kinds: u8,
+    /// Bitmask of `FACT_CAP_*` role predicates guaranteed to hold for this owner in every
+    /// manifest declaration order and ZIP entry order.
+    pub(crate) guaranteed_role_caps: u8,
     /// Whether this owner's `dataBinding` GUIDs are consumed (established story or incoming source
-    /// of a unique zero-byte custom XML item).
+    /// of an inventory-eligible zero-byte custom XML item).
     pub(crate) track_bindings: bool,
     /// Whether this owner is an established story whose bindings are needed document-wide (not
     /// only for local empty-store targets).
     pub(crate) is_story_binding_source: bool,
-    /// For non-story sources targeting unique empty stores: per targeted empty item,
-    /// `(implicitly_excluded, first_bound_rel_ids)`. If every targeted item is already positively
-    /// excluded by this owner, its local-only bindings are unusable and can be dropped before
-    /// pooled admission.
-    pub(crate) local_empty_targets: Vec<(bool, Vec<RelId>)>,
+    /// For non-story sources targeting inventory-eligible empty stores: per targeted empty item,
+    /// the owner's first-bound relationship IDs (empty for shadowed-only internal links). If every
+    /// targeted item is explicitly used by this owner, its local-only bindings are unusable and
+    /// can be dropped before pooled admission.
+    pub(crate) local_empty_targets: Vec<Vec<RelId>>,
     #[cfg(test)]
     accept_all_rel_ids: bool,
 }
@@ -451,7 +461,7 @@ pub(crate) struct CustomXmlUsageScope {
 impl CustomXmlUsageScope {
     #[cfg(test)]
     pub(crate) fn all() -> Self {
-        Self { has_non_exempt: true, track_bindings: true, accept_all_rel_ids: true, ..Self::default() }
+        Self { present_rel_kinds: REL_CT_PROPS, track_bindings: true, accept_all_rel_ids: true, ..Self::default() }
     }
 
     pub(crate) fn track_rel_ids(&self) -> bool {
@@ -477,6 +487,20 @@ impl CustomXmlUsageScope {
         all || !self.rel_id_flags.is_empty()
     }
 
+    pub(crate) fn has_kind(&self, mask: u8) -> bool {
+        let all = {
+            #[cfg(test)]
+            {
+                self.accept_all_rel_ids
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        (all && (mask & REL_CT_PROPS) != 0) || (self.present_rel_kinds & mask) != 0
+    }
+
     fn flags_for(&self, id: &RelId) -> u8 {
         observation_contract! {
             rules: "-";
@@ -492,13 +516,9 @@ impl CustomXmlUsageScope {
         }
         #[cfg(test)]
         if self.accept_all_rel_ids {
-            return REL_NON_EXEMPT;
+            return REL_CT_PROPS;
         }
         0
-    }
-
-    pub(crate) fn is_non_exempt(&self, id: &RelId) -> bool {
-        (self.flags_for(id) & REL_NON_EXEMPT) != 0
     }
 }
 
@@ -518,13 +538,42 @@ pub(crate) struct CustomXmlUsage {
     pub(crate) rescan_passes: usize,
 }
 
-/// Per-scan tracker of candidate `customXml` relationship IDs covered by a `contentPart`
-/// exemption in the current XML part, consumed and dropped when `CustomXmlUsageBudget::admit`
-/// settles the part's relationship IDs.
+/// Per-scan tracker of observed `contentPart` exemption flavors and fully covered candidate
+/// `customXml` relationship IDs in the current XML part, consumed and dropped when
+/// `CustomXmlUsageBudget::admit` settles the part's relationship IDs.
 #[derive(Default)]
 pub(crate) struct ExemptTracker {
+    observed_flavors: HashMap<RelId, u8>,
     pub(crate) exempt_cp_ids: HashSet<RelId>,
     pub(crate) removed_any: bool,
+}
+
+impl ExemptTracker {
+    fn is_exempt(&self, id: &RelId) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.exempt_cp_ids*1";
+            scope: "Positive membership of one candidate customXml relationship ID whose observed contentPart flavors cover every selecting target type";
+            loss: "None";
+            fallback: "False unless observed exemption flavors cover every selecting declaration";
+            package_loss: "independent";
+        }
+
+        self.exempt_cp_ids.contains(id)
+    }
+
+    fn has_exempt(&self) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.exempt_cp_ids*1";
+            scope: "Whether any candidate customXml relationship ID achieved full contentPart exemption coverage during this scan";
+            loss: "None";
+            fallback: "False when no exemption settled";
+            package_loss: "independent";
+        }
+
+        !self.exempt_cp_ids.is_empty()
+    }
 }
 
 impl CustomXmlUsage {
@@ -665,10 +714,10 @@ impl CustomXmlUsage {
     ) {
         observation_contract! {
             rules: "-";
-            collections: "field.exempt_cp_ids*2,field.rel_ids*3";
+            collections: "field.exempt_cp_ids*1,field.observed_flavors*1,field.rel_ids*3";
             scope: "Namespace-qualified candidate relationship references, dataBinding GUIDs, and datastoreItem identities in one XML element";
             loss: "Unresolved namespace or attribute value, or source-local allocation cap";
-            fallback: "Skip non-candidate relationship IDs, covered contentPart exemptions (across all occurrences of the same ID), and unmasked bindings; retain the observed prefix and withhold negative consumption when uncertain or capped";
+            fallback: "Accumulate observed contentPart exemption flavors per customXml ID, skip IDs whose union of flavors covers every selecting type when not needed for properties or empty stores, and retain the observed prefix while withholding negative consumption when uncertain or capped";
             package_loss: "independent";
         }
 
@@ -717,24 +766,38 @@ impl CustomXmlUsage {
                 continue;
             }
             // Match `collect_content_part` / `collect_ink_content_part` (first `r:id` attribute
-            // on the element): settle exemption coverage for the entire relationship ID across
-            // both earlier and later occurrences, while preserving every non-exempt
-            // (`customXmlProps` / empty store) ID.
-            if is_first_cp_r_id {
-                let non_exempt = (flags & REL_NON_EXEMPT) != 0;
-                let covered_by_cp = !non_exempt
-                    && (is_active_w_cp
-                        || (is_skipped_w_cp && (flags & REL_SKIPPED_CP_EXEMPT) != 0)
-                        || (is_native_w14_cp && (flags & REL_NATIVE_INK_EXEMPT) != 0));
-                if covered_by_cp {
+            // on the element): accumulate observed exemption flavors and settle exemption coverage
+            // once their union covers every selecting target type, while preserving every
+            // `customXmlProps` and live empty-store ID.
+            if is_first_cp_r_id && (flags & REL_CT_PROPS) == 0 && (flags & REL_CUSTOM_XML) != 0 {
+                let flavor = if is_active_w_cp {
+                    REL_EXEMPT_NEED_MASK
+                } else if is_skipped_w_cp {
+                    REL_NEED_SKIPPED_CP
+                } else {
+                    REL_NEED_NATIVE_INK
+                };
+                let needed = flags & REL_EXEMPT_NEED_MASK;
+                let covered_by_cp = if exempt.is_exempt(&rel_id) {
+                    true
+                } else {
+                    let seen = exempt.observed_flavors.entry(rel_id.clone()).or_default();
+                    *seen |= flavor;
+                    if needed != 0 && (*seen & needed) == needed {
+                        exempt.exempt_cp_ids.insert(rel_id.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if covered_by_cp && (flags & REL_EMPTY_STORE) == 0 {
                     if self.rel_ids.remove(&rel_id) {
                         exempt.removed_any = true;
                     }
-                    exempt.exempt_cp_ids.insert(rel_id);
                     continue;
                 }
             }
-            if exempt.exempt_cp_ids.contains(&rel_id) || self.rel_ids.contains(&rel_id) {
+            if ((flags & (REL_CT_PROPS | REL_EMPTY_STORE)) == 0 && exempt.is_exempt(&rel_id)) || self.rel_ids.contains(&rel_id) {
                 continue;
             }
             if self.reserve_rel(cap) {
@@ -745,40 +808,46 @@ impl CustomXmlUsage {
 
     /// Bounded single recovery pass over the examined XML prefix (`max_events`) for an owner
     /// whose local `rel_ids` cap tripped before exemptions settled or before unusable `customXml`
-    /// pairing IDs were pruned. Replays only relationship-ID collection up to `max_events` without
-    /// emitting findings, scanning past the original stop, or altering `binding_ids`, `store_id`,
-    /// or `uncertain_rel`.
-    pub(crate) fn rescan_rel_ids_prefix(
+    /// or empty-store IDs were pruned. Replays only relationship-ID collection up to `max_events`
+    /// without emitting findings, scanning past the original stop, or altering `binding_ids`,
+    /// `store_id`, or `uncertain_rel`. When `try_empty` is set, collects type-pairing IDs and
+    /// empty-store-only IDs together if they fit within `cap`; if they still overflow `cap`,
+    /// discards empty-store-only IDs (whose owner is already incomplete) so positive properties
+    /// and type-pairing IDs survive up to `cap`.
+    fn rescan_rel_ids_prefix(
         &mut self,
-        text: &str,
-        max_events: usize,
+        prefix: (&str, usize),
         cap: usize,
         scope: &CustomXmlUsageScope,
-        non_exempt_only: bool,
-        exempt_ids: Option<&HashSet<RelId>>,
+        filter: (u8, bool),
+        exempt: Option<&ExemptTracker>,
     ) {
         observation_contract! {
             rules: "-";
-            collections: "field.rel_ids*3,type.HashSet*2,type.Vec*1";
-            scope: "Single bounded recovery pass over the examined XML prefix for candidate or non-exempt relationship IDs displaced by later-exempted or pruned pairing IDs";
+            collections: "field.rel_ids*2,type.HashSet*6,type.Vec*1";
+            scope: "Single bounded recovery pass over the examined XML prefix for usable type-pairing and empty-store relationship IDs";
             loss: "Examined prefix event bound or local relationship-ID fact cap";
-            fallback: "Rebuild rel_ids from scratch over the examined prefix up to the local fact cap while preserving uncertainty";
+            fallback: "Keep both type-pairing and empty-store IDs when they fit within cap; otherwise discard unusable empty-store-only IDs, keep type-pairing IDs up to cap, and retain rel_ids_capped";
             package_loss: "independent";
         }
 
         const VML_OFFICE: &[u8] = b"urn:schemas-microsoft-com:office:office";
         const STRICT_REL: &[u8] = b"http://purl.oclc.org/ooxml/officeDocument/relationships";
 
-        self.rel_ids = HashSet::new();
-        self.rel_ids_capped = false;
+        let (text, max_events) = prefix;
+        let (type_mask, try_empty) = filter;
         #[cfg(test)]
         {
             self.rescan_passes += 1;
         }
+        let mut type_ids: HashSet<RelId> = HashSet::new();
+        let mut type_capped = false;
+        let mut empty_only_ids: HashSet<RelId> = HashSet::new();
+        let mut empty_overflowed = false;
         let mut buf = Vec::new();
         let mut reader = XmlReader::new(text);
         let mut events = 0usize;
-        while events < max_events {
+        'scan: while events < max_events {
             events += 1;
             let ev = match reader.read_event_into(&mut buf) {
                 Ok(ev) => ev,
@@ -804,44 +873,98 @@ impl CustomXmlUsage {
                         };
                         let rel_id: RelId = val.into();
                         let flags = scope.flags_for(&rel_id);
-                        let wanted = if non_exempt_only { (flags & REL_NON_EXEMPT) != 0 } else { flags != 0 };
-                        if !wanted || exempt_ids.is_some_and(|ids| ids.contains(&rel_id)) || self.rel_ids.contains(&rel_id) {
-                            continue;
+                        let is_type = (flags & REL_CT_PROPS) != 0
+                            || ((type_mask & REL_CUSTOM_XML) != 0 && (flags & REL_CUSTOM_XML) != 0 && !exempt.is_some_and(|t| t.is_exempt(&rel_id)));
+                        if is_type {
+                            if type_ids.contains(&rel_id) {
+                                continue;
+                            }
+                            if type_ids.len() >= cap {
+                                type_capped = true;
+                                break 'scan;
+                            }
+                            type_ids.insert(rel_id);
+                            if try_empty && type_ids.len() + empty_only_ids.len() > cap {
+                                empty_overflowed = true;
+                                empty_only_ids = HashSet::new();
+                            }
+                        } else if try_empty && !empty_overflowed && (flags & REL_EMPTY_STORE) != 0 {
+                            if empty_only_ids.contains(&rel_id) {
+                                continue;
+                            }
+                            if type_ids.len() + empty_only_ids.len() >= cap {
+                                empty_overflowed = true;
+                                empty_only_ids = HashSet::new();
+                                if type_mask == 0 {
+                                    break 'scan;
+                                }
+                            } else {
+                                empty_only_ids.insert(rel_id);
+                            }
                         }
-                        if !self.reserve_rel(cap) {
-                            return;
-                        }
-                        self.rel_ids.insert(rel_id);
                     }
                 }
                 _ => {}
             }
             buf.clear();
         }
+        if !type_capped && !empty_overflowed {
+            for id in empty_only_ids {
+                type_ids.insert(id);
+            }
+            self.rel_ids = type_ids;
+            self.rel_ids_capped = false;
+        } else {
+            self.rel_ids = type_ids;
+            self.rel_ids_capped = true;
+        }
     }
 
-    pub(crate) fn finalize_exempt_rel_ids(
+    /// Finalize per-part relationship IDs after scanning using owner-local completeness and
+    /// settled exemption coverage, running at most one bounded recovery pass over the examined
+    /// prefix and dropping unusable `customXml` or empty-store-only IDs before pooled admission.
+    pub(crate) fn finalize_rel_ids(
         &mut self,
-        text: &str,
-        syntax_complete: bool,
-        prefix_events: usize,
+        prefix: (&str, usize),
         cap: usize,
         scope: &CustomXmlUsageScope,
         exempt: &ExemptTracker,
+        state: (bool, bool),
     ) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.exempt_cp_ids*2";
-            scope: "Finalize per-part relationship-ID set after covered contentPart exemptions settle";
-            loss: "Examined prefix event bound or local relationship-ID fact cap";
-            fallback: "Run one bounded recovery pass when a local cap tripped alongside settled exemptions, or compact storage after mid-scan removals";
-            package_loss: "independent";
+        let (owner_local_cp_complete, empty_store_settled_by_loss) = state;
+        if !scope.track_rel_ids() {
+            self.clear_rel_ids(false);
+            return;
+        }
+        let type_mask = REL_CT_PROPS | if owner_local_cp_complete { REL_CUSTOM_XML } else { 0 };
+        let try_empty = !empty_store_settled_by_loss && scope.has_kind(REL_EMPTY_STORE);
+        let exempt_opt = owner_local_cp_complete.then_some(exempt);
+        let any_type = scope.has_kind(type_mask);
+
+        if !self.rel_ids_capped {
+            if !owner_local_cp_complete || empty_store_settled_by_loss || exempt.removed_any {
+                self.retain_rel_ids(|id| {
+                    let flags = scope.flags_for(id);
+                    let keep_type =
+                        (flags & REL_CT_PROPS) != 0 || (owner_local_cp_complete && (flags & REL_CUSTOM_XML) != 0 && !exempt.is_exempt(id));
+                    keep_type || (try_empty && (flags & REL_EMPTY_STORE) != 0)
+                });
+            }
+            return;
         }
 
-        if syntax_complete && self.rel_ids_capped && !exempt.exempt_cp_ids.is_empty() {
-            self.rescan_rel_ids_prefix(text, prefix_events, cap, scope, false, Some(&exempt.exempt_cp_ids));
-        } else if exempt.removed_any {
-            self.retain_rel_ids(|_| true);
+        let has_exempt = owner_local_cp_complete && exempt.has_exempt();
+        let dropped_custom_xml = !owner_local_cp_complete && scope.has_kind(REL_CUSTOM_XML);
+        if !any_type {
+            if try_empty && (has_exempt || dropped_custom_xml) {
+                self.rescan_rel_ids_prefix(prefix, cap, scope, (0, true), exempt_opt);
+            } else {
+                self.clear_rel_ids(try_empty);
+            }
+            return;
+        }
+        if has_exempt || dropped_custom_xml || scope.has_kind(REL_EMPTY_STORE) {
+            self.rescan_rel_ids_prefix(prefix, cap, scope, (type_mask, try_empty), exempt_opt);
         }
     }
 
@@ -2026,13 +2149,12 @@ fn eof_malformed_reason(unclosed: bool, root_count: usize) -> Option<String> {
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     let scope = CustomXmlUsageScope::all();
     let mut out = scan_part_with_usage(part, text, role, &scope, acc);
-    out.custom_xml_usage.finalize_exempt_rel_ids(
-        text,
-        out.syntax_complete,
-        out.observed_prefix_events,
+    out.custom_xml_usage.finalize_rel_ids(
+        (text, out.observed_prefix_events),
         acc.limits.facts,
         &scope,
         &out.exempt_tracker,
+        (out.syntax_complete, !out.syntax_complete),
     );
     out
 }

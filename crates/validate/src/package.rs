@@ -105,17 +105,20 @@ pub(crate) struct Entry {
 
 const CT_SEEN_XML: u8 = 1 << 0;
 const CT_SEEN_NON_XML: u8 = 1 << 1;
-const CT_SEEN_NON_SKIPPED_CP: u8 = 1 << 2;
-const CT_SEEN_NON_NATIVE_INK: u8 = 1 << 3;
+const CT_SEEN_TEXT_XML: u8 = 1 << 2;
+const CT_SEEN_INKML: u8 = 1 << 3;
+const CT_SEEN_OTHER_CUSTOM_XML: u8 = 1 << 4;
 
 /// One validated manifest entry: the normalized content-type string (`type/subtype` lowercased,
 /// `;...` parameters preserved verbatim), whether its last-wins essence denotes XML (`+xml`,
-/// `text/xml`, or `application/xml`), and parse-time flags accumulated across all declarations
-/// for the same key (for O(1) order-independent XML classification and exemption coverage queries).
+/// `text/xml`, or `application/xml`), parse-time union flags accumulated across all declarations
+/// for the same key (for O(1) order-independent XML classification and exemption-need queries),
+/// and the intersection of `FACT_CAP_*` role predicates shared by every selecting declaration.
 struct ContentTypeEntry {
     value: String,
     is_xml: bool,
     flags: u8,
+    shared_role_caps: u8,
 }
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
@@ -260,28 +263,56 @@ impl ContentTypes {
         }
     }
 
-    /// Order-independent exemption coverage for a `customXml` target on a complete manifest:
-    /// returns `(skipped_text_xml_covers_all, native_ink_covers_all)`, where each flag is true
-    /// iff every selecting declaration for `part` either already matches `application/xml` or is
-    /// exempted by that `contentPart` flavor (`text/xml` for skipped `w:contentPart`, or
-    /// `application/inkml+xml` for native `w14:contentPart`).
-    pub(crate) fn custom_xml_exemption_coverage(&self, part: &str) -> (bool, bool) {
+    /// Order-independent `contentPart` exemption-flavor needs for a `customXml` target on a
+    /// complete manifest: returns a bitmask of `scan::REL_NEED_*` flags covering every selecting
+    /// non-`application/xml` declaration for `part`. On an incomplete manifest or undeclared part,
+    /// requires all flavors (so only an active `w:contentPart` covers it).
+    pub(crate) fn custom_xml_exemption_needs(&self, part: &str) -> u8 {
         observation_contract! {
             rules: "-";
             collections: "field.incomplete*1";
-            scope: "order-independent parse-time exemption coverage flags for one customXml target part";
+            scope: "order-independent parse-time exemption-flavor needs for one customXml target part";
             loss: "incomplete manifest or undeclared part";
-            fallback: "return (false, false) when manifest is incomplete or part is undeclared so callers stay conservative";
+            fallback: "return REL_EXEMPT_NEED_MASK when manifest is incomplete or part is undeclared so only active w:contentPart exempts";
             package_loss: "independent";
         }
 
         if self.incomplete {
-            return (false, false);
+            return crate::scan::REL_EXEMPT_NEED_MASK;
         }
         let Some(entry) = self.entry(part) else {
-            return (false, false);
+            return crate::scan::REL_EXEMPT_NEED_MASK;
         };
-        ((entry.flags & CT_SEEN_NON_SKIPPED_CP) == 0, (entry.flags & CT_SEEN_NON_NATIVE_INK) == 0)
+        let mut need = 0;
+        if (entry.flags & CT_SEEN_TEXT_XML) != 0 {
+            need |= crate::scan::REL_NEED_SKIPPED_CP;
+        }
+        if (entry.flags & CT_SEEN_INKML) != 0 {
+            need |= crate::scan::REL_NEED_NATIVE_INK;
+        }
+        if (entry.flags & CT_SEEN_OTHER_CUSTOM_XML) != 0 {
+            need |= crate::scan::REL_NEED_ACTIVE_CP;
+        }
+        need
+    }
+
+    /// Bitmask of `scan::FACT_CAP_*` role predicates shared by every selecting manifest
+    /// declaration for `part` on a complete manifest (e.g., competing header and footer Overrides
+    /// both guarantee `FACT_CAP_STORY` while leaving specific roles uncertain).
+    pub(crate) fn shared_role_caps(&self, part: &str) -> u8 {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "intersection of FACT_CAP_* role predicates across all selecting declarations for one package part";
+            loss: "incomplete manifest or undeclared part";
+            fallback: "return 0 when manifest is incomplete or part is undeclared";
+            package_loss: "independent";
+        }
+
+        if self.incomplete {
+            return 0;
+        }
+        self.entry(part).map_or(0, |entry| entry.shared_role_caps)
     }
 }
 
@@ -2875,6 +2906,7 @@ fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
     if let Some(prev) = map.insert(pending.key.clone(), pending.entry) {
         if let Some(curr) = map.get_mut(&pending.key) {
             curr.flags |= prev.flags;
+            curr.shared_role_caps &= prev.shared_role_caps;
         }
         dups.insert(pending.key);
     }
@@ -3018,14 +3050,23 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
     };
     let mut flags = if is_xml { CT_SEEN_XML } else { CT_SEEN_NON_XML };
     if value != XML_CONTENT_TYPE {
-        if !value.eq_ignore_ascii_case("text/xml") {
-            flags |= CT_SEEN_NON_SKIPPED_CP;
-        }
-        if !value.eq_ignore_ascii_case("application/inkml+xml") {
-            flags |= CT_SEEN_NON_NATIVE_INK;
+        if value.eq_ignore_ascii_case("text/xml") {
+            flags |= CT_SEEN_TEXT_XML;
+        } else if value.eq_ignore_ascii_case("application/inkml+xml") {
+            flags |= CT_SEEN_INKML;
+        } else {
+            flags |= CT_SEEN_OTHER_CUSTOM_XML;
         }
     }
-    Some(ContentTypeEntry { value, is_xml, flags })
+    let shared_role_caps = match value.as_str() {
+        COMMENTS_CONTENT_TYPE => crate::scan::FACT_CAP_STORY | crate::scan::FACT_CAP_COMMENTS,
+        FOOTNOTES_CONTENT_TYPE => crate::scan::FACT_CAP_STORY | crate::scan::FACT_CAP_FOOTNOTES,
+        ENDNOTES_CONTENT_TYPE => crate::scan::FACT_CAP_STORY | crate::scan::FACT_CAP_ENDNOTES,
+        HEADER_CONTENT_TYPE | FOOTER_CONTENT_TYPE => crate::scan::FACT_CAP_STORY,
+        GLOSSARY_CONTENT_TYPE => crate::scan::FACT_CAP_STORY | crate::scan::FACT_CAP_MAIN_OR_GLOSSARY,
+        _ => 0,
+    };
+    Some(ContentTypeEntry { value, is_xml, flags, shared_role_caps })
 }
 
 /// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.
