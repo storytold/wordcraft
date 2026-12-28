@@ -513,20 +513,14 @@ impl WordApp {
                     return Ok(json!({"cancelled": true}));
                 };
                 let r = if ext == "png" || ext == "jxl" {
+                    // The engine picks the encoder by the extension, so the name gets the chosen type's.
+                    self.name_export(&mut path, &ext)?;
                     self.run("file.exportPng", json!({"path": path, "copy": true}))
                 } else if ext == "xml" || ext == crate::print_page::EXPORT_WORD_2003 {
                     // The engine takes an explicit format only for an .xml path, and a system Save
                     // dialog lets the user type any name: give it the extension
                     // (`notes.docx` becomes `notes.xml`, `notes.v2` `notes.v2.xml`).
-                    let named = crate::print_page::export_name(&path, "xml");
-                    if named != path {
-                        path = named;
-                        // The dialog only confirmed the name it was given, not this one.
-                        if std::path::Path::new(&path).exists() {
-                            // Callers drop the result, so say it where the person sees it.
-                            return Err(self.fail_export(format!("{path} already exists; choose another name")));
-                        }
-                    }
+                    self.name_export(&mut path, "xml")?;
                     // Word XML even over a Word 2003 XML file, which a save by path would keep.
                     let format = if ext == "xml" { wordcraft_engine::cmd::file::FORMAT_FLAT_OPC } else { crate::print_page::EXPORT_WORD_2003 };
                     // An export is a copy: the document keeps its own file and changes (#6131).
@@ -658,6 +652,18 @@ impl WordApp {
         self.export_error = error.clone();
         crate::announce::say(self, error.clone());
         error
+    }
+
+    /// Gives `path` the extension of the export type the person chose (a system Save dialog lets
+    /// them type any name). A changed name that is taken is refused: the dialog only confirmed the
+    /// name it was given. Callers drop the result, so the refusal is said where the person sees it.
+    fn name_export(&mut self, path: &mut String, format: &str) -> Result<(), String> {
+        let named = crate::print_page::export_name(path, format);
+        if named != *path && std::path::Path::new(&named).exists() {
+            return Err(self.fail_export(format!("{named} already exists; choose another name")));
+        }
+        *path = named;
+        Ok(())
     }
 
     fn clear_export_error(&mut self) {

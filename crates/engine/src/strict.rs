@@ -1,5 +1,6 @@
-//! Strict export (#6005): the report of what a PDF or PNG would leave out silently (characters no
-//! face can draw, pictures that are missing or can't be decoded), and the refusal built from it.
+//! Strict export (#6005): the report of what a PDF or page image (PNG or JPEG XL) would leave out
+//! silently (characters no face can draw, pictures that are missing or can't be decoded), and the
+//! refusal built from it.
 //!
 //! The check runs on the layout and display options the export itself uses, so what it reports is
 //! what the output lacks.

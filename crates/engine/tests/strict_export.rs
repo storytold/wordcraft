@@ -1,5 +1,5 @@
-//! Strict export (#6005): `strict: true` on the PDF and PNG exports refuses an output that would
-//! silently lack something, before any byte is written; `file.strictReport` says what.
+//! Strict export (#6005): `strict: true` on the PDF and page image (PNG, JPEG XL) exports refuses an
+//! output that would silently lack something, before any byte is written; `file.strictReport` says what.
 use serde_json::{Value, json};
 use wordcraft_doc::Document;
 use wordcraft_engine::{CmdError, Session};

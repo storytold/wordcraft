@@ -799,6 +799,22 @@ fn exporting_word_xml_to_a_name_without_xml_appends_the_extension() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The chosen page image type decides the format, whatever extension the name was typed with, and
+/// a file the dialog did not confirm is not replaced.
+#[test]
+fn exporting_a_page_image_writes_the_chosen_type() {
+    let dir = scratch("export_image_ext");
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    let typed = |name: &str| Some(dir.join(name).to_string_lossy().into_owned());
+    a.finish_pick(AfterPick::Export { ext: "jxl".into() }, typed("one.png")).unwrap();
+    a.finish_pick(AfterPick::Export { ext: "png".into() }, typed("two.jxl")).unwrap();
+    assert!(std::fs::read(dir.join("one.jxl")).unwrap().starts_with(b"\xff\x0a"));
+    assert!(std::fs::read(dir.join("two.png")).unwrap().starts_with(b"\x89PNG"));
+    assert!(!dir.join("one.png").exists() && !dir.join("two.jxl").exists());
+    assert!(a.finish_pick(AfterPick::Export { ext: "jxl".into() }, typed("one.png")).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A name that is only a known extension (`.docx`) is a stem for `Path::extension`, which the
 /// engine's explicit-format guard reads too: exporting Word XML to it must name a real
 /// `.xml` file and write it (a bare `.xml` would be refused, writing nothing).
