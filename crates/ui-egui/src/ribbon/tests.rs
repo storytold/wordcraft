@@ -3219,7 +3219,7 @@ fn the_shapes_menu_inserts_every_shape_kind() {
 #[test]
 fn a_custom_group_shows_a_host_menu_for_the_commands_it_holds() {
     use egui::accesskit::Role;
-    use wordcraft_doc::{StoryRef, para::PAGE_BREAK};
+    use wordcraft_doc::{StoryRef, para::PAGE_BREAK, props::Align};
     let shown = |commands: &[&str]| {
         let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
         let item = |id: &str, label| super::HostMenuItem { command: craft::keymap::CommandRef::new(id), label };
@@ -3252,13 +3252,26 @@ fn a_custom_group_shows_a_host_menu_for_the_commands_it_holds() {
     let h = shown(&["insert.pageBreak", "insert.blankPage", "insert.coverPage"]);
     assert!(button(&h, "Breaks") && button(&h, "Pages"));
 
-    // So do menus that run the same commands with different parameters.
-    let mut h = shown(&["insert.pageBreak", "insert.blankPage"]);
-    let mut presets = h.state().host_menus[0].clone();
-    presets.label = "Presets";
-    h.state_mut().host_menus.push(presets);
+    // So do menus that run one command with different parameters, and each row runs it with its own.
+    let mut h = shown(&["para.align"]);
+    let preset = |label, align| super::HostMenu {
+        label,
+        icon: craft::behavior::IconId::new("pageBreak"),
+        items: vec![super::HostMenuItem {
+            command: craft::keymap::CommandRef::with_params("para.align", json!({"value": align})),
+            label: Some("Apply Preset"),
+        }],
+    };
+    h.state_mut().host_menus = vec![preset("Middle", "center"), preset("End", "right")];
     crate::test_harness::frames(&mut h, 3);
-    assert!(button(&h, "Breaks") && button(&h, "Presets"));
+    assert!(button(&h, "Middle") && button(&h, "End"));
+    for (menu, align) in [("Middle", Align::Center), ("End", Align::Right)] {
+        h.get_by_role_and_label(Role::Button, menu).click();
+        crate::test_harness::frames(&mut h, 3);
+        click_row(&mut h, "Apply Preset");
+        let session = &h.state().session;
+        assert_eq!(session.doc.para_at(&session.sel.focus).unwrap().props.align, Some(align), "{menu}");
+    }
 
     let mut h = shown(&["insert.blankPage", "insert.table"]);
     assert!(button(&h, "Blank Page") && !button(&h, "Breaks"));
