@@ -1,0 +1,1 @@
+- 2026-12-10 · OpenDocument pictures retain their height when the line is measured (#8513). Readiness estimates unchanged.

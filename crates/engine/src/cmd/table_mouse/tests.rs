@@ -574,6 +574,44 @@ fn a_nested_tables_column_fits_within_a_right_to_left_cell() {
     assert_eq!((host1.x, host1.w), (host.x, host.w), "the table around it keeps its columns");
 }
 
+/// A right-to-left table's resize handle sits past its bottom-left corner, by the insert button
+/// below its last row: the button keeps its height there, and the handle the rest of its square.
+#[test]
+fn a_right_to_left_tables_handle_leaves_the_last_rows_insert_button() {
+    let mut s = rtl_table_session(2, 3);
+    let g = table_resize::tables_on(&s.layout(), &s.doc, 0)[0].clone();
+    let (x, y) = (g.left() - BUTTON_OUT, g.bottom());
+    assert_eq!(spot_at(&mut s, x, y), Some(Spot::InsertRow(2)));
+    s.run("table.insertAt", &json!({"page": 0, "x": x, "y": y})).unwrap();
+    assert_eq!(first_table(&s).rows.len(), 3, "a row is added");
+    let g = table_resize::tables_on(&s.layout(), &s.doc, 0)[0].clone();
+    let h = g.handle();
+    let hit = table_resize::resize_target(&s.layout(), &s.doc, 0, h.x + h.w / 2.0, h.bottom() - 1.0, REACH);
+    assert_eq!(hit.map(|t| t.edge), Some(Edge::Corner), "the handle still resizes");
+}
+
+/// A right-to-left table floating at an offset keeps its right edge, where it starts, when a
+/// column fits to its text, though the offset places its left edge: the columns after it move
+/// along, as with a border drag.
+#[test]
+fn fitting_a_floating_right_to_left_tables_column_keeps_its_right_edge() {
+    let mut s = rtl_table_session(1, 3);
+    let tp = table_path(&s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().props.float = Some(wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Paragraph,
+        x: 20.0,
+        ..Default::default()
+    });
+    s.touch();
+    let (a, c) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 0, 2));
+    s.run("table.fitColumn", &json!({"page": 0, "x": a.x, "y": mid_y(a)})).unwrap();
+    let (a1, c1) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 0, 2));
+    assert!(a1.w < a.w - 30.0, "the empty column narrows: {a:?} → {a1:?}");
+    assert!((a1.right() - a.right()).abs() < 0.5, "its right edge stays: {a:?} → {a1:?}");
+    assert!((c1.x - (c.x + a.w - a1.w)).abs() < 0.5 && (c1.w - c.w).abs() < 0.5, "the columns after it move along: {c:?} → {c1:?}");
+}
+
 /// Pasting formatting onto a selected column leaves its text (it used to clear it).
 #[test]
 fn the_format_painter_keeps_a_selected_columns_text() {
@@ -706,6 +744,44 @@ fn a_selection_into_a_table_shades_its_rows_whole_cells() {
     // Both ends in the table (here a whole row of it): its text.
     let (start, end) = table::row_ends(&s.doc, StoryRef::Body, &table_path(&s), 2).unwrap();
     assert_eq!(selection_rects(&l, &s.doc, &start, &end, 0), l.selection_rects(&s.doc, &start, &end, 0));
+}
+
+/// #11797: a selection in one cell can still take whole rows of a nested table.
+#[test]
+fn a_selection_between_paragraphs_in_a_cell_shades_the_nested_table() {
+    let mut s = table_session(1, 1);
+    let start = cell_pos(&s, 0, 0);
+    let mut nested = Table::new(1, 2, 200.0);
+    nested.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("inside", Default::default()))];
+    let table = table_path(&s);
+    s.doc.table_mut(StoryRef::Body, &table).unwrap().rows[0].cells[0].blocks = vec![
+        wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("before", Default::default())),
+        std::sync::Arc::new(wordcraft_doc::Block::Table(nested)),
+        wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("after", Default::default())),
+    ];
+    let end = Pos::new(StoryRef::Body, start.path.with_last(2), 3);
+    let layout = s.layout();
+    let inner = start.path.with_last(1);
+    let shaded = selection_rects(&layout, &s.doc, &start, &end, 0);
+    // Both tables have a cell at row 0, column 0. Match the table path as well.
+    let cells = |path: &Path| {
+        layout.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Placed::Cell { table, rect, .. } if table == path => Some(*rect),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let inside = cells(&inner);
+    let outside = cells(&table);
+    assert_eq!(inside.len(), 2);
+    assert_eq!(outside.len(), 1);
+    assert!(inside.iter().all(|rect| shaded.contains(&(0, *rect))), "both inner cells, including the empty one");
+    assert!(!shaded.contains(&(0, outside[0])), "the outer cell is only partly selected");
+    let local = Pos { off: 4, ..start.clone() };
+    assert_eq!(selection_rects(&layout, &s.doc, &start, &local, 0), layout.selection_rects(&s.doc, &start, &local, 0));
 }
 
 /// Clicks away from the areas, and hostile numbers: an error and no change, never a panic.

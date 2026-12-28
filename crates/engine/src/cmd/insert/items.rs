@@ -68,6 +68,16 @@ fn copy_page_number_results(to: &mut Paragraph, from: &Paragraph) {
     }
 }
 
+/// Insert one field at the caret, tracking its object marker separately from any text it replaces.
+fn insert_inline_field(s: &mut Session, field: InlineObject, mut props: CharProps) -> Result<(), CmdError> {
+    let at = delete_selection(s)?;
+    props.ins = s.doc.settings.track_changes.then(|| crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Insert));
+    props.del = None;
+    props.fmt_change = None;
+    s.sel = Selection::caret(s.doc.insert_object(&at, field, &props)?);
+    Ok(())
+}
+
 pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     let position = p::str(v, "position").unwrap_or("bottom");
     let align = match p::str(v, "align").unwrap_or("center") {
@@ -78,10 +88,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     let x_of_y = p::str(v, "format").is_some_and(|f| f.contains("of"));
     let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
     if position == "current" {
-        let props = s.typing_props();
-        let at = delete_selection(s)?;
-        let end = s.doc.insert_object(&at, field, &props)?;
-        s.sel = Selection::caret(end);
+        insert_inline_field(s, field, s.typing_props())?;
         return sel_result(s);
     }
     let header = position == "top";
@@ -161,22 +168,25 @@ pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
     // A missing picture follows the selected or inherited language, just like a DATE field
     // without a \\@ switch; an explicitly supplied picture is never overridden.
     let fmt = p::str(v, "format").unwrap_or_else(|| default_date_picture(effective_language.as_deref()));
-    if fmt.is_empty() || fmt.len() > 120 || fmt.contains('"') || fmt.contains('\\') {
+    if !valid_date_picture(fmt) {
         return Err(CmdError::Params("invalid date picture".into()));
     }
     let text = format_date_in(fmt, effective_language.as_deref());
     if p::bool(v, "update").unwrap_or(false) {
-        let at = delete_selection(s)?;
-        let end = s.doc.insert_object(
-            &at,
+        insert_inline_field(
+            s,
             InlineObject::Field { instr: format!("DATE \\@ \"{fmt}\""), result: text, locked: false, dirty: false, code: false, form: String::new() },
-            &props,
+            props,
         )?;
-        s.sel = Selection::caret(end);
     } else {
         type_text_with_lang(s, &text, language)?;
     }
     sel_result(s)
+}
+
+/// Whether a nonempty Word date picture is within the bounds accepted by `insert.dateTime`.
+pub fn valid_date_picture(fmt: &str) -> bool {
+    !fmt.is_empty() && fmt.len() <= 120 && !fmt.contains('"') && !fmt.contains('\\')
 }
 
 /// Format today's date with a Word picture (`M/d/yyyy`, `MMMM d, yyyy`, `yyyy-MM-dd`, `dddd`…),
@@ -431,11 +441,8 @@ pub(super) fn field(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("bad field code".into()));
     }
     let result = p::str(v, "result").unwrap_or("").to_string();
-    let props = s.typing_props();
-    let at = delete_selection(s)?;
-    let end =
-        s.doc.insert_object(&at, InlineObject::Field { instr, result, locked: false, dirty: false, code: false, form: String::new() }, &props)?;
-    s.sel = Selection::caret(end);
+    let field = InlineObject::Field { instr, result, locked: false, dirty: false, code: false, form: String::new() };
+    insert_inline_field(s, field, s.typing_props())?;
     let _ = crate::cmd::references::update_fields(s);
     sel_result(s)
 }
@@ -526,13 +533,26 @@ pub(super) fn drop_cap(s: &mut Session, v: &Value) -> CmdResult {
     // lines, distance and font unless given here.
     let keep = !none && v.get("keep").and_then(Value::as_bool) == Some(true);
     let (distance_given, font_given) = (p::f32(v, "distance").is_some(), v.get("font").is_some());
+    let styles = s.doc.styles.clone();
     crate::cmd::para::fmt(s, &|p| {
-        let own = keep && p.drop_cap.is_some();
-        p.drop_cap = (!none).then(|| if own && !lines_given { p.drop_cap.unwrap_or(lines) } else { lines });
-        p.drop_cap_margin = (!none && margin).then_some(true);
-        let d = if own && !distance_given { p.drop_cap_distance.unwrap_or(0.0) } else { distance };
-        p.drop_cap_distance = (!none && d > 0.0).then_some(d);
-        if !(own && !font_given) {
+        if keep {
+            let cap = styles.resolve_para(p);
+            let (inherited, _) = styles.para_style_props(p.style.as_deref().unwrap_or("Normal"));
+            let has_cap = cap.drop_cap > 0;
+            p.drop_cap = Some(if has_cap && !lines_given { cap.drop_cap } else { lines });
+            // Unset properties inherit. Set explicit defaults when choosing an option that
+            // must override the value supplied by the paragraph's style.
+            p.drop_cap_margin = (margin || inherited.drop_cap_margin == Some(true)).then_some(margin);
+            let d = if has_cap && !distance_given { cap.drop_cap_distance } else { distance };
+            p.drop_cap_distance = (d > 0.0 || inherited.drop_cap_distance.is_some_and(|d| d > 0.0)).then_some(d);
+            p.drop_cap_font = if has_cap && !font_given { cap.drop_cap_font } else { font.clone() };
+            if p.drop_cap_font.is_none() && inherited.drop_cap_font.is_some_and(|f| !f.trim().is_empty()) {
+                p.drop_cap_font = Some(String::new());
+            }
+        } else {
+            p.drop_cap = (!none).then_some(lines);
+            p.drop_cap_margin = (!none && margin).then_some(true);
+            p.drop_cap_distance = (!none && distance > 0.0).then_some(distance);
             p.drop_cap_font = font.clone().filter(|_| !none);
         }
     })

@@ -3,9 +3,13 @@
 //! tables:
 //!
 //! - a copied table (or whole rows) whose caret is in the first column of a table of the same
-//!   width: its rows are inserted above the caret's row;
+//!   width: its rows are inserted above the caret's row. Either table may have merged cells
+//!   (spans and vertical merges) as long as every row covers the whole grid; the copy's merges
+//!   are kept, and the paste declines when the caret's row continues a vertical merge (the
+//!   insertion would split it);
 //! - otherwise the copied cells overwrite the cells from the caret's cell rightwards and down,
-//!   adding the rows and columns they need (new cells empty).
+//!   adding the rows and columns they need (new cells empty). This needs a plain copy and a plain
+//!   destination, without merged cells.
 //!
 //! With a cell selection, Paste overwrites from its top-left, including when the copy is wider
 //! than the selection.
@@ -36,45 +40,94 @@ fn lone_table(blocks: &[Block]) -> Option<&Table> {
     table
 }
 
-/// The width of a rectangular table that can be pasted cell by cell. Merges, offsets,
-/// objects other than inline pictures, and content control wrappers require preserving the table structure.
-fn plain_source(t: &Table) -> Option<usize> {
-    let cols = t.rows.first()?.cells.len();
+/// What a copied table looks like for pasting: its width in grid columns, and whether it is
+/// plain (one cell per column, no merges).
+struct SourceShape {
+    cols: usize,
+    plain: bool,
+}
+
+/// The cells of a row with the grid column each starts at.
+fn grid_starts(r: &Row) -> Vec<(usize, &Cell)> {
+    let mut x = r.first_grid();
+    r.cells
+        .iter()
+        .map(|c| {
+            let start = x;
+            x = x.saturating_add(c.span());
+            (start, c)
+        })
+        .collect()
+}
+
+/// The shape of a rectangular table that can be pasted as it is: every row covers the same grid
+/// columns from the first, with no offsets or row exceptions. Cells may span columns, and may merge
+/// vertically as long as the copy holds the whole merge: a `Continue` cell needs a cell above it
+/// with the same start and span that is part of the merge, so a `Continue` in the first row (which
+/// has nothing to continue) makes the table decline. Objects other than inline pictures, content
+/// control wrappers, empty cells and section breaks also decline.
+fn source_shape(t: &Table) -> Option<SourceShape> {
     let simple = |c: &Cell| {
-        c.span() == 1
-            && c.props.vmerge == VMerge::None
-            && !c.blocks.is_empty()
+        !c.blocks.is_empty()
             && c.controls.is_empty()
             && c.blocks.iter().all(|b| {
                 matches!(&**b, Block::Para(p) if p.section.is_none()
                     && p.objects.iter().all(|o| matches!(o, InlineObject::Image { float, ole: None, .. } if float.wrap == Wrap::Inline)))
             })
     };
-    let ok = cols > 0
-        && t.controls.is_empty()
-        && t.rows.iter().all(|r| {
-            r.cells.len() == cols
-                && r.first_grid() == 0
-                && r.grid_after() == 0
-                && r.props.exceptions.is_none()
-                && r.controls.is_empty()
-                && r.cells.iter().all(simple)
-        });
-    ok.then_some(cols)
+    let cols: usize = t.rows.first()?.cells.iter().map(Cell::span).sum();
+    if cols == 0 || !t.controls.is_empty() {
+        return None;
+    }
+    let mut plain = true;
+    let mut above: Vec<(usize, &Cell)> = Vec::new();
+    for r in &t.rows {
+        let starts = grid_starts(r);
+        let covers = r.cells.iter().map(Cell::span).sum::<usize>() == cols;
+        if !covers || r.first_grid() != 0 || r.grid_after() != 0 || r.props.exceptions.is_some() || !r.controls.is_empty() {
+            return None;
+        }
+        for &(start, c) in &starts {
+            if !simple(c) {
+                return None;
+            }
+            if c.span() != 1 || c.props.vmerge != VMerge::None {
+                plain = false;
+            }
+            if c.props.vmerge == VMerge::Continue {
+                let continued = above.iter().any(|&(s, a)| s == start && a.span() == c.span() && a.props.vmerge != VMerge::None);
+                if !continued {
+                    return None;
+                }
+            }
+        }
+        above = starts;
+    }
+    Some(SourceShape { cols, plain })
 }
 
-/// Whether the destination table's rows are a plain grid: one cell per grid column, no merges,
-/// offsets or row exceptions.
-fn plain_destination(t: &Table) -> bool {
+/// The width of a rectangular table that can be pasted cell by cell. Merges, offsets,
+/// objects other than inline pictures, and content control wrappers require preserving the table structure.
+fn plain_source(t: &Table) -> Option<usize> {
+    source_shape(t).filter(|s| s.plain).map(|s| s.cols)
+}
+
+/// Whether the destination table's rows each cover its grid from the first column (no offsets, no
+/// row exceptions), and if so whether they are a plain grid: one cell per grid column, no merges.
+fn destination_shape(t: &Table) -> Option<bool> {
     let cols = t.grid.len();
-    cols > 0
-        && t.rows.iter().all(|r| {
-            r.cells.len() == cols
-                && r.first_grid() == 0
-                && r.grid_after() == 0
-                && r.props.exceptions.is_none()
-                && r.cells.iter().all(|c| c.span() == 1 && c.props.vmerge == VMerge::None)
-        })
+    if cols == 0 {
+        return None;
+    }
+    let mut plain = true;
+    for r in &t.rows {
+        let covers = r.cells.iter().map(Cell::span).sum::<usize>() == cols;
+        if !covers || r.first_grid() != 0 || r.grid_after() != 0 || r.props.exceptions.is_some() {
+            return None;
+        }
+        plain &= r.cells.iter().all(|c| c.span() == 1 && c.props.vmerge == VMerge::None);
+    }
+    Some(plain)
 }
 
 /// How deep [`has_control`] looks into tables nested in a cell; a deeper cell counts as holding a
@@ -115,19 +168,27 @@ enum Plan {
 
 /// How `src` goes into `dest` at (`row0`, `col0`), or `None` when it can't be laid over it (the
 /// paste nests the table instead).
-fn plan(dest: &Table, src: &Table, src_cols: usize, row0: usize, col0: usize, allow_row_insertion: bool) -> Option<Plan> {
-    if !plain_destination(dest) || col0 >= dest.grid.len() || row0 >= dest.rows.len() {
+fn plan(dest: &Table, src: &Table, shape: &SourceShape, row0: usize, col0: usize, allow_row_insertion: bool) -> Option<Plan> {
+    let dest_plain = destination_shape(dest)?;
+    if col0 >= dest.grid.len() || row0 >= dest.rows.len() {
         return None;
     }
-    let (src_rows, dest_cols) = (src.rows.len(), dest.grid.len());
+    let (src_rows, src_cols, dest_cols) = (src.rows.len(), shape.cols, dest.grid.len());
     // A one-column table is a layout wrapper more often than a grid: a wider copy nests in it.
     if dest_cols == 1 && src_cols > 1 {
         return None;
     }
     // Word inserts whole rows above the caret's row when the caret is in the first column and
-    // the rows are as wide as the table; a one-column table can't tell rows from a cell.
+    // the rows are as wide as the table; a one-column table can't tell rows from a cell. Merged
+    // cells go in as they are, unless the insertion would split a vertical merge of the
+    // destination (the caret's row continues one from the row above).
     if allow_row_insertion && col0 == 0 && src_cols == dest_cols && dest_cols > 1 {
-        return (dest.rows.len().saturating_add(src_rows) <= MAX_ROWS).then_some(Plan::InsertRows);
+        let splits = dest.rows.get(row0).is_none_or(|r| r.cells.iter().any(|c| c.props.vmerge == VMerge::Continue));
+        return (!splits && dest.rows.len().saturating_add(src_rows) <= MAX_ROWS).then_some(Plan::InsertRows);
+    }
+    // Overwriting needs both tables plain: cells are laid over the grid one for one.
+    if !shape.plain || !dest_plain {
+        return None;
     }
     if dest.rows.len().max(row0.saturating_add(src_rows)) > MAX_ROWS || dest_cols.max(col0.saturating_add(src_cols)) > MAX_COLS {
         return None;
@@ -149,11 +210,12 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<b
     }
     let Some(src) = lone_table(&frag.blocks) else { return Ok(false) };
     let Some(src_cols) = plain_source(src) else { return Ok(false) };
+    let shape = SourceShape { cols: src_cols, plain: true };
     let (row, col) = (range.rows.0, range.cols.0);
     let story = range.story;
     let table = range.table.clone();
     let Some(dest) = s.doc.table(story, &table) else { return Ok(false) };
-    let Some(edit) = plan(dest, src, src_cols, row, col, false) else { return Ok(false) };
+    let Some(edit) = plan(dest, src, &shape, row, col, false) else { return Ok(false) };
     apply_plan(s, frag, story, &table, (row, col), edit, CellFormatting::Source)?;
     s.column = None;
     s.goal_x = None;
@@ -165,10 +227,15 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<b
 /// `false` (nothing done; the caller pastes as before, nesting the table) when:
 /// - the selection is not a caret in a cell, or the clipboard is not one table;
 /// - Track Changes is on (the cell edits aren't tracked here);
-/// - the copied table has merged cells, ragged rows, empty cells, objects other than inline pictures,
-///   a paragraph with a section break, or a control wrapping the table, a row or a cell;
-/// - the destination table has merged cells or offset rows, or an overwrite would affect a
-///   destination with structural wrappers or a cell containing a control in its blocks;
+/// - the copied table has ragged rows (rows must cover the same grid columns), offset rows, empty
+///   cells, objects other than inline pictures, a paragraph with a section break, or a control
+///   wrapping the table, a row or a cell; or a vertical merge the copy does not hold whole (a
+///   continuing cell with nothing above it to continue);
+/// - the copy or the destination has merged cells and the paste would not insert rows (overwriting
+///   needs plain tables);
+/// - the destination has offset rows or rows that do not cover its grid, a row inserted above
+///   would split a vertical merge (the caret's row has a continuing cell), or an overwrite would
+///   affect a destination with structural wrappers or a cell containing a control in its blocks;
 /// - the caret is in a content control that shows its placeholder (the ordinary paste replaces
 ///   the placeholder);
 /// - the destination has one column and the copy more (a layout wrapper), or the paste would pass
@@ -187,10 +254,10 @@ fn paste_cells_with_formatting(s: &mut Session, frag: &Fragment, formatting: Cel
         return Ok(false);
     }
     let Some(src) = lone_table(&frag.blocks) else { return Ok(false) };
-    let Some(src_cols) = plain_source(src) else { return Ok(false) };
+    let Some(shape) = source_shape(src) else { return Ok(false) };
     let Some((tp, row0, col0)) = s.sel.focus.path.cell() else { return Ok(false) };
     let Some(dest) = s.doc.table(s.sel.focus.story, &tp) else { return Ok(false) };
-    if plan(dest, src, src_cols, row0, col0, true).is_none() {
+    if plan(dest, src, &shape, row0, col0, true).is_none() {
         return Ok(false);
     }
     // A caret in a control that shows its placeholder: the edit rules would select the
@@ -212,7 +279,7 @@ fn paste_cells_with_formatting(s: &mut Session, frag: &Fragment, formatting: Cel
     let Some((tp, row0, col0)) = at.path.cell() else { return Ok(false) };
     let story = at.story;
     let Some(dest) = s.doc.table(story, &tp) else { return Ok(false) };
-    let Some(edit) = plan(dest, src, src_cols, row0, col0, true) else { return Ok(false) };
+    let Some(edit) = plan(dest, src, &shape, row0, col0, true) else { return Ok(false) };
     apply_plan(s, frag, story, &tp, (row0, col0), edit, formatting)?;
     Ok(true)
 }
@@ -264,8 +331,10 @@ impl CellFormatting {
     }
 }
 
-/// Insert the rows of `src` above row `at` of `t` (same column count), with that row's row
-/// formatting and cell properties as the template.
+/// Insert the rows of `src` above row `at` of `t` (same grid width), with that row's row
+/// formatting and the properties of the cell under each pasted cell's first column as the
+/// template. A pasted cell keeps its own span and vertical merge; one that does not fit the
+/// template cell's columns takes the width of the grid columns it spans.
 /// Returns the (row, cell) of the first pasted cell.
 fn insert_source_rows(t: &mut Table, src: &Table, at: usize, formatting: CellFormatting) -> (usize, usize) {
     let Some(template) = t.rows.get(at) else { return (at, 0) };
@@ -275,16 +344,24 @@ fn insert_source_rows(t: &mut Table, src: &Table, at: usize, formatting: CellFor
         .map(|sr| {
             let mut row = Row { props: template.props.clone(), ..Row::default() };
             row.props.header = false;
-            row.cells = template
-                .cells
-                .iter()
-                .zip(&sr.cells)
-                .map(|(dc, sc)| {
+            row.cells = grid_starts(sr)
+                .into_iter()
+                .filter_map(|(start, sc)| {
+                    let i = t.cell_at_grid(at, start)?;
+                    let dc = template.cells.get(i)?;
                     let mut c = Cell::empty();
                     c.props = dc.props.clone();
+                    if dc.span() != sc.span() || t.grid_col(at, i) != start {
+                        c.props.width = Some(t.grid.iter().skip(start).take(sc.span()).sum());
+                        c.props.width_pct = None;
+                    }
+                    c.props.span = sc.span() as u32;
+                    c.props.vmerge = sc.props.vmerge;
+                    c.props.fmt_change = None;
+                    c.props.merge_change = None;
                     formatting.apply(&mut c.props, &sc.props);
                     c.blocks = sc.blocks.clone();
-                    c
+                    Some(c)
                 })
                 .collect();
             row

@@ -100,8 +100,12 @@ pub(crate) struct PersonalListing {
 /// template listing and the New page's search text.
 #[derive(Default)]
 pub(crate) struct BackstageState {
+    /// Ask for the first template's keyboard focus once, on the initial Home page only.
+    pub(crate) focus_on_launch: bool,
     /// Why the last attempt to open a recent document failed.
     pub(crate) open_error: Option<String>,
+    /// File › Open's live notice when Browse failed before the first document.
+    pub(crate) browse_error: Option<String>,
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
     /// status bar, so a failed write (no permission, disk full, a bad path) says why here.
     pub(crate) save_as_error: Option<String>,
@@ -118,6 +122,7 @@ impl BackstageState {
     /// Forgets every error message, so none comes back when File is opened next time.
     pub(crate) fn clear_errors(&mut self) {
         self.open_error = None;
+        self.browse_error = None;
         self.save_as_error = None;
         self.personal_error = None;
     }
@@ -227,7 +232,11 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         }
         let _ = body.show(ui, |ui, _| {
             ui.add_space(page_band);
-            page_body(ui, app, &current);
+            if !craft::ui::runtime::measure::active(&ctx) && std::mem::take(&mut app.backstage_state.focus_on_launch) && current == "home" {
+                craft::ui::runtime::focus::request_first_in(&ctx, || page_body(ui, app, &current));
+            } else {
+                page_body(ui, app, &current);
+            }
         });
     });
     if choice.about.get() {
@@ -376,6 +385,8 @@ fn footer_links(ui: &mut Ui, show_discord: bool, choice: &MenuChoice) {
     if clicked(&menu_button("About", IconId::new("railAbout")).id_salt("backstage-about").show(ui)) {
         choice.about.set(true);
     }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let _ = menu_button("Exit", crate::icons::id("closeOutline")).id_salt("backstage-exit").command(CommandRef::new("ui.quit")).show(ui);
 }
 
 /// All destinations use the same leading icon slot and text column, including the footer.

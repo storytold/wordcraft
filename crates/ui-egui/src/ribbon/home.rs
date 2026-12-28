@@ -1,20 +1,22 @@
 use craft::behavior::{EditEvent, IconId, keyed};
 use craft::menu::{CommandRef, RibbonGroup, RibbonRow};
+use craft::theme::Mode;
 use craft::theme::variant::Tone;
 use craft::theme::{Emphasis, Variant};
 use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, Entry, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    ActivateOn, Bind, BodyCx, CollectionEvent, Entry, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
 };
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::{HAlign, TextRun};
+use craft::ui::runtime::env::Env;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use wordcraft_doc::props::Align;
 
-use super::common::{centred_two_rows, icon_only, menu_button, painted_ibeam_over, two_rows};
+use super::common::{centred_two_rows, icon_only, menu_button, two_rows};
 use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
@@ -58,7 +60,6 @@ fn wheel_run_box<R>(
     let run = ui.data(|d| d.get_temp::<WheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
     let mut value = run.as_ref().map_or(current, |run| run.to.as_str()).to_string();
     let (edit, extra) = show(ui, &mut value);
-    painted_ibeam_over(ui, &edit.response);
     // The wheel proposes with a gesture, which commits in a later pass, usually one with no wheel input.
     let (wheeled, enter) = ui.input(|i| {
         let mut wheeled = false;
@@ -108,7 +109,11 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
         key,
         current,
         |ui, family| {
-            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
+            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::bound(&mut *family));
+            // A pick names the face it picked (#8340); the box goes on showing it.
+            if let Some(picked) = &out.picked {
+                family.clone_from(picked);
+            }
             (out.edit, out.picked)
         },
         |picked: &Option<String>| picked.clone(),
@@ -129,19 +134,38 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
 /// The Home tab's Font Size box over `current`, the selection's formatted font size.
 fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     let key = egui::Id::unique("home.fontSize.wheelRun");
-    let (edit, _, wheel_commit) = wheel_run_box(
+    let (edit, editing, wheel_commit) = wheel_run_box(
         ui,
         key,
         current,
         |ui, size| {
-            let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
-                .tooltip(tl!("Font Size").to_string())
-                .show(ui);
-            (out.edit, ())
+            let (out, editing) = craft::ui::runtime::edit::watch_gestures(&ui.ctx().clone(), || {
+                craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
+                    .tooltip(tl!("Font Size").to_string())
+                    .show(ui)
+            });
+            (out.edit, editing)
         },
-        |_: &()| None,
+        |_: &bool| None,
     );
-    if let Some(v) = edit.events.committed()
+    // Enter can reach the filtered list first. Its Set carries the field text just before the pick,
+    // including a row explicitly put there with an arrow key (#11066, #10631).
+    let committed = edit
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EditEvent::Set { before, after, .. } => {
+                let enter = editing
+                    && craft::ui::runtime::keys::pass_events(ui.ctx())
+                        .iter()
+                        .any(|(_, event)| matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }));
+                Some(if enter { before.same().unwrap_or(after) } else { after })
+            }
+            _ => None,
+        })
+        .or_else(|| edit.events.committed());
+    if let Some(v) = committed
         && let Ok(x) = v.trim().parse::<f64>()
     {
         let _ = app.run("format.size", json!({"size": x}));
@@ -150,7 +174,7 @@ fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     // Enter follows Up, Down or the wheel steps with nothing left to apply.
     // Up, Down and the wheel step the size while keeping focus in the box (#9351).
     let held = ui.ctx().memory(|m| m.focused());
-    let finished = edit.events.committed().is_some() || (edit.submitted && !edit.unparsed && current.trim().parse::<f64>().is_ok());
+    let finished = committed.is_some() || (edit.submitted && !edit.unparsed && current.trim().parse::<f64>().is_ok());
     if finished && !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
         app.canvas.focus_page(ui.ctx());
     }
@@ -184,9 +208,6 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     }
 }
 
-/// The bullets of the Bullet Library, in tile order.
-const BULLETS: [&str; 7] = ["•", "○", "▪", "◆", "➢", "✓", "–"];
-
 /// Change List Level › and Define New Bullet… at the foot of the Bullets drop-down (#2786).
 /// Change List Level is for a paragraph in a list of its own numbering, the one `para.listLevel`
 /// changes (a style's numbering it leaves alone).
@@ -202,33 +223,57 @@ fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "defineBullet"}))).label(tl!("Define New Bullet…").to_string()).show(ui);
 }
 
+/// Whether applying Numbering or Bullets leaves blank paragraphs without a list label.
+fn skip_blank_list_paragraphs_option(ui: &mut Ui, app: &mut WordApp) {
+    let checked = app.session.prefs.skip_blank_list_paragraphs;
+    MenuItem::command(CommandRef::with_params("file.options", json!({"skipBlankListParagraphs": !checked})))
+        .label(tl!("Skip blank paragraphs").to_string())
+        .check(checked)
+        .show(ui);
+}
+
 /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
 fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+    use crate::bullet_library as library;
     MenuItem::heading(tl!("Bullet Library").to_string()).show(ui);
-    let source = keyed(&BULLETS, |c| *c);
+    let dark = Env::of(ui).view().mode() == Mode::Dark;
+    let defs = library::shown(&app.ui.bullet_library);
+    let key = |d: &crate::dialogs_bullet::DefineBulletForm| d.params().to_string();
+    let source = keyed(&defs, key);
     let out = TileGrid::new(tl!("Bullet Library").to_string())
         .caption(CaptionPlace::None)
         .select(SelectMode::None)
         .activate(ActivateOn::Click)
-        .card_columns(BULLETS.len())
+        .card_columns(library::BUILTIN.len())
+        // No wider than its columns: the menu is, and a grid as wide would show more in a row than it has the height for.
+        .sizing(Sizing::Content)
         .thumb_size(ThumbSize::Small)
-        // One row, all shown; the menu's body is the one scroll.
+        // The rows, all shown; the menu's body is the one scroll.
         .natural_height(true)
-        .show_items(ui, &source, &mut |c, _| {
-            let c: &'static str = c;
-            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c)).tooltip(symbol_tip(c, ""))
+        .show_items(ui, &source, &mut |k, _| {
+            let Some(def) = defs.iter().find(|d| key(d) == *k).cloned() else { return Tile::new("") };
+            let (name, tip) = (library::describe(&def, def.ch.clone()), library::describe(&def, symbol_tip(&def.ch, "")));
+            let paint = move |cx: &craft::ui::primitives::ContentPainterCx<'_>, r| {
+                if library::is_builtin(&def) { paint_bullet(cx, r, &def.ch) } else { library::paint(cx, r, &def, dark) }
+            };
+            Tile::new(name).thumb(ThumbAspect::SQUARE, paint).tooltip(tip)
         });
     for event in &out.response.events {
-        if let CollectionEvent::Activate(c) = event {
-            let _ = app.run("para.bullets", json!({"kind": c}));
+        if let CollectionEvent::Activate(k) = event
+            && let Some(def) = defs.iter().find(|d| key(d) == *k)
+        {
+            let (id, params) = library::apply_command(def);
+            let _ = app.run(id, params);
             cx.request_close();
         }
     }
     MenuItem::command(CommandRef::with_params("para.bullets", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
     bullet_list_items(ui, app);
+    Divider::horizontal().show(ui);
+    skip_blank_list_paragraphs_option(ui, app);
 }
 
-/// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
+/// One built-in Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
 fn paint_bullet(cx: &craft::ui::primitives::ContentPainterCx<'_>, r: egui::Rect, c: &str) {
     let ink = cx.ink();
     if c == "➢" {
@@ -395,7 +440,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .icon(crate::icons::spec("effects"))
                         .tooltip(tl!("Text Effects and Typography").to_string());
                     menu_button(ui, face, tl!("Text Effects and Typography").to_string(), None, |ui, cx| text_effects_menu(ui, cx, app));
-                    crate::colors::highlight_split(ui, app, tl!("Text Highlight Color"));
+                    crate::colors::highlighter_split(ui, app, tl!("Text Highlight Color"));
                     crate::colors::font_color_split(ui, app, tl!("Font Color"), Target::cmd("format.color").remember(Remember::FontColor));
                 }
             });
@@ -437,6 +482,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             MenuItem::command(CommandRef::with_params("para.numbering", json!({"off": true})))
                                 .label(tl!("None").to_string())
                                 .show(ui);
+                            Divider::horizontal().show(ui);
+                            skip_blank_list_paragraphs_option(ui, app);
                         })),
                     )
                     .icon(crate::icons::spec("numbering"))
@@ -454,6 +501,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             // reads as its first three levels, number then (translated) style name.
                             for (numbers, k) in [
                                 (["1", "1.1", "1.1.1"], "headings"),
+                                (["1", "1.01", "1.01.01"], "paddedHeadings"),
+                                (["1", "1(a)", "1(a)(1)"], "statute"),
                                 (["Article I.", "Section 1.01", "(a)"], "article"),
                                 (["I.", "A.", "1."], "outlineHeadings"),
                                 (["Chapter 1", "", ""], "chapter"),
@@ -495,14 +544,19 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .tooltip(tl!("Show/Hide ¶").to_string())
                         .show(ui);
                 } else {
-                    for (icon, tip, id, on) in [
+                    let mut align_entries = [
                         ("alignLeft", "Align Left", "para.alignLeft", align == Align::Left),
                         ("alignCenter", "Center", "para.alignCenter", align == Align::Center),
                         ("alignRight", "Align Right", "para.alignRight", align == Align::Right),
                         ("justify", "Justify", "para.justify", align == Align::Justify),
+                    ];
+                    if craft::ui::runtime::env::Env::of(ui).direction.is_rtl() {
+                        align_entries[..3].reverse();
+                    }
+                    for (icon, tip, id, on) in align_entries.into_iter().chain([
                         ("textLtr", "Left-to-Right Text Direction", "para.ltr", !rtl),
                         ("textRtl", "Right-to-Left Text Direction", "para.rtl", rtl),
-                    ] {
+                    ]) {
                         ToggleButton::command(CommandRef::new(id))
                             .icon(crate::icons::spec(icon))
                             .icon_only()
@@ -660,6 +714,20 @@ mod tests {
                 "Borders",
             ],
         ];
+        const RTL_ROWS: [&[&str]; 2] = [
+            &["Show/Hide ¶", "Sort", "Increase Indent", "Decrease Indent", "Multilevel List", "Numbering", "Bullets"],
+            &[
+                "Borders",
+                "Shading",
+                "Line and Paragraph Spacing",
+                "Right-to-Left Text Direction",
+                "Left-to-Right Text Direction",
+                "Justify",
+                "Align Left",
+                "Center",
+                "Align Right",
+            ],
+        ];
         let mut original_sizes: Option<Vec<egui::Vec2>> = None;
         for (width, rtl, collapsed) in [(1440.0, false, false), (700.0, false, true), (1440.0, true, false), (700.0, true, true)] {
             let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
@@ -697,14 +765,25 @@ mod tests {
             } else {
                 original_sizes = Some(sizes);
             }
-            for (names, rects) in ROWS.iter().zip(&bounds) {
+            let expected = if rtl { RTL_ROWS } else { ROWS };
+            for (row_idx, (names, rects)) in ROWS.iter().zip(&bounds).enumerate() {
                 for (name, rect) in names.iter().zip(rects) {
                     assert!(rect.width() >= 23.5 && rect.height() >= 23.5, "{name}: the 24-point command target shrank: {rect:?}");
                 }
-                for pair in rects.windows(2) {
-                    assert!((pair[0].center().y - pair[1].center().y).abs() <= 0.5, "controls left their row: {pair:?}");
-                    let (left, right) = if rtl { (pair[1], pair[0]) } else { (pair[0], pair[1]) };
-                    assert!((left.right() - right.left()).abs() <= 0.5, "controls should remain adjacent, without overlaps or new gaps: {pair:?}");
+                let mut physical: Vec<(&str, egui::Rect)> = names.iter().copied().zip(rects.iter().copied()).collect();
+                physical.sort_by(|a, b| a.1.center().x.total_cmp(&b.1.center().x));
+                let actual: Vec<&str> = physical.iter().map(|(name, _)| *name).collect();
+                assert_eq!(
+                    actual.as_slice(),
+                    expected[row_idx],
+                    "width={width}, rtl={rtl}, collapsed={collapsed}, row={row_idx}: controls are in the wrong physical order"
+                );
+                for pair in physical.windows(2) {
+                    assert!((pair[0].1.center().y - pair[1].1.center().y).abs() <= 0.5, "controls left their row: {pair:?}");
+                    assert!(
+                        (pair[0].1.right() - pair[1].1.left()).abs() <= 0.5,
+                        "controls should remain adjacent, without overlaps or new gaps: {pair:?}"
+                    );
                 }
             }
             for name in ["Bullets", "Numbering", "Multilevel List", "Shading", "Borders"] {

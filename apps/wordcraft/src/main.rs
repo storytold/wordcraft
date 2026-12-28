@@ -19,8 +19,11 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod default_apps;
+mod first_theme;
+mod gpu_limits;
+mod gpu_memory;
 mod launch_profile;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod native_menu;
 mod nightly_session;
 mod prefs;
@@ -29,6 +32,7 @@ mod primary;
 mod process_identity;
 mod profile_root;
 mod region;
+mod start_failure;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,7 +42,6 @@ use craft::automation::control::ControlChannel;
 use craft::dialogs::service::{FilePanels, FileService};
 use craft::host::target::{Backend, ShellInfo};
 use craft::host::{Host, Wake};
-use craft::platform::appearance::SystemReader;
 use craft::platform::clipboard::{Clipboard, ClipboardImage, SystemClipboard};
 use craft::platform::default_app::{DefaultApp, DefaultAppError};
 use craft::platform::logs::{self, LogNames, crash};
@@ -109,8 +112,11 @@ impl App {
     fn ui_pass(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
         if let Some(frame) = frame {
             embed::before_ui(ui.ctx(), frame);
+            #[cfg(target_os = "linux")]
+            self.app.set_chooser_parents(chooser_parents(frame, &self.dialog_windows));
         }
         self.app.ui(ui);
+        self.app.show_print_properties(ui.ctx());
         self.pump_file_panels(frame);
     }
 
@@ -212,6 +218,28 @@ fn has_x11_file_panel_handle(window: &(impl winit::raw_window_handle::HasWindowH
         && window.window_handle().is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)))
 }
 
+/// Each window's X11 id as the desktop portal names a parent window (`x11:<hex id>`), so an app
+/// chooser WordCraft asks for opens over the window that asked rather than behind it (#8823).
+/// Wayland windows are left out: the portal needs an exported handle there.
+#[cfg(target_os = "linux")]
+fn chooser_parents(root: &eframe::Frame, windows: &DialogWindows) -> Vec<(egui::ViewportId, String)> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let parent = |window: &dyn HasWindowHandle| match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => Some(format!("x11:{:x}", handle.window)),
+        RawWindowHandle::Xcb(handle) => Some(format!("x11:{:x}", handle.window.get())),
+        _ => None,
+    };
+    let mut parents: Vec<_> = parent(root).map(|p| (egui::ViewportId::ROOT, p)).into_iter().collect();
+    if let Ok(attached) = windows.0.lock() {
+        for (key, window) in attached.iter() {
+            if let Some(p) = window.upgrade().and_then(|w| parent(&*w)) {
+                parents.push((key.viewport_id(), p));
+            }
+        }
+    }
+    parents
+}
+
 #[cfg(target_os = "linux")]
 fn x11_file_panel_parent<W, F>(viewport: Option<egui::ViewportId>, attached: Option<W>, root: Option<F>) -> X11FilePanelParent<W, F> {
     match (viewport, attached, root) {
@@ -307,7 +335,9 @@ fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
 /// available falls back to the other instead of failing to start. The X11 libraries are only
 /// recommended by the packages, so when `x11_libraries` reports some missing (it's asked only when
 /// X11 would be forced) the app stays on Wayland: forced X11 without them failed to start, and
-/// winit panicked without libxkbcommon-x11.
+/// winit panicked without libxkbcommon-x11. The line ends with the input-method variables
+/// (`XMODIFIERS`, `GTK_IM_MODULE`, `QT_IM_MODULE`, `unset` when missing or empty), because XIM
+/// can swallow keys under X11 (#10294) and a bug report needs to say which one is in use.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn uses_x11(
     setting: wordcraft_ui_egui::DisplayServer,
@@ -339,6 +369,8 @@ fn uses_x11(
     if let Some(missing) = missing {
         why += &format!("; not X11 because its libraries are missing: {missing}");
     }
+    let im = |name: &str| env(name).filter(|v| !v.is_empty()).map_or_else(|| "unset".to_string(), |v| v.to_string_lossy().into_owned());
+    why += &format!("; input method: XMODIFIERS={}, GTK_IM_MODULE={}, QT_IM_MODULE={}", im("XMODIFIERS"), im("GTK_IM_MODULE"), im("QT_IM_MODULE"));
     (x11, why)
 }
 
@@ -374,6 +406,13 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
     let make_default_app: Option<MakeDefault> = None;
     Services {
         print: Some(spool),
+        #[cfg(any(windows, unix))]
+        print_papers: Some(wordcraft_ui_egui::native_print_papers),
+        #[cfg(windows)]
+        print_properties: Some(Box::new(|job, ctx, viewport| {
+            let owner = WindowHost::of(ctx).native_window_handle(viewport).ok_or("the print window has no native owner")?;
+            craft::print::driver_settings_dialog(job, Some(owner.get())).map_err(|error| error.to_string())
+        })),
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
@@ -808,8 +847,11 @@ fn main() -> eframe::Result {
     // the GPU that drives the screen (#603, #2652, #5199).
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         craft::gpu::configure(setup);
+        gpu_limits::keep_within_adapter(setup);
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        gpu_memory::configure_memory_hints(setup);
     }
-    prefs::load_user_fonts();
+    let has_user_font_dir = prefs::load_user_fonts();
     // Where the root window was last, kept beside the settings; in memory when preferences are off.
     // The settings open with it: a first run imports the old `ui.json`'s window place into it.
     let mut placement = match settings_dir.as_ref().filter(|_| prefs::enabled()) {
@@ -838,6 +880,16 @@ fn main() -> eframe::Result {
     let x11 = false;
     // What the OS asks of a running app arrives here; its wake repaints once the window exists.
     let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    // Started here so that the desktop's answer is in, or nearly, when the first window is drawn.
+    let follows_system = settings.lock().get().theme == wordcraft_ui_egui::theme::Appearance::System;
+    let first_theme = first_theme::FirstTheme::start(follows_system, {
+        let repaint = repaint.clone();
+        move || {
+            if let Some(ctx) = repaint.get() {
+                ctx.request_repaint();
+            }
+        }
+    });
     let (intake, sender) = FileIntake::new(Wake::new({
         let repaint = repaint.clone();
         move || {
@@ -899,7 +951,7 @@ fn main() -> eframe::Result {
         };
         // The interface language: the saved choice, else the system's.
         let lang = wordcraft_ui_egui::i18n::Lang::from_pref(&settings.lock().get().language);
-        let (file_service, panels) = FileService::new(Wake::new(wake.clone()));
+        let (file_service, panels) = FileService::new(Wake::new(wake));
         let host = Arc::new(
             Host::builder(wordcraft_ui_egui::APP)
                 .i18n(wordcraft_ui_egui::i18n::catalogs())
@@ -911,7 +963,7 @@ fn main() -> eframe::Result {
         let shell = ShellInfo::current().backend(if x11 { Backend::X11 } else { Backend::from_env() });
         let mut spec = InstallSpec::new(shell, Arc::new(SystemWindows))
             .app_id(wordcraft_ui_egui::os_window::app_id())
-            .system(SystemReader::start(wake))
+            .system(first_theme.into_reader())
             .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
             .placement(placement);
         // The runtime and eframe must agree on the root.
@@ -935,7 +987,13 @@ fn main() -> eframe::Result {
             prefs::load_user_dictionary(&mut session, &settings, path);
         }
         let spool = Spool::new(host.jobs_shared().clone());
-        let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+        let mut app_services = services(spool.clone(), intake, nightly);
+        if has_user_font_dir {
+            let catalog = craft::font_manager::Catalog::global().clone();
+            let ctx = ctx.clone();
+            app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
+        }
+        let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();
@@ -1075,6 +1133,10 @@ fn main() -> eframe::Result {
     if let Err(e) = exit_settings.lock().flush() {
         log::warn!("preferences: {e}");
     }
+    // Say why instead of exiting silently (`start_failure`).
+    if let Err(e) = &result {
+        start_failure::report(e);
+    }
     result
 }
 
@@ -1133,6 +1195,16 @@ mod tests {
         // Without Wayland, Wayland isn't forced either: unforced winit picks X11.
         let (forced, why) = uses_x11(Wayland, |name| (name == "DISPLAY").then(|| ":0".into()), || Ok(()));
         assert!(!forced && why.contains("X11 (no Wayland)"), "{why}");
+    }
+
+    /// #10294: the startup line names the input-method variables, so a report of lost keys under
+    /// XWayland says whether XIM (`XMODIFIERS=@im=ibus`) is in play.
+    #[test]
+    fn the_display_line_names_the_input_method_environment() {
+        use wordcraft_ui_egui::DisplayServer::Auto;
+        let (_, why) = uses_x11(Auto, |name| (name == "XMODIFIERS").then(|| "@im=ibus".into()), || Ok(()));
+        assert!(why.contains("XMODIFIERS=@im=ibus"), "{why}");
+        assert!(why.contains("GTK_IM_MODULE=unset") && why.contains("QT_IM_MODULE=unset"), "{why}");
     }
 
     /// Without the X11 libraries (the packages only recommend them) X11 isn't forced, whatever asks

@@ -1,5 +1,6 @@
+//! Track Changes and the stored revision ranges exposed to commands.
 //! #1329: table deletion, Change Case and field unlink respect locked content controls and
-//! Track Changes (Reject All restores what they changed).
+//! Reject All restores what they changed.
 
 use serde_json::{Value, json};
 use wordcraft_doc::para::{InlineObject, OBJ};
@@ -9,6 +10,144 @@ use crate::{Selection, Session};
 
 fn run(s: &mut Session, id: &str, v: Value) -> Value {
     s.run(id, &v).unwrap_or_else(|e| panic!("{id}: {e}"))
+}
+
+fn paragraph_details(s: &mut Session) -> Value {
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let expected = json!({"paragraph": p, "resolved": s.doc.styles.resolve_para(&p.props)});
+    let result = run(s, "document.paragraph", json!({"path": [0]}));
+    let mut raw = result.clone();
+    raw.as_object_mut().unwrap().remove("revisionSpans");
+    assert_eq!(raw, expected, "the existing paragraph and resolved props stay intact");
+    result
+}
+
+/// #10893: resolving a break only resolves that mark. The following mark still has its own author,
+/// current formatting and previous formatting, including when both marks carried a change.
+#[test]
+fn joined_mark_keeps_its_pending_formatting_through_docx() {
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::{CharProps, Document, Paragraph, RevisionKind, para_block};
+
+    for (kind, command) in [(RevisionKind::Insert, "review.reject"), (RevisionKind::Delete, "review.accept")] {
+        for both in [false, true] {
+            let mut s = Session::new(Document::new());
+            let mut first = Paragraph::with_text("abc", CharProps::default());
+            let id = crate::cmd::new_revision(&mut s, kind);
+            if kind == RevisionKind::Insert {
+                first.mark.ins = Some(id);
+            } else {
+                first.mark.del = Some(id);
+            }
+            if both {
+                first.mark.bold = Some(true);
+                first.mark.fmt_change = PropChange::boxed(crate::cmd::new_revision(&mut s, RevisionKind::Format), CharProps::default());
+            }
+            let mut following = Paragraph::with_text(if both { "xyz" } else { "" }, CharProps::default());
+            s.author = "Reviewer B".into();
+            let change = crate::cmd::new_revision(&mut s, RevisionKind::Format);
+            following.mark.italic = Some(true);
+            following.mark.fmt_change = PropChange::boxed(change, CharProps { italic: Some(false), ..Default::default() });
+            s.doc.body = vec![para_block(first), para_block(following)];
+            run(&mut s, "select.range", json!({"anchor":{"block":0,"off":3}, "focus":{"block":1,"off":0}}));
+            run(&mut s, command, json!({}));
+
+            let check = |doc: &Document| {
+                assert_eq!(doc.body.len(), 1);
+                let p = doc.para_at(&Pos::body(0, 0)).unwrap();
+                assert_eq!(p.text, if both { "abcxyz" } else { "abc" });
+                assert!(p.mark.ins.is_none() && p.mark.del.is_none());
+                assert_eq!(p.mark.italic, Some(true));
+                assert_ne!(p.mark.bold, Some(true));
+                let ch = p.mark.fmt_change.as_ref().unwrap();
+                assert_eq!(doc.revisions[ch.rev as usize].author, "Reviewer B");
+                assert_eq!(ch.old.italic, Some(false));
+            };
+            check(&s.doc);
+            let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+            check(&reopened);
+            for (resolve, italic) in [("review.rejectAll", false), ("review.acceptAll", true)] {
+                let mut s = Session::new(reopened.clone());
+                run(&mut s, resolve, json!({}));
+                let mark = &s.doc.para_at(&Pos::body(0, 0)).unwrap().mark;
+                assert_eq!(mark.italic, Some(italic));
+                assert!(mark.fmt_change.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn document_paragraph_reports_stored_revision_spans_after_docx_reopen() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, para_block};
+
+    // A synthetic replacement after both multibyte text and a field of a different display length.
+    let (prefix, field, separator, original, inserted, suffix) = ("Préface ", "Project title", " signed by ", "Zoë", "André", ".");
+    let props = CharProps::default();
+    let mut p = Paragraph::with_text(&format!("{prefix}{separator}{original}{suffix}"), props.clone());
+    p.insert_object(
+        prefix.len(),
+        InlineObject::Field { instr: "TITLE".into(), result: field.into(), locked: false, dirty: false, code: false, form: String::new() },
+        &props,
+    )
+    .unwrap();
+    let mut doc = Document::new();
+    doc.core.title = field.into();
+    doc.body = vec![para_block(p)];
+    let mut s = Session::new(doc);
+    assert!(paragraph_details(&mut s).get("revisionSpans").is_none());
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": original}));
+    run(&mut s, "text.insert", json!({"text": inserted}));
+
+    let start = prefix.len() + OBJ.len_utf8() + separator.len();
+    let deleted_start = start + inserted.len();
+    let end = deleted_start + original.len();
+    let final_text = format!("{prefix}{field}{separator}{inserted}{suffix}");
+    let check = |s: &mut Session| {
+        let out = paragraph_details(s);
+        let text = out["paragraph"]["text"].as_str().unwrap();
+        assert_eq!(text, format!("{prefix}{OBJ}{separator}{inserted}{original}{suffix}"));
+        assert_eq!(text.get(start..deleted_start), Some(inserted));
+        assert_eq!(text.get(deleted_start..end), Some(original));
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        // The writer may renumber the revision IDs, so use the reopened document's own IDs.
+        let ins = p.run_ranges().find_map(|(_, props)| props.ins).unwrap();
+        let del = p.run_ranges().find_map(|(_, props)| props.del).unwrap();
+        assert_eq!(
+            out["revisionSpans"],
+            json!([{"start": start, "end": deleted_start, "ins": ins}, {"start": deleted_start, "end": end, "del": del}])
+        );
+        assert_eq!(run(s, "document.text", json!({}))["text"], final_text);
+    };
+    check(&mut s);
+    let saved = wordcraft_docx::write(&s.doc).unwrap();
+    let reopened = wordcraft_docx::read(&saved).unwrap();
+    check(&mut Session::new(reopened.clone()));
+    for (id, name) in [("review.acceptAll", inserted), ("review.rejectAll", original)] {
+        let mut s = Session::new(reopened.clone());
+        run(&mut s, id, json!({}));
+        let out = paragraph_details(&mut s);
+        assert!(out.get("revisionSpans").is_none(), "{id}: {out}");
+        assert_eq!(out["paragraph"]["text"], format!("{prefix}{OBJ}{separator}{name}{suffix}"));
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], format!("{prefix}{field}{separator}{name}{suffix}"));
+    }
+}
+
+#[test]
+fn document_paragraph_reports_both_revision_ids_on_one_run() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, Revision, RevisionKind, para_block};
+
+    let mut doc = Document::new();
+    doc.revisions = vec![Revision::new(RevisionKind::Insert, "Ada", ""), Revision::new(RevisionKind::Delete, "Ben", "")];
+    let mut p = Paragraph::with_text("é", CharProps { ins: Some(0), del: Some(1), ..Default::default() });
+    // A marked paragraph end is already serialized separately from the text runs.
+    p.mark = CharProps { del: Some(1), ..Default::default() };
+    doc.body = vec![para_block(p)];
+    let mut s = Session::new(doc);
+    let out = paragraph_details(&mut s);
+    assert_eq!(out["revisionSpans"], json!([{"start": 0, "end": "é".len(), "ins": 0, "del": 1}]));
+    assert_eq!(out["paragraph"]["mark"]["del"], 1);
 }
 
 /// The first paragraph's text without its tracked deletions.
@@ -294,20 +433,115 @@ fn merged_title_table(lock: Option<&str>) -> Session {
     s
 }
 
+/// The second column starts in the title and ends at the table's last position. Copy and Cut
+/// take the whole table, including its control; only a selection of every cell removes it.
+#[test]
+fn cutting_a_column_that_copies_the_whole_table_keeps_the_grid() {
+    use wordcraft_doc::{ContentControl, ControlWrap, Path};
+
+    for (id, track) in [("edit.copy", false), ("edit.cut", false), ("edit.cut", true)] {
+        let mut s = merged_title_table(None);
+        s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap().controls =
+            ControlWrap { open: vec![ContentControl { tag: "wrapped".into(), ..Default::default() }], close: 1 };
+        s.doc.settings.track_changes = track;
+        caret_in(&mut s, 1, 1, 0);
+        run(&mut s, "table.selectColumn", json!({}));
+        let before = s.doc.clone();
+        run(&mut s, id, json!({}));
+        let clip = s.clipboard.as_ref().unwrap();
+        assert_eq!(clip.blocks.as_slice(), std::slice::from_ref(before.body[0].as_ref()), "{id}: the whole table with its control");
+        if id == "edit.cut" {
+            assert_eq!(table(&s).unwrap().rows[0].cells[0].span(), 2);
+            if track {
+                assert_eq!(cells(&s), [vec!["Title"], vec!["A", "B"]]);
+                assert!(cells_deleted(&s, &[(0, 0), (1, 0), (1, 1)]));
+            } else {
+                assert_eq!(cells(&s), [vec![""], vec!["", ""]]);
+            }
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(s.doc, before, "{id}, tracking {track}");
+    }
+}
+
+/// A column through the merged title copies all the text. A tracked Paste should link
+/// to this Cut, even if an earlier Cut put exactly the same text on the clipboard.
+#[test]
+fn pasting_a_cut_column_links_the_table_text_not_an_earlier_cut() {
+    for (earlier, moves) in [(true, true), (false, true), (true, false)] {
+        let mut s = merged_title_table(None);
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "text.insert", json!({"text": "Title\rA\tB\r", "raw": true}));
+        s.doc.settings.track_changes = true;
+        if earlier {
+            s.sel = Selection { anchor: Pos::body(1, 0), focus: Pos::body(2, 3) };
+            run(&mut s, "edit.cut", json!({}));
+        }
+        if !moves {
+            run(&mut s, "review.trackingOptions", json!({"trackMoves": false}));
+        }
+        caret_in(&mut s, 1, 1, 0);
+        run(&mut s, "table.selectColumn", json!({}));
+        let pending = s.pending_move.as_ref().map(|_| s.clipboard_text.clone());
+        let before = s.doc.clone();
+        run(&mut s, "edit.cut", json!({}));
+        if earlier {
+            assert_eq!(pending.as_ref(), Some(&s.clipboard_text));
+        }
+        let cut = s.doc.clone();
+        run(&mut s, "caret.docEnd", json!({}));
+        assert!(s.sel.focus.path.cell().is_none());
+        run(&mut s, "edit.paste", json!({}));
+        let changes = run(&mut s, "review.changes", json!({}));
+        let changes = changes.as_array().unwrap();
+        if earlier {
+            let old = changes.iter().find(|c| c["start"]["path"] == json!([1])).unwrap();
+            assert_eq!(old["kind"], "delete", "the earlier cut is not the move source");
+        }
+        // The two tables, not the surrounding paragraph marks. Even A, taken by the
+        // widened copy, belongs to the same move as the title and B.
+        let mut cells = changes.iter().filter(|c| c["start"]["path"].as_array().unwrap().len() > 1);
+        let name = changes[0]["move"].as_str();
+        assert_eq!(name.is_some(), moves);
+        let kinds = if moves { ["moveFrom", "moveTo"] } else { ["delete", "insert"] };
+        for kind in kinds {
+            for text in ["Title", "A", "B"] {
+                let change = cells.next().unwrap();
+                assert_eq!(change["kind"], kind);
+                assert_eq!(change["text"], text);
+                assert_eq!(change["move"].as_str(), name);
+            }
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, cut);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+    }
+}
+
 #[test]
 fn delete_columns_leaves_a_merged_cell_that_keeps_a_column_alone() {
-    // Tracked: only A is marked deleted, not the merged title.
-    let mut s = merged_title_table(None);
-    run(&mut s, "review.trackChanges", json!({"value": true}));
-    run(&mut s, "table.deleteColumn", json!({}));
-    assert!(cells_deleted(&s, &[(1, 0)]));
-    assert!(!cells_deleted(&s, &[(0, 0)]), "the merged title was struck");
-    assert!(!cells_deleted(&s, &[(1, 1)]));
-    // Untracked: a lockDelete control in the title doesn't stop the column going.
-    let mut s = merged_title_table(Some("lockDelete"));
-    run(&mut s, "table.deleteColumn", json!({}));
-    assert_eq!(table(&s).map(|t| t.grid.len()), Some(1));
-    assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1);
+    // With the caret in A, and with A's column selected, which has the title in it.
+    for (selected, command) in [(false, "table.deleteColumn"), (true, "table.deleteColumn"), (true, "text.backspace")] {
+        let delete = |s: &mut Session| {
+            if selected {
+                run(s, "table.selectColumn", json!({}));
+            }
+            run(s, command, json!({}));
+        };
+        // Tracked: only A is marked deleted, not the merged title.
+        let mut s = merged_title_table(None);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        delete(&mut s);
+        assert!(cells_deleted(&s, &[(1, 0)]));
+        assert!(!cells_deleted(&s, &[(0, 0)]), "the merged title was struck");
+        assert!(!cells_deleted(&s, &[(1, 1)]));
+        // Untracked: a lockDelete control in the title doesn't stop the column going.
+        let mut s = merged_title_table(Some("lockDelete"));
+        delete(&mut s);
+        assert_eq!(table(&s).map(|t| t.grid.len()), Some(1));
+        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1);
+    }
 }
 
 #[test]

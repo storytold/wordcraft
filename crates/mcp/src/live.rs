@@ -139,6 +139,9 @@ pub struct LiveConfig {
     pub write_root: Option<PathBuf>,
     /// The author of a headless session's tracked changes and comments (`--author`).
     pub author: Option<String>,
+    /// The region a headless session starts in, so its first document and `file.new` use the
+    /// region's paper (#4728); `None` keeps the engine's default.
+    pub system_region: Option<wordcraft_engine::Region>,
     /// Starts the app; `None` when this install can't ([`launcher`]).
     pub launch: Option<LaunchFn>,
     pub launch_timeout: Duration,
@@ -164,6 +167,7 @@ impl LiveConfig {
             read_root: None,
             write_root: None,
             author: None,
+            system_region: None,
             launch: None,
             launch_timeout: agents::LAUNCH_TIMEOUT,
             allowed: agents_allowed_now,
@@ -195,7 +199,7 @@ pub struct Live {
 }
 
 /// A headless session confined to `folders`: never one without folders (rule 18).
-fn headless(folders: &HeadlessFolders, author: Option<&str>) -> Result<Arc<Mutex<Headless>>, String> {
+fn headless(folders: &HeadlessFolders, author: Option<&str>, region: Option<&wordcraft_engine::Region>) -> Result<Arc<Mutex<Headless>>, String> {
     let read = folders.read.first().map(PathBuf::as_path);
     let roots = AutomationRoots::new(read, folders.write.as_deref())?.ok_or_else(|| {
         format!(
@@ -204,6 +208,10 @@ fn headless(folders: &HeadlessFolders, author: Option<&str>) -> Result<Arc<Mutex
         )
     })?;
     let mut session = Headless::default().with_automation_roots(Some(roots));
+    if let Some(region) = region {
+        session.session.system_region = region.clone();
+        session.session.doc = session.session.normal_document();
+    }
     if let Some(name) = author {
         session.session.run("file.setAuthor", &serde_json::json!({"name": name})).map_err(|e| format!("--author: {e}"))?;
     }
@@ -212,13 +220,25 @@ fn headless(folders: &HeadlessFolders, author: Option<&str>) -> Result<Arc<Mutex
 
 impl Live {
     pub fn new(cfg: LiveConfig) -> Self {
-        let LiveConfig { config_dir, when_closed, read_root, write_root, author, launch, launch_timeout, allowed, default_folder, bind_roots } = cfg;
+        let LiveConfig {
+            config_dir,
+            when_closed,
+            read_root,
+            write_root,
+            author,
+            system_region,
+            launch,
+            launch_timeout,
+            allowed,
+            default_folder,
+            bind_roots,
+        } = cfg;
         let consent = move |dir: &Path| {
             let saved = read_integrations(dir);
             Consent::new(allowed(saved.connect_agents), saved.agents)
         };
         let connect = |w: &Window| Ok(Arc::new(Mutex::new(Remote::window(&w.addr(), w.token.clone()))));
-        let make_headless = move |folders: &HeadlessFolders| headless(folders, author.as_deref());
+        let make_headless = move |folders: &HeadlessFolders| headless(folders, author.as_deref(), system_region.as_ref());
         let mut shared = agents::LiveConfig::new(APP_NAME, config_dir.clone(), consent, connect, make_headless);
         shared.when_closed = when_closed;
         shared.read_roots = read_root.clone().into_iter().collect();

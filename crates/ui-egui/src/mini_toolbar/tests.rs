@@ -341,6 +341,50 @@ fn formatting_controls_stack_into_two_rows() {
     assert!(align_left.min.y >= size.max.y, "Align Left ({align_left:?}) must sit strictly below Font Size ({size:?})");
 }
 
+/// #9350: each wheel step in the floating Font box changes the selection's font when the wheel stops.
+#[test]
+fn the_wheel_in_the_floating_font_box_steps_the_font_and_keeps_focus() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().run("format.font", json!({"name": "Inter"})).unwrap();
+    steps(&mut h);
+    let viewport = canvas(&h);
+    let box_node = h
+        .query_all_by_role(Role::ComboBox)
+        .find(|n| viewport.contains_rect(n.rect()) && n.accesskit_node().label().as_deref() == Some("Font"))
+        .expect("the floating toolbar has a Font box");
+    box_node.focus();
+    steps(&mut h);
+
+    let box_focused = |h: &H| {
+        h.query_all_by_role(Role::ComboBox)
+            .find(|n| viewport.contains_rect(n.rect()) && n.accesskit_node().label().as_deref() == Some("Font"))
+            .expect("the floating toolbar has a Font box")
+            .is_focused()
+    };
+    assert!(box_focused(&h), "the floating Font box has the keyboard before the wheel");
+
+    let notch = |h: &mut H, dy| {
+        h.event(egui::Event::PointerMoved(font_box(h).center()));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        crate::test_harness::frames(h, 8);
+    };
+    assert_eq!(format_state(&mut h)["font"], "Inter");
+    notch(&mut h, -1.0);
+    // A notch with a negative delta steps to the next family in the catalog's list after Inter.
+    assert_eq!(format_state(&mut h)["font"], "JetBrains Mono", "one notch steps to the next font");
+    assert!(!h.state().canvas.focused(&h.ctx), "a wheel commit leaves the keyboard in the toolbar");
+    assert!(box_focused(&h), "the floating Font box keeps the keyboard after the first notch");
+    notch(&mut h, 1.0);
+    assert_eq!(format_state(&mut h)["font"], "Inter", "the opposite notch steps back while the box keeps focus");
+    assert!(box_focused(&h), "the floating Font box keeps the keyboard after the second notch");
+}
+
 /// #7482: Hovering the split buttons for highlight and font colour previews their command.
 #[test]
 fn hovering_the_colour_buttons_previews_their_colour() {
@@ -437,6 +481,32 @@ fn the_bar_stays_put_under_an_alignment_preview() {
     hover_at(&mut h, align_right.center());
     assert_eq!(h.state().canvas.command_previewed, Some(("para.alignRight".to_string(), json!({}))));
     assert_eq!(h.state().canvas.mini_anchor, Some(anchor), "the alignment preview must not move the toolbar");
+}
+
+/// #10591: a wide window has room for a second sheet beside the first. Hovering Grow Font
+/// must not move the button out from under the pointer when the larger text spills onto it.
+#[test]
+fn grow_font_waits_for_a_click_before_adding_a_sheet() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("layout.margins", json!({"top":36,"bottom":36,"left":36,"right":36})).unwrap();
+    a.run("layout.size", json!({"width":360,"height":360})).unwrap();
+    a.run("text.insert", json!({"text":"Delivery schedule\nMonday\nTuesday\nWednesday\nThursday\nFriday\nSaturday\nSunday"})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    a.run("format.size", json!({"size":26})).unwrap();
+    let mut h = bar_over_app(a);
+    let sheets = h.state().canvas.laid_page_rects().to_vec();
+    assert_eq!(sheets.len(), 1);
+    let grow = member(&h, "Increase Font Size").unwrap();
+    h.event(egui::Event::PointerMoved(grow.center()));
+    for _ in 0..8 {
+        crate::test_harness::frame(&mut h);
+        assert_eq!(h.state().canvas.laid_page_rects(), sheets, "the preview keeps the sheet in place");
+        assert_eq!(member(&h, "Increase Font Size"), Some(grow));
+    }
+    assert_eq!(format_state(&mut h)["size"], json!(26.0));
+    click_at(&mut h, grow.center());
+    assert_eq!(format_state(&mut h)["size"], json!(28.0));
+    assert_eq!(h.state().canvas.laid_page_rects().len(), 2, "committing the edit adds the second sheet");
 }
 
 /// While a preview is shown the page holds its scroll position, though the previewed text
@@ -651,6 +721,115 @@ fn a_click_on_the_ribbon_puts_the_bar_away_until_the_selection_changes() {
     h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
     steps(&mut h);
     assert!(bar_shown(&h), "a press in the document brings the bar back for the same text");
+}
+
+/// Find selects a match to show it, so no bar covers it (#5017): from a Navigation result, the search box and F3.
+#[test]
+fn a_find_match_gets_no_bar_until_the_next_selection() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().session.view.nav_pane = true;
+    h.state_mut().nav_search_focus = true;
+    steps(&mut h);
+    // Ctrl+F's search box holds the selected text; typing replaces it and goes to the first match.
+    h.event(egui::Event::Text("lazy".into()));
+    steps(&mut h);
+    assert_eq!(h.state().session.selected_text(), "lazy", "the search went to the match");
+    assert!(!bar_shown(&h), "no bar over the match of the search box");
+
+    h.state_mut().run("select.text", json!({"text": "quick"})).unwrap();
+    steps(&mut h);
+    assert!(bar_shown(&h), "the next selection gets the bar");
+    let row = h.query_all_by_label_contains("the lazy dog").map(|n| n.rect()).find(|r| r.right() < canvas(&h).left()).expect("a result row");
+    click_at(&mut h, row.center());
+    assert_eq!(h.state().session.selected_text(), "lazy", "the click went to the result");
+    assert!(!bar_shown(&h), "no bar over a clicked result");
+
+    h.state_mut().run("select.text", json!({"text": "quick"})).unwrap();
+    h.state_mut().canvas.focus_pending = true;
+    steps(&mut h);
+    assert!(bar_shown(&h));
+    press_key(&mut h, egui::Key::F3, Default::default());
+    assert_eq!(h.state().session.selected_text(), "lazy", "F3 went to the match");
+    assert!(!bar_shown(&h), "no bar over F3's match");
+}
+
+/// The search box goes to the first match itself; picking that match's row selects the same text, still to show it.
+#[test]
+fn a_result_row_over_the_selected_match_brings_up_no_bar() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().session.view.nav_pane = true;
+    h.state_mut().nav_search_focus = true;
+    steps(&mut h);
+    h.event(egui::Event::Text("lazy".into()));
+    steps(&mut h);
+    let found = h.state().session.sel.clone();
+    let row = h.query_all_by_label_contains("the lazy dog").map(|n| n.rect()).find(|r| r.right() < canvas(&h).left()).expect("a result row");
+    click_at(&mut h, row.center());
+    assert_eq!(h.state().session.sel, found, "the row is the match already selected");
+    assert!(!bar_shown(&h), "no bar over it");
+
+    // The row stays picked when the document selection moves. Let the double-click interval
+    // expire before returning to it with a single click.
+    h.state_mut().run("select.text", json!({"text": "quick"})).unwrap();
+    h.run_steps(40);
+    assert!(bar_shown(&h));
+    click_at(&mut h, row.center());
+    assert_eq!(h.state().session.sel, found, "a second pick returns to the same match");
+    assert!(!bar_shown(&h), "no bar over the revisited match");
+}
+
+/// Closing Find and Replace leaves its match selected, and Replace the next one: no bar over either.
+#[test]
+fn a_match_of_the_find_dialog_gets_no_bar_when_the_dialog_closes() {
+    for (command, params) in [("edit.findNext", json!({"text": "lazy"})), ("edit.replace", json!({"text": "lazy", "with": "idle"}))] {
+        let mut h = bar_over("brown fox");
+        h.state_mut().run("ui.dialog", json!({"name": "find"})).unwrap();
+        steps(&mut h);
+        h.state_mut().run(command, params).unwrap();
+        press_key(&mut h, egui::Key::Escape, Default::default());
+        assert!(!h.state().modal_open(), "the dialog closed");
+        assert_eq!(h.state().session.selected_text(), "lazy", "{command} went to the match");
+        assert!(!bar_shown(&h), "no bar over the match of {command}");
+    }
+}
+
+/// Ctrl+A over a match that is the whole document selects the same text, and is the user's own selection.
+#[test]
+fn select_all_brings_the_bar_back_over_a_match_that_is_everything() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("lazy")), Default::default());
+    a.run("edit.find", json!({"text": "lazy"})).unwrap();
+    let mut h = bar_over_app(a);
+    assert_eq!(h.state().session.selected_text(), "lazy");
+    assert!(!bar_shown(&h), "no bar over the match");
+    h.state_mut().run("select.all", json!({})).unwrap();
+    steps(&mut h);
+    assert_eq!(h.state().session.selected_text(), "lazy");
+    assert!(bar_shown(&h), "the same text, selected by the user");
+}
+
+/// Shift+End on a match that ends its line selects the same text, and is the user's own selection.
+#[test]
+fn a_keyboard_selection_of_the_same_match_brings_the_bar_back() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("The lazy dog")), Default::default());
+    a.run("edit.find", json!({"text": "dog"})).unwrap();
+    let mut h = bar_over_app(a);
+    h.state_mut().canvas.focus_pending = true;
+    steps(&mut h);
+    assert!(!bar_shown(&h), "no bar over the match");
+    let found = h.state().session.sel.clone();
+    press_key(&mut h, egui::Key::End, egui::Modifiers::SHIFT);
+    assert_eq!(h.state().session.sel, found, "the line ends with the match");
+    assert!(bar_shown(&h), "the same text, selected by the user");
+}
+
+/// A search that finds nothing moves nothing: the selection the user made keeps its bar.
+#[test]
+fn a_find_without_a_match_leaves_the_bar() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().run("edit.find", json!({"text": "nowhere"})).unwrap();
+    steps(&mut h);
+    assert_eq!(h.state().session.selected_text(), "brown fox");
+    assert!(bar_shown(&h), "the bar stays");
 }
 
 /// The ribbon's size list hangs over the page: picking from it is no press in the document, so
@@ -1005,24 +1184,41 @@ fn automatic_and_no_color_preview_on_hover() {
     }
 }
 
-/// A size typed into the bar's size box applies when Enter is pressed. The box's
-/// text was rebuilt from the selection on every pass, so what was typed was gone by then.
+fn type_size(h: &mut H, typed: &str) {
+    let at = size_box(h).center();
+    click_at(h, at);
+    press_key(h, egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.event(egui::Event::Text(typed.into()));
+    steps(h);
+}
+
+/// Enter takes the field's text even when it also matches the start of a listed size.
 #[test]
 fn a_size_typed_into_the_bar_size_box_applies_on_enter() {
     let mut h = bar_over("brown fox");
-    for typed in ["20", "16.5"] {
+    for typed in ["20", "16.5", "4", "4", "1"] {
         h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
         steps(&mut h);
         let selection = h.state().session.sel.clone();
         let before = format_state(&mut h).get("size").and_then(Value::as_f64);
-        let at = size_box(&h).center();
-        click_at(&mut h, at);
-        press_key(&mut h, egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
-        h.event(egui::Event::Text(typed.into()));
-        steps(&mut h);
+        type_size(&mut h, typed);
         assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), before, "typing {typed} alone changes nothing");
         press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), typed.parse::<f64>().ok(), "Enter applies the typed size {typed}");
         assert_eq!(h.state().session.sel, selection, "the selection stays");
     }
+}
+
+#[test]
+fn an_explicit_pick_from_the_filtered_size_box_applies() {
+    let mut h = bar_over("brown fox");
+    type_size(&mut h, "1");
+    press_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(10.5));
+
+    type_size(&mut h, "4");
+    let row = h.get_by_label("48").rect().center();
+    click_at(&mut h, row);
+    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(48.0));
 }
