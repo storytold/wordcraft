@@ -8,7 +8,7 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Parameters for `review.compare`.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one; refused under enforced tracked-changes protection), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one; refused under enforced tracked-changes protection), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked insertions and deletions in both inputs are accepted before diffing"#;
 
 /// Parameters for `review.combine`.
 pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
@@ -59,7 +59,7 @@ const MAX_CHAR_DIFF: usize = 2000;
 
 /// Compare the current document (original, or `original` from a file) with a revised one.
 /// An original under enforced tracked-changes protection is refused. Otherwise,
-/// pre-existing tracked deletions in both inputs are accepted before diffing, and the result shows
+/// pre-existing tracked insertions and deletions in both inputs are accepted before diffing, and the result shows
 /// the differences as tracked insertions, deletions and formatting changes, labelled with `author`. Options Word offers that the comparison can't honour yet (moves, comments,
 /// headers and footers, text boxes) are accepted and listed in the result; tables and fields are
 /// always compared. Footnotes and
@@ -77,12 +77,12 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// Combine revisions from the current document (original, or `original` from a file) with a
-/// revised document without silently accepting pre-existing tracked deletions beforehand.
+/// revised document without accepting the original's pre-existing tracked changes beforehand.
 pub(super) fn combine(s: &mut Session, v: &Value) -> CmdResult {
     compare_impl(s, v, false)
 }
 
-fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult {
+fn compare_impl(s: &mut Session, v: &Value, accept_pending: bool) -> CmdResult {
     // A revised side given as plain text carries no real runs or properties; one opened from a
     // path does. The diff takes the revised formatting only in the latter case.
     let (revised, plain_revised) = if let Some(t) = p::str(v, "text") {
@@ -97,7 +97,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
         return Err(CmdError::Params("`showIn` is \"original\", \"revised\" or \"new\"".into()));
     }
     let original = p::str(v, "original").map(|path| crate::io::open_path(std::path::Path::new(path))).transpose().map_err(CmdError::Failed)?;
-    if accept_deletions {
+    if accept_pending {
         crate::cmd::protect::check_compare_original(original.as_ref().unwrap_or(&s.doc))?;
     }
     if let Some(doc) = original {
@@ -120,15 +120,17 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     let date = crate::cmd::now_iso();
     let mut budget = MAX_COMPARE_CELLS;
     let mut revised = revised;
-    if accept_deletions {
+    if accept_pending {
         accept_tracked_deletions(&mut s.doc);
         accept_tracked_deletions(&mut revised);
+        // The revised side's insertion marks are stripped as its blocks are adopted.
+        accept_tracked_insertions(&mut s.doc);
     }
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
     let ins = (s.doc.revisions.len() - 1) as u32;
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
     let del = (s.doc.revisions.len() - 1) as u32;
-    let preserve_del = (!accept_deletions).then_some(del);
+    let preserve_del = (!accept_pending).then_some(del);
     let mut raw_media = std::mem::take(&mut revised.media);
     let mut media_map = BTreeMap::new();
     let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes, preserve_del);
@@ -816,6 +818,33 @@ fn accept_tracked_deletions(doc: &mut Document) {
     prune_deleted_story_parts(doc, deleted_notes, deleted_boxes);
     doc.prune_text_boxes();
     doc.ensure_nonempty();
+}
+
+/// Accepts all pre-existing tracked insertions across every story and note separator in `doc`,
+/// so content Compare marks deleted is restored by Reject All.
+fn accept_tracked_insertions(doc: &mut Document) {
+    let separators = [&mut doc.footnote_separators, &mut doc.endnote_separators]
+        .into_iter()
+        .flat_map(|s| [&mut s.separator, &mut s.continuation_separator, &mut s.continuation_notice])
+        .flatten();
+    let stories = std::iter::once(&mut doc.body).chain(doc.parts.values_mut().map(|p| &mut p.blocks)).chain(separators);
+    let mut stack: Vec<&mut Arc<Block>> = stories.flatten().collect();
+    while let Some(b) = stack.pop() {
+        let mut has_ins = false;
+        for_each_para(std::slice::from_ref(&*b), |p| has_ins |= p.mark.ins.is_some() || p.runs.iter().any(|r| r.props.ins.is_some()));
+        if !has_ins {
+            continue;
+        }
+        match Arc::make_mut(b) {
+            Block::Para(p) => {
+                p.mark.ins = None;
+                p.runs.iter_mut().for_each(|r| r.props.ins = None);
+                p.normalize();
+                p.touch();
+            }
+            Block::Table(t) => stack.extend(t.rows.iter_mut().flat_map(|r| &mut r.cells).flat_map(|c| &mut c.blocks)),
+        }
+    }
 }
 
 /// Paired, inserted, and deleted footnote/endnote IDs resolved by [`prepare_notes`].
