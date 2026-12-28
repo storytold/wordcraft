@@ -208,9 +208,104 @@ pub fn report() -> Document {
     d
 }
 
+/// A timetable with room for notes in the last column. A longer plan
+/// repeats the column headings when the table runs onto another page.
+fn schedule(width: f32, rows: &[[&str; 3]]) -> Block {
+    let mut table = Table::new(rows.len(), 3, width);
+    table.props.style = Some("GridTable4AccentBlue".into());
+    table.grid = vec![width * 0.18, width * 0.30, width * 0.52];
+    for (i, (row, values)) in table.rows.iter_mut().zip(rows).enumerate() {
+        row.props.header = i == 0;
+        for ((cell, text), &w) in row.cells.iter_mut().zip(values).zip(&table.grid) {
+            cell.props.width = Some(w);
+            cell.blocks = vec![para_block(para(text))];
+        }
+    }
+    Block::Table(table)
+}
+
+/// An original geography lesson with a timed activity and a check for understanding.
+pub fn lesson_plan() -> Document {
+    let mut d = Document::new();
+    let blocks = [
+        Block::Para(styled("Reading a map", "Title")),
+        Block::Para(styled("Geography · 45 minutes · [Class and date]", "Subtitle")),
+        Block::Para(styled("Learning goal", "Heading1")),
+        Block::Para(para("Use a map key and compass directions to describe a route that a partner can follow.")),
+        Block::Para(styled("Materials", "Heading1")),
+        Block::Para(para("Give each pair two copies of a neighborhood map, a pencil and a ruler.")),
+        Block::Para(styled("Lesson sequence", "Heading1")),
+        schedule(
+            d.last_section.text_width(),
+            &[
+                ["Time", "Activity", "What students do"],
+                ["5 min", "Find north", "Locate the compass rose and identify two symbols in the key."],
+                ["10 min", "Plan a route", "Draw a route from the library to the park. Keep the second map blank."],
+                ["20 min", "Test in pairs", "Give directions aloud. A partner traces the route on the second map."],
+                ["10 min", "Compare maps", "Mark where the routes diverged and rewrite one instruction."],
+            ],
+        ),
+        Block::Para(styled("Exit question", "Heading1")),
+        Block::Para(para("Which landmark made your route easier to follow, and why?")),
+        Block::Para(styled("Notes for next time", "Heading1")),
+        Block::Para(para("[Record a direction or symbol to revisit.]")),
+    ];
+    d.body = blocks.into_iter().map(Arc::new).collect();
+    d
+}
+
+/// An original day-trip outline with travel times, directions and a backup plan.
+pub fn itinerary() -> Document {
+    let mut d = Document::new();
+    let blocks = [
+        Block::Para(styled("A day by the river", "Title")),
+        Block::Para(styled("[Destination] · [Travel date] · [Group name]", "Subtitle")),
+        Block::Para(styled("Before departure", "Heading1")),
+        Block::Para(para("Confirm the train times, download the route map and share the meeting point with the group.")),
+        Block::Para(styled("Day trip schedule", "Heading1")),
+        schedule(
+            d.last_section.text_width(),
+            &[
+                ["Time", "Stop", "Directions and reminders"],
+                ["08:30", "Central station", "Meet by the ticket desk. Check the platform before boarding."],
+                ["10:00", "Riverside trail", "Take the east exit and follow the signs to the footbridge."],
+                ["12:30", "Market square", "Lunch break. Meet again at the clock tower at 13:30."],
+                ["14:00", "River museum", "Use the group entrance facing the water. Bring the booking code."],
+                ["16:45", "Return train", "Leave the museum by 16:15 and walk back along the river."],
+            ],
+        ),
+        Block::Para(styled("Reservations", "Heading1")),
+        Block::Para(para("Rail tickets [Reference]    ·    Museum [Booking code]")),
+        Block::Para(styled("Backup plan", "Heading1")),
+        Block::Para(para("[Add an indoor route for wet weather and the next train home.]")),
+    ];
+    d.body = blocks.into_iter().map(Arc::new).collect();
+    d
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planning_templates_keep_their_editable_schedules_after_saving() {
+        for template in ["lesson-plan", "itinerary"] {
+            let mut session = crate::Session::new(Document::new());
+            session.run("file.new", &serde_json::json!({"template":template})).unwrap();
+            let bytes = crate::io::save_bytes("plan.docx", &session.doc).unwrap();
+            let reopened = crate::io::open_bytes("plan.docx", &bytes).unwrap();
+            let table = reopened
+                .body
+                .iter()
+                .find_map(|block| match &**block {
+                    Block::Table(t) => Some(t),
+                    _ => None,
+                })
+                .expect("an editable schedule");
+            assert!(table.rows.len() > 1 && table.rows[0].props.header);
+            assert!(reopened.body.iter().any(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Heading1"))));
+        }
+    }
 
     #[test]
     fn samples_are_valid() {

@@ -6,6 +6,8 @@ Every non-code asset in this repository (fonts, icons, images, example documents
 
 The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Generated-in-code art is original and has no file to list: the sample documents and templates (`crates/engine/src/sample.rs`), the table and style previews, and theme colours (`crates/engine/src/cmd/design.rs`).
 
+The Lesson plan and Travel itinerary templates in `crates/engine/src/sample.rs` are original text and tables written in Rust by WordCraft contributors for #6855, licensed under MIT OR Apache-2.0.
+
 | Asset | Author | Source | Licence | Notes |
 |---|---|---|---|---|
 | `egui` dependency: `epaint_default_fonts/fonts/egui-icons.ttf` | John Slegers (emoji-icon-font) | https://github.com/storytold/egui/blob/173cc7375d35dc5fbc5b5d0994fdf787f547c5d1/crates/epaint_default_fonts/fonts/egui-icons.txt; original https://github.com/jslegers/emoji-icon-font | MIT (full copyright and permission text in NOTICE) | Small egui special-icon subset; embedded by default_fonts, retained in FontDefinitions::default() |
