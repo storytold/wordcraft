@@ -1812,15 +1812,111 @@ fn a_picked_file_that_fails_is_named_and_the_others_open() {
 }
 
 /// A whole folder selected by mistake is bounded: the files past MAX_DOCUMENTS_PER_PICK are not
-/// tried, and the result and the status line say how many were skipped.
+/// opened, whether the picker answers with paths or with bytes, and the result and the status
+/// line say how many were skipped. Every file that was tried opened, so that is no failure.
 #[test]
 fn a_huge_document_selection_is_capped() {
-    let (mut a, _) = async_app();
+    let dir = scratch("open-capped");
     let extra = 7;
-    let picked: Vec<(String, Value)> =
-        (0..MAX_DOCUMENTS_PER_PICK + extra).map(|i| format!("/nonexistent/d{i}.docx")).map(|p| (p.clone(), json!({"path": p}))).collect();
-    let document = a.session.document_id();
-    let error = a.open_documents(document, picked).unwrap_err();
-    assert!(error.contains(&extra.to_string()) && error.contains("skipped"), "{error}");
-    assert!(!error.contains(&format!("d{MAX_DOCUMENTS_PER_PICK}.docx")), "a skipped file was not tried: {error}");
+    let names: Vec<String> = (0..MAX_DOCUMENTS_PER_PICK + extra).map(|i| format!("d{i}.txt")).collect();
+    let paths = text_files(&dir, &names.iter().map(String::as_str).collect::<Vec<_>>());
+    let contents: Vec<(String, Vec<u8>)> = names.iter().map(|name| (format!("web-{name}"), format!("Web text of {name}").into_bytes())).collect();
+    for answer in [picked(&paths.iter().map(String::as_str).collect::<Vec<_>>()), Picked::Contents(contents)] {
+        let (mut a, files) = async_app();
+        typed(&mut a);
+        let before = a.session.documents().len();
+        a.open_dialog();
+        files.answer(answer);
+        let result = a.poll_file_dialog().unwrap().unwrap();
+        assert_eq!(a.session.documents().len(), before + MAX_DOCUMENTS_PER_PICK, "the files past the cap were not opened");
+        let texts = open_texts(&mut a);
+        assert!(!texts.iter().any(|t| t.contains(&format!("ext of d{MAX_DOCUMENTS_PER_PICK}.txt"))), "a skipped file was not tried");
+        assert_eq!(result["skipped"], json!(extra));
+        let status = a.status.as_ref().expect("the skipped files are mentioned");
+        assert!(status.text.contains(&extra.to_string()) && status.text.contains("skipped"), "{}", status.text);
+        assert!(!matches!(status.tone, craft::theme::variant::Tone::Bad), "nothing went wrong: {}", status.text);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A password-protected document at `path` holding `text`.
+fn protected_file(dir: &std::path::Path, name: &str, text: &str) -> String {
+    let path = dir.join(name).to_string_lossy().into_owned();
+    let mut s = Session::new(wordcraft_doc::Document::from_text(text));
+    s.run("file.save", &json!({"path": path, "password": "fixture-memo"})).unwrap();
+    path
+}
+
+/// Protected files among several picked ones are not lost (#2158): a password prompt opened in
+/// the middle of the opens would be cancelled by the next one, so none opens, and the result and
+/// the status line name each as a file to open on its own. When every file is protected the pick
+/// is an error, not a quiet success.
+#[test]
+fn protected_files_in_a_pick_of_several_are_named_not_dropped() {
+    let dir = scratch("open-several-protected");
+    let locked = [protected_file(&dir, "locked.docx", "Locked one"), protected_file(&dir, "sealed.docx", "Locked two")];
+    let good = text_files(&dir, &["good.txt"]);
+    let (mut a, files) = async_app();
+    a.open_dialog();
+    answer_all(&files, &[&locked[0], &locked[1], &good[0]]);
+    let result = a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(result["needsPassword"], json!(["locked.docx", "sealed.docx"]));
+    assert_eq!(result["opened"], json!(1));
+    assert!(open_texts(&mut a).iter().any(|t| t.contains("Text of good.txt")), "the readable file opened");
+    let status = status_text(&a);
+    assert!(status.contains("locked.docx") && status.contains("sealed.docx"), "{status}");
+    assert!(!status.contains("1 files"), "{status}");
+    assert!(a.dialog_host.open_dialogs().is_empty(), "no prompt that the next open would cancel");
+
+    a.open_dialog();
+    answer_all(&files, &[&locked[0], &locked[1]]);
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert!(error.contains("locked.docx") && error.contains("sealed.docx"), "{error}");
+    assert_eq!(status_text(&a), error);
+
+    // One picked file still asks for its password.
+    a.open_dialog();
+    answer_all(&files, &[&locked[0]]);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"], json!("password"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The browser's picker: a protected file followed by a readable one. The readable one opens and
+/// the protected one is named, instead of its prompt being closed by the change of document.
+#[test]
+fn a_protected_file_before_a_readable_one_is_named_in_the_browser() {
+    let dir = scratch("open-contents-protected");
+    let locked = std::fs::read(protected_file(&dir, "locked.docx", "Locked one")).unwrap();
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.open_dialog();
+    files.answer(Picked::Contents(vec![("locked.docx".into(), locked), ("b.txt".into(), b"Web beta".to_vec())]));
+    let result = a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(result["needsPassword"], json!(["locked.docx"]));
+    assert!(open_texts(&mut a).iter().any(|t| t.contains("Web beta")));
+    assert!(status_text(&a).contains("locked.docx"), "{}", status_text(&a));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The browser's picker hands a file it would not read (the pick's bytes past its limit) over
+/// with no bytes. It is named as not opened; it is not a blank document under the file's name
+/// counted as opened, in a pick of several or of one.
+#[test]
+fn a_picked_file_the_browser_did_not_read_is_not_opened_as_a_blank_document() {
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    let before = a.session.documents().len();
+    a.open_dialog();
+    files.answer(Picked::Contents(vec![("a.txt".into(), b"Web alpha".to_vec()), ("huge.docx".into(), Vec::new())]));
+    let result = a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(result["failed"], json!(["huge.docx"]));
+    assert_eq!(result["opened"], json!(1));
+    assert_eq!(a.session.documents().len(), before + 1, "only the file that was read is open");
+    assert!(status_text(&a).contains("huge.docx"), "{}", status_text(&a));
+
+    a.open_dialog();
+    files.answer(Picked::Contents(vec![("huge.docx".into(), Vec::new())]));
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert!(error.contains("huge.docx"), "{error}");
+    assert_eq!(a.session.documents().len(), before + 1, "nothing opened");
 }

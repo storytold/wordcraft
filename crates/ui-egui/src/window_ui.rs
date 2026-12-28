@@ -187,6 +187,7 @@ impl WordApp {
             // The current command's origin, set and cleared around it.
             ime_origin: _,
             user_origin: _,
+            opening_several: _,
             native_scale: _,
             software_drawing: _,
             auto_scale_limit: _,

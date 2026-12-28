@@ -27,6 +27,13 @@ const MAX_FONTS_PER_PICK: usize = 2000;
 /// mistake must not bury the desktop in windows.
 const MAX_DOCUMENTS_PER_PICK: usize = 50;
 
+/// Drop the picked documents past [`MAX_DOCUMENTS_PER_PICK`]; returns how many were dropped.
+fn cap_documents<T>(picked: &mut Vec<T>) -> usize {
+    let skipped = picked.len().saturating_sub(MAX_DOCUMENTS_PER_PICK);
+    picked.truncate(MAX_DOCUMENTS_PER_PICK);
+    skipped
+}
+
 /// Picture suffixes shared by native/web choosers, drop dispatch and copied-file paste.
 pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "wmf", "emf"];
 const DOCUMENTS: &[&str] =
@@ -364,11 +371,12 @@ impl WordApp {
 
     /// Do what the dialog was for with the picked paths (none: the user cancelled). Add Font and
     /// File › Open take more than one; the others use the first.
-    fn finish_picks(&mut self, after: AfterPick, picked: Vec<String>) -> Result<Value, String> {
+    fn finish_picks(&mut self, after: AfterPick, mut picked: Vec<String>) -> Result<Value, String> {
         match after {
             AfterPick::Font if !picked.is_empty() => self.add_fonts(picked.into_iter().map(|p| (p.clone(), json!({"path": p}))).collect()),
             AfterPick::OpenDocument { document } if picked.len() > 1 => {
-                self.open_documents(document, picked.into_iter().map(|p| (p.clone(), json!({"path": p}))).collect())
+                let skipped = cap_documents(&mut picked);
+                self.open_documents(document, picked.into_iter().map(|p| (p.clone(), Ok(json!({"path": p})))).collect(), skipped)
             }
             after => self.finish_pick(after, picked.into_iter().next()),
         }
@@ -386,9 +394,24 @@ impl WordApp {
                 let fonts = files.into_iter().map(|(name, bytes)| (name.clone(), json!({"name": name, "data": base64_encode(&bytes)}))).collect();
                 self.add_fonts(fonts)
             }
-            AfterPick::OpenDocument { document } if files.len() > 1 => {
-                let documents = files.into_iter().map(|(name, bytes)| (name.clone(), json!({"path": name, "data": base64_encode(&bytes)}))).collect();
-                self.open_documents(document, documents)
+            // The picker that takes several files hands one it would not read (the pick's bytes
+            // past its limit) over with no bytes, as it does an empty file. `file.open` would open
+            // either as a blank document under the file's name: say the file didn't open instead.
+            AfterPick::OpenDocument { document } if files.len() > 1 || files.iter().any(|(_, bytes)| bytes.is_empty()) => {
+                // The cap first: a skipped file's bytes are never encoded.
+                let skipped = cap_documents(&mut files);
+                let documents = files
+                    .into_iter()
+                    .map(|(name, bytes)| {
+                        let params = if bytes.is_empty() {
+                            Err(tl!("the file is empty or too large to open").to_string())
+                        } else {
+                            Ok(json!({"path": name, "data": base64_encode(&bytes)}))
+                        };
+                        (name, params)
+                    })
+                    .collect();
+                self.open_documents(document, documents, skipped)
             }
             after => {
                 let (name, bytes) = files.swap_remove(0);
@@ -409,61 +432,87 @@ impl WordApp {
 
     /// Open each of several files picked in File › Open as a document of its own (#2158), in the
     /// order the dialog gave them and going on past the ones that fail. Each is its display name
-    /// and the `file.open` params that read it, so every file follows the rule one picked file
-    /// does: the first replaces an untouched blank document in the window that asked, and the
-    /// others open beside it (a file that is already open comes forward instead). One status line
-    /// says which files didn't open; an error when none did.
-    fn open_documents(&mut self, document: u64, mut files: Vec<(String, Value)>) -> Result<Value, String> {
-        let skipped = files.len().saturating_sub(MAX_DOCUMENTS_PER_PICK);
-        files.truncate(MAX_DOCUMENTS_PER_PICK);
+    /// and the `file.open` params that read it (or why it can't be tried), so every file follows
+    /// the rule one picked file does: the first replaces an untouched blank document in the window
+    /// that asked, and the others open beside it (a file that is already open comes forward
+    /// instead). A protected file is not asked for its password here, because the next open would
+    /// cancel the prompt: it is named as one to open on its own. One status line says which files
+    /// didn't open and how many of a selection past the cap were `skipped`; an error when none did.
+    fn open_documents(&mut self, document: u64, files: Vec<(String, Result<Value, String>)>, skipped: usize) -> Result<Value, String> {
         // The answer arrives while any window draws: start from the document that asked.
         if document != self.session.document_id() && self.session.is_open(document) {
             self.show_document(document)?;
         }
+        let file_name = |path: &str| std::path::Path::new(path).file_name().map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
         let total = files.len();
-        let (mut opened, mut failed) = (0usize, Vec::new());
+        let (mut opened, mut failed, mut protected) = (0usize, Vec::new(), Vec::new());
         for (path, params) in files {
-            match self.run("file.open", params) {
-                // A protected file asks for its password in a prompt of its own and opens from there.
-                Ok(result) if result.get("pending").is_some() => {}
+            let was = std::mem::replace(&mut self.opening_several, true);
+            let result = params.and_then(|params| self.run("file.open", params));
+            self.opening_several = was;
+            match result {
+                // Whatever else an open waits for, the file is not open: don't count it as opened.
+                Ok(result) if result.get("pending").is_some() => failed.push((path, tl!("it is waiting for an answer").to_string())),
                 Ok(_) => opened += 1,
+                Err(e) if wordcraft_engine::io::needs_password(&e) => protected.push(file_name(&path)),
                 Err(e) => failed.push((path, e)),
             }
         }
         // Backstage hides the status bar and the documents: leave it, as one opened file does.
         self.ui.backstage = false;
-        let file_name = |path: &str| std::path::Path::new(path).file_name().map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
         let names: Vec<String> = failed.iter().map(|(path, _)| file_name(path)).collect();
+        let listed = |names: &[String]| {
+            let shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            if names.len() > 3 {
+                let more = (names.len() - 3).to_string();
+                crate::i18n::fmt(tl!("{names} and {n} more"), &[("names", &shown), ("n", &more)])
+            } else {
+                shown
+            }
+        };
+        let opened_text = || {
+            if opened == 1 { tl!("Opened 1 file").to_string() } else { crate::i18n::fmt(tl!("Opened {n} files"), &[("n", &opened.to_string())]) }
+        };
+        // Whether the status line already shows `msg` as it stands.
+        let mut shown = false;
         let mut msg = None;
         if let [(path, error)] = failed.as_slice() {
             // One failure keeps its cause; an open after it must not hide it.
             msg = Some(self.report_open_failure(path, error));
+            shown = true;
         } else if !failed.is_empty() {
             let (n, count) = (opened.to_string(), total.to_string());
-            let mut shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-            if names.len() > 3 {
-                let more = (names.len() - 3).to_string();
-                shown = crate::i18n::fmt(tl!("{names} and {n} more"), &[("names", &shown), ("n", &more)]);
-            }
             msg = Some(crate::i18n::fmt(
                 tl!("Opened {n} of {count} files; couldn't open: {names}"),
-                &[("n", &n), ("count", &count), ("names", &shown)],
+                &[("n", &n), ("count", &count), ("names", &listed(&names))],
             ));
+        }
+        if !protected.is_empty() {
+            let said = msg.unwrap_or_else(opened_text);
+            let key = if protected.len() == 1 {
+                tl!("{added}; {names} needs a password: open it on its own")
+            } else {
+                tl!("{added}; these need a password, open each on its own: {names}")
+            };
+            msg = Some(crate::i18n::fmt(key, &[("added", &said), ("names", &listed(&protected))]));
+            shown = false;
         }
         if skipped > 0 {
             let (n, max) = (skipped.to_string(), MAX_DOCUMENTS_PER_PICK.to_string());
-            let said = msg.unwrap_or_else(|| crate::i18n::fmt(tl!("Opened {n} files"), &[("n", &opened.to_string())]));
+            let said = msg.unwrap_or_else(opened_text);
             msg = Some(crate::i18n::fmt(tl!("{added}; {n} skipped (limit {max})"), &[("added", &said), ("n", &n), ("max", &max)]));
+            shown = false;
         }
         if let Some(msg) = &msg
-            && (failed.len() != 1 || skipped > 0)
+            && !shown
         {
-            self.status_bad(msg.clone());
+            // Skipped files alone are no failure: every file that was tried opened.
+            if failed.is_empty() && protected.is_empty() { self.status(msg.clone()) } else { self.status_bad(msg.clone()) }
         }
-        if failed.len() == total {
+        if opened == 0 {
             return Err(msg.unwrap_or_default());
         }
-        Ok(json!({"opened": opened, "failed": names, "skipped": skipped}))
+        Ok(json!({"opened": opened, "failed": names, "needsPassword": protected, "skipped": skipped}))
     }
 
     /// Add each picked font file, going on past the ones that fail, and say how it went in one

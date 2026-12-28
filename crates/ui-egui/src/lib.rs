@@ -566,6 +566,9 @@ pub struct WordApp {
     /// Whether the current command is a user's ([`WordApp::run`]), not a script's or an agent's
     /// ([`WordApp::execute`]): only a user's command opens the dialog an engine request asks for.
     pub(crate) user_origin: bool,
+    /// Whether File › Open is opening several picked files: a protected one then asks for no
+    /// password, because a prompt opened among other opens is cancelled by the next of them.
+    pub(crate) opening_several: bool,
     /// Read Aloud: the start of the sentence the caret was last moved to, and the last error shown.
     pub(crate) read_aloud_at: Option<wordcraft_engine::doc::Pos>,
     pub(crate) read_aloud_error: Option<String>,
