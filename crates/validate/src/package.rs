@@ -103,15 +103,19 @@ pub(crate) struct Entry {
     pub content_unavailable: bool,
 }
 
+const CT_SEEN_XML: u8 = 1 << 0;
+const CT_SEEN_NON_XML: u8 = 1 << 1;
+const CT_SEEN_NON_SKIPPED_CP: u8 = 1 << 2;
+const CT_SEEN_NON_NATIVE_INK: u8 = 1 << 3;
+
 /// One validated manifest entry: the normalized content-type string (`type/subtype` lowercased,
 /// `;...` parameters preserved verbatim), whether its last-wins essence denotes XML (`+xml`,
-/// `text/xml`, or `application/xml`), and whether any declaration for the same key denoted XML or
-/// non-XML (accumulated at parse time for O(1) conflict queries).
+/// `text/xml`, or `application/xml`), and parse-time flags accumulated across all declarations
+/// for the same key (for O(1) order-independent XML classification and exemption coverage queries).
 struct ContentTypeEntry {
     value: String,
     is_xml: bool,
-    seen_xml: bool,
-    seen_non_xml: bool,
+    flags: u8,
 }
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
@@ -249,11 +253,35 @@ impl ContentTypes {
         let entry = self.entry(part)?;
         #[cfg(test)]
         xml_classification_probe::record_visit();
-        match (entry.seen_xml, entry.seen_non_xml) {
+        match ((entry.flags & CT_SEEN_XML) != 0, (entry.flags & CT_SEEN_NON_XML) != 0) {
             (true, false) => Some(true),
             (false, true) => Some(false),
             _ => None,
         }
+    }
+
+    /// Order-independent exemption coverage for a `customXml` target on a complete manifest:
+    /// returns `(skipped_text_xml_covers_all, native_ink_covers_all)`, where each flag is true
+    /// iff every selecting declaration for `part` either already matches `application/xml` or is
+    /// exempted by that `contentPart` flavor (`text/xml` for skipped `w:contentPart`, or
+    /// `application/inkml+xml` for native `w14:contentPart`).
+    pub(crate) fn custom_xml_exemption_coverage(&self, part: &str) -> (bool, bool) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "order-independent parse-time exemption coverage flags for one customXml target part";
+            loss: "incomplete manifest or undeclared part";
+            fallback: "return (false, false) when manifest is incomplete or part is undeclared so callers stay conservative";
+            package_loss: "independent";
+        }
+
+        if self.incomplete {
+            return (false, false);
+        }
+        let Some(entry) = self.entry(part) else {
+            return (false, false);
+        };
+        ((entry.flags & CT_SEEN_NON_SKIPPED_CP) == 0, (entry.flags & CT_SEEN_NON_NATIVE_INK) == 0)
     }
 }
 
@@ -2846,8 +2874,7 @@ fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
     values.entry(pending.key.clone()).or_default().insert(pending.entry.value.clone());
     if let Some(prev) = map.insert(pending.key.clone(), pending.entry) {
         if let Some(curr) = map.get_mut(&pending.key) {
-            curr.seen_xml |= prev.seen_xml;
-            curr.seen_non_xml |= prev.seen_non_xml;
+            curr.flags |= prev.flags;
         }
         dups.insert(pending.key);
     }
@@ -2989,7 +3016,16 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
     } else {
         media_raw.to_ascii_lowercase()
     };
-    Some(ContentTypeEntry { value, is_xml, seen_xml: is_xml, seen_non_xml: !is_xml })
+    let mut flags = if is_xml { CT_SEEN_XML } else { CT_SEEN_NON_XML };
+    if value != XML_CONTENT_TYPE {
+        if !value.eq_ignore_ascii_case("text/xml") {
+            flags |= CT_SEEN_NON_SKIPPED_CP;
+        }
+        if !value.eq_ignore_ascii_case("application/inkml+xml") {
+            flags |= CT_SEEN_NON_NATIVE_INK;
+        }
+    }
+    Some(ContentTypeEntry { value, is_xml, flags })
 }
 
 /// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.
