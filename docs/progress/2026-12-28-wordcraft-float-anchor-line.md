@@ -1,0 +1,1 @@
+- 2026-12-28 · A floating object anchored after a picture as wide as the column stays on the picture's page, instead of moving to the next one with its anchor.

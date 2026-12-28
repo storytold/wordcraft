@@ -187,3 +187,14 @@ fn glue_runs_of_sized_objects_before_text() {
     assert_eq!(glued("OO_"), "|||");
     assert_eq!(glued("TOT"), "|-|");
 }
+
+#[test]
+fn a_floating_object_anchored_after_a_picture_as_wide_as_the_column_stays_on_its_line() {
+    // A cover: a picture of the whole page, then text boxes anchored after it. The anchor takes no
+    // room, so it doesn't start a line, which would send its object to the next page.
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::InFrontOfText, ..Default::default() };
+    let objects = [(0, picture(400.1, 50.0, Default::default())), (0, picture(80.0, 40.0, float))];
+    // Inserted from the end at one offset: the picture comes first.
+    assert_eq!(lines_of("", &objects, Some(400.0)), ["OO"]);
+    assert_eq!(lines_of("word", &objects, Some(400.0)), ["OO", "TTTT"]);
+}

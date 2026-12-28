@@ -1255,7 +1255,9 @@ impl Scan {
         let fits = absorbs
             || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + 0.01
             || c.kind == ClKind::Space
-            || c.kind == ClKind::Marker;
+            // Takes no room: a floating object anchored after a picture as wide as the page stays
+            // on its line, and so on its page.
+            || !takes_room(c);
         if !fits && pl.is_edit_boundary(c.start) {
             if (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
                 self.wrap(bk, pl);
