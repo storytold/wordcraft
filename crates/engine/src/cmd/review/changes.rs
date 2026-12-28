@@ -1,4 +1,8 @@
-use super::{CmdError, CmdResult, InlineObject, Paragraph, Pos, Selection, Session, StoryRef, Value, fmt_revisions, json, p, pos_json, sel_result};
+use super::comments::reading_order;
+use super::{
+    BTreeMap, CmdError, CmdResult, InlineObject, Paragraph, PartKind, Pos, Selection, Session, StoryRef, Value, fmt_revisions, json, p, pos_json,
+    sel_result,
+};
 
 #[derive(Clone, Copy)]
 enum Resolution<'a> {
@@ -319,7 +323,7 @@ fn run_kind(doc: &wordcraft_doc::Document, ins: Option<u32>, del: Option<u32>) -
 pub fn move_changes(s: &Session) -> Vec<(Pos, String, bool)> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
-    for c in changes(s) {
+    for c in body_changes(s) {
         let from = match c.kind {
             "moveFrom" => true,
             "moveTo" => false,
@@ -1197,9 +1201,27 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     if next { select_next_unresolved(s) } else { sel_result(s) }
 }
 
-fn changes(s: &Session) -> Vec<Change> {
+/// Balloons describe only the body. The Reviewing Pane and navigation also include the
+/// notes readers can reach, in reference order even when their part ids run backwards.
+fn review_changes(s: &Session) -> (Vec<Change>, BTreeMap<StoryRef, usize>) {
+    let mut list = body_changes(s);
+    let mut rank = BTreeMap::from([(StoryRef::Body, 0)]);
+    let note = |part: &wordcraft_doc::Part| matches!(part.kind, PartKind::Footnote | PartKind::Endnote);
+    if s.doc.parts.values().any(note) {
+        for story in s.doc.shown_stories() {
+            if let StoryRef::Part(id) = story
+                && s.doc.parts.get(&id).is_some_and(note)
+            {
+                rank.insert(story, rank.len());
+                story_changes(s, story, &mut list);
+            }
+        }
+    }
+    (list, rank)
+}
+
+fn body_changes(s: &Session) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
-    let mk = |path: &wordcraft_doc::Path, off| Pos { story: StoryRef::Body, path: path.clone(), off };
     // Style-definition changes sit at the start of the document, as Word shows them.
     let start = s.doc.start_of(StoryRef::Body);
     for st in &s.doc.styles.styles {
@@ -1207,12 +1229,22 @@ fn changes(s: &Session) -> Vec<Change> {
             out.push(Change { style: Some(st.id.clone()), ..Change::format(start.clone(), start.clone(), rev, props) });
         }
     }
-    for path in s.doc.para_paths(StoryRef::Body) {
-        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+    story_changes(s, StoryRef::Body, &mut out);
+    if let Some(ch) = &s.doc.last_section.fmt_change {
+        let end = s.doc.end_of(StoryRef::Body);
+        out.push(Change::format(end.clone(), end, ch.rev, fmt_revisions::section_diff(&s.doc.last_section)));
+    }
+    out
+}
+
+fn story_changes(s: &Session, story: StoryRef, out: &mut Vec<Change>) {
+    let mk = |path: &wordcraft_doc::Path, off| Pos { story, path: path.clone(), off };
+    for path in s.doc.para_paths(story) {
+        let Some(p) = s.doc.para(story, &path) else { continue };
         // A table's, row's and cell's changes sit at the start of the cell's first paragraph.
         // At the cell's first paragraph of its own: after a nested table that starts the cell, say.
         if let Some((tp, r, c)) = path.cell()
-            && let Some(t) = s.doc.table(StoryRef::Body, &tp)
+            && let Some(t) = s.doc.table(story, &tp)
             && let Some(cell) = t.rows.get(r).and_then(|x| x.cells.get(c))
             && cell.blocks.iter().position(|b| b.as_para().is_some()) == Some(path.last())
         {
@@ -1277,23 +1309,18 @@ fn changes(s: &Session) -> Vec<Change> {
             let end = mk(&path, p.len());
             out.push(Change::format(end.clone(), end, ch.rev, fmt_revisions::char_diff(&p.mark)));
         }
-        out.extend(mark_change(s, StoryRef::Body, &path));
+        out.extend(mark_change(s, story, &path));
         if let Some(ch) = p.section.as_ref().and_then(|x| x.fmt_change.as_ref().map(|ch| (ch.rev, x))) {
             let end = mk(&path, p.len());
             out.push(Change::format(end.clone(), end, ch.0, fmt_revisions::section_diff(ch.1)));
         }
     }
-    if let Some(ch) = &s.doc.last_section.fmt_change {
-        let end = s.doc.end_of(StoryRef::Body);
-        out.push(Change::format(end.clone(), end, ch.rev, fmt_revisions::section_diff(&s.doc.last_section)));
-    }
-    out
 }
 
 /// The formatting changes in the body, for balloons: (position, author, properties set, style id).
 /// Style identity is presentation metadata; the serialized revision properties remain unchanged.
 pub fn format_changes(s: &Session) -> Vec<(Pos, String, Vec<Value>, Option<String>)> {
-    changes(s)
+    body_changes(s)
         .into_iter()
         .filter(|c| c.kind == "format")
         .map(|c| {
@@ -1411,15 +1438,16 @@ pub fn has_deletions(doc: &wordcraft_doc::Document) -> bool {
 }
 
 pub(super) fn nav_change(s: &mut Session, dir: i32) -> CmdResult {
-    let list = changes(s);
+    let (list, rank) = review_changes(s);
     let caret = s.sel.ordered();
+    let other = |c: &Change| c.a != caret.0 || c.b != caret.1;
     // From a navigated style change, the one next to it in the list (they share their anchor).
     let at = navigated_target(s).and_then(|t| list.iter().position(|c| is_target(c, &t)));
     let t = match at {
         Some(i) if dir > 0 && i + 1 < list.len() => list.get(i + 1),
         Some(i) if dir < 0 && i > 0 => list.get(i - 1),
-        _ if dir > 0 => list.iter().find(|c| c.a >= caret.1 && (c.a > caret.0 || c.b > caret.1)).or(list.first()),
-        _ => list.iter().rev().find(|c| c.b <= caret.0 && (c.b < caret.1 || c.a < caret.0)).or(list.last()),
+        _ if dir > 0 => list.iter().find(|c| reading_order(&rank, &c.a, &caret.1).is_ge() && other(c)).or(list.first()),
+        _ => list.iter().rev().find(|c| reading_order(&rank, &c.b, &caret.0).is_le() && other(c)).or(list.last()),
     };
     if let Some(c) = t {
         select_change(s, c);
@@ -1431,16 +1459,16 @@ pub(super) fn nav_change(s: &mut Session, dir: i32) -> CmdResult {
 /// one that starts and ends there (an empty paragraph's, a paragraph mark's or a table's
 /// formatting), else the first change in the document.
 fn select_next_unresolved(s: &mut Session) -> CmdResult {
-    let list = changes(s);
+    let (list, rank) = review_changes(s);
     let caret = s.sel.ordered().0;
-    if let Some(c) = list.iter().find(|c| c.a >= caret).or(list.first()) {
+    if let Some(c) = list.iter().find(|c| reading_order(&rank, &c.a, &caret).is_ge()).or(list.first()) {
         select_change(s, c);
     }
     sel_result(s)
 }
 
 pub(super) fn list_changes(s: &mut Session, _: &Value) -> CmdResult {
-    let list = changes(s);
+    let (list, _) = review_changes(s);
     Ok(Value::Array(
         list.iter()
             .map(|c| {

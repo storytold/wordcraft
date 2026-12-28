@@ -398,7 +398,7 @@ pub fn comment_list(s: &Session) -> Vec<(u32, Option<Pos>)> {
 
 /// Where `x` comes against `y` in reading order: the story's place in `Document::shown_stories`,
 /// then the place in the story.
-fn reading_order(rank: &BTreeMap<StoryRef, usize>, x: &Pos, y: &Pos) -> std::cmp::Ordering {
+pub(super) fn reading_order(rank: &BTreeMap<StoryRef, usize>, x: &Pos, y: &Pos) -> std::cmp::Ordering {
     (rank.get(&x.story), &x.path, x.off).cmp(&(rank.get(&y.story), &y.path, y.off))
 }
 

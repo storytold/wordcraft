@@ -820,6 +820,50 @@ fn a_file_date_is_written_as_read() {
     }
 }
 
+/// #12446: follow the references even if the second note was created first.
+#[test]
+fn review_navigates_note_revisions_in_reading_order_after_docx_round_trip() {
+    use wordcraft_doc::{Path, Pos, Revision, RevisionKind, StoryRef};
+
+    let mut s = Session::new(Document::from_text("Body A B C"));
+    let mut note = |command: &str, off, text: &str| {
+        s.run("caret.set", &json!({"pos": Pos::body(0, off)})).unwrap();
+        s.run(command, &json!({"text": text})).unwrap();
+        s.sel.focus.story
+    };
+    let end = note("references.endnote", 10, "last");
+    let second = note("references.footnote", 8, "second");
+    let first = note("references.footnote", 6, "old first");
+    s.doc.revisions = vec![Revision::new(RevisionKind::Insert, "Ada", ""), Revision::new(RevisionKind::Delete, "Bea", "")];
+    for (story, word) in [(StoryRef::Body, "Body"), (first, "old"), (first, "first"), (second, "second"), (end, "last")] {
+        let p = s.doc.para_mut(story, &Path::top(0)).unwrap();
+        let at = p.text.find(word).unwrap();
+        p.format(at, at + word.len(), &|c| if word == "old" { c.del = Some(1) } else { c.ins = Some(0) }).unwrap();
+    }
+    let bytes = crate::io::save_bytes("notes.docx", &s.doc).unwrap();
+    for doc in [s.doc.clone(), crate::io::open_bytes("notes.docx", &bytes).unwrap()] {
+        let mut s = Session::new(doc);
+        let changes = s.run("review.changes", &json!({})).unwrap();
+        let words: Vec<_> = changes.as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap()).collect();
+        assert_eq!(words, ["Body", "old", "first", "second", "last"]);
+        for (command, word) in [
+            ("review.nextChange", "Body"),
+            ("review.previousChange", "last"),
+            ("review.previousChange", "second"),
+            ("review.previousChange", "first"),
+            ("review.previousChange", "old"),
+            ("review.acceptAndNext", "first"),
+            ("review.rejectAndNext", "second"),
+            ("review.nextChange", "last"),
+            ("review.acceptAndNext", "Body"),
+        ] {
+            s.run(command, &json!({})).unwrap();
+            assert_eq!(s.selected_text(), word, "{command}");
+        }
+        assert_eq!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().len(), 2);
+    }
+}
+
 /// #10076: the Reviewing Pane calls text and paragraph marks carrying both indices insertions.
 #[test]
 fn accepting_a_listed_insertion_keeps_doubly_marked_text_and_mark() {
