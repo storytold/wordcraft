@@ -1918,10 +1918,16 @@ fn a_template_the_platform_hands_the_app_starts_a_new_document() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn password_retry_restores_the_native_backing_path() {
-    use std::os::unix::ffi::OsStringExt;
+    fn answer(app: &mut WordApp, password: &str) {
+        let ctx = egui::Context::default();
+        let id = craft::ui::dialog::dialog_id("password");
+        ctx.data_mut(|data| data.insert_temp(id, password.to_owned()));
+        assert!(app.dialog_host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::settle(app, &ctx);
+    }
     struct Fixture(std::path::PathBuf);
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -1935,7 +1941,13 @@ fn password_retry_restores_the_native_backing_path() {
     let dir = &fixture.0;
     let original = dir.join("locked.docx");
     let bytes = template_file(&original, "Locked document", Some("sesame"));
-    let path = dir.join(std::ffi::OsString::from_vec(b"locked\xff.docx".to_vec()));
+    #[cfg(target_os = "linux")]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        dir.join(std::ffi::OsString::from_vec(b"locked\xff.docx".to_vec()))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let path = dir.join("native.docx");
     std::fs::rename(original, &path).unwrap();
     let alias = dir.join("alias.docx");
     std::fs::hard_link(&path, &alias).unwrap();
@@ -1943,10 +1955,21 @@ fn password_retry_restores_the_native_backing_path() {
     a.open_native_bytes(&path, &wordcraft_engine::cmd::insert::base64_encode(&bytes)).unwrap();
     assert_eq!(prompt(&a), Some("password"));
     assert_eq!(a.session.path, None);
-    crate::dialogs::prompts::answer_open_password(&mut a, "sesame").expect("the password prompt is open");
+    answer(&mut a, "incorrect");
+    assert_eq!(prompt(&a), Some("password"));
+    assert_eq!(a.session.path, None);
+    answer(&mut a, "sesame");
     assert_eq!(a.session.path.as_deref(), Some(path.as_path()));
     let error = a.execute("file.saveAs", json!({"path": alias, "copy": true})).unwrap_err();
     assert!(error.contains("working document"), "{error}");
+
+    let mut other = app();
+    other.open_native_bytes(&path, &wordcraft_engine::cmd::insert::base64_encode(&bytes)).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"successor").unwrap();
+    answer(&mut other, "sesame");
+    assert_eq!(other.session.path, None);
+    assert_eq!(std::fs::read(path).unwrap(), b"successor");
 }
 
 /// #3433: a protected template from the platform asks for its password, and the password box

@@ -196,6 +196,14 @@ fn plain(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Roots authorize text paths. Never authorize a different native name by its lossy spelling.
+pub(crate) fn check_native_path(path: &Path) -> Result<(), String> {
+    if path.to_str().is_none() && current().is_some() {
+        return Err("automation cannot authorize a non-Unicode path".into());
+    }
+    Ok(())
+}
+
 /// May `path` be read here? Always, without roots in force.
 pub fn check_read(path: &str) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path, Access::Read))
@@ -457,6 +465,26 @@ mod tests {
             assert!(crate::io::copy_aliases_source(&source, &base.join("outside/new.docx")).is_err());
             std::os::unix::fs::symlink(base.join("outside"), &real).unwrap();
             assert!(crate::io::copy_aliases_source(&source, &copy).is_err());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_link_target_is_protected_within_granted_roots() {
+        use std::os::unix::ffi::OsStringExt;
+        let temp = crate::tests::ExportTestDir::new("link-target");
+        let (base, roots) = setup_folders(temp.0.clone());
+        let source = base.join("out/link.txt");
+        let target = base.join("out/target.txt");
+        std::os::unix::fs::symlink("target.txt", &source).unwrap();
+        let native = base.join("out").join(std::ffi::OsString::from_vec(b"draft\xff.txt".to_vec()));
+        confine(Some(&roots), || {
+            assert_eq!(crate::io::copy_aliases_source(&source, &target), Ok(true));
+            assert_eq!(crate::io::copy_aliases_source(&source, &base.join("out/other.txt")), Ok(false));
+            let mut session = crate::Session::new(wordcraft_doc::Document::new());
+            session.restore_backing_path(native.clone());
+            assert!(session.run("file.save", &serde_json::json!({})).is_err());
+            assert!(!native.exists());
         });
     }
 

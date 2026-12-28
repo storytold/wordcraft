@@ -142,8 +142,22 @@ pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::
         return Ok(true);
     }
     // A document saved by automation may live in a write-only output root.
+    crate::file_access::check_native_path(source)?;
     let path = source.to_string_lossy();
     if !crate::file_access::source_identity_available(&path)? {
+        // A dangling link may still name an authorized missing destination.
+        // Never follow the link for comparison without checking that target.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(link) = std::fs::read_link(source)
+            && let Some(parent) = source.parent()
+        {
+            let target = parent.join(link);
+            if let Some(name) = target.to_str()
+                && (crate::file_access::check_write(name).is_ok() || crate::file_access::check_read(name).is_ok())
+            {
+                return Ok(is_a_missing_open_file(output, &[target]));
+            }
+        }
         return Ok(false);
     }
     // Canonical names alone miss independent hard links on Windows.
@@ -659,6 +673,7 @@ const MAX_DOCUMENT: u64 = 2u64 << 30;
 /// opens a file whose name isn't valid Unicode through `file.open`'s `data` (#1440).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_document(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    crate::file_access::check_native_path(path)?;
     crate::file_access::check_read(&path.to_string_lossy())?;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {

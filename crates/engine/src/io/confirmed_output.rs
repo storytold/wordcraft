@@ -242,7 +242,10 @@ mod native {
                 )));
             }
             exchange().map_err(|err| {
-                io::Error::other(format!("Rollback failed. Check {} for the displaced entry. {err}", recovery_path(stage).display()))
+                io::Error::other(format!(
+                    "Rollback failed. The new file may still be installed. Check the destination and {} before saving again. {err}",
+                    recovery_path(stage).display()
+                ))
             })?;
             return Err(io::Error::other(format!(
                 "The confirmed output changed during publication. A changed entry may be retained at {}",

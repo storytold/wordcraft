@@ -946,6 +946,18 @@ fn cleanup_checked(dir: &Path, ops: &impl SaveOps, expected: Option<FileFingerpr
     }
 }
 
+// An apparently empty stage can become active while we prune. Never unlink
+// backup.orig or its marker here. Removing a nonempty directory fails safely.
+fn cleanup_orphan_probes(dir: &Path, ops: &impl SaveOps) {
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    for probe in ["probe-1", "probe-2"] {
+        let _ = ops.remove_file(&dir.join(probe));
+    }
+    let _ = ops.remove_dir(dir);
+}
+
 fn prune_retained_backup_dirs(destination: &Path, keep_dir: Option<&Path>, ops: &impl SaveOps) {
     let parent = match destination.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -1004,7 +1016,7 @@ fn prune_retained_backup_dirs(destination: &Path, keep_dir: Option<&Path>, ops: 
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if dir_meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= RETAINED_PROBE_ORPHAN_MIN_AGE) {
-                    let _ = cleanup_backup_dir(&path, ops);
+                    cleanup_orphan_probes(&path, ops);
                 }
             }
             Err(_) => {}
@@ -4223,6 +4235,16 @@ mod tests {
         fs::write(probe_and_orig.join("probe-2"), b"2").unwrap();
         assert!(cleanup_backup_dir(&probe_and_orig, &RealOps));
         assert!(!probe_and_orig.exists());
+    }
+
+    #[test]
+    fn orphan_cleanup_leaves_a_stage_that_resumed_after_the_scan() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join(".wordcraft-save-backup-dir-1-3.tmp");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("backup.orig"), b"resumed").unwrap();
+        cleanup_orphan_probes(&dir, &RealOps);
+        assert_eq!(fs::read(dir.join("backup.orig")).unwrap(), b"resumed");
     }
 
     #[test]
