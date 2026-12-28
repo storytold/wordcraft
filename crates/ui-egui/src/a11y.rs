@@ -3,7 +3,7 @@
 //! document model onto the page view's access description:
 //!
 //! - each body paragraph is a paragraph, a heading (with its outline level) or a list item (with
-//!   its list level and marker), holding one text run per laid-out line with its characters'
+//!   its list level and marker), holding text runs for each laid-out line with their characters'
 //!   screen positions, so a reader can follow the caret by character, word and line and point at
 //!   text, and a magnifier can keep the caret in view;
 //! - tables are table → row → cell, pictures and charts images named by their alt text,
@@ -114,6 +114,7 @@ struct Seg {
     /// Paragraph x of each character's left edge and its width (points).
     chars: Vec<(f32, f32)>,
     link: Option<String>,
+    rtl: bool,
 }
 
 /// What a line holds, in reading order.
@@ -215,7 +216,7 @@ impl<'a, 'o> Walk<'a, 'o> {
         Some(node)
     }
 
-    /// Lines `lines` of the paragraph at `path`: text runs (split at links, pictures and the run length
+    /// Lines `lines` of the paragraph at `path`: text runs (split at direction changes, links, pictures and the run length
     /// limit), links and pictures. False when the tree is full and the walk should stop.
     fn paragraph(&mut self, path: &Path, para: &ParaLayout, lines: Range<usize>, at: &LinePlace, pictures: &Pictures) -> bool {
         let Some(pid) = self.para_node(path, para) else { return true };
@@ -271,10 +272,12 @@ impl<'a, 'o> Walk<'a, 'o> {
                 let text: String = text.chars().take(MAX_RUN).collect();
                 let count = text.chars().count();
                 let link = links.iter().find(|(r, _)| r.contains(&cl.start)).map(|(_, u)| u.clone());
-                if (link != cur.link || cur.chars.len() + count > MAX_RUN) && !cur.chars.is_empty() {
+                let rtl = if cl.kind == ClKind::LineBreak { line.rtl } else { line.cl_rtl(k) };
+                if (rtl != cur.rtl || link != cur.link || cur.chars.len() + count > MAX_RUN) && !cur.chars.is_empty() {
                     flush(&mut cur, &mut pieces, &mut runs, false);
                 }
                 cur.link = link;
+                cur.rtl = rtl;
                 map.push((cl.start, runs, cur.chars.len()));
                 // A line break ends its line as the paragraph mark does, and takes the same room.
                 let (x, w) = if cl.kind == ClKind::LineBreak {
@@ -289,10 +292,11 @@ impl<'a, 'o> Walk<'a, 'o> {
                 // The paragraph mark ends the run, as AccessKit expects of a paragraph's end. It takes the
                 // room a selection shows it with: magnifiers keep the caret in view by the box of the
                 // character after it, which on an empty line is this mark (#1119).
-                if (cur.link.is_some() || cur.chars.len() >= MAX_RUN) && !cur.chars.is_empty() {
+                if (cur.rtl != line.rtl || cur.link.is_some() || cur.chars.len() >= MAX_RUN) && !cur.chars.is_empty() {
                     flush(&mut cur, &mut pieces, &mut runs, false);
                 }
                 cur.link = None;
+                cur.rtl = line.rtl;
                 map.push((para.text_len, runs, cur.chars.len()));
                 let (x, w) = line.mark_box();
                 push_chars(&mut cur, "\n", x, w);
@@ -301,12 +305,13 @@ impl<'a, 'o> Walk<'a, 'o> {
             let first_run = runs == 0;
             flush(&mut cur, &mut pieces, &mut runs, first_run);
 
-            let horizontal = at.turn == TextDirection::Horizontal && !(line.rtl || !line.vis.is_empty());
-            let line_rect = at.rect(wordcraft_geom::Rect::new(line.left, top, 0.0, line.height));
+            // A change of reading direction within a hyperlink still describes one link.
+            let mut link_parent: Option<(String, AccessNode)> = None;
             let mut nodes: Vec<(AccessNode, usize)> = Vec::new();
             for piece in pieces {
                 match piece {
                     Piece::Image(alt, rect) => {
+                        link_parent = None;
                         // PLAN: assumed `AccessBuilder::image(&mut self, parent: Option<AccessNode>, alt: impl Into<String>, bounds: Rect) -> Option<AccessNode>` (chrome-w7)
                         let made = match rect {
                             Some(r) => self.out.image(Some(pid), alt, r),
@@ -317,26 +322,38 @@ impl<'a, 'o> Walk<'a, 'o> {
                         }
                     }
                     Piece::Run(seg) => {
-                        let parent = match &seg.link {
-                            Some(url) => match self.out.block(Some(pid), BlockRole::Link(url.clone())) {
-                                Some(l) => l,
-                                None => return false,
+                        let parent = match seg.link {
+                            Some(url) => match &link_parent {
+                                Some((last, node)) if *last == url => *node,
+                                _ => {
+                                    let Some(node) = self.out.block(Some(pid), BlockRole::Link(url.clone())) else { return false };
+                                    link_parent = Some((url, node));
+                                    node
+                                }
                             },
-                            None => pid,
+                            None => {
+                                link_parent = None;
+                                pid
+                            }
                         };
-                        // Turned and bidirectional text keeps no per-character boxes.
-                        let chars: Vec<(f32, f32)> = if horizontal {
-                            seg.chars
-                                .iter()
-                                .map(|&(x, w)| {
-                                    let r = at.rect(wordcraft_geom::Rect::new(x, top, w, line.height));
-                                    (r.min.x, r.width())
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
+                        // Turn the character boxes with their cell. The builder measures their
+                        // positions from the leading edge of the resulting run on screen.
+                        let direction = match (at.turn, seg.rtl) {
+                            (TextDirection::Horizontal, rtl) => RunDirection::horizontal(rtl),
+                            (TextDirection::Down, false) | (TextDirection::Up, true) => RunDirection::TopToBottom,
+                            (TextDirection::Up, false) | (TextDirection::Down, true) => RunDirection::BottomToTop,
                         };
-                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect, RunDirection::LeftToRight) else { return false };
+                        let mut bounds = Rect::NOTHING;
+                        let mut chars = Vec::with_capacity(seg.chars.len());
+                        for &(x, w) in &seg.chars {
+                            let r = at.rect(wordcraft_geom::Rect::new(x, top, w, line.height));
+                            bounds = bounds.union(r);
+                            chars.push(if at.turn == TextDirection::Horizontal { (r.left(), r.width()) } else { (r.top(), r.height()) });
+                        }
+                        if chars.is_empty() {
+                            bounds = at.rect(wordcraft_geom::Rect::new(line.left, top, 0.0, line.height));
+                        }
+                        let Some(node) = self.out.line(parent, &seg.text, &chars, bounds, direction) else { return false };
                         nodes.push((node, seg.chars.len()));
                     }
                 }
@@ -371,7 +388,8 @@ fn push_chars(run: &mut Seg, text: &str, x: f32, w: f32) {
     let each = w / n as f32;
     for (i, c) in text.chars().enumerate() {
         run.text.push(c);
-        run.chars.push((x + each * i as f32, each));
+        let slot = if run.rtl { n - 1 - i } else { i };
+        run.chars.push((x + each * slot as f32, each));
     }
 }
 
@@ -556,6 +574,45 @@ mod tests {
         assert!(texts(tree, accesskit::Role::Cell).contains(&"Cell A\n".to_string()), "{:?}", texts(tree, accesskit::Role::Cell));
         for run in tree.with_role(role(accesskit::Role::TextRun)) {
             assert!(tree.bounds_of(run).is_some(), "{:?}", tree.value_of(run));
+        }
+    }
+
+    #[test]
+    fn screen_reader_positions_follow_mixed_text_and_turned_cells() {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+        for (cmd, p) in [
+            ("insert.link", json!({"url": "https://example.com", "text": "Start אבג end"})),
+            ("text.newParagraph", json!({})),
+            ("insert.table", json!({"rows": 1, "cols": 2})),
+            ("table.textDirection", json!({"value": "down"})),
+            ("text.insert", json!({"text": "ABC"})),
+            ("text.tab", json!({})),
+            ("table.textDirection", json!({"value": "up"})),
+            ("text.insert", json!({"text": "XYZ"})),
+        ] {
+            app.run(cmd, p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let f = shown(&Rc::new(RefCell::new(app)), None);
+        let tree = f.tree();
+        assert_eq!(texts(tree, accesskit::Role::Link), ["Start אבג end"]);
+        let runs = tree.with_role(role(accesskit::Role::TextRun));
+        for (text, expected) in [
+            ("אבג", RunDirection::RightToLeft),
+            ("Start", RunDirection::LeftToRight),
+            ("ABC", RunDirection::TopToBottom),
+            ("XYZ", RunDirection::BottomToTop),
+        ] {
+            let key = runs.iter().copied().find(|k| tree.value_of(*k).is_some_and(|s| s.contains(text))).unwrap_or_else(|| panic!("missing {text}"));
+            let (direction, positions, widths) = tree.run_of(key).expect("run with character spans");
+            assert_eq!(direction, expected, "{text}");
+            let bounds = tree.bounds_of(key).unwrap();
+            let extent = if matches!(expected, RunDirection::TopToBottom | RunDirection::BottomToTop) { bounds.height() } else { bounds.width() };
+            assert!(
+                positions.len() >= text.chars().count() && positions.windows(2).all(|p| p[0] < p[1]),
+                "{text} measured from the leading edge: {positions:?}"
+            );
+            assert_eq!(widths.len(), positions.len());
+            assert!(positions.iter().zip(&widths).all(|(p, w)| *w > 0.0 && *p >= 0.0 && p + w <= extent + 0.01), "{text} inside {bounds:?}");
         }
     }
 
