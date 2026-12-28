@@ -3255,8 +3255,12 @@ impl Document {
                 let mut style = effective;
                 style.id = new_id.clone();
                 style.default = false;
-                style.para_change = None;
-                style.chr_change = None;
+                // #10123 review: honor keep_tracked_changes for cyclic imports —
+                // discarding the saved change leaves no baseline for Reject All.
+                if !keep_tracked_changes {
+                    style.para_change = None;
+                    style.chr_change = None;
+                }
                 if new_id != id {
                     renamed.insert(id.clone(), new_id.clone());
                     // A renamed copy is a distinct, user-created style: keeping `builtin` would

@@ -478,8 +478,12 @@ pub struct ClipItem {
     sheet_bytes: usize,
     /// Rough memory use of the retained numbering table, counted like `sheet_bytes`.
     numbering_bytes: usize,
+    /// Rough memory use of the retained revision table, counted like `sheet_bytes`.
+    /// Each item keeps a full snapshot, so it must count toward the total budget (#10123 review).
+    revision_bytes: usize,
 }
 
+/// Rough size of a retained revision table: per-revision cost plus the move-name characters.
 /// Rough size of a retained stylesheet: a fixed per-style cost plus the id/name characters, and
 /// a base for the defaults/latent tables. Kept cheap because Copy is on the typing hot path.
 fn stylesheet_bytes(sheet: &wordcraft_doc::styles::StyleSheet) -> usize {
@@ -511,6 +515,14 @@ fn numbering_bytes(table: &wordcraft_doc::numbering::Numbering) -> usize {
             }).sum::<usize>())
     }).fold(256_usize, usize::saturating_add);
     abstracts.saturating_add(nums)
+}
+
+/// Rough size of a retained revision table: per-revision overhead plus the move-name characters.
+fn revision_bytes(table: &[wordcraft_doc::Revision]) -> usize {
+    table.iter().map(|r| {
+        128_usize.saturating_add(r.author.len())
+            .saturating_add(r.move_name.as_ref().map_or(0, |n| n.len()))
+    }).fold(256_usize, usize::saturating_add)
 }
 
 impl ClipItem {
@@ -604,7 +616,8 @@ impl ClipHistory {
             // edit.rs:533).
             if !changed { return; }
         } else {
-            self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), styles, numbering, revisions, bytes, sheet_bytes, numbering_bytes: num_bytes });
+            let rev_bytes = revision_bytes(&revisions);
+            self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), styles, numbering, revisions, bytes, sheet_bytes, numbering_bytes: num_bytes, revision_bytes: rev_bytes });
             self.items.truncate(CLIP_MAX_ITEMS);
         }
         // Content bytes always count; a retained stylesheet/numbering counts once per distinct
@@ -624,7 +637,15 @@ impl ClipHistory {
                 shared_num.push(&i.numbering);
                 true
             }).map(|i| i.numbering_bytes).sum();
-            content.saturating_add(sheets).saturating_add(numbers)
+            let mut shared_rev: Vec<&Arc<Vec<wordcraft_doc::Revision>>> = Vec::new();
+            let revs: usize = items.iter().filter(|i| {
+                if shared_rev.iter().any(|s| Arc::ptr_eq(s, &i.revisions)) { return false; }
+                shared_rev.push(&i.revisions);
+                true
+            }).map(|i| i.revision_bytes).sum();
+            // #10123 review: revision snapshots count toward the total budget; a shared
+            // snapshot counts once, like sheets and numbering.
+            content.saturating_add(sheets).saturating_add(numbers).saturating_add(revs)
         };
         while self.items.len() > 1 && total(&self.items) > CLIP_TOTAL_BYTES {
             self.items.pop();
