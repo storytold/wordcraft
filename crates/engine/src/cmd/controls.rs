@@ -412,7 +412,8 @@ pub fn check_edit(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
 /// that content, so the edges count. A selection being replaced is also checked by its deletion.
 pub fn check_insert(s: &mut Session) -> Result<(), CmdError> {
     let (a, _) = s.sel.ordered();
-    if s.doc.control_at(&a).is_some_and(|r| !r.control.lock.can_edit()) { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+    let refused = s.doc.control_ranges(a.story).into_iter().any(|r| r.contains(&a) && !r.control.lock.can_edit());
+    if refused { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
 }
 
 /// After the user deleted something: a control left empty shows its placeholder again.
