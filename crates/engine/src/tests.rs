@@ -7171,11 +7171,25 @@ fn updating_a_toc_keeps_the_section_break_it_ends_in() {
     ]
     .concat();
     let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
-    // The second update starts from the engine's own table.
-    for _ in 0..2 {
-        run(&mut s, "references.updateToc", json!({}));
+    let read = s.doc.clone();
+    // The second update starts from the engine's own table, and the third again from the file's:
+    // the button for a new table refreshes the one there. The last two replace the table.
+    for (i, (command, params)) in [
+        ("references.updateToc", json!({})),
+        ("references.updateToc", json!({})),
+        ("references.toc", json!({})),
+        ("references.toc", json!({"title": "Contents"})),
+        ("references.toc", json!({"title": "Contents"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 2 || i == 4 {
+            s = Session::new(read.clone());
+        }
+        run(&mut s, command, params);
         let sections = s.doc.sections();
-        assert_eq!(sections.len(), 2, "{}", text(&s));
+        assert_eq!(sections.len(), 2, "{i}: {}", text(&s));
         assert!(sections[0].1.page_w > sections[0].1.page_h);
         let breaks: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.section.is_some()).map(|p| p.plain_text()).collect();
         assert_eq!(breaks.len(), 1);
@@ -7185,6 +7199,79 @@ fn updating_a_toc_keeps_the_section_break_it_ends_in() {
         let entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.section.is_some()).unwrap();
         let right = entry.props.tabs.as_ref().unwrap().last().unwrap().pos;
         assert!((right - width).abs() < 1.0, "{right}, {width}");
+    }
+}
+
+/// What the break changes after it is right in the new entries: lists that start over there, and
+/// the pages' number format. With no headings left the break waits after the field.
+#[test]
+fn updating_a_toc_numbers_its_entries_as_after_the_break() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-1" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let heading = |s: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>{}</w:p>"#, t(s));
+    let body = [
+        heading("Before"),
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:sectPr/></w:pPr>{begin}{}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#, t("Old\t2")),
+        heading("One"),
+        heading("Two"),
+        r#"<w:sectPr><w:pgNumType w:fmt="lowerRoman"/></w:sectPr>"#.to_string(),
+    ]
+    .concat();
+    let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    let numbering = std::sync::Arc::make_mut(&mut s.doc.numbering);
+    let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+    let list = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+    numbering.abstracts.iter_mut().find(|a| a.id == list).unwrap().restart_after_section_break = true;
+    let headings = |s: &mut Session, style: Option<&str>| {
+        for i in 0..s.doc.body.len() {
+            let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+            if ["Before", "One", "Two"].contains(&p.plain_text().as_str()) {
+                p.props.style = style.map(str::to_owned);
+                p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+            }
+        }
+    };
+    let entries = |s: &Session| -> Vec<String> {
+        let own = |p: &&wordcraft_doc::Paragraph| p.props.style.as_deref() == Some("TOC1") && p.objects.is_empty();
+        s.doc.body.iter().filter_map(|b| b.as_para()).filter(own).map(|p| p.plain_text()).collect()
+    };
+    let expected = ["1.\tBefore\t1", "1.\tOne\tii", "2.\tTwo\tii"];
+    headings(&mut s, Some("Heading1"));
+    for _ in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        assert_eq!(entries(&s), expected);
+    }
+    headings(&mut s, None);
+    run(&mut s, "references.updateToc", json!({}));
+    assert_eq!((entries(&s), s.doc.sections().len()), (vec![String::new()], 2));
+    headings(&mut s, Some("Heading1"));
+    run(&mut s, "references.updateToc", json!({}));
+    assert_eq!((entries(&s), s.doc.sections().len()), (expected.map(str::to_owned).to_vec(), 2));
+}
+
+/// Text after the table's end in the same paragraph is the writer's, not an entry.
+#[test]
+fn updating_a_toc_keeps_the_text_after_its_end() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-1" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let body = [
+        format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:sectPr/></w:pPr>{begin}{}<w:r><w:fldChar w:fldCharType="end"/></w:r>{}</w:p>"#,
+            t("Old\t2"),
+            t("Trailing")
+        ),
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>{}</w:p>"#, t("One")),
+        "<w:sectPr/>".to_string(),
+    ]
+    .concat();
+    let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    for _ in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        let kept: Vec<_> = s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.plain_text() == "Trailing").collect();
+        assert_eq!(kept.len(), 1, "{}", text(&s));
+        assert!(kept[0].section.is_some());
     }
 }
 
