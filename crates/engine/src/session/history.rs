@@ -62,6 +62,19 @@ impl Session {
         });
     }
 
+    /// Records a snapshot with explicit pending formatting (used when rebuilding a grouped
+    /// pre-command checkpoint after commands changed the caret formatting).
+    pub(crate) fn push_undo_snapshot(
+        &mut self,
+        label: &str,
+        doc: Document,
+        sel: Selection,
+        pending: Option<wordcraft_doc::props::CharProps>,
+        pending_at: Option<wordcraft_doc::Pos>,
+    ) {
+        self.push_undo_state(Undo { label: label.to_string(), doc, sel, pending, pending_at, column: None, formatting_only: false });
+    }
+
     /// Records a complete pre-command snapshot (document, selection, pending formatting, column).
     fn push_undo_state(&mut self, undo: Undo) {
         self.history.push(Arc::new(undo));
@@ -378,16 +391,6 @@ impl Session {
         let mut current = self.doc.clone();
         current.chat = u.doc.chat.clone();
         current == u.doc && (u.pending != self.pending || u.sel != self.sel)
-    }
-
-    /// Whether the newest undo checkpoint already records `doc` (ignoring chat) and pending
-    /// formatting, so a grouped command can avoid pushing a duplicate checkpoint for the same
-    /// pre-command state.
-    pub(crate) fn last_checkpoint_matches(&self, doc: &Document, pending: &Option<wordcraft_doc::props::CharProps>) -> bool {
-        let Some(u) = self.history.last() else { return false };
-        let mut d = u.doc.clone();
-        d.chat = doc.chat.clone();
-        &d == doc && &u.pending == pending
     }
 
     pub fn undo_label(&self) -> Option<&str> {

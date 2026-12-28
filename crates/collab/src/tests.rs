@@ -223,7 +223,7 @@ fn updates_out_of_order_wait_for_the_gap() {
 #[test]
 fn a_deferred_child_update_does_not_block_its_prerequisite() {
     use yrs::updates::decoder::Decode;
-    use yrs::{Doc, Text, Transact, Update, WriteTxn, Xml, XmlFragment, XmlOut};
+    use yrs::{Doc, Text, Transact, Update, WriteTxn, XmlFragment, XmlOut};
     let d = doc_of(&["Base"]);
     let (mut ra, mut a, mut rb, b) = pair(&d);
     // A creates a paragraph B hasn't received yet.
@@ -232,7 +232,7 @@ fn a_deferred_child_update_does_not_block_its_prerequisite() {
     // Another client inserts the raw object placeholder into that paragraph; its update references
     // a parent B doesn't have, so it must be deferred rather than entering B's live document.
     let child = {
-        let mut ydoc = Doc::with_client_id(4);
+        let ydoc = Doc::with_client_id(4);
         let full = ra.full_state();
         let u = Update::decode_v1(&full).unwrap();
         {

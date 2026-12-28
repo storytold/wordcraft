@@ -106,8 +106,13 @@ pub struct Panes {
 /// The origin of a web address, `scheme://host[:port]` in lower case (no user, path, query or
 /// fragment; the scheme's default port dropped). `None` when it isn't an `http(s)` address.
 pub fn origin(url: &str) -> Option<String> {
+    // Reject the bare `scheme:///` spelling the WHATWG parser would normalise to a host.
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "https" | "http") || rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
     let parsed = url::Url::parse(url).ok()?;
-    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
+    if parsed.host_str().is_none() {
         return None;
     }
     // The URL parser normalises scheme, IDNA/percent-encoded hosts, IPv6 brackets and default ports.

@@ -430,6 +430,7 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
     let dirty = app.session.dirty || crate::panes::has_comment_drafts(app);
     let in_room = app.session.active_room().is_some();
     let id = egui::Id::unique("collab-share-dialog");
+    let popup_was_open = egui::Popup::is_any_open(ctx);
     let window = egui::Window::new(tl!("Live Session")).id(id).collapsible(false).resizable(false);
     let shown = crate::office_dialog::place_dialog(ctx, id, window).open(&mut open).show(ctx, |ui| {
         ui.set_min_width(380.0);
@@ -449,7 +450,7 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
     }
     // Escape closes Share like the generic dialogs, unless it is closing a popup (a combo box's
     // list, a colour picker) or hosted dialogs are open above it.
-    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && app.dialog_host.is_empty();
+    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !popup_was_open && !egui::Popup::is_any_open(ctx) && app.dialog_host.is_empty();
     if !open || escape || (in_room && app.session.active_room().is_none()) {
         action = Action::Close;
     }

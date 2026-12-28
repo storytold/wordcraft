@@ -500,6 +500,7 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
     let baseline_doc = s.doc.clone();
     let baseline_sel = s.sel.clone();
     let baseline_pending = s.pending.clone();
+    let baseline_pending_at = s.pending_at.clone();
     let start_undo = s.undo_state();
     let plugin = p::req_str(v, "plugin")?;
     let command = p::req_str(v, "command")?;
@@ -570,23 +571,26 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
         let before = s.document_id();
         let before_rev = s.rev();
         let is_switch = switches(id);
-        let mut current = s.doc.clone();
-        current.chat = baseline_doc.chat.clone();
-        let doc_changed = current != baseline_doc;
-        let formatting_changed = s.pending != baseline_pending;
-        if is_switch
-            && i + 1 == reply.commands.len()
-            && s.document_id() == home
-            && (doc_changed || formatting_changed)
-            && !s.last_checkpoint_matches(&baseline_doc, &baseline_pending)
-        {
-            // Host edits made by the plugin before its reply, or by earlier reply commands, belong
-            // to the document being left: replace any intermediate checkpoints with the single
-            // pre-command undo snapshot before the switch. A content-changing command invalidates
-            // the previous Redo branch too.
-            let (history, _, evicted) = start_undo.clone();
-            s.restore_undo((history, Vec::new(), evicted));
-            s.push_undo("Run Add-in Command", baseline_doc.clone(), baseline_sel.clone());
+        if is_switch && i + 1 == reply.commands.len() && s.document_id() == home {
+            let mut current = s.doc.clone();
+            current.chat = baseline_doc.chat.clone();
+            let doc_changed = current != baseline_doc;
+            let formatting_changed = s.pending != baseline_pending;
+            if doc_changed || formatting_changed {
+                // Host edits made by the plugin before its reply, or by earlier reply commands,
+                // belong to the document being left: replace any intermediate checkpoints with the
+                // single pre-command undo snapshot before the switch. A content-changing command
+                // invalidates the previous Redo branch too.
+                let (history, _, evicted) = start_undo.clone();
+                s.restore_undo((history, Vec::new(), evicted));
+                s.push_undo_snapshot(
+                    "Run Add-in Command",
+                    baseline_doc.clone(),
+                    baseline_sel.clone(),
+                    baseline_pending.clone(),
+                    baseline_pending_at.clone(),
+                );
+            }
         }
         if let Err(e) = s.run(id, &params) {
             failure = Some(format!("{id}: {e}"));

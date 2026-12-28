@@ -421,6 +421,8 @@ pub struct Plugin {
     rollback_reload: AtomicBool,
     /// This plugin was loaded over a replaced backup and owns settling that update.
     update_backup: AtomicBool,
+    /// A blocked cleanup could not take the state lock because a reader held it; retry later.
+    stop_pending: AtomicBool,
     publication: Option<String>,
 }
 
@@ -454,6 +456,7 @@ impl Plugin {
             failure_counted: AtomicU64::new(0),
             rollback_reload: AtomicBool::new(false),
             update_backup: AtomicBool::new(update_backup),
+            stop_pending: AtomicBool::new(false),
             publication,
         }
     }
@@ -544,6 +547,7 @@ impl Plugin {
         if BUSY.with(|b| b.borrow().contains(&self.manifest.id)) {
             return Err(format!("plugin {} is busy", self.manifest.id));
         }
+        self.retry_stop_if_needed();
         self.check_blocked()?;
         self.start_requirements(deadline)?;
         let was_failed = self.failed();
@@ -765,17 +769,22 @@ impl Plugin {
     }
 
     /// Stops a blocked plugin's process if it is still running (refresh() skips it while a
-    /// request holds the state lock). Non-blocking: the request holding the lock stops the
-    /// process itself when it returns, so an expiring request must not wait on it.
+    /// request holds the state lock). Non-blocking: if a reader briefly holds the lock, record
+    /// the cleanup obligation and retry it when that reader finishes or on the next request.
     fn stop_if_blocked(&self) {
         if !self.is_blocked() {
+            self.stop_pending.store(false, Ordering::Relaxed);
             return;
         }
         let mut guard = match self.state.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.stop_pending.store(true, Ordering::Relaxed);
+                return;
+            }
         };
+        self.stop_pending.store(false, Ordering::Relaxed);
         if !self.is_blocked() {
             return;
         }
@@ -784,6 +793,12 @@ impl Plugin {
             && let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle)
         {
             conn.shutdown();
+        }
+    }
+
+    fn retry_stop_if_needed(&self) {
+        if self.stop_pending.load(Ordering::Relaxed) {
+            self.stop_if_blocked();
         }
     }
 
@@ -806,6 +821,7 @@ impl Plugin {
         if self.manifest.office.is_some() {
             return Err(format!("{} is an Office add-in: it runs in its task pane", self.manifest.id));
         }
+        self.retry_stop_if_needed();
         self.check_blocked()?;
         self.start_requirements(deadline)?;
         let was_failed = self.failed();
@@ -935,12 +951,16 @@ impl Plugin {
 
     /// Whether any connection is running.
     pub fn is_running(&self) -> bool {
-        matches!(lock(&self.state).0, State::Running(_))
+        let running = matches!(lock(&self.state).0, State::Running(_));
+        self.retry_stop_if_needed();
+        running
     }
 
     /// Whether `generation` is the currently running connection.
     pub fn is_current(&self, generation: u64) -> bool {
-        lock(&self.state).0.generation() == Some(generation)
+        let current = lock(&self.state).0.generation() == Some(generation);
+        self.retry_stop_if_needed();
+        current
     }
 
     /// Records a failure from `generation`, ignoring a stale connection's marker.
@@ -999,6 +1019,12 @@ impl Plugin {
 
     /// `off`, `blocked: …`, `ready` (not started), `running`, or `failed: …`.
     pub fn status(&self) -> String {
+        let status = self.status_inner();
+        self.retry_stop_if_needed();
+        status
+    }
+
+    fn status_inner(&self) -> String {
         if !self.enabled() {
             return "off".into();
         }
@@ -1021,6 +1047,12 @@ impl Plugin {
     /// `disabled` (turned off), `blocked` (manifest 1.3), `failed`, `running` or `loaded` (not
     /// started yet).
     pub fn state(&self) -> &'static str {
+        let state = self.state_inner();
+        self.retry_stop_if_needed();
+        state
+    }
+
+    fn state_inner(&self) -> &'static str {
         if !self.enabled() {
             "disabled"
         } else if self.is_blocked() {
