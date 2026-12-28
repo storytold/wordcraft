@@ -284,9 +284,25 @@ fn encoded_space_target_alignment_is_entry_order_independent() {
     );
 }
 
+fn assert_blanked_all_note(report: &Report, name: &str, label: &str) {
+    let expected = format!(
+        "duplicate records for {name}: no copy was examined because it is duplicated in a case-colliding group; dependent absence checks were skipped"
+    );
+    assert!(
+        report.coverage_notes.iter().any(|n| n == &expected),
+        "{label}: expected blanked-duplicate note {expected:?}, got: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains(&format!("duplicate records for {name}:")) && n.contains("the other record")),
+        "{label}: blanked name must not emit generic other-record note: {:?}",
+        report.coverage_notes
+    );
+}
+
 /// S1: exact duplicates inside a case-colliding group are treated as unavailable so the ZIP
 /// reader's last-copy survivor cannot leak order-dependent `NOTE-DUP` or `XML-MALFORMED` findings
-/// across any of the 6 central-directory permutations.
+/// across any of the 6 central-directory permutations, and report that no copy was examined.
 #[test]
 fn exact_duplicates_inside_case_group_all_six_permutations() {
     let fn_xml = |ids: &[u32]| -> Vec<u8> {
@@ -307,6 +323,7 @@ fn exact_duplicates_inside_case_group_all_six_permutations() {
         assert_all_permutations_invariant(&reports, "exact dup inside case group (NOTE-DUP)");
         assert!(reports[0].findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{:?}", reports[0]);
         assert!(!reports[0].findings.iter().any(|f| f.rule == "NOTE-DUP"), "arbitrary survivor NOTE-DUP must not leak: {:?}", reports[0]);
+        assert_blanked_all_note(&reports[0], "word/Footnotes.xml", "exact dup inside case group (NOTE-DUP)");
     }
 
     // 2. Streaming check (`XML-MALFORMED`) in one of two exact uppercase copies.
@@ -322,6 +339,7 @@ fn exact_duplicates_inside_case_group_all_six_permutations() {
         assert_eq!(reports.len(), 6);
         assert_all_permutations_invariant(&reports, "exact dup inside case group (XML-MALFORMED)");
         assert!(!reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED"), "arbitrary survivor XML-MALFORMED must not leak: {:?}", reports[0]);
+        assert_blanked_all_note(&reports[0], "word/Footnotes.xml", "exact dup inside case group (XML-MALFORMED)");
     }
 
     // 3. One method-12 exact uppercase copy alongside a readable copy: no survivor open-failure note.
@@ -354,6 +372,7 @@ fn exact_duplicates_inside_case_group_all_six_permutations() {
             "blanked exact-duplicate survivor must not emit open-failure note: {:?}",
             reports[0].coverage_notes
         );
+        assert_blanked_all_note(&reports[0], "word/Footnotes.xml", "exact dup inside case group (method 12)");
     }
 }
 
@@ -384,6 +403,13 @@ fn slash_alias_inside_case_group_is_order_independent() {
         reports[0]
     );
     assert!(reports[0].findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
+    assert!(
+        reports[0].coverage_notes.iter().any(|n| {
+            n == "duplicate records for word/Footnotes.xml: the other record's content was not examined; dependent absence checks were skipped"
+        }),
+        "non-blanked pure slash alias must keep generic duplicate note: {:?}",
+        reports[0].coverage_notes
+    );
 }
 
 /// S1: unrelated case collision (`A.dat`/`a.dat`) preserves archive-order lookup semantics for
@@ -582,6 +608,7 @@ fn duplicated_backslash_case_twin_does_not_invent_ct_undeclared() {
         "duplicated backslash directory entry must not produce a part finding: {:?}",
         dir_reports[0].findings
     );
+    assert_blanked_all_note(&dir_reports[0], "word/A\\", "duplicated backslash case twin");
 
     let file_reports =
         validate_cd_permutations(&base, &[("word/a.bin", b"a".to_vec()), ("word/A.bin", b"b".to_vec()), ("word/A.bin", b"c".to_vec())]);
@@ -592,6 +619,7 @@ fn duplicated_backslash_case_twin_does_not_invent_ct_undeclared() {
         "duplicated non-directory twin must remain registered as a file part: {:?}",
         file_reports[0].findings
     );
+    assert_blanked_all_note(&file_reports[0], "word/A.bin", "duplicated file case twin control");
 }
 
 fn assert_zip_readable(bytes: &[u8], expected_entries: usize, label: &str) {
@@ -994,5 +1022,238 @@ fn unparseable_directory_with_duplicated_case_twins_is_order_independent() {
         !clean_reports[0].coverage_notes.iter().any(|n| n.contains("could not be read")),
         "clean control must not emit method-12 survivor note: {:?}",
         clean_reports[0].coverage_notes
+    );
+    assert_blanked_all_note(&clean_reports[0], "word/A.bin", "m1 clean control");
+}
+
+/// S1: blanked exact-duplicate coverage notes distinguish when every copy of a trimmed name was
+/// blanked (including leading-slash-only duplicates and multi-spelling blanking) from mixed
+/// slash-alias cases where an unblanked alias was still examined, while leaving unrelated
+/// non-colliding duplicates untouched.
+#[test]
+fn blanked_exact_duplicate_coverage_notes_cover_slash_variants() {
+    let fn_xml = |ids: &[u32]| -> Vec<u8> {
+        let items: String = ids.iter().map(|id| format!(r#"<w:footnote w:id="{id}"><w:p/></w:footnote>"#)).collect();
+        format!(r#"<w:footnotes {NS}>{items}</w:footnotes>"#).into_bytes()
+    };
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+    base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+
+    // 1. Leading-slash-only exact duplicate inside a case group: zero copies examined.
+    let leading_only = validate_cd_permutations(
+        &base,
+        &[("word/footnotes.xml", fn_xml(&[2])), ("/word/Footnotes.xml", b"<broken>".to_vec()), ("/word/Footnotes.xml", fn_xml(&[3]))],
+    );
+    assert_all_permutations_invariant(&leading_only, "leading-slash exact dup in case group");
+    assert!(!leading_only[0].findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{:?}", leading_only[0]);
+    assert_blanked_all_note(&leading_only[0], "word/Footnotes.xml", "leading-slash exact dup");
+
+    // 2. Mixed slash alias + exact dup: unblanked `word/Footnotes.xml` is examined (XML-MALFORMED
+    //    preserved) while `/word/Footnotes.xml` is blanked and named explicitly.
+    let mixed_slash_blanked = validate_cd_permutations(
+        &base,
+        &[
+            ("word/footnotes.xml", fn_xml(&[2])),
+            ("word/Footnotes.xml", b"<broken>".to_vec()),
+            ("/word/Footnotes.xml", fn_xml(&[1, 1])),
+            ("/word/Footnotes.xml", fn_xml(&[3])),
+        ],
+    );
+    assert_all_permutations_invariant(&mixed_slash_blanked, "mixed slash-blanked exact dup");
+    assert!(
+        mixed_slash_blanked[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/Footnotes.xml")),
+        "unblanked word/Footnotes.xml must still be examined: {:?}",
+        mixed_slash_blanked[0]
+    );
+    assert!(
+        mixed_slash_blanked[0].coverage_notes.iter().any(|n| {
+            n == "duplicate records for word/Footnotes.xml: no copy with exact entry name /word/Footnotes.xml was examined because it is duplicated in a case-colliding group; dependent absence checks were skipped"
+        }),
+        "expected exact-entry-name note for /word/Footnotes.xml: {:?}",
+        mixed_slash_blanked[0].coverage_notes
+    );
+
+    // 3. Symmetric mixed case: bare `word/Footnotes.xml` is blanked (malformed survivor withheld),
+    //    while `/word/Footnotes.xml` is examined.
+    let mixed_bare_blanked = validate_cd_permutations(
+        &base,
+        &[
+            ("word/footnotes.xml", fn_xml(&[2])),
+            ("word/Footnotes.xml", b"<broken>".to_vec()),
+            ("word/Footnotes.xml", fn_xml(&[3])),
+            ("/word/Footnotes.xml", fn_xml(&[4])),
+        ],
+    );
+    assert_all_permutations_invariant(&mixed_bare_blanked, "mixed bare-blanked exact dup");
+    assert!(!mixed_bare_blanked[0].findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{:?}", mixed_bare_blanked[0]);
+    assert!(
+        mixed_bare_blanked[0].coverage_notes.iter().any(|n| {
+            n == "duplicate records for word/Footnotes.xml: no copy with exact entry name word/Footnotes.xml was examined because it is duplicated in a case-colliding group; dependent absence checks were skipped"
+        }),
+        "expected exact-entry-name note for word/Footnotes.xml: {:?}",
+        mixed_bare_blanked[0].coverage_notes
+    );
+
+    // 4. Two blanked slash spellings alongside an unblanked alias: names both in sorted order.
+    let multi_mixed = validate_bytes(&build_with_cd_order(
+        &base
+            .entries
+            .iter()
+            .map(|(n, b)| Record::new(n.as_str(), 0, b))
+            .chain([
+                Record::new("word/footnotes.xml", 0, fn_xml(&[2])),
+                Record::new("word/Footnotes.xml", 0, fn_xml(&[4])),
+                Record::new("/word/Footnotes.xml", 0, fn_xml(&[1, 1])),
+                Record::new("/word/Footnotes.xml", 0, fn_xml(&[3])),
+                Record::new("//word/Footnotes.xml", 0, b"<broken>"),
+                Record::new("//word/Footnotes.xml", 0, fn_xml(&[5])),
+            ])
+            .collect::<Vec<_>>(),
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    ));
+    assert!(
+        multi_mixed.coverage_notes.iter().any(|n| {
+            n == "duplicate records for word/Footnotes.xml: no copy with exact entry names //word/Footnotes.xml, /word/Footnotes.xml was examined because they are duplicated in a case-colliding group; dependent absence checks were skipped"
+        }),
+        "expected sorted plural exact-entry-names note: {:?}",
+        multi_mixed.coverage_notes
+    );
+
+    // 5. Both bare and leading-slash spellings blanked (zero copies examined).
+    let both_blanked = validate_bytes(&build_with_cd_order(
+        &base
+            .entries
+            .iter()
+            .map(|(n, b)| Record::new(n.as_str(), 0, b))
+            .chain([
+                Record::new("word/footnotes.xml", 0, fn_xml(&[2])),
+                Record::new("word/Footnotes.xml", 0, b"<broken>"),
+                Record::new("word/Footnotes.xml", 0, fn_xml(&[3])),
+                Record::new("/word/Footnotes.xml", 0, b"<broken>"),
+                Record::new("/word/Footnotes.xml", 0, fn_xml(&[4])),
+            ])
+            .collect::<Vec<_>>(),
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+    ));
+    assert!(!both_blanked.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{:?}", both_blanked);
+    assert_blanked_all_note(&both_blanked, "word/Footnotes.xml", "both bare and slashed blanked");
+
+    // 6. Non-colliding exact duplicate alongside an unrelated case collision keeps existing note
+    //    and still examines the retained non-colliding body.
+    let mut unrelated = Doc::minimal();
+    unrelated.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream")], &[("/word/extra.xml", "application/xml")]));
+    let unrelated_reports = validate_cd_permutations(
+        &unrelated,
+        &[
+            ("word/a.bin", b"a".to_vec()),
+            ("word/A.bin", b"b".to_vec()),
+            ("word/extra.xml", b"<ok/>".to_vec()),
+            ("word/extra.xml", b"<broken>".to_vec()),
+        ],
+    );
+    assert!(
+        unrelated_reports.iter().all(|r| {
+            r.coverage_notes.iter().any(|n| {
+                n == "duplicate records for word/extra.xml: the other record's content was not examined; dependent absence checks were skipped"
+            })
+        }),
+        "non-colliding duplicate beside unrelated case collision must keep existing note: {:?}",
+        unrelated_reports[0].coverage_notes
+    );
+    assert!(
+        unrelated_reports.iter().any(|r| r.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/extra.xml"))),
+        "non-colliding duplicate beside unrelated case collision must still have its retained copy examined"
+    );
+}
+
+/// S1: `_rels/.rels` duplicated inside a case-colliding group must not contradict its blanked
+/// duplicate note with the generic "the other record was not examined" main-unproven wording,
+/// while non-colliding `_rels/.rels` duplicates keep the exact base wording.
+#[test]
+fn blanked_package_rels_coverage_notes_distinguish_partial_all_and_non_colliding() {
+    let ct = content_types_xml(
+        &[("rels", "application/vnd.openxmlformats-package.relationships+xml"), ("xml", "application/xml")],
+        &[("/word/document.xml", CT_MAIN)],
+    );
+    let doc_xml = format!(r#"<w:document {NS}><w:body><w:p/></w:body></w:document>"#);
+    let pkg_rels = rels_xml(&rel("rDoc", "officeDocument", "word/document.xml"));
+
+    // 1. Partial blanking: `_rels/.rels` (x2, blanked) + `_RELS/.RELS` (x1, examined).
+    let partial_records = [
+        Record::new("[Content_Types].xml", 0, &ct),
+        Record::new("word/document.xml", 0, &doc_xml),
+        Record::new("_rels/.rels", 0, &pkg_rels),
+        Record::new("_rels/.rels", 0, &pkg_rels),
+        Record::new("_RELS/.RELS", 0, &pkg_rels),
+    ];
+    let partial_tail = [2usize, 3, 4];
+    let partial_reports: Vec<Report> =
+        permutations(&partial_tail).into_iter().map(|p| validate_bytes(&build_with_cd_order(&partial_records, &[0, 1, p[0], p[1], p[2]]))).collect();
+    assert_all_permutations_invariant(&partial_reports, "blanked _rels/.rels partial");
+    assert_blanked_all_note(&partial_reports[0], "_rels/.rels", "blanked _rels/.rels partial");
+    assert!(
+        partial_reports[0].coverage_notes.iter().any(|n| {
+            n == "the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy of any exact-duplicate spelling was examined"
+        }),
+        "expected partial blanked main-unproven note: {:?}",
+        partial_reports[0].coverage_notes
+    );
+    assert!(
+        !partial_reports[0].coverage_notes.iter().any(|n| n.contains("the other record")),
+        "blanked _rels/.rels must not claim only the other record was not examined: {:?}",
+        partial_reports[0].coverage_notes
+    );
+
+    // 2. All blanked: `_rels/.rels` (x2, blanked) + `_RELS/.RELS` (x2, blanked).
+    let all_records = [
+        Record::new("[Content_Types].xml", 0, &ct),
+        Record::new("word/document.xml", 0, &doc_xml),
+        Record::new("_rels/.rels", 0, &pkg_rels),
+        Record::new("_rels/.rels", 0, &pkg_rels),
+        Record::new("_RELS/.RELS", 0, &pkg_rels),
+        Record::new("_RELS/.RELS", 0, &pkg_rels),
+    ];
+    let all_report = validate_bytes(&build_with_cd_order(&all_records, &[0, 1, 2, 3, 4, 5]));
+    assert_blanked_all_note(&all_report, "_RELS/.RELS", "blanked _rels/.rels all");
+    assert_blanked_all_note(&all_report, "_rels/.rels", "blanked _rels/.rels all");
+    assert!(
+        all_report
+            .coverage_notes
+            .iter()
+            .any(|n| { n == "the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy was examined" }),
+        "expected all-blanked main-unproven note: {:?}",
+        all_report.coverage_notes
+    );
+    assert!(
+        !all_report.coverage_notes.iter().any(|n| n.contains("the other record")),
+        "all-blanked _rels/.rels must not claim only the other record was not examined: {:?}",
+        all_report.coverage_notes
+    );
+
+    // 3. Non-colliding control: `_rels/.rels` (x2) preserves exact base wording.
+    let non_colliding = validate_bytes(&build_with_cd_order(
+        &[
+            Record::new("[Content_Types].xml", 0, &ct),
+            Record::new("word/document.xml", 0, &doc_xml),
+            Record::new("_rels/.rels", 0, &pkg_rels),
+            Record::new("_rels/.rels", 0, &pkg_rels),
+        ],
+        &[0, 1, 2, 3],
+    ));
+    assert!(
+        non_colliding.coverage_notes.iter().any(|n| {
+            n == "duplicate records for _rels/.rels: the other record's content was not examined; dependent absence checks were skipped"
+        }),
+        "non-colliding _rels/.rels must keep base duplicate note: {:?}",
+        non_colliding.coverage_notes
+    );
+    assert!(
+        non_colliding
+            .coverage_notes
+            .iter()
+            .any(|n| { n == "the package main is unproven because _rels/.rels is duplicated; the other record was not examined" }),
+        "non-colliding _rels/.rels must keep base main-unproven note: {:?}",
+        non_colliding.coverage_notes
     );
 }

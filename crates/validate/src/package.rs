@@ -578,6 +578,18 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
     acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
 }
 
+/// Whether any `_rels/.rels` (case-insensitive) entry was blanked as an exact duplicate inside a
+/// case-colliding group while reading the archive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackageRelsBlanking {
+    None,
+    /// At least one `_rels/.rels` spelling was blanked while another spelling in the case group
+    /// was attempted.
+    Partial,
+    /// Every `_rels/.rels` spelling in the examined entry prefix was blanked.
+    All,
+}
+
 /// Everything read from the archive once, before any name is resolved.
 pub(crate) struct ReadPackage {
     pub entries: Vec<Entry>,
@@ -585,6 +597,7 @@ pub(crate) struct ReadPackage {
     entries_truncated: bool,
     unknown_unreadable: bool,
     directory_truncated: bool,
+    package_rels_blanking: PackageRelsBlanking,
 }
 
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
@@ -667,7 +680,7 @@ fn unstable_collided_names(dir: &CentralDirectory, collided_names: &HashSet<Stri
 pub(crate) fn read(bytes: &[u8], acc: &mut Acc) -> Option<ReadPackage> {
     observation_contract! {
         rules: "PKG-NOT-ZIP";
-        collections: "field.entries*5,type.Vec*2";
+        collections: "field.entries*5,type.HashMap*2,type.HashSet*2,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -705,19 +718,29 @@ pub(crate) fn read(bytes: &[u8], acc: &mut Acc) -> Option<ReadPackage> {
     };
     let unstable = prechecked_cd.as_ref().and_then(Option::as_ref).map(|dir| unstable_collided_names(dir, &collided_names)).unwrap_or_default();
     let mut entries = Vec::new();
+    let mut blanked_by_trimmed: HashMap<String, Vec<String>> = HashMap::new();
+    let mut attempted_trimmed: HashSet<String> = HashSet::new();
     let mut total: u64 = 0;
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
     // nothing can be concluded about what is absent from the package while it is set.
     let mut unknown_unreadable = false;
     for i in order {
         if let Some(raw) = zip.name_for_index(i).filter(|name| unstable.contains(*name)) {
-            entries.push(blank_entry(raw.trim_start_matches('/').to_string(), raw.ends_with(['/', '\\'])));
+            let trimmed = raw.trim_start_matches('/').to_string();
+            blanked_by_trimmed.entry(trimmed.clone()).or_default().push(raw.to_string());
+            acc.set_incomplete();
+            entries.push(blank_entry(trimmed, raw.ends_with(['/', '\\'])));
             continue;
         }
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
         // the same index, so the recovered name can never disagree with the entry that failed.
         let name = zip.name_for_index(i).map(|n| n.trim_start_matches('/').to_string());
+        if !unstable.is_empty()
+            && let Some(trimmed) = &name
+        {
+            attempted_trimmed.insert(trimmed.clone());
+        }
         let mut f = match zip.by_index(i) {
             Ok(f) => f,
             Err(_) => {
@@ -813,13 +836,14 @@ pub(crate) fn read(bytes: &[u8], acc: &mut Acc) -> Option<ReadPackage> {
         cd
     };
     let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
-    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), &blanked_by_trimmed, &attempted_trimmed, acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
     }
     check_case_collisions(cd.as_ref(), &entries, acc);
-    Some(ReadPackage { entries, collapsed_names, entries_truncated, unknown_unreadable, directory_truncated })
+    let package_rels_blanking = package_rels_blanking(&blanked_by_trimmed, &attempted_trimmed);
+    Some(ReadPackage { entries, collapsed_names, entries_truncated, unknown_unreadable, directory_truncated, package_rels_blanking })
 }
 
 /// Resolve manifest, relationships, alignment, root parts, reachability, and lookup indexes over
@@ -907,12 +931,20 @@ pub(crate) fn assemble(read: ReadPackage, acc: &mut Acc) -> Package {
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
     let main_ambiguous = package_rels_collapsed
         || competing_targets(rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")), is_office_document_relationship);
-    let main_loss = match (package_rels_collapsed, main_ambiguous) {
-        (true, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
-        (false, true) => Some(
+    let main_loss = match (package_rels_collapsed, read.package_rels_blanking, main_ambiguous) {
+        (true, PackageRelsBlanking::All, _) => {
+            Some("the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy was examined")
+        }
+        (true, PackageRelsBlanking::Partial, _) => Some(
+            "the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy of any exact-duplicate spelling was examined",
+        ),
+        (true, PackageRelsBlanking::None, _) => {
+            Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined")
+        }
+        (false, _, true) => Some(
             "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped",
         ),
-        (false, false) => None,
+        (false, _, false) => None,
     };
     if let Some(note) = main_loss {
         acc.note(note.to_string());
@@ -1284,11 +1316,77 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
     b
 }
 
+/// Summarize whether `_rels/.rels` (case-insensitive) was blanked in whole or in part during
+/// package reading so `assemble` avoids claiming only "the other record was not examined" when no
+/// copy of the duplicated spelling was opened.
+fn package_rels_blanking(blanked_by_trimmed: &HashMap<String, Vec<String>>, attempted_trimmed: &HashSet<String>) -> PackageRelsBlanking {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*1,type.HashSet*1,type.Vec*1";
+        scope: "read-loop blanking summary for _rels/.rels coverage-note wording";
+        loss: "raw entries may be an examined prefix";
+        fallback: "returns None unless a _rels/.rels spelling was blanked as an exact duplicate in a case-colliding group";
+        package_loss: "independent";
+    }
+
+    if !blanked_by_trimmed.keys().any(|name| name.eq_ignore_ascii_case("_rels/.rels")) {
+        PackageRelsBlanking::None
+    } else if attempted_trimmed.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels")) {
+        PackageRelsBlanking::Partial
+    } else {
+        PackageRelsBlanking::All
+    }
+}
+
+/// Coverage note for a duplicate trimmed entry name reported by `PKG-DUP-ENTRY`.
+///
+/// Exact duplicates inside a case-colliding group are blanked during reading before opening the
+/// retained copy. Report that no copy was examined instead of claiming only "the other record's
+/// content was not examined". When an unblanked slash alias with the same trimmed name was still
+/// attempted, identify the blanked exact entry name(s) explicitly so the note stays accurate.
+fn duplicate_record_note(name: &str, blanked_by_trimmed: &HashMap<String, Vec<String>>, attempted_trimmed: &HashSet<String>) -> String {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*1,type.HashSet*1,type.Vec*2";
+        scope: "coverage-note wording for duplicate archive records from read-loop blanking metadata";
+        loss: "raw entries may be an examined prefix";
+        fallback: "non-blanked duplicates keep the existing note; blanked names state that no copy was examined";
+        package_loss: "independent";
+    }
+
+    let Some(blanked_spellings) = blanked_by_trimmed.get(name) else {
+        return format!("duplicate records for {name}: the other record's content was not examined; dependent absence checks were skipped");
+    };
+    if !attempted_trimmed.contains(name) {
+        return format!(
+            "duplicate records for {name}: no copy was examined because it is duplicated in a case-colliding group; dependent absence checks were skipped"
+        );
+    }
+    let mut spellings: Vec<&str> = blanked_spellings.iter().map(String::as_str).collect();
+    spellings.sort_unstable();
+    let skipped = spellings.join(", ");
+    if spellings.len() == 1 {
+        format!(
+            "duplicate records for {name}: no copy with exact entry name {skipped} was examined because it is duplicated in a case-colliding group; dependent absence checks were skipped"
+        )
+    } else {
+        format!(
+            "duplicate records for {name}: no copy with exact entry names {skipped} was examined because they are duplicated in a case-colliding group; dependent absence checks were skipped"
+        )
+    }
+}
+
 /// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
-fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
+fn check_duplicate_entries(
+    dir: Option<&CentralDirectory>,
+    unique_count: usize,
+    blanked_by_trimmed: &HashMap<String, Vec<String>>,
+    attempted_trimmed: &HashSet<String>,
+    acc: &mut Acc,
+) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
-        collections: "field.decoded_names*1,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
+        collections: "field.decoded_names*1,field.entries*1,type.HashMap*3,type.HashSet*4,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1315,7 +1413,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
     let mut collapsed_names = HashSet::new();
     for n in dups {
         acc.add(&crate::PKG_DUP_ENTRY, None, format!("the entry {n} appears more than once in the archive"));
-        acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
+        acc.note(duplicate_record_note(n, blanked_by_trimmed, attempted_trimmed));
         collapsed_names.insert(n.to_string());
     }
     let unexplained = directory_residual(dir.total, unique_count, excess, dir.truncated).is_some_and(|n| n != 0);
@@ -3917,5 +4015,91 @@ mod tests {
             assert!(entry.decoded.is_some(), "package-level decoded for {target}");
             assert!(is_xml_part(&root_pkg, target), "package-level classified for {target}");
         }
+    }
+
+    /// When a central directory hits `limits.entries` after seeing an exact duplicate `word/A.xml`
+    /// twice while an unblanked slash alias `/word/A.xml` sits past the CD cap (yet inside
+    /// `zip.len() <= limits.entries` and therefore examined), the duplicate coverage note must
+    /// name the blanked exact spelling `word/A.xml` instead of claiming no copy was examined.
+    #[test]
+    fn blanked_duplicate_note_names_exact_spelling_when_unblanked_alias_sits_past_cd_cap() {
+        let ct = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"</Types>"#,
+        );
+        let records: [(&[u8], &[u8]); 5] = [
+            (b"[Content_Types].xml", ct.as_bytes()),
+            (b"word/a.xml", b"<ok/>"),
+            (b"word/A.xml", b"<ok/>"),
+            (b"word/A.xml", b"<ok/>"),
+            (b"/word/A.xml", b"<broken>"),
+        ];
+        let mut out = Vec::new();
+        let mut locals = Vec::with_capacity(records.len());
+        for &(name, body) in &records {
+            let offset = u32::try_from(out.len()).unwrap();
+            let size = u32::try_from(body.len()).unwrap();
+            let crc = name_crc32(body);
+            let n = u16::try_from(name.len()).unwrap();
+            out.extend(0x0403_4b50u32.to_le_bytes());
+            for value in [20u16, 0, 0, 0, 0] {
+                out.extend(value.to_le_bytes());
+            }
+            for value in [crc, size, size] {
+                out.extend(value.to_le_bytes());
+            }
+            for value in [n, 0u16] {
+                out.extend(value.to_le_bytes());
+            }
+            out.extend(name);
+            out.extend(body);
+            locals.push((offset, size, crc));
+        }
+        let cd_offset = u32::try_from(out.len()).unwrap();
+        let mut central = Vec::new();
+        for (idx, &(name, _)) in records.iter().enumerate() {
+            let (offset, size, crc) = locals[idx];
+            let n = u16::try_from(name.len()).unwrap();
+            central.extend(0x0201_4b50u32.to_le_bytes());
+            for value in [20u16, 20, 0, 0, 0, 0] {
+                central.extend(value.to_le_bytes());
+            }
+            for value in [crc, size, size] {
+                central.extend(value.to_le_bytes());
+            }
+            for value in [n, 0u16, 0, 0, 0] {
+                central.extend(value.to_le_bytes());
+            }
+            central.extend(0u32.to_le_bytes());
+            central.extend(offset.to_le_bytes());
+            central.extend(name);
+        }
+        let cd_size = u32::try_from(central.len()).unwrap();
+        out.extend(central);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        let count = u16::try_from(records.len()).unwrap();
+        for value in [0u16, 0, count, count] {
+            out.extend(value.to_le_bytes());
+        }
+        for value in [cd_size, cd_offset] {
+            out.extend(value.to_le_bytes());
+        }
+        out.extend(0u16.to_le_bytes());
+
+        let report = crate::validate_bytes_limited(&out, crate::Limits { entries: 4, ..crate::Limits::default() });
+        assert!(
+            report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/A.xml")),
+            "unblanked /word/A.xml within zip.len() <= 4 must be examined: {:?}",
+            report
+        );
+        assert!(
+            report.coverage_notes.iter().any(|n| {
+                n == "duplicate records for word/A.xml: no copy with exact entry name word/A.xml was examined because it is duplicated in a case-colliding group; dependent absence checks were skipped"
+            }),
+            "truncated CD with examined slash alias must name blanked exact entry name: {:?}",
+            report.coverage_notes
+        );
     }
 }
