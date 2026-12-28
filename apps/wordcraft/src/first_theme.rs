@@ -107,15 +107,22 @@ mod tests {
 
     #[test]
     fn dropping_the_first_watcher_does_not_hold_the_window() {
-        struct Slow;
+        use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+        /// Its drop waits for `release`, then tells `done`.
+        struct Slow(Receiver<()>, Sender<()>);
         impl Drop for Slow {
             fn drop(&mut self) {
-                std::thread::sleep(Duration::from_millis(500));
+                let _ = self.0.recv_timeout(LONG);
+                let _ = self.1.send(());
             }
         }
-        let start = Instant::now();
-        drop_apart(Some(Slow));
-        assert!(start.elapsed() < Duration::from_millis(250));
+        let (release, wait) = channel();
+        let (finished, done) = channel();
+        drop_apart(Some(Slow(wait, finished)));
+        // `drop_apart` has returned while the drop is still waiting for the release.
+        assert_eq!(done.try_recv(), Err(TryRecvError::Empty));
+        release.send(()).unwrap();
+        assert!(done.recv_timeout(LONG).is_ok(), "the value is dropped all the same");
     }
 
     #[test]
