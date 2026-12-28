@@ -9,12 +9,13 @@ use craft::theme::variant::Tone;
 use craft::theme::{Emphasis, Variant};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, ColumnSpec, CommandSet as _, Commands as _, Gap, Props as _, Remember as _, SelectMode, Show as _,
-    ShowCollection as _, ShowContainer as _, Sizing, clicked,
+    ActivateOn, Bind, BodyCx, CollectionEvent, ColumnSpec, CommandSet as _, Commands as _, Gap, Politeness, Props as _, Remember as _, SelectMode,
+    Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked,
 };
 use craft::ui::display::{Badge, Elide, Picture, PictureSize, Shade, Text};
 use craft::ui::list::{LeadColumn, ListRow, RowEvent, ThumbAspect, ThumbPoints, ThumbSize, TrailingFace, TrailingPart};
 use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::notices::Notice;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{Env, Label, ThemeScope};
 use craft::ui::shell::{
@@ -42,6 +43,7 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
                 let _ = app.run("ui.openFileDialog", json!({}));
             }
             StartAction::OpenRecent(path) => {
+                app.backstage_state.browse_error = None;
                 let failed = open_recent(app, &path.to_string_lossy()).err();
                 if failed.is_none() {
                     app.canvas.focus_page_after_pass();
@@ -150,6 +152,9 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
     #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
     if app.object_pick_pending() && clicked(&Button::new(label("Continue Insert Object…")).id_salt("open-recover-object").show(ui)) {
         let _ = app.run("ui.fileBrowser", json!({"purpose": "object"}));
+    }
+    if let Some(error) = &app.backstage_state.browse_error {
+        let _ = Notice::new(Tone::Bad, error.clone()).announce(Politeness::Assertive).show(ui);
     }
     if let Some(error) = app.backstage_state.open_error.clone() {
         error_line(ui, &error);
@@ -286,6 +291,7 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             let _ = MenuItem::command(StartRecentCommands::Open).show(ui);
             if MenuItem::new(tl!("Copy path").to_string()).show(ui).ran {
                 let result = app.run("ui.recentCopyPath", json!({"path": path.to_string_lossy()}));
+                app.backstage_state.browse_error = None;
                 app.backstage_state.open_error = result.err();
             }
             let _ = MenuItem::command(StartRecentCommands::Remove).show(ui);
