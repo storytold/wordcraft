@@ -402,6 +402,10 @@ mod tests {
     fn folders(name: &str) -> (PathBuf, Arc<AutomationRoots>) {
         let base = std::env::temp_dir().join(format!("wc-file-access-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        setup_folders(base)
+    }
+
+    fn setup_folders(base: PathBuf) -> (PathBuf, Arc<AutomationRoots>) {
         for d in ["in/sub", "out", "outside", "in2"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
@@ -417,7 +421,8 @@ mod tests {
 
     #[test]
     fn copy_identity_uses_write_authority_for_a_saved_document() {
-        let (base, roots) = folders("copy-alias");
+        let temp = crate::tests::ExportTestDir::new("copy-alias");
+        let (base, roots) = setup_folders(temp.0.clone());
         let source = base.join("out/draft.docx");
         std::fs::create_dir(base.join("out/sub")).unwrap();
         std::fs::write(&source, "saved").unwrap();
@@ -427,15 +432,18 @@ mod tests {
             assert!(check_read(&s(source.clone())).is_err());
             assert_eq!(crate::io::copy_aliases_source(&source, &alias), Ok(true));
             assert_eq!(crate::io::copy_aliases_source(&source, &base.join("out/sub/../draft.docx")), Ok(true));
+            std::fs::remove_file(&source).unwrap();
+            assert_eq!(crate::io::copy_aliases_source(&source, &base.join("out/sub/../draft.docx")), Ok(true));
+            assert_eq!(crate::io::copy_aliases_source(&source, &base.join("out/other.docx")), Ok(false));
             assert!(crate::io::copy_aliases_source(&base.join("outside/secret.docx"), &source).is_err());
         });
-        let _ = std::fs::remove_dir_all(base);
     }
 
     #[cfg(unix)]
     #[test]
     fn losing_a_source_directory_link_target_allows_only_authorized_copies() {
-        let (base, roots) = folders("copy-directory-link");
+        let temp = crate::tests::ExportTestDir::new("copy-directory-link");
+        let (base, roots) = setup_folders(temp.0.clone());
         let alias = base.join("in/alias");
         let real = base.join("in/sub");
         let source = alias.join("draft.docx");
@@ -450,13 +458,13 @@ mod tests {
             std::os::unix::fs::symlink(base.join("outside"), &real).unwrap();
             assert!(crate::io::copy_aliases_source(&source, &copy).is_err());
         });
-        let _ = std::fs::remove_dir_all(base);
     }
 
     #[cfg(unix)]
     #[test]
     fn losing_a_source_link_target_does_not_block_unrelated_copies() {
-        let (base, roots) = folders("copy-link");
+        let temp = crate::tests::ExportTestDir::new("copy-link");
+        let (base, roots) = setup_folders(temp.0.clone());
         let source = base.join("in/link.docx");
         let target = base.join("in/a.docx");
         let copy = base.join("out/copy.docx");
@@ -470,7 +478,6 @@ mod tests {
             std::os::unix::fs::symlink(base.join("outside/secret.docx"), &target).unwrap();
             assert!(crate::io::copy_aliases_source(&source, &copy).is_err());
         });
-        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

@@ -1918,6 +1918,37 @@ fn a_template_the_platform_hands_the_app_starts_a_new_document() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn password_retry_restores_the_native_backing_path() {
+    use std::os::unix::ffi::OsStringExt;
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("native-password-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let fixture = Fixture(path);
+    let dir = &fixture.0;
+    let original = dir.join("locked.docx");
+    let bytes = template_file(&original, "Locked document", Some("sesame"));
+    let path = dir.join(std::ffi::OsString::from_vec(b"locked\xff.docx".to_vec()));
+    std::fs::rename(original, &path).unwrap();
+    let alias = dir.join("alias.docx");
+    std::fs::hard_link(&path, &alias).unwrap();
+    let mut a = app();
+    a.open_native_bytes(&path, &wordcraft_engine::cmd::insert::base64_encode(&bytes)).unwrap();
+    assert_eq!(prompt(&a), Some("password"));
+    assert_eq!(a.session.path, None);
+    crate::dialogs::prompts::answer_open_password(&mut a, "sesame").expect("the password prompt is open");
+    assert_eq!(a.session.path.as_deref(), Some(path.as_path()));
+    let error = a.execute("file.saveAs", json!({"path": alias, "copy": true})).unwrap_err();
+    assert!(error.contains("working document"), "{error}");
+}
+
 /// #3433: a protected template from the platform asks for its password, and the password box
 /// retries the command that asked, so the template still starts a new document instead of
 /// opening itself.

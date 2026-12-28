@@ -18637,12 +18637,10 @@ fn nested_group_text_box_survives_mutating_session_commands() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-struct ExportTestDir(std::path::PathBuf);
+pub(crate) struct ExportTestDir(pub(crate) std::path::PathBuf);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl ExportTestDir {
-    fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("wordcraft-{label}-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
@@ -18650,7 +18648,6 @@ impl ExportTestDir {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ExportTestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

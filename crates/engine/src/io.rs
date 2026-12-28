@@ -154,12 +154,14 @@ pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.to_string()),
         };
-        if let (Some(a), Some(b)) = (identity(source)?, identity(output)?) {
-            return Ok(a == b);
+        let destination = identity(output)?;
+        match (identity(source)?, destination) {
+            (Some(a), Some(b)) => Ok(a == b),
+            (None, None) => Ok(is_a_missing_open_file(output, &[source.to_owned()])),
+            _ => Ok(false),
         }
     }
-    // Both paths were authorized above. canonical() would require read authority again.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(unix, windows, target_arch = "wasm32")))]
     {
         Ok(std::fs::canonicalize(source).is_ok_and(|resolved| std::fs::canonicalize(output).ok().as_ref() == Some(&resolved)))
     }
