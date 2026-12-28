@@ -476,7 +476,7 @@ pub(super) fn end_spacing(
     let mut found: Option<RowLayout> = None;
     for (ci, ((items, marks), ((splits, nested), end))) in cells.iter().zip(marks).zip(splits.iter().zip(cuts).zip(ends)).enumerate() {
         let (cut, limit) = nested.as_ref().map_or((cut, limit), |n| (n.top, n.top));
-        let free = items.iter().enumerate().filter(|(i, _)| !marks.held(*i));
+        let free = items.iter().enumerate().filter(|(i, _)| marks.whole(*i).is_none());
         let rows = nested_rows(free, own, |top, bottom| top < cut && bottom > cut + 0.01);
         let Some(part) = row.cells.get(ci).filter(|_| !rows.is_empty()) else { continue };
         let needed = |i: usize, it: &Placed| {

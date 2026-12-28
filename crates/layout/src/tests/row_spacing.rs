@@ -1590,3 +1590,111 @@ fn a_row_at_the_top_of_a_continuous_section_moves_on_as_below_text() {
         }
     }
 }
+
+/// A floating text box in a cell stays on the page or goes on as a whole, with all that is in it: its
+/// text and the cells, shading, borders and pictures of its tables, also where the page ends in them.
+#[test]
+fn a_text_box_in_a_split_row_keeps_all_that_is_in_it() {
+    use wordcraft_doc::para::{Float, Wrap};
+    let line = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 0.0 });
+    let framed = |mut t: Table| {
+        t.props.borders = Some(Borders { top: line, left: line, bottom: line, right: line, ..Default::default() });
+        t.rows[0].cells[0].props.shading = Some(Rgb(200, 0, 0));
+        t.rows[0].cells[0].props.picture = Some(Box::new(stretched()));
+        t
+    };
+    // On each page, all that is of the box, from the box's top.
+    let in_box = |d: &Document, laid: &DocLayout, id: u32| -> Vec<Vec<(String, f32, f32)>> {
+        let item = |it: &Placed| match it {
+            Placed::Lines { story, l0, l1, .. } if *story == StoryRef::Part(id) => Some(format!("lines {l0} to {l1}")),
+            Placed::Cell { story, table, .. } if *story == StoryRef::Part(id) => Some(format!("cell {}", table.0.len())),
+            Placed::Fill { .. } => Some("shading".into()),
+            Placed::Rule { .. } => Some("border".into()),
+            Placed::Clip { .. } => Some("picture".into()),
+            Placed::Shape { .. } => Some("shape".into()),
+            Placed::Object { .. } => Some("object".into()),
+            _ => None,
+        };
+        let place = |page: &Page| {
+            let top = page.items.iter().find(|it| matches!(it, Placed::Object { .. })).map_or(0.0, |it| it.vertical_span().0);
+            let near = |y: f32| ((y - top) * 10.0).round() / 10.0;
+            page.items.iter().filter_map(|it| item(it).map(|what| (what, near(it.vertical_span().0), near(it.vertical_span().1)))).collect()
+        };
+        assert!(d.parts.contains_key(&id));
+        laid.pages.iter().map(place).collect()
+    };
+    for mode in [14, 15] {
+        for wrap in [Wrap::Square, Wrap::TopAndBottom, Wrap::InFrontOfText, Wrap::BehindText] {
+            for deep in [false, true] {
+                let lay = |room: Option<f32>| {
+                    let mut id = 0;
+                    let mut t = table(&[&[paras("B", 3), paras("C", 12), Vec::new()]]);
+                    // Beside a nested row that can get shorter, which one in the box never does.
+                    t.rows[0].cells[2].blocks = vec![Arc::new(Block::Table(table(&[&[vec![para("D", 1).after(10.0)]]])))];
+                    let (d, laid) = lay_changed(mode, room, t, |d| {
+                        let at = wordcraft_doc::Pos::new(StoryRef::Body, Path(vec![usize::from(room.is_some()) as u32, 0, 0, 1]), 0);
+                        let float = Float { wrap, y: 4.0, ..Default::default() };
+                        id = crate::tests::text_box_at(d, &at, "", 90.0, 110.0, float);
+                        let mut inner = framed(tall(table_of(60.0, &[&[vec![para("X", 1), para("X", 2)]]]), 60.0, HeightRule::AtLeast));
+                        if deep {
+                            inner = framed(row_of(vec![vec![Arc::new(Block::Table(inner)), para("W", 1).block()]]));
+                        }
+                        d.parts.get_mut(&id).expect("the box").blocks = vec![Arc::new(Block::Table(inner)), para("Y", 1).block()];
+                    });
+                    let found = in_box(&d, &laid, id);
+                    (page_lines(&d, &laid), found)
+                };
+                let (_, whole) = lay(None);
+                assert!(whole[0].len() > 8, "{whole:?}");
+                // The box is from 22 to 132 pt down: the page ends above it, all through it and below it.
+                for (room, on) in [
+                    (29.0, 1),
+                    (45.0, 1),
+                    (62.0, 1),
+                    (70.0, 1),
+                    (75.0, 1),
+                    (81.0, 1),
+                    (86.0, 1),
+                    (90.0, 1),
+                    (100.0, 1),
+                    (125.0, 1),
+                    (140.0, 0),
+                    (180.0, 0),
+                ] {
+                    let what = format!("mode {mode}, {wrap:?}, deep {deep}, room {room}");
+                    let (p, found) = lay(Some(room));
+                    assert!(
+                        at(&p, 0, &[("B1", 648.0 - room), ("C1", 648.0 - room)]) && p[1].iter().any(|(name, _)| name == "C12"),
+                        "{what}: it splits: {p:?}"
+                    );
+                    assert_eq!(found[on], whole[0], "{what}: {found:?}");
+                    assert!(found[1 - on].is_empty(), "{what}: {found:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Nor does a row of a table in such a box get shorter where the page ends in it: the text below the
+/// box keeps its place under it on the next page.
+#[test]
+fn a_text_box_that_goes_on_keeps_its_room_in_the_cell() {
+    use wordcraft_doc::para::{Float, Wrap};
+    for mode in [14, 15] {
+        for room in [45.0, 62.0, 70.0, 81.0] {
+            let mut t = table(&[&[paras("B", 3), paras("C", 1), Vec::new()]]);
+            t.rows[0].cells[2].blocks = vec![Arc::new(Block::Table(table(&[&[vec![para("D", 1).after(10.0)]]])))];
+            let (d, laid) = lay_changed(mode, Some(room), t, |d| {
+                let at = wordcraft_doc::Pos::new(StoryRef::Body, Path(vec![1, 0, 0, 1]), 0);
+                let float = Float { wrap: Wrap::TopAndBottom, y: 4.0, ..Default::default() };
+                let id = crate::tests::text_box_at(d, &at, "", 90.0, 110.0, float);
+                let inner = tall(table_of(60.0, &[&[paras("X", 2)]]), 60.0, HeightRule::AtLeast);
+                let outer = row_of(vec![vec![Arc::new(Block::Table(inner)), para("W", 1).block()]]);
+                d.parts.get_mut(&id).expect("the box").blocks = vec![Arc::new(Block::Table(outer)), para("Y", 1).block()];
+            });
+            let p = page_lines(&d, &laid);
+            assert!(at(&p, 0, &[("B1", 648.0 - room)]), "mode {mode}, room {room}: {p:?}");
+            assert!(at(&p, 1, &[("B2", 110.0), ("B3", 110.0 + LINE), ("Z1", 110.0 + 2.0 * LINE)]), "mode {mode}, room {room}: {p:?}");
+        }
+    }
+}

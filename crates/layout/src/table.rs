@@ -1799,12 +1799,17 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
             if background(it) {
                 continue;
             }
-            if marks.held(i) {
+            let whole = marks.whole(i);
+            if marks.held(i) || whole == Some(true) {
                 *kept |= !matches!(it, Placed::Cell { .. } | Placed::Rule { .. } | Placed::Fill { .. } | Placed::Object { .. });
                 continue;
             }
             let mut runs_over = |top: f32, bottom: f32| *through |= top < limit - 0.01 && bottom > limit + 0.01;
-            let top = if let Some(r) = it.turned_bounds() {
+            let top = if whole.is_some() {
+                let (top, bottom) = it.vertical_span();
+                runs_over(top, bottom);
+                Some(top)
+            } else if let Some(r) = it.turned_bounds() {
                 // Turned text moves as a whole, like a picture.
                 if fits(r.bottom()) {
                     *kept = true;
@@ -1885,6 +1890,12 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
             let geo_shift = |bottom: f32| if own && bottom >= row.height - 0.01 { rest } else { shift };
             let (cut, limit) = nested.map_or((cut, limit), |n| (n.top, n.top));
             let fits = |bottom: f32| bottom <= limit + 0.01;
+            if let Some(stays) = marks.whole(i) {
+                let (above, below) = as_whole(it, stays, shift);
+                a.extend(above);
+                b.extend(below);
+                continue;
+            }
             if let Some((k, edge)) = marks.edge(i)
                 && let (Some(text), Some(&split)) = (items.get(k), splits.get(k))
             {
@@ -1892,10 +1903,6 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
                 let (above, below) = split_para_edge((it, edge), (text, split, kept), (cut, shift, c.top));
                 a.extend(above);
                 b.extend(below);
-                continue;
-            }
-            if marks.held(i) {
-                a.push(it.clone());
                 continue;
             }
             // Cell areas, shading and background pictures: the part above the cut stays, the rest
@@ -2054,6 +2061,9 @@ struct CellMarks {
     /// Each item inside a nested cell that cuts it off and stays on the page: it stays with that
     /// cell, however far down it runs. Empty when there are none.
     held: Vec<bool>,
+    /// Whether each item that goes with an object with text boxes stays on the page with it, or goes
+    /// on with it: an object is never split. Empty when there are none.
+    in_box: Vec<Option<bool>>,
 }
 
 impl CellMarks {
@@ -2061,7 +2071,8 @@ impl CellMarks {
         let clips = own.map(|own| ClippedCells::of(row, items.iter().map(|it| (it, 0.0)), own)).unwrap_or_default();
         let edges = edges_of(row, items);
         let held = held_items(items, &clips, &edges, limit);
-        CellMarks { clips, edges, held }
+        let in_box = box_items(items, &edges, &held, limit);
+        CellMarks { clips, edges, held, in_box }
     }
 
     fn edge(&self, i: usize) -> Option<(usize, ParaEdge)> {
@@ -2070,6 +2081,13 @@ impl CellMarks {
 
     fn held(&self, i: usize) -> bool {
         self.held.get(i).copied().unwrap_or(false)
+    }
+
+    /// For an item that goes with another as a whole, whether it stays on the page: one in a nested
+    /// cell that cuts it off, or of an object with text boxes. What is a paragraph's goes with that.
+    fn whole(&self, i: usize) -> Option<bool> {
+        let in_box = self.in_box.get(i).copied().flatten();
+        in_box.or_else(|| (self.held(i) && self.edge(i).is_none()).then_some(true))
     }
 
     /// The top of the highest border above a paragraph of `items` that moves on whole.
@@ -2119,6 +2137,30 @@ fn held_items(items: &[Placed], clips: &ClippedCells, edges: &[Option<(usize, Pa
         _ => false,
     };
     nested::owners(items, edges).into_iter().map(|owner| items.get(owner).is_some_and(held)).collect()
+}
+
+/// Which of a cell's `items` stay or go on with an object with text boxes that they are of, as that
+/// ends above `limit` or not (see [`CellMarks::in_box`]). Not those `held` anyway.
+fn box_items(items: &[Placed], edges: &[Option<(usize, ParaEdge)>], held: &[bool], limit: f32) -> Vec<Option<bool>> {
+    let stays = |it: &Placed| match it {
+        Placed::Object { rect, text_box, group_boxes, .. } if text_box.is_some() || !group_boxes.is_empty() => Some(rect.bottom() <= limit + 0.01),
+        _ => None,
+    };
+    if !items.iter().any(|it| stays(it).is_some()) {
+        return Vec::new();
+    }
+    let of_box = |(i, owner): (usize, usize)| if held.get(i) == Some(&true) { None } else { items.get(owner).and_then(stays) };
+    nested::owners(items, edges).into_iter().enumerate().map(of_box).collect()
+}
+
+/// `it`, all of it left on the page when it `stays`, or going on, up by `shift`.
+fn as_whole(it: &Placed, stays: bool, shift: f32) -> (Option<Placed>, Option<Placed>) {
+    let mut it = it.clone();
+    if stays {
+        return (Some(it), None);
+    }
+    it.translate(0.0, -shift);
+    (None, Some(it))
 }
 
 /// The table whose cell the picture `it` is the background of (see [`cell_picture`]).
@@ -2301,8 +2343,8 @@ fn cell_splits(row: &RowLayout, (items, marks): (&[Placed], &CellMarks), end: Op
     let split = |(i, it): (usize, &Placed)| {
         let Some((para, l0, l1, y)) = text_lines(it) else { return 0 };
         // What a nested cell cuts off, its spacing too, needs no room below that cell.
-        if marks.held(i) {
-            return l1;
+        if let Some(stays) = marks.whole(i) {
+            return if stays { l1 } else { l0 };
         }
         // The cell's last paragraph ends with the cell's content (its space after).
         let last = l1 == para.lines.len() && bottom(it).is_some_and(|b| b >= lowest - 0.01);
