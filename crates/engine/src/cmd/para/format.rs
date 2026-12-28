@@ -19,7 +19,7 @@ pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
 
 /// The paragraph formatting of the table style of the table the paragraph at `path` is in, as
 /// layout resolves the paragraph with it (`None` outside a table, or for a table without a style).
-fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRef, path: &wordcraft_doc::Path) -> Option<ParaProps> {
+pub(super) fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRef, path: &wordcraft_doc::Path) -> Option<ParaProps> {
     // [.., table, row, cell, block]: the innermost table is the path less its last three steps.
     let table = path.0.len().checked_sub(3).filter(|&n| n > 0).and_then(|n| doc.table(story, &wordcraft_doc::Path(path.0[..n].to_vec())))?;
     Some(doc.styles.table_style(table.props.style.as_deref()?)?.para)

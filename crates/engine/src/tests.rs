@@ -11903,6 +11903,40 @@ fn para_tabs_default_only_undoes() {
     assert_eq!(s.doc.settings.default_tab, 72.0, "redo sets it again");
 }
 
+#[test]
+fn a_side_border_preserves_each_selected_paragraphs_other_borders() {
+    for reverse in [false, true] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "Quote\nBody\nAfter"}));
+        run(&mut s, "caret.docStart", json!({}));
+        run(&mut s, "para.style", json!({"style": "Intense Quote"}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(1, 0)}));
+        run(&mut s, "para.borders", json!({"kind": "right", "style": "double"}));
+        let (a, b) = (Pos::body(0, 0), Pos::body(2, 0));
+        let (anchor, focus) = if reverse { (b, a) } else { (a, b) };
+        run(&mut s, "select.range", json!({"anchor": anchor, "focus": focus}));
+        let borders = |s: &Session| {
+            [0, 1, 2].map(|i| {
+                let p = s.doc.para_at(&Pos::body(i, 0)).unwrap();
+                s.doc.styles.resolve_para(&p.props).borders.unwrap_or_default()
+            })
+        };
+        let before = borders(&s);
+        assert!(before[0].top.is_some() && before[0].bottom.is_some() && before[1].right.is_some());
+        run(&mut s, "para.borders", json!({"kind": "left"}));
+        let after = borders(&s);
+        assert_eq!((after[0].top, after[0].bottom), (before[0].top, before[0].bottom));
+        assert_eq!(after[1].right, before[1].right);
+        assert!(after[0].left.is_some() && after[1].left.is_some());
+        assert_eq!(after[2], before[2]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(borders(&s), before);
+        assert!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props.borders.is_none());
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(borders(&s), after);
+    }
+}
+
 /// #320: exact border sides with a style, for paragraphs and page borders.
 #[test]
 fn border_sides_apply_exactly() {
