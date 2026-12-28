@@ -1223,7 +1223,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.bytes*1,field.comment_para_ids*1,field.content_part_exemptions*3,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*3,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*19";
+        collections: "access.prefix*1,access.retain_budget*1,field.bytes*1,field.comment_para_ids*1,field.content_part_exemptions*4,field.content_parts*3,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*4,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*19";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1310,7 +1310,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             acc.set_incomplete();
         }
         let part_id = PartId::new(&e.name);
-        let mut scanned = scan::scan_part_with_usage(&e.name, text, role, custom_xml_usage_budget.mask(&part_id), acc);
+        let mut scanned = scan::scan_part_with_usage(&e.name, text, role, custom_xml_usage_budget.scope(&part_id), acc);
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
@@ -1331,8 +1331,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             compat_on |= scanned.malformed.is_none() && scanned.compat_97_2003;
         }
         let is_malformed = scanned.malformed.is_some();
-        record_xml_malformed(pkg, ordinal, e, scanned.malformed, &mut empty_xml, &mut malformed, acc.limits.findings_per_rule);
-        custom_xml_usage_budget.admit(&part_id, &mut scanned.custom_xml_usage, &mut parts, acc.limits.facts);
+        record_xml_malformed(pkg, ordinal, e, scanned.malformed.take(), &mut empty_xml, &mut malformed, acc.limits.findings_per_rule);
         for prefix in &scanned.unknown_prefixes {
             acc.add(&XML_UNDECLARED_PREFIX, Some(e.name.clone()), format!("the namespace prefix `{prefix}` used in {} is not declared", e.name));
         }
@@ -1347,6 +1346,32 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         let references_complete = scanned.facts_complete && !refs_pooled_capped && pooled_refs.saturating_add(scanned.refs.len()) <= acc.limits.facts;
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
+        let ambiguous_exemption = record_ambiguous_exemption_owner(
+            pkg,
+            &e.name,
+            (&mut scanned.content_part_exemptions, &mut scanned.ink_content_parts),
+            (scanned.content_part_exemptions_capped, scanned.ink_content_part_capped),
+            &mut content_part_incomplete_owners,
+        );
+        retain_skipped_text_xml_refs(pkg, &e.name, &mut scanned.content_part_exemptions);
+        let ink_targets = retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped);
+        let owner_scan_ok = scanned.syntax_complete
+            && !scanned.fact_capped
+            && !scanned.refs_capped
+            && !scanned.content_part_unresolved
+            && !scanned.content_part_capped
+            && !scanned.content_part_exemptions_capped
+            && !(scanned.ink_content_part_capped && ink_targets)
+            && !ambiguous_exemption;
+        drop_established_exempt_rel_ids(
+            pkg,
+            (&e.name, &part_id, owner_scan_ok),
+            &mut scanned.custom_xml_usage,
+            [&scanned.content_parts, &scanned.content_part_exemptions, &scanned.ink_content_parts],
+            (content_part_total, content_part_exemptions_total, acc.limits.facts),
+            &custom_xml_usage_budget,
+        );
+        custom_xml_usage_budget.admit(&part_id, &mut scanned.custom_xml_usage, &mut parts, acc.limits.facts);
         let mut part = PartFacts::new(
             &e.name,
             scanned.facts,
@@ -1368,15 +1393,6 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             content_part_capped_any = true;
             content_part_incomplete_owners.insert(e.name.clone());
         }
-        record_ambiguous_exemption_owner(
-            pkg,
-            &e.name,
-            (&mut scanned.content_part_exemptions, &mut scanned.ink_content_parts),
-            (scanned.content_part_exemptions_capped, scanned.ink_content_part_capped),
-            &mut content_part_incomplete_owners,
-        );
-        retain_skipped_text_xml_refs(pkg, &e.name, &mut scanned.content_part_exemptions);
-        let ink_targets = retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped);
         let mut exemptions_capped = append_content_parts(
             &mut content_part_exemptions,
             &mut content_part_exemptions_total,
@@ -1747,7 +1763,7 @@ fn record_ambiguous_exemption_owner(
     candidates: (&mut Vec<RelId>, &mut Vec<RelId>),
     capped: (bool, bool),
     incomplete_owners: &mut HashSet<String>,
-) {
+) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.incomplete*1,type.HashSet*1,type.Vec*2";
@@ -1759,7 +1775,7 @@ fn record_ambiguous_exemption_owner(
 
     let has_candidates = !candidates.0.is_empty() || !candidates.1.is_empty() || capped.0 || capped.1;
     if !has_candidates {
-        return;
+        return false;
     }
     let rels_name = rels_part_name(owner);
     if package::has_collapsed_name(pkg, &rels_name)
@@ -1769,6 +1785,29 @@ fn record_ambiguous_exemption_owner(
         incomplete_owners.insert(owner.to_string());
         candidates.0.clear();
         candidates.1.clear();
+        return true;
+    }
+    false
+}
+
+/// Drop observed `customXml` relationship IDs that are already established `contentPart`
+/// exemptions for a complete, unambiguous owner before admitting its usage to the shared pool.
+fn drop_established_exempt_rel_ids(
+    pkg: &Package,
+    owner: (&str, &PartId, bool),
+    usage: &mut scan::CustomXmlUsage,
+    exempt_lists: [&[RelId]; 3],
+    totals: (usize, usize, usize),
+    budget: &CustomXmlUsageBudget,
+) {
+    let (owner_name, part_id, owner_scan_ok) = owner;
+    let (active_total, exemptions_total, cap) = totals;
+    let active_fits = exempt_lists[0].is_empty() || active_total.saturating_add(exempt_lists[0].len()) <= cap;
+    let exemptions_fit = exemptions_total.saturating_add(exempt_lists[1].len()).saturating_add(exempt_lists[2].len()) <= cap;
+    if owner_scan_ok && active_fits && exemptions_fit && package::has_unique_entry(pkg, owner_name) && !package::has_collapsed_name(pkg, owner_name) {
+        budget.drop_exempt_rel_ids(part_id, usage, exempt_lists);
+    } else {
+        budget.drop_incomplete_custom_xml_rel_ids(part_id, usage);
     }
 }
 
@@ -2733,17 +2772,21 @@ impl XmlRoleIndex {
     }
 }
 
-/// Whether `target` resolves uniquely to an observed zero-byte entry in `pkg`.
+/// Whether `target` resolves uniquely (under complete archive entry/duplicate discovery, with no
+/// case-colliding or collapsed twins) to an observed zero-byte entry in `pkg`.
 fn is_empty_entry(pkg: &Package, target: &str) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.bytes*1,lookup.entry_by_name*1";
-        scope: "Zero-byte payload check for one custom XML target part";
-        loss: "Absent, ambiguous, unknown, or unreadable entry";
-        fallback: "Return false unless a unique entry with an observed zero-byte payload is present";
+        scope: "Unique zero-byte payload check for one custom XML target part";
+        loss: "Absent, colliding, collapsed, ambiguous, unknown, truncated, or unreadable entry";
+        fallback: "Return false unless a unique entry under complete discovery has an observed zero-byte payload";
         package_loss: "independent";
     }
 
+    if !has_unique_rels_owner(pkg, target) {
+        return false;
+    }
     match entry_by_name(pkg, target) {
         Resolution::One(entry) => entry.bytes.as_deref() == Some(&[]),
         Resolution::Absent => false,
@@ -2752,28 +2795,48 @@ fn is_empty_entry(pkg: &Package, target: &str) -> bool {
     }
 }
 
-/// Per-part custom XML usage masks (`rel_ids` and `binding_ids` tracked separately) for unique,
-/// established-XML parts that can actually contribute to a downstream store or pairing decision.
-/// External/targetless edges, correctly typed non-empty `customXmlProps` edges, and unrelated or
-/// uncertainly-classified XML parts receive an empty mask and never allocate or compete for budget.
-fn relevant_custom_xml_usage_parts(pkg: &Package, xml_roles: &XmlRoleIndex) -> HashMap<PartId, scan::CustomXmlUsageMask> {
+/// Order-independent test for whether `target` could trigger `CT-MISMATCH` against `want` in any
+/// manifest or declaration order: false only when a unique, complete manifest establishes `want`
+/// across all selecting declarations or leaves `target` completely undeclared.
+fn potential_ct_mismatch(pkg: &Package, target: &str, want: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.binding_ids*2,field.content_types*1,field.rel_ids*1,field.rels*4,type.HashMap*3,type.HashSet*2";
-        scope: "Unique established stories (binding_ids), unique incoming sources of zero-byte custom XML items (rel_ids + binding_ids), and unique owners of mistyped target-bearing customXml/customXmlProps edges (rel_ids)";
-        loss: "Colliding, collapsed, uncertainly-classified, or truncated entries excluded by unique-owner and XML-classification resolution";
-        fallback: "Enable only the exact usage category each downstream consumer can read; exclude targetless/external edges and unrelated parts from collection and budget competition";
+        collections: "field.content_types*3,field.incomplete*1";
+        scope: "Order-independent target content-type mismatch candidacy for one custom XML relationship";
+        loss: "Colliding/incomplete manifest or conflicting selecting declarations";
+        fallback: "Treat conflicted or incomplete target types as potential mismatches in every declaration order";
         package_loss: "independent";
     }
 
-    let mut masks: HashMap<PartId, scan::CustomXmlUsageMask> = HashMap::new();
+    let manifest_complete = has_unique_rels_owner(pkg, "[Content_Types].xml") && !pkg.content_types.incomplete;
+    if !manifest_complete {
+        return true;
+    }
+    pkg.content_types.of(target).is_some() && !pkg.content_types.established(target, want)
+}
+
+/// Per-part candidate custom XML usage scopes (`custom_xml_pairing_ids`, `non_exempt_rel_ids`, and
+/// `track_bindings`) for unique, established-XML parts. Only first-bound queryable relationship
+/// IDs are indexed; targetless/external edges, shadowed duplicate IDs, established matching
+/// targets, colliding empty targets, and unrelated XML parts never enter collection or budgets.
+fn relevant_custom_xml_usage_parts(pkg: &Package, xml_roles: &XmlRoleIndex) -> HashMap<PartId, scan::CustomXmlUsageScope> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.custom_xml_pairing_ids*1,field.non_exempt_rel_ids*2,field.rels*4,type.HashMap*3,type.HashSet*2";
+        scope: "Unique established stories (bindings), unique incoming sources of unique zero-byte custom XML items (non-exempt rel_ids + bindings), and unique owners of first-bound potentially mistyped customXml/customXmlProps edges";
+        loss: "Colliding, collapsed, uncertainly-classified, shadowed, or truncated entries excluded by unique-owner, first-binding, and XML-classification resolution";
+        fallback: "Index only first-bound queryable relationship IDs and required binding sources so unrelated attributes and non-participating parts cannot consume budget";
+        package_loss: "independent";
+    }
+
+    let mut scopes: HashMap<PartId, scan::CustomXmlUsageScope> = HashMap::new();
     let (roles, _) = established_story_roles(pkg);
     for (story_id, role) in roles {
         if role.is_story()
             && has_unique_rels_owner(pkg, story_id.as_str())
             && matches!(xml_roles.classify(pkg, story_id.as_str()), XmlClassification::EstablishedXml)
         {
-            masks.entry(story_id).or_default().binding_ids = true;
+            scopes.entry(story_id).or_default().track_bindings = true;
         }
     }
     let mut empty_store_items: HashSet<PartId> = HashSet::new();
@@ -2797,29 +2860,33 @@ fn relevant_custom_xml_usage_parts(pkg: &Package, xml_roles: &XmlRoleIndex) -> H
             continue;
         }
         let rp_unique = has_unique_rels_owner(pkg, &rp.name);
-        let mut need_rel_ids = false;
-        let mut need_binding_ids = false;
+        let bindings = package::relationship_bindings(rp);
+        let owner_id = PartId::new(&owner);
         for rel in &rp.rels {
+            if !bindings.is_first(rel) {
+                continue;
+            }
             let Some(target) = &rel.target_abs else { continue };
             if rp_unique && rel.target_mode == package::TargetMode::Internal && empty_store_items.contains(&PartId::new(target)) {
-                need_rel_ids = true;
-                need_binding_ids = true;
+                let scope = scopes.entry(owner_id.clone()).or_default();
+                scope.non_exempt_rel_ids.insert(rel.id.clone());
+                scope.track_bindings = true;
             }
             if let Some(kind) = rel.role.kind()
                 && matches!(kind, "customXml" | "customXmlProps")
                 && let Some(want) = fixed_rel_content_type(kind)
-                && pkg.content_types.of(target).is_some_and(|ct| ct != want)
+                && potential_ct_mismatch(pkg, target, want)
             {
-                need_rel_ids = true;
+                let scope = scopes.entry(owner_id.clone()).or_default();
+                if kind == "customXml" {
+                    scope.custom_xml_pairing_ids.insert(rel.id.clone());
+                } else {
+                    scope.non_exempt_rel_ids.insert(rel.id.clone());
+                }
             }
         }
-        if need_rel_ids || need_binding_ids {
-            let entry = masks.entry(PartId::new(&owner)).or_default();
-            entry.rel_ids |= need_rel_ids;
-            entry.binding_ids |= need_binding_ids;
-        }
     }
-    masks
+    scopes
 }
 
 /// Order-independent single-category fact pool retaining the longest prefix in
@@ -2883,41 +2950,93 @@ impl UsagePool {
 /// Order-independent package-level fact budgets for custom XML relationship IDs and store binding
 /// GUIDs, tracked in separate pools so relationship-only owners cannot displace story bindings.
 struct CustomXmlUsageBudget {
-    masks: HashMap<PartId, scan::CustomXmlUsageMask>,
+    scopes: HashMap<PartId, scan::CustomXmlUsageScope>,
+    empty_scope: scan::CustomXmlUsageScope,
     rel_ids: UsagePool,
     binding_ids: UsagePool,
 }
 
 impl CustomXmlUsageBudget {
     fn from_package(pkg: &Package, xml_roles: &XmlRoleIndex) -> Self {
-        Self { masks: relevant_custom_xml_usage_parts(pkg, xml_roles), rel_ids: UsagePool::default(), binding_ids: UsagePool::default() }
+        Self {
+            scopes: relevant_custom_xml_usage_parts(pkg, xml_roles),
+            empty_scope: scan::CustomXmlUsageScope::default(),
+            rel_ids: UsagePool::default(),
+            binding_ids: UsagePool::default(),
+        }
     }
 
-    fn mask(&self, part_id: &PartId) -> scan::CustomXmlUsageMask {
+    fn scope(&self, part_id: &PartId) -> &scan::CustomXmlUsageScope {
         observation_contract! {
             rules: "-";
-            collections: "field.masks*1";
-            scope: "Per-part custom XML usage collection mask";
-            loss: "Unrelated or uncertainly-classified parts receive an empty mask";
-            fallback: "Return CustomXmlUsageMask::NONE for parts absent from the precomputed relevance table";
+            collections: "field.scopes*1";
+            scope: "Per-part custom XML candidate usage scope lookup";
+            loss: "Unrelated or uncertainly-classified parts receive an empty scope";
+            fallback: "Return an empty scope for parts absent from the precomputed relevance table";
             package_loss: "independent";
         }
 
-        self.masks.get(part_id).copied().unwrap_or(scan::CustomXmlUsageMask::NONE)
+        self.scopes.get(part_id).unwrap_or(&self.empty_scope)
+    }
+
+    /// Discard observed relationship IDs that are established `contentPart` exemptions for this
+    /// owner and not needed by any non-exempt (`customXmlProps` or unique empty-store) check,
+    /// freeing backing storage if no live relationship IDs remain.
+    fn drop_exempt_rel_ids(&self, part_id: &PartId, usage: &mut scan::CustomXmlUsage, exempt_lists: [&[RelId]; 3]) {
+        observation_contract! {
+            rules: "-";
+            collections: "-";
+            scope: "Established active, skipped, and native contentPart exemptions for one complete unique owner";
+            loss: "None; caller invokes only when contentPart consumption for this owner is complete and unambiguous";
+            fallback: "Preserve any ID also required by customXmlProps or unique zero-byte store checks";
+            package_loss: "independent";
+        }
+
+        let scope = self.scope(part_id);
+        if !scope.track_rel_ids() || usage.rel_ids_len() == 0 {
+            return;
+        }
+        for ids in exempt_lists {
+            for id in ids {
+                if !scope.is_non_exempt(id) {
+                    usage.remove_exempt_rel_id(id);
+                }
+            }
+        }
+        if usage.rel_ids_len() == 0 && !usage.rel_ids_capped {
+            usage.clear_rel_ids(false);
+        }
+    }
+
+    /// When an owner's `contentPart` consumption is incomplete, `check_typed_content` skips every
+    /// `customXml` pairing for that owner before reading explicit usage; drop those unusable IDs
+    /// before pool admission while retaining every `customXmlProps` and unique empty-store ID.
+    fn drop_incomplete_custom_xml_rel_ids(&self, part_id: &PartId, usage: &mut scan::CustomXmlUsage) {
+        let scope = self.scope(part_id);
+        if !scope.track_rel_ids() || usage.rel_ids_len() == 0 {
+            return;
+        }
+        usage.retain_rel_ids(|id| scope.is_non_exempt(id));
+        if usage.rel_ids_len() == 0 && !usage.rel_ids_capped {
+            usage.clear_rel_ids(false);
+        }
     }
 
     fn admit(&mut self, part_id: &PartId, usage: &mut scan::CustomXmlUsage, parts: &mut std::collections::BTreeMap<PartId, PartFacts>, cap: usize) {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_ids*2,field.rel_ids*2,type.BTreeMap*1";
+            collections: "field.binding_ids*1,field.rel_ids*1,type.BTreeMap*1";
             scope: "Separate order-independent package budgets for custom XML rel_ids and binding_ids across relevant unique XML parts";
             loss: "Per-part or package-wide fact cap in either category";
             fallback: "Drop unmasked or evicted hash-table allocations immediately while preserving ds:itemID and uncertainty flags";
             package_loss: "independent";
         }
 
-        let mask = self.mask(part_id);
-        if mask.rel_ids {
+        let (track_rel_ids, track_bindings) = {
+            let scope = self.scope(part_id);
+            (scope.track_rel_ids(), scope.track_bindings)
+        };
+        if track_rel_ids {
             self.rel_ids.admit(
                 part_id,
                 usage.rel_ids_len(),
@@ -2933,7 +3052,7 @@ impl CustomXmlUsageBudget {
         } else {
             usage.clear_rel_ids(false);
         }
-        if mask.binding_ids {
+        if track_bindings {
             self.binding_ids.admit(
                 part_id,
                 usage.binding_ids_len(),
@@ -3063,6 +3182,38 @@ fn implicit_relationship(pkg: &Package, rp: &RelsPart, rel: &package::Rel) -> bo
         ) || rel.kind == "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible")
 }
 
+/// Compact interned key for normalized custom XML store identities, ensuring long `ds:itemID`
+/// and `storeItemID` strings are hashed once rather than once per local source lookup.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StoreIdKey(usize);
+
+#[derive(Default)]
+struct StoreIdInterner<'a> {
+    interned_ids: HashMap<&'a str, StoreIdKey>,
+    bytes_hashed: usize,
+}
+
+impl<'a> StoreIdInterner<'a> {
+    fn intern(&mut self, value: &'a str) -> StoreIdKey {
+        observation_contract! {
+            rules: "-";
+            collections: "field.interned_ids*3";
+            scope: "String interner mapping normalized custom XML store identities to fixed-size keys";
+            loss: "None";
+            fallback: "Hash each unique store-ID string once per document join";
+            package_loss: "independent";
+        }
+
+        self.bytes_hashed += value.len();
+        if let Some(&key) = self.interned_ids.get(value) {
+            return key;
+        }
+        let key = StoreIdKey(self.interned_ids.len());
+        self.interned_ids.insert(value, key);
+        key
+    }
+}
+
 /// Join bindings to the GUID in the properties linked from each custom XML item.
 struct StoreConsumption {
     items: std::collections::BTreeSet<PartId>,
@@ -3074,22 +3225,26 @@ struct StoreConsumption {
     identity_unestablished: HashSet<PartId>,
     excluded: Option<CompleteSet<PartId>>,
     local_binding_probes: usize,
+    #[cfg(test)]
+    interned_id_bytes: usize,
 }
 
 /// Observed story-wide and per-item-source binding evidence used to settle custom XML store
 /// identities during [`StoreConsumption::from_document`].
 struct StoreBindingEvidence<'a> {
     properties: HashMap<PartId, Vec<&'a RelsPart>>,
-    ids: HashSet<&'a str>,
+    ids: HashSet<StoreIdKey>,
     local_sources: HashMap<PartId, std::collections::BTreeSet<PartId>>,
-    local_source_bindings: HashMap<PartId, HashSet<&'a str>>,
+    local_source_bindings: HashMap<PartId, HashSet<StoreIdKey>>,
+    interner: StoreIdInterner<'a>,
+    props_keys: HashMap<PartId, StoreIdKey>,
 }
 
 impl StoreConsumption {
     fn from_document(pkg: &Package, xml: &XmlScan, work_budget: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "access.into_complete_set*1,field.collapsed_names*1,field.excluded*1,field.items*2,field.source_usage_capped*1,type.BTreeSet*2,type.HashSet*5,type.Observed*1,type.Vec*1";
+            collections: "access.into_complete_set*1,field.collapsed_names*1,field.excluded*1,field.items*2,field.source_usage_capped*1,type.BTreeSet*2,type.HashMap*1,type.HashSet*5,type.Observed*1,type.Vec*1";
             scope: "Custom XML item identities, local usage and bindings from every incoming internal relationship source, and GUID consumption from all observed unambiguous stories";
             loss: "Incomplete source syntax, unavailable or uncertain usage, ambiguous story path, relationship discovery, or declaration retention in any relationships part";
             fallback: "Retain positive bindings from unambiguous paths; withhold the unused-store exemption when consumption is uncertain";
@@ -3107,9 +3262,12 @@ impl StoreConsumption {
             identity_unestablished: HashSet::new(),
             excluded: None,
             local_binding_probes: 0,
+            #[cfg(test)]
+            interned_id_bytes: 0,
         };
         let mut excluded = HashSet::new();
-        let (ids, indexed_stories, story_usage_capped) = collect_story_bindings(pkg, xml, &roles, &mut stores.story_bindings_complete);
+        let mut interner = StoreIdInterner::default();
+        let (ids, indexed_stories, story_usage_capped) = collect_story_bindings(pkg, xml, &roles, &mut interner, &mut stores.story_bindings_complete);
         stores.story_usage_capped = story_usage_capped;
         let properties = collect_store_items_and_properties(pkg, &mut stores, &mut excluded);
         let mut empty_items = std::collections::BTreeSet::new();
@@ -3121,12 +3279,21 @@ impl StoreConsumption {
             }
         }
         let (local_sources, local_source_bindings) =
-            collect_incoming_store_sources(pkg, xml, &empty_items, &indexed_stories, &mut excluded, &mut stores.source_usage_capped);
+            collect_incoming_store_sources(pkg, xml, &empty_items, &indexed_stories, &mut interner, &mut excluded, &mut stores.source_usage_capped);
         if !ids.is_empty() || !local_sources.is_empty() {
-            let evidence = StoreBindingEvidence { properties, ids, local_sources, local_source_bindings };
+            let mut evidence = StoreBindingEvidence { properties, ids, local_sources, local_source_bindings, interner, props_keys: HashMap::new() };
             let items: Vec<PartId> = stores.items.iter().cloned().collect();
             for item in &items {
-                stores.resolve_item_identity(pkg, xml, item, &evidence, &mut excluded, work_budget);
+                stores.resolve_item_identity(pkg, xml, item, &mut evidence, &mut excluded, work_budget);
+            }
+            #[cfg(test)]
+            {
+                stores.interned_id_bytes = evidence.interner.bytes_hashed;
+            }
+        } else {
+            #[cfg(test)]
+            {
+                stores.interned_id_bytes = interner.bytes_hashed;
             }
         }
         stores.excluded = Observed::with_status(
@@ -3141,21 +3308,21 @@ impl StoreConsumption {
         stores
     }
 
-    fn resolve_item_identity(
+    fn resolve_item_identity<'a>(
         &mut self,
         pkg: &Package,
-        xml: &XmlScan,
+        xml: &'a XmlScan,
         item: &PartId,
-        evidence: &StoreBindingEvidence<'_>,
+        evidence: &mut StoreBindingEvidence<'a>,
         excluded: &mut HashSet<PartId>,
         work_budget: usize,
     ) {
         observation_contract! {
             rules: "-";
-            collections: "field.bound*1,field.bound_properties*1,field.identity_unestablished*1,field.ids*2,field.incomplete*1,field.local_source_bindings*1,field.local_sources*1,field.parts*1,field.properties*1,field.rels*1,type.HashSet*3";
-            scope: "Custom XML properties links and ds:itemID values for one custom XML item";
+            collections: "field.bound*1,field.bound_properties*1,field.identity_unestablished*1,field.ids*2,field.incomplete*1,field.local_source_bindings*1,field.local_sources*1,field.parts*1,field.properties*1,field.props_keys*1,field.rels*1,type.HashSet*3";
+            scope: "Custom XML properties links and interned ds:itemID keys for one custom XML item";
             loss: "Missing, colliding, or incomplete item relationships, dropped declarations, unscanned/itemID-less properties part, or local join work budget exhaustion";
-            fallback: "Record positive matches from unambiguous properties links; withhold exemption and flag unestablished identity on any missing, colliding, incomplete, or budget-exhausted properties evidence";
+            fallback: "Record positive matches from unambiguous properties links using fixed-size interned keys; withhold exemption and flag unestablished identity on any missing, colliding, incomplete, or budget-exhausted properties evidence";
             package_loss: "independent";
         }
 
@@ -3201,7 +3368,8 @@ impl StoreConsumption {
                         && props.syntax == Completeness::Complete
                         && let Some(id) = &props.custom_xml_usage.store_id
                     {
-                        if evidence.ids.contains(id.as_str()) {
+                        let key = *evidence.props_keys.entry(target_id.clone()).or_insert_with(|| evidence.interner.intern(id.as_str()));
+                        if evidence.ids.contains(&key) {
                             self.bound.insert(item.clone());
                             self.bound_properties.insert((item.clone(), target_id));
                             excluded.insert(item.clone());
@@ -3213,7 +3381,7 @@ impl StoreConsumption {
                                     break;
                                 }
                                 self.local_binding_probes += 1;
-                                if evidence.local_source_bindings.get(source_id).is_some_and(|bindings| bindings.contains(id.as_str())) {
+                                if evidence.local_source_bindings.get(source_id).is_some_and(|bindings| bindings.contains(&key)) {
                                     // Local bindings also block the XML exemption. Content-type
                                     // pairing continues to use the story bindings above.
                                     excluded.insert(item.clone());
@@ -3447,12 +3615,13 @@ fn collect_story_bindings<'a>(
     pkg: &Package,
     xml: &'a XmlScan,
     roles: &std::collections::BTreeMap<PartId, scan::PartRole>,
+    interner: &mut StoreIdInterner<'a>,
     story_bindings_complete: &mut bool,
-) -> (HashSet<&'a str>, HashSet<PartId>, bool) {
+) -> (HashSet<StoreIdKey>, HashSet<PartId>, bool) {
     observation_contract! {
         rules: "-";
         collections: "field.binding_ids*1,field.parts*1,type.BTreeMap*1,type.HashSet*4";
-        scope: "WordprocessingML store bindings across all unique unambiguous story parts";
+        scope: "WordprocessingML store bindings across all unique unambiguous story parts, interned to fixed-size keys";
         loss: "Missing, colliding, truncated-discovery, malformed, capped, or uncertain story part";
         fallback: "Retain observed binding GUIDs from unique unambiguous stories only and mark story bindings incomplete on any loss or collision";
         package_loss: "independent";
@@ -3468,7 +3637,9 @@ fn collect_story_bindings<'a>(
         if has_unique_rels_owner(pkg, story_id.as_str())
             && let Some(source) = xml.parts.get(story_id)
         {
-            ids.extend(source.custom_xml_usage.binding_ids.iter().map(String::as_str));
+            for id in &source.custom_xml_usage.binding_ids {
+                ids.insert(interner.intern(id.as_str()));
+            }
             indexed_stories.insert(story_id.clone());
             usage_capped |= source.custom_xml_usage.binding_ids_capped;
             *story_bindings_complete &=
@@ -3523,27 +3694,28 @@ fn collect_store_items_and_properties<'a>(
     properties
 }
 
-type LocalStoreBindings<'a> = (HashMap<PartId, std::collections::BTreeSet<PartId>>, HashMap<PartId, HashSet<&'a str>>);
+type LocalStoreBindings = (HashMap<PartId, std::collections::BTreeSet<PartId>>, HashMap<PartId, HashSet<StoreIdKey>>);
 
 fn collect_incoming_store_sources<'a>(
     pkg: &Package,
     xml: &'a XmlScan,
     items: &std::collections::BTreeSet<PartId>,
     indexed_stories: &HashSet<PartId>,
+    interner: &mut StoreIdInterner<'a>,
     excluded: &mut HashSet<PartId>,
     source_usage_capped: &mut HashSet<PartId>,
-) -> LocalStoreBindings<'a> {
+) -> LocalStoreBindings {
     observation_contract! {
         rules: "-";
         collections: "field.binding_ids*2,field.parts*1,field.rels*2,type.BTreeSet*2,type.HashMap*4,type.HashSet*4";
-        scope: "Every incoming internal relationship source targeting a known custom XML item, regardless of relationship role";
+        scope: "Every incoming internal relationship source targeting a unique zero-byte custom XML item, regardless of relationship role";
         loss: "Absent, colliding, conflicted-classification, truncated-discovery, malformed, capped, or uncertain targeting source";
-        fallback: "Exclude any item with an incomplete, implicit, or explicitly referencing incoming source; index unique non-story local bindings once per source";
+        fallback: "Exclude any item with an incomplete, implicit, or explicitly referencing incoming source; intern unique non-story local bindings once per source";
         package_loss: "independent";
     }
 
     let mut local_sources: HashMap<PartId, std::collections::BTreeSet<PartId>> = HashMap::new();
-    let mut local_source_bindings: HashMap<PartId, HashSet<&str>> = HashMap::new();
+    let mut local_source_bindings: HashMap<PartId, HashSet<StoreIdKey>> = HashMap::new();
     for rp in &pkg.rels {
         let rp_unique = has_unique_rels_owner(pkg, &rp.name);
         let owner = rels_owner_name(&rp.name);
@@ -3581,7 +3753,7 @@ fn collect_incoming_store_sources<'a>(
                 local_sources.entry(item.clone()).or_default().insert(source_id.clone());
                 local_source_bindings
                     .entry(source_id.clone())
-                    .or_insert_with(|| source.custom_xml_usage.binding_ids.iter().map(String::as_str).collect());
+                    .or_insert_with(|| source.custom_xml_usage.binding_ids.iter().map(|id| interner.intern(id.as_str())).collect());
             }
             if !source_complete
                 || rel.target_mode != package::TargetMode::Internal
@@ -16112,7 +16284,7 @@ mod round5_completeness_tests {
         );
         let props = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{GUID}"/>"#);
         let filler_defaults: String = (0..15).map(|i| format!(r#"<Default Extension="f{i}" ContentType="application/octet-stream"/>"#)).collect();
-        // Package has 8 ZIP entries (< Limits::entries = 20), so directory discovery completes while
+        // Package has 10 ZIP entries (< Limits::entries = 20), so directory discovery completes while
         // the manifest has 22 declarations (6 prefix + 15 filler + 1 competing Override at #22 > 20).
         let limits = Limits { entries: 20, ..Limits::default() };
 
@@ -16740,55 +16912,150 @@ mod round5_completeness_tests {
             let total_cap: usize = xml.parts.values().map(|p| p.custom_xml_usage.binding_ids.capacity()).sum();
             assert_eq!(total_cap, baseline_cap, "retained capacity must not grow with evicted story count (reverse={reverse})");
         }
+
+        // 3. Evicted relevant relationship-ID owners must also release their `rel_ids` hash-table
+        //    allocations to capacity 0, keeping surviving storage equal to the 2-owner baseline in
+        //    both ZIP orders.
+        let build_rel_owners = |count: usize, reverse: bool| {
+            let mut parts: Vec<(String, &str, String)> = Vec::new();
+            let mut main_rels = String::new();
+            let owner_xml = format!(
+                r#"<root xmlns:w="{NS_W}" xmlns:r="{NS_R}">{}</root>"#,
+                (0..16).map(|j| format!(r#"<w:hyperlink r:id="r{j}"/>"#)).collect::<String>()
+            );
+            let owner_rels = relationships(
+                &(0..16)
+                    .map(|j| format!(r#"<Relationship Id="r{j}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="bad.xml"/>"#))
+                    .collect::<String>(),
+            );
+            for i in 0..count {
+                parts.push((format!("word/o{i:02}.xml"), "application/xml", owner_xml.clone()));
+                parts.push((format!("word/_rels/o{i:02}.xml.rels"), "", owner_rels.clone()));
+                main_rels.push_str(&rel("hyperlink", &format!("o{i:02}.xml")));
+            }
+            if reverse {
+                parts.reverse();
+            }
+            parts.push(("word/bad.xml".to_string(), "text/xml", "<bad/>".to_string()));
+            let borrowed: Vec<(&str, &str, String)> = parts.iter().map(|(nm, ct, body)| (nm.as_str(), *ct, body.clone())).collect();
+            let bytes = package(borrowed, &main_rels);
+            let mut acc = Acc::with_limits(story_limits);
+            let pkg = package::load(&bytes, &mut acc).unwrap();
+            check_xml(&pkg, &mut acc)
+        };
+        let rel_baseline = build_rel_owners(2, false);
+        let rel_baseline_cap: usize = rel_baseline.parts.values().map(|p| p.custom_xml_usage.rel_ids_capacity()).sum();
+        assert!(rel_baseline_cap >= 32, "baseline 2 surviving owners hold 32 relationship IDs");
+        for reverse in [false, true] {
+            let xml = build_rel_owners(16, reverse);
+            for i in 2..16 {
+                let evicted = &xml.parts[&PartId::new(&format!("word/o{i:02}.xml"))].custom_xml_usage;
+                assert!(evicted.rel_ids_capped, "o{i:02} must be marked rel_ids_capped (reverse={reverse})");
+                assert_eq!(evicted.rel_ids_capacity(), 0, "evicted o{i:02} must drop rel_ids capacity (reverse={reverse})");
+            }
+            let total_rel_cap: usize = xml.parts.values().map(|p| p.custom_xml_usage.rel_ids_capacity()).sum();
+            assert_eq!(total_rel_cap, rel_baseline_cap, "retained rel_ids capacity must not grow with evicted owner count (reverse={reverse})");
+        }
     }
 
     #[test]
     fn xml_classification_handles_repeated_defaults_across_edges_and_shared_owners() {
-        // Exercises O(1) established_xml_status across N distinct XML Defaults on `.foo`:
-        // (1) single owner with N distinct customXml edges;
-        // (2) N owners sharing the same `.foo` extension, both pure-XML and mixed XML/binary.
-        let n = 80usize;
-        let xml_defaults: String = (0..n).map(|i| format!(r#"<Default Extension="foo" ContentType="application/vnd.test.t{i}+xml"/>"#)).collect();
-        let rels_many: String = (0..n)
-            .map(|i| format!(r#"<Relationship Id="r{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="item.xml"/>"#))
-            .collect();
-        let ct_pure = format!(
-            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{xml_defaults}<Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/item.xml" ContentType="text/xml"/></Types>"#,
-            package::MAIN_CONTENT_TYPE
-        );
-        let single_owner = replace_part(
-            &package(
-                vec![
-                    ("word/a.foo", "application/xml", "<root/>".to_string()),
-                    ("word/_rels/a.foo.rels", "", relationships(&rels_many)),
-                    ("word/item.xml", "text/xml", "<root/>".to_string()),
-                ],
-                &rel("hyperlink", "a.foo"),
-            ),
-            "[Content_Types].xml",
-            &ct_pure,
-        );
-        let report = validate_bytes(&single_owner);
-        assert!(report.findings.iter().any(|f| f.rule == "CT-DUP-DEFAULT"), "{report:?}");
-        assert!(!report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{report:?}");
-        assert!(report.coverage_notes.is_empty(), "{report:?}");
+        // Measure declaration reparses and classification visits as both distinct Defaults (D) and
+        // query counts (M edges on one owner, and M owners sharing `.foo`) scale 10..80.
+        // O(1) parse-time accumulation must perform 0 media-type reparses after `package::load`
+        // and constant visits per query independent of D.
+        let measure_single_owner = |d: usize, m: usize| {
+            let xml_defaults: String = (0..d).map(|i| format!(r#"<Default Extension="foo" ContentType="application/vnd.test.t{i}+xml"/>"#)).collect();
+            let rels_many: String = (0..m)
+                .map(|i| format!(r#"<Relationship Id="r{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="item.xml"/>"#))
+                .collect();
+            let ct_pure = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{xml_defaults}<Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/item.xml" ContentType="text/xml"/></Types>"#,
+                package::MAIN_CONTENT_TYPE
+            );
+            let bytes = replace_part(
+                &package(
+                    vec![
+                        ("word/a.foo", "application/xml", "<root/>".to_string()),
+                        ("word/_rels/a.foo.rels", "", relationships(&rels_many)),
+                        ("word/item.xml", "text/xml", "<root/>".to_string()),
+                    ],
+                    &rel("hyperlink", "a.foo"),
+                ),
+                "[Content_Types].xml",
+                &ct_pure,
+            );
+            let mut acc = Acc::default();
+            let pkg = package::load(&bytes, &mut acc).unwrap();
+            package::xml_classification_probe::reset();
+            let xml = check_xml(&pkg, &mut acc);
+            let _ = check_typed_content(&pkg, &xml, &mut acc);
+            let (evals_after_load, visits) = package::xml_classification_probe::counts();
+            let report = validate_bytes(&bytes);
+            assert!(report.findings.iter().any(|f| f.rule == "CT-DUP-DEFAULT"), "d={d} m={m}: {report:?}");
+            assert!(!report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "d={d} m={m}: {report:?}");
+            assert!(report.coverage_notes.is_empty(), "d={d} m={m}: {report:?}");
+            (evals_after_load, visits)
+        };
 
-        // Multiple owners sharing `.foo` with mixed XML and binary Defaults withhold CT-MISMATCH
-        // identically in both orders.
-        let mut shared_parts: Vec<(String, &str, String)> = Vec::new();
-        let mut main_rels = String::new();
-        let one_rel = relationships(
-            r#"<Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="item.xml"/>"#,
-        );
-        let owner_xml = format!(r#"<root xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:hyperlink r:id="s"/></root>"#);
-        for i in 0..16 {
-            shared_parts.push((format!("word/o{i}.foo"), "application/xml", owner_xml.clone()));
-            shared_parts.push((format!("word/_rels/o{i}.foo.rels"), "", one_rel.clone()));
-            main_rels.push_str(&rel("hyperlink", &format!("o{i}.foo")));
+        let mut single_visits_by_d = Vec::new();
+        for n in [10usize, 20, 40, 80] {
+            let (evals_fixed_m, visits_fixed_m) = measure_single_owner(n, 20);
+            assert_eq!(evals_fixed_m, 0, "no media-type reparsing after load (d={n}, m=20)");
+            single_visits_by_d.push(visits_fixed_m);
+
+            let (evals_diag, visits_diag) = measure_single_owner(n, n);
+            assert_eq!(evals_diag, 0, "no media-type reparsing after load (d={n}, m={n})");
+            assert!(visits_diag <= n + 8, "visits must scale linearly with edges M, not D*M (d={n}, m={n}, visits={visits_diag})");
         }
-        shared_parts.push(("word/item.xml".to_string(), "text/xml", "<root/>".to_string()));
-        let borrowed: Vec<(&str, &str, String)> = shared_parts.iter().map(|(nm, ct, b)| (nm.as_str(), *ct, b.clone())).collect();
-        let base_shared = package(borrowed, &main_rels);
+        assert!(
+            single_visits_by_d.windows(2).all(|w| w[0] == w[1]),
+            "classification visits at fixed M=20 must stay constant as D grows 10..80: {single_visits_by_d:?}"
+        );
+
+        // Multiple owners sharing `.foo`: verify zero reparsing, constant visits per owner
+        // independent of D, and identical order-independent withholding on mixed XML/binary.
+        let measure_shared_owners = |d: usize, owners: usize| {
+            let xml_defaults: String = (0..d).map(|i| format!(r#"<Default Extension="foo" ContentType="application/vnd.test.t{i}+xml"/>"#)).collect();
+            let one_rel = relationships(
+                r#"<Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="item.xml"/>"#,
+            );
+            let owner_xml = format!(r#"<root xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:hyperlink r:id="s"/></root>"#);
+            let mut shared_parts: Vec<(String, &str, String)> = Vec::new();
+            let mut main_rels = String::new();
+            for i in 0..owners {
+                shared_parts.push((format!("word/o{i}.foo"), "application/xml", owner_xml.clone()));
+                shared_parts.push((format!("word/_rels/o{i}.foo.rels"), "", one_rel.clone()));
+                main_rels.push_str(&rel("hyperlink", &format!("o{i}.foo")));
+            }
+            shared_parts.push(("word/item.xml".to_string(), "text/xml", "<root/>".to_string()));
+            let borrowed: Vec<(&str, &str, String)> = shared_parts.iter().map(|(nm, ct, b)| (nm.as_str(), *ct, b.clone())).collect();
+            let base = package(borrowed, &main_rels);
+            let ct = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{xml_defaults}<Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/item.xml" ContentType="text/xml"/></Types>"#,
+                package::MAIN_CONTENT_TYPE
+            );
+            let bytes = replace_part(&base, "[Content_Types].xml", &ct);
+            let mut acc = Acc::default();
+            let pkg = package::load(&bytes, &mut acc).unwrap();
+            package::xml_classification_probe::reset();
+            let xml = check_xml(&pkg, &mut acc);
+            let _ = check_typed_content(&pkg, &xml, &mut acc);
+            (package::xml_classification_probe::counts(), base, xml_defaults)
+        };
+
+        let mut shared_visits_by_d = Vec::new();
+        for d in [10usize, 20, 40, 80] {
+            let ((evals, visits), _, _) = measure_shared_owners(d, 16);
+            assert_eq!(evals, 0, "shared owners must not reparse media types after load (d={d})");
+            shared_visits_by_d.push(visits);
+        }
+        assert!(
+            shared_visits_by_d.windows(2).all(|w| w[0] == w[1]),
+            "shared-owner visits at fixed 16 owners must stay constant as D grows 10..80: {shared_visits_by_d:?}"
+        );
+
+        let (_, base_shared, xml_defaults) = measure_shared_owners(80, 16);
         let ct_bin_last = format!(
             r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{xml_defaults}<Default Extension="foo" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/item.xml" ContentType="text/xml"/></Types>"#,
             package::MAIN_CONTENT_TYPE
@@ -16803,6 +17070,389 @@ mod round5_completeness_tests {
         assert!(!r_first.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{r_first:?}");
         assert_eq!(r_last.verdict, r_first.verdict);
         assert_eq!(r_last.coverage_notes, r_first.coverage_notes);
+    }
+
+    #[test]
+    fn colliding_empty_item_does_not_steal_binding_budget_in_either_zip_order() {
+        const STORE_GUID: &str = "{12345678-1234-1234-1234-123456789ABC}";
+        const OTHER_GUID: &str = "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}";
+        let props_xml = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{STORE_GUID}"/>"#);
+        let hdr_match = format!(
+            r#"<w:hdr xmlns:w="{NS_W}"><w:sdt><w:sdtPr><w:dataBinding w:storeItemID="{STORE_GUID}"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:hdr>"#
+        );
+        let hdr_nomatch = format!(
+            r#"<w:hdr xmlns:w="{NS_W}"><w:sdt><w:sdtPr><w:dataBinding w:storeItemID="{OTHER_GUID}"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:hdr>"#
+        );
+        let a_xml = format!(
+            r#"<root xmlns:w="{NS_W}">{}</root>"#,
+            (0..16).map(|i| format!(r#"<w:dataBinding w:storeItemID="{{CCCCCCCC-CCCC-CCCC-CCCC-{i:012}}}"/>"#)).collect::<String>()
+        );
+        let a_rels = relationships(&rel("customXml", "x.xml"));
+        let limits = Limits { facts: 16, ..Limits::default() };
+
+        for (x_order, x_first, x_second) in [
+            ("empty X first", ("word/x.xml", "application/xml", String::new()), ("word/X.xml", "application/xml", "<root/>".to_string())),
+            ("nonempty X first", ("word/X.xml", "application/xml", "<root/>".to_string()), ("word/x.xml", "application/xml", String::new())),
+        ] {
+            // 1. Mistyped independent store with matching header -> both CT-MISMATCH errors in both orders.
+            let bytes_bound = package(
+                vec![
+                    ("word/a.xml", "application/xml", a_xml.clone()),
+                    ("word/_rels/a.xml.rels", "", a_rels.clone()),
+                    x_first.clone(),
+                    x_second.clone(),
+                    ("word/h.xml", package::HEADER_CONTENT_TYPE, hdr_match.clone()),
+                    ("word/item.xml", "text/xml", "<root/>".to_string()),
+                    ("word/_rels/item.xml.rels", "", relationships(&rel("customXmlProps", "props.xml"))),
+                    ("word/props.xml", "application/xml", props_xml.clone()),
+                ],
+                &(rel("header", "h.xml") + &rel("customXml", "item.xml")),
+            );
+            let report = validate_bytes_limited(&bytes_bound, limits);
+            assert!(report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "bound {x_order}: {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/item.xml")),
+                "colliding x.xml must not let a.xml evict h.xml ({x_order}): {report:?}"
+            );
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/props.xml")),
+                "colliding x.xml must not let a.xml evict h.xml ({x_order}): {report:?}"
+            );
+
+            // 2. Correctly typed empty independent store with nonmatching header -> unique item exempt,
+            //    while colliding word/x.xml retains XML-MALFORMED in both orders.
+            let bytes_empty = package(
+                vec![
+                    ("word/a.xml", "application/xml", a_xml.clone()),
+                    ("word/_rels/a.xml.rels", "", a_rels.clone()),
+                    x_first,
+                    x_second,
+                    ("word/h.xml", package::HEADER_CONTENT_TYPE, hdr_nomatch.clone()),
+                    ("word/item.xml", "application/xml", String::new()),
+                    ("word/_rels/item.xml.rels", "", relationships(&rel("customXmlProps", "props.xml"))),
+                    ("word/props.xml", package::CUSTOM_XML_PROPS_CONTENT_TYPE, props_xml.clone()),
+                ],
+                &(rel("header", "h.xml") + &rel("customXml", "item.xml")),
+            );
+            let report = validate_bytes_limited(&bytes_empty, limits);
+            assert!(
+                !report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/item.xml")),
+                "unique unused item must stay exempt ({x_order}): {report:?}"
+            );
+            assert!(
+                report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/x.xml")),
+                "colliding empty x.xml must remain ineligible for exemption ({x_order}): {report:?}"
+            );
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("relationship or binding usage exceeded the fact budget")),
+                "colliding x.xml must not trigger usage-cap note ({x_order}): {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relationship_usage_budget_ignores_conflicting_target_order_exemptions_and_shadowed_ids() {
+        let limits = Limits { facts: 16, ..Limits::default() };
+        let doc_explicit =
+            format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:hyperlink r:id="s"/></w:p></w:body></w:document>"#);
+        let doc_other_link =
+            format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:hyperlink r:id="other"/></w:p></w:body></w:document>"#);
+        let main_explicit_rels =
+            r#"<Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="item.xml"/>"#;
+        let main_unused_rels = r#"<Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="item.xml"/><Relationship Id="other" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="other.xml"/>"#;
+
+        // 1. C2: Conflicting target Overrides (text/xml vs application/xml) on non-empty X with
+        //    unrelated A carrying `cap` distinct `r:dm` attributes (none matching A's customXml ID)
+        //    must retain main's CT-MISMATCH identically in BOTH Override orders and BOTH ZIP orders.
+        let a_dm_xml = format!(r#"<root xmlns:r="{NS_R}">{}</root>"#, (0..16).map(|i| format!(r#"<x r:dm="d{i}"/>"#)).collect::<String>());
+        let a_custom_x_rels = relationships(
+            r#"<Relationship Id="ax" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="x.xml"/>"#,
+        );
+        for (first_ct, second_ct) in [("application/xml", "text/xml"), ("text/xml", "application/xml")] {
+            let ct = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/item.xml" ContentType="text/xml"/><Override PartName="/word/x.xml" ContentType="{first_ct}"/><Override PartName="/word/x.xml" ContentType="{second_ct}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE
+            );
+            let bytes = replace_part(
+                &replace_part(
+                    &package(
+                        vec![
+                            ("word/a.xml", "application/xml", a_dm_xml.clone()),
+                            ("word/_rels/a.xml.rels", "", a_custom_x_rels.clone()),
+                            ("word/x.xml", "application/xml", "<x/>".to_string()),
+                            ("word/item.xml", "text/xml", "<item/>".to_string()),
+                        ],
+                        main_explicit_rels,
+                    ),
+                    "word/document.xml",
+                    &doc_explicit,
+                ),
+                "[Content_Types].xml",
+                &ct,
+            );
+            let report = validate_bytes_limited(&bytes, limits);
+            assert!(report.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"), "C2 {first_ct}: {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/item.xml")),
+                "C2 unrelated r:dm values must not evict main explicit pairing ({first_ct}): {report:?}"
+            );
+        }
+
+        // 2. C3: Exempt `w:contentPart` edge AND shadowed duplicate `customXml` edge on A (sorting
+        //    before `word/document.xml`) with `cap - 1`, `cap`, and `cap + 1` total IDs must never
+        //    displace main's explicit pairing OR main's unused empty-store exemption in either ZIP order.
+        let a_rels_exempt = relationships(
+            r#"<Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="x.xml"/>"#,
+        );
+        let a_rels_shadowed = relationships(
+            r#"<Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="other.xml"/><Relationship Id="s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="x.xml"/>"#,
+        );
+        for (variant, a_rels, use_content_part) in [("exempt contentPart", a_rels_exempt, true), ("shadowed duplicate ID", a_rels_shadowed, false)] {
+            for total_ids in [15usize, 16, 17] {
+                let extra_dm: String = (0..total_ids.saturating_sub(1)).map(|i| format!(r#"<x r:dm="d{i}"/>"#)).collect();
+                let a_xml = if use_content_part {
+                    format!(r#"<w:hdr xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:p><w:r><w:contentPart r:id="s"/></w:r></w:p>{extra_dm}</w:hdr>"#)
+                } else {
+                    format!(r#"<root xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:hyperlink r:id="s"/>{extra_dm}</root>"#)
+                };
+                for (order_label, a_first) in [("a first", true), ("doc first", false)] {
+                    let build_pair = |doc_body: &str, doc_rels: &str, item_ct: &str, item_body: &str| {
+                        let ct = format!(
+                            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/x.xml" ContentType="text/xml"/><Override PartName="/word/item.xml" ContentType="{item_ct}"/></Types>"#,
+                            package::MAIN_CONTENT_TYPE
+                        );
+                        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+                        let root_rels = format!(
+                            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                        );
+                        let main_rels_xml = relationships(doc_rels);
+                        let mut entries = vec![("[Content_Types].xml", ct.as_str()), ("_rels/.rels", root_rels.as_str())];
+                        if a_first {
+                            entries.push(("word/a.xml", a_xml.as_str()));
+                            entries.push(("word/document.xml", doc_body));
+                        } else {
+                            entries.push(("word/document.xml", doc_body));
+                            entries.push(("word/a.xml", a_xml.as_str()));
+                        }
+                        entries.extend([
+                            ("word/_rels/a.xml.rels", a_rels.as_str()),
+                            ("word/_rels/document.xml.rels", main_rels_xml.as_str()),
+                            ("word/x.xml", "<x/>"),
+                            ("word/other.xml", "<other/>"),
+                            ("word/item.xml", item_body),
+                        ]);
+                        for (name, body) in entries {
+                            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                            zip.write_all(body.as_bytes()).unwrap();
+                        }
+                        zip.finish().unwrap().into_inner()
+                    };
+
+                    // Explicit main pairing -> item CT-MISMATCH retained.
+                    let explicit_bytes = build_pair(&doc_explicit, main_explicit_rels, "text/xml", "<item/>");
+                    let report = validate_bytes_limited(&explicit_bytes, limits);
+                    assert!(
+                        report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/item.xml")),
+                        "C3 explicit {variant} n={total_ids} {order_label}: {report:?}"
+                    );
+
+                    // Unused empty main store -> item stays exempt (no XML-MALFORMED on word/item.xml).
+                    let unused_bytes = build_pair(&doc_other_link, main_unused_rels, "application/xml", "");
+                    let report = validate_bytes_limited(&unused_bytes, limits);
+                    assert!(
+                        !report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/item.xml")),
+                        "C3 unused {variant} n={total_ids} {order_label}: {report:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_aliased_store_id_attributes_never_produce_clean_pass() {
+        const GUID_G: &str = "{11111111-1111-1111-1111-111111111111}";
+        const GUID_H: &str = "{22222222-2222-2222-2222-222222222222}";
+        let props_g = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{GUID_G}"/>"#);
+        let hdr_g = format!(
+            r#"<w:hdr xmlns:w="{NS_W}"><w:sdt><w:sdtPr><w:dataBinding w:storeItemID="{GUID_G}"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:hdr>"#
+        );
+
+        // 1. Conflicting namespace-aliased `w:storeItemID` and `q:storeItemID` on one `w:dataBinding`
+        //    (both prefixes bound to NS_W): neither attribute order may produce Pass or toggle errors.
+        for (order_label, attr_a, attr_b) in [
+            ("G first", format!(r#"w:storeItemID="{GUID_G}""#), format!(r#"q:storeItemID="{GUID_H}""#)),
+            ("H first", format!(r#"q:storeItemID="{GUID_H}""#), format!(r#"w:storeItemID="{GUID_G}""#)),
+        ] {
+            let doc_aliased = format!(
+                r#"<w:document xmlns:w="{NS_W}" xmlns:q="{NS_W}"><w:body><w:sdt><w:sdtPr><w:dataBinding {attr_a} {attr_b}/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:body></w:document>"#
+            );
+            // Well-formed mistyped store -> Incomplete (never Pass), story coverage note in both orders.
+            let mistyped = replace_part(
+                &package(
+                    vec![
+                        ("word/item.xml", "text/xml", "<root/>".to_string()),
+                        ("word/_rels/item.xml.rels", "", relationships(&rel("customXmlProps", "props.xml"))),
+                        ("word/props.xml", "application/xml", props_g.clone()),
+                    ],
+                    &rel("customXml", "item.xml"),
+                ),
+                "word/document.xml",
+                &doc_aliased,
+            );
+            let report = validate_bytes(&mistyped);
+            assert_eq!(report.verdict, Verdict::Incomplete, "binding alias mistyped {order_label}: {report:?}");
+            assert!(!report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "binding alias mistyped {order_label}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("Story bindings were not fully examined")), "{report:?}");
+
+            // Empty store -> Fail with XML-MALFORMED retained in both orders (never Pass).
+            let empty = replace_part(
+                &package(
+                    vec![
+                        ("word/item.xml", "application/xml", String::new()),
+                        ("word/_rels/item.xml.rels", "", relationships(&rel("customXmlProps", "props.xml"))),
+                        ("word/props.xml", package::CUSTOM_XML_PROPS_CONTENT_TYPE, props_g.clone()),
+                    ],
+                    &rel("customXml", "item.xml"),
+                ),
+                "word/document.xml",
+                &doc_aliased,
+            );
+            let report = validate_bytes(&empty);
+            assert_eq!(report.verdict, Verdict::Fail, "binding alias empty {order_label}: {report:?}");
+            assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/item.xml")), "{report:?}");
+
+            // Independent unambiguous match in header still fires both CT-MISMATCH errors in both orders.
+            let with_hdr = replace_part(
+                &package(
+                    vec![
+                        ("word/header.xml", package::HEADER_CONTENT_TYPE, hdr_g.clone()),
+                        ("word/item.xml", "text/xml", "<root/>".to_string()),
+                        ("word/_rels/item.xml.rels", "", relationships(&rel("customXmlProps", "props.xml"))),
+                        ("word/props.xml", "application/xml", props_g.clone()),
+                    ],
+                    &(rel("header", "header.xml") + &rel("customXml", "item.xml")),
+                ),
+                "word/document.xml",
+                &doc_aliased,
+            );
+            let report = validate_bytes(&with_hdr);
+            assert!(report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/item.xml")), "{report:?}");
+            assert!(report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/props.xml")), "{report:?}");
+        }
+
+        // 2. Conflicting namespace-aliased `ds:itemID` and `x:itemID` on `<ds:datastoreItem>`
+        //    (both prefixes bound to NS_DS): neither attribute order may produce Pass or toggle errors.
+        let doc_g = format!(
+            r#"<w:document xmlns:w="{NS_W}"><w:body><w:sdt><w:sdtPr><w:dataBinding w:storeItemID="{GUID_G}"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:body></w:document>"#
+        );
+        for (order_label, attr_a, attr_b) in [
+            ("G first", format!(r#"ds:itemID="{GUID_G}""#), format!(r#"x:itemID="{GUID_H}""#)),
+            ("H first", format!(r#"x:itemID="{GUID_H}""#), format!(r#"ds:itemID="{GUID_G}""#)),
+        ] {
+            let props_aliased = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" xmlns:x="{NS_DS}" {attr_a} {attr_b}/>"#);
+
+            let mistyped = replace_part(
+                &package(
+                    vec![
+                        ("word/item.xml", "text/xml", "<root/>".to_string()),
+                        ("word/_rels/item.xml.rels", "", relationships(&rel("customXmlProps", "props.xml"))),
+                        ("word/props.xml", "application/xml", props_aliased.clone()),
+                    ],
+                    &rel("customXml", "item.xml"),
+                ),
+                "word/document.xml",
+                &doc_g,
+            );
+            let report = validate_bytes(&mistyped);
+            assert_eq!(report.verdict, Verdict::Incomplete, "props alias mistyped {order_label}: {report:?}");
+            assert!(!report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "props alias mistyped {order_label}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("store identities were not fully established")), "{report:?}");
+
+            let empty = replace_part(
+                &package(
+                    vec![
+                        ("word/item.xml", "application/xml", String::new()),
+                        ("word/_rels/item.xml.rels", "", relationships(&rel("customXmlProps", "props.xml"))),
+                        ("word/props.xml", package::CUSTOM_XML_PROPS_CONTENT_TYPE, props_aliased),
+                    ],
+                    &rel("customXml", "item.xml"),
+                ),
+                "word/document.xml",
+                &doc_g,
+            );
+            let report = validate_bytes(&empty);
+            assert_eq!(report.verdict, Verdict::Fail, "props alias empty {order_label}: {report:?}");
+            assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/item.xml")), "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("store identities were not fully established")), "{report:?}");
+        }
+    }
+
+    #[test]
+    fn store_consumption_interns_long_store_ids_linearly_across_sources_and_shared_props() {
+        // 1. Many non-story sources against one properties part with an N KiB ds:itemID:
+        //    interning hashes the N KiB properties string ONCE, so total hashed bytes scale
+        //    linearly (O(N KiB)) rather than quadratically (O(N^2 KiB)).
+        for n in [10usize, 20, 40, 80] {
+            let long_id = "a".repeat(n * 1024);
+            let props = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{long_id}"/>"#);
+            let mut parts: Vec<(String, &str, String)> = Vec::new();
+            let mut main_rels = rel("customXml", "item.xml");
+            for s in 0..n {
+                parts.push((
+                    format!("word/src{s:02}.xml"),
+                    "application/xml",
+                    format!(r#"<root xmlns:w="{NS_W}"><w:dataBinding w:storeItemID="b{s:02}"/></root>"#),
+                ));
+                parts.push((format!("word/_rels/src{s:02}.xml.rels"), "", relationships(&rel("hyperlink", "item.xml"))));
+                main_rels.push_str(&rel("hyperlink", &format!("src{s:02}.xml")));
+            }
+            parts.push(("word/item.xml".to_string(), "application/xml", String::new()));
+            parts.push(("word/_rels/item.xml.rels".to_string(), "", relationships(&rel("customXmlProps", "props.xml"))));
+            parts.push(("word/props.xml".to_string(), package::CUSTOM_XML_PROPS_CONTENT_TYPE, props));
+            let borrowed: Vec<(&str, &str, String)> = parts.iter().map(|(nm, ct, b)| (nm.as_str(), *ct, b.clone())).collect();
+            let bytes = package(borrowed, &main_rels);
+            let mut acc = Acc::default();
+            let pkg = package::load(&bytes, &mut acc).unwrap();
+            let xml = check_xml(&pkg, &mut acc);
+            let stores = StoreConsumption::from_document(&pkg, &xml, Limits::default().facts);
+            assert_eq!(stores.local_binding_probes, n, "N={n}");
+            assert!(stores.unused_item("word/item.xml"), "N={n}");
+            // Exact byte work: N * 3 bytes for "b00".. + 1 * (N * 1024) bytes for props.xml's ds:itemID.
+            assert_eq!(stores.interned_id_bytes, n * 3 + n * 1024, "N={n} must hash long ds:itemID exactly once");
+        }
+
+        // 2. Shared properties control: N empty items sharing one properties part with an N KiB
+        //    ds:itemID also hash the properties string ONCE across all items.
+        for n in [10usize, 20, 40] {
+            let long_id = "z".repeat(n * 1024);
+            let props = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{long_id}"/>"#);
+            let mut parts: Vec<(String, &str, String)> = Vec::new();
+            let mut main_rels = String::new();
+            let mut src_rels = String::new();
+            for i in 0..n {
+                let item_name = format!("item{i:02}.xml");
+                parts.push((format!("word/{item_name}"), "application/xml", String::new()));
+                parts.push((format!("word/_rels/{item_name}.rels"), "", relationships(&rel("customXmlProps", "props.xml"))));
+                main_rels.push_str(&rel("customXml", &item_name));
+                src_rels.push_str(&rel("hyperlink", &item_name));
+            }
+            parts.push((
+                "word/src.xml".to_string(),
+                "application/xml",
+                format!(r#"<root xmlns:w="{NS_W}"><w:dataBinding w:storeItemID="s0"/></root>"#),
+            ));
+            parts.push(("word/_rels/src.xml.rels".to_string(), "", relationships(&src_rels)));
+            parts.push(("word/props.xml".to_string(), package::CUSTOM_XML_PROPS_CONTENT_TYPE, props));
+            main_rels.push_str(&rel("hyperlink", "src.xml"));
+            let borrowed: Vec<(&str, &str, String)> = parts.iter().map(|(nm, ct, b)| (nm.as_str(), *ct, b.clone())).collect();
+            let bytes = package(borrowed, &main_rels);
+            let mut acc = Acc::default();
+            let pkg = package::load(&bytes, &mut acc).unwrap();
+            let xml = check_xml(&pkg, &mut acc);
+            let stores = StoreConsumption::from_document(&pkg, &xml, Limits::default().facts);
+            assert_eq!(stores.local_binding_probes, n, "shared props N={n}");
+            assert_eq!(stores.interned_id_bytes, 2 + n * 1024, "shared props N={n} must hash ds:itemID once across all N items");
+        }
     }
 }
 

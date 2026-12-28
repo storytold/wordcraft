@@ -247,6 +247,8 @@ impl ContentTypes {
             return None;
         }
         let entry = self.entry(part)?;
+        #[cfg(test)]
+        xml_classification_probe::record_visit();
         match (entry.seen_xml, entry.seen_non_xml) {
             (true, false) => Some(true),
             (false, true) => Some(false),
@@ -2957,6 +2959,8 @@ fn valid_extension(raw: &str) -> bool {
 /// Whether a validated `type/subtype` essence denotes XML (`+xml` suffix, `text/xml`, or
 /// `application/xml`), evaluated once at manifest parse time.
 fn is_xml_media_type(ty: &str, subtype: &str) -> bool {
+    #[cfg(test)]
+    xml_classification_probe::record_eval();
     subtype.as_bytes().last_chunk::<4>().is_some_and(|s| s.eq_ignore_ascii_case(b"+xml"))
         || (subtype.eq_ignore_ascii_case("xml") && (ty.eq_ignore_ascii_case("text") || ty.eq_ignore_ascii_case("application")))
 }
@@ -3161,6 +3165,33 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) mod xml_classification_probe {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static XML_MEDIA_TYPE_EVALS: Cell<usize> = const { Cell::new(0) };
+        static XML_STATUS_VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_eval() {
+        XML_MEDIA_TYPE_EVALS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn record_visit() {
+        XML_STATUS_VISITS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn reset() {
+        XML_MEDIA_TYPE_EVALS.with(|c| c.set(0));
+        XML_STATUS_VISITS.with(|c| c.set(0));
+    }
+
+    pub(crate) fn counts() -> (usize, usize) {
+        (XML_MEDIA_TYPE_EVALS.with(Cell::get), XML_STATUS_VISITS.with(Cell::get))
+    }
 }
 
 #[cfg(test)]
