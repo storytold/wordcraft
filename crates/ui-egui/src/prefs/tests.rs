@@ -17,6 +17,14 @@ fn open(dir: &std::path::Path) -> craft::settings::SharedSettings<Prefs> {
     craft::settings::SharedSettings::new(store)
 }
 
+/// A store on `dir` that saves as soon as it is handed a change, so that a frame's save step
+/// ([`WordApp::save_prefs_step`]) writes at once, as the running app does once its short wait has passed.
+fn open_now(dir: &std::path::Path) -> craft::settings::SharedSettings<Prefs> {
+    let options = craft::settings::OpenOptions::new(craft::settings::Location::Dir(dir.to_path_buf())).debounce(std::time::Duration::ZERO);
+    let (store, _) = craft::settings::SettingsStore::<Prefs>::open_with(options);
+    craft::settings::SharedSettings::new(store)
+}
+
 /// An old `ui.json` is imported once: good values are kept, junk reads as the default and is
 /// reported with its path, unknown keys are dropped, and old shapes migrate.
 #[test]
@@ -268,5 +276,184 @@ fn recent_paths_inside_home_contract_and_expand() {
         assert_eq!(a.ui.recent, vec![doc_str, "/tmp/outside.docx".to_string()]);
         assert!(a.run("ui.recentRemove", json!({"path": "~/WordCraftSyncTest/notes.docx"})).is_ok());
         assert_eq!(a.ui.recent, vec!["/tmp/outside.docx".to_string()]);
+    }
+}
+
+/// Two WordCraft processes start on one profile whose recent list holds two documents in the home
+/// folder. One opens a third; the other then takes a document off its list, which saves at once
+/// (#2716) and merges the third into the file. That process's next save keeps the third, and its
+/// list shows it once, with the full path, as it shows the documents it loaded (#8189).
+#[test]
+fn removing_a_recent_document_keeps_the_one_another_process_opened() {
+    let dir = store_dir("recent-two-processes");
+    let ctx = crate::test_harness::context();
+    let home = super::home_dir().unwrap_or_else(std::env::temp_dir);
+    let [kept, removed, opened] =
+        ["kept.docx", "removed.docx", "opened.docx"].map(|f| home.join("WordCraftMergeTest").join(f).to_string_lossy().into_owned());
+    let mut earlier = app().with_settings(open(&dir));
+    earlier.ui.recent = vec![kept.clone(), removed.clone()];
+    assert!(matches!(earlier.flush_prefs(), Some(Ok(()))));
+    let (mut first, mut second) = (app().with_settings(open_now(&dir)), app().with_settings(open_now(&dir)));
+    first.ui.recent.insert(0, opened.clone());
+    first.save_prefs_step(&ctx);
+    second.run("ui.recentRemove", json!({"path": removed})).unwrap();
+    second.save_prefs_step(&ctx);
+    let saved: Vec<String> = open(&dir).lock().get().recent.iter().map(|p| super::expand_recent_path(p)).collect();
+    assert!(saved.contains(&opened) && saved.contains(&kept) && !saved.contains(&removed), "the file keeps the other process's document: {saved:?}");
+    assert_eq!(second.ui.recent.iter().filter(|p| **p == opened).count(), 1, "listed once, with its full path: {:?}", second.ui.recent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #2716: Clear Recent is final at once, also when its save merges in documents that another
+/// WordCraft process opened meanwhile: they come off too, so neither this process nor the file lists
+/// anything, and the count says how many different documents came off.
+#[test]
+fn clear_recent_also_takes_off_the_documents_another_process_opened() {
+    let dir = store_dir("recent-clear-two-processes");
+    let mut earlier = app().with_settings(open(&dir));
+    earlier.ui.recent = vec!["/tmp/one.docx".into(), "/tmp/two.docx".into()];
+    assert!(matches!(earlier.flush_prefs(), Some(Ok(()))));
+    let (mut first, mut second) = (app().with_settings(open(&dir)), app().with_settings(open(&dir)));
+    // The first process opens two documents and saves; the second opened one of them too, not saved yet.
+    first.ui.recent.insert(0, "/tmp/opened.docx".into());
+    first.ui.recent.insert(0, "/tmp/shared.docx".into());
+    assert!(matches!(first.flush_prefs(), Some(Ok(()))));
+    second.ui.recent.insert(0, "/tmp/shared.docx".into());
+    let r = second.run("ui.recentClear", json!({})).unwrap();
+    let in_file = open(&dir).lock().get().recent.clone();
+    assert!(second.ui.recent.is_empty() && in_file.is_empty(), "nothing is left here or in the file: {:?}, {in_file:?}", second.ui.recent);
+    let status = second.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(r["removed"] == 4 && status.contains('4'), "four different documents came off: {r}, {status:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Puts an entry of `tag`'s own in each list that a save merges entry by entry, except the font list's two.
+fn add_entries(a: &mut WordApp, tag: &str, command: &str) {
+    let colour = tag.repeat(6);
+    crate::dialogs_insert::remember_symbol(a, tag, "");
+    crate::colors::push_recent(&mut a.ui.recent_colors, &colour);
+    a.ui.caption_labels.push(format!("Label {tag}"));
+    crate::bullet_library::add(&mut a.ui.bullet_library, &crate::dialogs_bullet::DefineBulletForm::plain(tag));
+    let ac = &mut a.session.prefs.autocorrect;
+    ac.entries.push((format!("{tag}{tag}"), tag.to_string()));
+    for list in [&mut ac.removed, &mut ac.exceptions, &mut ac.exceptions_removed, &mut ac.initial_caps_exceptions] {
+        list.push(format!("{tag}x"));
+    }
+    a.session.ribbon.new_tab(Some(&format!("Tab {tag}")), None).unwrap();
+    let reg = a.session.registry.clone();
+    a.session.ribbon.qat_add(&reg, command, None).unwrap();
+    a.session.view.draw.pens.push(wordcraft_engine::cmd::draw::custom_pen(&json!({"color": colour})).unwrap());
+}
+
+/// Each list that a save merges entry by entry, except the recent documents, by name, with its entries as text.
+fn entry_lists(p: &Prefs) -> Vec<(&'static str, Vec<String>)> {
+    let ac = &p.editing.autocorrect;
+    vec![
+        ("recentSymbols", p.recent_symbols.iter().map(|s| s.ch.clone()).collect()),
+        ("recentColors", p.recent_colors.clone()),
+        ("fontPicker.recent", p.font_picker.recent.clone()),
+        ("fontPicker.favorites", p.font_picker.favorites.clone()),
+        ("captionLabels", p.caption_labels.clone()),
+        ("bulletLibrary", crate::bullet_library::shown(&p.bullet_library).into_iter().map(|d| d.ch).collect()),
+        ("autocorrect.entries", ac.entries.iter().map(|(from, _)| from.clone()).collect()),
+        ("autocorrect.removed", ac.removed.clone()),
+        ("autocorrect.exceptions", ac.exceptions.clone()),
+        ("autocorrect.exceptionsRemoved", ac.exceptions_removed.clone()),
+        ("autocorrect.initialCapsExceptions", ac.initial_caps_exceptions.clone()),
+        ("ribbon.tabs", p.ribbon.tabs.iter().map(|t| t.name.clone()).collect()),
+        ("ribbon.qat", p.ribbon.qat.clone().unwrap_or_default()),
+        ("inkPens", p.ink_pens.iter().map(|pen| pen.color.hex()).collect()),
+    ]
+}
+
+/// Two WordCraft processes on one profile, both started before either changed a list: the later
+/// one's save merges the earlier one's entries into the file, and its next save keeps them, so both
+/// processes' entries stay in every list that merges entry by entry, and the later process shows the
+/// earlier one's.
+#[test]
+fn lists_keep_the_entries_another_process_added() {
+    let dir = store_dir("lists-two-processes");
+    let ctx = crate::test_harness::context();
+    let (mut first, mut second) = (app().with_settings(open_now(&dir)), app().with_settings(open_now(&dir)));
+    let parked = second.session.document_id();
+    second.session.add_document(wordcraft_doc::Document::new());
+    add_entries(&mut first, "A", "format.bold");
+    // The font list merges as a whole, so only one process stars and uses a font.
+    push_recent_font(&mut first.ui.font_picker.recent, "Font A");
+    first.ui.font_picker.favorites.push("Font A".into());
+    let firsts = entry_lists(&first.prefs());
+    first.save_prefs_step(&ctx);
+    assert_eq!(entry_lists(open(&dir).lock().get()), firsts, "the earlier process saved its entries");
+    add_entries(&mut second, "B", "format.italic");
+    let seconds = entry_lists(&second.prefs());
+    // The later process's save merges the earlier one's entries; its next frame saves again.
+    second.save_prefs_step(&ctx);
+    second.save_prefs_step(&ctx);
+    let (in_file, shown) = (entry_lists(open(&dir).lock().get()), entry_lists(&second.prefs()));
+    for (((list, a), (_, b)), ((_, kept), (_, shows))) in firsts.iter().zip(&seconds).zip(in_file.iter().zip(&shown)) {
+        assert!(a.iter().chain(b).all(|e| kept.contains(e)), "{list}: both processes' entries stay in the file: {kept:?}");
+        assert!(a.iter().all(|e| shows.contains(e)), "{list}: the later process shows the earlier one's entries: {shows:?}");
+    }
+    // A view parked before the merge must not write its old pen gallery back (#11710).
+    let merged = second.prefs().ink_pens;
+    second.session.switch_document(parked).unwrap();
+    second.save_prefs_step(&ctx);
+    assert_eq!(second.prefs().ink_pens, merged);
+    assert_eq!(open(&dir).lock().get().ink_pens, merged);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #11245: two processes share a full Bullet Library. One defines a new bullet, which drops the last one;
+/// the other then defines that last one again. Its save keeps both, and drops the oldest of the rest.
+#[test]
+fn a_bullet_defined_again_survives_another_process_dropping_it() {
+    let dir = store_dir("bullets-full");
+    let ctx = crate::test_harness::context();
+    let plain = |i: u32| crate::dialogs_bullet::DefineBulletForm::plain(&char::from_u32(0x4E00 + i).unwrap().to_string());
+    let chars = |ids: &[u32]| ids.iter().map(|&i| plain(i).ch).collect::<Vec<_>>();
+    let library = |p: &Prefs| crate::bullet_library::shown(&p.bullet_library).into_iter().map(|d| d.ch).collect::<Vec<_>>();
+    let full = crate::bullet_library::MAX_ENTRIES as u32;
+    let mut seed = app().with_settings(open(&dir));
+    for i in (0..full).rev() {
+        crate::bullet_library::add(&mut seed.ui.bullet_library, &plain(i));
+    }
+    assert!(matches!(seed.flush_prefs(), Some(Ok(()))));
+    let (mut first, mut second) = (app().with_settings(open_now(&dir)), app().with_settings(open_now(&dir)));
+    crate::bullet_library::add(&mut first.ui.bullet_library, &plain(full));
+    first.save_prefs_step(&ctx);
+    crate::bullet_library::add(&mut second.ui.bullet_library, &plain(full - 1));
+    second.save_prefs_step(&ctx);
+    second.save_prefs_step(&ctx);
+    let kept: Vec<u32> = [full - 1, full].into_iter().chain(0..full - 2).collect();
+    assert_eq!(library(open(&dir).lock().get()), chars(&kept), "in the file");
+    assert_eq!(library(&second.prefs()), chars(&kept), "shown by the later process");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #11245: the Bullet Library is kept across restarts. Saved entries that are no bullet are dropped
+/// with their repeats, and the rest of the settings load.
+#[test]
+fn the_bullet_library_survives_a_restart_and_drops_junk_entries() {
+    let dir = store_dir("bullets");
+    let mut a = app().with_settings(open(&dir));
+    let look = crate::dialogs_bullet::DefineBulletForm {
+        bold: true,
+        color: "FF0000".into(),
+        size: "14".into(),
+        ..crate::dialogs_bullet::DefineBulletForm::plain("†")
+    };
+    crate::bullet_library::add(&mut a.ui.bullet_library, &look);
+    assert!(matches!(a.flush_prefs(), Some(Ok(()))));
+    assert_eq!(app().with_settings(open(&dir)).ui.bullet_library, a.ui.bullet_library);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let saved = json!({"recentColors": ["112233"], "bulletLibrary": [{"ch": "†"}, {"ch": "†"}, {"ch": "ab"}, {"ch": "\n"}, 7, null, {"ch": "★"}]});
+    let (prefs, _) = legacy_ui_json(saved.to_string().as_bytes()).unwrap();
+    let kept: Vec<String> = prefs.bullet_library.into_iter().flatten().map(|d| d.ch).collect();
+    assert_eq!(kept, ["†", "★"]);
+    assert_eq!(prefs.recent_colors, ["112233"]);
+    for junk in [json!("oops"), json!([{"ch": "ab"}])] {
+        let (prefs, _) = legacy_ui_json(json!({"bulletLibrary": junk}).to_string().as_bytes()).unwrap();
+        assert_eq!(prefs.bullet_library, None, "no bullet in it: the built-in library");
     }
 }
