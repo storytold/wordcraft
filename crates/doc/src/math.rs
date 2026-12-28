@@ -494,16 +494,44 @@ fn lin_arg(a: &[MNode], s: &mut String, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
+    let script = |n: &MNode| matches!(n, MNode::Script { kind, .. } if *kind != ScriptKind::Pre);
     for (i, n) in a.iter().enumerate() {
+        // A number base or numerator right after a digit, `.` or `,` would continue the number before
+        // it (`2` then `3²` as `23^2` reads back as `23²`, `2` then `3̂` as `23̂`), so a space keeps
+        // them apart.
+        if (script(n) || matches!(n, MNode::Frac { .. } | MNode::Lim { .. } | MNode::Acc { .. }))
+            && s.chars().next_back().is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+            && first_lin_char(n).is_some_and(|c| c.is_ascii_digit() || c == '.')
+        {
+            s.push(' ');
+        }
         lin_node(n, s, depth + 1);
-        // A bare script or limit ends at a space: a letter, digit or period after it is its own item.
-        if matches!(n, MNode::Script { kind, .. } if *kind != ScriptKind::Pre) || matches!(n, MNode::Lim { .. }) {
-            let ends_bare = s.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '.');
-            if ends_bare && a.get(i + 1).and_then(first_lin_char).is_some_and(|c| c.is_alphanumeric() || c == '.') {
-                s.push(' ');
-            }
+        // A structure written with a bare last operand (a script, `a/2`, `√2`, `∑▒2`, `sin 2`, `¯2`…)
+        // ends at a space: a letter, digit or period after it would join that operand (`a/2` then
+        // `3` as `a/23` reads back as a over 23), and so would a `,` before a digit, which a number
+        // takes (`x^2,3`).
+        let ends_bare = s.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '.');
+        let comma_digit = || {
+            let mut cs = a[i + 1..].iter().map_while(|n| if let MNode::Run(r) = n { Some(r.text.chars()) } else { None }).flatten();
+            cs.next() == Some(',') && cs.next().is_some_and(|c| c.is_ascii_digit())
+        };
+        if !matches!(n, MNode::Run(_))
+            && ends_bare
+            && (a.get(i + 1).and_then(first_lin_char).is_some_and(|c| c.is_alphanumeric() || c == '.') || comma_digit())
+        {
+            s.push(' ');
         }
     }
+}
+
+/// Whether `t` is one number as the linear-format parser reads it (`number_len`): digits, where a
+/// `.` or `,` continues it only before a digit (`2.5`, `1,000`), and a leading `.` before a digit
+/// starts one (`.5`).
+fn is_number(t: &str) -> bool {
+    let b = t.as_bytes();
+    let digit = |k: usize| b.get(k).is_some_and(u8::is_ascii_digit);
+    (digit(0) || (b.first() == Some(&b'.') && digit(1)))
+        && b.iter().enumerate().all(|(k, &c)| c.is_ascii_digit() || (matches!(c, b'.' | b',') && digit(k + 1)))
 }
 
 /// The first character `n` is written with, when that is cheap to tell (letters and digits).
@@ -512,7 +540,7 @@ fn first_lin_char(n: &MNode) -> Option<char> {
         MNode::Run(r) => r.text.chars().next(),
         MNode::Func { name, .. } => name.first().and_then(first_lin_char),
         MNode::Script { kind, base, .. } if *kind != ScriptKind::Pre => base.first().and_then(first_lin_char),
-        MNode::Lim { e, .. } => e.first().and_then(first_lin_char),
+        MNode::Lim { e, .. } | MNode::Acc { e, .. } => e.first().and_then(first_lin_char),
         MNode::Frac { num, .. } => num.first().and_then(first_lin_char),
         _ => None,
     }
@@ -527,7 +555,8 @@ fn lin_operand(a: &[MNode], s: &mut String, depth: usize) {
             let mut cs = r.text.chars();
             match (cs.next(), cs.next()) {
                 (Some(c), None) => !"+-−=/^_ ".contains(c),
-                _ => r.text.chars().all(|c| c.is_alphanumeric() || c == '.'),
+                // A number (`1,000`) is one item too.
+                _ => r.text.chars().all(|c| c.is_alphanumeric() || c == '.') || is_number(&r.text),
             }
         }
         [MNode::Delim { .. }] => true,
@@ -550,7 +579,10 @@ fn lin_script(a: &[MNode], s: &mut String, depth: usize) {
         && r.text.chars().nth(1).is_some()
     {
         let upright_name = r.sty == Some(MSty::Plain) && crate::math_linear::FUNCTION_NAMES.contains(&r.text.as_str());
-        let number = r.text.starts_with(|c: char| c.is_ascii_digit()) && r.text.chars().all(|c| c.is_alphanumeric() || c == '.');
+        // A point continues a number only before a digit: `2.` and `2..3` keep their brackets.
+        let cs: Vec<char> = r.text.chars().collect();
+        let number = cs.first().is_some_and(char::is_ascii_digit)
+            && cs.iter().enumerate().all(|(k, c)| c.is_alphanumeric() || (*c == '.' && cs.get(k + 1).is_some_and(char::is_ascii_digit)));
         let word = r.text.starts_with(char::is_alphabetic) && r.text.chars().all(char::is_alphanumeric);
         let upright_other = r.sty == Some(MSty::Plain) && !upright_name;
         if upright_other || (!number && !word) {
