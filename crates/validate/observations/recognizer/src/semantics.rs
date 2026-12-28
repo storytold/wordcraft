@@ -10,9 +10,32 @@ use syn::{
     *,
 };
 
+const MAX_RESOLVE_BYTES: usize = 4096;
+const MAX_RESOLVE_STEPS: usize = 256;
+const MAX_TYPE_STEPS: usize = 256;
+const MAX_ALIAS_TARGETS: usize = 16;
+
+#[cfg(test)]
+std::thread_local! {
+    static TYPE_CHECK_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESOLVE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn compact_return_type(output: &ReturnType) -> String {
+    match output {
+        ReturnType::Default => "()".into(),
+        ReturnType::Type(_, ty) => tokens(ty).chars().filter(|c| !c.is_whitespace()).collect(),
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Names {
     aliases: HashMap<String, String>,
+    alias_types: HashMap<String, Type>,
+    local_struct_fields: HashMap<String, (bool, Vec<Type>)>,
+    local_enum_fields: HashMap<String, Vec<Type>>,
+    file_fn_sigs: HashMap<String, (usize, String)>,
+    local_fns: HashSet<String>,
     consts: HashSet<String>,
     scalar_consts: HashSet<String>,
     local_types: HashSet<String>,
@@ -41,7 +64,12 @@ impl Names {
             Item::Type(t) => {
                 let name = ident(&t.ident);
                 self.aliases.insert(name.clone(), tokens(&t.ty));
+                self.alias_types.insert(name.clone(), (*t.ty).clone());
                 self.local_types.insert(name);
+            }
+            Item::Fn(f) => {
+                let name = ident(&f.sig.ident);
+                self.file_fn_sigs.insert(name, (f.sig.inputs.len(), compact_return_type(&f.sig.output)));
             }
             Item::Const(c) => {
                 let name = ident(&c.ident);
@@ -56,30 +84,40 @@ impl Names {
                 if matches!(s.fields, Fields::Unit) {
                     self.consts.insert(name.clone());
                 }
+                let field_types: Vec<Type> = s.fields.iter().map(|f| f.ty.clone()).collect();
+                self.local_struct_fields.insert(name.clone(), (true, field_types));
                 self.local_types.insert(name);
             }
             Item::Enum(e) => {
-                self.local_types.insert(ident(&e.ident));
+                let name = ident(&e.ident);
+                let field_types: Vec<Type> = e.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty.clone())).collect();
+                self.local_enum_fields.insert(name.clone(), field_types);
+                self.local_types.insert(name);
             }
             _ => {}
+        }
+    }
+    pub(crate) fn record_block_item(&mut self, item: &Item) {
+        match item {
+            Item::Fn(f) => {
+                self.local_fns.insert(ident(&f.sig.ident));
+            }
+            Item::Struct(s) => {
+                let name = ident(&s.ident);
+                if matches!(s.fields, Fields::Unit) {
+                    self.consts.insert(name.clone());
+                }
+                let field_types: Vec<Type> = s.fields.iter().map(|f| f.ty.clone()).collect();
+                self.local_struct_fields.insert(name.clone(), (false, field_types));
+                self.local_types.insert(name);
+            }
+            _ => self.record_item(item),
         }
     }
     pub(crate) fn record_block_items(&mut self, block: &Block) {
         for stmt in &block.stmts {
             if let Stmt::Item(item) = stmt {
-                self.record_item(item);
-                match item {
-                    Item::Struct(s) => {
-                        self.local_types.insert(ident(&s.ident));
-                    }
-                    Item::Enum(e) => {
-                        self.local_types.insert(ident(&e.ident));
-                    }
-                    Item::Type(t) => {
-                        self.local_types.insert(ident(&t.ident));
-                    }
-                    _ => {}
-                }
+                self.record_block_item(item);
             }
         }
     }
@@ -91,35 +129,74 @@ impl Names {
         result
     }
     pub(crate) fn resolve(&self, text: &str) -> String {
-        fn expand(names: &Names, text: &str, active: &mut Vec<String>) -> String {
-            let mut result = String::new();
+        fn push_bounded(out: &mut String, piece: &str) {
+            if out.len() >= MAX_RESOLVE_BYTES {
+                return;
+            }
+            let remaining = MAX_RESOLVE_BYTES - out.len();
+            if piece.len() <= remaining {
+                out.push_str(piece);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !piece.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&piece[..end]);
+            }
+        }
+        fn expand(names: &Names, text: &str, active: &mut Vec<String>, steps: &mut usize, result: &mut String) {
             let mut word = String::new();
-            let flush = |word: &mut String, result: &mut String, active: &mut Vec<String>| {
-                if !result.trim_end().ends_with(':')
+            let flush = |word: &mut String, result: &mut String, active: &mut Vec<String>, steps: &mut usize| {
+                if word.is_empty() {
+                    return;
+                }
+                let trimmed = result.trim_end();
+                let local_qual_cut = trimmed.strip_suffix("::").and_then(|before| {
+                    let before = before.trim_end();
+                    let prefix = before.strip_suffix("crate").or_else(|| before.strip_suffix("self"))?;
+                    (!prefix.trim_end().chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':')).then_some(prefix.len())
+                });
+                let allow_expand = !trimmed.ends_with(':') || local_qual_cut.is_some();
+                if result.len() < MAX_RESOLVE_BYTES
+                    && *steps < MAX_RESOLVE_STEPS
+                    && allow_expand
                     && !active.contains(word)
                     && active.len() < 32
                     && let Some(target) = names.aliases.get(word)
                 {
+                    if let Some(cut) = local_qual_cut {
+                        result.truncate(cut);
+                    }
+                    *steps += 1;
+                    #[cfg(test)]
+                    RESOLVE_STEPS.with(|c| c.set(c.get() + 1));
                     active.push(word.clone());
-                    result.push_str(&expand(names, target, active));
+                    expand(names, target, active, steps, result);
                     active.pop();
                 } else {
-                    result.push_str(word);
+                    push_bounded(result, word);
                 }
                 word.clear();
             };
             for ch in text.chars() {
+                if result.len() >= MAX_RESOLVE_BYTES {
+                    break;
+                }
                 if ch.is_alphanumeric() || ch == '_' || (!ch.is_ascii() && !ch.is_whitespace()) {
                     word.push(ch);
                 } else {
-                    flush(&mut word, &mut result, active);
-                    result.push(ch);
+                    flush(&mut word, result, active, steps);
+                    if result.len() < MAX_RESOLVE_BYTES && result.len() + ch.len_utf8() <= MAX_RESOLVE_BYTES {
+                        result.push(ch);
+                    }
                 }
             }
-            flush(&mut word, &mut result, active);
-            result
+            flush(&mut word, result, active, steps);
         }
-        expand(self, text, &mut vec![])
+        let mut result = String::new();
+        let mut steps = 0usize;
+        expand(self, text, &mut vec![], &mut steps, &mut result);
+        result
     }
 }
 
@@ -183,9 +260,11 @@ fn strip_parens(mut expr: &Expr) -> &Expr {
 }
 fn assigned_root_binding(expr: &Expr) -> Option<String> {
     match strip_parens(expr) {
-        Expr::Path(p) => Some(tokens(p)),
+        Expr::Path(p) => Some(if p.qself.is_none() && p.path.segments.len() == 1 { ident(&p.path.segments[0].ident) } else { tokens(p) }),
         Expr::Field(f) => assigned_root_binding(&f.base),
         Expr::Index(i) => assigned_root_binding(&i.expr),
+        Expr::Reference(r) => assigned_root_binding(&r.expr),
+        Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => assigned_root_binding(&u.expr),
         _ => None,
     }
 }
@@ -202,14 +281,34 @@ fn raw_type(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|w| matches!(w, "Package" | "Entry" | "ContentTypes" | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet"))
 }
-fn raw_param_type(resolved_ty: &str, generics: &Generics) -> bool {
+fn raw_param_type(resolved_ty: &str, generics: &Generics, names: &Names) -> bool {
     if raw_type(resolved_ty) {
         return true;
     }
     let words: Vec<&str> = resolved_ty.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
     let is_fn_trait = |w: &str| matches!(w, "Fn" | "FnMut" | "FnOnce");
     let is_raw_trait = |w: &str| {
-        matches!(w, "IntoIterator" | "Iterator" | "AsRef" | "Borrow" | "Deref" | "Debug" | "Display" | "PartialEq" | "Eq" | "PartialOrd" | "Ord")
+        matches!(
+            w,
+            "IntoIterator"
+                | "Iterator"
+                | "DoubleEndedIterator"
+                | "ExactSizeIterator"
+                | "FusedIterator"
+                | "AsRef"
+                | "AsMut"
+                | "Borrow"
+                | "BorrowMut"
+                | "Deref"
+                | "DerefMut"
+                | "Index"
+                | "Debug"
+                | "Display"
+                | "PartialEq"
+                | "Eq"
+                | "PartialOrd"
+                | "Ord"
+        )
     };
     if words.iter().any(|w| is_raw_trait(w)) && !words.iter().any(|w| is_fn_trait(w)) {
         return true;
@@ -217,7 +316,10 @@ fn raw_param_type(resolved_ty: &str, generics: &Generics) -> bool {
     let bounds_non_fn = |bounds: &Punctuated<TypeParamBound, Token![+]>| {
         let bwords: Vec<String> = bounds
             .iter()
-            .flat_map(|b| tokens(b).split(|c: char| !c.is_alphanumeric() && c != '_').map(str::to_string).collect::<Vec<_>>())
+            .flat_map(|b| {
+                let resolved_bound = names.resolve(&tokens(b));
+                resolved_bound.split(|c: char| !c.is_alphanumeric() && c != '_').map(str::to_string).collect::<Vec<_>>()
+            })
             .filter(|w| !w.is_empty())
             .collect();
         !bwords.iter().any(|w| is_fn_trait(w)) && bwords.iter().any(|w| is_raw_trait(w))
@@ -233,7 +335,7 @@ fn raw_param_type(resolved_ty: &str, generics: &Generics) -> bool {
     if let Some(wc) = &generics.where_clause {
         for pred in &wc.predicates {
             if let WherePredicate::Type(pt) = pred {
-                let bounded = tokens(&pt.bounded_ty);
+                let bounded = names.resolve(&tokens(&pt.bounded_ty));
                 if bounded.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| words.contains(&w)) && bounds_non_fn(&pt.bounds) {
                     return true;
                 }
@@ -242,21 +344,27 @@ fn raw_param_type(resolved_ty: &str, generics: &Generics) -> bool {
     }
     false
 }
-fn is_builder_status_tuple_fn(file: &str, function: &str, top_level: bool) -> bool {
-    top_level
-        && ((file == "lib.rs"
-            && matches!(
-                function,
-                "evaluate_owner_exemptions"
-                    | "collect_active_item_store_keys"
-                    | "established_story_roles"
-                    | "collect_story_bindings"
-                    | "collect_incoming_store_sources"
-            ))
-            || (file == "tiff_admission.rs" && function == "children"))
+fn is_builder_status_tuple_fn(file: &str, function: &str, self_type: &str, top_level: bool, output: &ReturnType) -> bool {
+    if !top_level {
+        return false;
+    }
+    let ret = compact_return_type(output);
+    match (file, self_type, function) {
+        ("lib.rs", "", "evaluate_owner_exemptions") => ret == "(scan::OwnerExemptionBudget,bool)",
+        ("lib.rs", "CustomXmlUsageBudget", "collect_active_item_store_keys") => {
+            ret == "(Vec<bool>,Vec<Vec<StoreIdKey>>,Vec<&'aPartId>,StoreIdInterner<'a>)"
+        }
+        ("lib.rs", "", "established_story_roles") => {
+            ret == "(std::collections::BTreeMap<PartId,scan::PartRole>,std::collections::BTreeSet<PartId>,bool)"
+        }
+        ("lib.rs", "", "collect_story_bindings") => ret == "(HashSet<StoreIdKey>,HashSet<PartId>,bool)",
+        ("tiff_admission.rs", "DirectoryWalk < '_ >", "children") => ret == "Result<(Vec<(u64,bool)>,ChildrenStatus),CodecError>",
+        _ => false,
+    }
 }
-fn single_entry_type(raw_ty: &str, names: &Names, file: &str, function: &str, top_level: bool) -> bool {
+fn single_entry_type(raw_ty: &str, names: &Names, file: &str, function: &str, self_type: &str, top_level: bool) -> bool {
     if !top_level
+        || !self_type.is_empty()
         || file != "lib.rs"
         || !matches!(
             function,
@@ -321,6 +429,90 @@ fn carries_raw_query(o: &Origin) -> bool {
 }
 fn carries_raw_non_scalar(o: &Origin) -> bool {
     (o.raw && !o.scalar && !o.single_entry) || carries_raw_query(o)
+}
+fn extract_stored_raw_origin(a: &Origin) -> Option<Origin> {
+    let mut parts = Vec::new();
+    if carries_raw_non_scalar(a) && !a.is_package {
+        parts.push(a.clone());
+    }
+    if let Some(ret) = a.closure_return.as_deref()
+        && carries_raw_non_scalar(ret)
+        && !ret.is_package
+    {
+        parts.push(ret.clone());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut out = merge_origins_slice(parts);
+    out.raw_contains_recv = None;
+    out.closure_return = None;
+    out.wrapped_raw = true;
+    if carries_raw_query(&out) {
+        out.query_container = true;
+    }
+    Some(out)
+}
+fn is_mut_ref_accessor(name: &str) -> bool {
+    matches!(
+        name,
+        "get_mut"
+            | "first_mut"
+            | "last_mut"
+            | "split_first_mut"
+            | "split_last_mut"
+            | "split_at_mut"
+            | "as_mut"
+            | "as_deref_mut"
+            | "deref_mut"
+            | "borrow_mut"
+            | "try_borrow_mut"
+            | "iter_mut"
+            | "values_mut"
+            | "peek_mut"
+            | "entry"
+            | "or_insert"
+            | "or_insert_with"
+            | "or_insert_with_key"
+            | "get_or_insert"
+            | "get_or_insert_with"
+            | "get_or_insert_default"
+            | "insert"
+    )
+}
+fn propagate_write(bindings: &mut HashMap<String, Origin>, target_root: Option<String>, target_origin: &Origin, written: &Origin) {
+    let mut worklist: Vec<String> = Vec::new();
+    if let Some(root) = target_root {
+        worklist.push(root);
+    }
+    worklist.extend(target_origin.alias_targets.iter().cloned());
+    let mut visited: HashSet<String> = HashSet::new();
+    while let Some(name) = worklist.pop() {
+        if visited.len() >= 32 || !visited.insert(name.clone()) {
+            continue;
+        }
+        let old = bindings.get(&name).cloned().unwrap_or_default();
+        for alias in &old.alias_targets {
+            if !visited.contains(alias) {
+                worklist.push(alias.clone());
+            }
+        }
+        bindings.insert(name, merge_assigned_origin(old, written.clone()));
+    }
+}
+fn is_provably_true_bool_option(expr: &Expr) -> bool {
+    match unwrap_receiver(expr) {
+        Expr::MethodCall(m) if ident(&m.method) == "map" && m.args.len() == 1 => {
+            matches!(unwrap_receiver(&m.args[0]), Expr::Closure(cl) if is_literal_true(&cl.body))
+        }
+        Expr::Call(c) if c.args.len() == 2 => {
+            matches!(
+                unwrap_receiver(&c.func),
+                Expr::Path(p) if p.path.segments.last().is_some_and(|s| ident(&s.ident) == "map")
+            ) && matches!(unwrap_receiver(&c.args[1]), Expr::Closure(cl) if is_literal_true(&cl.body))
+        }
+        _ => false,
+    }
 }
 fn closure_carries_raw_query(o: &Origin) -> bool {
     o.closure_return.as_deref().is_some_and(carries_raw_query)
@@ -387,29 +579,6 @@ fn is_direct_insert_call(expr: &Expr) -> bool {
             unwrap_receiver(&c.func),
             Expr::Path(p) if p.path.segments.last().is_some_and(|s| ident(&s.ident) == "insert")
         ),
-        _ => false,
-    }
-}
-fn is_rest_binding_pat(pat: &Pat) -> bool {
-    match pat {
-        Pat::Rest(_) => true,
-        Pat::Ident(p) => p.subpat.as_ref().is_some_and(|(_, sub)| is_rest_binding_pat(sub)),
-        Pat::Paren(p) => is_rest_binding_pat(&p.pat),
-        Pat::Reference(p) => is_rest_binding_pat(&p.pat),
-        Pat::Type(p) => is_rest_binding_pat(&p.pat),
-        _ => false,
-    }
-}
-fn is_known_single_int_index(expr: &Expr, origin: &Origin) -> bool {
-    if origin.is_range {
-        return false;
-    }
-    match unwrap_receiver(expr) {
-        Expr::Lit(ExprLit { lit: Lit::Int(_), .. }) => true,
-        Expr::Cast(c) => {
-            matches!(tokens(&c.ty).trim(), "usize" | "u8" | "u16" | "u32" | "u64" | "u128" | "isize" | "i8" | "i16" | "i32" | "i64" | "i128")
-        }
-        Expr::Binary(b) => matches!(b.op, BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_) | BinOp::Rem(_)),
         _ => false,
     }
 }
@@ -512,8 +681,10 @@ fn is_allowed_raw_derived_method(name: &str) -> bool {
             | "is_superset"
     )
 }
-fn format_implicit_capture_idents(fmt_lit: &str) -> Vec<String> {
+fn format_implicit_capture_idents(fmt_lit: &str) -> (Vec<String>, bool, bool) {
     let mut out = Vec::new();
+    let mut has_non_ascii_capture = false;
+    let mut has_unresolved_capture = false;
     let chars: Vec<char> = fmt_lit.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
@@ -530,21 +701,40 @@ fn format_implicit_capture_idents(fmt_lit: &str) -> Vec<String> {
             let spec: String = chars[start..i].iter().collect();
             let (arg, rest) = spec.split_once(':').unwrap_or((spec.as_str(), ""));
             let arg = arg.trim();
-            if !arg.is_empty() && arg.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
-                out.push(arg.to_string());
-            }
-            let mut word = String::new();
-            for ch in rest.chars() {
-                if ch.is_alphanumeric() || ch == '_' {
-                    word.push(ch);
+            if !arg.is_empty() && !arg.chars().all(|c| c.is_ascii_digit()) {
+                if !arg.is_ascii() {
+                    has_non_ascii_capture = true;
+                }
+                if let Ok(parsed) = syn::parse_str::<syn::Ident>(arg) {
+                    out.push(ident(&parsed));
                 } else {
-                    if ch == '$' {
-                        let ident_part = word.trim_start_matches(|c: char| c.is_ascii_digit());
-                        if !ident_part.is_empty() && ident_part.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
-                            out.push(ident_part.to_string());
-                        }
+                    has_unresolved_capture = true;
+                }
+            }
+            let rest_chars: Vec<char> = rest.chars().collect();
+            for (idx, &ch) in rest_chars.iter().enumerate() {
+                if ch != '$' {
+                    continue;
+                }
+                let mut j = idx;
+                while j > 0 {
+                    let prev = rest_chars[j - 1];
+                    if matches!(prev, '<' | '^' | '>' | '+' | '-' | '#' | '.' | '$' | '{' | '}' | ':' | '*') || prev.is_whitespace() {
+                        break;
                     }
-                    word.clear();
+                    j -= 1;
+                }
+                let raw_param: String = rest_chars[j..idx].iter().collect();
+                let cand = raw_param.trim_start_matches(|c: char| c.is_ascii_digit());
+                if !cand.is_empty() {
+                    if !cand.is_ascii() {
+                        has_non_ascii_capture = true;
+                    }
+                    if let Ok(parsed) = syn::parse_str::<syn::Ident>(cand) {
+                        out.push(ident(&parsed));
+                    } else {
+                        has_unresolved_capture = true;
+                    }
                 }
             }
             if i < chars.len() {
@@ -554,7 +744,7 @@ fn format_implicit_capture_idents(fmt_lit: &str) -> Vec<String> {
             i += 1;
         }
     }
-    out
+    (out, has_non_ascii_capture, has_unresolved_capture)
 }
 fn is_inferred_type(mut ty: &Type) -> bool {
     loop {
@@ -617,23 +807,26 @@ fn callback_element_origin(recv: &Origin, method: &str) -> Option<Origin> {
         return None;
     }
     if matches!(method, "is_some_and" | "is_none_or" | "is_ok_and" | "is_err_and" | "map_or" | "map_or_else" | "and_then")
-        && (recv.container_depth > 0 || recv.membership || recv.wrapped_in_option || recv.bool_membership || recv.filtered_count)
+        && (recv.wrapped_raw
+            || recv.query_container
+            || recv.membership
+            || recv.wrapped_in_option_depth > 0
+            || recv.bool_membership
+            || recv.filtered_count)
     {
         let mut elem = recv.clone();
         elem.raw_iter = false;
-        elem.container_depth = recv.container_depth.saturating_sub(1);
         elem.single_entry = false;
         elem.is_package = false;
-        if !elem.wrapped_in_option && !elem.bool_membership {
+        if elem.wrapped_in_option_depth == 0 && !elem.bool_membership {
             elem.membership = false;
         }
-        elem.wrapped_in_option = false;
+        elem.wrapped_in_option_depth = elem.wrapped_in_option_depth.saturating_sub(1);
         return Some(elem);
     }
-    if recv.container_depth > 0 || recv.wrapped_in_option || recv.bool_membership {
+    if recv.wrapped_raw || recv.query_container || recv.wrapped_in_option_depth > 0 || recv.bool_membership {
         let mut elem = recv.clone();
         elem.raw_iter = false;
-        elem.container_depth = recv.container_depth.saturating_sub(1);
         elem.single_entry = false;
         elem.is_package = false;
         return Some(elem);
@@ -680,25 +873,29 @@ fn has_writer_effects(o: &Origin) -> bool {
 struct Origin {
     callable: Option<String>,
     predicate_callable: Option<String>,
+    mutator_callable: Option<String>,
     producer_callable: Option<String>,
     outcome: bool,
     raw: bool,
     single_entry: bool,
     is_package: bool,
     scalar: bool,
-    container_depth: u8,
+    wrapped_raw: bool,
+    query_container: bool,
     limits: bool,
     prefix: bool,
     raw_iter: bool,
     membership: bool,
     bool_membership: bool,
-    wrapped_in_option: bool,
+    wrapped_in_option_depth: u8,
     filtered: bool,
     mutated: bool,
     non_monotone_count: bool,
     filtered_count: bool,
     is_range: bool,
     closure_return: Option<Box<Origin>>,
+    param_raw_write: Option<Box<Origin>>,
+    alias_targets: BTreeSet<String>,
     has_mutation: bool,
     has_conditional_mutation: bool,
     mutates_true: BTreeSet<String>,
@@ -711,86 +908,217 @@ struct Origin {
 fn resolution_type(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "Resolution")
 }
-fn type_may_carry_bool(ty: &Type, names: &Names, self_type: &str, generics: Option<&Generics>, depth: usize) -> bool {
-    if depth >= 16 {
-        return true;
+fn local_type_lookup_name(p: &TypePath, self_type: &str) -> Option<String> {
+    if p.path.segments.len() == 1 {
+        let seg = ident(&p.path.segments[0].ident);
+        if seg == "Self" {
+            let clean = strip_trailing_generics(self_type).trim();
+            (!clean.is_empty()).then(|| clean.to_string())
+        } else {
+            Some(seg)
+        }
+    } else if p.path.segments.len() == 2 && matches!(ident(&p.path.segments[0].ident).as_str(), "crate" | "self") {
+        Some(ident(&p.path.segments[1].ident))
+    } else {
+        None
     }
-    match ty {
-        Type::Infer(_) | Type::ImplTrait(_) | Type::TraitObject(_) => true,
-        Type::Paren(p) => type_may_carry_bool(&p.elem, names, self_type, generics, depth + 1),
-        Type::Group(g) => type_may_carry_bool(&g.elem, names, self_type, generics, depth + 1),
-        Type::Reference(r) => type_may_carry_bool(&r.elem, names, self_type, generics, depth + 1),
-        Type::Ptr(p) => type_may_carry_bool(&p.elem, names, self_type, generics, depth + 1),
-        Type::Array(a) => type_may_carry_bool(&a.elem, names, self_type, generics, depth + 1),
-        Type::Slice(s) => type_may_carry_bool(&s.elem, names, self_type, generics, depth + 1),
-        Type::Tuple(t) => t.elems.iter().any(|e| type_may_carry_bool(e, names, self_type, generics, depth + 1)),
-        Type::BareFn(f) => match &f.output {
-            ReturnType::Type(_, out) => type_may_carry_bool(out, names, self_type, generics, depth + 1),
-            ReturnType::Default => false,
-        },
-        Type::Path(p) => {
-            if p.qself.is_some() {
-                return true;
-            }
-            if p.path.segments.len() == 1
-                && let Some(gens) = generics
-            {
-                let seg_ident = ident(&p.path.segments[0].ident);
-                if gens.params.iter().any(|gp| matches!(gp, GenericParam::Type(tp) if ident(&tp.ident) == seg_ident)) {
+}
+fn resolve_import_alias_target<'a>(name: &'a str, names: &'a Names) -> Option<&'a str> {
+    let target = names.aliases.get(name)?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    Some(target)
+}
+struct TypeWalk<'a> {
+    names: &'a Names,
+    file: &'a str,
+    self_type: &'a str,
+    generics: Option<&'a Generics>,
+    memo: HashMap<String, bool>,
+    active: HashSet<String>,
+    steps: usize,
+}
+impl TypeWalk<'_> {
+    fn tick(&mut self, depth: usize) -> bool {
+        self.steps += 1;
+        #[cfg(test)]
+        TYPE_CHECK_STEPS.with(|c| c.set(c.get() + 1));
+        self.steps > MAX_TYPE_STEPS || depth >= 32
+    }
+    fn may_carry_bool(&mut self, ty: &Type, depth: usize) -> bool {
+        if self.tick(depth) {
+            return true;
+        }
+        match ty {
+            Type::Infer(_) | Type::ImplTrait(_) | Type::TraitObject(_) => true,
+            Type::Paren(p) => self.may_carry_bool(&p.elem, depth + 1),
+            Type::Group(g) => self.may_carry_bool(&g.elem, depth + 1),
+            Type::Reference(r) => self.may_carry_bool(&r.elem, depth + 1),
+            Type::Ptr(p) => self.may_carry_bool(&p.elem, depth + 1),
+            Type::Array(a) => self.may_carry_bool(&a.elem, depth + 1),
+            Type::Slice(s) => self.may_carry_bool(&s.elem, depth + 1),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.may_carry_bool(e, depth + 1)),
+            Type::BareFn(f) => match &f.output {
+                ReturnType::Type(_, out) => self.may_carry_bool(out, depth + 1),
+                ReturnType::Default => false,
+            },
+            Type::Path(p) => {
+                if p.qself.is_some() {
                     return true;
                 }
-            }
-            for seg in &p.path.segments {
-                if ident(&seg.ident) == "CompleteSet" {
-                    continue;
+                if let Some(first_seg) = p.path.segments.first() {
+                    let first_ident = ident(&first_seg.ident);
+                    if let Some(gens) = self.generics
+                        && gens.params.iter().any(|gp| matches!(gp, GenericParam::Type(tp) if ident(&tp.ident) == first_ident))
+                    {
+                        return true;
+                    }
+                    if first_ident == "Self" && p.path.segments.len() > 1 {
+                        return true;
+                    }
                 }
-                if let PathArguments::AngleBracketed(ab) = &seg.arguments {
-                    for arg in &ab.args {
-                        if let GenericArgument::Type(inner) = arg
-                            && type_may_carry_bool(inner, names, self_type, generics, depth + 1)
-                        {
-                            return true;
+                for seg in &p.path.segments {
+                    if ident(&seg.ident) == "CompleteSet" {
+                        continue;
+                    }
+                    if let PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        for arg in &ab.args {
+                            if let GenericArgument::Type(inner) = arg
+                                && self.may_carry_bool(inner, depth + 1)
+                            {
+                                return true;
+                            }
                         }
                     }
                 }
+                if p.path.segments.last().is_some_and(|s| ident(&s.ident) == "bool") {
+                    return true;
+                }
+                if let Some(local_name) = local_type_lookup_name(p, self.self_type) {
+                    return self.named_may_carry_bool(&local_name, depth + 1);
+                }
+                false
             }
-            let raw = tokens(p).replace("Self", self_type);
-            let resolved = names.resolve(&raw);
-            if resolved.trim() == "bool" || last(&resolved) == "bool" {
-                return true;
-            }
-            if resolved != raw
-                && let Ok(parsed) = syn::parse_str::<Type>(&resolved)
-            {
-                return type_may_carry_bool(&parsed, names, self_type, generics, depth + 1);
-            }
-            false
+            _ => false,
         }
-        _ => false,
+    }
+    fn named_may_carry_bool(&mut self, name: &str, depth: usize) -> bool {
+        if self.tick(depth) {
+            return true;
+        }
+        if name == "bool" {
+            return true;
+        }
+        if let Some(&cached) = self.memo.get(name) {
+            return cached;
+        }
+        if !self.active.insert(name.to_string()) {
+            return true;
+        }
+        let result = if let Some(alias_ty) = self.names.alias_types.get(name) {
+            self.may_carry_bool(alias_ty, depth + 1)
+        } else if let Some((is_file_level, fields)) = self.names.local_struct_fields.get(name) {
+            if *is_file_level
+                && matches!(
+                    (self.file, name, fields.len()),
+                    ("lib.rs", "JoinCompletion", 2)
+                        | ("lib.rs", "XmlScan", 16)
+                        | ("lib.rs", "StoreConsumption", 12)
+                        | ("lib.rs", "XmlRoleIndex", 2)
+                        | ("lib.rs", "EmptyStorePropsIndex", 10)
+                        | ("lib.rs", "LocalOwnerInfo", 7)
+                        | ("ownership.rs", "PartGraph", 3)
+                        | ("package.rs", "ContentTypeEntry", 5)
+                        | ("package.rs", "Entry", 6)
+                        | ("package.rs", "EntrySlot", 2)
+                        | ("package.rs", "RelsPart", 4)
+                )
+            {
+                false
+            } else {
+                fields.iter().any(|f| self.may_carry_bool(f, depth + 1))
+            }
+        } else if let Some(fields) = self.names.local_enum_fields.get(name) {
+            fields.iter().any(|f| self.may_carry_bool(f, depth + 1))
+        } else if let Some(target) = resolve_import_alias_target(name, self.names) {
+            let compact: String = target.chars().filter(|c| !c.is_whitespace()).collect();
+            let cleaned = strip_trailing_generics(&compact);
+            if cleaned == "bool" || cleaned.ends_with("::bool") {
+                true
+            } else if let Some(rest) = cleaned.strip_prefix("crate::").or_else(|| cleaned.strip_prefix("self::"))
+                && !rest.contains("::")
+            {
+                self.named_may_carry_bool(rest, depth + 1)
+            } else if !cleaned.contains("::") && cleaned != name {
+                self.named_may_carry_bool(cleaned, depth + 1)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        self.active.remove(name);
+        self.memo.insert(name.to_string(), result);
+        result
+    }
+    fn head_is_absence(&mut self, ty: &Type, depth: usize) -> bool {
+        if self.tick(depth) {
+            return true;
+        }
+        match ty {
+            Type::Paren(p) => self.head_is_absence(&p.elem, depth + 1),
+            Type::Group(g) => self.head_is_absence(&g.elem, depth + 1),
+            Type::Path(p) => {
+                if p.path.segments.last().is_some_and(|s| matches!(ident(&s.ident).as_str(), "bool" | "Option" | "Resolution")) {
+                    return true;
+                }
+                if let Some(local_name) = local_type_lookup_name(p, self.self_type) {
+                    if !self.active.insert(local_name.clone()) {
+                        return true;
+                    }
+                    let res = if let Some(alias_ty) = self.names.alias_types.get(&local_name) {
+                        self.head_is_absence(alias_ty, depth + 1)
+                    } else if let Some(target) = resolve_import_alias_target(&local_name, self.names) {
+                        let compact: String = target.chars().filter(|c| !c.is_whitespace()).collect();
+                        let cleaned = strip_trailing_generics(&compact);
+                        matches!(cleaned.rsplit("::").next().unwrap_or_default(), "bool" | "Option" | "Resolution")
+                    } else {
+                        false
+                    };
+                    self.active.remove(&local_name);
+                    return res;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 }
-fn bool_return(output: &ReturnType, names: &Names, self_type: &str, generics: Option<&Generics>) -> bool {
+fn type_may_carry_bool(ty: &Type, names: &Names, file: &str, self_type: &str, generics: Option<&Generics>) -> bool {
+    let mut walk = TypeWalk { names, file, self_type, generics, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
+    walk.may_carry_bool(ty, 0)
+}
+fn bool_return(output: &ReturnType, names: &Names, file: &str, self_type: &str, generics: Option<&Generics>) -> bool {
     let ReturnType::Type(_, ty) = output else {
         return false;
     };
-    type_may_carry_bool(ty, names, self_type, generics, 0)
+    type_may_carry_bool(ty, names, file, self_type, generics)
 }
-fn absence_return(output: &ReturnType, names: &Names, self_type: &str, generics: Option<&Generics>) -> bool {
-    if bool_return(output, names, self_type, generics) {
+fn absence_return(output: &ReturnType, names: &Names, file: &str, self_type: &str, generics: Option<&Generics>) -> bool {
+    if bool_return(output, names, file, self_type, generics) {
         return true;
     }
     let ReturnType::Type(_, ty) = output else {
         return false;
     };
-    let resolved = names.resolve(&tokens(ty).replace("Self", self_type));
-    let resolved = resolved.trim().trim_start_matches('(').trim_end_matches(')').trim();
-    let head = resolved.split('<').next().unwrap_or_default();
-    matches!(head.rsplit("::").next().unwrap_or_default().trim(), "bool" | "Option" | "Resolution")
+    let mut walk = TypeWalk { names, file, self_type, generics, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
+    walk.head_is_absence(ty, 0)
 }
 
 pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str, self_type: &str, top_level: bool) -> Value {
     let function = ident(&sig.ident);
-    let builder_status_tuple = is_builder_status_tuple_fn(file, &function, top_level);
+    let builder_status_tuple = is_builder_status_tuple_fn(file, &function, self_type, top_level, &sig.output);
     let mut audit = Flow {
         names: names.clone(),
         bindings: HashMap::new(),
@@ -798,10 +1126,11 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
         issues: vec![],
         calls: vec![],
         file: file.into(),
-        returns_absence: !builder_status_tuple && absence_return(&sig.output, names, self_type, Some(&sig.generics)),
-        returns_bool: !builder_status_tuple && bool_return(&sig.output, names, self_type, Some(&sig.generics)),
+        returns_absence: !builder_status_tuple && absence_return(&sig.output, names, file, self_type, Some(&sig.generics)),
+        returns_bool: !builder_status_tuple && bool_return(&sig.output, names, file, self_type, Some(&sig.generics)),
         function: function.clone(),
         self_type: self_type.into(),
+        top_level,
         negative: false,
         direct_single_neg: false,
         accessors: vec![],
@@ -825,8 +1154,8 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
                 audit.bind(
                     &p.pat,
                     Origin {
-                        raw: raw_param_type(&resolved_ty, &sig.generics),
-                        single_entry: single_entry_type(&raw_ty, names, file, &function, top_level),
+                        raw: raw_param_type(&resolved_ty, &sig.generics, names),
+                        single_entry: single_entry_type(&raw_ty, names, file, &function, self_type, top_level),
                         is_package: single_package_type(&raw_ty, names, file, top_level),
                         outcome: resolution_type(&resolved_ty),
                         limits: resolved_ty.split_whitespace().last() == Some("Limits"),
@@ -840,7 +1169,7 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
                     "self".into(),
                     Origin {
                         raw: raw_type(self_type),
-                        single_entry: single_entry_type(self_type, names, file, &function, top_level),
+                        single_entry: single_entry_type(self_type, names, file, &function, self_type, top_level),
                         is_package: single_package_type(self_type, names, file, top_level),
                         outcome: resolution_type(&resolved_self),
                         ..Origin::default()
@@ -1009,6 +1338,8 @@ fn is_collection_mutator_name(name: &str) -> bool {
             | "get_or_init"
             | "get_or_try_init"
             | "or_insert"
+            | "or_insert_with"
+            | "or_insert_with_key"
     )
 }
 fn is_raw_callback_combinator(name: &str) -> bool {
@@ -1734,6 +2065,7 @@ fn is_modeled_predicate_name(name: &str) -> bool {
             | "drain"
             | "chain"
             | "zip"
+            | "enumerate"
             | "contains"
             | "contains_key"
             | "is_disjoint"
@@ -1914,17 +2246,21 @@ fn merge_origins_slice(values: impl IntoIterator<Item = Origin>) -> Origin {
         {
             result.predicate_callable = Some(pred);
         }
+        if result.mutator_callable.is_none() {
+            result.mutator_callable = v.mutator_callable;
+        }
         if result.producer_callable.is_none() {
             result.producer_callable = v.producer_callable;
         }
         result.prefix |= v.prefix;
         result.raw |= v.raw;
-        result.container_depth = result.container_depth.max(v.container_depth);
+        result.wrapped_raw |= v.wrapped_raw;
+        result.query_container |= v.query_container;
         result.raw_iter |= v.raw_iter;
         result.outcome |= v.outcome;
         result.membership |= v.membership;
         result.bool_membership |= v.bool_membership;
-        result.wrapped_in_option |= v.wrapped_in_option;
+        result.wrapped_in_option_depth = result.wrapped_in_option_depth.max(v.wrapped_in_option_depth);
         result.filtered |= v.filtered;
         result.mutated |= v.mutated;
         result.non_monotone_count |= v.non_monotone_count;
@@ -1933,26 +2269,44 @@ fn merge_origins_slice(values: impl IntoIterator<Item = Origin>) -> Origin {
         result.has_mutation |= v.has_mutation;
         result.has_conditional_mutation |= v.has_conditional_mutation;
         result.mutates_true.extend(v.mutates_true);
+        for alias in v.alias_targets {
+            if result.alias_targets.len() < MAX_ALIAS_TARGETS {
+                result.alias_targets.insert(alias);
+            }
+        }
         if let Some(ret) = v.closure_return {
             result.closure_return = Some(Box::new(match result.closure_return.take() {
                 Some(prev) => merge_origins_slice([*prev, *ret]),
                 None => *ret,
             }));
         }
+        if let Some(pw) = v.param_raw_write {
+            result.param_raw_write = Some(Box::new(match result.param_raw_write.take() {
+                Some(prev) => merge_origins_slice([*prev, *pw]),
+                None => *pw,
+            }));
+        }
     }
     result
 }
 fn merge_assigned_origin(old: Origin, next: Origin) -> Origin {
+    let mut alias_targets = old.alias_targets;
+    for alias in next.alias_targets {
+        if alias_targets.len() < MAX_ALIAS_TARGETS {
+            alias_targets.insert(alias);
+        }
+    }
     Origin {
         raw: old.raw || next.raw,
         single_entry: false,
         is_package: false,
         scalar: old.scalar && next.scalar,
-        container_depth: old.container_depth.max(next.container_depth),
+        wrapped_raw: old.wrapped_raw || next.wrapped_raw,
+        query_container: old.query_container || next.query_container,
         raw_iter: old.raw_iter || next.raw_iter,
         membership: old.membership || next.membership,
         bool_membership: old.bool_membership || next.bool_membership,
-        wrapped_in_option: old.wrapped_in_option || next.wrapped_in_option,
+        wrapped_in_option_depth: old.wrapped_in_option_depth.max(next.wrapped_in_option_depth),
         filtered: old.filtered || next.filtered,
         mutated: old.mutated || next.mutated,
         non_monotone_count: old.non_monotone_count || next.non_monotone_count,
@@ -1963,10 +2317,17 @@ fn merge_assigned_origin(old: Origin, next: Origin) -> Origin {
             (None, b) => b,
             (a, None) => a,
         },
+        param_raw_write: match (old.param_raw_write, next.param_raw_write) {
+            (Some(a), Some(b)) => Some(Box::new(merge_origins_slice([*a, *b]))),
+            (None, b) => b,
+            (a, None) => a,
+        },
+        alias_targets,
         has_mutation: old.has_mutation || next.has_mutation,
         has_conditional_mutation: old.has_conditional_mutation || next.has_conditional_mutation,
         mutates_true: old.mutates_true.into_iter().chain(next.mutates_true).collect(),
         predicate_callable: next.predicate_callable.or(old.predicate_callable),
+        mutator_callable: next.mutator_callable.or(old.mutator_callable),
         producer_callable: next.producer_callable.or(old.producer_callable),
         raw_contains_recv: next.raw_contains_recv.or(old.raw_contains_recv),
         ..next
@@ -1977,6 +2338,7 @@ struct OriginEnv<'a> {
     file: &'a str,
     function: &'a str,
     self_type: &'a str,
+    top_level: bool,
     in_bool_fn: bool,
     bindings: HashMap<String, Origin>,
     scopes: Vec<HashMap<String, Option<Origin>>>,
@@ -2018,19 +2380,15 @@ impl OriginEnv<'_> {
             Pat::Paren(p) => self.bind(&p.pat, origin),
             Pat::Reference(p) => self.bind(&p.pat, origin),
             Pat::Tuple(p) => {
-                let elem = Origin { container_depth: origin.container_depth.saturating_sub(1), is_package: false, ..origin };
+                let elem = Origin { is_package: false, ..origin };
                 for p in &p.elems {
                     self.bind(p, elem.clone());
                 }
             }
             Pat::Slice(p) => {
-                let elem = Origin { container_depth: origin.container_depth.saturating_sub(1), is_package: false, ..origin.clone() };
+                let elem = Origin { is_package: false, ..origin };
                 for sub in &p.elems {
-                    if is_rest_binding_pat(sub) {
-                        self.bind(sub, Origin { is_package: false, ..origin.clone() });
-                    } else {
-                        self.bind(sub, elem.clone());
-                    }
+                    self.bind(sub, elem.clone());
                 }
             }
             Pat::TupleStruct(p) => {
@@ -2039,16 +2397,17 @@ impl OriginEnv<'_> {
                 let variant = last(&resolved);
                 payload.is_package = false;
                 if matches!(variant, "One" | "Some" | "Unknown" | "Ambiguous" | "Ok" | "Err") {
-                    if payload.outcome || (is_real_resolution_variant_path(&p.path, &self.names, self.file) && payload.container_depth == 0) {
+                    if payload.outcome
+                        || (is_real_resolution_variant_path(&p.path, &self.names, self.file) && !payload.wrapped_raw && !payload.query_container)
+                    {
                         payload.raw = false;
                     }
                     payload.outcome = false;
-                    if !payload.wrapped_in_option && !payload.bool_membership {
+                    if payload.wrapped_in_option_depth == 0 && !payload.bool_membership {
                         payload.membership = false;
                     }
-                    payload.wrapped_in_option = false;
+                    payload.wrapped_in_option_depth = payload.wrapped_in_option_depth.saturating_sub(1);
                 }
-                payload.container_depth = payload.container_depth.saturating_sub(1);
                 for p in &p.elems {
                     self.bind(p, payload.clone());
                 }
@@ -2065,15 +2424,14 @@ impl OriginEnv<'_> {
         (!self.branch_taint.is_empty() || self.try_taint.is_some())
             .then(|| merge_origins_slice(self.branch_taint.iter().cloned().chain(self.try_taint.clone())))
     }
-    fn taint_assigned_path(&mut self, name: String, next: Origin) {
-        let old = self.bindings.get(&name).cloned().unwrap_or_default();
-        let mut merged = merge_assigned_origin(old, next);
+    fn taint_assigned_path(&mut self, name: String, mut next: Origin) {
         if let Some(bt) = self.current_branch_taint() {
-            merged.raw |= bt.raw;
-            merged.membership |= bt.membership;
-            merged.bool_membership |= bt.bool_membership || bt.membership;
+            next.raw |= bt.raw;
+            next.membership |= bt.membership;
+            next.bool_membership |= bt.bool_membership || bt.membership;
         }
-        self.bindings.insert(name, merged);
+        let target_orig = self.bindings.get(&name).cloned().unwrap_or_default();
+        propagate_write(&mut self.bindings, Some(name), &target_orig, &next);
     }
     fn eval_cond_membership(&mut self, expr: &Expr, returns_out: &mut Vec<Origin>, breaks_out: &mut Vec<(Option<String>, Origin)>) -> Origin {
         match expr {
@@ -2104,7 +2462,7 @@ impl OriginEnv<'_> {
         let old_in_bool = self.in_bool_fn;
         let closure_bool = match &cl.output {
             ReturnType::Type(_, ty) if is_inferred_type(ty) => true,
-            ReturnType::Type(_, _) => bool_return(&cl.output, &self.names, self.self_type, None),
+            ReturnType::Type(_, _) => bool_return(&cl.output, &self.names, self.file, self.self_type, None),
             ReturnType::Default => true,
         };
         self.in_bool_fn = old_in_bool || closure_bool;
@@ -2144,12 +2502,29 @@ impl OriginEnv<'_> {
             #[cfg(test)]
             self.branch_effect_scans,
         );
+        let mut param_writes = Vec::new();
+        for input in &cl.inputs {
+            if let Pat::Ident(p) = input
+                && let Some(final_orig) = self.bindings.get(&ident(&p.ident))
+                && let Some(stored) = extract_stored_raw_origin(final_orig)
+            {
+                param_writes.push(stored);
+            } else if let Pat::Type(pt) = input
+                && let Pat::Ident(p) = pt.pat.as_ref()
+                && let Some(final_orig) = self.bindings.get(&ident(&p.ident))
+                && let Some(stored) = extract_stored_raw_origin(final_orig)
+            {
+                param_writes.push(stored);
+            }
+        }
+        let param_raw_write = (!param_writes.is_empty()).then(|| Box::new(merge_origins_slice(param_writes)));
         self.pop_scope();
         self.in_bool_fn = old_in_bool;
         closure_returns.push(body_val);
         let body_origin = merge_origins_slice(closure_returns);
         Origin {
             closure_return: Some(Box::new(body_origin)),
+            param_raw_write,
             has_mutation: effects.found_non_true_assign,
             has_conditional_mutation: effects.found_conditional_non_true_assign,
             mutates_true: effects.assigned_true,
@@ -2249,11 +2624,15 @@ impl OriginEnv<'_> {
                 let (name_owned, qualified) = expr_path_last_ident(p, &self.names, self.self_type);
                 let name = name_owned.as_str();
                 let predicate_callable = (qualified && is_modeled_predicate_name(name)).then(|| name.into());
+                let mutator_callable = (qualified
+                    && (is_unconditional_mutator_name(name) || is_collection_mutator_name(name) || is_bidirectional_mutator_name(name)))
+                .then(|| name.into());
                 let producer_callable = (is_producer_name(name) && (qualified || name == "from")).then(|| name.into());
                 let is_range = matches!(name, "RangeFull" | "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive");
                 Origin {
                     callable: (lookup(name) || (accessor(name) && qualified) || name == "canonical").then(|| name.into()),
                     predicate_callable,
+                    mutator_callable,
                     producer_callable,
                     is_range,
                     ..Origin::default()
@@ -2293,6 +2672,53 @@ impl OriginEnv<'_> {
                         }
                     } else {
                         arg_origins.push(self.eval_expr(arg, returns_out, breaks_out));
+                    }
+                }
+                let resolved_op = call_name.clone().or_else(|| func_origin.mutator_callable.clone()).or_else(|| {
+                    if let Expr::Path(p) = unwrap_receiver(&c.func) { Some(expr_path_last_ident(p, &self.names, self.self_type).0) } else { None }
+                });
+                let is_mutator_call = resolved_op.as_deref().is_some_and(|n| is_unconditional_mutator_name(n) || is_collection_mutator_name(n));
+                let is_bidir_call = resolved_op.as_deref().is_some_and(is_bidirectional_mutator_name);
+                if is_mutator_call || is_bidir_call {
+                    for (arg_idx, ao) in arg_origins.iter().enumerate() {
+                        if (is_mutator_call && arg_idx > 0) || is_bidir_call {
+                            let stored_opt = extract_stored_raw_origin(ao).or_else(|| {
+                                (!ao.alias_targets.is_empty()).then(|| Origin { alias_targets: ao.alias_targets.clone(), ..Origin::default() })
+                            });
+                            if let Some(stored) = stored_opt {
+                                for (dst_idx, dst_arg) in c.args.iter().enumerate() {
+                                    if dst_idx != arg_idx && (is_bidir_call || dst_idx == 0) {
+                                        let dst_root = assigned_root_binding(dst_arg);
+                                        let dst_orig = arg_origins.get(dst_idx).cloned().unwrap_or_default();
+                                        propagate_write(&mut self.bindings, dst_root, &dst_orig, &stored);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(pw) = &func_origin.param_raw_write {
+                    for (dst_idx, dst_arg) in c.args.iter().enumerate() {
+                        let dst_orig = arg_origins.get(dst_idx).cloned().unwrap_or_default();
+                        if !dst_orig.alias_targets.is_empty() || matches!(unwrap_receiver(dst_arg), Expr::Reference(r) if r.mutability.is_some()) {
+                            propagate_write(&mut self.bindings, assigned_root_binding(dst_arg), &dst_orig, pw);
+                        }
+                    }
+                }
+                if func_origin.callable.is_none()
+                    && (matches!(unwrap_receiver(&c.func), Expr::Closure(_))
+                        || func_origin.closure_return.is_some()
+                        || has_writer_effects(&func_origin))
+                {
+                    let raw_args: Vec<Origin> = arg_origins.iter().filter_map(extract_stored_raw_origin).collect();
+                    if !raw_args.is_empty() {
+                        let merged_raw = merge_origins_slice(raw_args);
+                        for (dst_idx, dst_arg) in c.args.iter().enumerate() {
+                            let dst_orig = arg_origins.get(dst_idx).cloned().unwrap_or_default();
+                            if !dst_orig.alias_targets.is_empty() || matches!(strip_parens(dst_arg), Expr::Reference(r) if r.mutability.is_some()) {
+                                propagate_write(&mut self.bindings, assigned_root_binding(dst_arg), &dst_orig, &merged_raw);
+                            }
+                        }
                     }
                 }
                 if let Some(first_arg) = c.args.first()
@@ -2352,7 +2778,20 @@ impl OriginEnv<'_> {
                             }
                         });
                         let is_lazy_producer = matches!(ctor_name.as_deref(), Some("once_with" | "repeat_with" | "from_fn" | "successors"));
-                        let propagates_raw_cb = call_name.is_some() || is_lazy_producer;
+                        let propagates_raw_cb = call_name.is_some()
+                            || is_lazy_producer
+                            || matches!(
+                                resolved_op.as_deref(),
+                                Some(
+                                    "get_or_insert_with"
+                                        | "get_or_init"
+                                        | "get_or_try_init"
+                                        | "or_insert_with"
+                                        | "or_insert_with_key"
+                                        | "fill_with"
+                                        | "resize_with"
+                                )
+                            );
                         let cb_ret_raw: Option<Origin> = if propagates_raw_cb {
                             let rets: Vec<Origin> = arg_origins
                                 .iter()
@@ -2363,7 +2802,7 @@ impl OriginEnv<'_> {
                                             carries_raw_query(r)
                                                 || (is_lazy_producer && carries_raw_non_scalar(r))
                                                 || (matches!(
-                                                    call_name.as_deref(),
+                                                    resolved_op.as_deref(),
                                                     Some(
                                                         "map"
                                                             | "map_err"
@@ -2383,6 +2822,13 @@ impl OriginEnv<'_> {
                                                             | "rfold"
                                                             | "try_fold"
                                                             | "try_rfold"
+                                                            | "get_or_insert_with"
+                                                            | "get_or_init"
+                                                            | "get_or_try_init"
+                                                            | "or_insert_with"
+                                                            | "or_insert_with_key"
+                                                            | "fill_with"
+                                                            | "resize_with"
                                                     )
                                                 ) && carries_raw_non_scalar(r))
                                         })
@@ -2393,24 +2839,56 @@ impl OriginEnv<'_> {
                         } else {
                             None
                         };
+                        let any_arg_raw_query = arg_origins.iter().any(carries_raw_query);
+                        let preserves_alias = name.is_none()
+                            && (matches!(unwrap_receiver(&c.func), Expr::Closure(_))
+                                || func_origin.closure_return.is_some()
+                                || ctor_name.as_deref().is_some_and(|n| {
+                                    matches!(n, "Some" | "Ok" | "Err" | "identity" | "from_mut" | "from_ref") || is_mut_ref_accessor(n)
+                                }));
                         let mut value = merge_origins_slice(arg_origins);
+                        if !preserves_alias {
+                            value.alias_targets.clear();
+                        }
+                        if !propagates_raw_cb && func_origin.closure_return.is_none() {
+                            value.closure_return = None;
+                        }
                         if let Some(cb_ret) = cb_ret_raw {
                             value = merge_origins_slice([value, cb_ret]);
                         }
-                        if let Expr::Path(p) = unwrap_receiver(&c.func) {
-                            let (ctor, _) = expr_path_last_ident(p, &self.names, self.self_type);
-                            if (ctor == "owner_scopes"
-                                && p.qself.is_none()
-                                && p.path.segments.len() == 1
-                                && !self.bindings.contains_key("owner_scopes")
+                        if self.top_level
+                            && self.self_type.is_empty()
+                            && !any_arg_raw_query
+                            && let Expr::Path(p) = unwrap_receiver(&c.func)
+                            && p.qself.is_none()
+                            && p.path.segments.len() == 1
+                        {
+                            let raw_callee = ident(&p.path.segments[0].ident);
+                            let unshadowed_local = !self.bindings.contains_key(&raw_callee) && !self.names.local_fns.contains(&raw_callee);
+                            let unshadowed_file_fn = unshadowed_local && !self.names.aliases.contains_key(&raw_callee);
+                            if unshadowed_local
                                 && self.file == "lib.rs"
-                                && matches!(self.function, "owner_roots_supported" | "check_custom_xml"))
-                                || (matches!(ctor.as_str(), "possible_drawing_targets" | "media_kind")
-                                    && p.qself.is_none()
-                                    && p.path.segments.len() == 1
-                                    && !self.bindings.contains_key(ctor.as_str())
-                                    && self.file == "lib.rs"
-                                    && self.function == "check_media")
+                                && ((raw_callee == "owner_scopes"
+                                    && c.args.len() == 1
+                                    && matches!(self.function, "owner_roots_supported" | "check_custom_xml")
+                                    && self.names.aliases.get("owner_scopes").is_some_and(|t| {
+                                        let compact: String = t.chars().filter(|ch| !ch.is_whitespace()).collect();
+                                        matches!(compact.as_str(), "ownership::owner_scopes" | "crate::ownership::owner_scopes")
+                                    }))
+                                    || (unshadowed_file_fn
+                                        && raw_callee == "media_kind"
+                                        && c.args.len() == 2
+                                        && self.function == "check_media"
+                                        && self.names.file_fn_sigs.get("media_kind").is_some_and(|(n, ret)| *n == 2 && ret == "Option<&'staticstr>"))
+                                    || (unshadowed_file_fn
+                                        && raw_callee == "possible_drawing_targets"
+                                        && c.args.len() == 2
+                                        && self.function == "check_media"
+                                        && self
+                                            .names
+                                            .file_fn_sigs
+                                            .get("possible_drawing_targets")
+                                            .is_some_and(|(n, ret)| *n == 2 && ret == "Option<CompleteSet<String>>")))
                             {
                                 return Origin::default();
                             }
@@ -2418,17 +2896,31 @@ impl OriginEnv<'_> {
                         if let Some(ctor) = ctor_name.as_deref() {
                             if matches!(ctor, "Some" | "Ok" | "Err" | "One" | "Unknown" | "Ambiguous") {
                                 if value.membership || value.filtered_count {
-                                    value.wrapped_in_option = true;
+                                    value.wrapped_in_option_depth = value.wrapped_in_option_depth.saturating_add(1);
                                 }
                                 if value.raw {
-                                    value.container_depth = value.container_depth.saturating_add(1);
+                                    value.wrapped_raw = true;
+                                }
+                                if carries_raw_query(&value) {
+                                    value.query_container = true;
                                 }
                             } else if (is_producer_name(ctor)
                                 || ctor.chars().next().is_some_and(char::is_uppercase)
                                 || self.names.local_types.contains(ctor))
                                 && value.raw
                             {
-                                value.container_depth = value.container_depth.saturating_add(1);
+                                let is_single_filtered_elem = value.filtered
+                                    && !value.raw_iter
+                                    && !value.membership
+                                    && !value.bool_membership
+                                    && !value.filtered_count
+                                    && !value.wrapped_raw;
+                                if !is_single_filtered_elem {
+                                    value.wrapped_raw = true;
+                                    if carries_raw_query(&value) {
+                                        value.query_container = true;
+                                    }
+                                }
                                 if matches!(ctor, "from_fn" | "successors" | "repeat_with" | "repeat" | "repeat_n") && carries_raw_query(&value) {
                                     value.non_monotone_count = true;
                                 }
@@ -2439,12 +2931,26 @@ impl OriginEnv<'_> {
                         }
                         if let Some(call_name) = call_name {
                             let name = call_name.as_str();
-                            if (matches!(name, "map" | "map_err" | "then" | "then_some" | "ok_or" | "ok_or_else" | "zip") && value.raw)
-                                || (name == "enumerate" && (value.container_depth > 0 || value.bool_membership || value.wrapped_in_option))
+                            if matches!(
+                                name,
+                                "map"
+                                    | "map_err"
+                                    | "then"
+                                    | "then_some"
+                                    | "ok_or"
+                                    | "ok_or_else"
+                                    | "zip"
+                                    | "and_then"
+                                    | "or"
+                                    | "or_else"
+                                    | "and"
+                                    | "xor"
+                            ) && value.raw
                             {
-                                value.container_depth = value.container_depth.saturating_add(1);
-                            } else if matches!(name, "and_then" | "or" | "or_else" | "and" | "xor") && value.raw {
-                                value.container_depth = value.container_depth.max(1);
+                                value.wrapped_raw = true;
+                            }
+                            if matches!(name, "zip" | "then_some" | "ok_or" | "ok_or_else") && carries_raw_query(&value) {
+                                value.query_container = true;
                             }
                             if matches!(name, "chain" | "union" | "difference" | "symmetric_difference") {
                                 value.non_monotone_count |= value.prefix || value.raw;
@@ -2454,7 +2960,7 @@ impl OriginEnv<'_> {
                                 value.membership = true;
                                 value.filtered_count = true;
                                 value.non_monotone_count = true;
-                                value.wrapped_in_option = true;
+                                value.wrapped_in_option_depth = value.wrapped_in_option_depth.saturating_add(1);
                             }
                             if matches!(name, "iter" | "into_iter" | "keys" | "values" | "drain" | "chain" | "zip") {
                                 value.raw_iter |= value.prefix || value.raw;
@@ -2549,7 +3055,7 @@ impl OriginEnv<'_> {
                                             | "max_by_key"
                                     )
                                 {
-                                    value.wrapped_in_option = true;
+                                    value.wrapped_in_option_depth = value.wrapped_in_option_depth.saturating_add(1);
                                 }
                             }
                             if matches!(
@@ -2573,8 +3079,8 @@ impl OriginEnv<'_> {
                                 value.raw_iter |= value.prefix || value.raw;
                             }
                             if matches!(name, "count" | "len" | "size_hint") {
-                                value.filtered_count |= value.filtered || value.membership;
-                                value.non_monotone_count |= value.container_depth > 0;
+                                value.filtered_count |= value.filtered || value.membership || value.query_container;
+                                value.non_monotone_count |= value.query_container;
                                 value.scalar = true;
                             }
                             if matches!(name, "sum" | "product") {
@@ -2635,7 +3141,7 @@ impl OriginEnv<'_> {
                                     | "bitxor"
                                     | "bitand"
                                     | "bitor"
-                            ) && (value.filtered_count || value.membership || value.filtered)
+                            ) && (value.filtered_count || value.membership || value.filtered || value.raw_iter || value.query_container)
                             {
                                 value.membership = true;
                                 value.bool_membership = true;
@@ -2654,31 +3160,34 @@ impl OriginEnv<'_> {
             Expr::Tuple(t) => {
                 let vals: Vec<Origin> = t.elems.iter().map(|e| self.eval_expr(e, returns_out, breaks_out)).collect();
                 let mut out = merge_origins_slice(vals);
-                if t.elems.len() > 1 && (carries_raw_query(&out) || (out.raw && out.container_depth > 0)) {
+                if t.elems.len() > 1 && (carries_raw_query(&out) || out.query_container) {
                     out.non_monotone_count = true;
                 }
                 if out.raw || out.prefix {
-                    out.container_depth = out.container_depth.saturating_add(1);
+                    out.wrapped_raw = true;
+                }
+                if carries_raw_query(&out) {
+                    out.query_container = true;
                 }
                 out
             }
             Expr::Array(t) => {
                 let vals: Vec<Origin> = t.elems.iter().map(|e| self.eval_expr(e, returns_out, breaks_out)).collect();
                 let mut out = merge_origins_slice(vals);
-                if t.elems.len() > 1 && (carries_raw_query(&out) || (out.raw && out.container_depth > 0)) {
+                if t.elems.len() > 1 && (carries_raw_query(&out) || out.query_container) {
                     out.non_monotone_count = true;
                 }
                 if out.raw || out.prefix {
-                    out.container_depth = out.container_depth.saturating_add(1);
+                    out.wrapped_raw = true;
+                }
+                if carries_raw_query(&out) {
+                    out.query_container = true;
                 }
                 out
             }
             Expr::Index(i) => {
                 let idx = self.eval_expr(&i.index, returns_out, breaks_out);
-                let mut base = self.eval_expr(&i.expr, returns_out, breaks_out);
-                if is_known_single_int_index(&i.index, &idx) {
-                    base.container_depth = base.container_depth.saturating_sub(1);
-                }
+                let base = self.eval_expr(&i.expr, returns_out, breaks_out);
                 if carries_raw_query(&idx) {
                     let mut out = merge_origins_slice([base, idx]);
                     out.membership = true;
@@ -2777,8 +3286,12 @@ impl OriginEnv<'_> {
                     self.branch_taint.push(Origin { raw: true, membership: true, bool_membership: true, ..Origin::default() });
                 }
                 self.push_scope();
-                let elem_origin = if iter_origin.container_depth > 0 || iter_origin.bool_membership || iter_origin.wrapped_in_option {
-                    Origin { container_depth: iter_origin.container_depth.saturating_sub(1), raw_iter: false, is_package: false, ..iter_origin }
+                let elem_origin = if iter_origin.wrapped_raw
+                    || iter_origin.query_container
+                    || iter_origin.bool_membership
+                    || iter_origin.wrapped_in_option_depth > 0
+                {
+                    Origin { raw_iter: false, is_package: false, ..iter_origin }
                 } else {
                     Origin::default()
                 };
@@ -2817,12 +3330,20 @@ impl OriginEnv<'_> {
                 Origin::default()
             }
             Expr::Assign(a) => {
-                if !matches!(strip_parens(&a.left), Expr::Path(_)) {
-                    let _ = self.eval_expr(&a.left, returns_out, breaks_out);
+                let lhs_origin = if !matches!(strip_parens(&a.left), Expr::Path(_)) {
+                    self.eval_expr(&a.left, returns_out, breaks_out)
+                } else {
+                    assigned_root_binding(&a.left).and_then(|n| self.bindings.get(&n).cloned()).unwrap_or_default()
+                };
+                let mut next = self.eval_expr(&a.right, returns_out, breaks_out);
+                if let Some(bt) = self.current_branch_taint() {
+                    next.raw |= bt.raw;
+                    next.membership |= bt.membership;
+                    next.bool_membership |= bt.bool_membership || bt.membership;
                 }
-                let next = self.eval_expr(&a.right, returns_out, breaks_out);
-                if let Some(lhs) = assigned_root_binding(&a.left) {
-                    self.taint_assigned_path(lhs, next);
+                let lhs_root = assigned_root_binding(&a.left);
+                if lhs_root.is_some() || !lhs_origin.alias_targets.is_empty() {
+                    propagate_write(&mut self.bindings, lhs_root, &lhs_origin, &next);
                 }
                 Origin::default()
             }
@@ -2886,15 +3407,21 @@ impl OriginEnv<'_> {
                 }
             }
             Expr::Reference(r) => {
+                let mut out = self.eval_expr(&r.expr, returns_out, breaks_out);
                 if r.mutability.is_some()
                     && let Some(root) = assigned_root_binding(&r.expr)
-                    && let Some(existing) = self.bindings.get_mut(&root)
-                    && existing.raw
                 {
-                    existing.filtered = true;
-                    existing.mutated = true;
+                    if let Some(existing) = self.bindings.get_mut(&root)
+                        && existing.raw
+                    {
+                        existing.filtered = true;
+                        existing.mutated = true;
+                    }
+                    if out.alias_targets.len() < MAX_ALIAS_TARGETS {
+                        out.alias_targets.insert(root);
+                    }
                 }
-                self.eval_expr(&r.expr, returns_out, breaks_out)
+                out
             }
             Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => self.eval_expr(&u.expr, returns_out, breaks_out),
             Expr::Unary(u) if matches!(u.op, UnOp::Not(_) | UnOp::Neg(_)) => {
@@ -2950,7 +3477,7 @@ impl OriginEnv<'_> {
                     let multi = args.len() > 1;
                     let vals: Vec<Origin> = args.iter().map(|a| self.eval_expr(a, returns_out, breaks_out)).collect();
                     let mut merged = merge_origins_slice(vals);
-                    if multi && (carries_raw_query(&merged) || (merged.raw && merged.container_depth > 0)) {
+                    if multi && (carries_raw_query(&merged) || merged.query_container) {
                         merged.non_monotone_count = true;
                     }
                     merged
@@ -2958,7 +3485,10 @@ impl OriginEnv<'_> {
                     Origin::default()
                 };
                 if out.raw || out.prefix {
-                    out.container_depth = out.container_depth.saturating_add(1);
+                    out.wrapped_raw = true;
+                }
+                if carries_raw_query(&out) {
+                    out.query_container = true;
                 }
                 out
             }
@@ -2968,9 +3498,20 @@ impl OriginEnv<'_> {
                     if last(&tokens(&m.mac.path)) == "format"
                         && let Some(Expr::Lit(ExprLit { lit: Lit::Str(fmt_str), .. })) = args.first().map(unwrap_receiver)
                     {
-                        for cap_name in format_implicit_capture_idents(&fmt_str.value()) {
+                        let (captures, has_non_ascii, has_unresolved) = format_implicit_capture_idents(&fmt_str.value());
+                        let mut any_missing_non_ascii = false;
+                        for cap_name in captures {
                             if let Some(orig) = self.bindings.get(&cap_name) {
                                 vals.push(orig.clone());
+                            } else if !cap_name.is_ascii() {
+                                any_missing_non_ascii = true;
+                            }
+                        }
+                        if has_unresolved || (has_non_ascii && any_missing_non_ascii) {
+                            for (bname, orig) in &self.bindings {
+                                if (has_unresolved || !bname.is_ascii()) && (carries_raw_query(orig) || carries_raw_non_scalar(orig)) {
+                                    vals.push(orig.clone());
+                                }
                             }
                         }
                     }
@@ -3021,9 +3562,7 @@ impl OriginEnv<'_> {
                 {
                     Origin::default()
                 } else {
-                    let container_depth =
-                        if matches!(&f.member, syn::Member::Unnamed(_)) { base.container_depth.saturating_sub(1) } else { base.container_depth };
-                    Origin { single_entry: false, is_package: false, container_depth, ..base }
+                    Origin { single_entry: false, is_package: false, ..base }
                 }
             }
             Expr::Struct(s) => {
@@ -3048,7 +3587,10 @@ impl OriginEnv<'_> {
                     elem.filtered_count = true;
                 }
                 if elem.raw || elem.prefix {
-                    elem.container_depth = elem.container_depth.saturating_add(1);
+                    elem.wrapped_raw = true;
+                }
+                if carries_raw_query(&elem) {
+                    elem.query_container = true;
                 }
                 elem
             }
@@ -3118,6 +3660,32 @@ impl OriginEnv<'_> {
                     }
                     self.branch_taint.pop();
                 }
+                if is_unconditional_mutator_name(method.as_str())
+                    || is_collection_mutator_name(method.as_str())
+                    || is_bidirectional_mutator_name(method.as_str())
+                {
+                    let is_entry_insert = matches!(method.as_str(), "or_insert" | "or_insert_with" | "or_insert_with_key");
+                    let raw_args: Vec<Origin> = arg_origins
+                        .iter()
+                        .filter_map(|ao| {
+                            extract_stored_raw_origin(ao).filter(|o| self.in_bool_fn || !is_entry_insert || !o.bool_membership).or_else(|| {
+                                (!ao.alias_targets.is_empty()).then(|| Origin { alias_targets: ao.alias_targets.clone(), ..Origin::default() })
+                            })
+                        })
+                        .collect();
+                    if !raw_args.is_empty() {
+                        let stored = merge_origins_slice(raw_args);
+                        propagate_write(&mut self.bindings, assigned_root_binding(&m.receiver), &origin, &stored);
+                    }
+                    if is_bidirectional_mutator_name(method.as_str())
+                        && let Some(stored_recv) = extract_stored_raw_origin(&origin)
+                    {
+                        for (a_idx, a) in m.args.iter().enumerate() {
+                            let dst_orig = arg_origins.get(a_idx).cloned().unwrap_or_default();
+                            propagate_write(&mut self.bindings, assigned_root_binding(a), &dst_orig, &stored_recv);
+                        }
+                    }
+                }
                 if let Some(root) = assigned_root_binding(unwrap_receiver(&m.receiver))
                     && let Some(existing) = self.bindings.get_mut(&root)
                 {
@@ -3149,6 +3717,13 @@ impl OriginEnv<'_> {
                         | "rfold"
                         | "try_fold"
                         | "try_rfold"
+                        | "get_or_insert_with"
+                        | "get_or_init"
+                        | "get_or_try_init"
+                        | "or_insert_with"
+                        | "or_insert_with_key"
+                        | "fill_with"
+                        | "resize_with"
                 );
                 let cb_ret_raw: Option<Origin> = {
                     let rets: Vec<Origin> = arg_origins
@@ -3162,13 +3737,18 @@ impl OriginEnv<'_> {
                         .collect();
                     (!rets.is_empty()).then(|| merge_origins_slice(rets))
                 };
-                let cb_returns_raw_collection = cb_ret_raw
-                    .as_ref()
-                    .is_some_and(|c| c.container_depth > 0 || (c.raw && !c.membership && !c.filtered && !c.filtered_count && !c.scalar));
-                let origin_with_cb = match &cb_ret_raw {
+                let cb_returns_raw_collection =
+                    cb_ret_raw.as_ref().is_some_and(|c| c.wrapped_raw || (c.raw && !c.membership && !c.filtered && !c.filtered_count && !c.scalar));
+                let mut origin_with_cb = match &cb_ret_raw {
                     Some(cb) => merge_origins_slice([origin.clone(), cb.clone()]),
                     None => origin.clone(),
                 };
+                if is_mut_ref_accessor(method.as_str())
+                    && let Some(root) = assigned_root_binding(&m.receiver)
+                    && origin_with_cb.alias_targets.len() < MAX_ALIAS_TARGETS
+                {
+                    origin_with_cb.alias_targets.insert(root);
+                }
                 match method.as_str() {
                     "prefix" => Origin { prefix: true, ..Origin::default() },
                     "into_complete_set" | "is_complete" | "missing" => Origin::default(),
@@ -3186,7 +3766,7 @@ impl OriginEnv<'_> {
                             out.membership = true;
                             out.filtered_count = true;
                             out.non_monotone_count = true;
-                            out.wrapped_in_option = true;
+                            out.wrapped_in_option_depth = out.wrapped_in_option_depth.saturating_add(1);
                         }
                         out
                     }
@@ -3194,34 +3774,33 @@ impl OriginEnv<'_> {
                         let mut merged = merge_origins_slice(std::iter::once(origin).chain(arg_origins));
                         merged.raw_iter |= merged.prefix || merged.raw;
                         if merged.raw || merged.prefix {
-                            merged.container_depth = merged.container_depth.saturating_add(1);
+                            merged.wrapped_raw = true;
+                        }
+                        if carries_raw_query(&merged) {
+                            merged.query_container = true;
                         }
                         merged
-                    }
-                    "enumerate" => {
-                        let mut out = origin_with_cb;
-                        if out.container_depth > 0 || out.bool_membership || out.wrapped_in_option {
-                            out.container_depth = out.container_depth.saturating_add(1);
-                        }
-                        out
-                    }
-                    "split_at" | "split_at_mut" | "split_at_checked" | "chunks" | "chunks_exact" | "rchunks" | "rchunks_exact" | "windows"
-                    | "split_inclusive" | "unzip" => {
-                        let mut out = origin_with_cb;
-                        if out.container_depth > 0 {
-                            out.container_depth = out.container_depth.saturating_add(1);
-                        }
-                        out
                     }
                     "into" | "try_into" => {
                         let mut out = origin_with_cb;
                         if carries_raw_non_scalar(&out) {
-                            out.container_depth = out.container_depth.saturating_add(1);
+                            out.wrapped_raw = true;
+                        }
+                        if carries_raw_query(&out) {
+                            out.query_container = true;
+                        }
+                        out
+                    }
+                    "get_or_insert" | "or_insert" => {
+                        let mut out = origin_with_cb;
+                        let raw_args: Vec<Origin> = arg_origins.iter().filter_map(extract_stored_raw_origin).collect();
+                        if !raw_args.is_empty() {
+                            out = merge_origins_slice(std::iter::once(out).chain(raw_args));
                         }
                         out
                     }
                     "skip" | "step_by" | "cycle" => Origin { non_monotone_count: origin_with_cb.prefix || origin_with_cb.raw, ..origin_with_cb },
-                    "unwrap" | "expect" => Origin { container_depth: origin_with_cb.container_depth.saturating_sub(1), ..origin_with_cb },
+                    "unwrap" | "expect" => origin_with_cb,
                     "contains" | "contains_key" | "remove" | "insert" => Origin {
                         membership: origin.prefix || origin.raw,
                         bool_membership: origin.prefix || origin.raw,
@@ -3252,11 +3831,8 @@ impl OriginEnv<'_> {
                         Origin {
                             membership: out.prefix || out.raw,
                             bool_membership: out.prefix || out.raw,
-                            container_depth: if cb_returns_raw_collection && matches!(method.as_str(), "fold" | "try_fold" | "rfold" | "try_rfold") {
-                                out.container_depth.max(1)
-                            } else {
-                                out.container_depth
-                            },
+                            wrapped_raw: out.wrapped_raw
+                                || (cb_returns_raw_collection && matches!(method.as_str(), "fold" | "try_fold" | "rfold" | "try_rfold")),
                             ..out
                         }
                     }
@@ -3274,7 +3850,7 @@ impl OriginEnv<'_> {
                     "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "partial_cmp" | "eq_by" | "cmp_by" | "partial_cmp_by" | "bitxor" | "bitand"
                     | "bitor" => {
                         let merged = merge_origins_slice(std::iter::once(origin).chain(arg_origins));
-                        if merged.filtered_count || merged.membership || merged.filtered {
+                        if merged.filtered_count || merged.membership || merged.filtered || merged.raw_iter || merged.query_container {
                             Origin { membership: merged.prefix || merged.raw, bool_membership: merged.prefix || merged.raw, ..merged }
                         } else {
                             merged
@@ -3289,32 +3865,27 @@ impl OriginEnv<'_> {
                         Origin {
                             membership: origin_with_cb.prefix || origin_with_cb.raw,
                             bool_membership: origin_with_cb.bool_membership,
-                            container_depth: if cb_returns_raw_collection && method == "find_map" {
-                                origin_with_cb.container_depth.max(1)
-                            } else if matches!(method.as_str(), "split_first" | "split_first_mut" | "split_last" | "split_last_mut")
-                                && origin_with_cb.container_depth > 0
-                            {
-                                origin_with_cb.container_depth.saturating_add(1)
+                            raw_iter: false,
+                            wrapped_raw: origin_with_cb.wrapped_raw || (cb_returns_raw_collection && method == "find_map"),
+                            wrapped_in_option_depth: if payload_already_member {
+                                origin_with_cb.wrapped_in_option_depth.saturating_add(1)
                             } else {
-                                origin_with_cb.container_depth
+                                origin_with_cb.wrapped_in_option_depth
                             },
-                            wrapped_in_option: origin_with_cb.wrapped_in_option || payload_already_member,
                             ..origin_with_cb
                         }
                     }
                     "filter" | "filter_map" | "flat_map" | "flatten" | "scan" | "skip_while" | "take_while" | "map_while" | "partition" => Origin {
                         filtered: origin_with_cb.prefix || origin_with_cb.raw,
                         raw_iter: origin_with_cb.raw_iter || origin_with_cb.prefix || origin_with_cb.raw,
-                        container_depth: if cb_returns_raw_collection && matches!(method.as_str(), "filter_map" | "flat_map" | "map_while" | "scan") {
-                            origin_with_cb.container_depth.max(1)
-                        } else {
-                            origin_with_cb.container_depth
-                        },
+                        wrapped_raw: origin_with_cb.wrapped_raw
+                            || (cb_returns_raw_collection && matches!(method.as_str(), "filter_map" | "flat_map" | "map_while" | "scan")),
                         ..origin_with_cb
                     },
                     "count" | "len" | "size_hint" | "capacity" => Origin {
-                        filtered_count: method != "capacity" && (origin_with_cb.filtered || origin_with_cb.membership),
-                        non_monotone_count: origin_with_cb.non_monotone_count || origin_with_cb.container_depth > 0,
+                        filtered_count: method != "capacity"
+                            && (origin_with_cb.filtered || origin_with_cb.membership || origin_with_cb.query_container),
+                        non_monotone_count: origin_with_cb.non_monotone_count || origin_with_cb.query_container,
                         scalar: true,
                         ..origin_with_cb
                     },
@@ -3330,23 +3901,25 @@ impl OriginEnv<'_> {
                             let raw_args: Vec<Origin> = arg_origins.into_iter().filter(carries_raw_non_scalar).collect();
                             if !raw_args.is_empty() {
                                 out = merge_origins_slice(std::iter::once(out).chain(raw_args));
-                                if matches!(method.as_str(), "then_some" | "ok_or") {
-                                    out.container_depth = out.container_depth.saturating_add(1);
-                                } else {
-                                    out.container_depth = out.container_depth.max(1);
+                                out.wrapped_raw = true;
+                                if carries_raw_query(&out) {
+                                    out.query_container = true;
                                 }
                             }
                         }
                         if cb_ret_raw.is_some() {
                             if matches!(method.as_str(), "map" | "map_err" | "then" | "then_some") {
-                                out.wrapped_in_option = true;
+                                out.wrapped_in_option_depth = out.wrapped_in_option_depth.saturating_add(1);
                             }
-                            if out.raw {
-                                if matches!(method.as_str(), "map" | "map_err" | "then" | "then_some" | "ok_or" | "ok_or_else") {
-                                    out.container_depth = out.container_depth.saturating_add(1);
-                                } else {
-                                    out.container_depth = out.container_depth.max(1);
-                                }
+                            if out.raw
+                                && (matches!(method.as_str(), "map" | "map_err" | "then" | "then_some" | "ok_or" | "ok_or_else")
+                                    || cb_returns_raw_collection)
+                            {
+                                out.wrapped_raw = true;
+                            }
+                            if carries_raw_query(&out) && matches!(method.as_str(), "map" | "map_err" | "then" | "then_some" | "ok_or" | "ok_or_else")
+                            {
+                                out.query_container = true;
                             }
                         }
                         out
@@ -3370,6 +3943,7 @@ struct Flow {
     returns_absence: bool,
     returns_bool: bool,
     self_type: String,
+    top_level: bool,
     negative: bool,
     direct_single_neg: bool,
     accessors: Vec<String>,
@@ -3401,6 +3975,7 @@ impl Flow {
             file: &self.file,
             function: &self.function,
             self_type: &self.self_type,
+            top_level: self.top_level,
             in_bool_fn: self.returns_bool,
             bindings: self.bindings.clone(),
             scopes: vec![],
@@ -3417,12 +3992,12 @@ impl Flow {
         let old_returns_bool = self.returns_bool;
         let closure_absence = match &cl.output {
             ReturnType::Type(_, ty) if is_inferred_type(ty) => true,
-            ReturnType::Type(_, _) => absence_return(&cl.output, &self.names, &self.self_type, None),
+            ReturnType::Type(_, _) => absence_return(&cl.output, &self.names, &self.file, &self.self_type, None),
             ReturnType::Default => true,
         };
         let closure_bool = match &cl.output {
             ReturnType::Type(_, ty) if is_inferred_type(ty) => true,
-            ReturnType::Type(_, _) => bool_return(&cl.output, &self.names, &self.self_type, None),
+            ReturnType::Type(_, _) => bool_return(&cl.output, &self.names, &self.file, &self.self_type, None),
             ReturnType::Default => true,
         };
         self.returns_absence = old_returns_absence || closure_absence;
@@ -3477,7 +4052,7 @@ impl Flow {
                     if lo.filtered_count
                         || lo.non_monotone_count
                         || lo.mutated
-                        || !is_some_pattern(&l.pat, &self.names, lo.wrapped_in_option || lo.bool_membership)
+                        || !is_some_pattern(&l.pat, &self.names, lo.wrapped_in_option_depth > 0 || lo.bool_membership)
                     {
                         self.issue("raw absence through if-let pattern requires CompleteSet");
                     }
@@ -3526,19 +4101,15 @@ impl Flow {
             Pat::Paren(p) => self.bind(&p.pat, origin),
             Pat::Reference(p) => self.bind(&p.pat, origin),
             Pat::Tuple(p) => {
-                let elem = Origin { container_depth: origin.container_depth.saturating_sub(1), is_package: false, ..origin };
+                let elem = Origin { is_package: false, ..origin };
                 for p in &p.elems {
                     self.bind(p, elem.clone());
                 }
             }
             Pat::Slice(p) => {
-                let elem = Origin { container_depth: origin.container_depth.saturating_sub(1), is_package: false, ..origin.clone() };
+                let elem = Origin { is_package: false, ..origin };
                 for sub in &p.elems {
-                    if is_rest_binding_pat(sub) {
-                        self.bind(sub, Origin { is_package: false, ..origin.clone() });
-                    } else {
-                        self.bind(sub, elem.clone());
-                    }
+                    self.bind(sub, elem.clone());
                 }
             }
             Pat::TupleStruct(p) => {
@@ -3549,17 +4120,18 @@ impl Flow {
                 if matches!(variant, "One" | "Some" | "Unknown" | "Ambiguous" | "Ok" | "Err") {
                     // Extracting a proven package Resolution payload removes the raw/outcome tags;
                     // unrelated user structs named One/Unknown/etc. or direct Resolution::One(&r)
-                    // constructions (container_depth > 0) never clear raw provenance.
-                    if payload.outcome || (is_real_resolution_variant_path(&p.path, &self.names, &self.file) && payload.container_depth == 0) {
+                    // constructions (wrapped_raw / query_container) never clear raw provenance.
+                    if payload.outcome
+                        || (is_real_resolution_variant_path(&p.path, &self.names, &self.file) && !payload.wrapped_raw && !payload.query_container)
+                    {
                         payload.raw = false;
                     }
                     payload.outcome = false;
-                    if !payload.wrapped_in_option && !payload.bool_membership {
+                    if payload.wrapped_in_option_depth == 0 && !payload.bool_membership {
                         payload.membership = false;
                     }
-                    payload.wrapped_in_option = false;
+                    payload.wrapped_in_option_depth = payload.wrapped_in_option_depth.saturating_sub(1);
                 }
-                payload.container_depth = payload.container_depth.saturating_sub(1);
                 for p in &p.elems {
                     self.bind(p, payload.clone());
                 }
@@ -3686,7 +4258,7 @@ impl Flow {
                         && !expr_origin.non_monotone_count
                         && !expr_origin.mutated
                         && (tokens(&m.pat) == "true"
-                            || is_some_pattern(&m.pat, &self.names, expr_origin.wrapped_in_option || expr_origin.bool_membership));
+                            || is_some_pattern(&m.pat, &self.names, expr_origin.wrapped_in_option_depth > 0 || expr_origin.bool_membership));
                     let negative = !positive_pat && (expr_origin.membership || expr_origin.filtered_count);
                     if self.returns_absence
                         && (self.negative || negative)
@@ -3759,7 +4331,7 @@ impl<'ast> Visit<'ast> for Flow {
         self.names.aliases.extend(Names::from_file(&file).aliases);
     }
     fn visit_item_type(&mut self, item: &'ast ItemType) {
-        self.names.aliases.insert(ident(&item.ident), tokens(&item.ty));
+        self.names.record_item(&Item::Type(item.clone()));
     }
 
     fn visit_block(&mut self, block: &'ast Block) {
@@ -3846,7 +4418,7 @@ impl<'ast> Visit<'ast> for Flow {
                     && (init_origin.filtered_count
                         || init_origin.non_monotone_count
                         || init_origin.mutated
-                        || !is_some_pattern(&local.pat, &self.names, init_origin.wrapped_in_option || init_origin.bool_membership)
+                        || !is_some_pattern(&local.pat, &self.names, init_origin.wrapped_in_option_depth > 0 || init_origin.bool_membership)
                         || !is_return_literal_false(diverge))
                 {
                     self.issue("raw absence through let-else requires CompleteSet");
@@ -3914,7 +4486,10 @@ impl<'ast> Visit<'ast> for Flow {
                     } else if accessor(&name) {
                         self.accessors.push(name);
                     } else if name == "canonical"
-                        && !(self.file == "package.rs" && matches!(self.function.as_str(), "load" | "glossary_part" | "canonical_entry"))
+                        && !(self.top_level
+                            && self.self_type.is_empty()
+                            && self.file == "package.rs"
+                            && matches!(self.function.as_str(), "load" | "glossary_part" | "canonical_entry"))
                     {
                         self.issue("canonical is an internal presence-only helper; calls outside the contracted package lookup/assembly implementations are forbidden");
                     }
@@ -3922,12 +4497,12 @@ impl<'ast> Visit<'ast> for Flow {
                 if let Expr::Path(p) = c.func.as_ref()
                     && last(&self.path(p)) == "discovered"
                 {
-                    if (self.file != "package.rs" || self.function != "load")
+                    if !(self.top_level && self.self_type.is_empty() && self.file == "package.rs" && self.function == "load")
                         && matches!(c.args.iter().nth(1), Some(Expr::Lit(ExprLit {lit: Lit::Bool(b), ..})) if b.value)
                     {
                         self.issue("literal true is not package completeness evidence");
                     }
-                    if self.file == "package.rs" && lookup(&self.function) {
+                    if self.top_level && self.self_type.is_empty() && self.file == "package.rs" && lookup(&self.function) {
                         let complete = c.args.iter().nth(1).map(tokens).unwrap_or_default();
                         if complete != "! pkg . entries_truncated && ! pkg . identity_incomplete" {
                             self.issue("lookup discovered completeness must consult both package entry-loss states");
@@ -3974,7 +4549,14 @@ impl<'ast> Visit<'ast> for Flow {
                         self.membership_calls.push((recv, positive_allowed));
                     }
                     let raw_option_fallback_absence = origin.membership
-                        && (matches!(name, "or" | "or_else" | "xor" | "ok_or" | "ok_or_else" | "unwrap_or_default")
+                        && (matches!(name, "or" | "or_else" | "xor" | "ok_or" | "ok_or_else")
+                            || (name == "unwrap_or_default"
+                                && (self.negative
+                                    || origin.wrapped_in_option_depth > 0
+                                    || origin.filtered_count
+                                    || origin.non_monotone_count
+                                    || origin.mutated
+                                    || !is_provably_true_bool_option(recv_arg)))
                             || (self.negative
                                 && matches!(
                                     name,
@@ -4006,7 +4588,11 @@ impl<'ast> Visit<'ast> for Flow {
                         if cmp_or_bit || set_rel || set_op_call { self.merge_origins(c.args.iter().map(|a| self.origin(a))) } else { origin.clone() };
                     let raw_count_cmp_absence = cmp_or_bit
                         && merged_cmp.raw
-                        && (merged_cmp.filtered_count || merged_cmp.membership || merged_cmp.filtered || merged_cmp.container_depth > 0);
+                        && (merged_cmp.filtered_count
+                            || merged_cmp.membership
+                            || merged_cmp.filtered
+                            || merged_cmp.raw_iter
+                            || merged_cmp.query_container);
                     let set_rel_prefix_absence =
                         set_rel && merged_cmp.prefix && (name == "is_disjoint" || (self.negative && matches!(name, "is_subset" | "is_superset")));
                     let set_rel_raw_absence = set_rel
@@ -4015,7 +4601,7 @@ impl<'ast> Visit<'ast> for Flow {
                             || self.negative
                             || merged_cmp.filtered
                             || merged_cmp.mutated
-                            || merged_cmp.container_depth > 0
+                            || merged_cmp.query_container
                             || merged_cmp.membership
                             || merged_cmp.filtered_count);
                     let set_op_raw_absence = self.returns_bool
@@ -4025,7 +4611,7 @@ impl<'ast> Visit<'ast> for Flow {
                             ao.raw && !ao.scalar
                         });
                     let container_element_search = origin.raw
-                        && ((origin.container_depth > 0 || origin.membership || origin.filtered || origin.filtered_count)
+                        && ((origin.query_container || origin.membership || origin.filtered || origin.filtered_count)
                             && matches!(
                                 name,
                                 "contains"
@@ -4064,9 +4650,9 @@ impl<'ast> Visit<'ast> for Flow {
                                         && (origin.membership || origin.filtered_count)
                                         && !(!self.negative && is_direct_insert_call(recv_arg)))
                                     || (name == "is_empty"
-                                        && (origin.membership || origin.filtered || origin.filtered_count || origin.container_depth > 0))
+                                        && (origin.membership || origin.filtered || origin.filtered_count || origin.query_container))
                                     || raw_option_fallback_absence)))
-                        && !(self.file == "package.rs" && self.function == "canonical")
+                        && !(self.top_level && self.self_type.is_empty() && self.file == "package.rs" && self.function == "canonical")
                     {
                         self.issue(
                             "raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness",
@@ -4144,6 +4730,14 @@ impl<'ast> Visit<'ast> for Flow {
                         "raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness",
                     );
                 }
+                if call_elem_origin.is_none()
+                    && let Some(first_arg) = c.args.first()
+                {
+                    let first_orig = self.origin(first_arg);
+                    if first_orig.wrapped_raw || first_orig.query_container {
+                        call_elem_origin = callback_element_origin(&first_orig, "");
+                    }
+                }
                 let func_origin_here = self.origin(&c.func);
                 let call_is_local_callable = func_origin_here.callable.is_none()
                     && (matches!(unwrap_receiver(&c.func), Expr::Closure(_))
@@ -4153,9 +4747,11 @@ impl<'ast> Visit<'ast> for Flow {
                             unwrap_receiver(&c.func),
                             Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 && self.bindings.contains_key(&ident(&p.path.segments[0].ident))
                         ));
+                let resolved_call_name = modeled_call_name.clone().or_else(|| func_origin_here.mutator_callable.clone()).or_else(|| {
+                    if let Expr::Path(p) = unwrap_receiver(&c.func) { Some(expr_path_last_ident(p, &self.names, &self.self_type).0) } else { None }
+                });
                 let (call_fn_name, call_is_mutator, call_is_bidirectional_mutator, call_is_resolution_ctor) =
-                    if let Expr::Path(p) = unwrap_receiver(&c.func) {
-                        let (fn_name, _) = expr_path_last_ident(p, &self.names, &self.self_type);
+                    if let Some(fn_name) = resolved_call_name {
                         let is_mut = is_unconditional_mutator_name(fn_name.as_str()) || is_collection_mutator_name(fn_name.as_str());
                         let is_bidir = is_bidirectional_mutator_name(fn_name.as_str());
                         let is_res = matches!(fn_name.as_str(), "One" | "Unknown" | "Ambiguous");
@@ -4163,6 +4759,26 @@ impl<'ast> Visit<'ast> for Flow {
                     } else {
                         (None, false, false, false)
                     };
+                if let Some(pw) = &func_origin_here.param_raw_write {
+                    for dst_arg in &c.args {
+                        let dst_orig = self.origin(dst_arg);
+                        if !dst_orig.alias_targets.is_empty() || matches!(strip_parens(dst_arg), Expr::Reference(r) if r.mutability.is_some()) {
+                            propagate_write(&mut self.bindings, assigned_root_binding(dst_arg), &dst_orig, pw);
+                        }
+                    }
+                }
+                if call_is_local_callable && !call_is_mutator && !call_is_bidirectional_mutator {
+                    let arg_raws: Vec<Origin> = c.args.iter().filter_map(|a| extract_stored_raw_origin(&self.origin(a))).collect();
+                    if !arg_raws.is_empty() {
+                        let merged_raw = merge_origins_slice(arg_raws);
+                        for dst_arg in &c.args {
+                            let dst_orig = self.origin(dst_arg);
+                            if !dst_orig.alias_targets.is_empty() || matches!(strip_parens(dst_arg), Expr::Reference(r) if r.mutability.is_some()) {
+                                propagate_write(&mut self.bindings, assigned_root_binding(dst_arg), &dst_orig, &merged_raw);
+                            }
+                        }
+                    }
+                }
                 for (arg_idx, arg) in c.args.iter().enumerate() {
                     let origin = self.origin(arg);
                     if arg_idx > 0
@@ -4175,18 +4791,22 @@ impl<'ast> Visit<'ast> for Flow {
                         existing.has_conditional_mutation |= origin.has_conditional_mutation;
                         existing.mutates_true.extend(origin.mutates_true.iter().cloned());
                     }
-                    if ((call_is_mutator && arg_idx > 0) || call_is_bidirectional_mutator)
-                        && ((carries_raw_non_scalar(&origin) && !origin.is_package) || closure_carries_raw_non_scalar(&origin))
-                    {
-                        let mut transferred = origin.clone();
-                        transferred.container_depth = transferred.container_depth.max(1);
-                        for (dst_idx, dst_arg) in c.args.iter().enumerate() {
-                            if dst_idx != arg_idx
-                                && (call_is_bidirectional_mutator || dst_idx == 0)
-                                && let Some(dst_root) = assigned_root_binding(unwrap_receiver(dst_arg))
-                            {
-                                let old = self.bindings.get(&dst_root).cloned().unwrap_or_default();
-                                self.bindings.insert(dst_root, merge_assigned_origin(old, transferred.clone()));
+                    if (call_is_mutator && arg_idx > 0) || call_is_bidirectional_mutator {
+                        let transferred_opt = extract_stored_raw_origin(&origin).or_else(|| {
+                            (!origin.alias_targets.is_empty()).then(|| Origin { alias_targets: origin.alias_targets.clone(), ..Origin::default() })
+                        });
+                        if let Some(transferred) = transferred_opt {
+                            let is_raw_write = transferred.raw;
+                            for (dst_idx, dst_arg) in c.args.iter().enumerate() {
+                                if dst_idx != arg_idx && (call_is_bidirectional_mutator || dst_idx == 0) {
+                                    let dst_root = assigned_root_binding(dst_arg);
+                                    let dst_orig = self.origin(dst_arg);
+                                    if dst_root.is_some() || !dst_orig.alias_targets.is_empty() {
+                                        propagate_write(&mut self.bindings, dst_root, &dst_orig, &transferred);
+                                    } else if is_raw_write {
+                                        self.issue("raw absence through unmodeled assignment destination requires CompleteSet");
+                                    }
+                                }
                             }
                         }
                     }
@@ -4205,7 +4825,7 @@ impl<'ast> Visit<'ast> for Flow {
                             && (origin.membership
                                 || origin.filtered
                                 || origin.filtered_count
-                                || origin.container_depth > 0
+                                || origin.query_container
                                 || origin.non_monotone_count
                                 || origin.raw_iter)
                             && !call_is_local_callable
@@ -4337,7 +4957,14 @@ impl<'ast> Visit<'ast> for Flow {
                     self.issue("unsupported package Resolution operation; match One/Absent/Unknown/Ambiguous explicitly");
                 }
                 let raw_option_fallback_absence = origin.membership
-                    && (matches!(method.as_str(), "or" | "or_else" | "xor" | "ok_or" | "ok_or_else" | "unwrap_or_default")
+                    && (matches!(method.as_str(), "or" | "or_else" | "xor" | "ok_or" | "ok_or_else")
+                        || (method == "unwrap_or_default"
+                            && (self.negative
+                                || origin.wrapped_in_option_depth > 0
+                                || origin.filtered_count
+                                || origin.non_monotone_count
+                                || origin.mutated
+                                || !is_provably_true_bool_option(&m.receiver)))
                         || (self.negative
                             && matches!(
                                 method.as_str(),
@@ -4379,7 +5006,7 @@ impl<'ast> Visit<'ast> for Flow {
                         || self.negative
                         || merged_cmp.filtered
                         || merged_cmp.mutated
-                        || merged_cmp.container_depth > 0
+                        || merged_cmp.query_container
                         || merged_cmp.membership
                         || merged_cmp.filtered_count);
                 let set_op_raw_absence = self.returns_bool
@@ -4390,7 +5017,7 @@ impl<'ast> Visit<'ast> for Flow {
                             ao.raw && !ao.scalar
                         }));
                 let container_element_search = origin.raw
-                    && ((origin.container_depth > 0 || origin.membership || origin.filtered || origin.filtered_count)
+                    && ((origin.query_container || origin.membership || origin.filtered || origin.filtered_count)
                         && matches!(
                             method.as_str(),
                             "contains"
@@ -4420,7 +5047,7 @@ impl<'ast> Visit<'ast> for Flow {
                     && ((origin.membership
                         || origin.filtered
                         || origin.filtered_count
-                        || origin.container_depth > 0
+                        || origin.query_container
                         || origin.non_monotone_count
                         || origin.raw_iter)
                         && !container_element_search
@@ -4433,7 +5060,11 @@ impl<'ast> Visit<'ast> for Flow {
                 }
                 let raw_count_cmp_absence = cmp_or_bit
                     && merged_cmp.raw
-                    && (merged_cmp.filtered_count || merged_cmp.membership || merged_cmp.filtered || merged_cmp.container_depth > 0);
+                    && (merged_cmp.filtered_count
+                        || merged_cmp.membership
+                        || merged_cmp.filtered
+                        || merged_cmp.raw_iter
+                        || merged_cmp.query_container);
                 let raw_fold_absence = self.returns_bool
                     && (matches!(
                         method.as_str(),
@@ -4474,11 +5105,13 @@ impl<'ast> Visit<'ast> for Flow {
                                     && (origin.membership || origin.filtered_count)
                                     && !(!self.negative && is_direct_insert_call(&m.receiver)))
                                 || (method == "is_empty"
-                                    && (origin.membership || origin.filtered || origin.filtered_count || origin.container_depth > 0))
+                                    && (origin.membership || origin.filtered || origin.filtered_count || origin.query_container))
                                 || raw_option_fallback_absence
                                 || raw_fold_absence)))
-                    && !(self.file == "package.rs" && self.function == "canonical")
-                    && !(self.file == "lib.rs"
+                    && !(self.top_level && self.self_type.is_empty() && self.file == "package.rs" && self.function == "canonical")
+                    && !(self.top_level
+                        && self.self_type.is_empty()
+                        && self.file == "lib.rs"
                         && self.function == "note_sources_complete"
                         && ((!self.negative
                             && method == "all"
@@ -4495,51 +5128,14 @@ impl<'ast> Visit<'ast> for Flow {
                     self.issue("raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness");
                 }
                 let method_elem_origin = callback_element_origin(&origin, method.as_str());
-                if let Some(root) = assigned_root_binding(unwrap_receiver(&m.receiver)) {
-                    let arg_origins_here: Vec<Origin> = m.args.iter().map(|a| self.origin(a)).collect();
-                    let arg_effects: Vec<&Origin> = arg_origins_here.iter().filter(|a| has_writer_effects(a)).collect();
-                    if !arg_effects.is_empty()
-                        && let Some(existing) = self.bindings.get_mut(&root)
-                    {
-                        for ao in arg_effects {
-                            existing.has_mutation |= ao.has_mutation;
-                            existing.has_conditional_mutation |= ao.has_conditional_mutation;
-                            existing.mutates_true.extend(ao.mutates_true.iter().cloned());
-                        }
-                    }
-                    if is_unconditional_mutator_name(method.as_str())
-                        || is_collection_mutator_name(method.as_str())
-                        || is_bidirectional_mutator_name(method.as_str())
-                    {
-                        let raw_args: Vec<Origin> = arg_origins_here
-                            .into_iter()
-                            .filter(|a| (carries_raw_non_scalar(a) && !a.is_package) || closure_carries_raw_non_scalar(a))
-                            .collect();
-                        if !raw_args.is_empty() {
-                            let mut merged = merge_origins_slice(raw_args);
-                            merged.container_depth = merged.container_depth.max(1);
-                            let old = self.bindings.get(&root).cloned().unwrap_or_default();
-                            self.bindings.insert(root, merge_assigned_origin(old, merged));
-                        }
-                    }
-                }
-                if is_bidirectional_mutator_name(method.as_str()) && carries_raw_non_scalar(&origin) && !origin.is_package {
-                    let mut transferred = origin.clone();
-                    if matches!(method.as_str(), "swap_with_slice" | "copy_from_slice" | "clone_from_slice") {
-                        transferred.container_depth = transferred.container_depth.max(1);
-                    }
-                    for a in &m.args {
-                        if let Some(dst_root) = assigned_root_binding(unwrap_receiver(a)) {
-                            let old = self.bindings.get(&dst_root).cloned().unwrap_or_default();
-                            self.bindings.insert(dst_root, merge_assigned_origin(old, transferred.clone()));
-                        }
-                    }
-                }
+                let arg_origins_here: Vec<Origin> = m.args.iter().map(|a| self.origin(a)).collect();
                 if self.returns_bool && origin.raw && origin.filtered_count && !cmp_or_bit {
                     self.issue("raw absence through filtered count method requires CompleteSet");
                 }
                 if self.returns_bool {
-                    let allowed_note_sources_all = self.file == "lib.rs"
+                    let allowed_note_sources_all = self.top_level
+                        && self.self_type.is_empty()
+                        && self.file == "lib.rs"
                         && self.function == "note_sources_complete"
                         && !self.negative
                         && method == "all"
@@ -4547,9 +5143,15 @@ impl<'ast> Visit<'ast> for Flow {
                     let method_is_mutator = is_unconditional_mutator_name(method.as_str())
                         || is_collection_mutator_name(method.as_str())
                         || matches!(method.as_str(), "or" | "and" | "xor");
-                    let allow_cached_init = self.file == "lib.rs"
-                        && ((self.function == "pairing_used" && method == "get_or_insert_with")
-                            || (self.function == "check_typed_content"
+                    let allow_cached_init = self.top_level
+                        && self.file == "lib.rs"
+                        && ((self.self_type == "CustomXmlContentCheck" && self.function == "pairing_used" && method == "get_or_insert_with")
+                            || (self.self_type.is_empty()
+                                && self.function == "evaluate_owner_exemptions"
+                                && method == "or_insert_with"
+                                && tokens(m).contains("exemption_target_info"))
+                            || (self.self_type.is_empty()
+                                && self.function == "check_typed_content"
                                 && method == "get_or_init"
                                 && tokens(m)
                                     == "fallback_stores . get_or_init (| | StoreConsumption :: from_document (pkg , xml , acc . limits . facts))"));
@@ -4578,7 +5180,9 @@ impl<'ast> Visit<'ast> for Flow {
                         {
                             let pred = self.predicate_call_name(arg);
                             let allowed_positive = !self.negative && !elem.bool_membership && matches!(pred.as_deref(), Some("is_some" | "is_ok"));
-                            if !allowed_positive && !(self.file == "lib.rs" && self.function == "note_sources_complete") {
+                            if !allowed_positive
+                                && !(self.top_level && self.self_type.is_empty() && self.file == "lib.rs" && self.function == "note_sources_complete")
+                            {
                                 self.issue("unmodeled raw-membership callable flow requires CompleteSet");
                             }
                         }
@@ -4656,6 +5260,55 @@ impl<'ast> Visit<'ast> for Flow {
                         existing.bool_membership = true;
                     }
                 }
+                if let Some(root) = assigned_root_binding(unwrap_receiver(&m.receiver)) {
+                    let arg_effects: Vec<&Origin> = arg_origins_here.iter().filter(|a| has_writer_effects(a)).collect();
+                    if !arg_effects.is_empty()
+                        && let Some(existing) = self.bindings.get_mut(&root)
+                    {
+                        for ao in arg_effects {
+                            existing.has_mutation |= ao.has_mutation;
+                            existing.has_conditional_mutation |= ao.has_conditional_mutation;
+                            existing.mutates_true.extend(ao.mutates_true.iter().cloned());
+                        }
+                    }
+                }
+                if is_unconditional_mutator_name(method.as_str())
+                    || is_collection_mutator_name(method.as_str())
+                    || is_bidirectional_mutator_name(method.as_str())
+                {
+                    let is_entry_insert = matches!(method.as_str(), "or_insert" | "or_insert_with" | "or_insert_with_key");
+                    let raw_args: Vec<Origin> = arg_origins_here
+                        .iter()
+                        .filter_map(|ao| {
+                            extract_stored_raw_origin(ao).filter(|o| self.returns_bool || !is_entry_insert || !o.bool_membership).or_else(|| {
+                                (!ao.alias_targets.is_empty()).then(|| Origin { alias_targets: ao.alias_targets.clone(), ..Origin::default() })
+                            })
+                        })
+                        .collect();
+                    if !raw_args.is_empty() {
+                        let stored = merge_origins_slice(raw_args);
+                        let is_raw_write = stored.raw;
+                        let recv_root = assigned_root_binding(&m.receiver);
+                        if recv_root.is_some() || !origin.alias_targets.is_empty() {
+                            propagate_write(&mut self.bindings, recv_root, &origin, &stored);
+                        } else if is_raw_write {
+                            self.issue("raw absence through unmodeled assignment destination requires CompleteSet");
+                        }
+                    }
+                }
+                if is_bidirectional_mutator_name(method.as_str())
+                    && let Some(transferred) = extract_stored_raw_origin(&origin)
+                {
+                    for (a_idx, a) in m.args.iter().enumerate() {
+                        let dst_root = assigned_root_binding(a);
+                        let dst_orig = arg_origins_here.get(a_idx).cloned().unwrap_or_default();
+                        if dst_root.is_some() || !dst_orig.alias_targets.is_empty() {
+                            propagate_write(&mut self.bindings, dst_root, &dst_orig, &transferred);
+                        } else {
+                            self.issue("raw absence through unmodeled assignment destination requires CompleteSet");
+                        }
+                    }
+                }
             }
             Expr::Match(m) => {
                 if self.origin(&m.expr).outcome {
@@ -4677,7 +5330,9 @@ impl<'ast> Visit<'ast> for Flow {
                 if self.returns_absence {
                     let is_raw_lookup_match = m_origin.raw
                         && m_origin.membership
-                        && !(self.file == "lib.rs"
+                        && !(self.top_level
+                            && self.self_type.is_empty()
+                            && self.file == "lib.rs"
                             && self.function == "check_commentex"
                             && tokens(&m.expr) == "roles . get (& e . name . to_ascii_lowercase ())");
                     if m_origin.raw && (m_origin.bool_membership || m_origin.filtered_count) {
@@ -4687,7 +5342,7 @@ impl<'ast> Visit<'ast> for Flow {
                             || m_origin.non_monotone_count
                             || m_origin.mutated
                             || m.arms.iter().any(|a| {
-                                !is_some_pattern(&a.pat, &self.names, m_origin.wrapped_in_option || m_origin.bool_membership)
+                                !is_some_pattern(&a.pat, &self.names, m_origin.wrapped_in_option_depth > 0 || m_origin.bool_membership)
                                     && !is_literal_false(&a.body)
                             })
                         {
@@ -4806,11 +5461,14 @@ impl<'ast> Visit<'ast> for Flow {
                 let filtered_or_lookup = iter_origin.membership || iter_origin.filtered;
                 if self.returns_bool
                     && iter_origin.raw
-                    && !(self.file == "package.rs"
-                        && matches!(
-                            self.function.as_str(),
-                            "could_be" | "established" | "directory_matches_reader" | "competing_footers_unreachable" | "competing_targets"
-                        ))
+                    && !(self.top_level
+                        && self.file == "package.rs"
+                        && ((self.self_type == "ContentTypes" && matches!(self.function.as_str(), "could_be" | "established"))
+                            || (self.self_type.is_empty()
+                                && matches!(
+                                    self.function.as_str(),
+                                    "directory_matches_reader" | "competing_footers_unreachable" | "competing_targets"
+                                ))))
                 {
                     if iter_origin.non_monotone_count || iter_origin.mutated {
                         self.issue("raw absence through mutated collection requires CompleteSet");
@@ -4833,8 +5491,12 @@ impl<'ast> Visit<'ast> for Flow {
                 }
                 self.visit_expr(&f.expr);
                 self.scopes.push(HashMap::new());
-                let elem_origin = if iter_origin.container_depth > 0 || iter_origin.bool_membership || iter_origin.wrapped_in_option {
-                    Origin { container_depth: iter_origin.container_depth.saturating_sub(1), raw_iter: false, is_package: false, ..iter_origin }
+                let elem_origin = if iter_origin.wrapped_raw
+                    || iter_origin.query_container
+                    || iter_origin.bool_membership
+                    || iter_origin.wrapped_in_option_depth > 0
+                {
+                    Origin { raw_iter: false, is_package: false, ..iter_origin }
                 } else {
                     Origin::default()
                 };
@@ -4916,7 +5578,10 @@ impl<'ast> Visit<'ast> for Flow {
                     if self.returns_bool
                         && cond_mem.raw
                         && cond_mem.membership
-                        && !(self.file == "package.rs" && matches!(self.function.as_str(), "could_be" | "established"))
+                        && !(self.top_level
+                            && self.self_type == "ContentTypes"
+                            && self.file == "package.rs"
+                            && matches!(self.function.as_str(), "could_be" | "established"))
                     {
                         let effects = scan_branch_effects_block(
                             &i.then_branch,
@@ -5167,16 +5832,28 @@ impl<'ast> Visit<'ast> for Flow {
             }
             Expr::Assign(a) => {
                 let next = self.origin(&a.right);
-                if self.returns_bool && !is_bare_local_path(&a.left) && (carries_raw_non_scalar(&next) || closure_carries_raw_non_scalar(&next)) {
+                let lhs_root = assigned_root_binding(&a.left);
+                let lhs_orig = self.origin(&a.left);
+                let is_simple_deref_local =
+                    matches!(strip_parens(&a.left), Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) && is_bare_local_path(&u.expr));
+                if self.returns_bool
+                    && !is_bare_local_path(&a.left)
+                    && ((carries_raw_query(&next) || closure_carries_raw_query(&next))
+                        || (!is_simple_deref_local && (carries_raw_non_scalar(&next) || closure_carries_raw_non_scalar(&next))))
+                {
                     self.issue("raw absence through unmodeled assignment destination requires CompleteSet");
                 }
-                if let Some(lhs) = assigned_root_binding(&a.left) {
-                    let old = self.bindings.get(&lhs).cloned().unwrap_or_default();
-                    if old.prefix || old.outcome || old.callable.is_some() {
+                if lhs_root.is_some() || !lhs_orig.alias_targets.is_empty() {
+                    if let Some(lhs) = &lhs_root
+                        && let Some(old) = self.bindings.get(lhs)
+                        && (old.prefix || old.outcome || old.callable.is_some())
+                    {
                         self.issue("reassignment of tracked observation/callable provenance is unsupported");
                     }
-                    self.bindings.insert(lhs, merge_assigned_origin(old, next));
-                } else if self.returns_bool && (carries_raw_non_scalar(&next) || closure_carries_raw_non_scalar(&next)) {
+                    propagate_write(&mut self.bindings, lhs_root, &lhs_orig, &next);
+                } else if extract_stored_raw_origin(&next).is_some()
+                    || (self.returns_bool && (carries_raw_non_scalar(&next) || closure_carries_raw_non_scalar(&next)))
+                {
                     self.issue("raw absence through unmodeled assignment destination requires CompleteSet");
                 }
                 visit::visit_expr(self, expr);
@@ -5192,7 +5869,7 @@ impl<'ast> Visit<'ast> for Flow {
 #[cfg(test)]
 fn analyze_with_eval_count(sig: &Signature, block: &Block, names: &Names, file: &str, self_type: &str) -> (Value, usize, usize) {
     let function = ident(&sig.ident);
-    let builder_status_tuple = is_builder_status_tuple_fn(file, &function, true);
+    let builder_status_tuple = is_builder_status_tuple_fn(file, &function, self_type, true, &sig.output);
     let mut audit = Flow {
         names: names.clone(),
         bindings: HashMap::new(),
@@ -5200,10 +5877,11 @@ fn analyze_with_eval_count(sig: &Signature, block: &Block, names: &Names, file: 
         issues: vec![],
         calls: vec![],
         file: file.into(),
-        returns_absence: !builder_status_tuple && absence_return(&sig.output, names, self_type, Some(&sig.generics)),
-        returns_bool: !builder_status_tuple && bool_return(&sig.output, names, self_type, Some(&sig.generics)),
+        returns_absence: !builder_status_tuple && absence_return(&sig.output, names, file, self_type, Some(&sig.generics)),
+        returns_bool: !builder_status_tuple && bool_return(&sig.output, names, file, self_type, Some(&sig.generics)),
         function: function.clone(),
         self_type: self_type.into(),
+        top_level: true,
         negative: false,
         direct_single_neg: false,
         accessors: vec![],
@@ -5225,8 +5903,8 @@ fn analyze_with_eval_count(sig: &Signature, block: &Block, names: &Names, file: 
                 audit.bind(
                     &p.pat,
                     Origin {
-                        raw: raw_type(&resolved_ty),
-                        single_entry: single_entry_type(&raw_ty, names, file, &function, true),
+                        raw: raw_param_type(&resolved_ty, &sig.generics, names),
+                        single_entry: single_entry_type(&raw_ty, names, file, &function, self_type, true),
                         is_package: single_package_type(&raw_ty, names, file, true),
                         outcome: resolution_type(&resolved_ty),
                         limits: resolved_ty.split_whitespace().last() == Some("Limits"),
@@ -5240,7 +5918,7 @@ fn analyze_with_eval_count(sig: &Signature, block: &Block, names: &Names, file: 
                     "self".into(),
                     Origin {
                         raw: raw_type(self_type),
-                        single_entry: single_entry_type(self_type, names, file, &function, true),
+                        single_entry: single_entry_type(self_type, names, file, &function, self_type, true),
                         is_package: single_package_type(self_type, names, file, true),
                         outcome: resolution_type(&resolved_self),
                         ..Origin::default()
@@ -5284,6 +5962,7 @@ mod tests {
             returns_bool: true,
             function: "f".into(),
             self_type: String::new(),
+            top_level: true,
             negative: false,
             direct_single_neg: false,
             accessors: vec![],
@@ -6819,5 +7498,274 @@ mod tests {
             "fn f(reached: &HashSet<String>, x: &String) -> bool { let mut it = [reached.contains(x)].into_iter(); while let Some(hit) = it.next() { if hit { return true; } } false }",
         );
         assert!(while_let_pos.is_empty(), "24.7 while-let positive control must stay accepted: {while_let_pos:?}");
+    }
+
+    #[test]
+    fn nested_type_aliases_avoid_exponential_bool_return_expansion() {
+        let mut src = String::from("type T0 = u8;\n");
+        for i in 1..=20 {
+            src.push_str(&format!("type T{i} = (T{p}, T{p});\n", p = i - 1));
+        }
+        src.push_str("type Top = T20;\nfn examine() -> Top { loop {} }\n");
+        let file: File = syn::parse_str(&src).unwrap();
+        let names = Names::from_file(&file);
+        let Item::Fn(item) = file.items.last().unwrap() else {
+            panic!("expected fn item");
+        };
+        TYPE_CHECK_STEPS.with(|c| c.set(0));
+        RESOLVE_STEPS.with(|c| c.set(0));
+        let value = analyze(&item.sig, &item.block, &names, "lib.rs", "", true);
+        let type_steps = TYPE_CHECK_STEPS.with(|c| c.get());
+        let issues = value["issues"].as_array().unwrap();
+        assert!(issues.is_empty(), "unexpected issues for non-bool alias DAG: {issues:?}");
+        assert!(type_steps <= 128, "memoized type walk must stay linear on T0..T20 DAG, got {type_steps} steps");
+
+        RESOLVE_STEPS.with(|c| c.set(0));
+        let resolved = names.resolve("Top");
+        let resolve_steps = RESOLVE_STEPS.with(|c| c.get());
+        assert!(resolved.len() <= MAX_RESOLVE_BYTES, "Names::resolve exceeded byte bound: {}", resolved.len());
+        assert!(resolve_steps <= MAX_RESOLVE_STEPS, "Names::resolve exceeded step bound: {resolve_steps}");
+
+        let mut bool_src = String::from("type B0 = bool;\n");
+        for i in 1..=20 {
+            bool_src.push_str(&format!("type B{i} = (B{p}, B{p});\n", p = i - 1));
+        }
+        bool_src
+            .push_str("fn miss(reached: &std::collections::BTreeSet<String>, id: &String) -> B20 { let _ = reached.get(id).is_none(); loop {} }\n");
+        let bool_file: File = syn::parse_str(&bool_src).unwrap();
+        let bool_names = Names::from_file(&bool_file);
+        let Item::Fn(bool_item) = bool_file.items.last().unwrap() else {
+            panic!("expected fn item");
+        };
+        TYPE_CHECK_STEPS.with(|c| c.set(0));
+        let bool_val = analyze(&bool_item.sig, &bool_item.block, &bool_names, "lib.rs", "", true);
+        let bool_steps = TYPE_CHECK_STEPS.with(|c| c.get());
+        assert!(bool_steps <= 128, "memoized bool-alias DAG walk must stay linear, got {bool_steps} steps");
+        let bool_issues: Vec<String> = bool_val["issues"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert!(bool_issues.iter().any(|i| i.contains("raw absence")), "B20 bool-carrying alias DAG must reject raw absence: {bool_issues:?}");
+    }
+
+    #[test]
+    fn round_29_regressions_and_positive_controls() {
+        let analyze_file_fn = |src: &str, self_type: &str, top_level: bool| {
+            let file: File = syn::parse_str(src).unwrap();
+            let names = Names::from_file(&file);
+            for item in &file.items {
+                match item {
+                    Item::Fn(f) if ident(&f.sig.ident) == "probe" => {
+                        return analyze(&f.sig, &f.block, &names, "lib.rs", self_type, top_level)["issues"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_str().unwrap().to_string())
+                            .collect::<Vec<_>>();
+                    }
+                    Item::Impl(imp) => {
+                        let st = tokens(&imp.self_ty);
+                        for ii in &imp.items {
+                            if let ImplItem::Fn(m) = ii {
+                                return analyze(&m.sig, &m.block, &names, "lib.rs", &st, top_level)["issues"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|v| v.as_str().unwrap().to_string())
+                                    .collect::<Vec<_>>();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("no target function found in snippet");
+        };
+
+        for (label, src, self_type) in [
+            (
+                "29.1 impl Probe established_story_roles bool",
+                "struct Probe; impl Probe { fn established_story_roles(r: &std::collections::BTreeSet<String>, id: &String) -> bool { r.get(id).is_none() } }",
+                "Probe",
+            ),
+            (
+                "29.1 impl Probe established_story_roles tuple",
+                "struct Probe; impl Probe { fn established_story_roles(r: &std::collections::BTreeSet<String>, id: &String) -> (std::collections::BTreeMap<String, u8>, std::collections::BTreeSet<String>, bool) { (std::collections::BTreeMap::new(), std::collections::BTreeSet::new(), r.get(id).is_none()) } }",
+                "Probe",
+            ),
+            (
+                "29.2 impl Probe check_media local fn media_kind",
+                "struct Probe; impl Probe { fn check_media(r: &std::collections::BTreeSet<String>, id: &String) -> bool { fn media_kind<T>(s: T) -> T { s } media_kind(r).get(id).is_none() } }",
+                "Probe",
+            ),
+            (
+                "29.2 impl Probe check_media local fn possible_drawing_targets",
+                "struct Probe; impl Probe { fn check_media(r: &std::collections::BTreeSet<String>, id: &String) -> bool { fn possible_drawing_targets<T>(s: T) -> T { s } possible_drawing_targets(r).get(id).is_none() } }",
+                "Probe",
+            ),
+            (
+                "29.3 Iterator::enumerate outer binding",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let it = Iterator::enumerate([Some(r)].into_iter()); let g = |x: &String| it.clone().any(|(_, o)| o.is_some_and(|s| s.get(x).is_none())); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.3 local alias Iterator::enumerate",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let en = Iterator::enumerate; let it = en([Some(r)].into_iter()); let g = |x: &String| it.clone().any(|(_, o)| o.is_some_and(|s| s.get(x).is_none())); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.4 split_at_checked unwrap",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let arr = [r]; let (sl, _) = arr.split_at_checked(1).unwrap(); let g = |x: &String| sl.iter().any(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.4 arr.get(..) unwrap",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let arr = [r]; let sl = arr.get(..).unwrap(); let g = |x: &String| sl.iter().any(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.4 <[_]>::split_at",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let arr = [r]; let (sl, _) = <[_]>::split_at(&arr, 1); let g = |x: &String| sl.iter().any(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.4 split_first unwrap",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let arr = [r, r]; let (_, sl) = arr.split_first().unwrap(); let g = |x: &String| sl.iter().any(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.5 o.get_or_insert_with(|| r)",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; o.get_or_insert_with(|| r); let g = |x: &String| o.is_some_and(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.5 Option::get_or_insert_with(&mut o, || r)",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; Option::get_or_insert_with(&mut o, || r); let g = |x: &String| o.is_some_and(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.6 bound mutator put = Option::replace inside closure",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut o = None; let put = Option::replace; put(&mut o, r); o.is_some_and(|s| s.get(x).is_none()) }; (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.6 bound mutator put = Option::replace outer",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; let put = Option::replace; put(&mut o, r); let g = |x: &String| o.is_some_and(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.7 dest = &mut o; dest.replace(r)",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; let dest = &mut o; dest.replace(r); let g = |x: &String| o.is_some_and(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.7 *(&mut o) = Some(r)",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; *(&mut o) = Some(r); let g = |x: &String| o.is_some_and(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.7 slot.replace(&mut o); slot.unwrap().replace(r)",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; let mut slot = None; slot.replace(&mut o); slot.unwrap().replace(r); let g = |x: &String| o.is_some_and(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.8 outer.replace(Some(r)); outer.unwrap()",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut outer = None; outer.replace(Some(r)); let o = outer.unwrap(); let g = |x: &String| o.is_some_and(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.8 a.push(Some(r)); a[0]",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut a = vec![]; a.push(Some(r)); let o = a[0]; let g = |x: &String| o.is_some_and(|s| s.get(x).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.9 renamed IntoIterator as Entries bound",
+                "use std::iter::IntoIterator as Entries; fn probe<'a, I: Entries<Item = &'a String>>(set: I, key: &String) -> bool { set.into_iter().find(|v| *v == key).is_none() }",
+                "",
+            ),
+            (
+                "29.9 renamed IntoIterator as Entries where clause",
+                "use std::iter::IntoIterator as Entries; fn probe<'a, I>(set: I, key: &String) -> bool where I: Entries<Item = &'a String> { set.into_iter().all(|v| v != key) }",
+                "",
+            ),
+            (
+                "29.9 qualified crate::MySet param alias",
+                "type MySet = std::collections::BTreeSet<String>; fn probe(set: &crate::MySet, key: &String) -> bool { set.get(key).is_none() }",
+                "",
+            ),
+            (
+                "29.9 chained self::A as B trait alias",
+                "use std::iter::IntoIterator as A; use self::A as B; fn probe<'a, I: B<Item = &'a String>>(set: I, key: &String) -> bool { set.into_iter().find(|v| *v == key).is_none() }",
+                "",
+            ),
+            (
+                "29.10 crate::Decision type alias",
+                "type Decision = bool; fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| -> crate::Decision { r.get(x).is_none() }; (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.10 T::Output generic associated return",
+                "fn probe<T: std::ops::Not<Output = bool>>(r: &std::collections::BTreeSet<String>, id: &String) -> T::Output { r.get(id).is_none() }",
+                "",
+            ),
+            (
+                "29.10 tuple struct Decision(bool) wrapper",
+                "struct Decision(bool); fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> Decision { Decision(r.get(id).is_none()) }",
+                "",
+            ),
+            (
+                "29.10 mixed named struct Decision { ok: bool, tag: u8 }",
+                "struct Decision { ok: bool, tag: u8 } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> Decision { Decision { ok: r.get(id).is_none(), tag: 0 } }",
+                "",
+            ),
+            (
+                "29.10 enum Decision { Flag(bool) }",
+                "enum Decision { Flag(bool) } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> Decision { Decision::Flag(r.get(id).is_none()) }",
+                "",
+            ),
+            (
+                "29.11 raw iter map eq",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| r.iter().map(|y| y != x).eq(r.iter().map(|_| true)); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.11 Iterator::eq raw iter",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| Iterator::eq(r.iter().map(|y| y != x), r.iter().map(|_| true)); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.12 Unicode U+2118 width capture",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let \u{2118} = r.range::<String, _>(x..=x).count(); format!(\"{:\u{2118}$}\", \"\").is_empty() }; (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.12 Unicode combining x\\u0301 width capture",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let x\u{0301} = r.range::<String, _>(x..=x).count(); format!(\"{:x\u{0301}$}\", \"\").is_empty() }; (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.12 Unicode fill+zero-pad width capture",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let \u{2118} = r.range::<String, _>(x..=x).count(); format!(\"{:\u{2118}<0\u{2118}$}\", \"\").is_empty() }; (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.14 negative negated unwrap_or_default",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| !r.get(x).map(|_| true).unwrap_or_default(); (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+            (
+                "29.14 negative custom Default struct unwrap_or_default",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { struct Invert(bool); impl Default for Invert { fn default() -> Self { Self(true) } } r.get(x).map(|_| Invert(false)).unwrap_or_default().0 }; (usize::from(r.contains(id)), usize::from(g(id))) }",
+                "",
+            ),
+        ] {
+            let issues = analyze_file_fn(src, self_type, true);
+            assert!(issues.iter().any(|i| i.contains("raw absence") || i.contains("raw-membership")), "{label}: must reject raw absence: {issues:?}");
+        }
+
+        // 29.14 positive control: provably-boolean unwrap_or_default remains accepted.
+        let pos_issues = analyze_file_fn(
+            "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| r.get(x).map(|_| true).unwrap_or_default(); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            "",
+            true,
+        );
+        assert!(pos_issues.is_empty(), "29.14 positive control must stay accepted: {pos_issues:?}");
     }
 }

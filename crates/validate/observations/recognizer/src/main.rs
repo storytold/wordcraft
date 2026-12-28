@@ -259,7 +259,11 @@ impl Audit {
         match syn::parse2::<File>(stream) {
             Ok(file) => {
                 for item in &file.items {
-                    self.names.record_item(item);
+                    if self.in_unit > 0 {
+                        self.names.record_block_item(item);
+                    } else {
+                        self.names.record_item(item);
+                    }
                 }
                 self.depth += 1;
                 self.visit_file(&file);
@@ -716,6 +720,7 @@ fn precollect_names_from_items(
     active: &mut HashSet<String>,
     expansions: &mut usize,
     depth: usize,
+    in_block: bool,
 ) {
     #[cfg(test)]
     PRECOLLECT_CALLS.with(|c| c.set(c.get() + 1));
@@ -723,7 +728,11 @@ fn precollect_names_from_items(
         return;
     }
     for item in items {
-        names.record_item(item);
+        if in_block {
+            names.record_block_item(item);
+        } else {
+            names.record_item(item);
+        }
         match item {
             Item::Macro(m) if tokens(&m.mac.path) == "macro_rules" => {
                 if let Some(ident_name) = &m.ident {
@@ -749,7 +758,7 @@ fn precollect_names_from_items(
                     if let Ok(stream) = instantiate(&t, Some(m.mac.tokens.clone()))
                         && let Ok(expanded) = syn::parse2::<File>(stream)
                     {
-                        precollect_names_from_items(&expanded.items, templates, names, active, expansions, depth + 1);
+                        precollect_names_from_items(&expanded.items, templates, names, active, expansions, depth + 1, in_block);
                     }
                     active.remove(&name);
                 }
@@ -779,7 +788,7 @@ fn precollect_names_from_block(
         })
         .collect();
     if !items.is_empty() {
-        precollect_names_from_items(&items, templates, names, active, expansions, depth);
+        precollect_names_from_items(&items, templates, names, active, expansions, depth, true);
     }
 }
 
@@ -789,7 +798,7 @@ fn audit(name: &str, source: &str, templates: HashMap<String, Template>) -> Chec
     let mut pre_templates = templates.clone();
     let mut pre_active = HashSet::new();
     let mut macro_expansions = 0usize;
-    precollect_names_from_items(&file.items, &mut pre_templates, &mut names, &mut pre_active, &mut macro_expansions, 0);
+    precollect_names_from_items(&file.items, &mut pre_templates, &mut names, &mut pre_active, &mut macro_expansions, 0, false);
     let mut audit = Audit {
         file: name.into(),
         names,
@@ -1128,7 +1137,7 @@ mod cache_tests {
             let next = i + 1;
             dag.push_str(&format!("macro_rules! m{i} {{ () => {{ m{next}!(); m{next}!(); }}; }}\n"));
         }
-        dag.push_str("macro_rules! m12 { () => { const LEAF: u8 = 1; }; }\nm0!();\n");
+        dag.push_str("macro_rules! m12 { () => { const _: u8 = 1; }; }\nm0!();\n");
         PRECOLLECT_CALLS.with(|c| c.set(0));
         let err = audit_err(&dag);
         let calls = PRECOLLECT_CALLS.with(|c| c.get());
