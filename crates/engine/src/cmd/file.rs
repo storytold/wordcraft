@@ -452,9 +452,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // AutoSave (`ifUnchanged`) never writes over the document's own file once another program has
     // changed it since the document was read from it or last saved to it: that program's changes
     // would be lost without a word (#7069). Checked again just before the new bytes replace the
-    // file (`unchanged`); first here, so a changed file costs no serializing. A save the user asks
-    // for writes as before.
-    let own_conditional = p::bool(v, "ifUnchanged") == Some(true) && s.path.as_deref() == Some(path.as_path());
+    // file (`unchanged`); first here, so a changed file costs no serializing.
+    // A verified native open also guards the first ordinary save after adoption.
+    let own_conditional = s.path.as_deref() == Some(path.as_path())
+        && (p::bool(v, "ifUnchanged") == Some(true) || s.disk_stamp.is_some_and(crate::io::FileStamp::verified_native));
     let unchanged = if own_conditional { s.disk_stamp } else { None };
     let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
     // Without a record of how the file looked (it was missing a moment when it was read, say),
@@ -463,7 +464,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Failed(format!("{} could not be checked against the file as it was opened or saved here", name())));
     }
     if let Some(stamp) = unchanged
-        && crate::io::file_stamp(&path) != Some(stamp)
+        && !stamp.matches_path(&path)
     {
         return Err(CmdError::Failed(format!("{} was changed or removed by another program after it was opened or saved here", name())));
     }

@@ -18693,11 +18693,27 @@ fn verified_native_data_compares_across_chunks_and_rejects_replacement() {
     let data = crate::cmd::insert::base64_encode(&bytes);
     std::fs::write(&file, &bytes).unwrap();
     let version = crate::io::verify_native_data(&file, &data).unwrap();
+    #[cfg(windows)]
+    {
+        // An in-place edit (even one restoring mtime) cannot start before adoption.
+        let writer = || std::fs::OpenOptions::new().write(true).open(&file);
+        assert_eq!(writer().unwrap_err().raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+    }
     assert!(version.matches(&file));
     std::fs::rename(&file, temp.0.join("old")).unwrap();
     bytes[99_999] = b'y';
     std::fs::write(&file, &bytes).unwrap();
+    #[cfg(windows)]
+    {
+        let old = temp.0.join("old");
+        assert!(std::fs::OpenOptions::new().write(true).open(&old).is_err());
+    }
     assert!(!version.matches(&file));
+    #[cfg(windows)]
+    {
+        drop(version);
+        assert!(std::fs::OpenOptions::new().write(true).open(temp.0.join("old")).is_ok());
+    }
     assert!(crate::io::verify_native_data(&file, &data).is_none());
 }
 

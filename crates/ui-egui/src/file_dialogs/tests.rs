@@ -581,7 +581,7 @@ fn save_before_close_keeps_the_unregistered_backup_location_visible() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    for name in ["copy.txt", "converted.odt"] {
+    for (name, closing) in [("copy.txt", true), ("converted.odt", true), ("ordinary.odt", false)] {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("wordcraft-close-backup-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -591,9 +591,14 @@ fn save_before_close_keeps_the_unregistered_backup_location_visible() {
         let (mut app, _) = async_app();
         typed(&mut app);
         let document = app.session.document_id();
-        app.run("file.close", json!({})).unwrap();
+        let after = if closing {
+            app.run("file.close", json!({})).unwrap();
+            AfterSave::Closing
+        } else {
+            AfterSave::Nothing
+        };
         let output = wordcraft_engine::io::confirmed_output::capture_output(&path).unwrap();
-        let id = crate::dialogs::prompts::open_save_format_loss(&mut app, AfterSave::Closing, output, false);
+        let id = crate::dialogs::prompts::open_save_format_loss(&mut app, after, output, false);
         let context = egui::Context::default();
         assert!(app.dialog_host.confirm_by_id(&context, id));
         crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
@@ -602,6 +607,11 @@ fn save_before_close_keeps_the_unregistered_backup_location_visible() {
         assert!(status_text(&app).contains(backup.to_str().unwrap()), "{}", status_text(&app));
         assert!(app.closing.is_none() && app.session.is_open(document));
         assert_eq!(app.session.dirty, name.ends_with(".txt"));
+        app.status("later message".to_owned());
+        let notice = craft::ui::dialog::dialog_id("unlistedBackup");
+        assert!(app.dialog_host.confirm_by_id(&context, notice));
+        crate::dialogs::host::settle(&mut app, &context);
+        assert!(!app.dialog_host.open_dialogs().iter().any(|d| d.id == notice));
     }
 }
 

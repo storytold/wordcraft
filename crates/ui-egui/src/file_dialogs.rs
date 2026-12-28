@@ -640,7 +640,9 @@ impl WordApp {
                 } else {
                     tl!("Saved. Recovery could not list the previous version. It is at {path}.")
                 };
-                self.status_long(crate::i18n::fmt(message, &[("path", &craft::i18n::path(path, crate::chrome::interface_direction()))]));
+                let notice = crate::i18n::fmt(message, &[("path", &craft::i18n::path(path, crate::chrome::interface_direction()))]);
+                self.status_long(notice.clone());
+                crate::dialogs::prompts::show_unlisted_backup(self, notice);
                 if closing {
                     return Ok(json!({"done": false, "saved": true, "unregisteredBackup": path}));
                 }

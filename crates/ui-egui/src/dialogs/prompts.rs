@@ -105,6 +105,11 @@ impl StackDialog for PasswordPrompt {
 }
 
 fn open_prompt(app: &mut WordApp, parent: Option<DialogId>, ask: Ask, error: Option<String>) -> DialogId {
+    // Cancelling a newer prompt must never revive a superseded background open.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.native_open = None;
+    }
     open_with(app, parent, PasswordPrompt { ask, error }, DialogHooks { prepare: None, settle: settle_password })
 }
 
@@ -118,7 +123,7 @@ impl WordApp {
                 // Platform startup runs before the first UI frame and must return
                 // with the document ready for the next command-line file.
                 #[cfg(not(target_arch = "wasm32"))]
-                None => finish_native_open(self, path.to_owned(), wordcraft_engine::io::verify_native_data(path, data).is_some()),
+                None => finish_native_open(self, path.to_owned(), wordcraft_engine::io::verify_native_data(path, data)),
                 #[cfg(target_arch = "wasm32")]
                 None => self.session.restore_backing_path(path.to_owned()),
                 Some("password") => {
@@ -191,7 +196,15 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(25));
         return;
     }
-    if app.session.document_id() != pending.document || app.dialog_host.get::<PasswordPrompt>().is_some() {
+    if app.session.document_id() != pending.document {
+        if pending.password.is_some() {
+            app.status_long(tl!("The active document changed while checking the file. Open the file again."));
+        } else if app.session.is_open(pending.document) {
+            app.status_long(tl!("The active document changed while checking the file. Use Save As for the opened document."));
+        }
+        return;
+    }
+    if app.dialog_host.get::<PasswordPrompt>().is_some() {
         return;
     }
     if app.session.rev() != pending.revision || app.session.password_rev() != pending.password_revision {
@@ -208,16 +221,16 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
         return;
     };
     wordcraft_engine::file_access::confine(roots.as_ref(), || {
-        let matches = version.is_some_and(|v| v.matches(&path));
+        let version = version.filter(|v| v.matches(&path));
         let Some(secret) = password else {
             // A Save As while verification ran already chose a destination.
             if app.session.path.is_none() {
-                finish_native_open(app, path, matches);
+                finish_native_open(app, path, version);
             }
             return;
         };
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if !matches {
+        if version.is_none() {
             app.report_open_failure(&name, tl!("The file changed or is no longer available. Open it again."));
             return;
         }
@@ -226,8 +239,9 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn finish_native_open(app: &mut WordApp, path: std::path::PathBuf, matches: bool) {
-    if matches {
+fn finish_native_open(app: &mut WordApp, path: std::path::PathBuf, version: Option<wordcraft_engine::io::NativeVersion>) {
+    if let Some(version) = version {
+        app.session.disk_stamp = Some(version.stamp());
         app.session.restore_backing_path(path);
         app.session.dirty = false;
     } else {
@@ -471,6 +485,16 @@ pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, i
         let _ = app.continue_after_save(None, false);
     }
     Settle::Done
+}
+
+/// A status alone can expire or be replaced before the user can locate this file.
+pub(crate) fn show_unlisted_backup(app: &mut WordApp, message: String) {
+    let prompt = StandardPrompt::custom(message).title(tl!("Previous version")).button(PromptChoice::Proceed, tl!("OK"));
+    open_with(app, None, Keyed::new("unlistedBackup", prompt), DialogHooks { prepare: None, settle: settle_unlisted_backup });
+}
+
+fn settle_unlisted_backup(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    if app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id).is_some() { Settle::Done } else { Settle::Keep }
 }
 
 /// Asks whether to delete the `count` previous versions that saves keep beside their documents.
