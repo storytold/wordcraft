@@ -1499,8 +1499,10 @@ pub fn render_area(doc: &Document, page: &Page, area: wordcraft_geom::Rect, scal
 /// [`wordcraft_geom::MAX_RASTER_PIXELS`], both sides are reduced to fit the pixel budget.
 /// Use the `width` and `height` of the returned [`Rendered`] for the actual pixel dimensions.
 ///
-/// Within those limits, request the exact device-pixel size of the destination to avoid
-/// resampling. The single scale in [`render_area`] can round a side up by one pixel.
+/// For one texel per device pixel, request the destination size in device pixels and draw
+/// the returned image at its actual size with its edges on whole device pixels. Scaling the
+/// image or placing it between pixels can cause resampling. The single scale in
+/// [`render_area`] can round a side up by one pixel.
 pub fn render_area_to(doc: &Document, page: &Page, area: wordcraft_geom::Rect, w: u32, h: u32, opts: &RenderOptions) -> Rendered {
     let (w, h) = (w.clamp(1, MAX_SIDE), h.clamp(1, MAX_SIDE));
     let (sx, sy) = (f64::from(w) / f64::from(area.w), f64::from(h) / f64::from(area.h));
