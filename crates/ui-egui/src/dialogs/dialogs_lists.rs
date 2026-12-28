@@ -494,21 +494,61 @@ pub struct AuthorColor {
     pub author: String,
     /// Hex, empty = automatic.
     pub color: String,
-    /// The colour when the form was read: OK sends only the authors whose colour changed.
+    /// The saved colour, filled when the form is read and every pass by `prepare`: OK sends only the authors whose
+    /// colour differs from it. `None` when it is not known (a `set_json_field` round trip drops a skipped field), and
+    /// OK then sends the author's colour whatever it is, so a reset to Automatic is never lost.
     #[serde(skip)]
-    was: String,
+    was: Option<String>,
+}
+
+/// Why OK can't save an author's colour.
+enum ColorFault {
+    /// Not RRGGBB.
+    Malformed,
+    /// `review.authorColor` refuses it as too light for the page.
+    TooLight,
 }
 
 impl AuthorColor {
     /// The name the form shows: a change that names nobody is by "Author", as on its balloon.
     fn shown(&self) -> Label {
-        if self.author.is_empty() { word(tl!("Author")) } else { word(&self.author) }
+        word(self.name())
     }
 
-    /// Whether the chosen colour is one `review.authorColor` refuses as too light for the page.
-    fn unreadable(&self) -> bool {
-        wordcraft_doc::Rgb::parse(&self.color).is_some_and(|c| !wordcraft_engine::cmd::review::author_color_readable(c))
+    fn name(&self) -> &str {
+        if self.author.is_empty() { tl!("Author") } else { &self.author }
     }
+
+    /// Whether OK has this author's colour to save.
+    fn changed(&self) -> bool {
+        self.was.as_deref() != Some(self.color.as_str())
+    }
+
+    /// What is wrong with the chosen colour, if `review.authorColor` would refuse it.
+    fn fault(&self) -> Option<ColorFault> {
+        if self.color.is_empty() {
+            return None;
+        }
+        match wordcraft_doc::Rgb::parse(&self.color) {
+            None => Some(ColorFault::Malformed),
+            Some(c) if !wordcraft_engine::cmd::review::author_color_readable(c) => Some(ColorFault::TooLight),
+            Some(_) => None,
+        }
+    }
+
+    /// The refusal for this author's colour, naming the author: the form shows one author at a time.
+    fn refusal(&self, fault: ColorFault) -> Label {
+        let text = match fault {
+            ColorFault::Malformed => tl!("The color for {author} is not a color. Choose one from the list."),
+            ColorFault::TooLight => tl!("The color for {author} is too light to read on the page. Choose a darker color."),
+        };
+        word(crate::i18n::fmt(text, &[("author", self.name())]))
+    }
+}
+
+/// The colour `author` has saved, as the form writes it: hex, empty = automatic.
+fn saved_color(markup: &wordcraft_layout::display::MarkupOptions, author: &str) -> String {
+    markup.author_colors.get(author).map(|c| c.hex()).unwrap_or_default()
 }
 
 impl TrackForm {
@@ -517,8 +557,8 @@ impl TrackForm {
         let author_colors = wordcraft_engine::cmd::review::color_authors(&app.session.doc, markup, &app.session.author)
             .into_iter()
             .map(|author| {
-                let color = markup.author_colors.get(&author).map(|c| c.hex()).unwrap_or_default();
-                AuthorColor { author, was: color.clone(), color }
+                let color = saved_color(markup, &author);
+                AuthorColor { author, was: Some(color.clone()), color }
             })
             .collect();
         let v = wordcraft_engine::cmd::review::tracking_json(&app.session.prefs.markup);
@@ -573,10 +613,15 @@ impl TrackForm {
         })
     }
 
-    /// The `review.authorColor` parameters of each author whose colour the form changed.
+    /// The `review.authorColor` parameters of each author whose colour the form changed: the authors going back to
+    /// Automatic first, so one OK can give an author's place among the `MAX_AUTHOR_COLORS` to another. A colour the
+    /// command would refuse is never sent: `check` refuses a changed one first, and one that was saved that way is
+    /// not the form's to save again.
     pub fn author_params(&self) -> Vec<Value> {
-        let changed = self.author_colors.iter().filter(|a| a.color != a.was);
-        changed.map(|a| json!({"author": a.author, "color": if a.color.is_empty() { "auto" } else { a.color.as_str() }})).collect()
+        let changed = || self.author_colors.iter().filter(|a| a.changed() && a.fault().is_none());
+        let resets = changed().filter(|a| a.color.is_empty()).map(|a| json!({"author": a.author, "color": "auto"}));
+        let choices = changed().filter(|a| !a.color.is_empty()).map(|a| json!({"author": a.author, "color": a.color}));
+        resets.chain(choices).collect()
     }
 }
 
@@ -663,6 +708,9 @@ impl WordForm for TrackForm {
     // PLAN: assumed `WordForm::prepare(&mut self, &WordApp)` and `Palette::of(app)` (dialogs-w13 S-L283, ribbon-w11 S-L284)
     fn prepare(&mut self, app: &WordApp) {
         self.palette = Palette::of(app);
+        for author in &mut self.author_colors {
+            author.was = Some(saved_color(&app.session.prefs.markup, &author.author));
+        }
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, asks: &mut Vec<Asks>) -> bool {
@@ -710,15 +758,43 @@ impl WordForm for TrackForm {
             if let Some(author) = self.author_colors.get_mut(self.author_at) {
                 color_row(ui, "author", &word(tl!("Author color:")), &mut author.color, &by_author(tl!("Automatic")), &palette, asks);
             }
-            // Every author's colour is checked, not only the one shown: OK sends them all.
-            if self.author_colors.iter().any(AuthorColor::unreadable) {
+            // Every colour OK would send is checked, not only the one shown; a colour that was saved unusable (by
+            // hand, or under another floor) is not sent, so it does not hold up the other options.
+            if let Some((author, fault)) = self.author_colors.iter().filter(|a| a.changed()).find_map(|a| Some((a, a.fault()?))) {
                 readable = false;
-                let note = word(tl!("An author color is too light to read on the page. Choose a darker color."));
-                Notice::new(Tone::Bad, note).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+                Notice::new(Tone::Bad, author.refusal(fault)).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
             }
         });
         toggle(ui, word(tl!("Track formatting")), &mut self.track_formatting, true);
         readable
+    }
+
+    /// Refuses what `review.authorColor` would refuse, against the saved colours as they are now, before
+    /// `review.trackingOptions` runs: a failed command puts the document back but not the preferences, so a refusal
+    /// part-way would leave the other options and the earlier authors' colours saved.
+    fn check(&self, app: &WordApp) -> Result<(), Label> {
+        let saved = &app.session.prefs.markup.author_colors;
+        let mut after: std::collections::BTreeSet<&str> = saved.keys().map(String::as_str).collect();
+        for author in &self.author_colors {
+            if author.color.is_empty() {
+                after.remove(author.author.as_str());
+                continue;
+            }
+            after.insert(&author.author);
+            if author.color != saved_color(&app.session.prefs.markup, &author.author)
+                && let Some(fault) = author.fault()
+            {
+                return Err(author.refusal(fault));
+            }
+        }
+        // As the command counts: a new author needs a free place once the resets have run.
+        let most = wordcraft_engine::cmd::review::MAX_AUTHOR_COLORS;
+        let adds = self.author_colors.iter().any(|a| !a.color.is_empty() && !saved.contains_key(&a.author));
+        if adds && after.len() > most {
+            let text = tl!("{n} authors already have a color of their own. Set one back to Automatic first.");
+            return Err(word(crate::i18n::fmt(text, &[("n", &most.to_string())])));
+        }
+        Ok(())
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
@@ -1008,6 +1084,114 @@ mod tests {
         assert_eq!(b.session.prefs.markup.author_colors, h.state().session.prefs.markup.author_colors);
         let again = TrackForm::read(h.state());
         assert_eq!(again.author_colors[at(&again, "Ben")].color, "800020");
+    }
+
+    /// Track Changes Options open over `a`, after the passes that show it.
+    fn track_options(a: WordApp) -> (egui_kittest::Harness<'static, WordApp>, craft::ui::dialog::DialogId) {
+        let mut h = harness(a);
+        let id = crate::dialogs::open(h.state_mut(), "trackChangesOptions", &json!({})).expect("the dialog opens");
+        h.run_steps(2);
+        (h, id)
+    }
+
+    fn track_form<'a>(h: &'a mut egui_kittest::Harness<'static, WordApp>, id: craft::ui::dialog::DialogId) -> &'a mut TrackForm {
+        h.state_mut().dialog_host.get_mut_by_id::<FormHost<TrackForm>>(id).expect("the form is open").form_mut()
+    }
+
+    fn set_field(h: &mut egui_kittest::Harness<'static, WordApp>, id: craft::ui::dialog::DialogId, field: &str, value: serde_json::Value) {
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, field, value).expect("the dialog has the field");
+    }
+
+    fn saved_colors(h: &egui_kittest::Harness<'static, WordApp>) -> Vec<(String, String)> {
+        h.state().session.prefs.markup.author_colors.iter().map(|(a, c)| (a.clone(), c.hex())).collect()
+    }
+
+    /// An author set back to Automatic through a dialog field (as the control channel and agents set them) is saved
+    /// that way, with or without a pass of the dialog before OK.
+    #[test]
+    fn track_changes_options_saves_a_reset_made_through_a_dialog_field() {
+        let mut a = app();
+        for (who, color) in [("Ana", "004080"), ("Ben", "800020")] {
+            a.session.run("review.authorColor", &json!({"author": who, "color": color})).unwrap();
+        }
+        let (mut h, id) = track_options(a);
+        set_field(&mut h, id, "ink", json!(false));
+        set_field(&mut h, id, "authorColors", json!([{"author": "Ana", "color": "004080"}, {"author": "Ben", "color": ""}]));
+        confirm(&mut h, id);
+        assert_eq!(saved_colors(&h), [("Ana".to_string(), "004080".to_string())]);
+    }
+
+    /// A colour that was saved too light to read (a preferences file edited by hand) does not hold up OK for the other
+    /// options, and the notice for a colour chosen too light names its author, who may not be the one shown.
+    #[test]
+    fn track_changes_options_ok_is_held_only_by_a_colour_it_would_save() {
+        use egui_kittest::kittest::Queryable as _;
+        let mut a = app();
+        a.session.author = "Ben".into();
+        a.session.prefs.markup.author_colors.insert("Ana".into(), wordcraft_doc::Rgb(0xFF, 0xFF, 0x00));
+        let comments = a.session.prefs.markup.comments;
+        let (mut h, id) = track_options(a);
+        assert!(h.query_all_by_label_contains("too light to read").next().is_none(), "a colour nobody chose here is not refused");
+        let form = track_form(&mut h, id);
+        let at = |form: &TrackForm, who: &str| form.author_colors.iter().position(|a| a.author == who).expect("the author is offered");
+        let (ana, ben) = (at(form, "Ana"), at(form, "Ben"));
+        form.author_at = ana;
+        form.author_colors[ben].color = "FFFF00".into();
+        h.run_steps(2);
+        assert!(h.query_all_by_label_contains("Ben is too light to read").next().is_some(), "the notice names the author");
+        let form = track_form(&mut h, id);
+        form.author_colors[ben].color = String::new();
+        form.comments = !comments;
+        h.run_steps(2);
+        confirm(&mut h, id);
+        assert_eq!(h.state().session.prefs.markup.comments, !comments, "the other options are saved");
+        assert_eq!(saved_colors(&h), [("Ana".to_string(), "FFFF00".to_string())], "the colour nobody touched stays as it was");
+    }
+
+    /// With every place for an author's own colour taken, OK for one more author is refused before anything is saved;
+    /// giving a place back in the same OK makes room, wherever the two authors stand in the list.
+    #[test]
+    fn track_changes_options_saves_nothing_when_no_more_authors_can_have_a_colour() {
+        let most = wordcraft_engine::cmd::review::MAX_AUTHOR_COLORS;
+        let mut a = app();
+        a.session.author = "Ben".into();
+        for n in 0..most {
+            a.session.prefs.markup.author_colors.insert(format!("Reviewer {n}"), wordcraft_doc::Rgb(0x80, 0x00, 0x20));
+        }
+        let before = a.session.prefs.markup.clone();
+        let (mut h, id) = track_options(a);
+        let at = |form: &TrackForm, who: &str| form.author_colors.iter().position(|a| a.author == who).expect("the author is offered");
+        let form = track_form(&mut h, id);
+        let (ben, other) = (at(form, "Ben"), at(form, "Reviewer 0"));
+        assert!(ben < other, "the new author comes before the one who makes room");
+        form.comments = !before.comments;
+        form.author_colors[ben].color = "004080".into();
+        h.run_steps(2);
+        confirm(&mut h, id);
+        assert!(h.state().session.prefs.markup == before, "a refused OK saves none of the form");
+        let form = track_form(&mut h, id);
+        form.author_colors[other].color = String::new();
+        h.run_steps(2);
+        confirm(&mut h, id);
+        let after = &h.state().session.prefs.markup;
+        assert_eq!(after.comments, !before.comments);
+        assert_eq!(after.author_colors.len(), most);
+        assert!(after.author_colors.contains_key("Ben") && !after.author_colors.contains_key("Reviewer 0"));
+    }
+
+    /// A colour that is not one, set through a dialog field, is refused before the other options are saved.
+    #[test]
+    fn track_changes_options_saves_nothing_with_a_colour_that_is_not_one() {
+        use egui_kittest::kittest::Queryable as _;
+        let a = app();
+        let before = a.session.prefs.markup.clone();
+        let (mut h, id) = track_options(a);
+        set_field(&mut h, id, "comments", json!(!before.comments));
+        set_field(&mut h, id, "authorColors", json!([{"author": "Ben", "color": "maroon"}]));
+        confirm(&mut h, id);
+        assert!(h.state().session.prefs.markup == before, "a refused OK saves none of the form");
+        assert!(h.query_all_by_label_contains("Ben is not a color").next().is_some(), "the form says which colour and why");
     }
 
     /// The By author colour choice's swatch shows the first three author colours side by side, as it did before the

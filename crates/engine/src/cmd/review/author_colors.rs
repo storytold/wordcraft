@@ -167,4 +167,32 @@ mod tests {
         s.run("review.authorColor", &json!({"author": "Ben", "color": chosen.hex()})).unwrap();
         assert!(fills(&s) > 0, "the balloon's stripe is in the chosen colour");
     }
+
+    /// Print Markup: a reply's author line takes the colour chosen for whoever wrote the reply, and
+    /// the comment it answers keeps its own author's.
+    #[test]
+    fn a_printed_reply_names_its_author_in_their_chosen_colour() {
+        let mut s = Session::new(Document::new());
+        s.run("document.setText", &json!({"text": "A sentence to comment on."})).unwrap();
+        s.author = "Ben".into();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 2}, "focus": {"block": 0, "off": 10}})).unwrap();
+        s.run("review.newComment", &json!({"text": "Why?"})).unwrap();
+        let id = *s.doc.comments.keys().next().unwrap();
+        s.author = "Ana".into();
+        s.run("review.reply", &json!({"id": id, "text": "Because."})).unwrap();
+        // The author line is the text drawn just before what its author wrote.
+        let name_color = |s: &Session, wrote: &str| {
+            let l = s.export_layout_with(true);
+            let drawn = page_display(&s.doc, &l.pages[0], &DisplayOptions::default());
+            let texts: Vec<(&str, Rgb)> =
+                drawn.iter().filter_map(|d| if let Draw::Glyphs { text, color, .. } = d { Some((&**text, *color)) } else { None }).collect();
+            let at = texts.iter().position(|(text, _)| text.contains(wrote)).unwrap_or_else(|| panic!("{wrote:?} is not drawn"));
+            texts[at.checked_sub(1).expect("an author line comes first")].1
+        };
+        let ben = name_color(&s, "Why?");
+        let chosen = Rgb(0x80, 0x00, 0x20);
+        assert!(chosen != ben);
+        s.run("review.authorColor", &json!({"author": "Ana", "color": chosen.hex()})).unwrap();
+        assert_eq!((name_color(&s, "Why?"), name_color(&s, "Because.")), (ben, chosen));
+    }
 }
