@@ -788,21 +788,6 @@ impl CustomXmlUsage {
         self.binding_ids_capped = false;
     }
 
-    /// Install recovered pooled `binding_ids` during Phase-2a binding recollection.
-    pub(crate) fn restore_binding_ids(&mut self, binding_ids: HashSet<String>) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.binding_ids*1,type.HashSet*1";
-            scope: "Install recovered bounded binding_ids for one pool-evicted source during Phase 2a";
-            loss: "None";
-            fallback: "Replace binding_ids with the newly admitted bounded set and clear binding_ids_capped";
-            package_loss: "independent";
-        }
-
-        self.binding_ids = binding_ids;
-        self.binding_ids_capped = false;
-    }
-
     #[cfg(test)]
     pub(crate) fn rel_ids_capacity(&self) -> usize {
         observation_contract! {
@@ -904,11 +889,11 @@ impl CustomXmlUsage {
         attrs: &[Attribute],
         resolver: &NamespaceResolver,
         cap: usize,
-        context: (&mut CustomXmlUsageScope, &mut ExemptTracker, Option<&HashSet<&str>>),
-    ) {
+        context: (&mut CustomXmlUsageScope, &mut ExemptTracker, &mut Option<&mut dyn FnMut(&str) -> bool>),
+    ) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.rel_id_flags*1,field.rel_ids*3,type.HashSet*1";
+            collections: "field.rel_id_flags*1,field.rel_ids*3";
             scope: "Namespace-qualified candidate relationship references, dataBinding GUIDs, and datastoreItem identities in one XML element";
             loss: "Unresolved namespace or attribute value, or source-local allocation cap";
             fallback: "Accumulate relevant contentPart exemption flavors and empty-store use bits in-place on candidate slots, skip IDs whose union of flavors covers every selecting type when not needed for properties or empty stores, and retain the observed prefix while withholding negative consumption when uncertain or capped";
@@ -919,10 +904,10 @@ impl CustomXmlUsage {
         const STRICT_REL: &[u8] = b"http://purl.oclc.org/ooxml/officeDocument/relationships";
 
         let (id, root, was_suppressed) = elem;
-        let (scope, exempt, binding_filter) = context;
-        self.observe_binding(id, root, attrs, resolver, cap, (scope.track_bindings, binding_filter));
+        let (scope, exempt, binding_sink) = context;
+        let stop_bindings = self.observe_binding(id, root, attrs, resolver, cap, (scope.track_bindings, binding_sink));
         if !scope.track_rel_ids() {
-            return;
+            return stop_bindings;
         }
         let is_active_w_cp = !was_suppressed && id.w() && id.local == "contentPart";
         let is_skipped_w_cp = was_suppressed && id.w() && id.local == "contentPart";
@@ -1006,6 +991,7 @@ impl CustomXmlUsage {
                 self.rel_ids.insert(rel_id);
             }
         }
+        stop_bindings
     }
 
     /// Bounded single recovery pass over the examined XML prefix (`max_events`) for an owner
@@ -1189,18 +1175,18 @@ impl CustomXmlUsage {
         attrs: &[Attribute],
         resolver: &NamespaceResolver,
         cap: usize,
-        tracking: (bool, Option<&HashSet<&str>>),
-    ) {
+        tracking: (bool, &mut Option<&mut dyn FnMut(&str) -> bool>),
+    ) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_ids*2,type.HashSet*1";
+            collections: "field.binding_ids*2";
             scope: "WordprocessingML store bindings and custom XML item-properties roots";
             loss: "Unresolved namespace, conflicting namespace-aliased attributes, non-operative or blank binding ID, or source-local allocation cap";
-            fallback: "Require a single unambiguous expanded-name identity; record saw_binding independently of pool tracking; skip unmasked or non-target binding allocation; withhold uncertain binding absence or unestablished store identity";
+            fallback: "Require a single unambiguous expanded-name identity; record saw_binding independently of pool tracking; stream matched keys without retaining nonmatching binding IDs when a sink is supplied; withhold uncertain binding absence or unestablished store identity";
             package_loss: "independent";
         }
 
-        let (track_bindings, binding_filter) = tracking;
+        let (track_bindings, binding_sink) = tracking;
         if root && id.local == "datastoreItem" && id.ns == Some(NS_DS.as_bytes()) {
             self.store_id = unique_store_id_attr(attrs, resolver, &[NS_DS], b"itemID");
         } else if id.local == "dataBinding" {
@@ -1209,38 +1195,24 @@ impl CustomXmlUsage {
                 Some(ns) if ns == NS_W15.as_bytes() => &[NS_W15, NS_W],
                 None if id.unknown.is_some() => {
                     self.uncertain_binding = true;
-                    return;
+                    return false;
                 }
-                _ => return,
+                _ => return false,
             };
             if let Some(binding) = unique_store_id_attr(attrs, resolver, uris, b"storeItemID") {
                 self.saw_binding = true;
-                let wanted = match binding_filter {
-                    Some(targets) => target_binding_matches(targets, binding.as_str()),
-                    None => true,
-                };
-                if track_bindings && wanted && !self.binding_ids.contains(&binding) && self.reserve_binding(cap) {
+                if let Some(sink) = binding_sink {
+                    return sink(binding.as_str());
+                }
+                if track_bindings && !self.binding_ids.contains(&binding) && self.reserve_binding(cap) {
                     self.binding_ids.insert(binding);
                 }
             } else {
                 self.uncertain_binding = true;
             }
         }
+        false
     }
-}
-
-/// Positive filter lookup for target-filtered streaming binding scans.
-fn target_binding_matches(targets: &HashSet<&str>, binding: &str) -> bool {
-    observation_contract! {
-        rules: "-";
-        collections: "type.HashSet*1";
-        scope: "Positive target-set lookup for streaming sole-owner binding rescan";
-        loss: "None";
-        fallback: "Retain only bindings positively present in the bounded target set";
-        package_loss: "independent";
-    }
-
-    targets.contains(binding)
 }
 
 /// Resolve a unique operative store identity from all attributes on an element matching any URI in
@@ -2452,24 +2424,39 @@ pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage
     scan_part_with_usage_filtered(part, text, role, usage_scope, None, acc)
 }
 
-/// Stream one already-validated part's `dataBinding/@storeItemID` GUIDs and retain only those
-/// matching `targets` (zero allocation/retention for nonmatching bindings).
-pub(crate) fn scan_part_matching_bindings(part: &str, text: &str, targets: &HashSet<&str>, acc: &mut Acc) -> HashSet<String> {
+/// Stream one already-validated part's normalized `dataBinding/@storeItemID` GUIDs through
+/// `match_binding` and retain only matched compact keys (zero retained nonmatching binding IDs).
+/// Returns `(matched_keys, scan_completed_without_loss)`.
+pub(crate) fn scan_part_matching_bindings<K: Eq + std::hash::Hash>(
+    part: &str,
+    text: &str,
+    target_count: usize,
+    acc: &mut Acc,
+    mut match_binding: impl FnMut(&str) -> Option<K>,
+) -> (HashSet<K>, bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.binding_ids*1,type.HashSet*3";
-        scope: "Target-filtered streaming scan of operative dataBinding GUIDs in one XML part";
-        loss: "XML event/depth budget or per-part binding cap";
-        fallback: "Retain only bindings present in targets; never retain nonmatching bindings and never treat omission as a nonmatch";
+        collections: "type.HashSet*2";
+        scope: "Key-filtered streaming scan of operative dataBinding GUIDs in one XML part";
+        loss: "XML event/depth budget or malformed/uncertain XML";
+        fallback: "Retain only compact keys matched by match_binding; retain zero nonmatching IDs and stop early once every distinct target key has matched";
         package_loss: "independent";
     }
 
-    if targets.is_empty() {
-        return HashSet::new();
+    let mut matched = HashSet::new();
+    if target_count == 0 {
+        return (matched, true);
     }
     let mut scope = CustomXmlUsageScope::bindings_only();
-    let scanned = scan_part_with_usage_filtered(part, text, PartRole::default(), &mut scope, Some(targets), acc);
-    scanned.custom_xml_usage.binding_ids
+    let mut sink = |binding: &str| {
+        if let Some(key) = match_binding(binding) {
+            matched.insert(key);
+        }
+        matched.len() >= target_count
+    };
+    let scanned = scan_part_with_usage_filtered(part, text, PartRole::default(), &mut scope, Some(&mut sink), acc);
+    let complete = scanned.syntax_complete && !scanned.custom_xml_usage.uncertain_binding;
+    (matched, complete)
 }
 
 fn scan_part_with_usage_filtered(
@@ -2477,12 +2464,12 @@ fn scan_part_with_usage_filtered(
     text: &str,
     role: PartRole,
     usage_scope: &mut CustomXmlUsageScope,
-    binding_filter: Option<&HashSet<&str>>,
+    mut binding_sink: Option<&mut dyn FnMut(&str) -> bool>,
     acc: &mut Acc,
 ) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.binding_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*2,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2544,6 +2531,7 @@ fn scan_part_with_usage_filtered(
     // Parts with no `<` markup cannot contain a document element, DOCTYPE, or facts. Classify them
     // without spending XML scanner events so event budgets agree across BOM multiplicity (R3).
     out.malformed = no_markup_malformed_reason(reader_counted_str(text));
+    let mut stop_for_bindings = false;
     let mut reader = XmlReader::new(text);
     while out.malformed.is_none() {
         if events >= acc.limits.events {
@@ -2606,12 +2594,12 @@ fn scan_part_with_usage_filtered(
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &[]);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
-                out.custom_xml_usage.observe(
+                stop_for_bindings |= out.custom_xml_usage.observe(
                     (&id, is_root, was_suppressed),
                     &attrs,
                     reader.resolver(),
                     acc.limits.facts,
-                    (usage_scope, &mut exempt_cp, binding_filter),
+                    (usage_scope, &mut exempt_cp, &mut binding_sink),
                 );
                 out.observed_prefix_events = events;
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
@@ -2675,12 +2663,12 @@ fn scan_part_with_usage_filtered(
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &decls);
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
-                out.custom_xml_usage.observe(
+                stop_for_bindings |= out.custom_xml_usage.observe(
                     (&id, is_root, was_suppressed),
                     &attrs,
                     reader.resolver(),
                     acc.limits.facts,
-                    (usage_scope, &mut exempt_cp, binding_filter),
+                    (usage_scope, &mut exempt_cp, &mut binding_sink),
                 );
                 out.observed_prefix_events = events;
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
@@ -2781,7 +2769,7 @@ fn scan_part_with_usage_filtered(
             Ok(_) => {}
         }
         buf.clear();
-        if binding_filter.is_some_and(|targets| out.custom_xml_usage.binding_ids.len() >= targets.len()) {
+        if stop_for_bindings {
             break;
         }
     }

@@ -710,6 +710,38 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         'lib.rs',
         lambda s: s + '\nfn closure_iter_position_is_none_or_absence_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure iter position is_none_or absence test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.iter().position(|r| r == x).is_none_or(|_| false); (usize::from(reached.contains(a)), f(b)) }\n',
     )
+    mutations['match arm conditional assign absent false inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_match_assign_absent_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure match assign absent test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut absent = true; match reached.get(x) { Some(_) => { absent = false; true }, _ => false }; absent }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['match pattern guard assign found true negated inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_match_guard_assign_found_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure match guard assign found test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; match x { y if let Some(_) = reached.get(y) => { found = true; true }, _ => false }; !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['for loop over raw get early return false inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_for_get_early_return_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure for get early return test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { for _ in reached.get(x) { return false; } true }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['parenthesized Option is_none on raw get inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_paren_option_is_none_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure paren Option::is_none test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| (Option::is_none)(&reached.get(x)); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['aliased Option is_none binding on raw get inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_aliased_option_is_none_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure aliased Option::is_none test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let miss = Option::is_none; miss(&reached.get(x)) }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter filter next is_none_or inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_iter_filter_next_is_none_or_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure iter filter next is_none_or test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.iter().filter(|r| *r == x).next().is_none_or(|_| false); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['negated raw get map_or false inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_neg_map_or_false_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure neg map_or false test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| !reached.get(x).map_or(false, |_| true); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['negated raw get map unwrap_or false inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_neg_unwrap_or_false_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure neg unwrap_or false test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| !reached.get(x).map(|_| true).unwrap_or(false); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
     return mutations
 
 
@@ -840,6 +872,7 @@ MUTATION_INVENTORY = (
     'Unicode combining parser identifier',
     'accessor bypass',
     'adjacent inner destructured closure',
+    'aliased Option is_none binding on raw get inside closure',
     'array-element destructured closure',
     'associated Option is_none on raw get inside closure of tuple function',
     'async destructured closure',
@@ -872,6 +905,7 @@ MUTATION_INVENTORY = (
     'eq true wrapper negated membership in closure',
     'exception leakage',
     'external module without supplied source',
+    'for loop over raw get early return false inside closure',
     'glob import could hide standard macro shadow',
     'guarded match wrapper negated membership in closure',
     'immediately invoked destructured closure',
@@ -880,6 +914,8 @@ MUTATION_INVENTORY = (
     'local boolean alias negated membership alongside positive use',
     'macro-captured collection field',
     'macro-generated consumer',
+    'match arm conditional assign absent false inside closure',
+    'match pattern guard assign found true negated inside closure',
     'match pattern guard if let negated membership in closure',
     'matches guard wrapper negated membership in closure',
     'matches true wrapper negated membership in closure',
@@ -888,9 +924,12 @@ MUTATION_INVENTORY = (
     'module registry alias and method pointer',
     'module registry method pointer',
     'module registry type alias',
+    'negated raw get map unwrap_or false inside closure',
+    'negated raw get map_or false inside closure',
     'nested closure body',
     'nested struct closure pattern',
     'new undeclared accessor',
+    'parenthesized Option is_none on raw get inside closure',
     'parenthesized negated membership alongside positive use',
     'raw absence difference',
     'raw accessor',
@@ -903,6 +942,7 @@ MUTATION_INVENTORY = (
     'raw iter all inside closure of tuple function',
     'raw iter any inverted match inside closure of tuple function',
     'raw iter any negated inside closure of tuple function',
+    'raw iter filter next is_none_or inside closure',
     'raw iter position is_none_or inside closure of tuple function',
     'raw membership bypass',
     'raw private representation',
@@ -1136,6 +1176,14 @@ EXPECTED_REJECTIONS = {
     'raw get let else return true inside closure of tuple function': 'lib.rs::closure_let_else_absence_probe: raw absence through let-else requires CompleteSet',
     'associated Option is_none on raw get inside closure of tuple function': 'lib.rs::closure_option_is_none_call_absence_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     'raw iter position is_none_or inside closure of tuple function': 'lib.rs::closure_iter_position_is_none_or_absence_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'match arm conditional assign absent false inside closure': 'lib.rs::closure_match_assign_absent_probe: raw absence through conditional assignment requires CompleteSet',
+    'match pattern guard assign found true negated inside closure': 'lib.rs::closure_match_guard_assign_found_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'for loop over raw get early return false inside closure': 'lib.rs::closure_for_get_early_return_probe: raw absence through early return requires CompleteSet',
+    'parenthesized Option is_none on raw get inside closure': 'lib.rs::closure_paren_option_is_none_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'aliased Option is_none binding on raw get inside closure': 'lib.rs::closure_aliased_option_is_none_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'raw iter filter next is_none_or inside closure': 'lib.rs::closure_iter_filter_next_is_none_or_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'negated raw get map_or false inside closure': 'lib.rs::closure_neg_map_or_false_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'negated raw get map unwrap_or false inside closure': 'lib.rs::closure_neg_unwrap_or_false_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
 }
 
 def inventory_check(actual, expected, kind):
@@ -1155,7 +1203,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 163 or inventory_digest() != '4cab5599582dd731be17ff3c6836e6de238db15249cceff2e4a7e60f78dcaf60':
+    if len(MUTATION_INVENTORY) != 171 or inventory_digest() != '5b3afda942ec6b3727be8d64e3a479d5dbcfd2106b5fff95bfb53736de7968de':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 
