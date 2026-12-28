@@ -466,6 +466,32 @@ fn the_integrated_strip_keeps_search_reachable_at_minimum_width_with_large_contr
 }
 
 #[test]
+fn integrated_search_stays_available_when_the_shell_hides_the_ribbon() {
+    use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _};
+    // Tab edits the document. Customize Keyboard can give Show or Hide Panels another shortcut.
+    let mut app = new_app();
+    app.session.keymap_mut().insert(ChromeCommand::TogglePanels.id(), vec!["Ctrl+Alt+Shift+F9".into()]);
+    let mut h = integrated_harness(app);
+    let strip = search_on_strip(&h);
+    let toggle = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        h.key_press_modifiers(egui::Modifiers { ctrl: true, command: true, alt: true, shift: true, ..Default::default() }, egui::Key::F9);
+        crate::test_harness::frames(h, 4);
+    };
+    toggle(&mut h);
+    assert!(h.query_by_label("Comments").is_none() && h.query_by_label("Search (Alt+Q)").is_none(), "the ribbon is hidden");
+    let search = h.get_by_label("Search commands and help").rect();
+    assert!(search.bottom() <= strip.top(), "Search moved to the title bar");
+    click_at(&mut h, search.center(), egui::PointerButton::Primary);
+    assert!(h.state().chrome.search);
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(!h.state().chrome.search);
+    toggle(&mut h);
+    search_on_strip(&h);
+    assert!(h.query_by_label("Search commands and help").is_none(), "no duplicate trigger");
+}
+
+#[test]
 fn search_follows_a_live_frame_change_between_the_ribbon_and_title_bar() {
     use craft::ui::runtime::windows::WindowHost;
     use craft::ui::shell::Frame;

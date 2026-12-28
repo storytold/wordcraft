@@ -61,9 +61,9 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                 lead.set(leading(&mut a, ui));
             }
         },
-        |ui, _| {
+        |ui, cx| {
             if let Ok(mut a) = app.try_borrow_mut() {
-                trail.set(trailing(&mut a, ui, step));
+                trail.set(trailing(&mut a, ui, cx, step));
             }
         },
     );
@@ -279,12 +279,13 @@ const DISCORD_ICON: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wo
 /// Search, the community button and the account, at the end of the bar; returns the rect they took. In a narrow
 /// window they give way by `step` (#5886, as the old bar's fit): at 1 the Discord button drops its label, at 2 the
 /// search shows its magnifier alone as well.
-fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
+fn trailing(app: &mut WordApp, ui: &mut Ui, cx: &BodyCx<'_>, step: usize) -> Option<egui::Rect> {
     let mut rects = Vec::new();
-    // In the integrated frame the strip owns the trigger. The same palette serves the button
-    // and the keyboard shortcut without occupying a second place in the title bar.
-    if !super::search::in_strip(app) || app.chrome.search {
-        rects.push(super::search::show(app, ui, step >= 2));
+    // Show or Hide Panels can hide the ribbon in Standard mode. Keep the same palette and give it a title-bar button.
+    let strip = super::search::in_strip(app);
+    let magnifier = if strip { cx.shell().is_some_and(|shell| shell.chrome_hidden()) } else { step >= 2 };
+    if !strip || magnifier || app.chrome.search {
+        rects.push(super::search::show(app, ui, magnifier));
     }
     if app.ui.show_discord {
         let tip = TooltipSpec::new(tl!("Join the ArtCraft community on Discord").to_string());
