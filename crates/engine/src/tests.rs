@@ -2821,6 +2821,51 @@ fn paste_merge_uses_the_copied_documents_paragraph_style() {
 }
 
 #[test]
+fn paste_keeps_the_first_section_break_after_cut() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "OneTwo"}));
+    select(&mut s, (0, 3), (0, 3));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "layout.orientation", json!({"value": "landscape"}));
+    let original = s.doc.clone();
+    select(&mut s, (1, 2), (0, 1));
+    run(&mut s, "edit.cut", json!({}));
+    assert_eq!(text(&s), "Oo");
+    assert_eq!(s.doc.sections().len(), 1);
+    let cut = s.doc.body.clone();
+    run(&mut s, "edit.paste", json!({}));
+    assert_eq!(text(&s), "One\nTwo");
+    assert_eq!(s.doc.sections(), original.sections());
+    assert_eq!(s.sel.focus, Pos::body(1, 2));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body, cut);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body, original.body);
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.sections(), original.sections());
+}
+
+#[test]
+fn paste_keeps_the_first_section_break_without_a_foreign_header() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "OneTwo"}));
+    run(&mut s, "insert.header", json!({"text": "Source"}));
+    select(&mut s, (0, 3), (0, 3));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    assert!(s.doc.sections()[0].1.headers.default.is_some());
+    select(&mut s, (0, 3), (1, 0));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(wordcraft_doc::Document::from_text("AB"));
+    select(&mut s, (0, 1), (0, 1));
+    run(&mut s, "edit.paste", json!({}));
+    assert_eq!(text(&s), "A\nB");
+    assert_eq!(s.doc.sections().len(), 2);
+    assert_unlinked(&s);
+}
+
+#[test]
 fn pasted_rtf_sections_link_their_headers_to_the_previous() {
     // #1378: the RTF's own header part ids mean nothing in this document; a pasted section
     // break keeps its page but links its headers and footers to the previous section.

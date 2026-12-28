@@ -2550,7 +2550,11 @@ impl Document {
                 let keep_shading = keep.shading;
                 let mut p2 = p;
                 let pprops = p2.props.clone();
-                p2.section = None;
+                // Unlike a single-paragraph paste, this one includes the first paragraph's
+                // mark and its section break. Only the main text can take a section break.
+                if pos.story != crate::StoryRef::Body || pos.path.depth() > 0 {
+                    p2.section = None;
+                }
                 l.append(p2);
                 l.props = if keep_empty { pprops } else { keep };
                 if destination_shading.is_some() {
