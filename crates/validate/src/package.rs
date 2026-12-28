@@ -638,12 +638,12 @@ fn read_order(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> (Vec<usize>
 /// Exact decoded entry names that appear more than once in the examined central-directory prefix
 /// and belong to a case-colliding group. Because the zip reader retains whichever copy appeared
 /// last, these bodies depend on archive order and are treated as unavailable.
-fn unstable_collided_names(bytes: &[u8], limit: usize, collided_names: &HashSet<String>) -> HashSet<String> {
+fn unstable_collided_names(dir: &CentralDirectory, collided_names: &HashSet<String>) -> HashSet<String> {
     observation_contract! {
         rules: "-";
         collections: "field.decoded_names*1,type.HashMap*2,type.HashSet*3";
         scope: "examined central-directory prefix exact duplicates inside case-colliding groups";
-        loss: "raw central directory may be truncated or unparseable";
+        loss: "raw central directory may be truncated";
         fallback: "only proven prefix duplicates are marked unstable; directory checks handle truncation or disagreement";
         package_loss: "independent";
     }
@@ -651,16 +651,14 @@ fn unstable_collided_names(bytes: &[u8], limit: usize, collided_names: &HashSet<
     if collided_names.is_empty() {
         return HashSet::new();
     }
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    if let Some(dir) = find_eocd(bytes).as_ref().and_then(|sel| central_directory(bytes, limit, sel)) {
-        for name in dir.decoded_names {
-            *counts.entry(name).or_default() += 1;
-        }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for name in &dir.decoded_names {
+        *counts.entry(name.as_str()).or_default() += 1;
     }
     counts
         .into_iter()
         .filter(|(name, count)| *count > 1 && collided_names.contains(&name.trim_start_matches('/').to_ascii_lowercase()))
-        .map(|(name, _)| name)
+        .map(|(name, _)| name.to_string())
         .collect()
 }
 
@@ -690,7 +688,22 @@ pub(crate) fn read(bytes: &[u8], acc: &mut Acc) -> Option<ReadPackage> {
     let limit = zip.len().min(limits.entries);
     let (order, collided_names) = read_order(&zip, limit);
     let collided = !collided_names.is_empty();
-    let unstable = unstable_collided_names(bytes, limits.entries, &collided_names);
+    let prechecked_cd = if collided {
+        // Verify the central directory before opening entries on colliding archives so an
+        // unparseable or disputed directory cannot leak survivor-specific read notes from the
+        // reader's last-duplicate slot before returning Incomplete.
+        let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, limits.entries, true, acc);
+        if directory_disagreement {
+            acc.note("the selected entry bodies were not checked because their directory identities could not be established".to_string());
+            acc.set_unknown_unreadable();
+            acc.set_incomplete();
+            return None;
+        }
+        Some(cd)
+    } else {
+        None
+    };
+    let unstable = prechecked_cd.as_ref().and_then(Option::as_ref).map(|dir| unstable_collided_names(dir, &collided_names)).unwrap_or_default();
     let mut entries = Vec::new();
     let mut total: u64 = 0;
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
@@ -783,17 +796,22 @@ pub(crate) fn read(bytes: &[u8], acc: &mut Acc) -> Option<ReadPackage> {
         }
     }
 
-    let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, acc.limits.entries, acc);
-    unknown_unreadable |= directory_disagreement;
-    if directory_disagreement {
-        // The reader may have retained an arbitrary decoded-name twin. Even a
-        // source-local finding would attribute that record's contents to an
-        // unproven part identity, so do not inspect the selected bodies.
-        acc.note("the selected entry bodies were not checked because their directory identities could not be established".to_string());
-        acc.set_unknown_unreadable();
-        acc.set_incomplete();
-        return None;
-    }
+    let cd = if let Some(cd) = prechecked_cd {
+        cd
+    } else {
+        let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, acc.limits.entries, false, acc);
+        unknown_unreadable |= directory_disagreement;
+        if directory_disagreement {
+            // The reader may have retained an arbitrary decoded-name twin. Even a
+            // source-local finding would attribute that record's contents to an
+            // unproven part identity, so do not inspect the selected bodies.
+            acc.note("the selected entry bodies were not checked because their directory identities could not be established".to_string());
+            acc.set_unknown_unreadable();
+            acc.set_incomplete();
+            return None;
+        }
+        cd
+    };
     let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
     let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
@@ -1494,10 +1512,16 @@ struct CentralDirectory<'a> {
 }
 
 /// Reject disputed directory identities before deriving duplicates or absence from them.
+///
+/// On case-colliding archives (`collided`), competing earlier footers are never cleared via the
+/// position-sensitive final-entry payload exception (`competing_footers_unreachable`), so swapping
+/// central-directory records or entry order within the EOCD search window cannot flip directory
+/// agreement; non-colliding archives keep the exact `round23` clearance rule unchanged.
 fn reader_checked_directory<'a>(
     bytes: &'a [u8],
     zip: &zip::ZipArchive<Cursor<&[u8]>>,
     limit: usize,
+    collided: bool,
     acc: &mut Acc,
 ) -> (Option<CentralDirectory<'a>>, bool) {
     let selection = find_eocd(bytes);
@@ -1505,7 +1529,8 @@ fn reader_checked_directory<'a>(
     let reader_matches = cd.as_ref().is_some_and(|dir| dir.consistent && directory_matches_reader(dir, zip));
     let disputed = selection.as_ref().is_some_and(|selected| {
         selected.disputed
-            && !(selected.exact_end
+            && !(!collided
+                && selected.exact_end
                 && reader_matches
                 && cd.as_ref().is_some_and(|dir| !dir.truncated && competing_footers_unreachable(bytes, selected, dir)))
     });

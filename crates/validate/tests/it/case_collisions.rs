@@ -250,6 +250,25 @@ fn encoded_space_target_alignment_is_entry_order_independent() {
             assert_all_permutations_invariant(&reports, &format!("encoded alignment target={target} stored={stored:?}"));
         }
     }
+
+    // Directly pin first-wins target alignment (L1): an uppercase encoded target `S%20x.xml` must
+    // align to the first-wins sorted spelling `word/s%20x.xml`, not overwrite to `word/S%20x.xml`.
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/s%20x.xml", "application/xml")]));
+    base.set_doc_rels(&rel("rHdr", "header", "S%20x.xml"));
+    let hdr = format!(r#"<w:hdr {NS}/>"#).into_bytes();
+    let reports = validate_cd_permutations(&base, &[("word/s%20x.xml", hdr.clone()), ("word/S%20x.xml", hdr)]);
+    assert_all_permutations_invariant(&reports, "encoded alignment first-wins spelling");
+    assert!(
+        reports[0].findings.iter().any(|f| f.rule == "REL-TYPED" && f.message.contains("word/s%20x.xml")),
+        "expected REL-TYPED target aligned to first-wins spelling word/s%20x.xml: {:?}",
+        reports[0].findings
+    );
+    assert!(
+        !reports[0].findings.iter().any(|f| f.rule == "REL-TYPED" && f.message.contains("word/S%20x.xml")),
+        "encoded target must not align last-wins to word/S%20x.xml: {:?}",
+        reports[0].findings
+    );
 }
 
 /// S1: exact duplicates inside a case-colliding group are treated as unavailable so the ZIP
@@ -559,5 +578,179 @@ fn duplicated_backslash_case_twin_does_not_invent_ct_undeclared() {
         file_reports[0].findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/A.bin")),
         "duplicated non-directory twin must remain registered as a file part: {:?}",
         file_reports[0].findings
+    );
+}
+
+/// S1 (M1): a stored nested ZIP inside a case-colliding archive must not clear the outer EOCD
+/// dispute based on which record sits last in the central directory or local stream, while
+/// non-colliding archives preserve the exact `round23` central-and-physically-last clearance rule.
+#[test]
+fn stored_nested_zip_with_case_twins_is_order_independent() {
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream")], &[]));
+    let inner_zip = build_with_cd_order(&[Record::new("inside", 0, b"x")], &[0]);
+
+    let assert_disputed_incomplete = |r: &Report, label: &str| {
+        assert_eq!(r.verdict, Verdict::Incomplete, "{label}: expected Incomplete: {r:?}");
+        assert!(r.findings.is_empty(), "{label}: disputed directory must not emit findings: {:?}", r.findings);
+        assert_eq!(r.checks_run.len(), 1, "{label}: expected only PKG-NOT-ZIP check: {:?}", r.checks_run);
+        assert!(
+            r.coverage_notes.iter().any(|n| n.contains("selection or decoded names disagree")),
+            "{label}: missing directory disagreement note: {:?}",
+            r.coverage_notes
+        );
+        assert!(
+            r.coverage_notes.iter().any(|n| n.contains("selected entry bodies were not checked")),
+            "{label}: missing unchecked-bodies note: {:?}",
+            r.coverage_notes
+        );
+    };
+
+    // 1. Astra M1 reproduction: fixed local headers/payloads, swap only the last two CD records.
+    {
+        let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        records.push(Record::new("word/a.bin", 0, b"a"));
+        records.push(Record::new("word/A.bin", 0, &inner_zip));
+        let cd_a_last = build_with_cd_order(&records, &[0, 1, 2, 3, 4, 5]);
+        let cd_lower_last = build_with_cd_order(&records, &[0, 1, 2, 3, 5, 4]);
+        for (label, bytes) in [("CD tail [a.bin, A.bin]", &cd_a_last), ("CD tail [A.bin, a.bin]", &cd_lower_last)] {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
+            assert_eq!(archive.len(), 6, "{label}: zip reader must see all 6 entries");
+            for i in 0..archive.len() {
+                let mut f = archive.by_index(i).unwrap();
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+            }
+        }
+        let r_a_last = validate_bytes(&cd_a_last);
+        let r_lower_last = validate_bytes(&cd_lower_last);
+        assert_reports_identical(&r_a_last, &r_lower_last, "M1 swapped case-twin CD tail with stored nested ZIP");
+        assert_disputed_incomplete(&r_a_last, "M1 CD tail [a.bin, A.bin]");
+    }
+
+    // 2. Ordinary-bytes control of identical length: both CD orders Fail with only PKG-CASE-COLLISION.
+    {
+        let plain = vec![b'z'; inner_zip.len()];
+        let reports = validate_cd_permutations(&base, &[("word/a.bin", b"a".to_vec()), ("word/A.bin", plain)]);
+        assert_all_permutations_invariant(&reports, "M1 ordinary-bytes control");
+        assert_eq!(reports[0].findings.len(), 1, "expected only PKG-CASE-COLLISION: {:?}", reports[0].findings);
+        assert_eq!(reports[0].checks_run.len(), 58, "{:?}", reports[0].checks_run);
+    }
+
+    // 3. Swapping BOTH local headers and central records of the case twins stays order-independent.
+    {
+        let mut fwd_records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        fwd_records.push(Record::new("word/a.bin", 0, b"a"));
+        fwd_records.push(Record::new("word/A.bin", 0, &inner_zip));
+        let mut rev_records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        rev_records.push(Record::new("word/A.bin", 0, &inner_zip));
+        rev_records.push(Record::new("word/a.bin", 0, b"a"));
+        let r_fwd = validate_bytes(&build_with_cd_order(&fwd_records, &[0, 1, 2, 3, 4, 5]));
+        let r_rev = validate_bytes(&build_with_cd_order(&rev_records, &[0, 1, 2, 3, 4, 5]));
+        assert_reports_identical(&r_fwd, &r_rev, "M1 full local+CD swap with stored nested ZIP");
+        assert_disputed_incomplete(&r_fwd, "M1 full local+CD swap");
+    }
+
+    // 4. Unrelated stored nested ZIP alongside case twins: all 6 CD permutations stay identical.
+    {
+        let reports = validate_cd_permutations(
+            &base,
+            &[("word/a.bin", b"a".to_vec()), ("word/A.bin", b"b".to_vec()), ("word/embeddings/pkg.bin", inner_zip.clone())],
+        );
+        assert_eq!(reports.len(), 6);
+        assert_disputed_incomplete(&reports[0], "unrelated nested ZIP with case twins");
+        for (idx, other) in reports.iter().enumerate().skip(1) {
+            assert_reports_identical(&reports[0], other, &format!("unrelated nested ZIP with case twins (0 vs {idx})"));
+        }
+    }
+
+    // 5. Non-colliding control: preserves central-and-physically-last clearance (Pass) and keeps
+    //    CD-swapped non-colliding Q4 disputed (Incomplete), maintaining Invariant 4.
+    {
+        let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        records.push(Record::new("word/a.bin", 0, b"a"));
+        records.push(Record::new("word/b.bin", 0, &inner_zip));
+        let r_final = validate_bytes(&build_with_cd_order(&records, &[0, 1, 2, 3, 4, 5]));
+        assert_eq!(r_final.verdict, Verdict::Pass, "non-colliding final nested ZIP must still Pass: {r_final:?}");
+        assert!(r_final.findings.is_empty() && r_final.coverage_notes.is_empty(), "{r_final:?}");
+        let r_swapped = validate_bytes(&build_with_cd_order(&records, &[0, 1, 2, 3, 5, 4]));
+        assert_disputed_incomplete(&r_swapped, "non-colliding CD-swapped nested ZIP stays disputed");
+    }
+}
+
+/// S1 (m1): on an unparseable central directory (trailing data or prepended stub), colliding
+/// archives must fail directory verification before opening entries so a method-12 exact-duplicate
+/// survivor cannot leak an order-dependent unreadable-entry note.
+#[test]
+fn unparseable_directory_with_duplicated_case_twins_is_order_independent() {
+    let base = Doc::minimal();
+    let mut recs: Vec<(&str, u16, &[u8])> = base.entries.iter().map(|(n, b)| (n.as_str(), 0u16, b.as_slice())).collect();
+    let fixed_len = recs.len();
+    recs.push(("word/a.bin", 0, b"a"));
+    recs.push(("word/A.bin", 0, b"b"));
+    recs.push(("word/A.bin", 12, b"c"));
+    let tail: Vec<usize> = (fixed_len..recs.len()).collect();
+
+    for (label, wrap) in [
+        (
+            "trailing byte",
+            (|z: Vec<u8>| {
+                let mut out = z;
+                out.push(b'x');
+                out
+            }) as fn(Vec<u8>) -> Vec<u8>,
+        ),
+        (
+            "prepended stub",
+            (|z: Vec<u8>| {
+                let mut out = vec![b'x'];
+                out.extend(z);
+                out
+            }) as fn(Vec<u8>) -> Vec<u8>,
+        ),
+    ] {
+        let reports: Vec<Report> = permutations(&tail)
+            .into_iter()
+            .map(|p| {
+                let mut order: Vec<usize> = (0..fixed_len).collect();
+                order.extend(p);
+                validate_bytes(&wrap(build_with_cd_order_and_methods(&recs, &order)))
+            })
+            .collect();
+        assert_eq!(reports.len(), 6);
+        assert_eq!(reports[0].verdict, Verdict::Incomplete, "{label}: {:?}", reports[0]);
+        assert!(reports[0].findings.is_empty(), "{label}: {:?}", reports[0].findings);
+        assert!(
+            reports[0].coverage_notes.iter().any(|n| n.contains("could not be parsed")),
+            "{label}: missing unparseable-directory note: {:?}",
+            reports[0].coverage_notes
+        );
+        assert!(
+            !reports[0].coverage_notes.iter().any(|n| n.contains("could not be read")),
+            "{label}: method-12 survivor note must not leak on unparseable directory: {:?}",
+            reports[0].coverage_notes
+        );
+        for (idx, other) in reports.iter().enumerate().skip(1) {
+            assert_reports_identical(&reports[0], other, &format!("m1 {label} (0 vs {idx})"));
+        }
+    }
+
+    // Control without trailing or prepended bytes: all 6 permutations agree on Fail with
+    // PKG-CASE-COLLISION and PKG-DUP-ENTRY, and no survivor read-loop note leaks.
+    let clean_reports: Vec<Report> = permutations(&tail)
+        .into_iter()
+        .map(|p| {
+            let mut order: Vec<usize> = (0..fixed_len).collect();
+            order.extend(p);
+            validate_bytes(&build_with_cd_order_and_methods(&recs, &order))
+        })
+        .collect();
+    assert_eq!(clean_reports.len(), 6);
+    assert_all_permutations_invariant(&clean_reports, "m1 clean control");
+    assert!(clean_reports[0].findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{:?}", clean_reports[0]);
+    assert!(
+        !clean_reports[0].coverage_notes.iter().any(|n| n.contains("could not be read")),
+        "clean control must not emit method-12 survivor note: {:?}",
+        clean_reports[0].coverage_notes
     );
 }
