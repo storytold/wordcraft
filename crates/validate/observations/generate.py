@@ -630,6 +630,22 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         'lib.rs',
         lambda s: s + '\nfn turbofish_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> usize { observation_contract! { rules: "-"; collections: "-"; scope: "turbofish polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); usize::from(reached.contains(a) && !reached.contains::<PartId>(b)) }\n',
     )
+    mutations['statement debug_assert negated membership alongside positive use'] = (
+        'lib.rs',
+        lambda s: s + '\nfn stmt_assert_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> usize { observation_contract! { rules: "-"; collections: "-"; scope: "stmt debug_assert polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); debug_assert!(!reached.contains(b)); usize::from(reached.contains(a)) }\n',
+    )
+    mutations['statement matches guard negated membership alongside positive use'] = (
+        'lib.rs',
+        lambda s: s + '\nfn stmt_matches_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "stmt matches polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { matches!(x, _ if { return !reached.contains(x) }); false }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['boolean comparison negated membership alongside positive use'] = (
+        'lib.rs',
+        lambda s: s + '\nfn cmp_false_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "cmp false polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.contains(x) == false; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['local boolean alias negated membership alongside positive use'] = (
+        'lib.rs',
+        lambda s: s + '\nfn local_not_polarity_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "local not polarity test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let found = reached.contains(x); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
     return mutations
 
 
@@ -764,6 +780,7 @@ MUTATION_INVENTORY = (
     'async destructured closure',
     'attribute macro on definition',
     'attribute macro on item invocation',
+    'boolean comparison negated membership alongside positive use',
     'closure argument with nested pattern',
     'closure pattern after associated-type constraint',
     'closure pattern with attributes and comments',
@@ -793,6 +810,7 @@ MUTATION_INVENTORY = (
     'immediately invoked destructured closure',
     'impl callback initializer',
     'let-bound destructured closure',
+    'local boolean alias negated membership alongside positive use',
     'macro-captured collection field',
     'macro-generated consumer',
     'missing fallback',
@@ -817,6 +835,8 @@ MUTATION_INVENTORY = (
     'standard macro alias shadow',
     'standard macro import shadow',
     'standard macro shadow hides consuming expansion',
+    'statement debug_assert negated membership alongside positive use',
+    'statement matches guard negated membership alongside positive use',
     'static callback body',
     'static fn-pointer destructured closure',
     'turbofish negated membership alongside positive use',
@@ -1016,6 +1036,10 @@ EXPECTED_REJECTIONS = {
     'mixed positive and negated membership on same receiver': 'lib.rs::mixed_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
     'parenthesized negated membership alongside positive use': 'lib.rs::paren_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
     'turbofish negated membership alongside positive use': 'lib.rs::turbofish_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
+    'statement debug_assert negated membership alongside positive use': 'lib.rs::stmt_assert_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
+    'statement matches guard negated membership alongside positive use': 'lib.rs::stmt_matches_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
+    'boolean comparison negated membership alongside positive use': 'lib.rs::cmp_false_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
+    'local boolean alias negated membership alongside positive use': 'lib.rs::local_not_polarity_probe: raw membership reached bypasses CompleteSet or undeclared structural scope',
 }
 
 def inventory_check(actual, expected, kind):
@@ -1035,7 +1059,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 143 or inventory_digest() != 'bdcdcc50bb05523ceaad6b83ead6b66cbbd29653eaa7cf272e78b0829b038cdf':
+    if len(MUTATION_INVENTORY) != 147 or inventory_digest() != 'f105c3ae024000dd693e0f6bb2742687c9fb43469787f7b734eee786331305f5':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 

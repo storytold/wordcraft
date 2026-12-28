@@ -102,6 +102,10 @@ struct Origin {
     limits: bool,
     prefix: bool,
     membership: bool,
+    /// When this value originates from `contains`/`contains_key` on a raw collection, the
+    /// normalized receiver name so negated local aliases and boolean comparisons are audited
+    /// independently of the enclosing function's return type.
+    raw_contains_recv: Option<String>,
 }
 
 fn resolution_type(text: &str) -> bool {
@@ -131,7 +135,6 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
         negative: false,
         accessors: vec![],
         scrub_paths: vec![],
-        positive_membership: vec![],
         membership_calls: vec![],
         scalar_reads: vec![],
         callable_context: 0,
@@ -158,7 +161,7 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
         }
     }
     audit.visit_block(block);
-    json!({"issues":audit.issues,"lookups":audit.calls,"state_predicates":audit.state_predicates,"accessors":audit.accessors,"scrub_paths":audit.scrub_paths,"positive_membership":audit.positive_membership,"membership_calls":audit.membership_calls,"scalar_reads":audit.scalar_reads})
+    json!({"issues":audit.issues,"lookups":audit.calls,"state_predicates":audit.state_predicates,"accessors":audit.accessors,"scrub_paths":audit.scrub_paths,"membership_calls":audit.membership_calls,"scalar_reads":audit.scalar_reads})
 }
 fn unwrap_receiver(mut expr: &Expr) -> &Expr {
     loop {
@@ -198,7 +201,6 @@ struct Flow {
     negative: bool,
     accessors: Vec<String>,
     scrub_paths: Vec<String>,
-    positive_membership: Vec<String>,
     membership_calls: Vec<(String, bool)>,
     scalar_reads: Vec<String>,
     callable_context: usize,
@@ -215,6 +217,9 @@ impl Flow {
     fn merge_origins(&self, values: impl IntoIterator<Item = Origin>) -> Origin {
         let mut result = Origin::default();
         for v in values {
+            if result.raw_contains_recv.is_none() {
+                result.raw_contains_recv = v.raw_contains_recv;
+            }
             result.prefix |= v.prefix;
             result.raw |= v.raw;
             result.outcome |= v.outcome;
@@ -279,10 +284,18 @@ impl Flow {
                     Some(n) if lookup(n) => Origin { outcome: true, ..Origin::default() },
                     _ => {
                         let mut value = self.merge_origins(c.args.iter().map(|arg| self.origin(arg)));
-                        if let Expr::Path(p) = c.func.as_ref()
-                            && matches!(last(&self.path(p)), "contains" | "contains_key" | "get" | "any")
-                        {
-                            value.membership |= value.prefix || value.raw;
+                        if let Expr::Path(p) = c.func.as_ref() {
+                            let path = self.path(p);
+                            let name = last(&path);
+                            if matches!(name, "contains" | "contains_key" | "get" | "any") {
+                                value.membership |= value.prefix || value.raw;
+                            }
+                            if matches!(name, "contains" | "contains_key")
+                                && let Some(recv_arg) = c.args.first()
+                                && self.origin(recv_arg).raw
+                            {
+                                value.raw_contains_recv = Some(receiver_name(recv_arg));
+                            }
                         }
                         value
                     }
@@ -308,7 +321,12 @@ impl Flow {
                 match ident(&m.method).as_str() {
                     "prefix" => Origin { prefix: true, ..Origin::default() },
                     "into_complete_set" | "is_complete" | "missing" => Origin::default(),
-                    "contains" | "contains_key" | "any" | "all" | "get" | "find" | "is_none" | "is_some" | "is_some_and" => {
+                    "contains" | "contains_key" => Origin {
+                        membership: origin.prefix || origin.raw,
+                        raw_contains_recv: origin.raw.then(|| receiver_name(&m.receiver)),
+                        ..origin
+                    },
+                    "any" | "all" | "get" | "find" | "is_none" | "is_some" | "is_some_and" => {
                         Origin { membership: origin.prefix || origin.raw, ..origin }
                     }
                     _ => origin,
@@ -390,8 +408,72 @@ impl Flow {
         self.visit_expr(expr);
         self.negative = old;
     }
+    fn visit_macro_tokens(&mut self, mac: &syn::Macro) {
+        let name = tokens(&mac.path);
+        match last(&name) {
+            "matches" => {
+                struct MatchInput {
+                    expr: Expr,
+                    pat: Pat,
+                    guard: Option<Expr>,
+                }
+                impl syn::parse::Parse for MatchInput {
+                    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+                        let expr = input.parse()?;
+                        input.parse::<Token![,]>()?;
+                        let pat = Pat::parse_multi_with_leading_vert(input)?;
+                        let guard = if input.peek(Token![if]) {
+                            input.parse::<Token![if]>()?;
+                            Some(input.parse()?)
+                        } else {
+                            None
+                        };
+                        if input.peek(Token![,]) {
+                            input.parse::<Token![,]>()?;
+                        }
+                        Ok(Self { expr, pat, guard })
+                    }
+                }
+                if let Ok(m) = syn::parse2::<MatchInput>(mac.tokens.clone()) {
+                    if self.origin(&m.expr).outcome {
+                        self.pattern(&m.pat, m.guard.is_some(), false);
+                    }
+                    let negative = tokens(&m.pat) != "true" && self.origin(&m.expr).membership;
+                    self.negative_expr(&m.expr, self.negative || negative);
+                    if let Some(g) = m.guard {
+                        self.visit_expr(&g);
+                    }
+                }
+            }
+            "format" | "debug_assert" => {
+                if let Ok(args) = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(mac.tokens.clone()) {
+                    for arg in args {
+                        self.visit_expr(&arg);
+                    }
+                }
+            }
+            "vec" => {
+                let ts = &mac.tokens;
+                if let Ok(repeat) = syn::parse2::<ExprRepeat>(quote::quote!([#ts])) {
+                    self.visit_expr(&repeat.expr);
+                    self.visit_expr(&repeat.len);
+                } else if let Ok(args) = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(ts.clone()) {
+                    for arg in args {
+                        self.visit_expr(&arg);
+                    }
+                }
+            }
+            _ => {} // Syntax recognition rejects all other macros.
+        }
+    }
 }
 impl<'ast> Visit<'ast> for Flow {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        match stmt {
+            Stmt::Macro(m) => self.visit_macro_tokens(&m.mac),
+            _ => visit::visit_stmt(self, stmt),
+        }
+    }
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
         let file = File { shebang: None, attrs: vec![], items: vec![Item::Use(item.clone())] };
         self.names.aliases.extend(Names::from_file(&file).aliases);
@@ -453,8 +535,13 @@ impl<'ast> Visit<'ast> for Flow {
         if origin_here.callable.is_some() && self.callable_context == 0 {
             self.issue("tracked callable may only be invoked directly or bound to a local function value; escaping callable flow is unsupported");
         }
-        if self.negative && matches!(expr, Expr::Path(_)) && origin_here.membership && origin_here.raw && self.returns_absence {
-            self.issue("raw absence through a local boolean still requires completeness-carrying evidence");
+        if self.negative && matches!(expr, Expr::Path(_)) && origin_here.membership && origin_here.raw {
+            if self.returns_absence {
+                self.issue("raw absence through a local boolean still requires completeness-carrying evidence");
+            }
+            if let Some(recv) = &origin_here.raw_contains_recv {
+                self.membership_calls.push((recv.clone(), false));
+            }
         }
         if self.negative && origin_here.membership && origin_here.prefix {
             self.issue("negative retained-prefix membership requires CompleteSet, regardless of contract or local binding");
@@ -518,10 +605,7 @@ impl<'ast> Visit<'ast> for Flow {
                     if origin.prefix || origin.raw {
                         let recv = receiver_name(recv_arg);
                         let positive_allowed = !self.negative;
-                        self.membership_calls.push((recv.clone(), positive_allowed));
-                        if positive_allowed {
-                            self.positive_membership.push(recv);
-                        }
+                        self.membership_calls.push((recv, positive_allowed));
                     }
                 }
                 for arg in &c.args {
@@ -552,10 +636,7 @@ impl<'ast> Visit<'ast> for Flow {
                     if is_path_or_field(base) || origin.prefix || origin.raw {
                         let recv = receiver_name(base);
                         let positive_allowed = !self.negative && (origin.prefix || origin.raw);
-                        self.membership_calls.push((recv.clone(), positive_allowed));
-                        if positive_allowed {
-                            self.positive_membership.push(recv);
-                        }
+                        self.membership_calls.push((recv, positive_allowed));
                     }
                 }
                 if origin.outcome {
@@ -620,7 +701,7 @@ impl<'ast> Visit<'ast> for Flow {
             Expr::Binary(b) => {
                 let membership = |e: &Expr| {
                     let value = self.origin(e);
-                    value.membership && (value.prefix || (self.returns_absence && value.raw))
+                    value.membership && (value.prefix || value.raw_contains_recv.is_some() || (self.returns_absence && value.raw))
                 };
                 let left_member = membership(&b.left);
                 let right_member = membership(&b.right);
@@ -649,64 +730,7 @@ impl<'ast> Visit<'ast> for Flow {
                     visit::visit_expr(self, expr);
                 }
             }
-            Expr::Macro(m) => {
-                let name = tokens(&m.mac.path);
-                match last(&name) {
-                    "matches" => {
-                        struct MatchInput {
-                            expr: Expr,
-                            pat: Pat,
-                            guard: Option<Expr>,
-                        }
-                        impl syn::parse::Parse for MatchInput {
-                            fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
-                                let expr = input.parse()?;
-                                input.parse::<Token![,]>()?;
-                                let pat = Pat::parse_multi_with_leading_vert(input)?;
-                                let guard = if input.peek(Token![if]) {
-                                    input.parse::<Token![if]>()?;
-                                    Some(input.parse()?)
-                                } else {
-                                    None
-                                };
-                                if input.peek(Token![,]) {
-                                    input.parse::<Token![,]>()?;
-                                }
-                                Ok(Self { expr, pat, guard })
-                            }
-                        }
-                        if let Ok(m) = syn::parse2::<MatchInput>(m.mac.tokens.clone()) {
-                            if self.origin(&m.expr).outcome {
-                                self.pattern(&m.pat, m.guard.is_some(), false);
-                            }
-                            let negative = tokens(&m.pat) != "true" && self.origin(&m.expr).membership;
-                            self.negative_expr(&m.expr, self.negative || negative);
-                            if let Some(g) = m.guard {
-                                self.visit_expr(&g);
-                            }
-                        }
-                    }
-                    "format" | "debug_assert" => {
-                        if let Ok(args) = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(m.mac.tokens.clone()) {
-                            for arg in args {
-                                self.visit_expr(&arg);
-                            }
-                        }
-                    }
-                    "vec" => {
-                        let ts = &m.mac.tokens;
-                        if let Ok(repeat) = syn::parse2::<ExprRepeat>(quote::quote!([#ts])) {
-                            self.visit_expr(&repeat.expr);
-                            self.visit_expr(&repeat.len);
-                        } else if let Ok(args) = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(ts.clone()) {
-                            for arg in args {
-                                self.visit_expr(&arg);
-                            }
-                        }
-                    }
-                    _ => {} // Syntax recognition rejects all other expression macros.
-                }
-            }
+            Expr::Macro(m) => self.visit_macro_tokens(&m.mac),
             Expr::Assign(a) => {
                 if let Expr::Path(p) = a.left.as_ref() {
                     let old = self.origin(&a.left);
@@ -765,5 +789,40 @@ mod tests {
     fn raw_iterator_all_absence_is_rejected() {
         let issues = analyze_fn("fn f(entries: &[Entry], name: &str) -> bool { entries.iter().all(|e| e.name != name) }");
         assert!(issues.iter().any(|i| i.contains("raw absence")), "expected raw absence issue for Iterator::all: {issues:?}");
+    }
+
+    #[test]
+    fn statement_macros_and_closure_boolean_negations_record_negative_membership() {
+        let calls_of = |code: &str| {
+            let item: ItemFn = syn::parse_str(code).unwrap();
+            let names = Names::default();
+            let value = analyze(&item.sig, &item.block, &names, "lib.rs", "");
+            assert!(value.get("positive_membership").is_none(), "unused positive_membership field must be removed");
+            value["membership_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| (v[0].as_str().unwrap().to_string(), v[1].as_bool().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let stmt_matches = calls_of(
+            "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { matches!(x, _ if { return !reached.contains(x) }); false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+        );
+        assert!(stmt_matches.contains(&("reached".into(), false)), "statement matches! guard must record negative call: {stmt_matches:?}");
+
+        let stmt_assert = calls_of(
+            "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { debug_assert!(!reached.contains(id)); (usize::from(reached.contains(id)), 0) }",
+        );
+        assert!(stmt_assert.contains(&("reached".into(), false)), "statement debug_assert! must record negative call: {stmt_assert:?}");
+
+        let cmp_false = calls_of(
+            "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.contains(x) == false; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+        );
+        assert!(cmp_false.contains(&("reached".into(), false)), "== false inside closure must record negative call: {cmp_false:?}");
+
+        let local_not = calls_of(
+            "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let found = reached.contains(x); !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+        );
+        assert!(local_not.contains(&("reached".into(), false)), "local !found inside closure must record negative call: {local_not:?}");
     }
 }

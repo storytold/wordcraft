@@ -109,16 +109,56 @@ const CT_SEEN_TEXT_XML: u8 = 1 << 2;
 const CT_SEEN_INKML: u8 = 1 << 3;
 const CT_SEEN_OTHER_CUSTOM_XML: u8 = 1 << 4;
 
+/// Package-stable identity of one `[Content_Types].xml` selection entry (`Override` or `Default`),
+/// allowing callers to resolve an owner's selection once per `.rels` part and compare against
+/// targets in O(1) without re-normalizing the owner path per edge.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ManifestSelectionId(usize);
+
+/// Stable manifest entry identity and union of `scan::CAT_*` categories across all competing
+/// declarations sharing that `[Content_Types].xml` entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManifestSelection {
+    pub(crate) id: ManifestSelectionId,
+    pub(crate) declared_cats: u16,
+}
+
+#[cfg(test)]
+pub(crate) mod manifest_selection_probe {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+        static BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        CALLS.with(|c| c.set(0));
+        BYTES.with(|c| c.set(0));
+    }
+
+    pub(crate) fn record(len: usize) {
+        CALLS.with(|c| c.set(c.get() + 1));
+        BYTES.with(|c| c.set(c.get() + len));
+    }
+
+    pub(crate) fn counts() -> (usize, usize) {
+        (CALLS.with(Cell::get), BYTES.with(Cell::get))
+    }
+}
+
 /// One validated manifest entry: the normalized content-type string (`type/subtype` lowercased,
 /// `;...` parameters preserved verbatim), whether its last-wins essence denotes XML (`+xml`,
 /// `text/xml`, or `application/xml`), parse-time union flags accumulated across all declarations
 /// for the same key (for O(1) order-independent XML classification and exemption-need queries),
-/// and the union of `scan::CAT_*` `(target-mismatch, owner-role)` categories declared for that key.
+/// the union of `scan::CAT_*` `(target-mismatch, owner-role)` categories declared for that key,
+/// and a package-stable selection entry ID.
 struct ContentTypeEntry {
     value: String,
     is_xml: bool,
     flags: u8,
     declared_cats: u16,
+    selection_id: usize,
 }
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
@@ -140,6 +180,7 @@ pub(crate) struct ContentTypes {
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
     pub dup_overrides: BTreeSet<String>,
+    next_selection_id: usize,
 }
 
 impl ContentTypes {
@@ -296,15 +337,14 @@ impl ContentTypes {
         need
     }
 
-    /// Bitmask of `scan::CAT_*` categories across all selecting manifest declarations for `part`
-    /// on a complete manifest, plus whether the selecting declaration came from an `Override`
-    /// (`true`) or a `Default` (`false`). Returns `None` when the manifest is incomplete or `part`
-    /// is undeclared.
-    pub(crate) fn declared_cats_and_is_override(&self, part: &str) -> Option<(u16, bool)> {
+    /// Stable manifest entry identity and union of `scan::CAT_*` categories across all selecting
+    /// declarations for `part` on a complete manifest. Returns `None` when the manifest is
+    /// incomplete or `part` is undeclared.
+    pub(crate) fn selection_of(&self, part: &str) -> Option<ManifestSelection> {
         observation_contract! {
             rules: "-";
             collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
-            scope: "union of CAT_* manifest categories and Override-vs-Default selection kind for one package part";
+            scope: "stable manifest entry identity and union of CAT_* manifest categories for one package part";
             loss: "incomplete manifest or undeclared part";
             fallback: "return None when manifest is incomplete or part is undeclared";
             package_loss: "independent";
@@ -313,30 +353,14 @@ impl ContentTypes {
         if self.incomplete {
             return None;
         }
+        #[cfg(test)]
+        manifest_selection_probe::record(part.len());
         let part = part.trim_start_matches('/').to_ascii_lowercase();
         if let Some(entry) = self.overrides.get(&part) {
-            return Some((entry.declared_cats, true));
+            return Some(ManifestSelection { id: ManifestSelectionId(entry.selection_id), declared_cats: entry.declared_cats });
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
-        self.defaults.get(ext).map(|entry| (entry.declared_cats, false))
-    }
-
-    /// Whether two parts `a` and `b` select the exact same manifest entry (either the same
-    /// `Override` key or the same `Default` extension when neither has an `Override`) on a
-    /// complete manifest.
-    pub(crate) fn shares_selecting_entry(&self, a: &str, b: &str) -> bool {
-        let Some((_, a_override)) = self.declared_cats_and_is_override(a) else {
-            return false;
-        };
-        let Some((_, b_override)) = self.declared_cats_and_is_override(b) else {
-            return false;
-        };
-        if a_override != b_override {
-            return false;
-        }
-        let a_norm = a.trim_start_matches('/').to_ascii_lowercase();
-        let b_norm = b.trim_start_matches('/').to_ascii_lowercase();
-        if a_override { a_norm == b_norm } else { a_norm.rsplit_once('.').map(|(_, e)| e) == b_norm.rsplit_once('.').map(|(_, e)| e) }
+        self.defaults.get(ext).map(|entry| ManifestSelection { id: ManifestSelectionId(entry.selection_id), declared_cats: entry.declared_cats })
     }
 }
 
@@ -2931,8 +2955,12 @@ fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
         if let Some(curr) = map.get_mut(&pending.key) {
             curr.flags |= prev.flags;
             curr.declared_cats |= prev.declared_cats;
+            curr.selection_id = prev.selection_id;
         }
         dups.insert(pending.key);
+    } else if let Some(curr) = map.get_mut(&pending.key) {
+        ct.next_selection_id += 1;
+        curr.selection_id = ct.next_selection_id;
     }
 }
 
@@ -3098,7 +3126,7 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
             _ => crate::scan::CAT_OTHER,
         }
     };
-    Some(ContentTypeEntry { value, is_xml, flags, declared_cats })
+    Some(ContentTypeEntry { value, is_xml, flags, declared_cats, selection_id: 0 })
 }
 
 /// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.

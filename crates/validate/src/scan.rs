@@ -472,6 +472,18 @@ fn cats_to_story_role_alts(cats: u16) -> u8 {
     alts
 }
 
+/// Order-independent combined-exemption overflow summary (skipped `w:contentPart` + native
+/// `w14:contentPart`) for one owner across all manifest selections.
+#[derive(Default)]
+pub(crate) struct OwnerExemptionBudget {
+    /// True when the minimum retained count over every manifest declaration order exceeds `cap`.
+    pub(crate) always_overflows: bool,
+    /// Per manifest selection entry, bitmask of `REL_NEED_SKIPPED_CP` / `REL_NEED_NATIVE_INK`
+    /// indicating that choosing `text/xml` or `application/inkml+xml` on that entry pushes this
+    /// owner's combined retained exemptions above `cap`.
+    pub(crate) per_selection_overflow: HashMap<crate::package::ManifestSelectionId, u8>,
+}
+
 /// Per-relationship-ID candidacy flags and scan-local observed state stored in-place in
 /// [`CustomXmlUsageScope::rel_id_flags`], so exemption and empty-store use tracking perform zero
 /// auxiliary allocations regardless of candidate count or fact cap.
@@ -479,6 +491,7 @@ fn cats_to_story_role_alts(cats: u16) -> u8 {
 pub(crate) struct RelScopeEntry {
     pub(crate) flags: u8,
     pub(crate) seen_flavors: u8,
+    pub(crate) target_selection_id: Option<crate::package::ManifestSelectionId>,
 }
 
 /// Bit stored in [`RelScopeEntry::seen_flavors`] when an operative reference was observed on a
@@ -499,6 +512,10 @@ pub(crate) struct CustomXmlUsageScope {
     pub(crate) rel_id_flags: HashMap<RelId, RelScopeEntry>,
     /// Bitwise OR of `REL_CUSTOM_XML | REL_CT_PROPS | REL_EMPTY_STORE` across `rel_id_flags`.
     pub(crate) present_rel_kinds: u8,
+    /// Package-stable index of this owner's unique `.rels` part in `pkg.rels` (fixed-size sole-owner ID).
+    pub(crate) owner_rels_idx: Option<usize>,
+    /// Stable manifest selection entry for this owner on a complete manifest with unique `.rels`.
+    pub(crate) owner_selection_id: Option<crate::package::ManifestSelectionId>,
     /// Bitmask of `FACT_CAP_*` role predicates guaranteed by unambiguous relationship/main roles.
     pub(crate) established_role_caps: u8,
     /// Union of `CAT_*` manifest content-type categories for a uniquely reached part on a complete
@@ -512,16 +529,16 @@ pub(crate) struct CustomXmlUsageScope {
     /// sharing this owner's manifest selection entry (`Override` or `Default`).
     pub(crate) owner_key_has_rel_target: bool,
     /// Whether this owner's `dataBinding` GUIDs are consumed (established story or incoming source
-    /// of an inventory-eligible zero-byte custom XML item).
+    /// of a binding-eligible zero-byte custom XML item).
     pub(crate) track_bindings: bool,
     /// Whether this owner is an established story whose bindings are needed document-wide (not
     /// only for local empty-store targets).
     pub(crate) is_story_binding_source: bool,
-    /// For every source (story or non-story) targeting inventory-eligible empty stores: per
-    /// targeted empty item, the item's `PartId` and this owner's first-bound relationship IDs
-    /// (empty for shadowed-only internal links). Used both to drop local-only bindings when every
-    /// target is explicitly used and to propagate monotone cross-source empty-store exclusions.
-    pub(crate) empty_target_edges: Vec<(crate::ownership::PartId, Vec<RelId>)>,
+    /// For every source (story or non-story) targeting eligible empty stores: per targeted empty
+    /// item, `(item_id, first_bound_rel_ids, has_usable_identity)`. Used both to drop local-only
+    /// bindings when every usable-identity target is explicitly used and to propagate monotone
+    /// cross-source empty-store exclusions.
+    pub(crate) empty_target_edges: Vec<(crate::ownership::PartId, Vec<RelId>, bool)>,
     #[cfg(test)]
     accept_all_rel_ids: bool,
 }
@@ -618,12 +635,19 @@ impl CustomXmlUsageScope {
     /// Mark candidate `customXml` IDs as settled when no single manifest selection can both
     /// mismatch the target and leave this owner's `contentPart` pairing coverage intact (either
     /// because owner and target share a manifest key whose non-`application/xml` choices are all
-    /// capped/exempt, or because `ink_content_part_capped` invalidates pairing whenever InkML is
-    /// chosen).
-    fn settle_manifest_unviable_ids(&mut self, observed_caps: u8, ink_content_part_capped: bool, exempt: &mut ExemptTracker) {
+    /// capped/exempt, because `ink_content_part_capped` invalidates pairing whenever InkML is
+    /// chosen, or because choosing `text/xml` / `application/inkml+xml` on the target's manifest
+    /// key overflows this owner's combined exemption budget).
+    fn settle_manifest_unviable_ids(
+        &mut self,
+        observed_caps: u8,
+        ink_content_part_capped: bool,
+        exemption_budget: &OwnerExemptionBudget,
+        exempt: &mut ExemptTracker,
+    ) {
         observation_contract! {
             rules: "-";
-            collections: "field.rel_id_flags*1";
+            collections: "field.per_selection_overflow*1,field.rel_id_flags*1";
             scope: "In-place settlement of customXml candidate IDs that are unviable in every manifest declaration order";
             loss: "Incomplete manifest or non-unique owner relationships part disables coupled manifest pruning";
             fallback: "Set EXEMPT_SETTLED in-place only when every mismatching manifest choice is either exempt or invalidates owner pairing";
@@ -639,7 +663,8 @@ impl CustomXmlUsageScope {
             if (flags & REL_CUSTOM_XML) == 0 || (flags & REL_CT_PROPS) != 0 || (entry.seen_flavors & EXEMPT_SETTLED) != 0 {
                 continue;
             }
-            let effective_seen = entry.seen_flavors | if ink_unviable { REL_NEED_NATIVE_INK } else { 0 };
+            let sel_overflow = entry.target_selection_id.and_then(|id| exemption_budget.per_selection_overflow.get(&id).copied()).unwrap_or(0);
+            let effective_seen = entry.seen_flavors | sel_overflow | if ink_unviable { REL_NEED_NATIVE_INK } else { 0 };
             let unviable = if (flags & REL_SHARES_OWNER_CT_KEY) != 0 && self.declared_owner_cats != 0 {
                 all_shared_key_choices_unviable(self.declared_owner_cats, observed_caps, effective_seen)
             } else {
@@ -1078,16 +1103,27 @@ impl CustomXmlUsage {
         cap: usize,
         scope: &mut CustomXmlUsageScope,
         exempt: &mut ExemptTracker,
-        state: (bool, bool, u8, bool),
+        state: (bool, bool, u8, bool, &OwnerExemptionBudget),
     ) {
-        let (owner_local_cp_complete, empty_store_settled_by_loss, observed_caps, ink_content_part_capped) = state;
+        observation_contract! {
+            rules: "-";
+            collections: "field.per_selection_overflow*1";
+            scope: "Finalize per-part relationship IDs using owner-local completeness, coupled manifest unviability, and settled exemptions";
+            loss: "Examined prefix event bound or local relationship-ID fact cap";
+            fallback: "Settle manifest-unviable customXml IDs, compact or run at most one bounded prefix recovery pass, and drop unusable IDs before admission";
+            package_loss: "independent";
+        }
+
+        let (owner_local_cp_complete, empty_store_settled_by_loss, observed_caps, ink_content_part_capped, exemption_budget) = state;
         if !scope.track_rel_ids() {
             self.clear_rel_ids(false);
             self.type_ids_capped = false;
             return;
         }
-        if owner_local_cp_complete && (ink_content_part_capped || (scope.has_shared_ct_key && observed_caps != 0)) {
-            scope.settle_manifest_unviable_ids(observed_caps, ink_content_part_capped, exempt);
+        if owner_local_cp_complete
+            && (ink_content_part_capped || !exemption_budget.per_selection_overflow.is_empty() || (scope.has_shared_ct_key && observed_caps != 0))
+        {
+            scope.settle_manifest_unviable_ids(observed_caps, ink_content_part_capped, exemption_budget, exempt);
         }
         let type_mask = REL_CT_PROPS | if owner_local_cp_complete { REL_CUSTOM_XML } else { 0 };
         let try_empty = !empty_store_settled_by_loss && scope.has_kind(REL_EMPTY_STORE);
@@ -2337,18 +2373,19 @@ fn eof_malformed_reason(unclosed: bool, root_count: usize) -> Option<String> {
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     let mut scope = CustomXmlUsageScope::all();
     let mut out = scan_part_with_usage(part, text, role, &mut scope, acc);
+    let empty_budget = OwnerExemptionBudget::default();
     out.custom_xml_usage.finalize_rel_ids(
         (text, out.observed_prefix_events),
         acc.limits.facts,
         &mut scope,
         &mut out.exempt_tracker,
-        (out.syntax_complete, !out.syntax_complete, out.fact_cap_causes | out.alt_fact_cap_causes, out.ink_content_part_capped),
+        (out.syntax_complete, !out.syntax_complete, out.fact_cap_causes | out.alt_fact_cap_causes, out.ink_content_part_capped, &empty_budget),
     );
     out
 }
 
 fn alt_role_probes_for(scope: &CustomXmlUsageScope) -> u8 {
-    let uncappable_non_story = CAT_APP_XML | CAT_TEXT_XML | CAT_OTHER | if scope.owner_key_has_rel_target { 0 } else { CAT_INKML };
+    let uncappable_non_story = CAT_APP_XML | CAT_OTHER | if scope.owner_key_has_rel_target { 0 } else { CAT_TEXT_XML | CAT_INKML };
     if scope.has_shared_ct_key || (scope.declared_owner_cats & uncappable_non_story) == 0 {
         cats_to_story_role_alts(scope.declared_owner_cats)
     } else {
