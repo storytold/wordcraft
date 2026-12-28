@@ -331,6 +331,26 @@ fn ambiguous_numeric_label_join_keeps_the_cached_full_context() {
     assert_eq!(got, ["1.1.1", "1"]);
 }
 
+/// A parent's period does not separate it from a bare numeric child label.
+#[test]
+fn parent_period_does_not_join_a_bare_numeric_child() {
+    let mut s = open(
+        &[
+            para(Some((1, 0)), &text("First")),
+            para(Some((1, 0)), &text("Second")),
+            para(Some((1, 1)), &marked("_Target", 69, "Target")),
+            para(None, &field(r"REF _Target \w", "STALE")),
+            para(None, &field(r"REF _Target \n", "STALE")),
+        ]
+        .concat(),
+    );
+    let abs = std::sync::Arc::make_mut(&mut s.doc.numbering).abstracts.iter_mut().find(|a| a.id == 0).unwrap();
+    abs.levels[1].text = "%2".into();
+    s.run("references.updateFields", &json!({"all":true})).unwrap();
+    let got: Vec<_> = fields(&s).into_iter().map(|(_, s)| s).collect();
+    assert_eq!(got, ["STALE", "1"]);
+}
+
 /// Reusing the lookup keeps the first body bookmark even with duplicate names and many updates.
 #[test]
 fn repeated_numeric_refs_keep_the_first_body_bookmark() {
