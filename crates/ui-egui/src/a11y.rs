@@ -21,7 +21,7 @@ use egui::Rect;
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::TextDirection;
 use wordcraft_doc::{Document, Path, Pos, StoryRef};
-use wordcraft_layout::para::ClKind;
+use wordcraft_layout::para::{ClKind, result_rtl};
 use wordcraft_layout::{DocLayout, LineEnd, ParaLayout, Placed};
 
 use craft::pages::ui::PlacedPage;
@@ -272,7 +272,13 @@ impl<'a, 'o> Walk<'a, 'o> {
                 let text: String = text.chars().take(MAX_RUN).collect();
                 let count = text.chars().count();
                 let link = links.iter().find(|(r, _)| r.contains(&cl.start)).map(|(_, u)| u.clone());
-                let rtl = if cl.kind == ClKind::LineBreak { line.rtl } else { line.cl_rtl(k) };
+                // A field result is drawn on its own, in the direction of its text, whatever the
+                // placeholder cluster's level is: "12" reads left to right in a right-to-left paragraph.
+                let rtl = match (cl.kind, shown) {
+                    (ClKind::LineBreak, _) => line.rtl,
+                    (_, Some(s)) => result_rtl(s, line.cl_rtl(k)),
+                    (_, None) => line.cl_rtl(k),
+                };
                 if (rtl != cur.rtl || link != cur.link || cur.chars.len() + count > MAX_RUN) && !cur.chars.is_empty() {
                     flush(&mut cur, &mut pieces, &mut runs, false);
                 }
@@ -614,6 +620,28 @@ mod tests {
             assert_eq!(widths.len(), positions.len());
             assert!(positions.iter().zip(&widths).all(|(p, w)| *w > 0.0 && *p >= 0.0 && p + w <= extent + 0.01), "{text} inside {bounds:?}");
         }
+    }
+
+    /// A field result is drawn in the direction of its own text: digits read left to right in a right-to-left
+    /// paragraph, so the first digit's box is on the left of the second's.
+    #[test]
+    fn a_numeric_field_result_in_a_right_to_left_paragraph_reads_left_to_right() {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+        for (cmd, p) in
+            [("para.rtl", json!({})), ("text.insert", json!({"text": "אבג "})), ("insert.field", json!({"instr": "AUTHOR", "result": "12"}))]
+        {
+            app.run(cmd, p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let f = shown(&Rc::new(RefCell::new(app)), None);
+        let tree = f.tree();
+        let runs = tree.with_role(role(accesskit::Role::TextRun));
+        let key = runs.iter().copied().find(|k| tree.value_of(*k).is_some_and(|s| s.contains("12"))).expect("the field result");
+        let (direction, positions, widths) = tree.run_of(key).expect("run with character spans");
+        assert_eq!(direction, RunDirection::LeftToRight, "{:?}", tree.value_of(key));
+        assert!(positions.len() >= 2 && positions.windows(2).all(|p| p[0] < p[1]), "{positions:?}");
+        assert!(widths.iter().all(|w| *w > 0.0), "{widths:?}");
+        let hebrew = runs.iter().copied().find(|k| tree.value_of(*k).is_some_and(|s| s.contains("אבג"))).expect("the Hebrew text");
+        assert_eq!(tree.run_of(hebrew).map(|r| r.0), Some(RunDirection::RightToLeft));
     }
 
     /// #1119: a magnifier keeps the caret in view by the box of the character after it. On an empty line

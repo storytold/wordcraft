@@ -1,7 +1,7 @@
 //! Right-to-left and bidirectional layout: Persian paragraphs, mixed Persian/Latin lines,
 //! numbers and punctuation, caret and selection geometry.
 
-use crate::para::{bidi_levels, visual_order};
+use crate::para::{bidi_levels, result_rtl, visual_order};
 #[allow(unused_imports)]
 use crate::*;
 use wordcraft_doc::props::{Align, ParaProps};
@@ -67,6 +67,19 @@ fn visual_order_follows_uax9_rule_l2() {
     assert_eq!(visual_order(&[]), Vec::<usize>::new());
     // Hostile levels never panic.
     assert_eq!(visual_order(&[125, 0, 125]).len(), 3);
+}
+
+/// A field result reads in the direction of its own text, not of the paragraph around it.
+#[test]
+fn a_field_result_reads_in_its_own_direction() {
+    assert!(!result_rtl("12", true), "digits read left to right in a right-to-left paragraph");
+    assert!(!result_rtl("۱۴۰۳", true), "so do Persian digits");
+    assert!(result_rtl("אבג", false), "Hebrew reads right to left in a left-to-right paragraph");
+    assert!(!result_rtl("abc", true));
+    assert!(result_rtl("12 אבג", false), "the first strong letter sets the direction");
+    assert!(result_rtl("()", true), "without a strong letter or digit the text around decides");
+    assert!(!result_rtl("()", false));
+    assert!(!result_rtl("", true));
 }
 
 #[test]

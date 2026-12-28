@@ -27,7 +27,7 @@ mod paragraph;
 mod proof;
 mod tabs;
 
-pub use bidi::{bidi_levels, visual_order};
+pub use bidi::{bidi_levels, result_rtl, visual_order};
 #[cfg(test)]
 pub(crate) use builder::is_times_twin;
 pub(crate) use builder::{cluster_face, draws_all, left_out};

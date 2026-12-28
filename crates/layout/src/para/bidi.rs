@@ -26,6 +26,18 @@ pub(super) fn strong_rtl(c: char) -> Option<bool> {
     }
 }
 
+/// Does a field result's `text` read right to left as it is drawn? The result is laid out on its
+/// own, in the direction of its first strong letter, else of the text `around` it (`true`: right
+/// to left); so digits read left to right even in a right-to-left paragraph, and Hebrew reads
+/// right to left even in a left-to-right one. Without a strong letter the first character's own
+/// level decides.
+pub fn result_rtl(text: &str, around: bool) -> bool {
+    if let Some(strong) = text.chars().find_map(strong_rtl) {
+        return strong;
+    }
+    bidi_levels(text, around).first().is_some_and(|l| l % 2 == 1)
+}
+
 /// Bidi embedding levels per byte of `text` (UAX #9 rules up to I2), or empty when the
 /// paragraph is left to right and has no right-to-left characters.
 pub fn bidi_levels(text: &str, rtl_para: bool) -> Vec<u8> {
