@@ -221,7 +221,7 @@ impl Audit {
         self.units.push(json!({"name":name,"header":header,"body":body}));
     }
     fn function(&mut self, sig: &Signature, block: &Block) {
-        let semantic = semantics::analyze(sig, block, &self.names, &self.file, &self.self_type);
+        let semantic = semantics::analyze(sig, block, &self.names, &self.file, &self.self_type, self.in_unit == 0);
         self.units.push(json!({"name":ident(&sig.ident),"header":tokens(sig),"body":tokens(block),"semantic":semantic}));
         self.in_unit += 1;
         self.scope.push(format!("<function {}>", ident(&sig.ident)));
@@ -233,7 +233,7 @@ impl Audit {
     fn initializer(&mut self, name: &proc_macro2::Ident, ty: &Type, expr: &Expr) {
         let sig: Signature = syn::parse_quote!(fn initializer());
         let block: Block = syn::parse_quote!({ #expr });
-        let semantic = semantics::analyze(&sig, &block, &self.names, &self.file, &self.self_type);
+        let semantic = semantics::analyze(&sig, &block, &self.names, &self.file, &self.self_type, false);
         self.units.push(json!({"name":format!("<initializer {}>", ident(name)),"header":tokens(ty),"body":tokens(expr),"semantic":semantic}));
         self.in_unit += 1;
         self.visit_type(ty);
@@ -266,6 +266,12 @@ impl Audit {
     }
 }
 impl<'ast> Visit<'ast> for Audit {
+    fn visit_block(&mut self, block: &'ast Block) {
+        let saved = self.names.clone();
+        self.names.record_block_items(block);
+        visit::visit_block(self, block);
+        self.names = saved;
+    }
     fn visit_type_param_bound(&mut self, bound: &'ast TypeParamBound) {
         match bound {
             TypeParamBound::Trait(_) | TypeParamBound::Lifetime(_) => visit::visit_type_param_bound(self, bound),

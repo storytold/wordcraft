@@ -1246,6 +1246,122 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         'lib.rs',
         lambda s: s + '\nfn r25_range_count_next_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r25 range count next test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let n = reached.range(x..=x).count(); (0..n).next().is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
     )
+    mutations['26.2 package nested struct Entry fn decoded get is_none'] = (
+        'package.rs',
+        lambda s: s + '\ntype R26Reach = std::collections::BTreeSet<crate::PartId>;\npub(crate) fn r26_nested_entry_probe(r: &R26Reach, id: &crate::PartId) -> bool { observation_contract! { rules: "-"; collections: "-"; scope: "r26 nested entry test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } struct Entry<T = R26Reach> { decoded: T } fn q(e: &Entry, id: &crate::PartId) -> bool { e.decoded.get(id).is_none() } q(&Entry { decoded: r.clone() }, id) }\n',
+    )
+    mutations['26.3 slice fill Some raw collection then get is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_slice_fill_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 slice fill test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut arr = [None]; arr.fill(Some(&reached)); arr[0].unwrap().get(x).is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.3 Vec extend_from_slice raw collection then get is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_extend_from_slice_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 extend_from_slice test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut arr = vec![]; arr.extend_from_slice(&[&reached]); arr[0].get(x).is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.3 slice copy_from_slice raw collection then get is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_copy_from_slice_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 copy_from_slice test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut arr = [None]; arr.copy_from_slice(&[Some(&reached)]); arr[0].unwrap().get(x).is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.3 OnceCell get_or_init raw collection then get is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_once_cell_init_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 once cell test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let cell = std::cell::OnceCell::new(); let _ = cell.get_or_init(|| &reached); cell.get().unwrap().get(x).is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.4 Some map returning raw collection then is_some_and is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_some_map_raw_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 some map raw test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| Some(()).map(|_| &reached).is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.4 true then_some raw collection then unwrap get is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_then_some_raw_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 then_some raw test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| true.then_some(&reached).unwrap().get(x).is_none(); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.4 once_with returning raw collection then any is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_once_with_raw_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 once_with raw test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| std::iter::once_with(|| &reached).any(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.4 filter_map returning Some raw collection then any is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_filter_map_raw_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 filter_map raw test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| [()].into_iter().filter_map(|_| Some(&reached)).any(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.5 for m in mark array true then m inside raw if'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_for_mark_then_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 for mark then test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let mark = || found = true; if reached.contains(x) { for m in [mark] { true.then(m); } } !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.5 for m in mark array once_with m next inside raw if'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_for_mark_once_with_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 for mark once_with test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let mark = || found = true; if reached.contains(x) { for m in [mark] { std::iter::once_with(m).next(); } } !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.6 block-scoped q try followed by found true'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_block_try_escape_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 block try escape test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let mut h = || { { let q = reached.get(x); q?; } found = true; Some(()) }; let _ = h(); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.6 tuple same-statement try and found true'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_tuple_try_escape_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 tuple try escape test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let mut h = || { let _ = (reached.get(x)?, found = true); Some(()) }; let _ = h(); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.6 macro vec try followed by found true'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_macro_vec_try_escape_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 macro vec try escape test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let mut h = || { let _ = vec![reached.get(x)?]; found = true; Some(()) }; let _ = h(); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.7 lowercase const absent in matches Some absent'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_lowercase_const_pat_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 lowercase const pat test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { const absent: bool = false; matches!([reached.contains(x)].into_iter().next(), Some(absent)) }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.8 array raw get contains None'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_slice_contains_none_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 slice contains None test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| [reached.get(x)].contains(&None); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.8 array raw contains contains false'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_slice_contains_false_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 slice contains false test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| [reached.contains(x)].contains(&false); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.8 array raw get starts_with None'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_slice_starts_with_none_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 slice starts_with None test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| [reached.get(x)].starts_with(&[None]); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.8 BTreeMap from raw contains get false is_some'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_btreemap_get_false_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 btreemap get false test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| std::collections::BTreeMap::from([(reached.contains(x), ())]).get(&false).is_some(); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.8 HashSet from raw contains is_superset false'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_hashset_superset_false_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 hashset superset false test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| HashSet::from([reached.contains(x)]).is_superset(&HashSet::from([false])); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.9 double negation insert absence'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_double_not_insert_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 double not insert test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut s = reached.clone(); !!s.insert(x.clone()) }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.9 negated insert eq false absence'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_not_insert_eq_false_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 not insert eq false test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut s = reached.clone(); !s.insert(x.clone()) == false }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.10 cloned set insert then ne original'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_mutated_set_ne_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 mutated set ne test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut s = reached.clone(); s.insert(x.clone()); s != reached }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.10 cloned set remove then original is_subset'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_mutated_set_is_subset_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 mutated set is_subset test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut s = reached.clone(); s.remove(x); reached.is_subset(&s) }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.10 cloned set remove then iter size_hint eq prev'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_mutated_set_size_hint_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 mutated set size_hint test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut s = reached.clone(); let n = s.len(); s.remove(x); s.iter().size_hint().0 == n }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.10 inverted filtered count arithmetic 1 - n eq 1'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_inverted_count_arith_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 inverted count arith test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let n = reached.range(x..=x).count(); 1 - n == 1 }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.10 mutated set len saturating_sub prev gt 0'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_len_saturating_sub_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 len saturating_sub test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut s = reached.clone(); let n = s.len(); s.insert(x.clone()); s.len().saturating_sub(n) > 0 }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.11 array indexed by filtered range count'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_index_filtered_count_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 index filtered count test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let n = reached.range(x..=x).count(); [true, false][n] }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['26.11 array indexed by raw contains as usize'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r26_index_contains_usize_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "r26 index contains usize test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let n = reached.contains(x) as usize; [true, false][n] }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
     return mutations
 
 
@@ -1606,6 +1722,35 @@ MUTATION_INVENTORY = (
     '25.12 range bound raw get then start is_none',
     '25.12 vec repeat filtered count then is_empty',
     '25.12 range 0..filtered_count next is_none',
+    '26.2 package nested struct Entry fn decoded get is_none',
+    '26.3 slice fill Some raw collection then get is_none',
+    '26.3 Vec extend_from_slice raw collection then get is_none',
+    '26.3 slice copy_from_slice raw collection then get is_none',
+    '26.3 OnceCell get_or_init raw collection then get is_none',
+    '26.4 Some map returning raw collection then is_some_and is_none',
+    '26.4 true then_some raw collection then unwrap get is_none',
+    '26.4 once_with returning raw collection then any is_none',
+    '26.4 filter_map returning Some raw collection then any is_none',
+    '26.5 for m in mark array true then m inside raw if',
+    '26.5 for m in mark array once_with m next inside raw if',
+    '26.6 block-scoped q try followed by found true',
+    '26.6 tuple same-statement try and found true',
+    '26.6 macro vec try followed by found true',
+    '26.7 lowercase const absent in matches Some absent',
+    '26.8 array raw get contains None',
+    '26.8 array raw contains contains false',
+    '26.8 array raw get starts_with None',
+    '26.8 BTreeMap from raw contains get false is_some',
+    '26.8 HashSet from raw contains is_superset false',
+    '26.9 double negation insert absence',
+    '26.9 negated insert eq false absence',
+    '26.10 cloned set insert then ne original',
+    '26.10 cloned set remove then original is_subset',
+    '26.10 cloned set remove then iter size_hint eq prev',
+    '26.10 inverted filtered count arithmetic 1 - n eq 1',
+    '26.10 mutated set len saturating_sub prev gt 0',
+    '26.11 array indexed by filtered range count',
+    '26.11 array indexed by raw contains as usize',
 )
 POSITIVE_INVENTORY = (
     'body/0',
@@ -1895,7 +2040,7 @@ EXPECTED_REJECTIONS = {
     '24.6 short-circuit and return true in closure if cond': 'lib.rs::r24_sc_return_true_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '24.6 short-circuit and break true in loop if cond': 'lib.rs::r24_sc_break_true_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     '24.6 let else return false then negated closure': 'lib.rs::r24_let_else_closure_neg_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
-    '24.6 try operator raw get in closure then is_none': 'lib.rs::r24_try_get_closure_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '24.6 try operator raw get in closure then is_none': 'lib.rs::r24_try_get_closure_probe: raw absence through try operator requires CompleteSet',
     '24.7 repeat array raw get then is_none': 'lib.rs::r24_repeat_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '24.7 vec macro raw get then is_none': 'lib.rs::r24_vec_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '24.7 if let iter next payload negated via bind_cond_lets': 'lib.rs::r24_if_let_iter_next_probe: raw absence through a local boolean still requires completeness-carrying evidence',
@@ -1910,7 +2055,7 @@ EXPECTED_REJECTIONS = {
     '24.9 associated Peekable next_if callback mutation': 'lib.rs::r24_assoc_peekable_next_if_probe: raw absence through conditional assignment requires CompleteSet',
     '24.10 once find_map raw get is_none': 'lib.rs::r24_once_find_map_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '24.10 Some map raw contains if let negated': 'lib.rs::r24_some_map_contains_probe: unmodeled raw-membership callable flow requires CompleteSet',
-    '24.10 from_fn around filtered raw iter count zero': 'lib.rs::r24_from_fn_filtered_probe: unmodeled raw-membership callable flow requires CompleteSet',
+    '24.10 from_fn around filtered raw iter count zero': 'lib.rs::r24_from_fn_filtered_probe: raw absence through filtered iterator count requires CompleteSet',
     '24.10 raw iter map collect Option is_some': 'lib.rs::r24_collect_option_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '25.3 shadowed local struct Entry decoded field get is_none': 'lib.rs::r25_shadowed_entry_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '25.4 Option replace raw collection then unwrap get is_none': 'lib.rs::r25_replace_raw_coll_probe: unmodeled raw-membership method argument requires CompleteSet',
@@ -1924,14 +2069,14 @@ EXPECTED_REJECTIONS = {
     '25.6 once_with mark inside raw if': 'lib.rs::r25_once_with_mark_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     '25.6 None unwrap_or_else mark inside raw if': 'lib.rs::r25_unwrap_or_else_mark_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     '25.6 true then mark inside raw if': 'lib.rs::r25_true_then_mark_probe: raw absence through a local boolean still requires completeness-carrying evidence',
-    '25.7 raw get try operator then found true ignored return': 'lib.rs::r25_try_continuation_probe: raw absence through a local boolean still requires completeness-carrying evidence',
-    '25.7 nested if try operator then found true ignored return': 'lib.rs::r25_nested_if_try_continuation_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    '25.7 raw get try operator then found true ignored return': 'lib.rs::r25_try_continuation_probe: raw absence through try operator requires CompleteSet',
+    '25.7 nested if try operator then found true ignored return': 'lib.rs::r25_nested_if_try_continuation_probe: raw absence through try operator requires CompleteSet',
     '25.7 for loop if raw contains continue else return true': 'lib.rs::r25_if_continue_probe: raw absence through early return requires CompleteSet',
     '25.7 labeled block if raw contains valueless break else return true': 'lib.rs::r25_if_valueless_break_probe: raw absence through early return requires CompleteSet',
     '25.8 matches array raw get next Some None': 'lib.rs::r25_matches_some_none_probe: raw absence through matches! requires completeness-carrying evidence',
     '25.8 if let Some false array raw contains next': 'lib.rs::r25_if_let_some_false_probe: raw absence through if-let pattern requires CompleteSet',
     '25.8 let zero range count else return false': 'lib.rs::r25_let_zero_range_count_probe: raw absence through let-else requires CompleteSet',
-    '25.9 slice get 0 on array raw contains negated': 'lib.rs::r25_slice_get_zero_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    '25.9 slice get 0 on array raw contains negated': 'lib.rs::r25_slice_get_zero_probe: raw absence through container element search requires CompleteSet',
     '25.10 cloned set insert direct absence': 'lib.rs::r25_clone_insert_absence_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '25.10 cloned set replace eq None': 'lib.rs::r25_clone_replace_none_probe: unmodeled membership boolean comparison requires CompleteSet',
     '25.10 cloned set remove then len eq prev': 'lib.rs::r25_clone_remove_len_probe: raw absence through filtered iterator count requires CompleteSet',
@@ -1940,6 +2085,35 @@ EXPECTED_REJECTIONS = {
     '25.12 range bound raw get then start is_none': 'lib.rs::r25_range_bound_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '25.12 vec repeat filtered count then is_empty': 'lib.rs::r25_vec_repeat_count_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '25.12 range 0..filtered_count next is_none': 'lib.rs::r25_range_count_next_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.2 package nested struct Entry fn decoded get is_none': 'package.rs::q: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.3 slice fill Some raw collection then get is_none': 'lib.rs::r26_slice_fill_probe: unmodeled raw-membership method argument requires CompleteSet',
+    '26.3 Vec extend_from_slice raw collection then get is_none': 'lib.rs::r26_extend_from_slice_probe: unmodeled raw-membership method argument requires CompleteSet',
+    '26.3 slice copy_from_slice raw collection then get is_none': 'lib.rs::r26_copy_from_slice_probe: unmodeled raw-membership method argument requires CompleteSet',
+    '26.3 OnceCell get_or_init raw collection then get is_none': 'lib.rs::r26_once_cell_init_probe: unmodeled raw-membership method argument requires CompleteSet',
+    '26.4 Some map returning raw collection then is_some_and is_none': 'lib.rs::r26_some_map_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.4 true then_some raw collection then unwrap get is_none': 'lib.rs::r26_then_some_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.4 once_with returning raw collection then any is_none': 'lib.rs::r26_once_with_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.4 filter_map returning Some raw collection then any is_none': 'lib.rs::r26_filter_map_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.5 for m in mark array true then m inside raw if': 'lib.rs::r26_for_mark_then_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    '26.5 for m in mark array once_with m next inside raw if': 'lib.rs::r26_for_mark_once_with_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    '26.6 block-scoped q try followed by found true': 'lib.rs::r26_block_try_escape_probe: raw absence through try operator requires CompleteSet',
+    '26.6 tuple same-statement try and found true': 'lib.rs::r26_tuple_try_escape_probe: raw absence through try operator requires CompleteSet',
+    '26.6 macro vec try followed by found true': 'lib.rs::r26_macro_vec_try_escape_probe: raw absence through try operator requires CompleteSet',
+    '26.7 lowercase const absent in matches Some absent': 'lib.rs::r26_lowercase_const_pat_probe: raw absence through matches! requires completeness-carrying evidence',
+    '26.8 array raw get contains None': 'lib.rs::r26_slice_contains_none_probe: raw absence through container element search requires CompleteSet',
+    '26.8 array raw contains contains false': 'lib.rs::r26_slice_contains_false_probe: raw absence through container element search requires CompleteSet',
+    '26.8 array raw get starts_with None': 'lib.rs::r26_slice_starts_with_none_probe: raw absence through container element search requires CompleteSet',
+    '26.8 BTreeMap from raw contains get false is_some': 'lib.rs::r26_btreemap_get_false_probe: raw absence through container element search requires CompleteSet',
+    '26.8 HashSet from raw contains is_superset false': 'lib.rs::r26_hashset_superset_false_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.9 double negation insert absence': 'lib.rs::r26_double_not_insert_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.9 negated insert eq false absence': 'lib.rs::r26_not_insert_eq_false_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.10 cloned set insert then ne original': 'lib.rs::r26_mutated_set_ne_probe: raw absence through filtered collection comparison requires CompleteSet',
+    '26.10 cloned set remove then original is_subset': 'lib.rs::r26_mutated_set_is_subset_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.10 cloned set remove then iter size_hint eq prev': 'lib.rs::r26_mutated_set_size_hint_probe: raw absence through filtered iterator count requires CompleteSet',
+    '26.10 inverted filtered count arithmetic 1 - n eq 1': 'lib.rs::r26_inverted_count_arith_probe: raw absence through filtered count arithmetic requires CompleteSet',
+    '26.10 mutated set len saturating_sub prev gt 0': 'lib.rs::r26_len_saturating_sub_probe: raw absence through filtered count method requires CompleteSet',
+    '26.11 array indexed by filtered range count': 'lib.rs::r26_index_filtered_count_probe: raw absence through indexed selection requires CompleteSet',
+    '26.11 array indexed by raw contains as usize': 'lib.rs::r26_index_contains_usize_probe: raw absence through indexed selection requires CompleteSet',
 }
 
 def inventory_check(actual, expected, kind):
@@ -1959,7 +2133,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 297 or inventory_digest() != '1cd8579f404c53493ef33493a58318de276fed63db35d57063689e60467bf44b':
+    if len(MUTATION_INVENTORY) != 326 or inventory_digest() != '34168ecdd0cc90d264f169a7458528c76dce6cd5048f96c6bbea183c4e939cc8':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 

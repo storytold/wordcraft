@@ -26540,6 +26540,47 @@ mod round5_completeness_tests {
         assert_eq!(ct_parts(&r_p1_first), ct_parts(&r_blank_first), "25.1: colliding E .rels order must not change CT-MISMATCH findings");
         assert!(ct_parts(&r_p1_first).is_empty(), "25.1: colliding E .rels must not leak P1's GUID into P0 recovery: {r_p1_first:?}");
 
+        // 26.12: Colliding incoming `A` `.rels` (links to E) with a blank `A` twin must also be
+        // excluded even when E -> P1 is unique and a separate unique owner B -> N keeps N -> P0
+        // independently established.
+        let a_rels_e_only = relationships(&rel("customXml", "e.xml"));
+        let b_rels_n_only = relationships(&rel("customXml", "n.xml"));
+        let build_incoming_collision = |a_twins: Vec<(&str, &str)>| {
+            let mut entries = vec![
+                ("[Content_Types].xml", ct.as_str()),
+                ("_rels/.rels", root_rels.as_str()),
+                ("word/document.xml", doc_xml.as_str()),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("word/comments.xml", comments_xml.as_str()),
+                ("word/a.xml", "<root/>"),
+                ("word/b.xml", "<root/>"),
+                ("word/_rels/b.xml.rels", b_rels_n_only.as_str()),
+                ("word/e.xml", ""),
+                ("word/_rels/e.xml.rels", e_rels_p1.as_str()),
+                ("word/n.xml", "<item/>"),
+                ("word/_rels/n.xml.rels", n_rels.as_str()),
+                ("word/p0.xml", props_g.as_str()),
+                ("word/p1.xml", props_g.as_str()),
+            ];
+            entries.extend(a_twins);
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, body) in entries {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let r_a_first = validate_bytes_limited(
+            &build_incoming_collision(vec![("word/_rels/a.xml.rels", a_rels_e_only.as_str()), ("word/_rels/A.xml.rels", e_rels_blank.as_str())]),
+            limits1,
+        );
+        let r_a_blank_first = validate_bytes_limited(
+            &build_incoming_collision(vec![("word/_rels/A.xml.rels", e_rels_blank.as_str()), ("word/_rels/a.xml.rels", a_rels_e_only.as_str())]),
+            limits1,
+        );
+        assert_eq!(ct_parts(&r_a_first), ct_parts(&r_a_blank_first), "26.12: colliding incoming A .rels order must not change CT-MISMATCH findings");
+        assert!(ct_parts(&r_a_first).is_empty(), "26.12: colliding incoming A .rels must not admit E -> P1 GUID into P0 recovery: {r_a_first:?}");
+
         // Control: removing the colliding blank twin makes `word/_rels/e.xml.rels` unique and
         // recovers both P0 and P1 CT-MISMATCH in both ZIP orders at facts = 1.
         for rev in [false, true] {
