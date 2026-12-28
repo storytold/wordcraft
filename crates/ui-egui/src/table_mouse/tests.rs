@@ -319,3 +319,37 @@ fn dropping_the_move_handle_keeps_the_view_where_it_is() {
     assert_eq!(h.state().session.undo_depth(), depth + 1, "the table moved");
     assert!(!h.state().canvas.scroll_to_caret, "the move scrolled to the caret");
 }
+
+#[test]
+fn format_painter_on_a_cell_edge_paints_the_whole_cell_on_release() {
+    let mut h = table_window();
+    let app = h.state_mut();
+    app.run("select.text", json!({"text":"Product"})).unwrap();
+    app.run("text.tab", json!({})).unwrap();
+    app.run("text.insert", json!({"text":"New value"})).unwrap();
+    let target = app.session.sel.focus.clone();
+    app.run("select.text", json!({"text":"Product"})).unwrap();
+    app.run("format.bold", json!({"value":true})).unwrap();
+    app.run("edit.formatPainter", json!({})).unwrap();
+    let before = app.session.doc.clone();
+    steps(&mut h, 3);
+
+    let c = cell(&mut h, 0, 1);
+    let at = screen(&mut h, c.x + 4.5, c.y + c.h / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    button(&h, at, true);
+    h.app_frame();
+    assert_eq!(h.state().session.doc, before, "press only selects");
+    button(&h, at, false);
+    steps(&mut h, 2);
+    let s = &h.state().session;
+    assert_eq!(s.cell_range().map(|r| (r.rows, r.cols)), Some(((0, 0), (1, 1))));
+    let p = s.doc.para_at(&target).unwrap();
+    assert_eq!(p.text.as_str(), "New value");
+    assert_eq!(p.props_of_char(0).bold, Some(true));
+    assert_eq!(p.props_of_char(p.len() - 1).bold, Some(true));
+    assert!(s.painter.is_none());
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().session.doc, before);
+}

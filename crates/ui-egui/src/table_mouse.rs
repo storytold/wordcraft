@@ -282,6 +282,7 @@ impl<'a> TableMouse<'a> {
                     && let Err(e) = self.app.run_keep_view("table.selectAt", at)
                 {
                     self.app.status(e);
+                    return;
                 }
                 *cx.press_slot::<TableDrag>() = Some(TableDrag {
                     page: placed.page,
@@ -318,9 +319,8 @@ impl<'a> TableMouse<'a> {
         if let Some(placed) = self.pages.iter().find(|placed| placed.page == d.page) {
             d.to = page_point(placed, pos);
         }
-        if d.target.spot != Spot::Handle && d.to != d.sent {
+        if d.target.spot != Spot::Handle && d.to != d.sent && self.app.run_keep_view("table.selectAt", Self::drag_params(&d)).is_ok() {
             d.sent = d.to;
-            let _ = self.app.run_keep_view("table.selectAt", Self::drag_params(&d));
         }
         *cx.press_slot::<TableDrag>() = Some(d);
     }
@@ -351,10 +351,21 @@ impl<'a> TableMouse<'a> {
             return;
         }
         if d.to != d.sent {
-            let _ = self.app.run_keep_view("table.selectAt", Self::drag_params(&d));
+            if let Err(e) = self.app.run_keep_view("table.selectAt", Self::drag_params(&d)) {
+                self.app.status(e);
+                return;
+            }
         } else if matches!(d.target.spot, Spot::Cell(..))
             && clicks == 2
             && let Err(e) = self.app.run("table.selectRow", json!({}))
+        {
+            self.app.status(e);
+            return;
+        }
+        // The table owns this gesture, so the canvas's text release won't paint it.
+        if self.app.session.painter.is_some()
+            && self.app.session.cell_range().is_some_and(|r| r.table == d.target.geom.table && r.story == d.target.geom.story)
+            && let Err(e) = self.app.run_keep_view("edit.pasteFormat", json!({}))
         {
             self.app.status(e);
         }

@@ -107,3 +107,34 @@ fn a_used_up_brush_keeps_its_pick_but_partial_paste_keeps_the_target_alignment()
     assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(true));
     assert_ne!(s.doc.para_at(&s.sel.focus).unwrap().props.align, Some(Align::Center));
 }
+
+/// Painting a table column takes every selected paragraph, skipping cells between the corners.
+#[test]
+fn format_painter_keeps_the_column_and_paints_only_its_cells() {
+    use wordcraft_doc::props::Align;
+    for pick in ["edit.formatPainter", "edit.copyFormat"] {
+        let mut s = table3_doc();
+        run(&mut s, "select.text", json!({"text":"A1"}));
+        run(&mut s, "format.bold", json!({"value":true}));
+        run(&mut s, "para.alignCenter", json!({}));
+        run(&mut s, pick, json!({}));
+        run(&mut s, "select.text", json!({"text":"B2"}));
+        run(&mut s, "table.selectColumn", json!({}));
+        let before = s.doc.clone();
+        let selection = cells(&s).unwrap();
+        run(&mut s, "edit.pasteFormat", json!({}));
+        assert_eq!(cells(&s), Some(selection), "{pick} keeps the column selected");
+        for path in s.doc.para_paths(StoryRef::Body) {
+            let Some((_, _, col)) = path.cell() else { continue };
+            let p = s.doc.para(StoryRef::Body, &path).unwrap();
+            if col == 1 {
+                assert_eq!(p.props_of_char(0).bold, Some(true), "{pick}: {}", p.text);
+                assert_eq!(p.props.align, Some(Align::Center), "{pick}: {}", p.text);
+            } else {
+                assert_eq!(Some(p), before.para(StoryRef::Body, &path), "neighbour {}", p.text);
+            }
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before, "{pick} is one edit");
+    }
+}

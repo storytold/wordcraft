@@ -1286,7 +1286,9 @@ fn paste_format(s: &mut Session, _: &Value) -> CmdResult {
         (None, None) => return Err(CmdError::Failed("no formatting copied".into())),
     };
     let (a, b) = s.sel.ordered();
-    if a == b {
+    if s.column_segments().is_some() {
+        super::format::apply(s, &|c| *c = c.cleared().overlaid(&chr))?;
+    } else if a == b {
         // At a caret, character formatting applies to the word.
         let f = s.sel.focus.clone();
         if let Some(pp) = s.doc.para_at(&f) {
@@ -1301,7 +1303,7 @@ fn paste_format(s: &mut Session, _: &Value) -> CmdResult {
     }
     // The armed brush paints captured paragraph properties even onto a partial selection.
     if let Some(para) = para.filter(|_| brush || paragraph_format_selection(s)) {
-        s.doc.format_paragraphs(&a, &b, &|p| *p = para.clone())?;
+        super::para::fmt(s, &|p| *p = para.clone())?;
     }
     if !sticky {
         s.painter = None;
