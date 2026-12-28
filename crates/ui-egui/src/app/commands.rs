@@ -421,11 +421,7 @@ impl WordApp {
             if let Some(warning) = warning {
                 result["warning"] = json!(warning);
             }
-            // A copy's ticket reports its warning when the browser takes the file (`settle_saves`):
-            // showing it now would outlive a cancelled delivery and race a later refusal.
-            if !as_copy {
-                self.report_save_warning(&result);
-            }
+            self.report_browser_save_warning(&result, as_copy);
             return Ok(result);
         }
         let document = self.session.document_id();
@@ -598,6 +594,15 @@ impl WordApp {
     fn report_save_warning(&mut self, v: &Value) {
         if let Some(warning) = v.get("warning").and_then(Value::as_str) {
             self.status_long(tl!(warning));
+        }
+    }
+
+    /// A browser save reports its warning now; a copy's ticket reports it when the browser takes
+    /// the file (`settle_saves`), so a cancelled delivery does not keep it and a later refusal
+    /// does not race it.
+    fn report_browser_save_warning(&mut self, v: &Value, as_copy: bool) {
+        if !as_copy {
+            self.report_save_warning(v);
         }
     }
 
