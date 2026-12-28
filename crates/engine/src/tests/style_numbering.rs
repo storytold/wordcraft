@@ -1,0 +1,121 @@
+//! Styles that take their list from the selection (#12364).
+
+use super::{para_style, run, s};
+use crate::Session;
+use serde_json::json;
+use wordcraft_doc::Pos;
+use wordcraft_doc::props::NumRef;
+
+/// "one" and "two" in a decimal list, "two" a level deeper, then "plain" in Normal.
+fn list_then_plain() -> Session {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "one\ntwo\nplain"}));
+    select(&mut s, 0, 1);
+    run(&mut s, "para.numbering", json!({}));
+    select(&mut s, 1, 1);
+    run(&mut s, "para.indent", json!({}));
+    s
+}
+
+fn select(s: &mut Session, from: usize, to: usize) {
+    let end = s.doc.para_at(&Pos::body(to, 0)).unwrap().len();
+    run(s, "select.range", json!({"anchor": Pos::body(from, 0), "focus": Pos::body(to, end)}));
+}
+
+fn direct(s: &Session, block: usize) -> Option<NumRef> {
+    s.doc.para_at(&Pos::body(block, 0)).unwrap().props.numbering
+}
+
+fn effective(s: &Session, block: usize) -> Option<NumRef> {
+    s.doc.styles.resolve_para(&s.doc.para_at(&Pos::body(block, 0)).unwrap().props).numbering
+}
+
+#[test]
+fn update_to_match_gives_the_style_the_selections_list() {
+    let mut s = list_then_plain();
+    let item = direct(&s, 1).expect("a list item");
+    assert_eq!(item.level, 1);
+    select(&mut s, 1, 1);
+    run(&mut s, "styles.updateToMatch", json!({"style": "Heading2"}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert_eq!(h2.para.numbering, Some(item));
+    assert_eq!((h2.para.indent_left, h2.para.indent_first), (None, None), "the list level gives the indents, not List Paragraph");
+    assert_eq!((direct(&s, 1), effective(&s, 1)), (None, Some(item)), "the item now follows the style");
+
+    select(&mut s, 2, 2);
+    run(&mut s, "styles.apply", json!({"style": "Heading2"}));
+    assert_eq!(effective(&s, 2), Some(item), "applying the style numbers a plain paragraph");
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.styles.get("Heading2").unwrap().para.numbering, None);
+    assert_eq!(direct(&s, 1), Some(item));
+}
+
+#[test]
+fn update_to_match_keeps_other_levels_and_direct_indents() {
+    let mut s = list_then_plain();
+    let (first, second) = (direct(&s, 0), direct(&s, 1));
+    select(&mut s, 0, 1);
+    // The same indent List Paragraph has: it must still win over the list level's.
+    let left = s.doc.styles.get("ListParagraph").unwrap().para.indent_left.unwrap();
+    run(&mut s, "para.set", json!({"props": {"indentLeft": left}}));
+    run(&mut s, "styles.updateToMatch", json!({"style": "ListParagraph"}));
+    let style = s.doc.styles.get("ListParagraph").unwrap();
+    assert_eq!((style.para.numbering, style.para.indent_left), (first, Some(left)));
+    assert_eq!((direct(&s, 0), direct(&s, 1)), (None, second), "the deeper item keeps its level");
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().props.indent_left, Some(left), "and its indent");
+}
+
+#[test]
+fn update_to_match_an_unnumbered_selection_keeps_the_styles_list() {
+    let mut s = list_then_plain();
+    let item = direct(&s, 0);
+    select(&mut s, 0, 0);
+    run(&mut s, "styles.updateToMatch", json!({"style": "Heading1"}));
+    select(&mut s, 2, 2);
+    run(&mut s, "styles.updateToMatch", json!({"style": "Heading1"}));
+    assert_eq!(s.doc.styles.get("Heading1").unwrap().para.numbering, item);
+}
+
+#[test]
+fn update_normal_to_match_a_list_item_does_not_number_every_style() {
+    let mut s = list_then_plain();
+    let item = direct(&s, 0);
+    select(&mut s, 0, 0);
+    run(&mut s, "styles.updateToMatch", json!({"style": "Normal"}));
+    assert_eq!(s.doc.styles.get("Normal").unwrap().para.numbering, None);
+    assert_eq!((direct(&s, 0), effective(&s, 2)), (item, None));
+}
+
+#[test]
+fn a_style_updated_from_another_numbered_style_takes_its_list_and_indent() {
+    let mut s = list_then_plain();
+    let item = direct(&s, 0);
+    select(&mut s, 0, 0);
+    run(&mut s, "para.set", json!({"props": {"indentLeft": 50.0}}));
+    run(&mut s, "styles.updateToMatch", json!({"style": "Heading1"}));
+    run(&mut s, "styles.updateToMatch", json!({"style": "Heading3"}));
+    let h3 = s.doc.styles.get("Heading3").unwrap();
+    assert_eq!((h3.para.numbering, h3.para.indent_left), (item, Some(50.0)));
+}
+
+#[test]
+fn a_style_created_from_a_list_item_numbers_text_and_survives_docx() {
+    let mut s = list_then_plain();
+    let (first, second) = (direct(&s, 0), direct(&s, 1));
+    // The focus, on "one", gives the style its formatting.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(1, 3), "focus": Pos::body(0, 0)}));
+    let id = run(&mut s, "styles.create", json!({"name": "Clause"}))["id"].as_str().unwrap().to_string();
+    assert_eq!(s.doc.styles.get(&id).unwrap().para.numbering, first);
+    assert_eq!((direct(&s, 0), direct(&s, 1)), (None, second), "the deeper item keeps its level");
+    select(&mut s, 2, 2);
+    run(&mut s, "styles.apply", json!({"style": "Clause"}));
+    assert_eq!(para_style(&s, 2), Some(id.clone()));
+    assert_eq!(effective(&s, 2), first);
+
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    let list = back.styles.get(&id).unwrap().para.numbering.expect("the saved style keeps its list");
+    assert_eq!(list.level, 0);
+    assert!(back.numbering.level(list.num, 0).is_some());
+}
