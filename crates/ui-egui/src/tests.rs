@@ -2777,6 +2777,22 @@ fn web_downloads_that_drop_content_leave_the_document_unsaved() {
     }
 }
 
+/// Web: a download whose format cannot keep the page gradient, pattern or picture transparency
+/// leaves the document unsaved, while WordCraft's own JSON keeps them and saves it.
+#[test]
+fn web_downloads_that_drop_a_page_fill_leave_the_document_unsaved() {
+    for name in ["novel.docx", "novel.docm", "novel.dotx", "novel.dotm", "novel.odt", "novel.ott", "novel.fodt", "novel.rtf", "novel.xml"] {
+        let (mut a, _saves) = web_picker_app();
+        a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
+        a.execute("file.saveAs", json!({"path": name})).unwrap();
+        assert!(a.session.dirty, "{name}: a save that drops the gradient leaves the document open");
+    }
+    let (mut a, _saves) = web_picker_app();
+    a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
+    a.execute("file.saveAs", json!({"path": "novel.json"})).unwrap();
+    assert!(!a.session.dirty, "JSON keeps the gradient and marks the document saved");
+}
+
 /// Web inside a page that keeps the files: the app with `host_save` recording each file it
 /// is handed (name, Save As, size).
 fn host_app(fail: bool) -> (WordApp, HostSaves) {
@@ -3658,6 +3674,22 @@ fn opened_files_are_not_autosaved_until_the_user_saves() {
     assert!(!a.session.dirty);
     let saved = wordcraft_engine::io::open_path(&path).unwrap();
     assert!(saved.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed More Original"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AutoSave is blocked when the document's own file format cannot keep its page gradient.
+#[test]
+fn autosave_is_blocked_for_a_page_fill_the_file_cannot_keep() {
+    let dir = scratch("autosave-page-fill");
+    let path = dir.join("novel.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(a.autosaves());
+    a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
+    assert_eq!(a.autosave_block(), Some(AutoSaveBlock::PageFills { name: "novel.docx".into() }));
+    assert!(!a.autosaves());
+    let why = a.autosave_block().map(|b| b.reason()).unwrap_or_default();
+    assert!(why.contains("novel.docx") && why.contains(".json"), "{why}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

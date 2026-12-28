@@ -178,7 +178,16 @@ impl Draft {
                 }
             }
             DraftFill::Picture { media, data, fill_type, transparency, .. } => {
-                let mut p = json!({"fill": "picture", "type": fill_type, "transparency": transparency});
+                // A placement the schema doesn't name (an older file's `stretch`, or a variant
+                // case) is left out so the engine keeps the document's own placement instead of
+                // refusing the request. The pane's Tile toggle sets `frame`/`tile`, which are
+                // sent as explicit changes.
+                let named_placement = matches!(fill_type.as_str(), "frame" | "tile" | "center");
+                let mut p = if named_placement {
+                    json!({"fill": "picture", "type": fill_type, "transparency": transparency})
+                } else {
+                    json!({"fill": "picture", "transparency": transparency})
+                };
                 if let Some(o) = p.as_object_mut() {
                     if let Some(data) = data {
                         o.insert("data".into(), json!(wordcraft_engine::cmd::insert::base64_encode(data)));
@@ -906,7 +915,7 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
         dashed_frame(p, rect, rgba_color(Env::of(ui).tokens.color.line.frame));
         return;
     };
-    p.rect_filled(rect, 0.0, Color32::WHITE);
+    p.rect_filled(rect, 0.0, picture_preview_paper(app));
     let a = (1.0 - transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
     let tint = Color32::WHITE.gamma_multiply(a);
     if fill_type.eq_ignore_ascii_case("tile") {
@@ -930,6 +939,17 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
     } else {
         p.image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
     }
+}
+
+/// The paper under a prospective picture fill: Apply keeps an existing solid fill's `page_color`
+/// when it replaces it with a picture, and clears a gradient's or pattern's fallback colour. The
+/// preview shows the same paper beneath the picture, white when Apply clears the old fallback.
+fn picture_preview_paper(app: &WordApp) -> Color32 {
+    let s = &app.session.doc.settings;
+    if s.page_gradient.is_some() || s.page_pattern.is_some() {
+        return Color32::WHITE;
+    }
+    s.page_color.map_or(Color32::WHITE, crate::theme::c32)
 }
 
 /// A dashed rectangle, for a picture that isn't there.
@@ -1094,6 +1114,54 @@ mod tests {
         distinct.sort_by(f32::total_cmp);
         distinct.dedup();
         assert_eq!(distinct.len(), xs.len(), "one row a position: {xs:?}");
+    }
+
+    /// A prospective picture fill previews the paper Apply leaves beneath it: a solid fill's
+    /// colour is kept when a picture replaces it, while a gradient's or pattern's fallback is
+    /// cleared and the picture sits on white.
+    #[test]
+    fn picture_preview_uses_the_paper_apply_keeps() {
+        use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+        use wordcraft_doc::wordart::GradStop;
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("x")), Default::default());
+        a.session.doc.media.insert("paper.png".into(), Arc::new(png));
+        a.session.doc.settings.page_color = Some(Rgb(255, 0, 0));
+        a.background.fill =
+            DraftFill::Picture { media: Some("paper.png".into()), data: None, data_key: None, fill_type: "frame".into(), transparency: 100.0 };
+        assert_eq!(picture_preview_paper(&a), Color32::from_rgb(255, 0, 0), "a replaced solid fill keeps its page colour");
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 30.0));
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_picture_preview(&a, ui, ui.painter(), rect);
+        });
+        fn has_fill(shape: &egui::Shape, want: Color32) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => r.fill == want,
+                egui::Shape::Vec(v) => v.iter().any(|s| has_fill(s, want)),
+                _ => false,
+            }
+        }
+        assert!(
+            out.shapes.iter().any(|clipped| has_fill(&clipped.shape, Color32::from_rgb(255, 0, 0))),
+            "the preview paints the retained red paper under the transparent picture"
+        );
+        // A gradient's fallback colour is cleared by Apply, so the preview is white.
+        a.session.doc.settings.page_gradient = Some(Gradient {
+            stops: vec![
+                GradStop { pos: 0.0, color: Rgb(255, 0, 0), transparency: 0.0 },
+                GradStop { pos: 100.0, color: Rgb(0, 0, 255), transparency: 0.0 },
+            ],
+            kind: GradientKind::Linear { angle: 0.0, scaled: false },
+            tile: None,
+            rot_with_shape: false,
+            flip: GradientFlip::None,
+        });
+        assert_eq!(picture_preview_paper(&a), Color32::WHITE, "a gradient's fallback is cleared under a picture");
+        a.session.doc.settings.page_gradient = None;
+        a.session.doc.settings.page_pattern = Some(PagePattern { preset: "pct20".into(), fore: Rgb::BLACK, back: Rgb::WHITE, transparency: 0.0 });
+        assert_eq!(picture_preview_paper(&a), Color32::WHITE, "a pattern's fallback is cleared under a picture");
     }
 
     /// A tiled preview keeps the picture's aspect ratio: the applied fill tiles a picture at its

@@ -374,8 +374,11 @@ impl RenderOptions {
                 // colour between two stops (which can have worse contrast than either) is seen.
                 const STEPS: usize = 32;
                 let mut ts: Vec<f32> = (0..=STEPS).map(|k| tmin + (tmax - tmin) * k as f32 / STEPS as f32).collect();
-                // The stops inside the span and the midpoint to the next stop: narrow bands. A
-                // huge stop list is only sampled uniformly, so a hostile JSON file stays bounded.
+                // The stops inside the span and several samples inside every interval between
+                // them: one midpoint per interval can miss a narrow failing colour away from its
+                // middle. A huge stop list is only sampled uniformly, so a hostile JSON file
+                // stays bounded.
+                const PER_INTERVAL: usize = 5;
                 if stop_ts.len() <= 128 {
                     let mut inside = Vec::with_capacity(stop_ts.len() + 2);
                     inside.push(tmin);
@@ -385,7 +388,10 @@ impl RenderOptions {
                     // band whose colour the midpoints of the segments beside it can miss.
                     ts.extend(inside.iter().copied());
                     for w in inside.windows(2) {
-                        ts.push((w[0] + w[1]) * 0.5);
+                        let (lo, hi) = (w[0], w[1]);
+                        for k in 1..=PER_INTERVAL {
+                            ts.push(lo + (hi - lo) * k as f32 / (PER_INTERVAL + 1) as f32);
+                        }
                     }
                 }
                 for t in ts {

@@ -1086,6 +1086,35 @@ fn visible_fills_in_samples_the_stops_inside_the_rectangles() {
     assert!(fills.iter().any(|c| c.luma() < 8.0), "the black stop inside the rect is sampled: {fills:?}");
 }
 
+/// A narrow gradient stop interval can hide a failing colour away from its midpoint: for stops at
+/// 50.61% red and 51.69% green, a blend near 50.9% reaches only ~3.9:1 against black, while the
+/// interval's endpoints and its midpoint reach 4.5:1 or more. Samples distributed inside each
+/// interval catch it.
+#[test]
+fn visible_fills_in_samples_inside_each_gradient_stop_interval() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let mut d = Document::new();
+    d.settings.page_gradient = Some(Gradient {
+        stops: vec![
+            GradStop { pos: 0.0, color: Rgb::WHITE, transparency: 0.0 },
+            GradStop { pos: 50.61, color: Rgb(255, 0, 0), transparency: 0.0 },
+            GradStop { pos: 51.69, color: Rgb(0, 255, 0), transparency: 0.0 },
+            GradStop { pos: 100.0, color: Rgb::WHITE, transparency: 0.0 },
+        ],
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let rect = Rect::new(page.w * 0.12, page.h * 0.2, page.w * 0.88, page.h * 0.6);
+    let fills = RenderOptions::default().visible_fills_in(&d, page, &[rect]);
+    let worst = fills.iter().map(|c| contrast(*c, Rgb::BLACK)).fold(f32::INFINITY, f32::min);
+    assert!(worst < 4.5, "the reddish interior blend fails 4.5:1 against black: {worst} in {fills:?}");
+}
+
 /// A dark page inks a pattern's and a gradient's colours as it does every other colour, so a light
 /// fill doesn't stay light under the page's white text (#1252).
 #[test]

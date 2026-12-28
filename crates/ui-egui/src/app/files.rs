@@ -335,10 +335,11 @@ impl WordApp {
                 self.cancel_closing();
                 Ok(json!({"done": false}))
             }
-            Some(Ok(_)) => {
+            Some(Ok(v)) => {
+                let warning = v.get("warning").and_then(Value::as_str).map(str::to_owned);
                 let document = self.session.document_id();
                 let same = self.closing.as_ref().is_some_and(|c| c.guard.current() == Some(&document));
-                if !self.safely_saved(saved) || !same {
+                if !self.safely_saved(saved, warning.as_deref()) || !same {
                     self.cancel_closing();
                     return Ok(json!({"done": false}));
                 }
@@ -358,8 +359,9 @@ impl WordApp {
     /// In the browser the save picker may write the file later ([`PromptSave::Later`], #1315).
     fn save_for_prompt(&mut self) -> Result<PromptSave, String> {
         let v = self.execute("file.save", json!({}))?;
+        let warning = v.get("warning").and_then(Value::as_str).map(str::to_owned);
         let saved = v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some();
-        if !self.safely_saved(saved) {
+        if !self.safely_saved(saved, warning.as_deref()) {
             return Ok(PromptSave::NotSaved);
         }
         Ok(match v.get("pendingSave").and_then(Value::as_u64) {
@@ -577,9 +579,13 @@ impl WordApp {
     }
 
     /// Whether a save before New/Open/Close counts: it happened, and kept everything.
-    pub(crate) fn safely_saved(&mut self, saved: bool) -> bool {
+    pub(crate) fn safely_saved(&mut self, saved: bool, warning: Option<&str>) -> bool {
         if saved && self.session.dirty {
-            self.status(tl!("That format doesn't keep everything, so the document is still open. Save it as a Word document (.docx) to go on."));
+            match warning {
+                Some(warning) => self.status_long(tl!(warning)),
+                None => self
+                    .status(tl!("That format doesn't keep everything, so the document is still open. Save it as a Word document (.docx) to go on.")),
+            }
             return false;
         }
         saved
@@ -801,6 +807,10 @@ impl WordApp {
         if !keeps_everything(&path.to_string_lossy()) {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             return Some(AutoSaveBlock::Format { name });
+        }
+        if wordcraft_engine::cmd::file::page_fill_loss(&self.session.doc, &path.to_string_lossy()).is_some() {
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            return Some(AutoSaveBlock::PageFills { name });
         }
         let opened_and_enabled = self.autosave_choice == Some(true) && self.read_from.as_ref() == Some(path);
         if !self.saved_here() && !opened_and_enabled {

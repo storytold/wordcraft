@@ -20,6 +20,8 @@ pub enum AutoSaveBlock {
     Unsaved,
     /// A file in a format that can't keep everything (Markdown, plain text, HTML…), by file name.
     Format { name: String },
+    /// A file whose format cannot keep the document's gradient, pattern or picture transparency.
+    PageFills { name: String },
     /// A file that was opened but not yet saved in this session; the switch shows off and lifts it.
     NotSavedHere,
 }
@@ -34,6 +36,12 @@ impl AutoSaveBlock {
             AutoSaveBlock::Unsaved => tl!("Save the document to turn on AutoSave").to_string(),
             AutoSaveBlock::Format { name } => i18n::fmt(
                 tl!("AutoSave only keeps .docx, .odt and .rtf files; {name} can't keep all formatting. Save as .docx to turn on AutoSave."),
+                &[("name", name)],
+            ),
+            AutoSaveBlock::PageFills { name } => i18n::fmt(
+                tl!(
+                    "AutoSave can't keep the page gradient, pattern or picture transparency in {name}. Save as a .json document to keep them and turn on AutoSave."
+                ),
                 &[("name", name)],
             ),
             AutoSaveBlock::NotSavedHere => {

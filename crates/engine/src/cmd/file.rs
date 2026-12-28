@@ -485,15 +485,18 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let exact = super::md_source::text_to_save(s, &path, opts.markup);
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let doc = copy.as_ref().unwrap_or(&s.doc);
+    let fill_loss = page_fill_loss(doc, &path.to_string_lossy());
     let mut metric_font_notices = None;
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
-    // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
-    // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
-    // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
+    // A save in a format that doesn't keep everything (plain text, Markdown, a page image, or a
+    // document file that drops the page gradient, pattern or picture transparency) is a copy,
+    // except over the document's own file: a note.txt opened and saved is saved (#2376). A
+    // Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
     let own_file = s.path.as_deref() == Some(path.as_path());
     let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
     let saves_document =
-        own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
+        (own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str()))
+            && fill_loss.is_none();
     #[cfg(not(target_arch = "wasm32"))]
     let recovery_root = s.recovery_root().map(std::path::Path::to_path_buf);
     #[cfg(not(target_arch = "wasm32"))]
@@ -536,7 +539,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     let stamp = written.map_err(CmdError::Failed)?;
     let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
-    if let Some(warning) = radio_warning {
+    if let Some(warning) = radio_warning.or(fill_loss) {
         result["warning"] = json!(warning);
     }
     if let Some(notices) = metric_font_notices {
@@ -625,6 +628,23 @@ pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &
         return Err(format!("{what} cannot keep editable radio groups. {advice}"));
     }
     Ok(Some("Radio choices in the Word copy are locked labels. Save as ODT to keep editable groups."))
+}
+
+/// Why saving `doc` to `name` would lose the page fill fields the shared model has no place for:
+/// a gradient, a pattern or a picture's transparency (`craft-wordmodel` has only the colour and
+/// picture fields, craft-libs#3264). Every writer but WordCraft's own `.json` receives that
+/// shared model, so a save to any other format is a copy that leaves the document open.
+pub fn page_fill_loss(doc: &wordcraft_doc::Document, name: &str) -> Option<&'static str> {
+    if crate::io::ext_of(name) == "json" {
+        return None;
+    }
+    let s = &doc.settings;
+    let loses_gradient = s.page_gradient.is_some();
+    let loses_pattern = s.page_pattern.is_some();
+    let loses_transparency = s.page_picture.as_ref().is_some_and(|p| p.transparency != 0.0);
+    (loses_gradient || loses_pattern || loses_transparency).then_some(
+        "The saved file can't keep the page gradient, pattern or picture transparency yet. Save as a .json document to keep them; this save leaves the document open.",
+    )
 }
 
 /// How a copy is written: Print Markup from the command's `markup`, else the File › Print

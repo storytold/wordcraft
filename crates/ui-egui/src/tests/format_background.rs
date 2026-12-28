@@ -170,6 +170,33 @@ fn apply_keeps_a_multi_stop_gradient() {
     );
 }
 
+/// An existing picture placement the command schema doesn't name (`stretch`, an older file's
+/// value) is not sent back: Apply keeps the document's own placement instead of failing, while
+/// the pane's Tile toggle still sends its explicit change.
+#[test]
+fn a_stretch_picture_placement_applies_without_an_invalid_type() {
+    let mut d = wordcraft_doc::Document::new();
+    d.media.insert("bg.png".into(), std::sync::Arc::new(crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap()));
+    d.settings.page_picture =
+        Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "stretch".into(), title: String::new(), transparency: 0.0 });
+    let draft = crate::format_background::Draft::from_doc(&d);
+    let params = draft.params();
+    assert!(params.get("type").is_none(), "an unnamed existing placement is omitted: {params}");
+    let mut a = WordApp::new(wordcraft_engine::Session::new(d), Default::default());
+    a.run("design.pageFill", params).expect("changing only transparency applies to a stretch picture");
+    let pic = a.session.doc.settings.page_picture.as_ref().expect("picture kept");
+    assert_eq!(pic.fill_type, "stretch", "the document's own placement is preserved");
+
+    let mut tile = crate::format_background::Draft::from_doc(&a.session.doc);
+    if let crate::format_background::DraftFill::Picture { fill_type, .. } = &mut tile.fill {
+        *fill_type = "tile".into();
+    }
+    let params = tile.params();
+    assert_eq!(params["type"].as_str(), Some("tile"), "an explicit placement change is sent: {params}");
+    a.run("design.pageFill", params).expect("the explicit placement applies");
+    assert_eq!(a.session.doc.settings.page_picture.as_ref().map(|p| p.fill_type.as_str()), Some("tile"));
+}
+
 /// A path gradient keeps its kind, tile, flip and rotation on Apply: the pane sends no angle for
 /// it, so editing a colour cannot turn it into a linear gradient or drop its geometry.
 #[test]

@@ -376,6 +376,61 @@ fn page_fills_publishes_the_page_fill_contract() {
     assert!(fill["errors"]["Params"].is_string() && fill["errors"]["Failed"].is_string(), "{fill}");
 }
 
+/// A save to a format whose writer drops the new page fill fields is a copy, not an editable
+/// save: it warns and leaves the document dirty. WordCraft's own .json keeps every field and
+/// marks it saved; solid fills and opaque pictures, which the shared model carries, still save.
+#[test]
+fn saving_a_gradient_keeps_the_document_open_unless_the_format_keeps_it() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-fill-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = s();
+    run(&mut s, "design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"}));
+    s.dirty = true;
+    for ext in ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "xml"] {
+        let path = dir.join(format!("gradient.{ext}"));
+        let r = run(&mut s, "file.saveAs", json!({"path": path.to_string_lossy()}));
+        assert_eq!(r["saved"], json!(true), "{ext}");
+        assert!(r["warning"].as_str().is_some(), "{ext}: the loss is named: {r}");
+        assert!(s.dirty, "{ext}: a lossy save leaves the document open");
+        assert_eq!(s.path, None, "{ext}: the document did not adopt the lossy file");
+        assert!(path.exists(), "{ext}: the copy was written");
+    }
+    // WordCraft's own JSON keeps the gradient and saves the document.
+    let json_path = dir.join("gradient.json");
+    let r = run(&mut s, "file.saveAs", json!({"path": json_path.to_string_lossy()}));
+    assert!(r.get("warning").is_none(), "{r}");
+    assert!(!s.dirty, "the JSON save keeps everything and marks the document saved");
+    assert_eq!(s.path.as_deref(), Some(json_path.as_path()));
+    // A solid fill is carried by the shared model: saving it to .docx is a normal save.
+    let mut solid = s();
+    run(&mut solid, "design.pageFill", json!({"fill": "solid", "color": "123456"}));
+    solid.dirty = true;
+    let solid_path = dir.join("solid.docx");
+    let r = run(&mut solid, "file.saveAs", json!({"path": solid_path.to_string_lossy()}));
+    assert!(r.get("warning").is_none(), "{r}");
+    assert!(!solid.dirty, "a solid fill still saves as the document's own Word file");
+    // A transparent picture fill is lost by the shared model (which has no transparency field).
+    let mut pic = s();
+    let png = crate::cmd::insert::base64_encode(&tiny_png());
+    run(&mut pic, "design.pageFill", json!({"fill": "picture", "data": png, "transparency": 40}));
+    pic.dirty = true;
+    let pic_path = dir.join("transparent-picture.docx");
+    let r = run(&mut pic, "file.saveAs", json!({"path": pic_path.to_string_lossy()}));
+    assert!(r["warning"].as_str().is_some(), "{r}");
+    assert!(pic.dirty, "a transparent picture fill leaves the document open");
+    // An opaque picture fill keeps everything the shared model carries.
+    let mut opaque = s();
+    let png = crate::cmd::insert::base64_encode(&tiny_png());
+    run(&mut opaque, "design.pageFill", json!({"fill": "picture", "data": png}));
+    opaque.dirty = true;
+    let opaque_path = dir.join("opaque-picture.docx");
+    let r = run(&mut opaque, "file.saveAs", json!({"path": opaque_path.to_string_lossy()}));
+    assert!(r.get("warning").is_none(), "{r}");
+    assert!(!opaque.dirty, "an opaque picture fill still saves as the document's own Word file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A document can hold more stops than the pane's own stop editor offers; Apply keeps every one
 /// of them instead of trimming the page's gradient to its two endpoints.
 #[test]

@@ -309,6 +309,7 @@ impl WordApp {
             // its name and its save stamps, as for a PDF.
             let as_copy = self.copy_save(id, &name, &params)?;
             let radio_warning = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &name, &params)?;
+            let fill_loss = wordcraft_engine::cmd::file::page_fill_loss(&self.session.doc, &name);
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
@@ -333,7 +334,7 @@ impl WordApp {
             // page image, plain text): the document itself still has unsaved changes. So only a
             // save that will itself be marked saved carries the in-flight flag over; a lossy one
             // puts back the flag it saw.
-            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
+            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name) && fill_loss.is_none();
             let dirty_before = self.session.dirty
                 || (marked_saved
                     && self.saves_in_flight.iter().any(|s| {
@@ -415,8 +416,11 @@ impl WordApp {
                 embedded_file: false,
             });
             let mut result = json!({"downloaded": name, "bytes": len, "pendingSave": pending});
-            if let Some(warning) = radio_warning {
+            if let Some(warning) = radio_warning.or(fill_loss) {
                 result["warning"] = json!(warning);
+            }
+            if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+                self.status_long(tl!(warning));
             }
             return Ok(result);
         }
@@ -458,6 +462,11 @@ impl WordApp {
         }
         if let Ok(v) = &r {
             self.note_file_on_disk(id, &params, v);
+            if matches!(id, "file.save" | "file.saveAs")
+                && let Some(warning) = v.get("warning").and_then(Value::as_str)
+            {
+                self.status_long(tl!(warning));
+            }
         }
         // A Markdown file edited in the formatted view was written out again, not kept as it was.
         if let Ok(v) = &r
