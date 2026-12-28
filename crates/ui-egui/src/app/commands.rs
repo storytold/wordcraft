@@ -419,9 +419,7 @@ impl WordApp {
             if let Some(warning) = radio_warning.or(fill_loss) {
                 result["warning"] = json!(warning);
             }
-            if let Some(warning) = result.get("warning").and_then(Value::as_str) {
-                self.status_long(tl!(warning));
-            }
+            self.report_save_warning(&result);
             return Ok(result);
         }
         let document = self.session.document_id();
@@ -462,11 +460,6 @@ impl WordApp {
         }
         if let Ok(v) = &r {
             self.note_file_on_disk(id, &params, v);
-            if matches!(id, "file.save" | "file.saveAs")
-                && let Some(warning) = v.get("warning").and_then(Value::as_str)
-            {
-                self.status_long(tl!(warning));
-            }
         }
         // A Markdown file edited in the formatted view was written out again, not kept as it was.
         if let Ok(v) = &r
@@ -595,8 +588,18 @@ impl WordApp {
         r
     }
 
+    /// Say a save's warning in the status bar (a lossy page fill, or locked radio labels).
+    fn report_save_warning(&mut self, v: &Value) {
+        if let Some(warning) = v.get("warning").and_then(Value::as_str) {
+            self.status_long(tl!(warning));
+        }
+    }
+
     /// Which file on disk the document is in, after `file.save`, `file.saveAs` or `file.open`.
     fn note_file_on_disk(&mut self, id: &str, params: &Value, v: &Value) {
+        if matches!(id, "file.save" | "file.saveAs") {
+            self.report_save_warning(v);
+        }
         // A save makes the file eligible for AutoSave without changing the document's switch choice.
         if matches!(id, "file.save" | "file.saveAs")
             && v.get("saved").and_then(Value::as_bool) == Some(true)
