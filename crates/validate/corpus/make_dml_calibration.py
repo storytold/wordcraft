@@ -10,8 +10,9 @@ except the a:arcTo wR/hR attributes under test in word/document.xml:
   28-dml-fractional.docx          fractional radii in selected mc:Choice (Requires="wps")
   29-dml-fallback-fractional.docx fractional radii in unselected mc:Fallback
 
-Pure Python 3 stdlib, deterministic output (fixed ZIP timestamps, fixed
-entry order, fixed compression). Runs construction invariants on every build.
+Pure Python 3 stdlib, deterministic output (fixed ZIP timestamps, Unix
+create_system=3, fixed permissions, fixed entry order, standard zlib
+deflate). Runs construction invariants on every build.
 """
 from __future__ import annotations
 
@@ -161,6 +162,7 @@ def build_package(choice_radius: str, fallback_radius: str) -> bytes:
         for name, text in parts:
             zi = zipfile.ZipInfo(name, date_time=FIXED_ZIP_DT)
             zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.create_system = 3
             zi.external_attr = 0o644 << 16
             zf.writestr(zi, text.encode("utf-8"))
     return buf.getvalue()
@@ -173,15 +175,46 @@ FIXTURES: list[tuple[str, str, str]] = [
 ]
 
 
+def _branch_radii(
+    doc_xml: str,
+) -> tuple[tuple[str | None, str | None], tuple[str | None, str | None]]:
+    """Return ((mc:Choice wR, hR), (mc:Fallback wR, hR)) from word/document.xml."""
+    root = ET.fromstring(doc_xml)
+    ac_blocks = root.findall(f".//{{{MC_NS}}}AlternateContent")
+    assert len(ac_blocks) == 1, f"expected 1 mc:AlternateContent, found {len(ac_blocks)}"
+    children = list(ac_blocks[0])
+    assert [c.tag for c in children] == [f"{{{MC_NS}}}Choice", f"{{{MC_NS}}}Fallback"], (
+        f"unexpected mc:AlternateContent children: {[c.tag for c in children]}"
+    )
+    choice, fallback = children
+    assert choice.get("Requires") == "wps", f"unexpected mc:Choice Requires={choice.get('Requires')!r}"
+    choice_arcs = choice.findall(f".//{{{A_NS}}}arcTo")
+    fallback_arcs = fallback.findall(f".//{{{A_NS}}}arcTo")
+    all_arcs = root.findall(f".//{{{A_NS}}}arcTo")
+    assert len(choice_arcs) == 1 and len(fallback_arcs) == 1 and len(all_arcs) == 2, (
+        f"expected 1 a:arcTo per branch (2 total), got choice={len(choice_arcs)} "
+        f"fallback={len(fallback_arcs)} total={len(all_arcs)}"
+    )
+    return (
+        (choice_arcs[0].get("wR"), choice_arcs[0].get("hR")),
+        (fallback_arcs[0].get("wR"), fallback_arcs[0].get("hR")),
+    )
+
+
 def verify_built(built: dict[str, bytes]) -> None:
     """Assert strict clean-room and one-factor isolation invariants."""
     parts_by_file: dict[str, dict[str, bytes]] = {}
     for fname, raw in built.items():
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-            names = zf.namelist()
+            infos = zf.infolist()
+            names = [info.filename for info in infos]
             assert len(names) == len(set(names)), f"{fname}: duplicate ZIP entries"
             part_map: dict[str, bytes] = {}
-            for name in names:
+            for info in infos:
+                assert info.create_system == 3, (
+                    f"{fname}: {info.filename} create_system={info.create_system} != 3"
+                )
+                name = info.filename
                 data = zf.read(name)
                 # Well-formed XML check on every part.
                 ET.fromstring(data)
@@ -211,7 +244,13 @@ def verify_built(built: dict[str, bytes]) -> None:
     d28 = parts_by_file["28-dml-fractional.docx"]["word/document.xml"].decode("utf-8")
     d29 = parts_by_file["29-dml-fallback-fractional.docx"]["word/document.xml"].decode("utf-8")
 
-    # 27 -> 28 changes only the first (mc:Choice) a:arcTo radii; 27 -> 29 changes only the second (mc:Fallback).
+    # 27 -> 28 changes only the mc:Choice a:arcTo radii; 27 -> 29 changes only the mc:Fallback ones.
+    int_pair = (INTEGER_RADIUS, INTEGER_RADIUS)
+    frac_pair = (FRACTIONAL_RADIUS, FRACTIONAL_RADIUS)
+    assert _branch_radii(d27) == (int_pair, int_pair), "27: both branches must have integer radii"
+    assert _branch_radii(d28) == (frac_pair, int_pair), "28: fractional radii must be in mc:Choice"
+    assert _branch_radii(d29) == (int_pair, frac_pair), "29: fractional radii must be in mc:Fallback"
+
     int_attr = f'wR="{INTEGER_RADIUS}" hR="{INTEGER_RADIUS}"'
     frac_attr = f'wR="{FRACTIONAL_RADIUS}" hR="{FRACTIONAL_RADIUS}"'
     assert d27.count(int_attr) == 2 and d27.count(frac_attr) == 0

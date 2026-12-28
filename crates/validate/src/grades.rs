@@ -346,11 +346,12 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec =
 /// `DML-COORDINATE`: an invalid numeric literal in an integer-typed DrawingML
 /// custom geometry coordinate or angle attribute (`ST_PositiveCoordinate`,
 /// `ST_AdjCoordinate`, `ST_AdjAngle`).
-/// Observed (#8231; anchored 2026-12-06 on Word for Windows 16.0.20625.20142 and
-/// Word for Mac 16.114.4 build 26110224): both consumers refuse decimal-fraction
-/// `wR`/`hR` values on `a:arcTo` in a Supported-selected Transitional branch while
-/// opening the integer twin (`27-dml-integer-control.docx`) cleanly, and open
-/// fractional radii inside `mc:Fallback` behind a Supported `mc:Choice`
+/// Observed (#8231, #10794; anchored 2026-12-28 on Word for Windows
+/// 16.0.20625.20254 and Word for Mac 16.118.1 (build 16.118.26121929)): both
+/// consumers refuse decimal-fraction `wR`/`hR` values on `a:arcTo` in a
+/// Supported-selected Transitional branch (`28-dml-fractional.docx`) while opening
+/// the integer twin (`27-dml-integer-control.docx`) cleanly, and open fractional
+/// radii inside `mc:Fallback` behind a Supported `mc:Choice`
 /// (`29-dml-fallback-fractional.docx`).
 /// Direct child branches of an `mc:AlternateContent` are evaluated locally in document order (a
 /// later branch's capability is not its selection state). Matched integer controls (`s1-int`,
