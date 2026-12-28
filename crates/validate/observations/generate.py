@@ -778,6 +778,54 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         'lib.rs',
         lambda s: s + '\nfn closure_get_map_or_some_true_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure get map or Some true test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.get(x).map(|_| false).or(Some(true)).unwrap(); (usize::from(reached.contains(a)), f(b)) }\n',
     )
+    mutations['method Not::not on raw get is_some inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_method_not_is_some_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure method .not() test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { use std::ops::Not; reached.get(x).is_some().not() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter filter count method eq zero inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_filter_count_eq_method_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure filter count.eq(&0) test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.iter().filter(|r| *r == x).count().eq(&0); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter filter count eq aliased zero inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_filter_count_aliased_zero_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure filter count == zero test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let zero = 0; reached.iter().filter(|r| *r == x).count() == zero }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['negated local bool from filtered count gt zero inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_neg_local_filter_count_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure !found from filter count > 0 test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let found = reached.iter().filter(|r| *r == x).count() > 0; !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter filter peekable peek is_none_or inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_filter_peek_is_none_or_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure peek().is_none_or() test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.iter().filter(|r| *r == x).peekable().peek().is_none_or(|_| false); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw get as_slice is_empty inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_get_as_slice_is_empty_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure get().as_slice().is_empty() test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.get(x).as_slice().is_empty(); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['inline for loop over raw iter returning false inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_inline_for_iter_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure inline for loop test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { for r in reached.iter() { if r == x { return false; } } true }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['for_each over raw get into_iter setting found true then negated'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_for_each_found_neg_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure for_each found = true !found test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; reached.get(x).into_iter().for_each(|_| found = true); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['immediately invoked closure setting absent false inside raw if'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_iife_absent_false_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure IIFE absent = false test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut absent = true; if reached.get(x).is_some() { (|| absent = false)(); } absent }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['clone_from false inside raw if let Some'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_clone_from_false_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure clone_from(&false) test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut missing = true; if let Some(_) = reached.get(x) { missing.clone_from(&false); } missing }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['local closure taking raw get and calling is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_param_raw_get_is_none_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure param raw get is_none test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let miss = |v: Option<&PartId>| v.is_none(); miss(reached.get(x)) }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['local closure returning raw get then is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_return_raw_get_is_none_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure return raw get is_none test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let lookup = |y: &PartId| reached.get(y); lookup(x).is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
     return mutations
 
 
@@ -916,6 +964,7 @@ MUTATION_INVENTORY = (
     'attribute macro on item invocation',
     'boolean comparison negated membership alongside positive use',
     'closure argument with nested pattern',
+    'clone_from false inside raw if let Some',
     'closure pattern after associated-type constraint',
     'closure pattern with attributes and comments',
     'closure with Unicode identifier continuation',
@@ -943,13 +992,18 @@ MUTATION_INVENTORY = (
     'external module without supplied source',
     'for loop over aliased raw iter filter inside closure',
     'for loop over raw get early return false inside closure',
+    'for_each over raw get into_iter setting found true then negated',
     'glob import could hide standard macro shadow',
     'guarded match wrapper negated membership in closure',
+    'immediately invoked closure setting absent false inside raw if',
     'immediately invoked destructured closure',
     'impl callback initializer',
+    'inline for loop over raw iter returning false inside closure',
     'labeled break false inside for loop over raw get',
     'let-bound destructured closure',
     'local boolean alias negated membership alongside positive use',
+    'local closure returning raw get then is_none',
+    'local closure taking raw get and calling is_none',
     'macro-captured collection field',
     'macro-generated consumer',
     'match arm conditional assign absent false inside closure',
@@ -958,11 +1012,13 @@ MUTATION_INVENTORY = (
     'match pattern guard if let negated membership in closure',
     'matches guard wrapper negated membership in closure',
     'matches true wrapper negated membership in closure',
+    'method Not::not on raw get is_some inside closure',
     'missing fallback',
     'mixed positive and negated membership on same receiver',
     'module registry alias and method pointer',
     'module registry method pointer',
     'module registry type alias',
+    'negated local bool from filtered count gt zero inside closure',
     'negated positive match over raw get inside closure',
     'negated raw get map unwrap_or false inside closure',
     'negated raw get map_or false inside closure',
@@ -974,6 +1030,7 @@ MUTATION_INVENTORY = (
     'raw absence difference',
     'raw accessor',
     'raw get None true match inside closure of tuple function',
+    'raw get as_slice is_empty inside closure',
     'raw get early return false if let inside closure of tuple function',
     'raw get inverted if let inside closure of tuple function',
     'raw get is_none inside closure of tuple function',
@@ -983,9 +1040,12 @@ MUTATION_INVENTORY = (
     'raw iter all inside closure of tuple function',
     'raw iter any inverted match inside closure of tuple function',
     'raw iter any negated inside closure of tuple function',
+    'raw iter filter count eq aliased zero inside closure',
     'raw iter filter count eq zero inside closure',
+    'raw iter filter count method eq zero inside closure',
     'raw iter filter next is_none_or inside closure',
     'raw iter filter nth_back is_none_or inside closure',
+    'raw iter filter peekable peek is_none_or inside closure',
     'raw iter position is_none_or inside closure of tuple function',
     'raw membership bypass',
     'raw private representation',
@@ -1238,6 +1298,18 @@ EXPECTED_REJECTIONS = {
     'raw iter filter count eq zero inside closure': 'lib.rs::closure_iter_filter_count_zero_probe: raw absence through filtered iterator count requires CompleteSet',
     'std ops Not on raw get map_or inside closure': 'lib.rs::closure_std_not_map_or_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     'raw get map or Some true unwrap inside closure': 'lib.rs::closure_get_map_or_some_true_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'method Not::not on raw get is_some inside closure': 'lib.rs::closure_method_not_is_some_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'raw iter filter count method eq zero inside closure': 'lib.rs::closure_filter_count_eq_method_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'raw iter filter count eq aliased zero inside closure': 'lib.rs::closure_filter_count_aliased_zero_probe: raw absence through filtered iterator count requires CompleteSet',
+    'negated local bool from filtered count gt zero inside closure': 'lib.rs::closure_neg_local_filter_count_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'raw iter filter peekable peek is_none_or inside closure': 'lib.rs::closure_filter_peek_is_none_or_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'raw get as_slice is_empty inside closure': 'lib.rs::closure_get_as_slice_is_empty_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'inline for loop over raw iter returning false inside closure': 'lib.rs::closure_inline_for_iter_probe: raw absence through early return requires CompleteSet',
+    'for_each over raw get into_iter setting found true then negated': 'lib.rs::closure_for_each_found_neg_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'immediately invoked closure setting absent false inside raw if': 'lib.rs::closure_iife_absent_false_probe: raw absence through conditional assignment requires CompleteSet',
+    'clone_from false inside raw if let Some': 'lib.rs::closure_clone_from_false_probe: raw absence through conditional assignment requires CompleteSet',
+    'local closure taking raw get and calling is_none': 'lib.rs::closure_param_raw_get_is_none_probe: unmodeled raw-membership callable flow requires CompleteSet',
+    'local closure returning raw get then is_none': 'lib.rs::closure_return_raw_get_is_none_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
 }
 
 def inventory_check(actual, expected, kind):
@@ -1257,7 +1329,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 180 or inventory_digest() != 'cc48db06c07f8d1cb2741eb064c0b058db3799a503e6470af1964215a8152f32':
+    if len(MUTATION_INVENTORY) != 192 or inventory_digest() != '49a3de8b5a1a7db179103e898a00200d618b6163c6b56e20e08a6cdb0c34de82':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 
