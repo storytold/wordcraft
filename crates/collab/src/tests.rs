@@ -243,10 +243,11 @@ fn a_deferred_child_update_does_not_block_its_prerequisite() {
         let f = txn.get_or_insert_xml_fragment("body");
         let p = f
             .children(&txn)
-            .find_map(|c| match c {
+            .filter_map(|c| match c {
                 XmlOut::Element(e) if e.tag().as_ref() == "p" => Some(e),
                 _ => None,
             })
+            .last()
             .unwrap();
         let t = p
             .children(&txn)

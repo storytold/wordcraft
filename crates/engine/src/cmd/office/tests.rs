@@ -462,19 +462,19 @@ fn document_save_writes_the_document_to_its_file() {
 
 #[test]
 fn an_overlong_object_path_is_refused_before_navigation() {
-    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000015", "ReadWriteDocument");
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000aa", "ReadWriteDocument");
     let mut s = session("One\nTwo");
     let mut path = vec![json!({"p": "document"}), json!({"p": "paragraphs"}), json!({"m": "getFirst"})];
     for _ in 0..400 {
         path.push(json!({"m": "getNext"}));
     }
     let e = sync(&mut s, &a, json!([{"op": "load", "path": path, "props": ["text"]}])).unwrap_err();
-    assert_eq!(e["code"], "InvalidArgument");
+    assert_eq!(e["code"], "InvalidArgument", "{e}");
 }
 
 #[test]
 fn deleting_a_selected_paragraph_moves_the_selection_to_the_deletion_point() {
-    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000016", "ReadWriteDocument");
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000ab", "ReadWriteDocument");
     let mut s = session("Original\nxx");
     s.run("select.text", &json!({"text": "xx"})).unwrap();
     let last = then(&paragraphs(), json!([{"m": "getLast"}]));
