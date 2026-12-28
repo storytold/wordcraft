@@ -36,7 +36,7 @@ jobs:
         libgtk-3-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
       # The cache also keeps the compiled workspace crates, so a pull request compiles only the
       # crates its changes reach. Each run on main saves a new entry and deletes the one it replaced:
-      # the repository's caches share 10 GB, and GitHub evicts entries that runs still need.
+      # the repository's caches share 20 GB, and GitHub evicts entries that runs still need.
       cache-workspace-crates: true
       cache-replace: true
       # These depend on nearly every crate, so almost every change links their tests again anyway.
