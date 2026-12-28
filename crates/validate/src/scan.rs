@@ -402,6 +402,21 @@ pub(crate) enum DmlWarnEvidence {
     Unmeasured,
 }
 
+/// Which custom XML usage facts one XML part can contribute to downstream store or pairing checks.
+/// Facts outside this mask are skipped during XML scanning so unrelated or non-participating parts
+/// neither compete for pooled budgets nor retain hash-table capacity.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CustomXmlUsageMask {
+    pub(crate) rel_ids: bool,
+    pub(crate) binding_ids: bool,
+}
+
+impl CustomXmlUsageMask {
+    #[cfg(test)]
+    pub(crate) const ALL: Self = Self { rel_ids: true, binding_ids: true };
+    pub(crate) const NONE: Self = Self { rel_ids: false, binding_ids: false };
+}
+
 /// Source-local custom XML consumption evidence: namespace-qualified relationship IDs referenced
 /// in XML, WordprocessingML `dataBinding/@storeItemID` GUIDs, and a custom XML item-properties
 /// root's `ds:datastoreItem/@ds:itemID`.
@@ -410,37 +425,89 @@ pub(crate) struct CustomXmlUsage {
     rel_ids: HashSet<RelId>,
     pub(crate) binding_ids: HashSet<String>,
     pub(crate) store_id: Option<String>,
+    pub(crate) uncertain_rel: bool,
     pub(crate) uncertain_binding: bool,
-    pub(crate) capped: bool,
+    pub(crate) rel_ids_capped: bool,
+    pub(crate) binding_ids_capped: bool,
 }
 
 impl CustomXmlUsage {
-    pub(crate) fn clear_pooled(&mut self, mark_capped: bool) {
+    /// Drop pooled relationship-ID storage (freeing backing capacity) while preserving `store_id`
+    /// and uncertainty flags.
+    pub(crate) fn clear_rel_ids(&mut self, mark_capped: bool) {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_ids*1,field.rel_ids*1";
-            scope: "Clear pooled custom XML usage facts on one source while retaining its ds:itemID";
-            loss: "Unrelated source filtering or package custom XML usage budget eviction";
-            fallback: "Drop pooled relationship and binding facts and mark evicted relevant sources capped";
+            collections: "field.rel_ids*1,type.HashSet*1";
+            scope: "Drop pooled relationship-ID hash table on one source while retaining ds:itemID and uncertainty";
+            loss: "Unrelated source filtering or package relationship-ID budget eviction";
+            fallback: "Replace rel_ids with an empty table (zero capacity) and mark evicted sources capped";
             package_loss: "independent";
         }
 
-        self.rel_ids.clear();
-        self.binding_ids.clear();
-        self.capped |= mark_capped;
+        self.rel_ids = HashSet::new();
+        self.rel_ids_capped |= mark_capped;
     }
 
-    pub(crate) fn len(&self) -> usize {
+    /// Drop pooled binding-ID storage (freeing backing capacity) while preserving `store_id` and
+    /// uncertainty flags.
+    pub(crate) fn clear_binding_ids(&mut self, mark_capped: bool) {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_ids*1,field.rel_ids*1";
-            scope: "One XML source custom XML usage fact counter";
-            loss: "Source or package fact cap";
-            fallback: "Return the fact count charged to the package budget";
+            collections: "field.binding_ids*1,type.HashSet*1";
+            scope: "Drop pooled binding-ID hash table on one source while retaining ds:itemID and uncertainty";
+            loss: "Unrelated source filtering or package binding-ID budget eviction";
+            fallback: "Replace binding_ids with an empty table (zero capacity) and mark evicted sources capped";
             package_loss: "independent";
         }
 
-        self.rel_ids.len() + self.binding_ids.len()
+        self.binding_ids = HashSet::new();
+        self.binding_ids_capped |= mark_capped;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rel_ids_capacity(&self) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.rel_ids*1";
+            scope: "Test-only inspection of retained rel_ids hash-table capacity";
+            loss: "None";
+            fallback: "Return hash-table capacity for storage-bound tests";
+            package_loss: "independent";
+        }
+
+        self.rel_ids.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_pooled(&mut self, mark_capped: bool) {
+        self.clear_rel_ids(mark_capped);
+        self.clear_binding_ids(mark_capped);
+    }
+
+    pub(crate) fn rel_ids_len(&self) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.rel_ids*1";
+            scope: "One XML source custom XML relationship-ID fact counter";
+            loss: "Source or package relationship-ID fact cap";
+            fallback: "Return the relationship-ID count charged to the package budget";
+            package_loss: "independent";
+        }
+
+        self.rel_ids.len()
+    }
+
+    pub(crate) fn binding_ids_len(&self) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.binding_ids*1";
+            scope: "One XML source custom XML binding-ID fact counter";
+            loss: "Source or package binding-ID fact cap";
+            fallback: "Return the binding-ID count charged to the package budget";
+            package_loss: "independent";
+        }
+
+        self.binding_ids.len()
     }
 
     pub(crate) fn uses(&self, id: &RelId) -> bool {
@@ -456,34 +523,44 @@ impl CustomXmlUsage {
         self.rel_ids.contains(id)
     }
 
-    fn reserve(&mut self, cap: usize) -> bool {
-        if self.len() >= cap {
-            self.capped = true;
+    fn reserve_rel(&mut self, cap: usize) -> bool {
+        if self.rel_ids_len() >= cap {
+            self.rel_ids_capped = true;
         }
-        !self.capped
+        !self.rel_ids_capped
     }
 
-    fn observe(&mut self, id: &ElemId<'_>, root: bool, attrs: &[Attribute], resolver: &NamespaceResolver, cap: usize) {
+    fn reserve_binding(&mut self, cap: usize) -> bool {
+        if self.binding_ids_len() >= cap {
+            self.binding_ids_capped = true;
+        }
+        !self.binding_ids_capped
+    }
+
+    fn observe(&mut self, id: &ElemId<'_>, root: bool, attrs: &[Attribute], resolver: &NamespaceResolver, cap: usize, mask: CustomXmlUsageMask) {
         observation_contract! {
             rules: "-";
-            collections: "field.rel_ids*2";
+            collections: "field.binding_ids*1,field.rel_ids*3";
             scope: "Namespace-qualified relationship references, dataBinding GUIDs, and datastoreItem identities in one XML element";
             loss: "Unresolved namespace or attribute value, or source-local allocation cap";
-            fallback: "Retain the observed prefix and withhold negative consumption when uncertain or capped";
+            fallback: "Skip unmasked categories; retain the observed prefix and withhold negative consumption when uncertain or capped";
             package_loss: "independent";
         }
 
         const VML_OFFICE: &[u8] = b"urn:schemas-microsoft-com:office:office";
         const STRICT_REL: &[u8] = b"http://purl.oclc.org/ooxml/officeDocument/relationships";
 
-        self.observe_binding(id, root, attrs, resolver, cap);
+        self.observe_binding(id, root, attrs, resolver, cap, mask.binding_ids);
+        if !mask.rel_ids {
+            return;
+        }
         for attr in attrs {
             let name = attr.key.local_name();
             let name = name.as_ref();
             let namespace = match resolver.resolve_attribute(attr.key).0 {
                 ResolveResult::Bound(Namespace(namespace)) => namespace,
                 ResolveResult::Unknown(_) => {
-                    self.uncertain_binding = true;
+                    self.uncertain_rel = true;
                     continue;
                 }
                 ResolveResult::Unbound => continue,
@@ -493,31 +570,33 @@ impl CustomXmlUsage {
                 continue;
             }
             let Some(val) = crate::xml::attr_value(attr).and_then(AttrValue::into_operative) else {
-                self.uncertain_binding = true;
+                self.uncertain_rel = true;
                 continue;
             };
             let rel_id: RelId = val.into();
             if self.rel_ids.contains(&rel_id) {
                 continue;
             }
-            if !self.reserve(cap) {
+            if !self.reserve_rel(cap) {
                 break;
             }
             self.rel_ids.insert(rel_id);
         }
     }
 
-    fn observe_binding(&mut self, id: &ElemId<'_>, root: bool, attrs: &[Attribute], resolver: &NamespaceResolver, cap: usize) {
+    fn observe_binding(&mut self, id: &ElemId<'_>, root: bool, attrs: &[Attribute], resolver: &NamespaceResolver, cap: usize, track_bindings: bool) {
         observation_contract! {
             rules: "-";
             collections: "field.binding_ids*2";
             scope: "WordprocessingML store bindings and custom XML item-properties roots";
             loss: "Unresolved namespace or binding ID, or source-local allocation cap";
-            fallback: "Retain positive matches and withhold uncertain binding absence";
+            fallback: "Always capture datastoreItem ds:itemID; skip unmasked binding collection; retain positive matches and withhold uncertain binding absence";
             package_loss: "independent";
         }
 
-        if id.local == "dataBinding" {
+        if root && id.local == "datastoreItem" && id.ns == Some(NS_DS.as_bytes()) {
+            self.store_id = attr_ns_value(attrs, resolver, NS_DS, b"itemID").and_then(AttrValue::into_operative).and_then(|v| normalize_store_id(&v));
+        } else if id.local == "dataBinding" {
             let namespace = match id.ns {
                 Some(ns) if ns == NS_W.as_bytes() => NS_W,
                 Some(ns) if ns == NS_W15.as_bytes() => NS_W15,
@@ -530,14 +609,12 @@ impl CustomXmlUsage {
             let value = attr_ns_value(attrs, resolver, namespace, b"storeItemID")
                 .or_else(|| (namespace != NS_W).then(|| attr_ns_value(attrs, resolver, NS_W, b"storeItemID")).flatten());
             if let Some(binding) = value.and_then(AttrValue::into_operative).and_then(|v| normalize_store_id(&v)) {
-                if !self.binding_ids.contains(&binding) && self.reserve(cap) {
+                if track_bindings && !self.binding_ids.contains(&binding) && self.reserve_binding(cap) {
                     self.binding_ids.insert(binding);
                 }
             } else {
                 self.uncertain_binding = true;
             }
-        } else if root && id.local == "datastoreItem" && id.ns == Some(NS_DS.as_bytes()) {
-            self.store_id = attr_ns_value(attrs, resolver, NS_DS, b"itemID").and_then(AttrValue::into_operative).and_then(|v| normalize_store_id(&v));
         }
     }
 }
@@ -1635,7 +1712,14 @@ fn eof_malformed_reason(unclosed: bool, root_count: usize) -> Option<String> {
 /// Scan one part. Well-formedness, illegal characters, namespace findings, structural findings and
 /// `XML-INVALID-CHAR` reference findings are added to `acc`; the collected story facts and every
 /// `r:id`/`r:embed`/`r:link` value come back on the `PartScan`.
+#[cfg(test)]
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
+    scan_part_with_usage(part, text, role, CustomXmlUsageMask::ALL, acc)
+}
+
+/// Scan one part with an explicit [`CustomXmlUsageMask`] restricting custom XML relationship and
+/// binding collection to the categories that downstream checks can consume for this part.
+pub(crate) fn scan_part_with_usage(part: &str, text: &str, role: PartRole, usage_mask: CustomXmlUsageMask, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
         collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
@@ -1753,7 +1837,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &[]);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
-                out.custom_xml_usage.observe(&id, is_root, &attrs, reader.resolver(), acc.limits.facts);
+                out.custom_xml_usage.observe(&id, is_root, &attrs, reader.resolver(), acc.limits.facts, usage_mask);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 check_dml_coordinates(&mut state, &id, &attrs, part, &mut out, acc);
                 if !was_suppressed {
@@ -1815,7 +1899,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &decls);
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
-                out.custom_xml_usage.observe(&id, is_root, &attrs, reader.resolver(), acc.limits.facts);
+                out.custom_xml_usage.observe(&id, is_root, &attrs, reader.resolver(), acc.limits.facts, usage_mask);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 check_dml_coordinates(&mut state, &id, &attrs, part, &mut out, acc);
                 if !was_suppressed {

@@ -104,11 +104,14 @@ pub(crate) struct Entry {
 }
 
 /// One validated manifest entry: the normalized content-type string (`type/subtype` lowercased,
-/// `;...` parameters preserved verbatim) and whether its essence denotes XML (`+xml`, `text/xml`,
-/// or `application/xml`), computed once at parse time.
+/// `;...` parameters preserved verbatim), whether its last-wins essence denotes XML (`+xml`,
+/// `text/xml`, or `application/xml`), and whether any declaration for the same key denoted XML or
+/// non-XML (accumulated at parse time for O(1) conflict queries).
 struct ContentTypeEntry {
     value: String,
     is_xml: bool,
+    seen_xml: bool,
+    seen_non_xml: bool,
 }
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
@@ -233,7 +236,7 @@ impl ContentTypes {
     pub(crate) fn established_xml_status(&self, part: &str) -> Option<bool> {
         observation_contract! {
             rules: "-";
-            collections: "field.default_values*1,field.incomplete*1,field.override_values*1";
+            collections: "field.incomplete*1";
             scope: "declared XML vs non-XML classification for one package part from a complete manifest";
             loss: "incomplete manifest, missing declaration, or conflicting XML and non-XML values";
             fallback: "return None so callers withhold XML or non-XML certainty when declarations conflict or are incomplete";
@@ -243,26 +246,8 @@ impl ContentTypes {
         if self.incomplete {
             return None;
         }
-        let part = part.trim_start_matches('/').to_ascii_lowercase();
-        let values = if let Some(values) = self.override_values.get(&part) {
-            values
-        } else {
-            let ext = part.rsplit_once('.').map(|(_, e)| e)?;
-            self.default_values.get(ext)?
-        };
-        if values.is_empty() {
-            return None;
-        }
-        let mut has_xml = false;
-        let mut has_non_xml = false;
-        for value in values {
-            if is_xml_content_type_value(value) {
-                has_xml = true;
-            } else {
-                has_non_xml = true;
-            }
-        }
-        match (has_xml, has_non_xml) {
+        let entry = self.entry(part)?;
+        match (entry.seen_xml, entry.seen_non_xml) {
             (true, false) => Some(true),
             (false, true) => Some(false),
             _ => None,
@@ -2857,7 +2842,11 @@ fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
         (&mut ct.defaults, &mut ct.dup_defaults, &mut ct.default_values)
     };
     values.entry(pending.key.clone()).or_default().insert(pending.entry.value.clone());
-    if map.insert(pending.key.clone(), pending.entry).is_some() {
+    if let Some(prev) = map.insert(pending.key.clone(), pending.entry) {
+        if let Some(curr) = map.get_mut(&pending.key) {
+            curr.seen_xml |= prev.seen_xml;
+            curr.seen_non_xml |= prev.seen_non_xml;
+        }
         dups.insert(pending.key);
     }
 }
@@ -2972,15 +2961,6 @@ fn is_xml_media_type(ty: &str, subtype: &str) -> bool {
         || (subtype.eq_ignore_ascii_case("xml") && (ty.eq_ignore_ascii_case("text") || ty.eq_ignore_ascii_case("application")))
 }
 
-/// Whether a normalized `ST_ContentType` string stored in `ContentTypes` denotes XML.
-fn is_xml_content_type_value(value: &str) -> bool {
-    let media = match value.find(';') {
-        Some(semi) => value[..semi].trim_end_matches(|c: char| c.is_ascii_whitespace()),
-        None => value,
-    };
-    media.split_once('/').is_some_and(|(ty, subtype)| is_xml_media_type(ty, subtype))
-}
-
 /// Validate an OPC `ST_ContentType` value, lowercase its `type/subtype` essence while preserving
 /// any `;...` parameter text verbatim, and precompute whether the essence denotes XML.
 fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
@@ -3005,7 +2985,7 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
     } else {
         media_raw.to_ascii_lowercase()
     };
-    Some(ContentTypeEntry { value, is_xml })
+    Some(ContentTypeEntry { value, is_xml, seen_xml: is_xml, seen_non_xml: !is_xml })
 }
 
 /// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.
@@ -3835,5 +3815,47 @@ mod tests {
             assert!(entry.decoded.is_some(), "package-level decoded for {target}");
             assert!(is_xml_part(&root_pkg, target), "package-level classified for {target}");
         }
+    }
+
+    #[test]
+    fn established_xml_status_tracks_conflicts_and_completeness_at_parse_time() {
+        let parse = |body: &str, cap: usize| {
+            let mut ct = ContentTypes::default();
+            let mut guard = ParseGuard::new(100_000, 64);
+            parse_content_types(body, &mut ct, cap, &mut guard);
+            ct
+        };
+        let all_xml = parse(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="foo" ContentType="application/xml"/><Default Extension="foo" ContentType="text/xml"/><Override PartName="/word/a.bin" ContentType="application/vnd.test+xml"/><Override PartName="/word/a.bin" ContentType="application/xml"/></Types>"#,
+            64,
+        );
+        assert_eq!(all_xml.established_xml_status("word/x.foo"), Some(true));
+        assert_eq!(all_xml.established_xml_status("word/a.bin"), Some(true));
+        assert_eq!(all_xml.established_xml_status("word/undeclared.zzz"), None);
+
+        let all_non_xml = parse(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="foo" ContentType="application/octet-stream"/><Default Extension="foo" ContentType="image/png"/></Types>"#,
+            64,
+        );
+        assert_eq!(all_non_xml.established_xml_status("word/x.foo"), Some(false));
+
+        for (first, second) in [("application/xml", "application/octet-stream"), ("application/octet-stream", "application/xml")] {
+            let mixed = parse(
+                &format!(
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="foo" ContentType="{first}"/><Default Extension="foo" ContentType="{second}"/><Override PartName="/word/a.xml" ContentType="{first}"/><Override PartName="/word/a.xml" ContentType="{second}"/></Types>"#
+                ),
+                64,
+            );
+            assert_eq!(mixed.established_xml_status("word/x.foo"), None, "default order {first}");
+            assert_eq!(mixed.established_xml_status("word/a.xml"), None, "override order {first}");
+        }
+
+        let truncated = parse(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/a.xml" ContentType="application/xml"/><Default Extension="foo" ContentType="application/octet-stream"/></Types>"#,
+            1,
+        );
+        assert!(truncated.incomplete);
+        assert_eq!(truncated.established_xml_status("word/a.xml"), None);
+        assert_eq!(truncated.established_xml_status("word/x.foo"), None);
     }
 }
