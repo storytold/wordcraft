@@ -194,7 +194,7 @@ thread_local! {
 }
 
 /// The clipboard's copy path: the text with its HTML beside it, where eframe's own copy writes text only (#4536). A
-/// browser without clipboard items gets the text from eframe.
+/// browser without clipboard items, or one that refuses the item, gets the text from eframe.
 fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
     let copy = crate::copy_formats::browser_copy(flavors)?;
     if !WRITES.with_borrow_mut(|w| w.start(&copy)) {
@@ -210,13 +210,23 @@ fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardE
             return Ok(copy.index);
         }
     };
+    let ctx = ctx.clone();
+    let mut written = copy.clone();
     wasm_bindgen_futures::spawn_local(async move {
         loop {
-            if let Err(e) = wasm_bindgen_futures::JsFuture::from(write).await {
-                log::error!("couldn't copy: {e:?}");
+            let refused = wasm_bindgen_futures::JsFuture::from(write).await.err();
+            let next = WRITES.with_borrow_mut(Writes::ended);
+            if let Some(e) = refused {
+                log::error!("couldn't copy the item: {e:?}");
+                // A newer copy replaces this one; without it, the text still goes to eframe, as it did before the item.
+                if next.is_none() {
+                    ctx.copy_text(written.text);
+                    ctx.request_repaint();
+                }
             }
-            let Some(next) = WRITES.with_borrow_mut(Writes::ended) else { return };
+            let Some(next) = next else { return };
             write = write_item(&next).unwrap_or_else(|e| js_sys::Promise::reject(&e));
+            written = next;
         }
     });
     Ok(copy.index)
