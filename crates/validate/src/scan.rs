@@ -538,15 +538,19 @@ pub(crate) struct CustomXmlUsageScope {
     /// only for local empty-store targets).
     pub(crate) is_story_binding_source: bool,
     /// For every source (story or non-story) targeting eligible empty stores: per targeted empty
-    /// item, `(item_id, first_bound_rel_ids, has_usable_identity)`. Used both to drop local-only
-    /// bindings when every usable-identity target is explicitly used and to propagate monotone
-    /// cross-source empty-store exclusions.
-    pub(crate) empty_target_edges: Vec<(crate::ownership::PartId, Vec<RelId>, bool)>,
+    /// item, `(item_id, pass1_props_idx, first_bound_rel_ids, has_usable_identity)`. Used both to
+    /// drop local-only bindings when every usable-identity target is explicitly used and to
+    /// propagate monotone cross-source empty-store exclusions and local-binding observations.
+    pub(crate) empty_target_edges: Vec<(crate::ownership::PartId, Option<usize>, Vec<RelId>, bool)>,
     #[cfg(test)]
     accept_all_rel_ids: bool,
 }
 
 impl CustomXmlUsageScope {
+    pub(crate) fn bindings_only() -> Self {
+        Self { track_bindings: true, ..Self::default() }
+    }
+
     #[cfg(test)]
     pub(crate) fn all() -> Self {
         Self { present_rel_kinds: REL_CT_PROPS, track_bindings: true, accept_all_rel_ids: true, ..Self::default() }
