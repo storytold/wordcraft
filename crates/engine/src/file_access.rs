@@ -643,6 +643,27 @@ fn lexical(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Returns the drive root and volume-GUID root containing `path`.
+    #[cfg(windows)]
+    fn volume_root_and_guid(path: &Path) -> Option<(PathBuf, PathBuf)> {
+        use std::process::Command;
+
+        let drive_root = path.components().find_map(|component| match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => Some(PathBuf::from(format!("{}:\\", drive as char))),
+                _ => None,
+            },
+            _ => None,
+        })?;
+        let output = Command::new("mountvol.exe").arg(&drive_root).arg("/L").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8(output.stdout).ok()?;
+        let volume = stdout.lines().map(str::trim).find(|line| line.starts_with(r"\\?\Volume{") && line.ends_with('\\'))?;
+        Some((drive_root, PathBuf::from(volume)))
+    }
+
     /// The link tests need Windows' right to make symbolic links. Without it they fail, so that a run which could not
     /// build the link never counts as a pass; `WORDCRAFT_SKIP_LINK_TESTS=1` skips them knowingly.
     fn no_link_fixture(why: &str) {
@@ -668,6 +689,22 @@ mod tests {
         }
         let e = roots.check(&format!(r"\\?\{}\remote\..\a.docx", alias.display()), Access::Read).unwrap_err();
         assert!(e.contains("UNC"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A superscript COM name in a relative link target is refused before Win32 can treat it as a device.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_a_superscript_device_name_is_refused() {
+        let (base, roots) = folders("superscript-device-link");
+        let link = base.join("in").join("device");
+        if std::os::windows::fs::symlink_dir("COM¹", &link).is_err() {
+            no_link_fixture("symbolic links can't be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        let e = roots.check(&s(link.join("x.docx")), Access::Read).unwrap_err();
+        assert!(e.contains("reserved device name"), "{e}");
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -701,6 +738,39 @@ mod tests {
         let e = roots.check(&s(base.join("in/a.docx")), Access::Write).unwrap_err();
         assert!(e.contains("outside the write root"), "{e}");
         assert!(roots.check(&s(base.join("out/x.png")), Access::Read).unwrap_err().contains("outside the read root"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A volume-GUID absolute link target preserves `remote\..` until the network link is judged.
+    #[cfg(windows)]
+    #[test]
+    fn a_dot_dot_after_an_absolute_volume_guid_link_still_judges_the_link_before_it() {
+        let (base, roots) = folders("volume-alias-dot-dot");
+        let Some((drive_root, volume)) = volume_root_and_guid(&base) else {
+            no_link_fixture("could not find the temporary folder's volume GUID");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        };
+        let relative = match base.strip_prefix(&drive_root) {
+            Ok(relative) => relative,
+            Err(_) => {
+                no_link_fixture("temporary folder is not under its reported drive root");
+                let _ = std::fs::remove_dir_all(base);
+                return;
+            }
+        };
+        let alias = base.join("in").join("alias");
+        let remote = base.join("outside").join("remote");
+        let volume_target = volume.join(relative).join("outside");
+        if std::os::windows::fs::symlink_dir(&volume_target, &alias).is_err()
+            || std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s", &remote).is_err()
+        {
+            no_link_fixture("symbolic links can't be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        let e = roots.check(&format!(r"\\?\{}\remote\..\a.docx", alias.display()), Access::Read).unwrap_err();
+        assert!(e.contains("UNC"), "{e}");
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -989,10 +1059,8 @@ mod tests {
     fn a_link_to_a_native_device_name_is_refused() {
         let (base, roots) = folders("native-link");
         let link = base.join("in").join("native");
-        if std::os::windows::fs::symlink_dir(r"\Device\Mup\203.0.113.5\s", &link).is_err()
-            || std::fs::read_link(&link).ok().as_deref() != Some(std::path::Path::new(r"\Device\Mup\203.0.113.5\s"))
-        {
-            no_link_fixture("this system can't make that link, or stores its text differently");
+        if std::os::windows::fs::symlink_dir(r"\Device\Mup\203.0.113.5\s", &link).is_err() {
+            no_link_fixture("this system can't make that link");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
