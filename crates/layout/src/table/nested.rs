@@ -7,6 +7,7 @@ use super::{CellAlign, CellItems, CellMarks, ClippedCells, NestedCut, ParaSpacin
 use crate::boxes::ParaEdge;
 use crate::placed::Placed;
 use wordcraft_doc::{Path, StoryRef, para::Wrap};
+use wordcraft_geom::Rect;
 
 /// A nested table's row: its table's story and path, and its index.
 pub(crate) type NestedKey = (StoryRef, Path, usize);
@@ -52,54 +53,41 @@ impl ParaSpacing {
 }
 
 /// The item among `items` each of them goes with: a paragraph's shading and borders with its lines
-/// (`edges`), a cell's with its area, a shape and a text box's text with their object. The others
-/// go with themselves, or with the item before them when there is no telling.
+/// (`edges`), a cell's with its area, a shape with its object, and all that is in a text box with the
+/// outermost object around it. The others go with themselves, or with the item before them when
+/// there is no telling.
 pub(super) fn owners(items: &[Placed], edges: &[Option<(usize, ParaEdge)>]) -> Vec<usize> {
-    let area = |r: &wordcraft_geom::Rect| [r.x, r.y, r.w, r.h].map(f32::to_bits);
-    let (mut areas, mut boxes) = (HashMap::new(), HashMap::new());
-    for (i, it) in items.iter().enumerate() {
-        match it {
-            Placed::Cell { rect, .. } => {
-                areas.insert(area(rect), i);
-            }
-            Placed::Object { rect, text_box, group_boxes, .. } => {
-                areas.insert(area(rect), i);
-                boxes.extend(text_box.iter().copied().chain(group_boxes.iter().map(|(_, id)| *id)).map(|id| (id, i)));
-            }
-            _ => {}
-        }
-    }
-    let in_box = |story: &StoryRef| if let StoryRef::Part(id) = story { boxes.get(id).copied() } else { None };
-    let mut owners: Vec<Option<usize>> = Vec::with_capacity(items.len());
-    for (i, it) in items.iter().enumerate() {
-        owners.push(match it {
-            Placed::Lines { story, .. }
-            | Placed::Image { story, .. }
-            | Placed::Graphic { story, .. }
-            | Placed::Object { story, .. }
-            | Placed::Cell { story, .. } => Some(in_box(story).unwrap_or(i)),
-            Placed::Fill { rect, .. } | Placed::Shape { rect, .. } | Placed::Clip { rect, .. } => areas.get(&area(rect)).copied(),
-            Placed::Rule { .. } => None,
-        });
-    }
-    // A cell's own borders come right before its area.
+    let objects = Objects::of(items);
+    let mut areas = Areas::default();
+    let mut owners: Vec<Option<usize>> = vec![None; items.len()];
+    // From the last, as a cell's area comes after all that is in the cell. Its own borders come
+    // right before it.
     let mut cell = None;
     for (i, it) in items.iter().enumerate().rev() {
-        let edge = edges.get(i).copied().flatten().map(|(k, _)| k);
-        match it {
-            Placed::Cell { .. } => cell = owners.get(i).copied().flatten(),
-            Placed::Rule { .. } if edge.is_none() => {
-                if let Some(owner) = owners.get_mut(i) {
-                    *owner = cell;
-                }
+        let edge = edges.get(i).copied().flatten().map(|(text, _)| text);
+        let owner = match it {
+            _ if edge.is_some() => edge,
+            Placed::Lines { .. } | Placed::Image { .. } | Placed::Graphic { .. } | Placed::Object { .. } => Some(i),
+            Placed::Cell { .. } => {
+                areas.open(items, i);
+                Some(i)
             }
-            _ => cell = None,
-        }
-        if let Some(k) = edge {
-            let text = owners.get(k).copied().flatten().or(Some(k));
-            if let Some(owner) = owners.get_mut(i) {
-                *owner = text;
-            }
+            Placed::Fill { rect, .. } => areas.shaded_by(rect),
+            Placed::Clip { rect, .. } => match super::pictured_table(it) {
+                Some(table) => areas.of_table(items, rect, table),
+                // A drawing canvas's members, right after the canvas.
+                None => i.checked_sub(1).and_then(|k| objects.drawn_by(items.get(k)?)),
+            },
+            Placed::Shape { .. } => objects.drawn_by(it),
+            Placed::Rule { .. } => cell,
+        };
+        cell = match it {
+            Placed::Cell { .. } => Some(i),
+            Placed::Rule { .. } if edge.is_none() => cell,
+            _ => None,
+        };
+        if let Some(slot) = owners.get_mut(i) {
+            *slot = owner.map(|owner| objects.around(items, owner));
         }
     }
     let mut last = 0;
@@ -110,6 +98,90 @@ pub(super) fn owners(items: &[Placed], edges: &[Option<(usize, ParaEdge)>]) -> V
             last
         })
         .collect()
+}
+
+/// The objects among some items.
+struct Objects<'a> {
+    /// Each by where it is in the text.
+    at: HashMap<(StoryRef, &'a [u32], usize), usize>,
+    /// Each by the stories of the text boxes it shows.
+    boxes: HashMap<u32, usize>,
+}
+
+impl<'a> Objects<'a> {
+    fn of(items: &'a [Placed]) -> Self {
+        let (mut at, mut boxes) = (HashMap::new(), HashMap::new());
+        for (i, it) in items.iter().enumerate() {
+            if let Placed::Object { story, path, off, text_box, group_boxes, .. } = it {
+                at.insert((*story, path.0.as_slice(), *off), i);
+                boxes.extend(text_box.iter().copied().chain(group_boxes.iter().map(|(_, id)| *id)).map(|id| (id, i)));
+            }
+        }
+        Objects { at, boxes }
+    }
+
+    /// The object the shape `it` draws.
+    fn drawn_by(&self, it: &Placed) -> Option<usize> {
+        let Placed::Shape { object: Some(pos), .. } = it else { return None };
+        self.at.get(&(pos.story, pos.path.0.as_slice(), pos.off)).copied()
+    }
+
+    /// The outermost object whose text box the item `i` is in, or that item.
+    fn around(&self, items: &[Placed], mut i: usize) -> usize {
+        // No more of them than there are boxes.
+        for _ in 0..self.boxes.len() {
+            let story = match items.get(i) {
+                Some(
+                    Placed::Lines { story, .. }
+                    | Placed::Image { story, .. }
+                    | Placed::Graphic { story, .. }
+                    | Placed::Object { story, .. }
+                    | Placed::Cell { story, .. },
+                ) => *story,
+                _ => return i,
+            };
+            let StoryRef::Part(id) = story else { return i };
+            let Some(&object) = self.boxes.get(&id) else { return i };
+            i = object;
+        }
+        i
+    }
+}
+
+/// The cells found so far from the last of some items on, by their areas: those just as big in the
+/// order found, so one before those in it. Each with whether its shading is still to be found.
+#[derive(Default)]
+struct Areas(HashMap<[u32; 4], Vec<(usize, bool)>>);
+
+impl Areas {
+    fn key(rect: &Rect) -> [u32; 4] {
+        [rect.x, rect.y, rect.w, rect.h].map(f32::to_bits)
+    }
+
+    fn open(&mut self, items: &[Placed], i: usize) {
+        if let Some(Placed::Cell { rect, shaded, .. }) = items.get(i) {
+            self.0.entry(Self::key(rect)).or_default().push((i, *shaded));
+        }
+    }
+
+    /// The cell that the shading `rect`, before those found, is of: a cell's comes before all that is
+    /// in it, so the innermost that has some and whose isn't found yet.
+    fn shaded_by(&mut self, rect: &Rect) -> Option<usize> {
+        let cells = self.0.get_mut(&Self::key(rect))?;
+        match cells.iter_mut().rev().find(|(_, waiting)| *waiting) {
+            Some((i, waiting)) => {
+                *waiting = false;
+                Some(*i)
+            }
+            None => cells.first().map(|(i, _)| *i),
+        }
+    }
+
+    /// The cell of the table at `path` that the background picture `rect` is of.
+    fn of_table(&self, items: &[Placed], rect: &Rect, (story, path): (StoryRef, &Path)) -> Option<usize> {
+        let in_table = |i: &usize| matches!(items.get(*i), Some(Placed::Cell { story: s, table, .. }) if *s == story && table == path);
+        self.0.get(&Self::key(rect))?.iter().rev().map(|(i, _)| *i).find(in_table)
+    }
 }
 
 /// The highest text among a cell's `items` (its own table `own` deep) in each cell of the nested rows

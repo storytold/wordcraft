@@ -1383,3 +1383,177 @@ fn a_line_below_text_an_exact_nested_row_cuts_off_is_raised() {
         assert!(at(&p, 0, &[("B1", 700.0), ("E1", 630.0)]) && at(&p, 1, &[("Z1", 0.0)]), "mode {mode}: {p:?}");
     }
 }
+
+/// The rows of tables nested in a cell that goes on, `depth` tables deep in all, each alone in the
+/// one around it: the innermost has the line `N1` and, shaded, a height of 100 pt.
+fn deep_shaded(depth: usize) -> Table {
+    let line = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 0.0 });
+    let mut inner = tall(table(&[&[paras("N", 1)]]), 100.0, HeightRule::AtLeast);
+    inner.props.borders = Some(Borders { left: line, right: line, ..Default::default() });
+    inner.rows[0].cells[0].props.shading = Some(Rgb(200, 0, 0));
+    inner.rows[0].cells[0].props.picture = Some(Box::new(stretched()));
+    for _ in 1..depth {
+        inner = row_of(vec![vec![Arc::new(Block::Table(inner))]]);
+    }
+    inner
+}
+
+/// A cell's background picture as big as the cell.
+fn stretched() -> CellPicture {
+    CellPicture { media: "picture".into(), size: [10.0, 10.0], repeat: PictureRepeat::Stretch, align: [0.0; 2] }
+}
+
+/// Where each cell area of `page` is, with how deep its table's path is, and where its cells'
+/// background pictures are.
+fn areas(page: &Page) -> (Vec<(usize, f32, f32)>, Vec<(f32, f32)>) {
+    let span = |it: &Placed| (it.vertical_span().0 - page.body.y, it.vertical_span().1 - page.body.y);
+    let cell = |it: &Placed| if let Placed::Cell { table, .. } = it { Some((table.0.len(), span(it).0, span(it).1)) } else { None };
+    let pictures = page.items.iter().filter(|it| matches!(it, Placed::Clip { .. })).map(span).collect();
+    (page.items.iter().filter_map(cell).collect(), pictures)
+}
+
+/// A nested table that goes on whole beside spacing that ends with the page keeps its cells, shading,
+/// picture and borders around its text, also where the row's minimum height makes the rest taller.
+#[test]
+fn a_nested_table_moving_on_whole_keeps_its_cells_around_its_text() {
+    for mode in [14, 15] {
+        for depth in [1, 2, 3] {
+            let what = format!("mode {mode}, {depth} deep");
+            let nested = Arc::new(Block::Table(deep_shaded(depth)));
+            let b = vec![para("B", 1).after(1000.0 - 100.0 - LINE).block(), nested];
+            let t = tall(row_of(vec![vec![para("A", 1).after(1000.0 - LINE).block()], b]), 300.0, HeightRule::AtLeast);
+            let (d, laid) = lay_table(mode, None, t);
+            let p = page_lines(&d, &laid);
+            assert!(at(&p, 0, &[("A1", 0.0), ("B1", 0.0)]) && at(&p, 1, &[("N1", 0.0), ("Z1", 300.0)]), "{what}: {p:?}");
+            let (cells, pictures) = areas(&laid.pages[1]);
+            for (table, top, bottom) in cells {
+                assert!(near(top, 0.0) && near(bottom, if table == 1 { 300.0 } else { 100.0 }), "{what}: {table}: {top} to {bottom}");
+            }
+            assert_eq!(pictures, [(0.0, 100.0)], "{what}");
+            let found = boxes(&laid);
+            assert!(found[0].is_empty(), "{what}: {found:?}");
+            assert!(found[1].shades == [(0.0, 100.0)] && found[1].down == [(0.0, 100.0); 2], "{what}: {found:?}");
+        }
+    }
+}
+
+/// So does one the page's end cuts through: its part on the next page is what is left of it.
+#[test]
+fn the_rest_of_a_nested_row_is_no_shorter_beside_spacing() {
+    for mode in [14, 15] {
+        let mut inner = deep_shaded(1);
+        inner.rows[0].props.height = Some(1000.0);
+        inner.rows[0].cells[0].blocks = paras("N", 40).iter().map(Para::block).collect();
+        let cells = vec![vec![para("A", 1).after(1000.0 - LINE).block()], vec![Arc::new(Block::Table(inner))]];
+        let (_, laid) = lay_table(mode, None, tall(row_of(cells), 400.0, HeightRule::AtLeast));
+        let (cells, pictures) = areas(&laid.pages[1]);
+        assert_eq!(cells, [(1, 0.0, 400.0), (4, 0.0, 352.0), (1, 0.0, 400.0)], "mode {mode}");
+        assert_eq!((pictures, boxes(&laid)[1].shades.clone()), (vec![(0.0, 352.0)], vec![(0.0, 352.0)]), "mode {mode}");
+    }
+}
+
+/// The border below a nested table goes on with it: nothing of it is left where the table was.
+#[test]
+fn a_nested_table_moving_on_whole_leaves_no_border() {
+    let line = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 0.0 });
+    for mode in [14, 15] {
+        // Without room for the line, and for the space after it only.
+        for (room, after) in [(LINE + 8.0, 0.0), (2.0 * LINE + 8.0, 30.0)] {
+            let mut inner = table(&[&[vec![para("N", 1).after(after)]]]);
+            inner.props.borders = Some(Borders { left: line, bottom: line, right: line, ..Default::default() });
+            let t = row_of(vec![vec![para("B", 1).block(), Arc::new(Block::Table(inner))], vec![para("C", 1).block()]]);
+            let (d, laid) = lay_table(mode, Some(room), t);
+            let (p, found) = (page_lines(&d, &laid), boxes(&laid));
+            assert!(at(&p, 0, &[("B1", 648.0 - room)]) && at(&p, 1, &[("N1", 0.0)]), "mode {mode}, {after}: {p:?}");
+            assert!(found[0].is_empty(), "mode {mode}, {after}: {found:?}");
+            assert!(found[1].across.len() == 1 && found[1].down.len() == 2, "mode {mode}, {after}: {found:?}");
+        }
+    }
+}
+
+/// Shading and pictures end with their own cell where the one around it, or in it, is just as big.
+#[test]
+fn shading_of_a_nested_cell_as_big_as_its_outer_cell_ends_with_it() {
+    let own = Rgb(1, 2, 3);
+    for mode in [14, 15] {
+        for depth in [1, 2, 3] {
+            // Which of the cells is shaded, the outermost first, and which has a picture.
+            for shaded in 0..1 << (depth + 1) {
+                let is = |level: usize| shaded & (1 << level) != 0;
+                for before in [false, true] {
+                    let what = format!("mode {mode}, {depth} deep, shaded {shaded:b}, before {before}");
+                    let b = if before { para("B", 1).before(700.0) } else { para("B", 1).after(900.0) };
+                    let mut t = row_of(vec![vec![b.block()]]);
+                    for level in (0..=depth).rev() {
+                        if level < depth {
+                            t = row_of(vec![vec![Arc::new(Block::Table(t))]]);
+                        }
+                        let props = &mut t.rows[0].cells[0].props;
+                        props.shading = is(level).then_some(if level == 0 { own } else { Rgb(200, 0, 0) });
+                        props.picture = is(level).then(|| Box::new(stretched()));
+                    }
+                    let (_, laid) = lay_table(mode, None, t);
+                    let (cells, pictures) = areas(&laid.pages[0]);
+                    assert!(cells.len() == depth + 1 && cells.iter().all(|c| near(c.1, 0.0) && near(c.2, 648.0)), "{what}: {cells:?}");
+                    let fills = laid.pages[0].items.iter().filter(|it| matches!(it, Placed::Fill { .. }));
+                    let fills: Vec<f32> = fills.map(|it| it.vertical_span().1 - laid.pages[0].body.y).collect();
+                    let n = (0..=depth).filter(|&level| is(level)).count();
+                    assert!(fills.len() == n && fills.iter().all(|&end| near(end, 648.0)), "{what}: {fills:?}");
+                    assert!(pictures.len() == n && pictures.iter().all(|p| near(p.1, 648.0)), "{what}: {pictures:?}");
+                    let (cells, pictures) = areas(&laid.pages[1]);
+                    assert!(cells.is_empty() && pictures.is_empty() && boxes(&laid)[1].is_empty(), "{what}: {cells:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A table in a text box in a nested cell that cuts it off stays with the box, its shading and
+/// pictures too.
+#[test]
+fn a_shaded_table_in_a_text_box_stays_with_its_exact_nested_row() {
+    use wordcraft_doc::para::{Float, Wrap};
+    for mode in [14, 15] {
+        let mut t = table(&[&[paras("T", 1), paras("D", 40)]]);
+        t.rows[0].cells[0].blocks.push(Arc::new(Block::Table(one_line_table(vec![para("B", 1).block()]))));
+        t.rows[0].cells[0].blocks.push(para("E", 1).block());
+        let (_, laid) = lay_changed(mode, Some(3.0 * LINE + 4.0), t, |d| {
+            let at = wordcraft_doc::Pos::new(StoryRef::Body, Path(vec![1, 0, 0, 1, 0, 0, 0]), 0);
+            let float = Float { wrap: Wrap::Square, y: 4.0, ..Default::default() };
+            let id = crate::tests::text_box_at(d, &at, "", 60.0, 90.0, float);
+            let mut boxed = tall(table_of(40.0, &[&[paras("X", 1)]]), 70.0, HeightRule::AtLeast);
+            boxed.rows[0].cells[0].props.shading = Some(Rgb(200, 0, 0));
+            boxed.rows[0].cells[0].props.picture = Some(Box::new(stretched()));
+            d.parts.get_mut(&id).expect("the box").blocks = vec![Arc::new(Block::Table(boxed)), para("Y", 1).block()];
+        });
+        let found = boxes(&laid);
+        assert!(found[0].shades.len() == 1 && found[1].is_empty(), "mode {mode}: {found:?}");
+        assert!(areas(&laid.pages[0]).1.len() == 1 && areas(&laid.pages[1]).1.is_empty(), "mode {mode}");
+    }
+}
+
+/// A drawing canvas just as big as its cell isn't the cell's background: it goes on whole.
+#[test]
+fn a_canvas_as_big_as_its_cell_goes_on_whole() {
+    use wordcraft_doc::para::{CanvasStyle, Float, GroupChild, Wrap};
+    let member = crate::tests::picture(60.0, 40.0, Float::default());
+    let canvas = InlineObject::Group {
+        w: 200.0,
+        h: 90.0,
+        float: Float { wrap: Wrap::InFrontOfText, ..Default::default() },
+        ch_w: 200.0,
+        ch_h: 90.0,
+        children: vec![GroupChild { x: 20.0, y: 10.0, obj: member }],
+        canvas: Some(CanvasStyle { fill: None, stroke: None, stroke_width: 0.0 }),
+    };
+    for mode in [14, 15] {
+        let (_, laid) = lay_changed(mode, Some(50.0), table(&[&[paras("B", 1), paras("C", 5)]]), |d| {
+            let at = wordcraft_doc::Pos::new(StoryRef::Body, Path(vec![1, 0, 0, 0]), 0);
+            d.insert_object(&at, canvas.clone(), &Default::default()).map(|_| ()).expect("inserted");
+        });
+        let cells = |page: &Page| page.items.iter().filter(|it| matches!(it, Placed::Cell { .. })).count();
+        assert_eq!((cells(&laid.pages[0]), cells(&laid.pages[1])), (2, 2), "mode {mode}: the row splits");
+        let clips: Vec<Vec<(f32, f32)>> = laid.pages.iter().map(|page| areas(page).1).collect();
+        assert!(clips[0].is_empty() && clips[1].len() == 1 && near(clips[1][0].1 - clips[1][0].0, 90.0), "mode {mode}: {clips:?}");
+    }
+}

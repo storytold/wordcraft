@@ -1619,6 +1619,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 // A fixed table's cell too narrow for any text (its lines are laid out 4 pt wide)
                 // clips them, as Word does, rather than letting them run past its edges.
                 clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
+                shaded: c.vmerge != VMerge::Continue && c.fill.is_some(),
             });
             let top = c.margins[0] + top.map_or(0.0, |b| b.width.clamp(0.0, 12.0));
             parts.push(CellPart { top, items: first..items.len(), content, end, align });
@@ -1710,9 +1711,7 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
     let limit = cut - row.bottom.clamp(0.0, cut);
     // A cell's background picture (a clip as big as the cell's area): split with the area like
     // shading, not moved on like a picture in the text.
-    let areas: Vec<Rect> =
-        row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
-    let background = |it: &Placed| matches!(it, Placed::Clip { rect, .. } if areas.contains(rect));
+    let background = |it: &Placed| pictured_table(it).is_some();
     // Each cell's items: every item of a row is in one of its cells.
     let (mut cells, mut ends, realign) = cells_from_top(row, limit);
     // A nested table's cell is deeper than the row's own.
@@ -1836,25 +1835,10 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
     }
     // Each cell resumes below its own top margin and border band.
     let shifts: Vec<f32> = moved.iter().zip(&row.cells).map(|(&m, c)| ((if m < f32::MAX { m } else { first_moved }) - c.top).max(0.0)).collect();
-    // The continuation is as tall as the cell needing the most room (what it moves on and the
-    // bottom margin, the rest of the row for turned text), and at least the rest of the row.
-    let full = (row.height - shifts.iter().copied().fold(f32::MAX, f32::min)).max(4.0);
-    // Where a space after running past the page made the row so tall, that rest is nothing, and the
-    // minimum height holds again.
-    let tallest = |end: f32| end > limit + 0.01 && (end + row.bottom - row.height).abs() <= 0.01;
-    let cut_off = ends.iter().zip(&moved).zip(&kept_cells).any(|((end, &m), &kept)| kept && m == f32::MAX && end.is_some_and(tallest));
-    let again = row.least.min(row.height);
-    let (least, mut need) = if cut_off { (again, again) } else { (0.0, row.height - cut) };
-    for ((end, &m), &s) in ends.iter().zip(&moved).zip(&shifts) {
-        if m < f32::MAX {
-            need = need.max(end.map_or(row.height, |e| e + row.bottom) - s);
-        }
-    }
-    let height = need.clamp(4.0, full.max(least));
-    // What runs to the row's bottom (cell areas, shading, side borders) ends at the
-    // continuation's.
+    let height = continued_height(row, (cut, limit), &ends, (&moved, &shifts, &kept_cells));
+    // What runs to the row's bottom (its own cells' areas, shading, side borders) ends at the
+    // continuation's. A nested table's goes with its text: its rows get no taller with this one.
     let rest = (row.height - height).max(0.0);
-    let geo_shift = |bottom: f32, shift: f32| if bottom >= row.height - 0.01 { rest } else { shift };
     let (mut a, mut b) = (Vec::new(), Vec::new());
     let mut parts = Vec::with_capacity(cells.len());
     for ((((c, items), splits), &shift), ((end, nested), marks)) in
@@ -1866,9 +1850,11 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
             let index = c.items.start + i;
             record_split_content_boundary(&c.content, &mut content, index, b.len());
             // The cell's own area is cut with the row, its content where a nested row goes on.
-            let nested = nested.as_ref().filter(|_| c.content.contains(&index));
+            let own = !c.content.contains(&index);
+            let nested = nested.as_ref().filter(|_| !own);
             // The cell's own area goes on from the top of the row, a nested table's below the margin.
-            let highest = if c.content.contains(&index) { c.top } else { 0.0 };
+            let highest = if own { 0.0 } else { c.top };
+            let geo_shift = |bottom: f32| if own && bottom >= row.height - 0.01 { rest } else { shift };
             let (cut, limit) = nested.map_or((cut, limit), |n| (n.top, n.top));
             let fits = |bottom: f32| bottom <= limit + 0.01;
             if let Some((k, edge)) = marks.edge(i)
@@ -1884,20 +1870,12 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
                 a.push(it.clone());
                 continue;
             }
-            // A background picture: the part above the cut stays, and the continuation's area
-            // shows the rest of it, from the cut down.
-            if let Placed::Clip { rect, spin, items: pictures } = it
-                && background(it)
-            {
-                let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift), highest);
-                a.extend(above.map(|rect| Placed::Clip { rect, spin: *spin, items: pictures.clone() }));
-                b.extend(below.map(|r| {
-                    let mut pictures = pictures.clone();
-                    for p in &mut pictures {
-                        p.translate(0.0, r.y - rect.y.max(cut));
-                    }
-                    Placed::Clip { rect: r, spin: *spin, items: pictures }
-                }));
+            // Cell areas, shading and background pictures: the part above the cut stays, the rest
+            // moves up with the continuation (a nested table's cell below the cut moves whole).
+            if matches!(it, Placed::Fill { .. } | Placed::Cell { .. }) || background(it) {
+                let (above, below) = split_area(it, cut, geo_shift(it.vertical_span().1), highest);
+                a.extend(above);
+                b.extend(below);
                 continue;
             }
             if let Some(r) = it.turned_bounds() {
@@ -1952,22 +1930,10 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
                         b.push(it);
                     }
                 }
-                // Shading and cell areas: the part above the cut stays, the rest moves up with the
-                // continuation (a nested table's cell below the cut moves whole).
-                Placed::Fill { rect, color } => {
-                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift), highest);
-                    a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
-                    b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
-                }
-                Placed::Cell { rect, covered, table, row: r, cell, story, clip } => {
-                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift), highest);
-                    let cell_at =
-                        |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip };
-                    a.extend(above.map(cell_at));
-                    b.extend(below.map(cell_at));
-                }
+                Placed::Fill { .. } | Placed::Cell { .. } => {}
                 Placed::Rule { .. } => {
-                    let (above, below) = split_rule(it, nested, (row.height, rest), (cut, shift, highest));
+                    let end = if own { (row.height, rest) } else { (nested_end(items, i, cut, row.height), shift) };
+                    let (above, below) = split_rule(it, nested, end, (cut, shift, highest));
                     a.extend(above);
                     b.extend(below);
                 }
@@ -2127,10 +2093,29 @@ fn held_items(items: &[Placed], clips: &ClippedCells, edges: &[Option<(usize, Pa
     nested::owners(items, edges).into_iter().map(|owner| items.get(owner).is_some_and(held)).collect()
 }
 
+/// The table whose cell the picture `it` is the background of (see [`cell_picture`]).
+fn pictured_table(it: &Placed) -> Option<(StoryRef, &Path)> {
+    match it {
+        Placed::Clip { items, .. } => match items.first() {
+            Some(Placed::Image { off: usize::MAX, story, path, .. }) => Some((*story, path)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Where the nested row that the border `items[i]` is of closes at a `cut` through it: at the end of
+/// its row of the page, `height` tall. One that goes on whole leaves nothing to close.
+fn nested_end(items: &[Placed], i: usize, cut: f32, height: f32) -> f32 {
+    // A cell's borders come right before its area.
+    let next = items.iter().skip(i + 1).find(|it| !matches!(it, Placed::Rule { .. }));
+    if matches!(next, Some(Placed::Cell { rect, .. }) if rect.y >= cut - 0.01) { f32::MAX } else { height }
+}
+
 /// The parts of a table border `it` left on the page and going on, where a row `height` tall, whose
 /// continuation is `rest` less, is split at `cut`: what goes on moves up by `shift`, or by `rest`
 /// where it runs to the row's bottom, a vertical one no higher than `highest`. Both parts of the row
-/// close.
+/// close, and so do those of a nested row that ends with it (`rest` is `shift` then).
 fn split_rule(
     it: &Placed,
     nested: Option<&NestedCut>,
@@ -2232,6 +2217,27 @@ fn trim_top(it: &mut Placed, top: f32) {
 /// The depth of the row's own table, less than that of any table nested in it.
 fn table_depth(row: &RowLayout) -> Option<usize> {
     row.items.iter().filter_map(|it| if let Placed::Cell { table, .. } = it { Some(table.0.len()) } else { None }).min()
+}
+
+/// How tall what goes on of `row` is, split at `cut` with its cells' text down to `limit`: `ends`
+/// is where each cell's content ends, and `moved`, `shifts` and `kept` say where what moves on of it
+/// starts, how far that moves up and whether anything stays.
+fn continued_height(row: &RowLayout, (cut, limit): (f32, f32), ends: &[Option<f32>], (moved, shifts, kept): (&[f32], &[f32], &[bool])) -> f32 {
+    // The continuation is as tall as the cell needing the most room (what it moves on and the
+    // bottom margin, the rest of the row for turned text), and at least the rest of the row.
+    let full = (row.height - shifts.iter().copied().fold(f32::MAX, f32::min)).max(4.0);
+    // Where a space after running past the page made the row so tall, that rest is nothing, and the
+    // minimum height holds again.
+    let tallest = |end: f32| end > limit + 0.01 && (end + row.bottom - row.height).abs() <= 0.01;
+    let cut_off = ends.iter().zip(moved).zip(kept).any(|((end, &m), &kept)| kept && m == f32::MAX && end.is_some_and(tallest));
+    let again = row.least.min(row.height);
+    let (least, mut need) = if cut_off { (again, again) } else { (0.0, row.height - cut) };
+    for ((end, &m), &s) in ends.iter().zip(moved).zip(shifts) {
+        if m < f32::MAX {
+            need = need.max(end.map_or(row.height, |e| e + row.bottom) - s);
+        }
+    }
+    need.clamp(4.0, full.max(least))
 }
 
 /// Whether `c` is merged with cells below its row.
@@ -2801,6 +2807,24 @@ fn cell_picture(pic: &wordcraft_doc::props::CellPicture, rect: Rect, story: Stor
 /// ends there, above it, and takes no room.
 fn hidden_mark(para: &ParaLayout, (l0, k): (usize, usize), y: f32, end: f32) -> bool {
     crate::boxes::mark_alone(para, k) && para.lines.get(k).zip(para.lines.get(l0)).is_some_and(|(l, f)| y + l.top - f.top >= end - 0.01)
+}
+
+/// The parts of a cell's area, shading or background picture `it` above `cut` and going on (see
+/// [`split_rect`]); the picture goes on from where it was cut.
+fn split_area(it: &Placed, cut: f32, shift: f32, highest: f32) -> (Option<Placed>, Option<Placed>) {
+    let (Placed::Fill { rect, .. } | Placed::Cell { rect, .. } | Placed::Clip { rect, .. }) = it else { return (None, None) };
+    let (above, below) = split_rect(*rect, cut, shift, highest);
+    let part = |at: Rect, up: f32| {
+        let mut it = it.clone();
+        if let Placed::Clip { items, .. } = &mut it {
+            items.iter_mut().for_each(|picture| picture.translate(0.0, up));
+        }
+        if let Placed::Fill { rect, .. } | Placed::Cell { rect, .. } | Placed::Clip { rect, .. } = &mut it {
+            *rect = at;
+        }
+        it
+    };
+    (above.map(|at| part(at, 0.0)), below.map(|at| part(at, at.y - rect.y.max(cut))))
 }
 
 /// The parts of `r` above `cut` and below it, the latter moved up by `shift` (onto the
