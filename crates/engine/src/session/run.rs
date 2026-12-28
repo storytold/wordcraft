@@ -605,6 +605,8 @@ impl Session {
             self.typing_open = false;
         }
         if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo") {
+            // The checkpoint shared the document until this edit made blocks private.
+            self.limit_undo();
             self.note_edit();
         }
         // Outline view: collapsed headings follow edits; the caret stays where it shows.

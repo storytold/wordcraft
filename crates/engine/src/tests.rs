@@ -916,7 +916,7 @@ fn restore_is_exact_at_the_undo_limit() {
     let expected = walk(&mut build());
     assert_eq!(expected.len(), 500);
     // One command, and several (each pushes the oldest step out of the full stack).
-    for n in [1, 2, 4] {
+    for n in [1, 2, 4, 9] {
         let mut s = build();
         let snap = s.edit_snapshot();
         for _ in 0..n {

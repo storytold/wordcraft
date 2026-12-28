@@ -1,8 +1,10 @@
-use super::doc_state::{MAX_UNDO, Selection, UNDO_LIST_MAX, Undo, next_math_session};
+use super::doc_state::{Selection, UNDO_LIST_MAX, Undo, next_math_session};
 use super::{Arc, Document, Pos, Session, StoryRef};
 use wordcraft_doc::edit::{Fragment, document_radio_form_ids};
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::{InlineObject, Paragraph};
+
+mod budget;
 
 impl Session {
     /// Allocate foreign form identities away from forms that can reappear in this document.
@@ -30,6 +32,7 @@ impl Session {
         }
         self.typing_open = label == "Typing";
         self.history.push(Arc::new(Undo {
+            previous_bytes: budget::previous_bytes(&self.history, &self.doc),
             label: label.to_string(),
             doc: self.doc.clone(),
             sel: self.sel.clone(),
@@ -41,10 +44,7 @@ impl Session {
             edit_after: None,
             replaces_body: false,
         }));
-        if self.history.len() > MAX_UNDO {
-            self.history.remove(0);
-            self.undo_evicted += 1;
-        }
+        self.limit_undo();
         self.redo.clear();
         // The newest step is what a joined command merges into.
         self.join_anchor = true;
@@ -88,6 +88,7 @@ impl Session {
             }
         }
         self.history.push(Arc::new(Undo {
+            previous_bytes: budget::previous_bytes(&self.history, &doc),
             label: label.to_string(),
             doc,
             edit_before: Some(sel.clone()),
@@ -99,10 +100,7 @@ impl Session {
             math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: None,
         }));
-        if self.history.len() > MAX_UNDO {
-            self.history.remove(0);
-            self.undo_evicted += 1;
-        }
+        self.limit_undo();
         self.typing_open = false;
         self.join_anchor = true;
     }
@@ -248,6 +246,7 @@ impl Session {
     pub fn merge_undo_since(&mut self, mark: u64) {
         let keep = mark.saturating_sub(self.undo_evicted).saturating_add(1);
         self.history.truncate(usize::try_from(keep).unwrap_or(usize::MAX));
+        self.limit_undo();
     }
 
     /// Takes back every step recorded since `mark` and drops them from redo, so a cancelled gesture leaves no trace.
@@ -295,6 +294,7 @@ impl Session {
         let Some(u) = self.history.pop().map(Arc::unwrap_or_clone) else { return false };
         let bounds = self.find.results_selection.clone();
         let cur = Undo {
+            previous_bytes: budget::previous_bytes(&self.redo, &self.doc),
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
@@ -312,6 +312,7 @@ impl Session {
             self.adjust_results_selection(&cur.doc, cur.edit_before.as_ref(), cur.edit_after.as_ref(), bounds);
         }
         self.redo.push(Arc::new(cur));
+        budget::trim(&mut self.redo, &self.doc, budget::MAX_BYTES);
         // Undo swaps the whole body back: a composition belongs to the text it showed.
         self.note_body_replaced();
         self.refresh_math_session();
@@ -332,6 +333,7 @@ impl Session {
         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
         let bounds = self.find.results_selection.clone();
         let cur = Undo {
+            previous_bytes: budget::previous_bytes(&self.history, &self.doc),
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
@@ -349,10 +351,19 @@ impl Session {
             self.adjust_results_selection(&cur.doc, cur.edit_before.as_ref(), cur.edit_after.as_ref(), bounds);
         }
         self.history.push(Arc::new(cur));
+        self.limit_undo();
         self.note_body_replaced();
         self.refresh_math_session();
         self.touch();
         true
+    }
+
+    pub(super) fn limit_undo(&mut self) {
+        self.limit_undo_to(budget::MAX_BYTES);
+    }
+
+    fn limit_undo_to(&mut self, limit: usize) {
+        self.undo_evicted += budget::trim(&mut self.history, &self.doc, limit) as u64;
     }
 
     /// Put back the bold waiting at the math caret from an undo step, returning the one it

@@ -219,6 +219,9 @@ pub struct StashedResults {
 
 #[derive(Clone)]
 pub(super) struct Undo {
+    /// Estimated cost of the preceding stack entry relative to this one. Ignored for
+    /// the oldest entry, whose predecessor may already have been evicted.
+    pub(super) previous_bytes: usize,
     pub(super) label: String,
     pub(super) doc: Document,
     pub(super) sel: Selection,

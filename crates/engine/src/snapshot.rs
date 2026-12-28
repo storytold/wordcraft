@@ -17,15 +17,10 @@ pub struct EditSnapshot {
     /// gets back the formatting it had, carried by Backspace or set there (#6518).
     pub(super) pending: Option<wordcraft_doc::props::CharProps>,
     pub(super) pending_at: Option<wordcraft_doc::Pos>,
-    pub(super) history_len: usize,
+    /// A single large edit can evict any number of steps. Keep their shared handles.
+    pub(super) history: Vec<Arc<Undo>>,
     /// `Session::undo_evicted` when the snapshot was taken.
     pub(super) evicted: u64,
-    /// The oldest undo steps, kept only when the stack is near its limit (the commands that
-    /// follow may push them out); at most [`SNAPSHOT_HEAD`].
-    pub(super) head: Vec<Arc<Undo>>,
-    /// The newest undo step when the snapshot was taken, so a joined command or `push_undo` that
-    /// updates its mapping metadata in place is undone on [`Session::restore`].
-    pub(super) tail: Option<Arc<Undo>>,
     pub(super) redo: Vec<Arc<Undo>>,
     pub(super) typing_open: bool,
     pub(super) join_next: bool,
@@ -42,10 +37,6 @@ pub struct EditSnapshot {
     pub(super) find: FindState,
 }
 
-/// Undo steps that the commands run between [`Session::edit_snapshot`] and [`Session::restore`]
-/// may push out of a full stack and still come back.
-pub(super) const SNAPSHOT_HEAD: usize = 4;
-
 impl EditSnapshot {
     /// The document when the snapshot was taken.
     pub fn doc(&self) -> &Document {
@@ -57,7 +48,7 @@ impl EditSnapshot {
     }
     /// The number of undo steps then.
     pub fn undo_depth(&self) -> usize {
-        self.history_len
+        self.history.len()
     }
 }
 
