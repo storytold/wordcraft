@@ -105,6 +105,18 @@ fn announces_open_failure(h: &egui_kittest::Harness<'_, WordApp>, name: &str, ca
     })
 }
 
+#[test]
+fn browser_picker_refusal_is_announced_on_the_open_page() {
+    let files = Arc::new(ScriptedFiles::answering([Picked::Failed("Large.docx exceeds this limit".into()), Picked::Cancelled]).in_browser());
+    let mut h = file_page(app_with_files(&files), "open");
+    h.get_by_label("Browse…").click();
+    h.run_steps(4);
+    assert!(announces_open_failure(&h, "Large.docx", "exceeds this limit"));
+    h.get_by_label("Browse…").click();
+    h.run_steps(4);
+    assert!(h.query_all_by_label_contains("Large.docx").next().is_none());
+}
+
 /// #1464: a failed Browse must say why even before there is a document to carry a status bar.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]

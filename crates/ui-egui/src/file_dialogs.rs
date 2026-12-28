@@ -142,6 +142,21 @@ pub(crate) enum AfterPick {
     Sources,
 }
 
+impl AfterPick {
+    /// Browser picks read the file before handing it to the engine. Leave room for the base64
+    /// copy and decoding by using the browser picture ceiling for documents too. For recipients,
+    /// bound the raw selection as well as the decoded cells. Native picks only return paths.
+    fn submit(&self, files: &dyn craft::host::Files, request: PickRequest) -> PickId {
+        let limit = match self {
+            Self::OpenDocument { .. } | Self::Picture => crate::paste_picture::MAX_FILE_BYTES as usize,
+            Self::Recipients => wordcraft_engine::cmd::mailings::MAX_TEXT_BYTES,
+            Self::Font => wordcraft_fonts::MAX_FONT_FILE_BYTES,
+            _ => return files.pick(request),
+        };
+        files.pick_with_read_limit(request, limit)
+    }
+}
+
 /// What to do once Save As has written the document.
 pub(crate) enum AfterSave {
     Nothing,
@@ -213,12 +228,10 @@ impl WordApp {
         if queue.active.is_some() || queue.waiting.front() != Some(&owner) {
             return;
         }
-        let Some(FilePick::Queued(request)) = self.window_file_dialog_mut(owner).map(|dialog| &dialog.pick) else { return };
-        let request = request.clone();
-        let id = self.host.files().pick(request);
-        if let Some(dialog) = self.window_file_dialog_mut(owner) {
-            dialog.pick = FilePick::Submitted(id);
-        }
+        let host = self.host.clone();
+        let Some(dialog) = self.window_file_dialog_mut(owner) else { return };
+        let FilePick::Queued(request) = &dialog.pick else { return };
+        dialog.pick = FilePick::Submitted(dialog.after.submit(host.files(), request.clone()));
         if let Some(queue) = self.file_panel_queue.as_mut() {
             queue.waiting.pop_front();
             queue.active = Some(owner);
@@ -257,7 +270,7 @@ impl WordApp {
             queue.waiting.push_back(self.windows.shown());
             FilePick::Queued(request)
         } else {
-            FilePick::Submitted(self.host.files().pick(request))
+            FilePick::Submitted(after.submit(self.host.files(), request))
         };
         self.file_dialog = Some(PendingDialog { pick, after, roots: wordcraft_engine::file_access::current() });
         // A service that answered at once is handled right away.
@@ -289,6 +302,18 @@ impl WordApp {
                 Some(self.finish_pick(d.after, None))
             }
             Picked::Failed(reason) => {
+                // A browser can refuse a file before returning its bytes. Browse has no visible
+                // status bar on the Open page or in the empty window.
+                if matches!(d.after, AfterPick::OpenDocument { .. }) {
+                    if self.ui.backstage || !self.has_document() {
+                        self.ui.backstage = true;
+                        self.ui.backstage_page = "open".into();
+                        self.backstage_state.open_error = None;
+                        self.backstage_state.browse_error = Some(reason.clone());
+                    }
+                    self.status(reason.clone());
+                    return Some(Err(reason));
+                }
                 // A plain Save As has no prompt to carry the reason to and Backstage hides the
                 // status bar, so the Save As page says it too.
                 if matches!(d.after, AfterPick::SaveAs { after: AfterSave::Nothing, .. }) {

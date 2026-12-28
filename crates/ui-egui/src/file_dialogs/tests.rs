@@ -1765,3 +1765,72 @@ fn print_to_pdf_never_prints_a_different_document_after_a_switch() {
     assert_eq!(std::fs::read(&path).unwrap(), b"keep");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Original simulated browser selection for #3760. Only a file's reported size is needed.
+/// The stand-in cancels after admission so the test never allocates the selected file.
+#[test]
+fn browser_picks_refuse_oversized_files_before_reading_them() {
+    use craft::host::{FileError, Files, PendingPick, WriteIntent};
+    use std::path::Path;
+
+    struct Browser {
+        size: usize,
+        files: ScriptedFiles,
+    }
+    impl Files for Browser {
+        fn pick(&self, req: PickRequest) -> PickId {
+            self.pick_with_read_limit(req, usize::MAX)
+        }
+        fn pick_with_read_limit(&self, req: PickRequest, limit: usize) -> PickId {
+            self.files.queue(if self.size > limit { Picked::Failed("Too large".into()) } else { Picked::Cancelled });
+            self.files.pick(req)
+        }
+        fn take_answer(&self, id: PickId) -> Option<Picked> {
+            self.files.take_answer(id)
+        }
+        fn pending_pick(&self) -> Option<PendingPick> {
+            self.files.pending_pick()
+        }
+        fn forget(&self, id: PickId) {
+            self.files.forget(id);
+        }
+        fn read(&self, path: &Path) -> Result<Vec<u8>, FileError> {
+            self.files.read(path)
+        }
+        fn write(&self, path: &Path, bytes: &[u8], intent: WriteIntent) -> Result<bool, FileError> {
+            self.files.write(path, bytes, intent)
+        }
+        fn last_folder(&self, purpose: &str) -> Option<PathBuf> {
+            self.files.last_folder(purpose)
+        }
+        fn save(&self, request: PickRequest, bytes: Vec<u8>) -> PickId {
+            self.files.save(request, bytes)
+        }
+        fn can_pick(&self) -> bool {
+            false
+        }
+        fn browser_saves(&self) -> bool {
+            true
+        }
+    }
+    for (after, size, refused) in [
+        (AfterPick::Font, wordcraft_fonts::MAX_FONT_FILE_BYTES, false),
+        (AfterPick::Font, wordcraft_fonts::MAX_FONT_FILE_BYTES + 1, true),
+        (AfterPick::Recipients, wordcraft_engine::cmd::mailings::MAX_TEXT_BYTES, false),
+        (AfterPick::Recipients, wordcraft_engine::cmd::mailings::MAX_TEXT_BYTES + 1, true),
+        (AfterPick::Picture, crate::paste_picture::MAX_FILE_BYTES as usize, false),
+        (AfterPick::Picture, crate::paste_picture::MAX_FILE_BYTES as usize + 1, true),
+        (AfterPick::OpenDocument { document: 1 }, 1 << 30, true),
+        (AfterPick::OpenDocument { document: 1 }, 1 << 20, false),
+    ] {
+        let picker = Browser { size, files: ScriptedFiles::new().in_browser() };
+        let host = craft::host::Host::builder(crate::APP).files(Arc::new(picker)).build();
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(Arc::new(host));
+        a.run("text.insert", json!({"text": UNSAVED})).unwrap();
+        let request = if matches!(after, AfterPick::Font) { PickRequest::open_many("font") } else { PickRequest::open("document") };
+        a.ask_file(request, after);
+        assert_eq!(status_text(&a).contains("Too large"), refused, "selection of {size} bytes");
+        assert!(body_text(&a).contains(UNSAVED) && a.session.dirty);
+        assert!(!a.file_dialog_open());
+    }
+}

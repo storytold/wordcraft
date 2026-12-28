@@ -155,6 +155,10 @@ impl Files for HostedFiles {
         self.inner.pick(request)
     }
 
+    fn pick_with_read_limit(&self, request: PickRequest, limit: usize) -> PickId {
+        self.inner.pick_with_read_limit(request, limit)
+    }
+
     fn take_answer(&self, id: PickId) -> Option<Picked> {
         if let Some(answer) = self.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0) {
             return Some(answer);
