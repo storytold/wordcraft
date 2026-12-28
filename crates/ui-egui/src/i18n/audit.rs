@@ -582,7 +582,7 @@ fn untranslated_interface_text() {
         states.dedup();
         report.push_str(&format!("{:?}  [{}]\n", unmarked(text), states.join(", ")));
     }
-    report_catalog_gaps(super::I18N.looked_up());
+    report_catalog_gaps(super::active().shared.looked_up());
     assert!(found.is_empty(), "{} interface texts skip translation (wrap them in tl!):\n{report}", found.len());
 }
 
@@ -601,7 +601,7 @@ fn report_catalog_gaps(mut keys: std::collections::BTreeSet<String>) {
         eprintln!("missing-translation report skipped: built without craft-i18n (set CRAFT_I18N_DIR to a craft-i18n checkout)");
         return;
     }
-    let problems = super::I18N.check_all();
+    let problems = super::active().shared.check_all();
     if !problems.is_empty() {
         eprintln!("{} catalog rows are skipped (they show in English):\n{problems:#?}", problems.len());
     }

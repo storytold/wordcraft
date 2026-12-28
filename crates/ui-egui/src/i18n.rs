@@ -39,7 +39,7 @@ mod messages;
 pub(crate) use messages::{accessibility_issue, proof_message};
 
 use std::cell::Cell;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use craft::i18n::I18n;
 
@@ -47,20 +47,33 @@ pub use craft::i18n::{fmt, fmt_plain};
 
 include!(concat!(env!("OUT_DIR"), "/craft_i18n.rs"));
 
-/// The embedded catalogs, offering exactly the languages in [`LANGUAGES`]. Built on first use;
-/// a locale is parsed on its first lookup.
-static I18N: LazyLock<std::sync::Arc<I18n>> = LazyLock::new(|| {
-    let offered: Vec<&str> = LANGUAGES.iter().map(|l| l.code).collect();
-    let (i18n, problems) = I18n::new(CRAFT_I18N, &offered);
-    problems.iter().for_each(|p| log::warn!("interface catalogs: {p}"));
-    std::sync::Arc::new(i18n)
-});
+#[cfg(not(target_arch = "wasm32"))]
+mod preview;
+#[cfg(not(target_arch = "wasm32"))]
+pub use preview::preview_catalogs;
 
-/// The embedded catalogs as the Host carries them: the framework's own words (dialogs, menus, panes) are looked up
+struct Catalogs {
+    shared: Arc<I18n>,
+    /// Picker order before sorting by translated name. Preview launches can add languages.
+    codes: Vec<String>,
+}
+
+static I18N: OnceLock<Catalogs> = OnceLock::new();
+
+fn active() -> &'static Catalogs {
+    I18N.get_or_init(|| {
+        let offered: Vec<&str> = LANGUAGES.iter().map(|l| l.code).collect();
+        let (shared, problems) = I18n::new(CRAFT_I18N, &offered);
+        problems.iter().for_each(|p| log::warn!("interface catalogs: {p}"));
+        Catalogs { shared: Arc::new(shared), codes: offered.into_iter().map(str::to_owned).collect() }
+    })
+}
+
+/// The active catalogs as the Host carries them: the framework's own words (dialogs, menus, panes) are looked up
 /// in the Host's catalogs, so a Host without them shows every framework word in English whatever the language.
 /// The same catalogs [`Lang`] resolves in, so a language's [`Lang::craft_lang`] names the same language there.
-pub fn catalogs() -> std::sync::Arc<I18n> {
-    std::sync::Arc::clone(&I18N)
+pub fn catalogs() -> Arc<I18n> {
+    Arc::clone(&active().shared)
 }
 
 /// The `language` setting that follows the system.
@@ -136,7 +149,7 @@ pub static LANGUAGES: [LangInfo; 30] = [
     // Romanian; `ro`, `ro-RO`, `ro_RO.UTF-8` and `ro-MD` resolve here.
     LangInfo { code: "ro", prefer_hans: false, editing_lang: None },
     // Arabic (Modern Standard); `ar` and every `ar-*` locale (`ar-MA`, `ar-EG`, `ar-SA` …) resolve
-    // here. Right to left: see [`RTL_LANGUAGES`] and [`Lang::rtl`].
+    // here. See [`Lang::rtl`].
     LangInfo { code: "ar", prefer_hans: false, editing_lang: None },
     // Slovenian; `sl`, `sl-SI` and `sl_SI.UTF-8` resolve here.
     LangInfo { code: "sl", prefer_hans: false, editing_lang: None },
@@ -148,16 +161,11 @@ pub static LANGUAGES: [LangInfo; 30] = [
     LangInfo { code: "hi", prefer_hans: false, editing_lang: None },
 ];
 
-/// Interface languages written right to left. Their catalogs are written in typing order and
-/// egui's text layout orders each line itself, so the lookups return them as they are; the window
-/// is mirrored ([`crate::rtl`]).
-const RTL_LANGUAGES: [&str; 1] = ["ar"];
-
-/// A language the UI can be shown in: English, or an offered language whose catalogs are embedded.
+/// A language the UI can be shown in, including local previews when explicitly requested.
 #[derive(Clone, Copy)]
 pub struct Lang {
     lang: craft::i18n::Lang,
-    /// The catalogs it is looked up in: the embedded ones ([`I18N`]), or a test fixture's.
+    /// The catalogs it is looked up in: the active ones ([`I18N`]), or a test fixture's.
     catalogs: Option<&'static I18n>,
 }
 
@@ -179,12 +187,12 @@ impl Lang {
     pub const EN: Lang = Lang { lang: craft::i18n::Lang::EN, catalogs: None };
 
     /// The pseudo locale: every looked-up string comes back marked `⟦…⟧`, so the audit can tell
-    /// text that skipped translation. It resolves in the embedded catalogs ([`I18N`]).
+    /// text that skipped translation. It resolves in the active catalogs ([`I18N`]).
     #[cfg(test)]
     pub(crate) const PSEUDO: Lang = Lang { lang: craft::i18n::Lang::PSEUDO, catalogs: None };
 
     fn i18n(self) -> &'static I18n {
-        self.catalogs.unwrap_or_else(|| &**LazyLock::force(&I18N))
+        self.catalogs.unwrap_or_else(|| &active().shared)
     }
 
     fn info(self) -> Option<&'static LangInfo> {
@@ -207,9 +215,9 @@ impl Lang {
     }
 
     /// Whether the interface is written right to left. Its translations come back from the lookups
-    /// as written, in typing order (see [`RTL_LANGUAGES`]).
+    /// as written, in typing order.
     pub fn rtl(self) -> bool {
-        RTL_LANGUAGES.contains(&self.code())
+        self.i18n().rtl(self.lang)
     }
 
     pub fn prefers_hans(self) -> bool {
@@ -234,10 +242,11 @@ impl Lang {
         self.name().chars().any(|c| ('\u{2E80}'..='\u{9FFF}').contains(&c) || ('\u{AC00}'..='\u{D7AF}').contains(&c))
     }
 
-    /// A language by its exact code (any case): one of [`LANGUAGES`] whose catalogs are embedded.
+    /// An offered language by its exact code (any case).
     pub fn from_code(code: &str) -> Option<Lang> {
-        let info = LANGUAGES.iter().find(|l| l.code.eq_ignore_ascii_case(code))?;
-        I18N.from_code(info.code).map(|lang| Lang { lang, catalogs: None })
+        let catalogs = active();
+        let code = catalogs.codes.iter().find(|c| c.eq_ignore_ascii_case(code))?;
+        catalogs.shared.from_code(code).map(|lang| Lang { lang, catalogs: None })
     }
 
     /// Resolve the `language` setting: a language code, or [`AUTO`] (and anything unknown, e.g. a
@@ -253,10 +262,9 @@ impl Lang {
         Lang::from_code(pref).unwrap_or_else(system_lang)
     }
 
-    /// Every language the interface can be shown in: [`LANGUAGES`] in order, those with embedded
-    /// catalogs (English only in a build without craft-i18n).
+    /// Registered languages with a catalog in list order, followed by any preview languages.
     pub fn all() -> impl Iterator<Item = Lang> {
-        LANGUAGES.iter().filter_map(|l| Lang::from_code(l.code))
+        active().codes.iter().filter_map(|c| Lang::from_code(c))
     }
 
     /// Every registered language in the order a picker lists them: English first (the source
@@ -294,7 +302,8 @@ pub fn lang_from_tag(tag: &str) -> Option<Lang> {
     if non_brazilian_portuguese(tag) {
         return None;
     }
-    I18N.match_tag(tag).and_then(|lang| Lang::from_code(I18N.code(lang)))
+    let i18n = &active().shared;
+    i18n.match_tag(tag).and_then(|lang| Lang::from_code(i18n.code(lang)))
 }
 
 /// The first of the system's preferred languages WordCraft has, in the user's order: someone

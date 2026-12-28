@@ -1,7 +1,7 @@
 //! WordCraft desktop app.
 //!
 //! Usage: `wordcraft [--control <port>] [--control-token <hex>] [--control-token-file <path>]
-//! [--sample] [files…]`; `--help` prints `USAGE`.
+//! [--sample] [--i18n-dir DIR] [files…]`; `--help` prints `USAGE`.
 //!
 //! `--control <port>` (or `WORDCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server.
 //! A client authenticates once, with its first line, using the control token: the one given by
@@ -442,10 +442,11 @@ const USAGE: &str = "\
 wordcraft — the WordCraft desktop app
 
 USAGE:
-  wordcraft [--sample] [--control PORT] [--control-token TOKEN | --control-token-file PATH] [FILE…]
+  wordcraft [--sample] [--i18n-dir DIR] [--control PORT] [--control-token TOKEN | --control-token-file PATH] [FILE…]
 
 OPTIONS:
   --sample                     open the sample document
+  --i18n-dir DIR               preview interface translations from a local craft-i18n checkout
   --control PORT               start the localhost control server on PORT, for agents and scripts
                                (or set WORDCRAFT_CONTROL_PORT); see docs/control-protocol.md
   --control-token TOKEN        the 64 hex digits clients authenticate with
@@ -455,6 +456,16 @@ OPTIONS:
   --version                    print the version
   -h, --help                   print this help
 ";
+
+/// Set up the optional preview before anything can ask for a language.
+fn preview_translations(i18n_dir: Option<&std::path::Path>) {
+    if let Some(dir) = i18n_dir
+        && let Err(e) = wordcraft_ui_egui::i18n::preview_catalogs(dir)
+    {
+        complain(format_args!("--i18n-dir: {e}"));
+        std::process::exit(2);
+    }
+}
 
 /// The commit the build came from (short), or `dev`.
 fn build_sha() -> &'static str {
@@ -492,7 +503,7 @@ fn text_args(arguments: Vec<std::ffi::OsString>) -> (Vec<String>, Vec<std::path:
     for (i, a) in arguments.into_iter().enumerate() {
         match a.into_string() {
             Ok(a) => args.push(a),
-            Err(a) if args.last().is_some_and(|p| matches!(p.as_str(), "--control" | "--control-token" | "--control-token-file")) => {
+            Err(a) if args.last().is_some_and(|p| matches!(p.as_str(), "--control" | "--control-token" | "--control-token-file" | "--i18n-dir")) => {
                 // Unlike `eprintln!`, never panics.
                 let (n, lossy) = (i + 1, a.to_string_lossy());
                 let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("wordcraft: argument {n} is not valid Unicode: {lossy}\n"));
@@ -717,6 +728,7 @@ fn main() -> eframe::Result {
     }
     let mut flags = ControlOptions::default();
     let mut sample = false;
+    let mut i18n_dir = None;
     let (args, other_files) = text_args(arguments);
     // The Launcher's own hand-off: `--` ends the options, so nothing after it is read as one and
     // the separator itself never becomes a document.
@@ -758,6 +770,10 @@ fn main() -> eframe::Result {
                 None => missing_value = Some("--control-token-file"),
             },
             "--sample" => sample = true,
+            "--i18n-dir" => match args.next_if(|p| !p.is_empty() && !p.starts_with('-')) {
+                Some(path) => i18n_dir = Some(PathBuf::from(path)),
+                None => missing_value = Some("--i18n-dir"),
+            },
             "--version" => {
                 // A nightly build reported its channel line before this parser ran.
                 println!("wordcraft {} ({})", env!("CARGO_PKG_VERSION"), build_sha());
@@ -784,6 +800,7 @@ fn main() -> eframe::Result {
         complain(format_args!("{flag} needs a value"));
         std::process::exit(2);
     }
+    preview_translations(i18n_dir.as_deref());
     // The flags over the variables; a bad variable names itself, never the token.
     let names = EnvNames::for_app("WORDCRAFT");
     let control = match ControlOptions::resolve(flags, &names).and_then(|o| o.check(&FlagNames::default(), &names).map(|()| o)) {
