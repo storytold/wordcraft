@@ -260,10 +260,13 @@ struct FramedPara<'a> {
     label: Option<(String, super::Level)>,
     eq_start: u32,
     top: f32,
+    edges: Edges,
 }
 
-/// Lay the paragraphs out at one width. Only the space *between* them contributes to the
-/// frame's height. The frame itself stays out of the surrounding text flow.
+/// Lay the paragraphs out at one width and stack them, those of one border group joined in one
+/// box. Returns the frame's height: their text, with the space and the border room *between*
+/// them (the outer borders lie outside the frame, as a single paragraph's do). The frame itself
+/// stays out of the surrounding text flow.
 fn frame_height(
     ctx: &mut Ctx,
     run: &mut [FramedPara<'_>],
@@ -273,6 +276,10 @@ fn frame_height(
     allow_same_style_space: bool,
 ) -> f32 {
     let (width, fw) = widths;
+    let cell = table.map(|t| &t.para);
+    let grouped: Vec<bool> = run.windows(2).map(|w| matches!(w, [a, b] if border_group(ctx.doc, a.p, b.p, cell))).collect();
+    // Where the last paragraph's text ends, and where its bottom border's room does.
+    let mut height = 0.0;
     let mut end = 0.0;
     let mut previous = None;
     let mut listed = false;
@@ -301,14 +308,25 @@ fn frame_height(
             y: &mut y,
             sum_paragraph_spacing: ctx.doc.settings.sum_paragraph_spacing,
         });
-        part.top = if i == 0 { 0.0 } else { y + before.max(0.0) };
-        end = part.top + part.pl.height;
+        let (above, below) = (i.checked_sub(1).is_some_and(|k| grouped.get(k) == Some(&true)), grouped.get(i) == Some(&true));
+        let mut edges = Edges::own(&part.pl, 0, part.pl.lines.len());
+        if above {
+            edges.top = 0.0;
+        }
+        if below {
+            edges.bottom = 0.0;
+        }
+        edges.joined = [above, below];
+        part.edges = edges;
+        part.top = if i == 0 { 0.0 } else { y + before.max(0.0) + edges.top };
+        height = part.top + part.pl.height;
+        end = height + edges.bottom;
         previous = Some((rp.style.clone(), contextual));
         listed = part.pl.label.is_some();
         auto = rp.after_auto;
         after = rp.space_after;
     }
-    end
+    height
 }
 
 /// Lay out a block list into a free-standing box of `width` (no page breaks): table cells,
@@ -409,7 +427,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 // Adjacent paragraphs with the same framePr share one frame (ECMA-376 Part 1,
                 // §17.3.1.11). Position it once, with one wrap area, after its last paragraph.
                 if let Some(fr) = pl.rp.frame.clone().filter(|fr| frames && cell_frame(fr)) {
-                    framed.push(FramedPara { p: original, path, pl, label, eq_start, top: 0.0 });
+                    framed.push(FramedPara { p: original, path, pl, label, eq_start, top: 0.0, edges: Edges::default() });
                     if blocks
                         .get(i + 1)
                         .and_then(|b| b.as_para())
@@ -422,17 +440,17 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     let h = fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
                     let float = frame_float(&fr);
                     let r = float_rect(frame, (0.0, width), y, fw, h, &float);
+                    // A group's shading and side borders run on through the space between them.
+                    let (mut end, mut band) = (r.y, None);
                     for part in framed.drain(..) {
-                        let pf = part.pl;
-                        push_para(
-                            &mut items,
-                            (story, &part.path),
-                            &pf,
-                            (0, pf.lines.len()),
-                            (r.x, r.y + part.top),
-                            fw,
-                            Edges::own(&pf, 0, pf.lines.len()),
-                        );
+                        let (pf, top) = (part.pl, r.y + part.top);
+                        let mut edges = part.edges;
+                        if edges.joined[0] && Band::reaches_up(band, &pf, r.x, fw, None) {
+                            edges.up = (top - end).max(0.0);
+                        }
+                        let pushed = items.len();
+                        let bottom = push_para(&mut items, (story, &part.path), &pf, (0, pf.lines.len()), (r.x, top), fw, edges);
+                        (end, band) = Band::after((end, band), (bottom, &pf), items.get(pushed..).unwrap_or_default(), (r.x, fw, None));
                     }
                     excl.extend(wrap_area(r, &float, None));
                     float_tables.push(r);

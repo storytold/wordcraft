@@ -4,7 +4,7 @@
 
 use crate::{Arc, Block, Document, LayoutCache, LayoutOptions, Placed, StoryRef, layout};
 use wordcraft_doc::para::{Anchor, InlineObject, ShapeKind};
-use wordcraft_doc::props::{Border, Borders, TableFloat};
+use wordcraft_doc::props::{Border, Borders, LineSpacing, TableFloat, TextFrame};
 use wordcraft_doc::{Paragraph, PartKind, Pos, Table, para_block};
 
 const MARGIN: f32 = 10.8;
@@ -52,40 +52,45 @@ fn document(levels: usize) -> Document {
     d
 }
 
+/// A paragraph in a frame anchored to the text, `x` across.
+fn framed(text: &str, x: f32) -> Paragraph {
+    let mut p = Paragraph::with_text(text, Default::default());
+    p.props.frame =
+        Some(TextFrame { h_anchor: "text".into(), v_anchor: "text".into(), wrap: "around".into(), h_space: 9.0, x, y: 0.05, ..Default::default() });
+    p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+    p
+}
+
+/// The items of `paragraphs` in the nested cell of a floating table.
+fn in_nested_cell(paragraphs: Vec<Paragraph>) -> Vec<Placed> {
+    let mut d = document(1);
+    nested(&mut d).rows[0].cells[0].blocks = paragraphs.into_iter().map(para_block).collect();
+    let Block::Table(outer) = Arc::make_mut(&mut d.body[0]) else { panic!("outer table") };
+    outer.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() });
+    let mut l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    std::mem::take(&mut l.pages[0].items)
+}
+
+/// Where the text of the nested cell's paragraph `i` is: its left, top, bottom and line count.
+/// It is placed once.
+fn nested_text(items: &[Placed], i: u32) -> (f32, f32, f32, usize) {
+    let placed: Vec<_> = items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { path, x, y, para, l0, l1, .. } if path.0 == [0, 0, 0, 0, 0, 0, i] => Some((*x, *y, *y + para.height, l1 - l0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placed.len(), 1, "paragraph {i} is placed once");
+    placed[0]
+}
+
 /// #7723: identical text-anchored frames in a nested cell form one stack, not several
 /// paragraphs painted at the same offset. A different frame still starts at its own anchor.
 #[test]
 fn a_nested_cell_holds_all_the_paragraphs_of_a_shared_frame() {
-    use wordcraft_doc::props::{LineSpacing, TextFrame};
-    let framed = |text, x| {
-        let mut p = Paragraph::with_text(text, Default::default());
-        p.props.frame = Some(TextFrame {
-            h_anchor: "text".into(),
-            v_anchor: "text".into(),
-            wrap: "around".into(),
-            h_space: 9.0,
-            x,
-            y: 0.05,
-            ..Default::default()
-        });
-        p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
-        para_block(p)
-    };
-    let mut d = document(1);
-    nested(&mut d).rows[0].cells[0].blocks = vec![framed("Name", 0.0), framed("Postal address", 0.0), framed("Town", 0.0), framed("Code", 180.0)];
-    let Block::Table(outer) = Arc::make_mut(&mut d.body[0]) else { panic!("outer table") };
-    outer.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() });
-    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
-    let items = &l.pages[0].items;
-    let line = |i| {
-        items
-            .iter()
-            .find_map(|it| match it {
-                Placed::Lines { path, y, para, .. } if path.0 == [0, 0, 0, 0, 0, 0, i] => Some((*y, *y + para.height)),
-                _ => None,
-            })
-            .unwrap()
-    };
+    let items = in_nested_cell(vec![framed("Name", 0.0), framed("Postal address", 0.0), framed("Town", 0.0), framed("Code", 180.0)]);
+    let line = |i| nested_text(&items, i);
     let cell = items
         .iter()
         .find_map(|it| match it {
@@ -93,9 +98,35 @@ fn a_nested_cell_holds_all_the_paragraphs_of_a_shared_frame() {
             _ => None,
         })
         .unwrap();
-    assert!(line(1).0 >= line(0).1 - 0.01 && line(2).0 >= line(1).1 - 0.01, "the shared frame's paragraphs must not overlap");
-    assert!(cell.bottom() >= line(2).1 - 0.01, "the row must hold the whole frame");
-    assert!((line(3).0 - line(0).0).abs() < 0.01, "the other frame starts beside the first");
+    assert!(line(1).1 >= line(0).2 - 0.01 && line(2).1 >= line(1).2 - 0.01, "the shared frame's paragraphs must not overlap");
+    for i in 0..3 {
+        assert!((line(i).0 - line(0).0).abs() < 0.01 && line(i).3 == 1, "the frame is as wide as its widest paragraph");
+    }
+    assert!(cell.bottom() >= line(2).2 - 0.01, "the row must hold the whole frame");
+    assert!((line(3).1 - line(0).1).abs() < 0.01, "the other frame starts beside the first");
+}
+
+/// Borders in a shared frame take room between its paragraphs, and those alike are one box.
+#[test]
+fn a_shared_frames_borders_stay_clear_of_its_text() {
+    let boxed = |text, space| {
+        let mut p = framed(text, 0.0);
+        p.props.borders = Some(Borders::all(Border { space, ..Border::single(1.5) }));
+        p
+    };
+    let items = in_nested_cell(vec![boxed("Name", 3.0), boxed("Town", 3.0), boxed("Code", 4.0)]);
+    let rules: Vec<f32> = items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Rule { y0, y1, border, .. } if border.space > 0.0 && y0 == y1 => Some(*y0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rules.len(), 4, "a box around the two alike and one around the third");
+    for i in 0..3 {
+        let (_, top, bottom, _) = nested_text(&items, i);
+        assert!(rules.iter().all(|y| *y <= top + 0.01 || *y >= bottom - 0.01), "a border crosses paragraph {i}");
+    }
 }
 
 #[test]
