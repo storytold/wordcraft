@@ -98,13 +98,15 @@ impl Default for ShownPages {
     }
 }
 
-/// The page a context menu is for, with the document and revision its number was counted in: an
-/// edit since then can give the number to another page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The page a context menu is for, with the document and revision its number was counted in and the
+/// text it held ([`wordcraft_engine::Session::page_span`]): an edit since then, or a view change that
+/// lays the pages out again, can give the number to another page.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ContextPage {
     pub page: usize,
     pub document: u64,
     pub rev: u64,
+    pub span: (Option<wordcraft_doc::Pos>, Option<wordcraft_doc::Pos>),
 }
 
 pub struct CanvasState {

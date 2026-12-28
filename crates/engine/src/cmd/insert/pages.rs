@@ -81,6 +81,16 @@ fn next_start(l: &DocLayout, k: usize) -> Option<(usize, Pos)> {
     (k..l.pages.len()).find_map(|j| page_start(l, j).map(|at| (j, at)))
 }
 
+impl Session {
+    /// The text a page action on page `page` is for: where the page's own text starts, and where the next text after
+    /// the page does. While both stay, with the document unchanged, the page number still means the same page, however
+    /// the view has laid the document out since.
+    pub fn page_span(&mut self, page: usize) -> (Option<Pos>, Option<Pos>) {
+        let l = self.layout();
+        (page_start(&l, page), next_start(&l, page + 1).map(|(_, at)| at))
+    }
+}
+
 /// An empty paragraph that starts a page of its own, ending it with a page break when `brk`.
 /// With Track Changes on, it is a tracked insertion.
 fn blank_para(s: &mut Session, brk: bool) -> Paragraph {

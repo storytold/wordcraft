@@ -117,7 +117,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
 }
 
 /// The page a context menu opened at screen point `at` is for: the page under it, or the caret's
-/// page for one opened from the keyboard, with the document and revision it was counted in. Only
+/// page for one opened from the keyboard, with the document, revision and text it was counted in. Only
 /// Print Layout shows pages to act on.
 fn context_page(app: &mut WordApp, at: Option<Pos2>) -> Option<ContextPage> {
     let v = &app.session.view;
@@ -132,15 +132,16 @@ fn context_page(app: &mut WordApp, at: Option<Pos2>) -> Option<ContextPage> {
             app.session.layout().caret_on(&focus, hint).map(|c| c.page)
         }
     }?;
-    Some(ContextPage { page, document: app.session.document_id(), rev: app.session.rev() })
+    Some(ContextPage { page, document: app.session.document_id(), rev: app.session.rev(), span: app.session.page_span(page) })
 }
 
 /// The page's own actions, on the page the menu is for, wherever the caret is (#10431). An edit
-/// made while the menu is open (an agent's, say) can renumber the pages, so the rows are then
-/// disabled rather than act on whatever page now has the number.
+/// made while the menu is open (an agent's, say), or a view change that hides tracked deletions, can
+/// renumber the pages, so the rows are then disabled rather than act on whatever page now has the number.
 fn page_rows(app: &mut WordApp, ui: &mut Ui) {
-    let Some(target) = app.canvas.context_page else { return };
-    let current = target.document == app.session.document_id() && target.rev == app.session.rev();
+    let Some(target) = app.canvas.context_page.clone() else { return };
+    let current =
+        target.document == app.session.document_id() && target.rev == app.session.rev() && target.span == app.session.page_span(target.page);
     rule(ui);
     page_item(app, ui, "Insert Blank Page Above", "page.insertBlankAbove", target.page, current);
     page_item(app, ui, "Insert Blank Page Below", "page.insertBlankBelow", target.page, current);
@@ -153,7 +154,7 @@ fn page_item(app: &mut WordApp, ui: &mut Ui, label: &str, id: &str, page: usize,
         item(app, ui, label, id, json!({"page": page}));
         return;
     }
-    let why = tl!("The document changed since this menu opened. Open it again to act on a page.").to_string();
+    let why = tl!("The pages changed since this menu opened. Open it again to act on a page.").to_string();
     let tip = craft::ui::contract::TooltipSpec::new(why.clone()).disabled_text(why);
     let _ = MenuItem::command(CommandRef::with_params(id, json!({"page": page}))).label(tl!(label).to_string()).enabled(false).tooltip(tip).show(ui);
 }

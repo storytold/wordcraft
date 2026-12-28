@@ -4132,7 +4132,7 @@ fn page_context_menu_acts_on_the_right_clicked_page() {
     h.event(egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT });
     steps(&mut h, 3);
     assert!(h.state().canvas.context_menu_open);
-    assert_eq!(h.state().canvas.context_page.map(|c| c.page), Some(0), "the keyboard's menu is for the caret's page");
+    assert_eq!(h.state().canvas.context_page.as_ref().map(|c| c.page), Some(0), "the keyboard's menu is for the caret's page");
     assert!(h.query_by_label("Delete Page").is_some(), "the page's actions are in the menu");
     h.key_press(egui::Key::Escape);
     steps(&mut h, 2);
@@ -4144,7 +4144,7 @@ fn page_context_menu_acts_on_the_right_clicked_page() {
         h.app_frame();
     }
     steps(&mut h, 2);
-    assert_eq!(h.state().canvas.context_page.map(|c| c.page), Some(1), "the menu is for the page right-clicked");
+    assert_eq!(h.state().canvas.context_page.as_ref().map(|c| c.page), Some(1), "the menu is for the page right-clicked");
     let row = h.get_by_label("Delete Page").rect().center();
     h.event(egui::Event::PointerMoved(row));
     steps(&mut h, 2);
@@ -4182,7 +4182,7 @@ fn page_context_menu_does_not_act_after_the_document_changed_under_it() {
         h.app_frame();
     }
     steps(&mut h, 2);
-    assert_eq!(h.state().canvas.context_page.map(|c| c.page), Some(1), "the menu is for Bravo's page");
+    assert_eq!(h.state().canvas.context_page.as_ref().map(|c| c.page), Some(1), "the menu is for Bravo's page");
     // Another hand puts a blank page first: page 2 is now Alpha's.
     h.state_mut().run("page.insertBlankAbove", json!({"page": 0})).unwrap();
     steps(&mut h, 2);
@@ -4198,4 +4198,52 @@ fn page_context_menu_does_not_act_after_the_document_changed_under_it() {
     let text = h.state().session.doc.plain_text(StoryRef::Body);
     assert!(text.contains("Alpha") && text.contains("Bravo"), "no page's text is deleted: {text:?}");
     assert_eq!(h.state_mut().session.layout().pages.len(), 3);
+}
+
+/// #10431: hiding tracked deletions while a page's context menu is open lays the pages out again without changing the
+/// document; the menu's page actions then refuse too, as its page number is another page's.
+#[test]
+fn page_context_menu_does_not_act_after_a_view_change_renumbered_the_pages() {
+    use egui_kittest::kittest::Queryable;
+    let doc = wordcraft_doc::Document::from_text("Alpha\u{c}\nBravo\u{c}\nCharlie");
+    let mut a = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    // Alpha's page is a tracked deletion: gone from the layout once deletions are hidden.
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.session.sel = wordcraft_engine::Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, 0) };
+    a.run("text.delete", json!({})).unwrap();
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(2, 0));
+    a.run("view.zoom", json!({"value": 40})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    assert_eq!(h.state_mut().session.layout().pages.len(), 3);
+    let at = crate::canvas::page_to_screen(h.state_mut(), 1, 20.0, 20.0).expect("page 2 on screen");
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 2);
+    assert_eq!(h.state().canvas.context_page.as_ref().map(|c| c.page), Some(1), "the menu is for Bravo's page");
+    let rev = h.state().session.rev();
+    h.state_mut().run("review.showMarkup", json!({"value": false})).unwrap();
+    steps(&mut h, 2);
+    assert_eq!(h.state().session.rev(), rev, "only the view changed");
+    assert_eq!(h.state_mut().session.layout().pages.len(), 2, "page 2 is Charlie's now");
+    assert!(h.state().canvas.context_menu_open, "the menu stays up");
+    let row = h.get_by_label("Delete Page").rect().center();
+    h.event(egui::Event::PointerMoved(row));
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 2);
+    assert_eq!(h.state().session.rev(), rev, "no page is deleted");
 }
