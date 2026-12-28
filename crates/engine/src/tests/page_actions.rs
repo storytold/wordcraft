@@ -311,3 +311,70 @@ fn delete_page_refuses_an_empty_last_page_that_no_break_made() {
     assert!(matches!(refused, Err(CmdError::Failed(_))), "{refused:?}");
     assert_eq!(pages(&mut s), 2);
 }
+
+#[test]
+fn a_blank_page_is_not_hidden_when_normal_is() {
+    let mut d = Document::new();
+    std::sync::Arc::make_mut(&mut d.styles).get_mut("Normal").expect("Normal").chr.hidden = Some(true);
+    d.body =
+        vec![para_block(wordcraft_doc::Paragraph::with_text("Alpha", wordcraft_doc::props::CharProps { hidden: Some(false), ..Default::default() }))];
+    let mut s = Session::new(d);
+    assert_eq!(texts(&mut s), ["Alpha"]);
+    s.run("page.insertBlankAbove", &json!({"page": 0})).unwrap();
+    assert_eq!(texts(&mut s), ["", "Alpha"]);
+}
+
+#[test]
+fn delete_page_takes_a_table_whose_first_cell_starts_with_a_table() {
+    let mut outer = Table::new(1, 1, 400.0);
+    outer.rows[0].cells[0].blocks.insert(0, std::sync::Arc::new(Block::Table(Table::new(1, 1, 200.0))));
+    let mut d = Document::from_text("Alpha\u{c}\nBravo\u{c}\nCharlie");
+    d.body.insert(1, std::sync::Arc::new(Block::Table(outer)));
+    let mut s = Session::new(d);
+    assert_eq!(texts(&mut s), ["Alpha", "Bravo", "Charlie"]);
+    assert!(matches!(&*s.doc.body[1], Block::Table(_)), "page 2 starts with the table");
+    s.run("page.delete", &json!({"page": 1})).unwrap();
+    assert_eq!(texts(&mut s), ["Alpha", "Charlie"]);
+    assert!(!s.doc.body.iter().any(|b| matches!(&**b, Block::Table(_))), "the table goes whole");
+    undo(&mut s);
+    assert_eq!(texts(&mut s), ["Alpha", "Bravo", "Charlie"]);
+}
+
+#[test]
+fn delete_page_refuses_an_empty_last_page_that_stays_without_its_break() {
+    // Page Break Before starts the page, and the table leaves no room on its own page either.
+    let mut d = Document::new();
+    let mut table = Table::new(1, 1, 468.0);
+    table.rows[0].props.height = Some(640.0);
+    table.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+    let mut last = wordcraft_doc::Paragraph::new();
+    last.props.page_break_before = Some(true);
+    d.body = vec![std::sync::Arc::new(Block::Table(table)), para_block(last)];
+    let mut s = Session::new(d);
+    assert_eq!(pages(&mut s), 2);
+    let before = s.doc.clone();
+    let refused = s.run("page.delete", &json!({"page": 1}));
+    assert!(matches!(refused, Err(CmdError::Failed(_))), "{refused:?}");
+    assert_eq!(s.doc, before, "the break stays");
+}
+
+#[test]
+fn page_actions_leave_page_break_before_alone_while_formatting_is_limited() {
+    let mut d = Document::from_text("Alpha\u{c}\nBravo");
+    d.body.push(std::sync::Arc::new(Block::Table(Table::new(2, 2, 468.0))));
+    let mut last = wordcraft_doc::Paragraph::with_text("Charlie", Default::default());
+    last.props.page_break_before = Some(true);
+    d.body.push(para_block(last));
+    let mut s = Session::new(d);
+    assert_eq!(texts(&mut s), ["Alpha", "Bravo", "Charlie"]);
+    s.run("review.restrict", &json!({"mode": "none", "formatting": true})).unwrap();
+    let before = s.doc.clone();
+    for (id, page) in [("page.insertBlankAbove", 0), ("page.insertBlankBelow", 2), ("page.delete", 2)] {
+        let refused = s.run(id, &json!({"page": page}));
+        assert!(matches!(refused, Err(CmdError::Disabled(_))), "{id}: {refused:?}");
+        assert_eq!(s.doc, before, "{id}");
+    }
+    // Deleting a page that needs no change of formatting is editing, which stays allowed.
+    s.run("page.delete", &json!({"page": 0})).unwrap();
+    assert_eq!(texts(&mut s), ["Bravo", "Charlie"]);
+}

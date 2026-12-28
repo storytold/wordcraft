@@ -405,6 +405,9 @@ fn check_formatting(s: &Session, id: &str, params: &Value) -> Result<(), CmdErro
             id,
             "edit.pasteFormat"
                 | "layout.fitOnePage"
+                // The blank page is a paragraph with Page Break Before.
+                | "page.insertBlankAbove"
+                | "page.insertBlankBelow"
                 | "table.shading"
                 | "table.borders"
                 | "table.borderPainter"

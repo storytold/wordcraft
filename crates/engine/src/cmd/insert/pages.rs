@@ -92,9 +92,10 @@ impl Session {
 }
 
 /// An empty paragraph that starts a page of its own, ending it with a page break when `brk`.
-/// With Track Changes on, it is a tracked insertion.
+/// With Track Changes on, it is a tracked insertion. It is never hidden, whatever the style says:
+/// a hidden page break makes no page.
 fn blank_para(s: &mut Session, brk: bool) -> Paragraph {
-    let mut props = CharProps::default();
+    let mut props = CharProps { hidden: Some(false), ..CharProps::default() };
     if s.doc.settings.track_changes {
         props.ins = Some(new_revision(s, wordcraft_doc::RevisionKind::Insert));
     }
@@ -177,8 +178,11 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
     };
     let (mut start, table_start) = page_edge(&l, k, start)?;
     if table_start {
-        // The table's very start: a deletion from there takes the whole table.
-        start = Pos::new(StoryRef::Body, Path(vec![start.path.0.first().copied().unwrap_or(0), 0, 0, 0]), 0);
+        // The table's very start: a deletion from there takes the whole table. Its first cell may
+        // start with a table of its own, so that is the first paragraph however deep it lies.
+        let t = start.path.0.first().copied();
+        let first = s.doc.para_paths(StoryRef::Body).into_iter().find(|p| p.0.first().copied() == t);
+        start = Pos::new(StoryRef::Body, first.unwrap_or(start.path), 0);
     }
     let mut last_kept = None;
     let mut last = false;
@@ -226,12 +230,16 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
     // An empty last paragraph after a table: only its Page Break Before goes, its own or its
     // style's. Without one the paragraph is on this page because the table fills the page before,
     // and nothing here would take the page away.
-    let only_break = drop_break
-        && start == end
+    let drop_break = drop_break
         && !s.doc.settings.track_changes
         && s.doc.para(StoryRef::Body, &start.path).is_some_and(|p| s.doc.styles.resolve_para(&p.props).page_break_before);
+    let only_break = drop_break && start == end;
     if start >= end && !only_break {
         return Err(CmdError::Failed(format!("page {} has no text of its own to delete", k + 1)));
+    }
+    // Page Break Before is paragraph formatting, which Restrict Editing may limit to the styles.
+    if drop_break && crate::cmd::protect::enforced(&s.doc) && s.doc.settings.protect_formatting {
+        return Err(CmdError::Disabled("page.delete: formatting is limited to the document's styles, so the page's Page Break Before stays".into()));
     }
     // Whole paragraphs going: the paragraph after them keeps its own properties, as when their
     // marks are selected and deleted in Word (the join would give it the first one's).
@@ -257,16 +265,17 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
         p.mark = mark;
         p.touch();
     }
-    if drop_break
-        && !s.doc.settings.track_changes
-        && let Ok(p) = s.doc.para_mut(StoryRef::Body, &at.path)
-    {
+    if drop_break && let Ok(p) = s.doc.para_mut(StoryRef::Body, &at.path) {
         // Off, not unset: the paragraph's style may start a page too.
         p.props.page_break_before = Some(false);
         p.touch();
     }
     s.sel = Selection::caret(at);
     s.touch();
+    // The table before may fill its page, which leaves the paragraph here without a break too.
+    if only_break && s.layout().pages.len() >= l.pages.len() {
+        return Err(CmdError::Failed(format!("page {} stays without its page break: the table before it leaves no room on its page", k + 1)));
+    }
     sel_result(s)
 }
 

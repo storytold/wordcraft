@@ -4247,3 +4247,30 @@ fn page_context_menu_does_not_act_after_a_view_change_renumbered_the_pages() {
     steps(&mut h, 2);
     assert_eq!(h.state().session.rev(), rev, "no page is deleted");
 }
+
+#[test]
+fn page_context_menu_drops_its_page_actions_when_the_view_loses_its_pages() {
+    use egui_kittest::kittest::Queryable;
+    let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha")), Default::default());
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let at = crate::canvas::page_to_screen(h.state_mut(), 0, 20.0, 20.0).expect("page 1 on screen");
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 2);
+    assert!(h.query_by_label("Delete Page").is_some());
+    h.state_mut().run("view.webLayout", json!({})).unwrap();
+    steps(&mut h, 2);
+    assert!(h.state().canvas.context_menu_open, "the menu stays up");
+    assert!(h.query_by_label("Delete Page").is_none(), "Web Layout has no pages to act on");
+}

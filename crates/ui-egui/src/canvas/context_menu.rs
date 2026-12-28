@@ -116,12 +116,17 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     }
 }
 
-/// The page a context menu opened at screen point `at` is for: the page under it, or the caret's
-/// page for one opened from the keyboard, with the document, revision and text it was counted in. Only
-/// Print Layout shows pages to act on.
-fn context_page(app: &mut WordApp, at: Option<Pos2>) -> Option<ContextPage> {
+/// Whether the canvas shows pages to act on: only Print Layout does, outside Read Mode and while the
+/// main text is edited.
+fn has_pages(app: &WordApp) -> bool {
     let v = &app.session.view;
-    if v.mode != wordcraft_layout::ViewMode::Print || v.read_mode || app.session.in_header_footer() {
+    v.mode == wordcraft_layout::ViewMode::Print && !v.read_mode && !app.session.in_header_footer()
+}
+
+/// The page a context menu opened at screen point `at` is for: the page under it, or the caret's
+/// page for one opened from the keyboard, with the document, revision and text it was counted in.
+fn context_page(app: &mut WordApp, at: Option<Pos2>) -> Option<ContextPage> {
+    if !has_pages(app) {
         return None;
     }
     let page = match at {
@@ -138,7 +143,11 @@ fn context_page(app: &mut WordApp, at: Option<Pos2>) -> Option<ContextPage> {
 /// The page's own actions, on the page the menu is for, wherever the caret is (#10431). An edit
 /// made while the menu is open (an agent's, say), or a view change that hides tracked deletions, can
 /// renumber the pages, so the rows are then disabled rather than act on whatever page now has the number.
+/// They go when the view is changed to one without pages.
 fn page_rows(app: &mut WordApp, ui: &mut Ui) {
+    if !has_pages(app) {
+        return;
+    }
     let Some(target) = app.canvas.context_page.clone() else { return };
     let current =
         target.document == app.session.document_id() && target.rev == app.session.rev() && target.span == app.session.page_span(target.page);
