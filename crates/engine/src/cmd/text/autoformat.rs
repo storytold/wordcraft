@@ -371,9 +371,7 @@ pub(super) fn apply_heading_line(s: &mut Session, at: &Pos, level: u8) -> Result
 /// removed, when this author typed them) and the border is a formatting revision.
 pub(super) fn apply_border_line(s: &mut Session, at: &Pos, line: Border) -> Result<(), CmdError> {
     let set_bottom = |p: &mut wordcraft_doc::Paragraph| {
-        let mut b = p.props.borders.unwrap_or_default();
-        b.bottom = Some(line);
-        p.props.replace_borders(Some(b));
+        p.props.set_border_sides(wordcraft_doc::props::Borders { bottom: Some(line), ..Default::default() });
         p.touch();
     };
     let i = at.path.last();

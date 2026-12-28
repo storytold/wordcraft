@@ -523,16 +523,16 @@ impl ParaProps {
     fn overlay_layout(&mut self, patch: &ParaProps) {
         overlay_fields!(self, patch; style, align, indent_left, indent_right, indent_first, indent_left_chars, indent_right_chars, indent_first_chars,
             space_before, space_after, space_before_auto, space_after_auto, line_spacing, contextual_spacing, mirror_indents, adjust_right_indent, tabs);
-        // The shading and the borders go with their theme colours, as a run's colours do
-        // (`CharProps::overlay`); the borders replace the inherited ones whole.
-        let theirs = patch.color_sources.as_deref();
-        if patch.shading.is_some() || theirs.is_some_and(|s| s.shading.is_some()) {
+        // The shading and the borders go with their theme colours that still count, as a run's
+        // colours do (`CharProps::overlay`); the borders replace the inherited ones whole.
+        let theirs = patch.held_color_sources();
+        if patch.shading.is_some() || theirs.shading.is_some() {
             self.shading = patch.shading;
-            put(&mut self.color_sources, |s| &mut s.shading, theirs.and_then(|s| s.shading.clone()), BlockColorSources::is_empty);
+            put(&mut self.color_sources, |s| &mut s.shading, theirs.shading, BlockColorSources::is_empty);
         }
-        if patch.borders.is_some() || theirs.is_some_and(|s| !s.borders.is_empty()) {
+        if patch.borders.is_some() {
             self.borders = patch.borders;
-            put_borders(&mut self.color_sources, theirs.map(|s| s.borders).unwrap_or_default());
+            put_borders(&mut self.color_sources, theirs.borders);
         }
     }
 

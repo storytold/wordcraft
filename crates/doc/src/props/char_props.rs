@@ -572,23 +572,24 @@ impl CharProps {
 
     /// A colour `patch` sets, or gives a theme colour for, replaces this one together with its
     /// theme colour record: a colour set without one clears the record (the colour was chosen).
+    /// Only the records that still count do so ([`CharProps::held_color_sources`]).
     fn overlay_colors(&mut self, patch: &CharProps) {
-        let theirs = patch.color_sources.as_deref();
-        if patch.color.is_some() || theirs.is_some_and(|s| s.color.is_some()) {
+        let theirs = patch.held_color_sources();
+        if patch.color.is_some() || theirs.color.is_some() {
             self.color = patch.color;
-            put(&mut self.color_sources, |s| &mut s.color, theirs.and_then(|s| s.color), CharColorSources::is_empty);
+            put(&mut self.color_sources, |s| &mut s.color, theirs.color, CharColorSources::is_empty);
         }
-        if patch.underline_color.is_some() || theirs.is_some_and(|s| s.underline.is_some()) {
+        if patch.underline_color.is_some() || theirs.underline.is_some() {
             self.underline_color = patch.underline_color;
-            put(&mut self.color_sources, |s| &mut s.underline, theirs.and_then(|s| s.underline), CharColorSources::is_empty);
+            put(&mut self.color_sources, |s| &mut s.underline, theirs.underline, CharColorSources::is_empty);
         }
-        if patch.border.is_some() || theirs.is_some_and(|s| s.border.is_some()) {
+        if patch.border.is_some() {
             self.border = patch.border;
-            put(&mut self.color_sources, |s| &mut s.border, theirs.and_then(|s| s.border), CharColorSources::is_empty);
+            put(&mut self.color_sources, |s| &mut s.border, theirs.border, CharColorSources::is_empty);
         }
-        if patch.shading.is_some() || theirs.is_some_and(|s| s.shading.is_some()) {
+        if patch.shading.is_some() || theirs.shading.is_some() {
             self.shading = patch.shading;
-            put(&mut self.color_sources, |s| &mut s.shading, theirs.and_then(|s| s.shading.clone()), CharColorSources::is_empty);
+            put(&mut self.color_sources, |s| &mut s.shading, theirs.shading, CharColorSources::is_empty);
         }
     }
 

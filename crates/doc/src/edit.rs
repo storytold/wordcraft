@@ -1779,7 +1779,6 @@ impl Document {
                 let l = self.para_mut(pos.story, &left)?;
                 let keep = l.props.clone();
                 let keep_empty = keep.is_empty();
-                let keep_shading = keep.shading;
                 let mut p2 = p;
                 let pprops = p2.props.clone();
                 p2.section = None;
@@ -1790,9 +1789,10 @@ impl Document {
                     // preserve the destination background as a direct override so the
                     // source style's shading does not win over it (#6157).
                     if keep_empty && l.props.style.is_some() {
-                        l.props.shading = destination_shading;
-                    } else {
-                        l.props.shading = keep_shading;
+                        l.props.set_shading(destination_shading);
+                    } else if keep_empty {
+                        // The source's own shading goes, and its theme colour with it.
+                        l.props.set_shading(None);
                     }
                 } else if is_dest_empty && !keep_empty && l.props.shading.is_none() {
                     l.props.shading = src_shading;

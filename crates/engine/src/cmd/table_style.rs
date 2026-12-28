@@ -524,18 +524,14 @@ fn region(r: &Value, f: &mut PartFormat) -> Result<(), CmdError> {
         }
         Some(Value::Bool(false)) => f.set_borders(Some(Borders::all(NO_LINE))),
         Some(Value::Null) => f.set_borders(None),
-        // The edges set lose their theme colours; the others keep theirs.
-        Some(Value::Array(list)) => {
-            let mut b = f.borders.unwrap_or_default();
-            for e in list.iter().take(64) {
-                edges_param(e, &mut b)?;
+        Some(value) => {
+            // Accumulate only the edges named by the command, with the last line on each winning.
+            let mut sides = Borders::default();
+            let edges = value.as_array().map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+            for e in edges.iter().take(64) {
+                edges_param(e, &mut sides)?;
             }
-            f.replace_borders(Some(b));
-        }
-        Some(e) => {
-            let mut b = f.borders.unwrap_or_default();
-            edges_param(e, &mut b)?;
-            f.replace_borders(Some(b));
+            f.set_border_sides(sides);
         }
         None => {}
     }

@@ -104,23 +104,35 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     }
     fmt(s, &|p| {
         let mut cur = p.borders.unwrap_or_default();
+        let mut sides = Borders::default();
+        // A single side toggles off by being removed, not by setting a nil line.
+        let toggle = |old: &mut Option<Border>| {
+            if old.is_some_and(|line| line.is_visible()) {
+                *old = None;
+                None
+            } else {
+                Some(b)
+            }
+        };
         match kind {
             "none" => cur = Borders::default(),
-            "all" => cur = Borders::all(b),
-            "outside" => {
-                cur.top = Some(b);
-                cur.bottom = Some(b);
-                cur.left = Some(b);
-                cur.right = Some(b);
-            }
-            "inside" => cur.between = Some(b),
-            "top" => cur.top = if cur.top.is_some_and(|x| x.is_visible()) { None } else { Some(b) },
-            "bottom" => cur.bottom = if cur.bottom.is_some_and(|x| x.is_visible()) { None } else { Some(b) },
-            "left" => cur.left = if cur.left.is_some_and(|x| x.is_visible()) { None } else { Some(b) },
-            "right" => cur.right = if cur.right.is_some_and(|x| x.is_visible()) { None } else { Some(b) },
+            "all" => sides = Borders::all(b),
+            "outside" => sides = Borders::box_(b),
+            "inside" => sides.between = Some(b),
+            "top" => sides.top = toggle(&mut cur.top),
+            "bottom" => sides.bottom = toggle(&mut cur.bottom),
+            "left" => sides.left = toggle(&mut cur.left),
+            "right" => sides.right = toggle(&mut cur.right),
             _ => {}
         }
-        // The sides this sets lose their theme colours; the others keep theirs.
-        p.replace_borders(if cur.any_visible() { Some(cur) } else { Some(Borders::default()) });
+        if sides == Borders::default() {
+            // No side is set, at most taken off: those left keep their theme colours.
+            p.replace_borders(Some(cur));
+        } else {
+            p.set_border_sides(sides);
+        }
+        if !p.borders.is_some_and(|cur| cur.any_visible()) {
+            p.set_borders(Some(Borders::default()));
+        }
     })
 }

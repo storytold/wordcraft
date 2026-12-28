@@ -836,6 +836,27 @@ fn font_dialog_ok_keeps_what_the_user_left_alone() {
     assert_eq!((c.small_caps, c.caps, c.size), (Some(false), Some(true), Some(14.0)));
 }
 
+/// #6256: OK sends a style's colour only when it was edited, so a style in a theme colour goes on
+/// following the theme when another field changes.
+#[test]
+fn modify_style_ok_keeps_a_theme_colour_left_alone() {
+    use wordcraft_doc::props::{ColorSource, TextColor, ThemeColor, ThemeRef};
+    let mut app = app_with("Example");
+    let theme = ThemeRef { color: ThemeColor::Accent1, tint: None, shade: None };
+    let shown = theme.resolve(&app.session.doc.settings.theme_colors, None).map(TextColor::Rgb);
+    let source = ColorSource { theme, value: None, shown };
+    let style = std::sync::Arc::make_mut(&mut app.session.doc.styles).get_mut("Heading1").unwrap();
+    style.chr.color = shown;
+    style.chr.edit_color_sources(|s| s.color = Some(source));
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "modifyStyle", json!({"style": "Heading1"}));
+    set_field(&mut h, "modifyStyle", "size", json!(30.0));
+    press(&mut h, "OK");
+    let chr = &h.state().session.doc.styles.get("Heading1").unwrap().chr;
+    assert_eq!((chr.size, chr.color_sources.as_ref().and_then(|s| s.color)), (Some(30.0), Some(source)));
+}
+
 /// Kerning for fonts and its Points and above size set `w:kern` on the selection in one undo
 /// step; off is 0. Text that differs shows the box neither on nor off, and OK leaves each
 /// run's own kerning.

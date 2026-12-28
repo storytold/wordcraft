@@ -330,6 +330,37 @@ impl BlockColorSources {
     }
 }
 
+/// The record that counts for the shading `now` of a run or a paragraph laid over another: one
+/// that still holds it ([`ShadingSource::holds`]). A clear pattern over an automatic fill shows
+/// no colour and takes the shading beneath off; a `nil` shading leaves it, as Word does there
+/// ([MS-OI29500] §2.1.553 a, on Part 1 §17.18.78).
+fn held_shading(source: Option<&ShadingSource>, now: Option<Rgb>) -> Option<ShadingSource> {
+    source.filter(|s| s.holds(now) && s.pattern.as_deref() != Some("nil")).cloned()
+}
+
+impl super::CharProps {
+    /// The theme colour records that count where these properties are laid over others: a colour
+    /// changed in place leaves its record behind, and that one sets nothing.
+    pub(crate) fn held_color_sources(&self) -> CharColorSources {
+        let Some(s) = &self.color_sources else { return CharColorSources::default() };
+        let rgb = |c: Option<Rgb>| c.map(TextColor::Rgb);
+        CharColorSources {
+            color: s.color.filter(|c| c.holds(self.color)),
+            underline: s.underline.filter(|c| c.holds(rgb(self.underline_color))),
+            border: s.border.filter(|c| self.border.is_some_and(|b| c.holds(rgb(b.color)))),
+            shading: held_shading(s.shading.as_ref(), self.shading),
+        }
+    }
+}
+
+impl super::ParaProps {
+    /// [`super::CharProps::held_color_sources`] for a paragraph's shading and borders.
+    pub(crate) fn held_color_sources(&self) -> BlockColorSources {
+        let Some(s) = &self.color_sources else { return BlockColorSources::default() };
+        BlockColorSources { shading: held_shading(s.shading.as_ref(), self.shading), borders: s.borders.held_by(self.borders.as_ref()) }
+    }
+}
+
 /// `holder`'s record, `None` when it has none, as `get` picks it out.
 pub(crate) fn source<'a, H, T>(holder: &'a Option<Box<H>>, get: impl Fn(&'a H) -> &'a Option<T>) -> Option<&'a T> {
     holder.as_deref().and_then(|h| get(h).as_ref())
@@ -927,37 +958,46 @@ impl BorderColorSources {
         }
         kept
     }
-}
 
-/// `replace_borders` for the owners of borders.
-macro_rules! replace_borders {
-    ($owner:ty) => {
-        impl $owner {
-            /// Set the borders: a side that changes loses its theme colour, a side left as it was
-            /// keeps it.
-            pub fn replace_borders(&mut self, borders: Option<super::Borders>) {
-                let kept = borders_of(&self.color_sources).kept_by(self.borders.as_ref(), borders.as_ref());
-                self.borders = borders;
-                put_borders(&mut self.color_sources, kept);
-            }
+    /// The records whose side in `borders` still has the colour they were shown in
+    /// ([`ColorSource::holds`]).
+    fn held_by(&self, borders: Option<&super::Borders>) -> BorderColorSources {
+        let sides = borders.map(|b| [b.top, b.left, b.bottom, b.right, b.between, b.inside_v]).unwrap_or_default();
+        let mut held = *self;
+        for (source, side) in held.sides_mut().into_iter().zip(sides) {
+            *source = source.filter(|s| side.is_some_and(|b| s.holds(b.color.map(TextColor::Rgb))));
         }
-    };
-}
-
-replace_borders!(super::ParaProps);
-replace_borders!(super::TableProps);
-replace_borders!(super::CellProps);
-
-impl crate::section::SectionProps {
-    /// [`super::ParaProps::replace_borders`] for the page borders.
-    pub fn replace_page_borders(&mut self, borders: Option<super::Borders>) {
-        let kept = self.page_border_sources.as_deref().map(|s| s.kept_by(self.page_borders.as_ref(), borders.as_ref())).unwrap_or_default();
-        self.page_borders = borders;
-        self.page_border_sources = (!kept.is_empty()).then(|| Box::new(kept));
+        held
     }
 }
 
-replace_borders!(crate::styles::PartFormat);
+impl super::ParaProps {
+    /// Set the borders: a side that changes loses its theme colour, a side left as it was
+    /// keeps it.
+    pub fn replace_borders(&mut self, borders: Option<super::Borders>) {
+        let kept = borders_of(&self.color_sources).kept_by(self.borders.as_ref(), borders.as_ref());
+        self.borders = borders;
+        put_borders(&mut self.color_sources, kept);
+    }
+}
+
+/// `set_border_sides` for the owners of borders that a command sets by side.
+macro_rules! set_border_sides {
+    ($($owner:ty),*) => {
+        $( impl $owner {
+            /// Set the sides that `sides` has, their colours chosen: the theme colours that those
+            /// had go, also where the new line looks like the old one. The other sides keep theirs.
+            pub fn set_border_sides(&mut self, sides: super::Borders) {
+                self.borders.get_or_insert_default().overlay(&sides);
+                let mut kept = borders_of(&self.color_sources);
+                kept.overlay(&sides, &BorderColorSources::default());
+                put_borders(&mut self.color_sources, kept);
+            }
+        } )*
+    };
+}
+
+set_border_sides!(super::ParaProps, super::TableProps, crate::styles::PartFormat);
 
 impl crate::styles::PartFormat {
     /// Set the fill as a colour chosen: the theme colour it had goes.

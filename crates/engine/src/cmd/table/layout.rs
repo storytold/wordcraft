@@ -242,37 +242,21 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     let color = p::str(v, "color").and_then(Rgb::parse);
     let b = Border { style: BorderStyle::Single, width: w, color, space: 0.0 };
     let none = Border { style: BorderStyle::None, width: 0.0, color: None, space: 0.0 };
+    // Keep the sides that the command writes separate from the table's other sides.
+    // A cleared side gets an explicit nil so that the table style can't show through.
+    let sides = match kind {
+        "all" => Borders::all(b),
+        "none" => Borders::all(none),
+        "outside" => Borders { between: Some(none), inside_v: Some(none), ..Borders::box_(b) },
+        "inside" => Borders { between: Some(b), inside_v: Some(b), ..Borders::box_(none) },
+        "top" => Borders { top: Some(b), ..Default::default() },
+        "bottom" => Borders { bottom: Some(b), ..Default::default() },
+        "left" => Borders { left: Some(b), ..Default::default() },
+        "right" => Borders { right: Some(b), ..Default::default() },
+        _ => Borders::default(),
+    };
     with_table(s, |t| {
-        let mut cur = t.props.borders.unwrap_or_default();
-        match kind {
-            "all" => cur = Borders::all(b),
-            "none" => cur = Borders::all(none),
-            "outside" => {
-                cur.top = Some(b);
-                cur.bottom = Some(b);
-                cur.left = Some(b);
-                cur.right = Some(b);
-                // The cleared inside sides must not fall back to the table style (Word writes nil).
-                cur.between = Some(none);
-                cur.inside_v = Some(none);
-            }
-            "inside" => {
-                cur.between = Some(b);
-                cur.inside_v = Some(b);
-                // The cleared outer sides must not fall back to the table style (Word writes nil).
-                cur.top = Some(none);
-                cur.bottom = Some(none);
-                cur.left = Some(none);
-                cur.right = Some(none);
-            }
-            "top" => cur.top = Some(b),
-            "bottom" => cur.bottom = Some(b),
-            "left" => cur.left = Some(b),
-            "right" => cur.right = Some(b),
-            _ => {}
-        }
-        // The sides this sets lose their theme colours; the others keep theirs.
-        t.props.replace_borders(Some(cur));
+        t.props.set_border_sides(sides);
         for r in &mut t.rows {
             for c in &mut r.cells {
                 c.props.set_borders(None);

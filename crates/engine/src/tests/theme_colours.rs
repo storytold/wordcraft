@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::props::{CharColorSources, CharProps, ColorSource, ThemeColor, ThemeRef};
+use wordcraft_doc::props::{Border, BorderColorSources, Borders, CharColorSources, CharProps, ColorSource, ShadingSource, ThemeColor, ThemeRef};
 use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, RevisionKind, Rgb, StoryRef, Table, TextColor, para_block};
 
 use crate::{Selection, Session};
@@ -69,6 +69,113 @@ fn a_colour_chosen_replaces_the_theme_colour_even_one_that_looks_the_same() {
     assert_eq!((record(&s, 0), record(&s, 7)), (None, theirs), "only the text it was chosen for");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(record(&s, 0), theirs);
+}
+
+/// A half-point line in `accent1`, which `d`'s theme now gives 336699, and its record.
+fn accent_border(d: &mut Document) -> (Border, ColorSource) {
+    let rgb = Rgb(0x33, 0x66, 0x99);
+    d.settings.theme_colors[4] = rgb;
+    let theme = ThemeRef { color: ThemeColor::Accent1, tint: None, shade: None };
+    let shown = Some(TextColor::Rgb(rgb));
+    (Border { color: Some(rgb), ..Border::single(0.5) }, ColorSource { theme, value: shown, shown })
+}
+
+/// A table edge set to the colour that it already shows is fixed, and the other edge follows the
+/// next theme, once saved and reopened too; undo gives the edge its theme colour back.
+#[test]
+fn choosing_the_same_colour_fixes_only_the_table_edge_that_was_set() {
+    let mut d = Document::new();
+    let (line, source) = accent_border(&mut d);
+    let mut t = Table::new(1, 1, 200.0);
+    t.props.borders = Some(Borders { top: Some(line), bottom: Some(line), ..Default::default() });
+    let both = BorderColorSources { top: Some(source), bottom: Some(source), ..Default::default() };
+    t.props.edit_color_sources(|s| s.borders = both);
+    d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+    let mut s = Session::new(d);
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0));
+    let sources = |d: &Document| d.body[0].as_table().unwrap().props.color_sources.as_deref().map(|s| s.borders);
+    run(&mut s, "table.borders", json!({"kind":"top", "width":0.5, "color":"336699"}));
+    assert_eq!(sources(&s.doc), Some(BorderColorSources { top: None, ..both }));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sources(&s.doc), Some(both));
+    run(&mut s, "edit.redo", json!({}));
+    let new = Rgb(0x99, 0x33, 0x66);
+    s.doc.settings.theme_colors[4] = new;
+    s.doc.refresh_theme_colors();
+    let saved = reopened(&s.doc);
+    let borders = saved.body[0].as_table().unwrap().props.borders.unwrap();
+    assert_eq!((borders.top.unwrap().color, borders.bottom.unwrap().color), (line.color, Some(new)));
+}
+
+/// Outside Borders, and then Top Border, which takes the top line off again, leave the line
+/// between paragraphs its theme colour; Inside Borders sets that line.
+#[test]
+fn outside_paragraph_borders_leave_the_line_between_paragraphs_following_the_theme() {
+    let mut d = Document::new();
+    let (line, source) = accent_border(&mut d);
+    let line = Some(Border { space: 1.0, ..line });
+    let mut p = Paragraph::new();
+    p.props.borders = Some(Borders { top: line, between: line, ..Default::default() });
+    p.props.edit_color_sources(|s| (s.borders.top, s.borders.between) = (Some(source), Some(source)));
+    d.body = vec![para_block(p)];
+    let mut s = Session::new(d);
+    let sources = |s: &Session| s.doc.body[0].as_para().unwrap().props.color_sources.as_deref().map(|c| c.borders);
+    let between = Some(BorderColorSources { between: Some(source), ..Default::default() });
+    run(&mut s, "para.borders", json!({"kind":"outside", "color":"336699"}));
+    assert_eq!(sources(&s), between);
+    run(&mut s, "para.borders", json!({"kind":"top"}));
+    assert_eq!(s.doc.body[0].as_para().unwrap().props.borders.unwrap().top, None, "a single side toggles off");
+    assert_eq!(sources(&s), between, "taking a side off sets no other one");
+    run(&mut s, "para.borders", json!({"kind":"inside", "color":"336699"}));
+    assert_eq!(sources(&s), None);
+}
+
+/// An edge that Modify Table Style names, alone or in a list, is fixed in the colour that it
+/// already shows; the edges that it doesn't name keep their theme colours.
+#[test]
+fn table_style_border_edits_fix_each_named_edge_and_no_others() {
+    use wordcraft_doc::styles::{PartFormat, TablePart};
+    let mut d = Document::new();
+    let (line, source) = accent_border(&mut d);
+    let mut part = PartFormat { borders: Some(Borders::all(line)), ..Default::default() };
+    part.edit_color_sources(|s| {
+        s.borders =
+            BorderColorSources { top: Some(source), bottom: Some(source), between: Some(source), inside_v: Some(source), ..Default::default() };
+    });
+    Arc::make_mut(&mut d.styles).get_mut("TableGrid").unwrap().set_table_part(TablePart::FirstRow, part);
+    let mut s = Session::new(d);
+    let sources = |s: &Session| s.doc.styles.get("TableGrid").unwrap().table_part(TablePart::FirstRow).color_sources.unwrap().borders;
+    run(&mut s, "table.modifyStyle", json!({"style":"TableGrid", "firstRow":{"borders":{"edges":"insideH", "color":"336699"}}}));
+    assert_eq!((sources(&s).between, sources(&s).inside_v), (None, Some(source)));
+    let edges = json!([{"edges":"top", "color":"336699"}, {"edges":"bottom", "color":"336699"}]);
+    run(&mut s, "table.modifyStyle", json!({"style":"TableGrid", "firstRow":{"borders":edges}}));
+    assert_eq!(sources(&s), BorderColorSources { inside_v: Some(source), ..Default::default() });
+}
+
+/// The first of two paragraphs pasted into an empty one takes that one's background, which a style
+/// gives. The theme colour of its own shading goes with that shading: it neither hides the style's
+/// nor makes a tracked formatting change.
+#[test]
+fn a_shaded_paragraph_pasted_under_a_shaded_style_shows_the_styles_shading() {
+    let mut d = Document::new();
+    let theme = ThemeRef { color: ThemeColor::Accent1, tint: None, shade: None };
+    let shown = theme.resolve(&d.settings.theme_colors, None);
+    let mut shaded = Paragraph::with_text("Shaded", CharProps::default());
+    shaded.props.shading = shown;
+    shaded.props.edit_color_sources(|s| s.shading = Some(ShadingSource { fill_theme: Some(theme), shown, ..Default::default() }));
+    d.body = vec![para_block(shaded), para_block(Paragraph::with_text("Plain", CharProps::default()))];
+    let mut s = Session::new(d);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    let mut into = Document::new();
+    let styled = Some(Rgb(0xEE, 0xEE, 0xEE));
+    Arc::make_mut(&mut into.styles).get_mut("Normal").unwrap().para.shading = styled;
+    into.settings.track_changes = true;
+    s.add_document(into);
+    run(&mut s, "edit.paste", json!({}));
+    let first = s.doc.body[0].as_para().unwrap();
+    assert_eq!((first.text.as_str(), s.doc.styles.resolve_para(&first.props).shading), ("Shaded", styled));
+    assert_eq!(first.props.fmt_change, None, "nothing of its formatting is left to track");
 }
 
 /// A new theme shows its colours in the text that follows the theme's, and with Track Changes on

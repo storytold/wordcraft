@@ -69,6 +69,24 @@ mod tests {
         }
     }
 
+    /// A run or a paragraph without a shading colour of its own, over a shaded style. A clear pattern
+    /// over an automatic fill takes the style's shading off; a `nil` shading leaves it, and so does
+    /// the record of a colour that was taken off since.
+    #[test]
+    fn only_a_clear_shading_takes_the_styles_shading_off() {
+        let theme = Some(ThemeRef { color: ThemeColor::Accent1, tint: None, shade: None });
+        let styled = Some(Rgb(1, 2, 3));
+        for (pattern, shown, want) in [("clear", None, None), ("nil", None, styled), ("clear", Some(Rgb(4, 5, 6)), styled)] {
+            let source = ShadingSource { pattern: Some(pattern.into()), color_theme: theme, shown, ..Default::default() };
+            let (mut run, mut para) = (CharProps::default(), ParaProps::default());
+            run.edit_color_sources(|s| s.shading = Some(source.clone()));
+            para.edit_color_sources(|s| s.shading = Some(source));
+            let run = CharProps { shading: styled, ..Default::default() }.overlaid(&run);
+            let para = ParaProps { shading: styled, ..Default::default() }.overlaid(&para);
+            assert_eq!((run.shading, para.shading), (want, want), "{pattern}, shown as {shown:?}");
+        }
+    }
+
     #[test]
     fn rgb_hex() {
         assert_eq!(Rgb(255, 0, 16).hex(), "FF0010");
