@@ -1,0 +1,1 @@
+- 2026-12-28 · Balanced columns of different widths are as low as the wide one allows, so text beside a picture in a narrow column no longer goes on below it.

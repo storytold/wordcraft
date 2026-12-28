@@ -885,8 +885,12 @@ fn balance_columns<'a>(ctx: &mut Ctx, pb: &mut PageBuilder<'a>, blocks: (usize, 
     }
     let pass = |ctx: &mut Ctx, pb: &mut PageBuilder<'a>, h: f32| balance_pass(ctx, pb, snap, blocks, (page, top, h), body_top);
     // The text on the page fills `ncols` columns at least `used / ncols` high; the original layout
-    // (`full`) fits, and so, nearly always, do columns as high as its tallest one.
-    let mut lo = (used / ncols - 1.0).max(0.0);
+    // (`full`) fits, and so, nearly always, do columns as high as its tallest one. Text that stands
+    // in a narrow column takes fewer lines in the wider ones it moves on to: there the columns can
+    // be as low as its share of their widths.
+    let (narrowest, widths) = pb.cols.iter().fold((f32::MAX, 0.0), |(least, sum), &(_, w)| (least.min(w), sum + w));
+    let share = if widths > 0.0 { (narrowest / widths).min(1.0 / ncols) } else { 1.0 / ncols };
+    let mut lo = (used * share - 1.0).max(0.0);
     let mut hi = full;
     let mut last = None;
     let discard = |ctx: &Ctx| ctx.boxes.total().saturating_sub(snap.boxes);

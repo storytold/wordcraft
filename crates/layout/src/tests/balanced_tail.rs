@@ -400,3 +400,35 @@ fn a_page_too_short_for_the_strict_rules_is_laid_out_as_in_mode_14() {
     assert!(lines >= 4, "the paragraph's three lines and After: {lines}");
     assert_eq!(shape(&tiny(15)), (pages, lines));
 }
+
+#[test]
+fn balanced_unequal_columns_are_as_low_as_the_wide_one_allows() {
+    // A letterhead: a picture alone in the narrow column, the text in the wide one, then a
+    // continuous break. All of the text fits beside the picture there.
+    use wordcraft_doc::section::Columns;
+    let mut d = Document::from_text(
+        "\nCommunity garden spring programme\nWhat the garden offers its neighbours all year\nKey dates for the groups\nHow to take part alone or with other people\n\nAfter",
+    );
+    d.insert_object(&Pos::body(0, 0), super::rect_shape(80.0, 100.0, Float::default()), &Default::default()).unwrap();
+    let mut first = d.last_section.clone();
+    first.columns = Columns { count: 2, space: 36.0, separator: false, widths: vec![(90.0, 36.0), (340.0, 0.0)] };
+    if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(5).map(std::sync::Arc::make_mut) {
+        p.section = Some(Box::new(first));
+    }
+    d.last_section.start = SectionStart::Continuous;
+    let l = lay(&d);
+    let at = |block: u32| {
+        l.pages[0]
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Lines { path, x, y, .. } if path.0 == [block] => Some((*x, *y)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (picture, title, after) = (at(0), at(1), at(6));
+    assert!(title.0 > picture.0 + 90.0, "the title goes in the wide column: {title:?}");
+    assert!((title.1 - picture.1).abs() < 20.0, "at its top: {title:?}");
+    assert!(after.1 < picture.1 + 140.0, "the columns end with the picture: {after:?}");
+}
