@@ -203,6 +203,7 @@ pub(super) fn split(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("several cells split one by one keep their rows: `rows` must be 1".into()));
     }
     let (tp, r, c) = cell(s)?;
+    let styles = s.doc.styles.clone();
     let t = s.doc.table_mut(s.sel.focus.story, &tp)?;
     if cells.is_empty() {
         cells.push((t.vertical_extent(r, c).map_or(r, |(top, _)| top), t.grid_col(r, c)));
@@ -231,7 +232,7 @@ pub(super) fn split(s: &mut Session, v: &Value) -> CmdResult {
         if height > 1 && rows > 1 && !height.is_multiple_of(rows) {
             return Err(CmdError::Params(format!("The number must be a divisor of {height}.")));
         }
-        if !t.split_cell_grid_for_selection(top, ci, cols, rows, !multiple) {
+        if !t.split_cell_grid_for_selection(top, ci, cols, rows, !multiple, &styles) {
             return Err(CmdError::Failed(format!("can't split into {rows} rows: the table would get too many rows")));
         }
     }

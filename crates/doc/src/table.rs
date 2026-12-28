@@ -4,7 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::control::ControlWrap;
-use crate::props::{CellProps, RowProps, TableProps, VMerge};
+use crate::props::{CellProps, CharProps, RowProps, TableProps, VMerge};
+use crate::styles::StyleSheet;
 use crate::{Blocks, InlineObject, Paragraph, para::OBJ, para_block};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -33,14 +34,17 @@ impl Cell {
     }
 
     // A range can end in another paragraph, and accepting or rejecting a tracked break can
-    // join two paragraphs. Keep those blocks together rather than cutting across cells.
-    fn can_split_paragraphs(&self, parts: usize) -> bool {
+    // join two paragraphs, and a hidden mark joins a paragraph to the next on one line. Keep
+    // those blocks together rather than cutting across cells. `hidden` says whether a
+    // paragraph's mark is hidden, whatever the formatting that gives it.
+    fn can_split_paragraphs(&self, parts: usize, hidden: impl Fn(&Paragraph) -> bool) -> bool {
         self.blocks.len() == parts
             && self.props.vmerge == VMerge::None
             && self.controls.is_empty()
             && self.blocks.iter().all(|b| {
                 b.as_para().is_some_and(|p| {
                     p.section.is_none()
+                        && !hidden(p)
                         && p.mark.ins.is_none()
                         && p.mark.del.is_none()
                         && !p.objects.iter().any(|o| o.is_marker() || matches!(o, InlineObject::Opaque { .. }))
@@ -488,12 +492,26 @@ impl Table {
     /// fall on the equal parts, the grid is refined inside the cell only: the new borders divide it
     /// into equal parts, and the cells of other rows widen over the new grid columns, so their
     /// extent and the table's width stay as they were. Returns the parts' spans, left to right.
-    /// A cell merged across with one independent paragraph per part gives each part its paragraph.
-    pub fn split_cell(&mut self, r: usize, c: usize, n: usize) -> Vec<usize> {
-        self.split_columns(r, c, n, true)
+    /// A cell merged across with one independent paragraph per part gives each part its paragraph
+    /// (`styles` tell whether a paragraph mark is hidden: such a paragraph stays joined to the next).
+    pub fn split_cell(&mut self, r: usize, c: usize, n: usize, styles: &StyleSheet) -> Vec<usize> {
+        self.split_columns(r, c, n, Some(styles))
     }
 
-    fn split_columns(&mut self, r: usize, c: usize, n: usize, distribute: bool) -> Vec<usize> {
+    /// The character formatting the table style may give a cell's text, whole table and each
+    /// part apart: a paragraph mark hidden by any of them counts as hidden, as the cell's part
+    /// changes with the cell's place and the split moves paragraphs between places.
+    fn style_chars(&self, styles: &StyleSheet) -> Vec<CharProps> {
+        let Some(st) = self.props.style.as_deref().and_then(|id| styles.table_style(id)) else { return Vec::new() };
+        let p = &st.parts;
+        let mut v = vec![st.chr.clone(), p.band_chr.clone(), p.header_chr.clone(), p.first_col_chr.clone(), p.total_chr.clone()];
+        v.extend([p.last_col_chr.clone(), p.col_band_chr.clone()]);
+        v.extend(p.regions.values().map(|f| f.chr.clone()));
+        v
+    }
+
+    /// `distribute`: the styles that resolve hidden marks, when paragraphs may move into the parts.
+    fn split_columns(&mut self, r: usize, c: usize, n: usize, distribute: Option<&StyleSheet>) -> Vec<usize> {
         let n = n.clamp(1, MAX_COLS);
         let Some(span) = self.rows.get(r).and_then(|row| row.cells.get(c)).map(Cell::span) else { return Vec::new() };
         if n <= 1 {
@@ -561,6 +579,7 @@ impl Table {
         // The cell now spans `g..end`: cut it at the new lines.
         let grid = self.grid.clone();
         let width = |a: usize, b: usize| grid.get(a..b).map(|x| x.iter().sum::<f32>());
+        let table_chars = distribute.map(|styles| self.style_chars(styles)).unwrap_or_default();
         let Some(row) = self.rows.get_mut(r) else { return Vec::new() };
         let mut a = g;
         let mut parts = Vec::with_capacity(lines.len() + 1);
@@ -585,11 +604,14 @@ impl Table {
         }
         // Test the original span: adding grid lines can widen an ordinary cell. At the column
         // limit there may be fewer parts than requested, so never move text into a neighbour.
-        if distribute
+        if let Some(styles) = distribute
             && span > 1
             && parts.len() == n
             && let Some([first, rest @ ..]) = row.cells.get_mut(c..c + n)
-            && first.can_split_paragraphs(n)
+            && first.can_split_paragraphs(n, |p| {
+                let hidden = |table: Option<&CharProps>| styles.resolve_char_in(p.props.style.as_deref(), table, &p.mark).hidden;
+                hidden(None) || table_chars.iter().any(|t| hidden(Some(t)))
+            })
         {
             for (part, block) in rest.iter_mut().zip(first.blocks.drain(1..)) {
                 part.blocks = vec![block];
@@ -633,14 +655,15 @@ impl Table {
     /// Split Cells: cut cell `c` of row `r` into `cols` × `rows` cells. A cell one row high gets
     /// `rows - 1` new rows under it, over which the row's other cells merge down; a vertically
     /// merged cell is regrouped instead, so `rows` must divide its height. Only a horizontal split
-    /// can distribute paragraphs. Returns false (with the table unchanged) when the split can't be made.
-    pub fn split_cell_grid(&mut self, r: usize, c: usize, cols: usize, rows: usize) -> bool {
-        self.split_cell_grid_for_selection(r, c, cols, rows, true)
+    /// can distribute paragraphs (`styles` tell which marks are hidden). Returns false (with the
+    /// table unchanged) when the split can't be made.
+    pub fn split_cell_grid(&mut self, r: usize, c: usize, cols: usize, rows: usize, styles: &StyleSheet) -> bool {
+        self.split_cell_grid_for_selection(r, c, cols, rows, true, styles)
     }
 
     /// Splitting several cells, even when merged as part of the command, keeps each split's
     /// content together in its first part.
-    pub fn split_cell_grid_for_selection(&mut self, r: usize, c: usize, cols: usize, rows: usize, single_cell: bool) -> bool {
+    pub fn split_cell_grid_for_selection(&mut self, r: usize, c: usize, cols: usize, rows: usize, single_cell: bool, styles: &StyleSheet) -> bool {
         let (cols, rows) = (cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS));
         let Some((top, k)) = self.vertical_extent(r, c) else { return false };
         let g = self.grid_col(r, c);
@@ -689,7 +712,7 @@ impl Table {
             }
         }
         if cols > 1 {
-            let spans = self.split_columns(top, ci, cols, single_cell && height == 1);
+            let spans = self.split_columns(top, ci, cols, (single_cell && height == 1).then_some(styles));
             let total: usize = spans.iter().sum();
             let vmerge = self.rows.get(top).and_then(|row| row.cells.get(ci)).map(|cell| cell.props.vmerge).unwrap_or_default();
             if let Some(row) = self.rows.get_mut(top) {
@@ -988,7 +1011,7 @@ mod tests {
             t.merge_right(0, 1, 3);
             let blocks = t.rows[0].cells[1].blocks.clone();
             let neighbour = t.rows[0].cells[2].clone();
-            assert_eq!(t.split_cell(0, 1, 3).len(), parts);
+            assert_eq!(t.split_cell(0, 1, 3, &StyleSheet::builtin()).len(), parts);
             let cells = &t.rows[0].cells[1..];
             assert_eq!(cells[parts], neighbour);
             if parts == blocks.len() {
@@ -1007,7 +1030,7 @@ mod tests {
         let check = |cell: Cell, rows| {
             let mut t = Table::new(1, cell.span(), 180.0);
             t.rows[0].cells = vec![cell.clone()];
-            assert!(t.split_cell_grid(0, 0, 2, rows));
+            assert!(t.split_cell_grid(0, 0, 2, rows, &StyleSheet::builtin()));
             assert_eq!(t.rows[0].cells[0].blocks, cell.blocks);
             assert_eq!(t.rows[0].cells[1].blocks, Cell::empty().blocks);
         };
@@ -1036,6 +1059,46 @@ mod tests {
         check(pair, 1);
     }
 
+    /// A hidden paragraph mark joins its paragraph to the next on one line, so the pair stays in
+    /// one cell, whether the mark is hidden directly, by its paragraph style or by the table style;
+    /// an ordinary pair is distributed.
+    #[test]
+    fn split_cell_keeps_paragraphs_joined_by_a_hidden_mark_together() {
+        use crate::styles::{Style, StyleKind};
+        let hide = CharProps { hidden: Some(true), ..Default::default() };
+        let mut styles = StyleSheet::builtin();
+        styles.upsert(Style { id: "Vanish".into(), name: "Vanish".into(), kind: StyleKind::Paragraph, chr: hide.clone(), ..Default::default() });
+        styles.upsert(Style {
+            id: "VanishTable".into(),
+            name: "VanishTable".into(),
+            kind: StyleKind::Table,
+            chr: hide.clone(),
+            ..Default::default()
+        });
+        let split = |table_style: Option<&str>, edit: &dyn Fn(&mut Paragraph)| {
+            let mut first = Paragraph::with_text("first", Default::default());
+            edit(&mut first);
+            let mut cell = Cell { blocks: vec![para_block(first), para_block(Paragraph::with_text("second", Default::default()))], ..Cell::empty() };
+            cell.props.span = 2;
+            let mut t = Table::new(1, 2, 180.0);
+            t.props.style = table_style.map(Into::into);
+            t.rows[0].cells = vec![cell.clone()];
+            assert!(t.split_cell_grid(0, 0, 2, 1, &styles));
+            (cell.blocks, t.rows[0].cells.clone())
+        };
+        let (blocks, cells) = split(None, &|_| {});
+        assert_eq!((cells[0].blocks.clone(), cells[1].blocks.clone()), (vec![blocks[0].clone()], vec![blocks[1].clone()]));
+        for (table_style, edit) in [
+            (None, Box::new(|p: &mut Paragraph| p.mark = hide.clone()) as Box<dyn Fn(&mut Paragraph)>),
+            (None, Box::new(|p: &mut Paragraph| p.props.style = Some("Vanish".into()))),
+            (Some("VanishTable"), Box::new(|_: &mut Paragraph| {})),
+        ] {
+            let (blocks, cells) = split(table_style, &*edit);
+            assert_eq!(cells[0].blocks, blocks, "{table_style:?}");
+            assert_eq!(cells[1].blocks, Cell::empty().blocks, "{table_style:?}");
+        }
+    }
+
     #[test]
     fn merge_and_split() {
         let mut t = Table::new(2, 3, 300.0);
@@ -1046,7 +1109,7 @@ mod tests {
         assert_eq!(t.grid_col(0, 1), 2);
         t.insert_col(1);
         assert_eq!(t.rows[0].cells[0].span(), 3);
-        t.split_cell(0, 0, 3);
+        t.split_cell(0, 0, 3, &StyleSheet::builtin());
         assert_eq!(t.rows[0].cells.len(), 4);
         let mut v = Table::new(3, 2, 100.0);
         v.merge(0, 2, 0, 0);
@@ -1070,7 +1133,7 @@ mod tests {
         assert_eq!(t.rows.len(), 3);
         assert!(t.rows[1].cells.iter().all(|c| c.props.merge_change.is_none()), "the inserted row");
         assert!(t.rows[0].cells.iter().all(|c| c.props.merge_change == merged), "the row it was copied from keeps its record");
-        assert!(t.split_cell_grid(0, 0, 1, 2));
+        assert!(t.split_cell_grid(0, 0, 1, 2, &StyleSheet::builtin()));
         let records = t.rows.iter().map(|r| r.cells.iter().filter(|c| c.props.merge_change.is_some()).count()).collect::<Vec<_>>();
         assert_eq!(records, [2, 0, 0, 2], "the row the split adds takes none");
     }
