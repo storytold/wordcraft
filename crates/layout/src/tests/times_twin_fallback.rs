@@ -1,7 +1,6 @@
 //! A character Times New Roman's metric twin lacks ("‒", "₽" in Liberation Serif) is drawn from
 //! a fallback face, keeping the twin's line height when Times New Roman covers it, while
-//! characters Times New Roman lacks too (such as "☐") and real Times New Roman keep the fallback
-//! face's height.
+//! characters Times New Roman lacks too (such as "☐") keep the fallback face's height.
 
 use crate::fields::FieldCtx;
 use crate::para::{Grid, ParaEnv, layout_para_in};
@@ -203,8 +202,9 @@ fn a_twin_fallback_keeps_the_twins_line_height() {
     assert!((field_line_height(&db, "₽", tinos) - plain).abs() < 0.01);
     assert!(field_line_height(&db, "₽☐", tinos) > plain + 1.0);
 
-    // Real Times New Roman is not a twin, and non-twin fonts always take the fallback's height.
-    assert!(!crate::para::is_times_twin("Times New Roman"));
+    // An old Times New Roman (2.82) has gaps like a twin's (docxide-pdf `hyphenation/german`:
+    // polytonic Greek); non-twin fonts always take the fallback's height.
+    assert!(crate::para::is_times_twin("Times New Roman"));
     assert!(crate::para::is_times_twin("Liberation Serif") && crate::para::is_times_twin("Tinos"));
     assert!(line_height(&db, "AϷa", "Inter") > line_height(&db, "Aa", "Inter") + 1.0);
     assert!(line_height(&db, "A☐a", "Inter") > line_height(&db, "Aa", "Inter") + 1.0);

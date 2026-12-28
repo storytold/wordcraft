@@ -511,7 +511,7 @@ pub struct ParaProps {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snap_to_grid: Option<bool>,
     /// `w:textAlignment`: how characters of different sizes line up on a line. Kept for the
-    /// file (not laid out yet); Word sizes a line by it, so dropping it changes Word's pages.
+    /// file; layout uses only `top`, for the height of a line with lowered text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_alignment: Option<TextAlignment>,
     /// A list item's paragraph after its first (or a list header's), with no number of its own,

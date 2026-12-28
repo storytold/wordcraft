@@ -82,6 +82,17 @@ pub struct StyleRun {
 }
 
 impl StyleRun {
+    /// How much taller lowered text makes a `w:textAlignment="top"` line: Word hangs the
+    /// characters' box, without the font's external leading, from the top of the line and lowers
+    /// it from there, so the line grows by the drop less that leading.
+    pub(super) fn top_aligned_growth(&self) -> f32 {
+        let drop = -self.rc.position;
+        if drop <= 0.0 {
+            return 0.0;
+        }
+        let leading = wordcraft_fonts::word::external_leading(&self.face) * f64::from(self.rc.draw_size()) / self.face.upem.max(1.0);
+        (drop - leading as f32).max(0.0)
+    }
     /// How far the run reaches above and below the line's baseline. Word sizes a superscript
     /// or subscript's line at the full font size and leaves out its raise or drop; only a
     /// `w:position` raise or lowering counts (Word for Mac: an 11pt subscript beside 11pt text
@@ -89,14 +100,13 @@ impl StyleRun {
     /// The shift moves both edges: a wholly shifted line is no taller than plain text while the
     /// lowering stays within the text's ascent and the raise within its descent, and only unshifted
     /// text beside it keeps the room the shift leaves (docxide-pdf `shifted-text-position`).
-    /// shortcut: on a `w:textAlignment="top"` line Word grows by the drop less the font's external
-    /// leading (docxide-pdf `czech_municipal_grant_form`); add that once layout uses the text
-    /// alignment DOCX now keeps (`ParaProps::text_alignment`, #5498; laid out by #4864).
-    pub fn line_extent(&self) -> (f32, f32) {
+    /// On a `w:textAlignment="top"` line (`top`) it grows with lowered text (see
+    /// [`Self::top_aligned_growth`]).
+    pub fn line_extent(&self, top: bool) -> (f32, f32) {
         let draw = self.rc.draw_size();
         let k = if draw > 0.0 { self.rc.size / draw } else { 1.0 };
         let raise = self.rc.position;
-        let (mut a, mut d) = self.shifted(self.ascent * k, self.descent * k);
+        let (mut a, mut d) = self.shifted(self.ascent * k, self.descent * k, top);
         // Emphasis marks sit above the characters (or below), and the line makes room for them
         // (see `display::lines::emphasis_mark`).
         let size = if self.rc.size.is_finite() { self.rc.size.clamp(0.0, 1638.0) } else { 0.0 };
@@ -108,10 +118,12 @@ impl StyleRun {
         (a, d)
     }
 
-    /// `asc` and `desc` moved by the run's `w:position` raise (negative: lowering).
-    pub fn shifted(&self, asc: f32, desc: f32) -> (f32, f32) {
+    /// `asc` and `desc` moved by the run's `w:position` raise (negative: lowering), on a
+    /// `w:textAlignment="top"` line (`top`) with its growth.
+    pub fn shifted(&self, asc: f32, desc: f32, top: bool) -> (f32, f32) {
         let raise = self.rc.position;
-        ((asc + raise).max(0.0), (desc - raise).max(0.0))
+        let growth = if top { self.top_aligned_growth() } else { 0.0 };
+        ((asc + raise + growth).max(0.0), (desc - raise).max(0.0))
     }
 }
 
