@@ -3243,6 +3243,50 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+#[test]
+fn modify_style_proofing_preserves_inherited_values_until_edited() {
+    use egui::accesskit::Role;
+    let mut app = app_with("Some text");
+    app.run("styles.create", json!({"name":"BaseProof","basedOn":"Normal"})).unwrap();
+    app.run("styles.modify", json!({"style":"BaseProof","chr":{"lang":"nl","noProof":true}})).unwrap();
+    app.run("styles.create", json!({"name":"DerivedProof","basedOn":"BaseProof"})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(3);
+    open_named(&mut h, "modifyStyle", json!({"style":"DerivedProof"}));
+    let fields = fields_of(h.state(), "modifyStyle");
+    assert_eq!(fields["lang"], "nl");
+    assert_eq!(fields["noProof"], true);
+    set_field(&mut h, "modifyStyle", "italic", json!(true));
+    press(&mut h, "OK");
+    let chr = &h.state().session.doc.styles.get("DerivedProof").unwrap().chr;
+    assert!(chr.lang.is_none() && chr.no_proof.is_none());
+    assert_eq!(chr.italic, Some(true));
+
+    open_named(&mut h, "modifyStyle", json!({"style":"DerivedProof"}));
+    set_field(&mut h, "modifyStyle", "lang", json!("fr-FR"));
+    h.get_by_role_and_label(Role::CheckBox, "Do not check spelling or grammar").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    press(&mut h, "OK");
+    let chr = &h.state().session.doc.styles.get("DerivedProof").unwrap().chr;
+    assert_eq!(chr.lang.as_deref(), Some("fr-FR"));
+    assert_eq!(chr.no_proof, Some(false));
+}
+
+#[test]
+fn modify_style_sets_a_character_styles_proofing_language() {
+    let mut h = app_harness(app_with("Body text."));
+    h.run_steps(3);
+    open_named(&mut h, "modifyStyle", json!({"style":"Strong"}));
+    set_field(&mut h, "modifyStyle", "lang", json!("de-DE"));
+    set_field(&mut h, "modifyStyle", "noProof", json!(true));
+    press(&mut h, "OK");
+    let chr = &h.state().session.doc.styles.get("Strong").unwrap().chr;
+    assert_eq!(chr.lang.as_deref(), Some("de-DE"));
+    assert_eq!(chr.no_proof, Some(true));
+}
+
 /// #5833: Modify Style rejects a tab it does not draw and keeps the previous selection.
 #[test]
 fn modify_style_rejects_unsupported_tab() {
