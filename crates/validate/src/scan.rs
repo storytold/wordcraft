@@ -869,6 +869,9 @@ struct State {
     /// `fld_alt_begins` is only an upper bound: a skipped block left different counts open in different outcomes, so
     /// a later block starts from a count that may be lower (#11454).
     fld_alt_inexact: bool,
+    /// A noncanonical spelling in skipped content makes only the pairing found in skipped content unreliable: a
+    /// visible extra end keeps its finding (#8911, #11454).
+    fld_skipped_noncanonical: bool,
     /// An unresolved `contentPart` was seen (see `PartScan::content_part_unresolved`).
     content_part_unresolved: bool,
     /// A `w:fldChar` end at depth 0 was not counted because an unresolved `fldChar` or a skipped `mc:AlternateContent` precedes it,
@@ -2015,8 +2018,10 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
         _ => (fld_in_least, closed.fld_in),
     };
     // When every outcome holds such an end, every begin the block started from is closed in every outcome, so
-    // what the block leaves open was opened in its branches after that end.
-    hand_out_fld_begins(state, (fewest, most), extra.0 > 0);
+    // what the block leaves open was opened in its branches after that end (unless a noncanonical spelling makes
+    // that count unreliable).
+    let settled = extra.0 > 0 && !state.fld_skipped_noncanonical;
+    hand_out_fld_begins(state, (fewest, most), settled);
     if closed.pending_dml_findings.is_empty() {
         return;
     }
@@ -4045,9 +4050,8 @@ fn note_skipped_fld_char(state: &mut State, id: &ElemId, attrs: &[Attribute], re
         return;
     };
     let kind = crate::xml::attr_value_legacy(attr);
-    // A noncanonical spelling makes field balance unreliable here as in visible content (#8850).
     if !matches!(kind.as_deref(), Some("begin" | "separate" | "end")) {
-        state.fld_noncanonical = true;
+        state.fld_skipped_noncanonical = true;
     }
     let Some(ctx) = state.alt_stack.last_mut() else {
         // No block at all: count the begin toward `State::fld_alt_begins` at once.
@@ -4163,9 +4167,13 @@ fn hand_out_fld_extra_ends(state: &mut State, (least, most): (u32, u32)) {
         return;
     }
     for _ in 0..least {
+        // A noncanonical spelling in skipped content makes an extra end there unreliable, as in visible content (#8850).
+        if state.fld_depth == 0 && state.fld_skipped_noncanonical {
+            break;
+        }
         note_fld_end(state, false);
     }
-    if most > least {
+    if most > least && !state.fld_skipped_noncanonical {
         state.fld_end_withheld = true;
     }
 }
@@ -4607,7 +4615,8 @@ fn completion_dependent_pending(state: &State) -> bool {
         package_loss: "independent";
     }
 
-    ((state.fld_depth > 0 || state.fld_end_withheld || state.fld_alt_begins > 0) && !state.fld_noncanonical)
+    let alt_begins_open = state.fld_alt_begins > 0 && !state.fld_skipped_noncanonical;
+    ((state.fld_depth > 0 || state.fld_end_withheld || alt_begins_open) && !state.fld_noncanonical)
         || state.move_from_start != state.move_from_end
         || state.move_to_start != state.move_to_end
         || state.move_from_names != state.move_to_names
