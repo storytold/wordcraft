@@ -13756,6 +13756,36 @@ fn split_cells_leaves_the_other_rows_alone() {
     assert_eq!(spans(&s), [vec![1, 1, 1, 1], vec![2, 1, 1]]);
 }
 
+#[test]
+fn split_cells_restores_paragraphs_after_reopening_a_merged_cell() {
+    let mut s = table_from("Left\tRight\nSouth\tEast");
+    let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0, 0, 1, 0])).unwrap();
+    p.props.keep_lines = Some(true);
+    p.mark.italic = Some(true);
+    p.format(0, 2, &|c| c.bold = Some(true)).unwrap();
+    run(&mut s, "table.selectRow", json!({}));
+    run(&mut s, "table.merge", json!({}));
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    for merge_first in [true, false] {
+        let mut s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        let before = s.doc.body[0].as_table().unwrap().clone();
+        let source = &before.rows[0].cells[0];
+        assert_eq!((source.span(), source.blocks.len()), (2, 2));
+        run(&mut s, "caret.set", json!({"pos": {"story":"body", "path":[0, 0, 0, 1], "off":0}}));
+        run(&mut s, "table.split", json!({"columns": 2, "rows": 1, "mergeFirst": merge_first}));
+        assert_eq!(table_texts(&s), [["Left", "Right"], ["South", "East"]]);
+        let after = s.doc.body[0].as_table().unwrap().clone();
+        assert_eq!(after.rows[1], before.rows[1]);
+        for (cell, block) in after.rows[0].cells.iter().zip(&source.blocks) {
+            assert_eq!(cell.blocks, std::slice::from_ref(block));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body[0].as_table(), Some(&before));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.body[0].as_table(), Some(&after));
+    }
+}
+
 fn table_spans(s: &Session) -> Vec<Vec<usize>> {
     let t = s.doc.body.iter().find_map(|b| b.as_table()).expect("a table");
     t.rows.iter().map(|r| r.cells.iter().map(wordcraft_doc::Cell::span).collect()).collect()
@@ -13802,6 +13832,12 @@ fn split_cells_merge_before_split() {
     assert_eq!(table_spans(&s), [[1, 1], [1, 1]]);
     assert_eq!(table_vmerge(&s), [[No, No], [No, No]]);
     assert_eq!(table_texts(&s), [["ABCD", ""], ["", ""]]);
+
+    // A selection merged as part of this command is not a single, previously merged cell.
+    let mut s = table_from("A\tB");
+    run(&mut s, "table.selectRow", json!({}));
+    run(&mut s, "table.split", json!({"columns": 2, "rows": 1}));
+    assert_eq!(table_texts(&s), [["AB", ""]]);
 
     let mut s = table_from("A\tB\nC\tD");
     run(&mut s, "select.range", json!({"anchor": cell(0, 0), "focus": cell(1, 1)}));

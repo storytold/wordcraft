@@ -31,6 +31,22 @@ impl Cell {
     pub fn span(&self) -> usize {
         self.props.span.clamp(1, 63) as usize
     }
+
+    // A range can end in another paragraph, and accepting or rejecting a tracked break can
+    // join two paragraphs. Keep those blocks together rather than cutting across cells.
+    fn can_split_paragraphs(&self, parts: usize) -> bool {
+        self.blocks.len() == parts
+            && self.props.vmerge == VMerge::None
+            && self.controls.is_empty()
+            && self.blocks.iter().all(|b| {
+                b.as_para().is_some_and(|p| {
+                    p.section.is_none()
+                        && p.mark.ins.is_none()
+                        && p.mark.del.is_none()
+                        && !p.objects.iter().any(|o| o.is_marker() || matches!(o, InlineObject::Opaque { .. }))
+                })
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -472,7 +488,12 @@ impl Table {
     /// fall on the equal parts, the grid is refined inside the cell only: the new borders divide it
     /// into equal parts, and the cells of other rows widen over the new grid columns, so their
     /// extent and the table's width stay as they were. Returns the parts' spans, left to right.
+    /// A cell merged across with one independent paragraph per part gives each part its paragraph.
     pub fn split_cell(&mut self, r: usize, c: usize, n: usize) -> Vec<usize> {
+        self.split_columns(r, c, n, true)
+    }
+
+    fn split_columns(&mut self, r: usize, c: usize, n: usize, distribute: bool) -> Vec<usize> {
         let n = n.clamp(1, MAX_COLS);
         let Some(span) = self.rows.get(r).and_then(|row| row.cells.get(c)).map(Cell::span) else { return Vec::new() };
         if n <= 1 {
@@ -562,6 +583,18 @@ impl Table {
                 row.cells.insert((c + k).min(row.cells.len()), nc);
             }
         }
+        // Test the original span: adding grid lines can widen an ordinary cell. At the column
+        // limit there may be fewer parts than requested, so never move text into a neighbour.
+        if distribute
+            && span > 1
+            && parts.len() == n
+            && let Some([first, rest @ ..]) = row.cells.get_mut(c..c + n)
+            && first.can_split_paragraphs(n)
+        {
+            for (part, block) in rest.iter_mut().zip(first.blocks.drain(1..)) {
+                part.blocks = vec![block];
+            }
+        }
         parts.iter().map(|&(a, b)| b - a).collect()
     }
 
@@ -599,9 +632,15 @@ impl Table {
 
     /// Split Cells: cut cell `c` of row `r` into `cols` × `rows` cells. A cell one row high gets
     /// `rows - 1` new rows under it, over which the row's other cells merge down; a vertically
-    /// merged cell is regrouped instead, so `rows` must divide its height. The content stays in
-    /// the first part. Returns false (with the table unchanged) when the split can't be made.
+    /// merged cell is regrouped instead, so `rows` must divide its height. Only a horizontal split
+    /// can distribute paragraphs. Returns false (with the table unchanged) when the split can't be made.
     pub fn split_cell_grid(&mut self, r: usize, c: usize, cols: usize, rows: usize) -> bool {
+        self.split_cell_grid_for_selection(r, c, cols, rows, true)
+    }
+
+    /// Splitting several cells, even when merged as part of the command, keeps each split's
+    /// content together in its first part.
+    pub fn split_cell_grid_for_selection(&mut self, r: usize, c: usize, cols: usize, rows: usize, single_cell: bool) -> bool {
         let (cols, rows) = (cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS));
         let Some((top, k)) = self.vertical_extent(r, c) else { return false };
         let g = self.grid_col(r, c);
@@ -650,7 +689,7 @@ impl Table {
             }
         }
         if cols > 1 {
-            let spans = self.split_cell(top, ci, cols);
+            let spans = self.split_columns(top, ci, cols, single_cell && height == 1);
             let total: usize = spans.iter().sum();
             let vmerge = self.rows.get(top).and_then(|row| row.cells.get(ci)).map(|cell| cell.props.vmerge).unwrap_or_default();
             if let Some(row) = self.rows.get_mut(top) {
@@ -935,6 +974,66 @@ mod tests {
         let mut t = huge();
         t.delete_col(0);
         assert_eq!(t.rows[0].cells[0].props.span, MAX_COLS as u32 - 1);
+    }
+
+    #[test]
+    fn split_cell_moves_paragraphs_only_when_all_the_parts_fit() {
+        // Unequal columns need two new grid lines. Near the column limit only one fits.
+        for (cols, parts) in [(5, 3), (MAX_COLS - 1, 2)] {
+            let mut t = Table::new(1, cols, 600.0);
+            t.grid[1] *= 2.0;
+            for (cell, text) in t.rows[0].cells[1..].iter_mut().zip(["one", "two", "three", "next"]) {
+                *cell = Cell::with_text(text);
+            }
+            t.merge_right(0, 1, 3);
+            let blocks = t.rows[0].cells[1].blocks.clone();
+            let neighbour = t.rows[0].cells[2].clone();
+            assert_eq!(t.split_cell(0, 1, 3).len(), parts);
+            let cells = &t.rows[0].cells[1..];
+            assert_eq!(cells[parts], neighbour);
+            if parts == blocks.len() {
+                for (cell, block) in cells.iter().zip(&blocks) {
+                    assert_eq!(cell.blocks, std::slice::from_ref(block));
+                }
+            } else {
+                assert_eq!(cells[0].blocks, blocks);
+                assert_eq!(cells[1].blocks, Cell::empty().blocks);
+            }
+        }
+    }
+
+    #[test]
+    fn split_cell_keeps_ambiguous_or_linked_blocks_together() {
+        let check = |cell: Cell, rows| {
+            let mut t = Table::new(1, cell.span(), 180.0);
+            t.rows[0].cells = vec![cell.clone()];
+            assert!(t.split_cell_grid(0, 0, 2, rows));
+            assert_eq!(t.rows[0].cells[0].blocks, cell.blocks);
+            assert_eq!(t.rows[0].cells[1].blocks, Cell::empty().blocks);
+        };
+        let mut pair = Cell::with_text("first");
+        pair.blocks.extend(Cell::with_text("second").blocks);
+        check(pair.clone(), 1); // Not merged.
+        pair.props.span = 2;
+        check(pair.clone(), 2); // Splitting into rows as well.
+        let mut uneven = pair.clone();
+        uneven.blocks.push(para_block(Paragraph::new()));
+        check(uneven, 1);
+        let mut nested = pair.clone();
+        nested.blocks[0] = std::sync::Arc::new(crate::Block::Table(Table::new(1, 1, 90.0)));
+        check(nested, 1);
+        let mut wrapped = pair.clone();
+        wrapped.controls = ControlWrap { open: vec![Default::default()], close: 1 };
+        check(wrapped, 1);
+        let mut a = Paragraph::with_text("inside", Default::default());
+        let mut b = Paragraph::with_text("field", Default::default());
+        a.insert_object(0, InlineObject::FieldStart { instr: "REF item".into(), locked: false, dirty: false }, &Default::default()).unwrap();
+        b.insert_object(b.len(), InlineObject::FieldEnd, &Default::default()).unwrap();
+        check(Cell { blocks: vec![para_block(a), para_block(b)], ..pair.clone() }, 1);
+        let mut tracked = Paragraph::with_text("joins", Default::default());
+        tracked.mark.del = Some(0);
+        pair.blocks[0] = para_block(tracked);
+        check(pair, 1);
     }
 
     #[test]

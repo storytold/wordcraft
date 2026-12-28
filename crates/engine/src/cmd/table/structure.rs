@@ -186,7 +186,8 @@ pub(super) fn split(s: &mut Session, v: &Value) -> CmdResult {
     let cols = p::u64(v, "columns").unwrap_or(2).clamp(1, 63) as usize;
     let rows = p::u64(v, "rows").unwrap_or(1).clamp(1, 63) as usize;
     let mut cells = split_targets(s);
-    let merge_first = cells.len() > 1 && p::bool(v, "mergeFirst").unwrap_or(true);
+    let multiple = cells.len() > 1;
+    let merge_first = multiple && p::bool(v, "mergeFirst").unwrap_or(true);
     if merge_first {
         // As in Word: the merged cell splits into at most the rows it covered.
         let mut sel_rows: Vec<usize> = selected_cells(s).iter().map(|&(r, _)| r).collect();
@@ -197,7 +198,7 @@ pub(super) fn split(s: &mut Session, v: &Value) -> CmdResult {
         }
         merge(s, &json!({}))?;
         cells.clear();
-    } else if cells.len() > 1 && rows > 1 {
+    } else if multiple && rows > 1 {
         // Word greys out the row count when the cells split one by one.
         return Err(CmdError::Params("several cells split one by one keep their rows: `rows` must be 1".into()));
     }
@@ -230,7 +231,7 @@ pub(super) fn split(s: &mut Session, v: &Value) -> CmdResult {
         if height > 1 && rows > 1 && !height.is_multiple_of(rows) {
             return Err(CmdError::Params(format!("The number must be a divisor of {height}.")));
         }
-        if !t.split_cell_grid(top, ci, cols, rows) {
+        if !t.split_cell_grid_for_selection(top, ci, cols, rows, !multiple) {
             return Err(CmdError::Failed(format!("can't split into {rows} rows: the table would get too many rows")));
         }
     }
