@@ -254,8 +254,11 @@ fn same_columns(doc: &Document, (first, second): (&Table, &Table), room: Option<
 /// width. AutoFit considers all rows, so where it moves a column, joining could move it again:
 /// those tables aren't joined.
 fn column_edges(doc: &Document, t: &Table, room: Option<f32>) -> Result<Vec<f32>, &'static str> {
-    let columns = if t.props.fixed { wordcraft_layout::fixed_columns(t) } else { wordcraft_layout::autofit_kept_columns(doc, t, room) };
-    let columns = columns.ok_or(if t.props.fixed { CELL_WIDTHS } else { "automatic sizing could move the columns when joining these tables" })?;
+    let columns = if t.props.fixed {
+        wordcraft_layout::fixed_columns(t)
+    } else {
+        wordcraft_layout::autofit_kept_columns(doc, t, room).ok_or("automatic sizing could move the columns when joining these tables")?
+    };
     Ok(columns
         .iter()
         .scan(0.0f32, |x, w| {

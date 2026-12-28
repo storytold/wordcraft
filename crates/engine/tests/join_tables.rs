@@ -298,6 +298,20 @@ fn automatic_sizing_is_not_silently_frozen_or_redistributed() {
     assert_refused(&mut s, "automatic");
 }
 
+/// OpenDocument tables are read with fixed columns and the whole page's width.
+#[test]
+fn fixed_tables_with_a_share_of_the_page_join_without_moving_a_column() {
+    let mut s = fixture(true);
+    for i in [0, 2] {
+        let props = &mut s.doc.table_mut(StoryRef::Body, &Path::top(i)).unwrap().props;
+        (props.fixed, props.width, props.width_pct) = (true, None, Some(60.0));
+    }
+    let edges = cell_edges(&mut s, 0);
+    join(&mut s);
+    let joined = cell_edges(&mut s, 0);
+    assert!(joined.len() > edges.len() && joined.starts_with(&edges), "{edges:?} {joined:?}");
+}
+
 #[test]
 fn an_inserted_table_joins_again_after_splitting_it() {
     let mut s = Session::new(Document::new());
@@ -376,6 +390,12 @@ fn the_rounding_allowance_is_for_the_columns_as_laid_out() {
     }
     cell_widths(&mut s, 0, [1.1, 0.9]);
     cell_widths(&mut s, 1, [1.0, 1.0]);
+    assert_refused(&mut s, "widths");
+    // As a share of the page too.
+    for i in [0, 1] {
+        let props = &mut s.doc.table_mut(StoryRef::Body, &Path::top(i)).unwrap().props;
+        (props.fixed, props.width, props.width_pct) = (true, None, Some(100.0));
+    }
     assert_refused(&mut s, "widths");
 }
 
