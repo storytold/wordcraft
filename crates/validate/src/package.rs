@@ -698,7 +698,7 @@ pub(crate) fn read(bytes: &[u8], acc: &mut Acc) -> Option<ReadPackage> {
     let mut unknown_unreadable = false;
     for i in order {
         if let Some(raw) = zip.name_for_index(i).filter(|name| unstable.contains(*name)) {
-            entries.push(blank_entry(raw.trim_start_matches('/').to_string(), false));
+            entries.push(blank_entry(raw.trim_start_matches('/').to_string(), raw.ends_with(['/', '\\'])));
             continue;
         }
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for

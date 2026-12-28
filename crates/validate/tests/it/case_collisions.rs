@@ -529,3 +529,35 @@ fn unreadable_entry_notes_omit_archive_index_only_when_collided() {
         assert!(err_pos < dup_pos);
     }
 }
+
+/// S1: duplicated case twins whose names end in a backslash are treated as directories by the ZIP
+/// reader, so duplicate blanking must keep `is_dir = true` and must not invent `CT-UNDECLARED` on
+/// the duplicated backslash entry, while ordinary duplicated file twins remain registered as files.
+#[test]
+fn duplicated_backslash_case_twin_does_not_invent_ct_undeclared() {
+    let base = Doc::minimal();
+    let dir_reports = validate_cd_permutations(&base, &[("word/a\\", b"a".to_vec()), ("word/A\\", b"b".to_vec()), ("word/A\\", b"c".to_vec())]);
+    assert_eq!(dir_reports.len(), 6);
+    assert_all_permutations_invariant(&dir_reports, "duplicated backslash case twin");
+    assert!(dir_reports[0].findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{:?}", dir_reports[0]);
+    assert!(
+        !dir_reports[0].findings.iter().any(|f| f.rule == "CT-UNDECLARED"),
+        "duplicated backslash directory entry must not invent CT-UNDECLARED: {:?}",
+        dir_reports[0].findings
+    );
+    assert!(
+        !dir_reports[0].findings.iter().any(|f| f.part.as_deref() == Some("word/A\\")),
+        "duplicated backslash directory entry must not produce a part finding: {:?}",
+        dir_reports[0].findings
+    );
+
+    let file_reports =
+        validate_cd_permutations(&base, &[("word/a.bin", b"a".to_vec()), ("word/A.bin", b"b".to_vec()), ("word/A.bin", b"c".to_vec())]);
+    assert_eq!(file_reports.len(), 6);
+    assert_all_permutations_invariant(&file_reports, "duplicated file case twin control");
+    assert!(
+        file_reports[0].findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/A.bin")),
+        "duplicated non-directory twin must remain registered as a file part: {:?}",
+        file_reports[0].findings
+    );
+}
