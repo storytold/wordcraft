@@ -68,7 +68,7 @@ pub(super) fn bring_caret_for_page_key(app: &mut WordApp, body: &PageBody<'_>, p
             let (top, bottom) = text.vertical_span();
             (top - y).max(y - bottom).max(0.0)
         };
-        // Only text that the caret stands in on this page: in a repeated table heading it would be on the table's first page.
+        // A repeated table heading counts only if the caret can stand in the copy on this page.
         let stands = |text: &&Placed| {
             let Placed::Lines { story: StoryRef::Body, path, para, l0, .. } = text else { return false };
             let start = Pos { story: StoryRef::Body, path: path.clone(), off: para.lines.get(*l0).map_or(0, |line| line.start) };
@@ -97,6 +97,7 @@ pub(super) fn bring_caret_for_page_key(app: &mut WordApp, body: &PageBody<'_>, p
     let Some(place) = place else { return };
     // Part of the key press: a macro being recorded takes the key alone.
     let recording = app.session.recording.take();
+    // If the move fails, the page key still steps from the old caret.
     let _ = app.session.run("caret.set", &place);
     app.session.recording = recording;
 }
