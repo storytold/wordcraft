@@ -39,6 +39,7 @@ mod picture_wrapped_leading;
 mod styleref;
 mod table_contact;
 mod table_first_line;
+mod table_notes;
 mod textbox;
 mod times_twin_fallback;
 mod tracked_effects;

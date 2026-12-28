@@ -416,47 +416,102 @@ pub(crate) fn para_notes(doc: &Document, p: &Paragraph, pl: &ParaLayout) -> Vec<
     notes
 }
 
-/// Note IDs actually referenced in these cell lines, in table reading order.
-pub(crate) fn table_note_ids(items: &[Placed]) -> Vec<u32> {
-    let mut ids: Vec<u32> = Vec::new();
-    for it in items {
-        let Placed::Lines { story: StoryRef::Body, para, l0, l1, .. } = it else { continue };
-        let (Some(a), Some(b)) = (para.lines.get(*l0), para.lines.get(l1.saturating_sub(1))) else { continue };
-        for (ci, id) in &para.notes {
-            if *ci >= a.c0 && *ci < b.c1 && !ids.contains(id) {
-                ids.push(*id);
+/// The notes referenced in each run of these cell lines, in table reading order, repeats included.
+fn note_refs<'a>(items: impl IntoIterator<Item = &'a Placed>) -> impl Iterator<Item = u32> {
+    items.into_iter().flat_map(|it| {
+        let lines = match it {
+            Placed::Lines { story: StoryRef::Body, para, l0, l1, .. } => {
+                para.lines.get(*l0).zip(para.lines.get(l1.saturating_sub(1))).map(|l| (para, l))
             }
-        }
-    }
-    ids
+            _ => None,
+        };
+        lines.into_iter().flat_map(|(para, (a, b))| para.notes.iter().filter(|(ci, _)| *ci >= a.c0 && *ci < b.c1).map(|(_, id)| *id))
+    })
 }
 
-/// Trial measurement must not consume list or automatic-equation numbers, even if the row moves on.
-pub(crate) fn measure_table_notes(ctx: &mut Ctx, pb: &PageBuilder, items: &[Placed]) -> Vec<NoteBox> {
-    if pb.web || table_note_ids(items).iter().all(|id| pb.notes.iter().any(|n| n.id == *id)) {
+/// Whether these cell lines cite a note that isn't on the page yet. Lays nothing out.
+pub(crate) fn has_new_notes<'a>(pb: &PageBuilder, items: impl IntoIterator<Item = &'a Placed>) -> bool {
+    !pb.web && note_refs(items).any(|id| !pb.notes.iter().any(|n| n.id == id))
+}
+
+/// The notes these cell lines add to the page, in table reading order.
+fn new_note_ids<'a>(ctx: &Ctx, pb: &PageBuilder, items: impl IntoIterator<Item = &'a Placed>) -> Vec<u32> {
+    if pb.web {
         return Vec::new();
     }
-    let counters = ctx.counters.clone();
-    let eq_count = ctx.eq_count;
-    let notes = table_notes(ctx, pb, items);
-    ctx.counters = counters;
-    ctx.eq_count = eq_count;
-    notes
+    let mut seen: std::collections::HashSet<u32> = pb.notes.iter().map(|n| n.id).collect();
+    let footnote = |id: &u32| ctx.doc.parts.get(id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote);
+    note_refs(items).filter(|id| seen.insert(*id)).filter(footnote).collect()
+}
+
+fn lay_note(ctx: &mut Ctx, pb: &PageBuilder, id: u32) -> Option<NoteBox> {
+    #[cfg(test)]
+    TABLE_NOTE_LAYOUTS.with(|c| c.set(c.get() + 1));
+    let blocks = ctx.doc.parts.get(&id)?.blocks.clone();
+    let BoxLayout { items, height: h, .. } = layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, pb.sect.text_width(), 0, None));
+    Some(NoteBox { id, items, h, cont: false })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a table's notes were laid out, trials included.
+    pub(crate) static TABLE_NOTE_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The room a note takes: whole, and the least that must stay with its reference.
+#[derive(Clone, Copy)]
+pub(crate) struct NoteSize {
+    pub(crate) h: f32,
+    pub(crate) first_piece: f32,
+}
+
+/// The notes measured to find where a table's rows break. Trials of one row cite mostly the same
+/// notes, so each is laid out once while the trials agree on the notes before it.
+#[derive(Default)]
+pub(crate) struct NoteTrials {
+    page: u32,
+    /// Each note measured, with the list and automatic-equation numbers after it.
+    sizes: Vec<(u32, NoteSize, super::Counters, u32)>,
+}
+
+impl NoteTrials {
+    /// The sizes of the notes `items` add to the page. Measuring must not consume list or
+    /// automatic-equation numbers, even if the row moves on.
+    pub(crate) fn measure<'a>(&mut self, ctx: &mut Ctx, pb: &PageBuilder, items: impl IntoIterator<Item = &'a Placed>) -> Vec<NoteSize> {
+        let ids = new_note_ids(ctx, pb, items);
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        if self.page != pb.number {
+            self.clear();
+            self.page = pb.number;
+        }
+        let same = self.sizes.iter().zip(&ids).take_while(|((known, ..), id)| known == *id).count();
+        if same < ids.len() {
+            self.sizes.truncate(same);
+            let before = (ctx.counters.clone(), ctx.eq_count);
+            if let Some((_, _, counters, eq_count)) = self.sizes.last() {
+                (ctx.counters, ctx.eq_count) = (counters.clone(), *eq_count);
+            }
+            for &id in ids.iter().skip(same) {
+                let Some(note) = lay_note(ctx, pb, id) else { continue };
+                let size = NoteSize { h: note.h, first_piece: note.first_piece() };
+                self.sizes.push((id, size, ctx.counters.clone(), ctx.eq_count));
+            }
+            (ctx.counters, ctx.eq_count) = before;
+        }
+        self.sizes.iter().take(ids.len()).map(|(_, size, ..)| *size).collect()
+    }
+
+    /// The numbers the notes start from have moved on.
+    pub(crate) fn clear(&mut self) {
+        self.sizes.clear();
+    }
 }
 
 /// Lay out new notes once from committed counter state when their reference lines are placed.
 pub(crate) fn table_notes(ctx: &mut Ctx, pb: &PageBuilder, items: &[Placed]) -> Vec<NoteBox> {
-    if pb.web {
-        return Vec::new();
-    }
-    let mut notes = Vec::new();
-    for id in table_note_ids(items).into_iter().filter(|id| !pb.notes.iter().any(|n| n.id == *id)) {
-        let Some(part) = ctx.doc.parts.get(&id).filter(|p| p.kind == wordcraft_doc::PartKind::Footnote) else { continue };
-        let blocks = part.blocks.clone();
-        let BoxLayout { items, height: h, .. } = layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, pb.sect.text_width(), 0, None));
-        notes.push(NoteBox { id, items, h, cont: false });
-    }
-    notes
+    new_note_ids(ctx, pb, items).into_iter().filter_map(|id| lay_note(ctx, pb, id)).collect()
 }
 
 /// Commit only the notes whose reference lines were placed, leaving room for continuation.

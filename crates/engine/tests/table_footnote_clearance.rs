@@ -112,7 +112,7 @@ fn editing_table_notes_and_docx_round_trips_preserve_clearance() {
     assert_clear(&mut Session::new(reopened));
 }
 
-/// Leaf #99: reserving the note after placing its table row must not push it under the footer.
+/// Reserving the note after placing its table row must not push it under the footer.
 #[test]
 fn table_footnotes_stay_above_the_footer() {
     for distance in [14.0, 28.35, 35.45, 60.0] {

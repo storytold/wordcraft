@@ -1608,8 +1608,10 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
 }
 
 /// The nearest possible split at or below `cut`, skipping intervals through a cell's first line.
-pub(crate) fn split_row_before(row: &RowLayout, mut cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout, f32)> {
+/// Each attempt takes one of `tries`; without any left, there is no split.
+pub(crate) fn split_row_before(row: &RowLayout, mut cut: f32, whole_cells: bool, tries: &mut usize) -> Option<(RowLayout, RowLayout, f32)> {
     for _ in 0..=row.cells.len() {
+        *tries = tries.checked_sub(1)?;
         match try_split_row(row, cut, whole_cells) {
             Ok((a, b)) => return Some((a, b, cut)),
             Err(before) if before > 0.0 && before < cut - 0.01 => cut = before,
@@ -1617,6 +1619,45 @@ pub(crate) fn split_row_before(row: &RowLayout, mut cut: f32, whole_cells: bool)
         }
     }
     None
+}
+
+/// `row` without the text that no cut down to `room` can reach, for trial cuts: a row many pages
+/// tall would otherwise be copied whole for each. The part such a cut leaves on the page is the
+/// same; the rest of the row is not. Each cell keeps the highest of the text below `room`, where
+/// it goes on, and its lowest, where it ends.
+pub(crate) fn row_within(row: &RowLayout, room: f32) -> RowLayout {
+    let mut items = Vec::new();
+    let mut cells = Vec::with_capacity(row.cells.len());
+    for c in &row.cells {
+        let dy = c.align.as_ref().map_or(0.0, |al| al.dy);
+        let own = row.items.get(c.items.clone()).unwrap_or(&[]);
+        let below = |index: usize, it: &Placed| {
+            let (para, l0, l1, y) = text_lines(it).filter(|_| c.content.contains(&index))?;
+            (y - dy > room + 0.01).then(|| (y, crate::item_bottom(y, para, l0, l1).unwrap_or(y)))
+        };
+        let (mut next, mut last) = (None::<(usize, f32)>, None::<(usize, f32)>);
+        for (index, it) in (c.items.start..).zip(own) {
+            let Some((top, bottom)) = below(index, it) else { continue };
+            if next.is_none_or(|(_, y)| top < y) {
+                next = Some((index, top));
+            }
+            if last.is_none_or(|(_, b)| bottom >= b) {
+                last = Some((index, bottom));
+            }
+        }
+        let start = items.len();
+        let mut content = start..start;
+        for (index, it) in (c.items.start..).zip(own) {
+            record_split_content_boundary(&c.content, &mut content, index, items.len());
+            let ends_text = [next, last].into_iter().flatten().any(|(kept, _)| kept == index);
+            if ends_text || below(index, it).is_none() {
+                items.push(it.clone());
+            }
+        }
+        record_split_content_boundary(&c.content, &mut content, c.items.end, items.len());
+        cells.push(CellPart { top: c.top, items: start..items.len(), content, end: c.end, align: c.align.clone() });
+    }
+    RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: MergeEdges::default() }
 }
 
 /// A rejected split supplies the cut before its blocking first line, or zero when nothing fits.

@@ -3,7 +3,7 @@ use super::ctx::{Ctx, with_pct_base};
 use super::floats::{AreaKind, WrapArea, align_in, body_wraps, rel_exclusions};
 use super::flow::again;
 use super::headers::{begins_section, header_items_cap, header_table_areas, placed_cost};
-use super::notes::{NoteBox, keep_table_notes, measure_table_notes, table_notes};
+use super::notes::{NoteSize, NoteTrials, has_new_notes, keep_table_notes, table_notes};
 use super::page::{PageBuilder, PageFrame, page_frame};
 use super::para::block_spans;
 use super::placed::Placed;
@@ -346,61 +346,117 @@ fn row_can_start(
     split_keeping_nested(doc, laid, room).is_some()
 }
 
-/// The row and all earlier columns must leave the new notes above the actual page footer. The row
-/// itself also ends above `end`, which a drawing can put higher than the page's bottom.
-fn row_fits_notes(pb: &PageBuilder, end: f32, row: &table::RowLayout, notes: &[NoteBox], continuation: bool) -> bool {
-    let sep = if pb.notes.is_empty() && !notes.is_empty() { pb.seps.sep_h(false) } else { 0.0 };
-    let height: f32 = notes.iter().map(|n| n.h).sum();
-    let extra = if continuation {
-        let Some(last) = notes.last() else { return false };
-        height - last.h + last.first_piece() + pb.seps.notice_h()
-    } else {
-        height
-    };
-    let limit = pb.bottom - sep - extra;
-    let bottom = pb.y + row.height + row.edge;
-    bottom <= end + 0.01 && (notes.is_empty() || pb.body_floor().max(bottom) <= limit + 0.01)
+/// The most trial cuts of one row against its notes. The search takes 24, each of which can retry
+/// above a cell's first line or a nested row that can't split; a row of many cells stops here with
+/// the best cut found so far.
+const MAX_NOTE_CUTS: usize = 96;
+
+/// Where a row is tried on the page.
+#[derive(Clone, Copy)]
+struct RowSpot<'a> {
+    top: f32,
+    /// The row also ends above this, which a drawing can put higher than the page's bottom.
+    end: f32,
+    /// The rows between the page's text and this one (headers, rows kept with it) and the notes
+    /// they add.
+    above: &'a [table::RowLayout],
+    above_notes: &'a [NoteSize],
+}
+
+impl RowSpot<'_> {
+    fn fits_height(&self, row: &table::RowLayout) -> bool {
+        self.top + row.height + row.edge <= self.end + 0.01
+    }
+
+    /// The row and all earlier columns must leave the new notes above the actual page footer.
+    fn fits_notes(&self, pb: &PageBuilder, row: &table::RowLayout, notes: &[NoteSize], continuation: bool) -> bool {
+        if !self.fits_height(row) {
+            return false;
+        }
+        let height: f32 = self.above_notes.iter().chain(notes).map(|n| n.h).sum();
+        let extra = match notes.last() {
+            Some(last) if continuation => height - last.h + last.first_piece + pb.seps.notice_h(),
+            None if continuation => return false,
+            _ => height,
+        };
+        if notes.is_empty() && self.above_notes.is_empty() {
+            return true;
+        }
+        let sep = if pb.notes.is_empty() { pb.seps.sep_h(false) } else { 0.0 };
+        pb.body_floor().max(self.top + row.height + row.edge) <= pb.bottom - sep - extra + 0.01
+    }
+
+    /// The notes `row` adds after those of the rows above it.
+    fn measure(&self, ctx: &mut Ctx, pb: &PageBuilder, trials: &mut NoteTrials, row: &table::RowLayout) -> Vec<NoteSize> {
+        if !has_new_notes(pb, &row.items) {
+            return Vec::new();
+        }
+        let above = self.above.iter().flat_map(|r| &r.items);
+        let mut notes = trials.measure(ctx, pb, above.chain(&row.items));
+        notes.drain(..self.above_notes.len().min(notes.len()));
+        notes
+    }
+
+    /// Whether the row can start here with its notes, as the row placement decides it: whole, cut,
+    /// or with only the first piece of its last note.
+    fn can_start(
+        &self,
+        ctx: &mut Ctx,
+        pb: &PageBuilder,
+        trials: &mut NoteTrials,
+        row: &table::RowLayout,
+        (splittable, whole_cells): (bool, bool),
+    ) -> bool {
+        let notes = if self.fits_height(row) { self.measure(ctx, pb, trials, row) } else { Vec::new() };
+        self.fits_notes(pb, row, &notes, false)
+            || self.fits_notes(pb, row, &notes, true)
+            || splittable && split_noted_row(ctx, pb, *self, trials, row, whole_cells).is_some()
+    }
 }
 
 /// Split against the notes of the retained lines, not notes whose references move on.
 fn split_noted_row(
     ctx: &mut Ctx,
     pb: &PageBuilder,
-    end: f32,
+    spot: RowSpot,
+    trials: &mut NoteTrials,
     row: &table::RowLayout,
-    notes: &[NoteBox],
     whole_cells: bool,
 ) -> Option<(table::RowLayout, table::RowLayout)> {
     let doc = ctx.doc;
-    let room = end - pb.y;
+    let room = spot.end - spot.top;
     // Rows without new notes take main's existing path, including its fresh-page escape for
     // a nested row taller than the page. Note fitting must not weaken that keep policy.
-    let split = |cut| {
+    let split_at = |row: &table::RowLayout| {
         if whole_cells {
-            split_keeping_nested(doc, row, cut)
+            split_keeping_nested(doc, row, room)
         } else {
-            table::split_row(row, nested_keep_cut(doc, row, cut)).or_else(|| table::split_row(row, cut))
+            table::split_row(row, nested_keep_cut(doc, row, room)).or_else(|| table::split_row(row, room))
         }
     };
-    if notes.is_empty() {
-        return split(room);
+    if !has_new_notes(pb, &row.items) && spot.above_notes.is_empty() {
+        return split_at(row);
     }
-    if let Some((a, b)) = split(room)
-        && row_fits_notes(pb, end, &a, &measure_table_notes(ctx, pb, &a.items), false)
-    {
-        return Some((a, b));
+    // Cuts are tried on what the room can hold, and the whole row is split once.
+    let near = table::row_within(row, room);
+    if let Some((a, _)) = split_at(&near) {
+        let notes = spot.measure(ctx, pb, trials, &a);
+        if spot.fits_notes(pb, &a, &notes, false) {
+            return split_at(row);
+        }
     }
-    let kept = nested_keep_cut(doc, row, room);
+    let kept = nested_keep_cut(doc, &near, room);
     // Keep the fresh-page escape only when the full available room cannot split above the
     // nested row. A smaller trial cut must not make a normally fitting kept row splittable.
-    let oversized = !whole_cells && kept < room - 0.01 && table::split_row(row, kept).is_none();
-    let keep_cut = |cut| if oversized { cut } else { nested_keep_cut(doc, row, cut) };
-    let before = |mut cut| {
-        for _ in 0..=row.cells.len() {
-            let (a, b, used) = table::split_row_before(row, keep_cut(cut), whole_cells)?;
+    let oversized = !whole_cells && kept < room - 0.01 && table::split_row(&near, kept).is_none();
+    let keep_cut = |cut| if oversized { cut } else { nested_keep_cut(doc, &near, cut) };
+    let mut tries = MAX_NOTE_CUTS;
+    let mut before = |mut cut| {
+        for _ in 0..=near.cells.len() {
+            let (a, _, used) = table::split_row_before(&near, keep_cut(cut), whole_cells, &mut tries)?;
             let kept = keep_cut(used);
             if kept >= used - 0.01 {
-                return Some((a, b, used));
+                return Some((a, used));
             }
             // Skipping a first-line interval can retreat into another nested kept row.
             // Reapply its boundary before accepting the fragment; each retry moves up.
@@ -418,16 +474,19 @@ fn split_noted_row(
             break;
         }
         let cut = (lo + hi) * 0.5;
-        match before(cut) {
-            None => lo = cut,
-            Some((a, b, _)) if row_fits_notes(pb, end, &a, &measure_table_notes(ctx, pb, &a.items), false) => {
-                lo = cut;
-                best = Some((a, b));
-            }
-            Some((_, _, used)) => hi = used,
+        let Some((a, used)) = before(cut) else {
+            lo = cut;
+            continue;
+        };
+        let notes = spot.measure(ctx, pb, trials, &a);
+        if spot.fits_notes(pb, &a, &notes, false) {
+            lo = cut;
+            best = Some(used);
+        } else {
+            hi = used;
         }
     }
-    best
+    best.and_then(|cut| if whole_cells { table::split_row_keeping_cells(row, cut) } else { table::split_row(row, cut) })
 }
 
 pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc::Table, block: usize, body_top: f32) {
@@ -512,6 +571,26 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height, fit_merge_content)
         })
     };
+    // The same with the notes of the kept rows and of the row after them, when those rows fit.
+    let kept_next_notes_cannot_start =
+        |ctx: &mut Ctx, pb: &PageBuilder, trials: &mut NoteTrials, ri: usize, (top, end): (f32, f32), page_height: f32| {
+            if pb.web || ri.checked_sub(1).and_then(|prev| kept.get(prev)).is_some_and(|&(end, _)| end >= ri) {
+                return false;
+            }
+            let Some(&(last, height)) = kept.get(ri).filter(|&&(last, _)| last != ri) else { return false };
+            let (Some(above), Some(next), Some(laid)) = (tl.rows.get(ri..last), t.rows.get(last), tl.rows.get(last)) else { return false };
+            if height > end - top + 0.01 || !(has_new_notes(pb, &laid.items) || has_new_notes(pb, above.iter().flat_map(|r| &r.items))) {
+                return false;
+            }
+            let above_notes = trials.measure(ctx, pb, above.iter().flat_map(|r| &r.items));
+            // Kept rows that fill a page with their notes gain nothing by moving on.
+            if height + above_notes.iter().map(|n| n.h).sum::<f32>() > page_height + 0.01 {
+                return false;
+            }
+            let spot = RowSpot { top: top + height, end, above, above_notes: &above_notes };
+            !spot.can_start(ctx, pb, trials, laid, (can_split_body_row(next), true))
+        };
+    let mut trials = NoteTrials::default();
     let first_painted_row = |row: &table::RowLayout, headers: f32| {
         let (content_top, content_bottom) = merged_content_span(row, true);
         let (header_top, header_bottom) = if headers > 0.0 { (header_content_top, header_content_bottom) } else { (0.0, 0.0) };
@@ -666,7 +745,16 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let kept_rows_move_on = !pb.web
             && row.height + row.edge <= room + 0.01
             && kept_next_cannot_start(first, room, pb.bottom - body_top - repeated_height, fragment_bottom < pb.bottom);
-        if merge_overflows || row_cannot_start || kept_rows_move_on {
+        // The notes of the row, or of the rows it is kept with, can move it on too.
+        let notes_move_on = !(pb.web || merge_overflows || row_cannot_start || kept_rows_move_on) && {
+            let headers = tl.rows.get(..first).unwrap_or(&[]);
+            let (top, end) = (pb.y + repeated_height, pb.bottom.min(fragment_bottom));
+            let above_notes = trials.measure(ctx, pb, headers.iter().flat_map(|r| &r.items));
+            let spot = RowSpot { top, end, above: headers, above_notes: &above_notes };
+            has_new_notes(pb, headers.iter().chain([row]).flat_map(|r| &r.items)) && !spot.can_start(ctx, pb, &mut trials, row, (splittable, true))
+                || kept_next_notes_cannot_start(ctx, pb, &mut trials, first, (top, end), pb.bottom - body_top - repeated_height)
+        };
+        if merge_overflows || row_cannot_start || kept_rows_move_on || notes_move_on {
             let height = bound(remaining) - repeated_height;
             let resumed = resume_here(ctx, pb, (fragment_bottom, x), (first, row), height, repeated_height).filter(|start| {
                 let room = pb.bottom.min(start.bottom) - start.top - repeated_height;
@@ -736,16 +824,21 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             // Move the restart row with its content if only the row box fits above the drawing.
             // The merge's background can be split, but the restart paints its whole content.
             let defer_merge = obstructed && pb.y + merged_content_bottom(cur, false) > bottom + 0.01;
-            let notes = measure_table_notes(ctx, pb, &cur.items);
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
             let defer_kept = pb.y + cur.height <= bottom + 0.01
                 && !pb.web
                 && (obstructed || (!pb.at_page_top() && !fresh))
                 && rest.is_none()
-                && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed);
+                && (kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed)
+                    || kept_next_notes_cannot_start(ctx, pb, &mut trials, ri, (pb.y, bottom), pb.bottom - body_top - repeated_height));
+            let spot = RowSpot { top: pb.y, end: bottom, above: &[], above_notes: &[] };
+            // A row too tall for the room is cut or moved on whatever its notes take, so they are
+            // measured only for one that fits: a row of many pages would lay them all out on each.
+            let stays = !(defer_kept || defer_merge);
+            let notes = if stays && spot.fits_height(cur) { spot.measure(ctx, pb, &mut trials, cur) } else { Vec::new() };
             // A row another row follows needs room for the border below it too (measured in Word).
-            if row_fits_notes(pb, bottom, cur, &notes, false) && !(defer_kept || defer_merge) {
+            if stays && spot.fits_notes(pb, cur, &notes, false) {
                 break;
             }
             // An at-least row with less room than its minimum moves on whole, unless nothing
@@ -759,18 +852,19 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
             let split = match ((splittable || too_tall_to_keep) && !(moves_on || defer_kept || defer_merge), first_part) {
                 (false, _) => None,
-                (true, first) => split_noted_row(ctx, pb, bottom, cur, &notes, first),
+                (true, first) => split_noted_row(ctx, pb, spot, &mut trials, cur, first),
             };
             match split {
                 Some((a, b)) => {
                     let notes = table_notes(ctx, pb, &a.items);
                     place(pb, &a, (x, fragment_bottom), true);
                     keep_table_notes(pb, notes);
+                    trials.clear();
                     rest = Some(b);
                 }
                 // An indivisible reference line may keep the first piece of a long note;
                 // flush_notes carries the remainder, just as it does for body paragraphs.
-                None if !(defer_kept || defer_merge) && row_fits_notes(pb, bottom, cur, &notes, true) => break,
+                None if stays && spot.fits_notes(pb, cur, &notes, true) => break,
                 // Like Word, a row that does not fit on an empty page, or under the header rows
                 // repeated there, can run into the bottom margin. A drawing boundary requires
                 // another fragment before the rest of the row can be placed.
@@ -808,6 +902,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let notes = table_notes(ctx, pb, &last.items);
         place(pb, last, (x, fragment_bottom), true);
         keep_table_notes(pb, notes);
+        trials.clear();
         remaining -= f64::from(row.height);
     }
     // Its own space below (ODT).
