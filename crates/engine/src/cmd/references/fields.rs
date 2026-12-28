@@ -647,6 +647,18 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
 /// (`fields.updateAll`) and not on open, again as Word does. A field carrying `w:fldLock` keeps
 /// its stored result, which is what the lock is for.
 pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
+    refresh_dates(doc, false);
+}
+
+/// For a document just made from a template, before the template's `modified` time is cleared:
+/// the read above brought each unlocked `SAVEDATE` up to the template's last save, which is not
+/// the new document's. They show today instead, as updating the field in a document not saved
+/// yet does. A template with no readable save time had nothing written, and keeps its results.
+pub(crate) fn refresh_new_document_save_date(doc: &mut wordcraft_doc::Document) {
+    refresh_dates(doc, true);
+}
+
+fn refresh_dates(doc: &mut wordcraft_doc::Document, new_document: bool) {
     let saved = stamp_at(doc.core.modified.trim());
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(doc.parts.keys().copied().map(StoryRef::Part)).collect();
     for story in stories {
@@ -657,8 +669,8 @@ pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
                 let InlineObject::Field { instr, locked: false, .. } = o else { continue };
                 let name = wordcraft_layout::fields::field_name(instr);
                 let at = match name.as_str() {
-                    "DATE" | "TIME" => None,
-                    "SAVEDATE" if saved.is_some() => saved,
+                    "DATE" | "TIME" if !new_document => None,
+                    "SAVEDATE" if saved.is_some() => saved.filter(|_| !new_document),
                     _ => continue,
                 };
                 // Word's default picture when the code carries no `\@` switch.

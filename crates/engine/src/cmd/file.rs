@@ -352,7 +352,10 @@ pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     let (mut doc, _) = read_document(s, path, v)?;
     doc.settings.attached_template = Some(path.to_string());
     // A new document: not created when the template was, nor saved when it was. Saving stamps
-    // both dates; until then CREATEDATE and SAVEDATE have none of the template's to show.
+    // both dates; until then CREATEDATE and SAVEDATE have none of the template's to show. Reading
+    // the template brought its SAVEDATE fields up to the template's last save, so they are
+    // refreshed again before that time is dropped.
+    super::references::refresh_new_document_save_date(&mut doc);
     doc.core.created.clear();
     doc.core.modified.clear();
     if p::bool(v, "replaceBlank") == Some(true) && s.used_because().is_none() {

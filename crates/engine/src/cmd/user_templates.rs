@@ -384,6 +384,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A SAVEDATE already in the template doesn't show the template's last save in the new
+    /// document either: reading the template brought the field up to that save, and the new
+    /// document shows what updating the field there would, today.
+    #[test]
+    fn new_from_template_does_not_show_the_templates_save_date() {
+        let d = scratch("savedate-shown");
+        let path = d.join("Dated.dotx");
+        let mut t = Session::new(wordcraft_doc::Document::new());
+        t.run("insert.field", &json!({"instr": r#"SAVEDATE \@ "yyyy""#})).unwrap();
+        t.doc.core.modified = "2019-05-05T12:00:00Z".into();
+        crate::io::save_path(&path, &t.doc).unwrap();
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("file.newFromTemplate", &json!({"path": path.to_string_lossy()})).unwrap();
+        let text = s.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        assert!(!text.contains("2019"), "{text}");
+        assert!(text.contains(&crate::cmd::insert::format_date("yyyy")), "{text}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// #3433: a template the platform hands the app takes an untouched blank document's place
     /// (`replaceBlank`), as a file `file.open` opens does; otherwise, and without the flag, the
     /// new document opens beside the others, as File › New's does. Either way the template on
