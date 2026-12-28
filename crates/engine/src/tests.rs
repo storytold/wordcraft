@@ -15718,6 +15718,44 @@ fn new_documents_follow_the_region() {
     assert_eq!(t.prefs.region.as_deref(), Some("en-US"), "junk is saved as en-US");
 }
 
+/// #8830: a pinned spacing button must step from each paragraph's own effective gap.
+#[test]
+fn spacing_steps_preserve_mixed_gaps_and_undo_together() {
+    let mut doc = wordcraft_doc::Document::from_text("first\nsecond");
+    let path = |i| wordcraft_doc::Path(vec![i]);
+    let first = &mut doc.para_mut(StoryRef::Body, &path(0)).unwrap().props;
+    first.space_before_auto = Some(true);
+    first.space_after_lines = Some(1.0);
+    let second = &mut doc.para_mut(StoryRef::Body, &path(1)).unwrap().props;
+    second.space_before = Some(3.0);
+    second.space_after = Some(0.0);
+    let mut s = Session::new(doc);
+    run(&mut s, "select.all", json!({}));
+    let gaps = |s: &Session| [0, 1].map(|i| s.doc.styles.resolve_para(&s.doc.para(StoryRef::Body, &path(i)).unwrap().props));
+    let start = gaps(&s);
+    run(&mut s, "para.increaseSpaceBefore", json!({}));
+    let raised = gaps(&s);
+    assert!(!raised[0].before_auto);
+    for i in 0..2 {
+        assert!(raised[i].space_before > start[i].space_before);
+        assert_eq!(raised[i].space_after, start[i].space_after);
+    }
+    assert_eq!(raised[0].space_before - start[0].space_before, raised[1].space_before - start[1].space_before);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(gaps(&s)[0].before_auto);
+    assert_eq!(gaps(&s)[1].space_before, start[1].space_before);
+
+    run(&mut s, "para.decreaseSpaceAfter", json!({}));
+    let lowered = gaps(&s);
+    assert!(lowered[0].space_after < start[0].space_after);
+    assert!(lowered[0].before_auto);
+    assert_eq!(lowered[1].space_after, 0.0);
+    run(&mut s, "para.increaseSpaceAfter", json!({}));
+    assert_eq!(gaps(&s)[0].space_after, start[0].space_after);
+    run(&mut s, "para.decreaseSpaceBefore", json!({}));
+    assert!(gaps(&s)[0].space_before < start[0].space_before);
+}
+
 /// Automatic (HTML-style) paragraph spacing: `para.spacing` turns it on and off, and a number
 /// replaces it, as typing one in Word's Paragraph dialog does; Ctrl+0 and Remove Space After work
 /// on it too.

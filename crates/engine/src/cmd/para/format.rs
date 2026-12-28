@@ -264,6 +264,38 @@ pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
     sel_result(s)
 }
 
+/// A toolbar step starts at each paragraph's own resolved gap, including its table style.
+pub(super) fn step_spacing(s: &mut Session, before: bool, delta: f32) -> CmdResult {
+    let story = s.sel.focus.story;
+    for path in crate::cmd::selected_paths(s) {
+        let Some(para) = s.doc.para(story, &path) else { continue };
+        let table = table_style_para(&s.doc, story, &path);
+        let rp = s.doc.styles.resolve_para_in(&para.props, table.as_ref());
+        let (old, auto, lines) =
+            if before { (rp.space_before, rp.before_auto, rp.space_lines[0]) } else { (rp.space_after, rp.after_auto, rp.space_lines[1]) };
+        let gap = (old + delta).clamp(0.0, 1584.0);
+        if gap == old {
+            continue;
+        }
+        let para = s.doc.para_mut(story, &path)?;
+        let p = &mut para.props;
+        let (points, automatic, in_lines) = if before {
+            (&mut p.space_before, &mut p.space_before_auto, &mut p.space_before_lines)
+        } else {
+            (&mut p.space_after, &mut p.space_after_auto, &mut p.space_after_lines)
+        };
+        *points = Some(gap);
+        if auto {
+            *automatic = Some(false);
+        }
+        if lines != 0.0 {
+            *in_lines = Some(0.0);
+        }
+        para.touch();
+    }
+    sel_result(s)
+}
+
 pub(super) fn ls(s: &mut Session, l: LineSpacing) -> CmdResult {
     fmt(s, &|p| p.line_spacing = Some(l))
 }
