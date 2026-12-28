@@ -18686,6 +18686,34 @@ fn native_rename_adopts_an_inline_display_path() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn verified_native_rename_preserves_save_and_rejects_changed_bytes() {
+    let temp = ExportTestDir::new("native-rename");
+    let path = temp.0.join("original.txt");
+    let next = temp.0.join("renamed.txt");
+    std::fs::write(&path, b"first").unwrap();
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.path = Some(path.clone());
+    let data = crate::cmd::insert::base64_encode(b"first");
+    s.disk_stamp = Some(crate::io::verify_native_data(&path, &data).unwrap().stamp());
+    run(&mut s, "file.rename", json!({"name": "renamed"}));
+    let stamp = s.disk_stamp.unwrap();
+    assert!(stamp.matches_path(&next));
+    run(&mut s, "text.insert", json!({"text":"first"}));
+    run(&mut s, "file.save", json!({}));
+    let bytes = std::fs::read(&next).unwrap();
+    let data = crate::cmd::insert::base64_encode(&bytes);
+    s.disk_stamp = Some(crate::io::verify_native_data(&next, &data).unwrap().stamp());
+    let modified = std::fs::metadata(&next).unwrap().modified().unwrap();
+    std::fs::write(&next, vec![b'X'; bytes.len()]).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&next).unwrap().set_modified(modified).unwrap();
+    assert!(s.run("file.rename", &json!({"name":"original"})).is_err());
+    assert!(s.run("file.save", &json!({})).is_err());
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&next).unwrap(), vec![b'X'; bytes.len()]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn verified_native_data_compares_across_chunks_and_rejects_replacement() {
     let temp = ExportTestDir::new("native-match");
     let file = temp.0.join("draft.txt");

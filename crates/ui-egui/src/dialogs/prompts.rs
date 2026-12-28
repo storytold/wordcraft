@@ -107,7 +107,7 @@ impl StackDialog for PasswordPrompt {
 fn open_prompt(app: &mut WordApp, parent: Option<DialogId>, ask: Ask, error: Option<String>) -> DialogId {
     // Cancelling a newer prompt must never revive a superseded background open.
     #[cfg(not(target_arch = "wasm32"))]
-    {
+    if matches!(ask, Ask::Open { .. }) {
         app.native_open = None;
     }
     open_with(app, parent, PasswordPrompt { ask, error }, DialogHooks { prepare: None, settle: settle_password })
@@ -205,6 +205,9 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
         return;
     }
     if app.dialog_host.get::<PasswordPrompt>().is_some() {
+        // Encryption is independent of opening a file. After cancel, resume
+        // verification. An accepted password change fails the revision guard.
+        app.native_open = Some(pending);
         return;
     }
     if app.session.rev() != pending.revision || app.session.password_rev() != pending.password_revision {
