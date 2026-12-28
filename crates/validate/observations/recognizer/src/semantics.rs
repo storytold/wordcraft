@@ -2,7 +2,7 @@
 //! Unsupported tainted operations fail closed; this is deliberately not a Rust type checker.
 use crate::{ident, tokens};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::{
@@ -78,8 +78,71 @@ impl Names {
     }
 }
 
+fn strip_trailing_generics(text: &str) -> &str {
+    let mut s = text.trim();
+    while s.ends_with('>') {
+        let mut depth = 0usize;
+        let mut cut = None;
+        for (i, ch) in s.char_indices().rev() {
+            match ch {
+                '>' => depth += 1,
+                '<' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        cut = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(i) = cut else { break };
+        s = s[..i].trim_end();
+        if let Some(prefix) = s.strip_suffix("::") {
+            s = prefix.trim_end();
+        }
+    }
+    s
+}
 fn last(text: &str) -> &str {
-    text.split("::").last().unwrap_or(text).trim()
+    let cleaned = strip_trailing_generics(text);
+    cleaned.split("::").last().unwrap_or(cleaned).trim()
+}
+fn path_last_ident(p: &Path, names: &Names, self_type: &str) -> (String, bool) {
+    if p.segments.len() == 1 {
+        let raw_name = ident(&p.segments[0].ident);
+        let resolved = names.resolve(&raw_name.replace("Self", self_type));
+        let name = last(&resolved).to_string();
+        let qualified = resolved.contains("::");
+        (name, qualified)
+    } else {
+        let name = p.segments.last().map(|s| ident(&s.ident)).unwrap_or_default();
+        (name, true)
+    }
+}
+fn expr_path_last_ident(p: &ExprPath, names: &Names, self_type: &str) -> (String, bool) {
+    let (name, mut qualified) = path_last_ident(&p.path, names, self_type);
+    if p.qself.is_some() {
+        qualified = true;
+    }
+    (name, qualified)
+}
+fn strip_parens(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Paren(p) => expr = &p.expr,
+            Expr::Group(g) => expr = &g.expr,
+            _ => return expr,
+        }
+    }
+}
+fn assigned_root_binding(expr: &Expr) -> Option<String> {
+    match strip_parens(expr) {
+        Expr::Path(p) => Some(tokens(p)),
+        Expr::Field(f) => assigned_root_binding(&f.base),
+        Expr::Index(i) => assigned_root_binding(&i.expr),
+        _ => None,
+    }
 }
 fn lookup(name: &str) -> bool {
     matches!(name, "canonical_entry" | "entry_by_name" | "content_unavailable")
@@ -105,12 +168,13 @@ struct Origin {
     raw_iter: bool,
     membership: bool,
     bool_membership: bool,
+    wrapped_in_option: bool,
     filtered: bool,
     filtered_count: bool,
     closure_return: Option<Box<Origin>>,
     has_mutation: bool,
     has_conditional_mutation: bool,
-    mutates_true: Vec<String>,
+    mutates_true: BTreeSet<String>,
     /// When this value originates from `contains`/`contains_key` on a raw collection, the
     /// normalized receiver name so negated local aliases and boolean comparisons are audited
     /// independently of the enclosing function's return type.
@@ -266,16 +330,120 @@ fn is_false_returning_closure(expr: &Expr) -> bool {
         _ => false,
     }
 }
+fn is_unconditional_mutator_name(name: &str) -> bool {
+    matches!(
+        name,
+        "clone_from"
+            | "bitand_assign"
+            | "bitor_assign"
+            | "bitxor_assign"
+            | "add_assign"
+            | "sub_assign"
+            | "mul_assign"
+            | "div_assign"
+            | "rem_assign"
+            | "shl_assign"
+            | "shr_assign"
+            | "set"
+            | "replace"
+            | "swap"
+            | "take"
+            | "update"
+            | "store"
+            | "fetch_and"
+            | "fetch_or"
+            | "fetch_xor"
+            | "fetch_nand"
+            | "fetch_add"
+            | "fetch_sub"
+            | "fetch_max"
+            | "fetch_min"
+            | "fetch_update"
+            | "compare_exchange"
+            | "compare_exchange_weak"
+            | "compare_and_swap"
+            | "borrow_mut"
+            | "try_borrow_mut"
+            | "get_mut"
+            | "write"
+            | "write_volatile"
+            | "write_unaligned"
+            | "lock"
+            | "try_lock"
+            | "send"
+    )
+}
+fn is_collection_mutator_name(name: &str) -> bool {
+    matches!(name, "push" | "pop" | "insert" | "remove" | "clear" | "truncate" | "drain" | "retain" | "extend" | "append")
+}
+fn is_raw_callback_combinator(name: &str) -> bool {
+    matches!(
+        name,
+        "for_each"
+            | "try_for_each"
+            | "inspect"
+            | "fold"
+            | "try_fold"
+            | "rfold"
+            | "try_rfold"
+            | "map"
+            | "map_while"
+            | "and_then"
+            | "then"
+            | "map_or"
+            | "map_or_else"
+            | "unwrap_or_else"
+            | "ok_or_else"
+            | "or_else"
+            | "is_some_and"
+            | "is_none_or"
+            | "is_ok_and"
+            | "is_err_and"
+            | "filter"
+            | "filter_map"
+            | "flat_map"
+            | "skip_while"
+            | "take_while"
+            | "partition"
+            | "scan"
+            | "any"
+            | "all"
+            | "find"
+            | "rfind"
+            | "find_map"
+            | "try_find"
+            | "position"
+            | "rposition"
+            | "reduce"
+            | "try_reduce"
+            | "min_by"
+            | "max_by"
+            | "min_by_key"
+            | "max_by_key"
+            | "cmp_by"
+            | "partial_cmp_by"
+            | "eq_by"
+            | "sort_by"
+            | "sort_by_key"
+            | "dedup_by"
+            | "dedup_by_key"
+            | "retain"
+    )
+}
 struct NonTrueReturnOrAssign<'a> {
-    bindings: &'a HashMap<String, Origin>,
+    names: &'a Names,
+    self_type: &'a str,
+    bindings: HashMap<String, Origin>,
+    scopes: Vec<HashMap<String, Option<Origin>>>,
     found_return: bool,
+    found_any_return: bool,
     found_non_true_assign: bool,
     found_conditional_non_true_assign: bool,
-    assigned_true: Vec<String>,
+    assigned_true: BTreeSet<String>,
     in_closure: usize,
     in_branch: usize,
 }
-impl<'a> NonTrueReturnOrAssign<'a> {
+impl NonTrueReturnOrAssign<'_> {
     fn record_non_true_assign(&mut self) {
         self.found_non_true_assign = true;
         if self.in_branch > 0 {
@@ -286,19 +454,112 @@ impl<'a> NonTrueReturnOrAssign<'a> {
         self.found_non_true_assign = true;
         self.found_conditional_non_true_assign = true;
     }
-    fn lookup_callee_origin(&self, expr: &Expr) -> Option<&'a Origin> {
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+    fn pop_scope(&mut self) {
+        if let Some(declared) = self.scopes.pop() {
+            for (name, previous) in declared {
+                if let Some(origin) = previous {
+                    self.bindings.insert(name, origin);
+                } else {
+                    self.bindings.remove(&name);
+                }
+            }
+        }
+    }
+    fn bind_pat(&mut self, pat: &Pat, origin: Option<Origin>) {
+        match pat {
+            Pat::Ident(p) => {
+                let name = ident(&p.ident);
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.entry(name.clone()).or_insert_with(|| self.bindings.get(&name).cloned());
+                }
+                if let Some(orig) = origin {
+                    self.bindings.insert(name, orig);
+                } else {
+                    self.bindings.remove(&name);
+                }
+            }
+            Pat::Type(p) => self.bind_pat(&p.pat, origin),
+            Pat::Paren(p) => self.bind_pat(&p.pat, origin),
+            Pat::Reference(p) => self.bind_pat(&p.pat, origin),
+            Pat::Tuple(p) => {
+                for elem in &p.elems {
+                    self.bind_pat(elem, origin.clone());
+                }
+            }
+            Pat::Slice(p) => {
+                for elem in &p.elems {
+                    self.bind_pat(elem, origin.clone());
+                }
+            }
+            Pat::TupleStruct(p) => {
+                for elem in &p.elems {
+                    self.bind_pat(elem, origin.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    fn resolve_callee_origin(&self, expr: &Expr) -> Option<Origin> {
         match unwrap_receiver(expr) {
-            Expr::Path(p) => self.bindings.get(&tokens(p)),
-            Expr::Field(f) => self.lookup_callee_origin(&f.base),
-            Expr::Index(i) => self.lookup_callee_origin(&i.expr),
+            Expr::Path(p) => self.bindings.get(&tokens(p)).cloned(),
+            Expr::Field(f) => self.resolve_callee_origin(&f.base),
+            Expr::Index(i) => self.resolve_callee_origin(&i.expr),
+            Expr::Tuple(t) => {
+                let found: Vec<Origin> = t.elems.iter().filter_map(|e| self.resolve_callee_origin(e)).collect();
+                (!found.is_empty()).then(|| merge_origins_slice(found))
+            }
+            Expr::Array(a) => {
+                let found: Vec<Origin> = a.elems.iter().filter_map(|e| self.resolve_callee_origin(e)).collect();
+                (!found.is_empty()).then(|| merge_origins_slice(found))
+            }
+            Expr::Block(b) => match b.block.stmts.last() {
+                Some(Stmt::Expr(e, None)) => self.resolve_callee_origin(e),
+                _ => None,
+            },
+            Expr::If(i) => {
+                let mut found = vec![];
+                if let Some(Stmt::Expr(e, None)) = i.then_branch.stmts.last()
+                    && let Some(o) = self.resolve_callee_origin(e)
+                {
+                    found.push(o);
+                }
+                if let Some((_, e)) = &i.else_branch
+                    && let Some(o) = self.resolve_callee_origin(e)
+                {
+                    found.push(o);
+                }
+                (!found.is_empty()).then(|| merge_origins_slice(found))
+            }
+            Expr::Match(m) => {
+                let found: Vec<Origin> = m.arms.iter().filter_map(|a| self.resolve_callee_origin(&a.body)).collect();
+                (!found.is_empty()).then(|| merge_origins_slice(found))
+            }
             _ => None,
         }
     }
 }
 impl<'ast> Visit<'ast> for NonTrueReturnOrAssign<'_> {
+    fn visit_block(&mut self, block: &'ast Block) {
+        self.push_scope();
+        visit::visit_block(self, block);
+        self.pop_scope();
+    }
+    fn visit_local(&mut self, local: &'ast Local) {
+        let bound = local.init.as_ref().and_then(|init| self.resolve_callee_origin(&init.expr));
+        visit::visit_local(self, local);
+        self.bind_pat(&local.pat, bound);
+    }
     fn visit_expr_closure(&mut self, cl: &'ast ExprClosure) {
         self.in_closure += 1;
+        self.push_scope();
+        for input in &cl.inputs {
+            self.bind_pat(input, None);
+        }
         visit::visit_expr_closure(self, cl);
+        self.pop_scope();
         self.in_closure -= 1;
     }
     fn visit_expr_if(&mut self, i: &'ast ExprIf) {
@@ -323,90 +584,68 @@ impl<'ast> Visit<'ast> for NonTrueReturnOrAssign<'_> {
     }
     fn visit_item_fn(&mut self, _: &'ast ItemFn) {}
     fn visit_expr_return(&mut self, r: &'ast ExprReturn) {
-        if self.in_closure == 0 && !r.expr.as_deref().is_some_and(is_literal_true) {
-            self.found_return = true;
+        if self.in_closure == 0 {
+            self.found_any_return = true;
+            if !r.expr.as_deref().is_some_and(is_literal_true) {
+                self.found_return = true;
+            }
         }
         visit::visit_expr_return(self, r);
     }
     fn visit_expr_break(&mut self, b: &'ast syn::ExprBreak) {
-        if self.in_closure == 0 && b.expr.as_deref().is_some_and(|e| !is_literal_true(e)) {
-            self.found_return = true;
+        if self.in_closure == 0 {
+            self.found_any_return = true;
+            if b.expr.as_deref().is_some_and(|e| !is_literal_true(e)) {
+                self.found_return = true;
+            }
         }
         visit::visit_expr_break(self, b);
     }
     fn visit_expr_assign(&mut self, a: &'ast ExprAssign) {
         if is_literal_true(&a.right)
-            && let Expr::Path(p) = a.left.as_ref()
+            && let Expr::Path(p) = strip_parens(&a.left)
         {
-            self.assigned_true.push(tokens(p));
+            self.assigned_true.insert(tokens(p));
         } else {
-            self.record_non_true_assign();
-            if matches!(a.left.as_ref(), Expr::Path(_) | Expr::Field(_) | Expr::Index(_)) {
-                self.found_conditional_non_true_assign = true;
+            if let Some(lhs) = assigned_root_binding(&a.left)
+                && let Some(rhs_callee) = self.resolve_callee_origin(&a.right)
+            {
+                let old = self.bindings.get(&lhs).cloned().unwrap_or_default();
+                self.bindings.insert(lhs, merge_assigned_origin(old, rhs_callee));
             }
+            self.record_unconditional_mutation();
         }
         visit::visit_expr_assign(self, a);
     }
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
         let method = ident(&m.method);
-        if matches!(
-            method.as_str(),
-            "clone_from"
-                | "bitand_assign"
-                | "bitor_assign"
-                | "bitxor_assign"
-                | "add_assign"
-                | "sub_assign"
-                | "mul_assign"
-                | "div_assign"
-                | "rem_assign"
-                | "set"
-                | "replace"
-                | "swap"
-                | "take"
-                | "update"
-                | "store"
-                | "fetch_and"
-                | "fetch_or"
-                | "fetch_xor"
-                | "fetch_nand"
-                | "fetch_add"
-                | "fetch_sub"
-                | "compare_exchange"
-                | "compare_exchange_weak"
-                | "borrow_mut"
-                | "get_mut"
-                | "write"
-                | "lock"
-                | "send"
-        ) {
+        if is_unconditional_mutator_name(method.as_str()) || is_collection_mutator_name(method.as_str()) {
             self.record_unconditional_mutation();
-        } else if matches!(method.as_str(), "push" | "pop" | "insert" | "remove" | "clear" | "truncate" | "drain" | "retain" | "extend" | "append") {
-            self.found_non_true_assign = true;
         }
         visit::visit_expr_method_call(self, m);
     }
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
-        if let Expr::Path(p) = unwrap_receiver(&c.func) {
-            let path = tokens(p);
-            let name = last(&path);
-            if matches!(
-                name,
-                "set" | "replace" | "swap" | "take" | "update" | "store" | "borrow_mut" | "write" | "write_volatile" | "write_unaligned"
-            ) {
+        let unwrapped_func = unwrap_receiver(&c.func);
+        if let Expr::Path(p) = unwrapped_func {
+            let (name, _) = expr_path_last_ident(p, self.names, self.self_type);
+            if is_unconditional_mutator_name(name.as_str()) || is_collection_mutator_name(name.as_str()) {
                 self.record_unconditional_mutation();
             }
         }
-        if let Some(callee) = self.lookup_callee_origin(&c.func) {
+        if let Some(callee) = self.resolve_callee_origin(&c.func) {
+            let no_tracked_effects =
+                callee.closure_return.is_none() && !callee.has_mutation && !callee.has_conditional_mutation && callee.mutates_true.is_empty();
             if callee.has_conditional_mutation {
                 self.record_unconditional_mutation();
             } else if callee.has_mutation {
                 self.record_non_true_assign();
             }
-            self.assigned_true.extend(callee.mutates_true.iter().cloned());
-            if callee.closure_return.is_none() && !callee.has_mutation && !callee.has_conditional_mutation && callee.mutates_true.is_empty() {
+            self.assigned_true.extend(callee.mutates_true);
+            if no_tracked_effects {
                 self.record_non_true_assign();
             }
+        } else if !matches!(unwrapped_func, Expr::Path(_) | Expr::Closure(_)) {
+            self.record_unconditional_mutation();
         }
         visit::visit_expr_call(self, c);
     }
@@ -437,41 +676,52 @@ impl<'ast> Visit<'ast> for NonTrueReturnOrAssign<'_> {
 }
 struct BranchEffects {
     found_return: bool,
+    found_any_return: bool,
     found_non_true_assign: bool,
     found_conditional_non_true_assign: bool,
-    assigned_true: Vec<String>,
+    assigned_true: BTreeSet<String>,
 }
-fn scan_branch_effects_block(block: &Block, bindings: &HashMap<String, Origin>) -> BranchEffects {
+fn scan_branch_effects_block(block: &Block, bindings: &HashMap<String, Origin>, names: &Names, self_type: &str) -> BranchEffects {
     let mut finder = NonTrueReturnOrAssign {
-        bindings,
+        names,
+        self_type,
+        bindings: bindings.clone(),
+        scopes: vec![],
         found_return: false,
+        found_any_return: false,
         found_non_true_assign: false,
         found_conditional_non_true_assign: false,
-        assigned_true: vec![],
+        assigned_true: BTreeSet::new(),
         in_closure: 0,
         in_branch: 0,
     };
     finder.visit_block(block);
     BranchEffects {
         found_return: finder.found_return,
+        found_any_return: finder.found_any_return,
         found_non_true_assign: finder.found_non_true_assign,
         found_conditional_non_true_assign: finder.found_conditional_non_true_assign,
         assigned_true: finder.assigned_true,
     }
 }
-fn scan_branch_effects_expr(expr: &Expr, bindings: &HashMap<String, Origin>) -> BranchEffects {
+fn scan_branch_effects_expr(expr: &Expr, bindings: &HashMap<String, Origin>, names: &Names, self_type: &str) -> BranchEffects {
     let mut finder = NonTrueReturnOrAssign {
-        bindings,
+        names,
+        self_type,
+        bindings: bindings.clone(),
+        scopes: vec![],
         found_return: false,
+        found_any_return: false,
         found_non_true_assign: false,
         found_conditional_non_true_assign: false,
-        assigned_true: vec![],
+        assigned_true: BTreeSet::new(),
         in_closure: 0,
         in_branch: 0,
     };
     finder.visit_expr(expr);
     BranchEffects {
         found_return: finder.found_return,
+        found_any_return: finder.found_any_return,
         found_non_true_assign: finder.found_non_true_assign,
         found_conditional_non_true_assign: finder.found_conditional_non_true_assign,
         assigned_true: finder.assigned_true,
@@ -497,8 +747,15 @@ fn is_modeled_predicate_name(name: &str) -> bool {
             | "keys"
             | "values"
             | "drain"
+            | "chain"
+            | "zip"
             | "contains"
             | "contains_key"
+            | "is_disjoint"
+            | "is_subset"
+            | "is_superset"
+            | "intersection"
+            | "symmetric_difference"
             | "get"
             | "get_key_value"
             | "get_mut"
@@ -528,10 +785,15 @@ fn is_modeled_predicate_name(name: &str) -> bool {
             | "max_by_key"
             | "filter"
             | "filter_map"
+            | "flat_map"
+            | "flatten"
+            | "scan"
             | "skip_while"
             | "take_while"
             | "map_while"
             | "partition"
+            | "map"
+            | "and_then"
             | "count"
             | "len"
             | "sum"
@@ -551,6 +813,9 @@ fn is_modeled_predicate_name(name: &str) -> bool {
             | "ge"
             | "cmp"
             | "partial_cmp"
+            | "cmp_by"
+            | "partial_cmp_by"
+            | "eq_by"
             | "is_none"
             | "is_none_or"
             | "is_some"
@@ -578,6 +843,11 @@ fn is_modeled_predicate_name(name: &str) -> bool {
             | "inspect"
             | "then"
             | "then_some"
+            | "sort_by"
+            | "sort_by_key"
+            | "dedup_by"
+            | "dedup_by_key"
+            | "retain"
     )
 }
 fn is_some_pattern(pat: &Pat, names: &Names) -> bool {
@@ -630,6 +900,7 @@ fn merge_origins_slice(values: impl IntoIterator<Item = Origin>) -> Origin {
         result.outcome |= v.outcome;
         result.membership |= v.membership;
         result.bool_membership |= v.bool_membership;
+        result.wrapped_in_option |= v.wrapped_in_option;
         result.filtered |= v.filtered;
         result.filtered_count |= v.filtered_count;
         result.has_mutation |= v.has_mutation;
@@ -650,6 +921,7 @@ fn merge_assigned_origin(old: Origin, next: Origin) -> Origin {
         raw_iter: old.raw_iter || next.raw_iter,
         membership: old.membership || next.membership,
         bool_membership: old.bool_membership || next.bool_membership,
+        wrapped_in_option: old.wrapped_in_option || next.wrapped_in_option,
         filtered: old.filtered || next.filtered,
         filtered_count: old.filtered_count || next.filtered_count,
         closure_return: match (old.closure_return, next.closure_return) {
@@ -675,9 +947,6 @@ struct OriginEnv<'a> {
     evals: &'a std::cell::Cell<usize>,
 }
 impl OriginEnv<'_> {
-    fn path(&self, p: &ExprPath) -> String {
-        self.names.resolve(&tokens(p).replace("Self", self.self_type))
-    }
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
     }
@@ -718,7 +987,10 @@ impl OriginEnv<'_> {
                 let mut payload = origin;
                 if matches!(last(&self.names.resolve(&tokens(&p.path))), "One" | "Some" | "Unknown" | "Ambiguous") {
                     payload.outcome = false;
-                    payload.membership = false;
+                    if !payload.wrapped_in_option && !payload.bool_membership {
+                        payload.membership = false;
+                    }
+                    payload.wrapped_in_option = false;
                 }
                 for p in &p.elems {
                     self.bind(p, payload.clone());
@@ -742,7 +1014,11 @@ impl OriginEnv<'_> {
     }
     fn eval_cond_membership(&mut self, expr: &Expr, returns_out: &mut Vec<Origin>, breaks_out: &mut Vec<(Option<String>, Origin)>) -> Origin {
         match expr {
-            Expr::Let(l) => membership_origin(self.eval_expr(&l.expr, returns_out, breaks_out)),
+            Expr::Let(l) => {
+                let lo = self.eval_expr(&l.expr, returns_out, breaks_out);
+                self.bind(&l.pat, lo.clone());
+                membership_origin(lo)
+            }
             Expr::Binary(b) if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) => {
                 let lo = self.eval_cond_membership(&b.left, returns_out, breaks_out);
                 let ro = self.eval_cond_membership(&b.right, returns_out, breaks_out);
@@ -810,12 +1086,17 @@ impl OriginEnv<'_> {
         self.evals.set(self.evals.get() + 1);
         match expr {
             Expr::Path(p) => {
-                let path = self.path(p);
+                if p.qself.is_none()
+                    && p.path.segments.len() == 1
+                    && let Some(value) = self.bindings.get(&ident(&p.path.segments[0].ident))
+                {
+                    return value.clone();
+                }
                 if let Some(value) = self.bindings.get(&tokens(p)) {
                     return value.clone();
                 }
-                let name = last(&path);
-                let qualified = path.contains("::") || p.qself.is_some();
+                let (name_owned, qualified) = expr_path_last_ident(p, self.names, self.self_type);
+                let name = name_owned.as_str();
                 let predicate_callable = (qualified && is_modeled_predicate_name(name)).then(|| name.into());
                 Origin {
                     callable: (lookup(name) || (accessor(name) && qualified) || name == "canonical").then(|| name.into()),
@@ -840,7 +1121,7 @@ impl OriginEnv<'_> {
                 let mut closure_returns = vec![];
                 let mut closure_breaks = vec![];
                 let body_val = self.eval_expr(&cl.body, &mut closure_returns, &mut closure_breaks);
-                let effects = scan_branch_effects_expr(&cl.body, &self.bindings);
+                let effects = scan_branch_effects_expr(&cl.body, &self.bindings, self.names, self.self_type);
                 self.pop_scope();
                 closure_returns.push(body_val);
                 let body_origin = merge_origins_slice(closure_returns);
@@ -855,9 +1136,28 @@ impl OriginEnv<'_> {
             Expr::Call(c) => {
                 let func_origin = self.eval_expr(&c.func, returns_out, breaks_out);
                 let call_name = func_origin.predicate_callable.clone();
-                let mut arg_origins = Vec::with_capacity(c.args.len());
-                for arg in &c.args {
+                let mut arg_origins: Vec<Origin> = Vec::with_capacity(c.args.len());
+                let mut pushed_cb_taint = false;
+                for (idx, arg) in c.args.iter().enumerate() {
+                    if idx == 1
+                        && let Some(cn) = call_name.as_deref()
+                        && is_raw_callback_combinator(cn)
+                        && let Some(first) = arg_origins.first()
+                        && first.raw
+                        && (first.membership || first.filtered || first.raw_iter || c.args.first().is_some_and(is_direct_raw_iter))
+                    {
+                        self.branch_taint.push(Origin { raw: true, membership: true, bool_membership: true, ..Origin::default() });
+                        pushed_cb_taint = true;
+                    }
                     arg_origins.push(self.eval_expr(arg, returns_out, breaks_out));
+                }
+                if pushed_cb_taint {
+                    for ao in arg_origins.iter().skip(1) {
+                        for var in &ao.mutates_true {
+                            self.taint_assigned_path(var.clone(), Origin::default());
+                        }
+                    }
+                    self.branch_taint.pop();
                 }
                 if !self.branch_taint.is_empty() && !func_origin.mutates_true.is_empty() {
                     for var in &func_origin.mutates_true {
@@ -871,18 +1171,27 @@ impl OriginEnv<'_> {
                     _ => {
                         let first_arg_raw = arg_origins.first().is_some_and(|o| o.raw);
                         let mut value = merge_origins_slice(arg_origins);
+                        if let Expr::Path(p) = unwrap_receiver(&c.func) {
+                            let (ctor, _) = expr_path_last_ident(p, self.names, self.self_type);
+                            if matches!(ctor.as_str(), "Some" | "Ok") && (value.membership || value.filtered_count) {
+                                value.wrapped_in_option = true;
+                            }
+                        }
                         if let Some(ret) = func_origin.closure_return {
                             value = merge_origins_slice([value, *ret]);
                         }
                         if let Some(call_name) = call_name {
                             let name = call_name.as_str();
-                            if matches!(name, "iter" | "into_iter" | "keys" | "values" | "drain") {
+                            if matches!(name, "iter" | "into_iter" | "keys" | "values" | "drain" | "chain" | "zip") {
                                 value.raw_iter |= value.prefix || value.raw;
                             }
                             if matches!(
                                 name,
                                 "contains"
                                     | "contains_key"
+                                    | "is_disjoint"
+                                    | "is_subset"
+                                    | "is_superset"
                                     | "get"
                                     | "get_key_value"
                                     | "get_mut"
@@ -919,7 +1228,20 @@ impl OriginEnv<'_> {
                             ) {
                                 value.membership |= value.prefix || value.raw;
                             }
-                            if matches!(name, "filter" | "filter_map" | "skip_while" | "take_while" | "map_while" | "partition") {
+                            if matches!(
+                                name,
+                                "filter"
+                                    | "filter_map"
+                                    | "flat_map"
+                                    | "flatten"
+                                    | "scan"
+                                    | "skip_while"
+                                    | "take_while"
+                                    | "map_while"
+                                    | "partition"
+                                    | "intersection"
+                                    | "symmetric_difference"
+                            ) {
                                 value.filtered |= value.prefix || value.raw;
                                 value.raw_iter |= value.prefix || value.raw;
                             }
@@ -929,7 +1251,20 @@ impl OriginEnv<'_> {
                             if matches!(name, "sum" | "product") {
                                 value.filtered_count |= value.filtered || value.membership || value.raw_iter;
                             }
-                            if matches!(name, "contains" | "contains_key" | "any" | "all" | "fold" | "try_fold" | "rfold" | "try_rfold") {
+                            if matches!(
+                                name,
+                                "contains"
+                                    | "contains_key"
+                                    | "is_disjoint"
+                                    | "is_subset"
+                                    | "is_superset"
+                                    | "any"
+                                    | "all"
+                                    | "fold"
+                                    | "try_fold"
+                                    | "rfold"
+                                    | "try_rfold"
+                            ) {
                                 value.bool_membership |= value.prefix || value.raw;
                             }
                             if matches!(
@@ -983,12 +1318,14 @@ impl OriginEnv<'_> {
             }
             Expr::Block(b) => self.eval_block(&b.block, b.label.as_ref().map(|lb| ident(&lb.name.ident)), returns_out, breaks_out),
             Expr::If(i) => {
+                self.push_scope();
                 let cond_mem = self.eval_cond_membership(&i.cond, returns_out, breaks_out);
                 let pushed = cond_mem.raw && cond_mem.membership;
                 if pushed {
                     self.branch_taint.push(cond_mem.clone());
                 }
                 let then_val = self.eval_block(&i.then_branch, None, returns_out, breaks_out);
+                self.pop_scope();
                 let else_val = i.else_branch.as_ref().map(|(_, e)| self.eval_expr(e, returns_out, breaks_out)).unwrap_or_default();
                 if pushed {
                     self.branch_taint.pop();
@@ -1038,6 +1375,7 @@ impl OriginEnv<'_> {
             }
             Expr::While(w) => {
                 let my_label = w.label.as_ref().map(|lb| ident(&lb.name.ident));
+                self.push_scope();
                 let cond_mem = self.eval_cond_membership(&w.cond, returns_out, breaks_out);
                 let pushed = cond_mem.raw && cond_mem.membership;
                 if pushed {
@@ -1045,6 +1383,7 @@ impl OriginEnv<'_> {
                 }
                 let mut loop_breaks = vec![];
                 let _ = self.eval_block(&w.body, None, returns_out, &mut loop_breaks);
+                self.pop_scope();
                 if pushed {
                     self.branch_taint.pop();
                 }
@@ -1080,34 +1419,57 @@ impl OriginEnv<'_> {
             }
             Expr::Return(r) => {
                 if let Some(e) = &r.expr {
-                    let v = self.eval_expr(e, returns_out, breaks_out);
+                    let mut v = self.eval_expr(e, returns_out, breaks_out);
+                    if let Some(bt) = self.current_branch_taint() {
+                        v = merge_origins_slice([v, bt]);
+                    }
                     returns_out.push(v);
                 }
                 Origin::default()
             }
             Expr::Break(b) => {
                 if let Some(e) = &b.expr {
-                    let v = self.eval_expr(e, returns_out, breaks_out);
+                    let mut v = self.eval_expr(e, returns_out, breaks_out);
+                    if let Some(bt) = self.current_branch_taint() {
+                        v = merge_origins_slice([v, bt]);
+                    }
                     breaks_out.push((b.label.as_ref().map(|l| ident(&l.ident)), v));
                 }
                 Origin::default()
             }
             Expr::Assign(a) => {
-                if !matches!(a.left.as_ref(), Expr::Path(_)) {
+                if !matches!(strip_parens(&a.left), Expr::Path(_)) {
                     let _ = self.eval_expr(&a.left, returns_out, breaks_out);
                 }
                 let next = self.eval_expr(&a.right, returns_out, breaks_out);
-                if let Expr::Path(p) = a.left.as_ref() {
-                    self.taint_assigned_path(tokens(p), next);
+                if let Some(lhs) = assigned_root_binding(&a.left) {
+                    self.taint_assigned_path(lhs, next);
                 }
                 Origin::default()
             }
             Expr::Binary(b) => {
                 let lo = self.eval_expr(&b.left, returns_out, breaks_out);
+                let pushed_short_circuit = matches!(b.op, BinOp::And(_) | BinOp::Or(_)) && lo.raw && lo.membership;
+                if pushed_short_circuit {
+                    self.branch_taint.push(membership_origin(lo.clone()));
+                }
                 let ro = self.eval_expr(&b.right, returns_out, breaks_out);
+                if pushed_short_circuit {
+                    self.branch_taint.pop();
+                }
                 if matches!(
                     b.op,
-                    BinOp::Eq(_) | BinOp::Ne(_) | BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_) | BinOp::And(_) | BinOp::Or(_)
+                    BinOp::Eq(_)
+                        | BinOp::Ne(_)
+                        | BinOp::Lt(_)
+                        | BinOp::Le(_)
+                        | BinOp::Gt(_)
+                        | BinOp::Ge(_)
+                        | BinOp::And(_)
+                        | BinOp::Or(_)
+                        | BinOp::BitXor(_)
+                        | BinOp::BitAnd(_)
+                        | BinOp::BitOr(_)
                 ) {
                     let mut merged = merge_origins_slice([membership_origin(lo.clone()), membership_origin(ro.clone())]);
                     if (lo.filtered_count && (lo.raw || lo.prefix)) || (ro.filtered_count && (ro.raw || ro.prefix)) {
@@ -1143,7 +1505,14 @@ impl OriginEnv<'_> {
             Expr::Try(t) => self.eval_expr(&t.expr, returns_out, breaks_out),
             Expr::Paren(p) => self.eval_expr(&p.expr, returns_out, breaks_out),
             Expr::Group(g) => self.eval_expr(&g.expr, returns_out, breaks_out),
-            Expr::Field(f) => self.eval_expr(&f.base, returns_out, breaks_out),
+            Expr::Field(f) => {
+                if matches!(&f.member, syn::Member::Named(id) if ident(id) == "decoded") {
+                    let _ = self.eval_expr(&f.base, returns_out, breaks_out);
+                    Origin::default()
+                } else {
+                    self.eval_expr(&f.base, returns_out, breaks_out)
+                }
+            }
             Expr::Struct(s) => {
                 for f in &s.fields {
                     let _ = self.eval_expr(&f.expr, returns_out, breaks_out);
@@ -1172,36 +1541,7 @@ impl OriginEnv<'_> {
                 let method = ident(&m.method);
                 let pushed = origin.raw
                     && (origin.membership || origin.filtered || origin.raw_iter || is_direct_raw_iter(&m.receiver))
-                    && matches!(
-                        method.as_str(),
-                        "for_each"
-                            | "try_for_each"
-                            | "inspect"
-                            | "fold"
-                            | "try_fold"
-                            | "rfold"
-                            | "try_rfold"
-                            | "map"
-                            | "and_then"
-                            | "then"
-                            | "map_or"
-                            | "map_or_else"
-                            | "is_some_and"
-                            | "is_none_or"
-                            | "is_ok_and"
-                            | "is_err_and"
-                            | "filter"
-                            | "filter_map"
-                            | "flat_map"
-                            | "any"
-                            | "all"
-                            | "find"
-                            | "find_map"
-                            | "position"
-                            | "rposition"
-                            | "reduce"
-                            | "try_reduce"
-                    );
+                    && is_raw_callback_combinator(method.as_str());
                 if pushed {
                     self.branch_taint.push(Origin { raw: true, membership: true, bool_membership: true, ..Origin::default() });
                 }
@@ -1221,12 +1561,25 @@ impl OriginEnv<'_> {
                     "prefix" => Origin { prefix: true, ..Origin::default() },
                     "into_complete_set" | "is_complete" | "missing" => Origin::default(),
                     "iter" | "into_iter" | "keys" | "values" | "drain" => Origin { raw_iter: origin.prefix || origin.raw, ..origin },
+                    "chain" | "zip" => {
+                        let mut merged = merge_origins_slice(std::iter::once(origin).chain(arg_origins));
+                        merged.raw_iter |= merged.prefix || merged.raw;
+                        merged
+                    }
                     "contains" | "contains_key" => Origin {
                         membership: origin.prefix || origin.raw,
                         bool_membership: origin.prefix || origin.raw,
                         raw_contains_recv: origin.raw.then(|| receiver_name(&m.receiver)),
                         ..origin
                     },
+                    "is_disjoint" | "is_subset" | "is_superset" => {
+                        let merged = merge_origins_slice(std::iter::once(origin).chain(arg_origins));
+                        Origin { membership: merged.prefix || merged.raw, bool_membership: merged.prefix || merged.raw, ..merged }
+                    }
+                    "intersection" | "symmetric_difference" => {
+                        let merged = merge_origins_slice(std::iter::once(origin).chain(arg_origins));
+                        Origin { filtered: merged.prefix || merged.raw, raw_iter: merged.raw_iter || merged.prefix || merged.raw, ..merged }
+                    }
                     "any" | "all" | "fold" | "try_fold" | "rfold" | "try_rfold" => {
                         Origin { membership: origin.prefix || origin.raw, bool_membership: origin.prefix || origin.raw, ..origin }
                     }
@@ -1247,7 +1600,7 @@ impl OriginEnv<'_> {
                     | "try_find" | "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key" => {
                         Origin { membership: origin.prefix || origin.raw, bool_membership: false, ..origin }
                     }
-                    "filter" | "filter_map" | "skip_while" | "take_while" | "map_while" | "partition" => {
+                    "filter" | "filter_map" | "flat_map" | "flatten" | "scan" | "skip_while" | "take_while" | "map_while" | "partition" => {
                         Origin { filtered: origin.prefix || origin.raw, raw_iter: origin.raw_iter || origin.prefix || origin.raw, ..origin }
                     }
                     "count" | "len" => Origin { filtered_count: origin.filtered || origin.membership, ..origin },
@@ -1356,9 +1709,13 @@ impl Flow {
             Pat::TupleStruct(p) => {
                 let mut payload = origin;
                 if matches!(last(&self.names.resolve(&tokens(&p.path))), "One" | "Some" | "Unknown" | "Ambiguous") {
-                    // Extracting a proven payload removes the Option/Resolution query tag.
+                    // Extracting a proven payload removes the Option/Resolution query tag unless it
+                    // came from an explicit Some/Ok wrapper around a membership value.
                     payload.outcome = false;
-                    payload.membership = false;
+                    if !payload.wrapped_in_option && !payload.bool_membership {
+                        payload.membership = false;
+                    }
+                    payload.wrapped_in_option = false;
                 }
                 for p in &p.elems {
                     self.bind(p, payload.clone());
@@ -1367,15 +1724,35 @@ impl Flow {
             _ => {} // Unsupported named patterns are rejected by syntax recognition.
         }
     }
+    fn bind_cond_lets(&mut self, cond: &Expr) {
+        match cond {
+            Expr::Let(l) => {
+                let lo = self.origin(&l.expr);
+                self.bind(&l.pat, lo);
+            }
+            Expr::Binary(b) if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) => {
+                self.bind_cond_lets(&b.left);
+                self.bind_cond_lets(&b.right);
+            }
+            Expr::Paren(p) => self.bind_cond_lets(&p.expr),
+            Expr::Group(g) => self.bind_cond_lets(&g.expr),
+            _ => {}
+        }
+    }
     fn predicate_call_name(&self, func: &Expr) -> Option<String> {
         let unwrapped = unwrap_receiver(func);
         if let Expr::Path(p) = unwrapped {
+            if p.qself.is_none()
+                && p.path.segments.len() == 1
+                && let Some(bound) = self.bindings.get(&ident(&p.path.segments[0].ident))
+            {
+                return bound.predicate_callable.clone();
+            }
             if let Some(bound) = self.bindings.get(&tokens(p)) {
                 return bound.predicate_callable.clone();
             }
-            let path = self.path(p);
-            let name = last(&path);
-            return ((path.contains("::") || p.qself.is_some()) && is_modeled_predicate_name(name)).then(|| name.into());
+            let (name, qualified) = expr_path_last_ident(p, &self.names, &self.self_type);
+            return (qualified && is_modeled_predicate_name(&name)).then_some(name);
         }
         self.origin(unwrapped).predicate_callable
     }
@@ -1641,7 +2018,7 @@ impl<'ast> Visit<'ast> for Flow {
                 self.visit_expr(&c.func);
                 self.callable_context -= 1;
                 let mut negating_call = false;
-                let mut call_taint_after_visit: Vec<String> = vec![];
+                let mut call_taint_after_visit: BTreeSet<String> = BTreeSet::new();
                 let modeled_call_name = self.predicate_call_name(&c.func);
                 if let Some(call_name) = &modeled_call_name
                     && let Some(recv_arg) = c.args.first()
@@ -1683,13 +2060,19 @@ impl<'ast> Visit<'ast> for Flow {
                             || (matches!(name, "map_or_else" | "unwrap_or_else")
                                 && c.args.iter().nth(1).is_some_and(|a| !is_false_returning_closure(a))));
                     let cmp_or_bit = matches!(name, "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "partial_cmp" | "bitxor" | "bitand" | "bitor");
-                    let merged_cmp = if cmp_or_bit { self.merge_origins(c.args.iter().map(|a| self.origin(a))) } else { origin.clone() };
+                    let set_rel = matches!(name, "is_disjoint" | "is_subset" | "is_superset");
+                    let merged_cmp = if cmp_or_bit || set_rel { self.merge_origins(c.args.iter().map(|a| self.origin(a))) } else { origin.clone() };
                     let raw_count_cmp_absence = cmp_or_bit && merged_cmp.raw && (merged_cmp.filtered_count || merged_cmp.membership);
-                    if cmp_or_bit && merged_cmp.prefix && merged_cmp.membership {
+                    let set_rel_prefix_absence =
+                        set_rel && merged_cmp.prefix && (name == "is_disjoint" || (self.negative && matches!(name, "is_subset" | "is_superset")));
+                    let set_rel_raw_absence =
+                        set_rel && merged_cmp.raw && (name == "is_disjoint" || (self.negative && matches!(name, "is_subset" | "is_superset")));
+                    if (cmp_or_bit && merged_cmp.prefix && merged_cmp.membership) || set_rel_prefix_absence {
                         self.issue("negative retained-prefix membership requires CompleteSet, regardless of contract or local binding");
                     }
                     if self.returns_absence
                         && (raw_count_cmp_absence
+                            || set_rel_raw_absence
                             || (origin.raw
                                 && ((self.negative
                                     && matches!(name, "any" | "contains" | "contains_key" | "is_some" | "is_some_and" | "is_ok" | "is_ok_and"))
@@ -1717,40 +2100,11 @@ impl<'ast> Visit<'ast> for Flow {
                     if self.returns_bool
                         && origin.raw
                         && (origin.membership || origin.filtered || origin.raw_iter || is_direct_raw_iter(recv_arg))
-                        && matches!(
-                            name,
-                            "for_each"
-                                | "try_for_each"
-                                | "inspect"
-                                | "fold"
-                                | "try_fold"
-                                | "rfold"
-                                | "try_rfold"
-                                | "map"
-                                | "and_then"
-                                | "then"
-                                | "map_or"
-                                | "map_or_else"
-                                | "is_some_and"
-                                | "is_none_or"
-                                | "is_ok_and"
-                                | "is_err_and"
-                                | "filter"
-                                | "filter_map"
-                                | "flat_map"
-                                | "any"
-                                | "all"
-                                | "find"
-                                | "find_map"
-                                | "position"
-                                | "rposition"
-                                | "reduce"
-                                | "try_reduce"
-                        )
+                        && is_raw_callback_combinator(name)
                     {
                         let filtered_or_lookup = origin.membership || origin.filtered;
                         for cb in c.args.iter().skip(1) {
-                            let effects = scan_branch_effects_expr(cb, &self.bindings);
+                            let effects = scan_branch_effects_expr(cb, &self.bindings, &self.names, &self.self_type);
                             let cb_origin = self.origin(cb);
                             if if filtered_or_lookup {
                                 effects.found_non_true_assign || cb_origin.has_mutation
@@ -1854,12 +2208,19 @@ impl<'ast> Visit<'ast> for Flow {
                             && m.args.first().is_some_and(|a| !is_false_returning_closure(a))));
                 let cmp_or_bit =
                     matches!(method.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "partial_cmp" | "bitxor" | "bitand" | "bitor");
-                let merged_cmp = if cmp_or_bit {
+                let set_rel = matches!(method.as_str(), "is_disjoint" | "is_subset" | "is_superset");
+                let merged_cmp = if cmp_or_bit || set_rel {
                     self.merge_origins(std::iter::once(origin.clone()).chain(m.args.iter().map(|a| self.origin(a))))
                 } else {
                     origin.clone()
                 };
-                if cmp_or_bit && merged_cmp.prefix && merged_cmp.membership {
+                let set_rel_prefix_absence = set_rel
+                    && merged_cmp.prefix
+                    && (method == "is_disjoint" || (self.negative && matches!(method.as_str(), "is_subset" | "is_superset")));
+                let set_rel_raw_absence = set_rel
+                    && merged_cmp.raw
+                    && (method == "is_disjoint" || (self.negative && matches!(method.as_str(), "is_subset" | "is_superset")));
+                if (cmp_or_bit && merged_cmp.prefix && merged_cmp.membership) || set_rel_prefix_absence {
                     self.issue("negative retained-prefix membership requires CompleteSet, regardless of contract or local binding");
                 }
                 let raw_count_cmp_absence = cmp_or_bit && merged_cmp.raw && (merged_cmp.filtered_count || merged_cmp.membership);
@@ -1869,6 +2230,7 @@ impl<'ast> Visit<'ast> for Flow {
                         || (matches!(method.as_str(), "fold" | "rfold") && (self.negative || m.args.first().is_some_and(|a| !is_literal_false(a)))));
                 if self.returns_absence
                     && (raw_count_cmp_absence
+                        || set_rel_raw_absence
                         || (origin.raw
                             && ((self.negative
                                 && matches!(
@@ -1898,44 +2260,15 @@ impl<'ast> Visit<'ast> for Flow {
                 {
                     self.issue("raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness");
                 }
-                let mut method_taint_after_visit: Vec<String> = vec![];
+                let mut method_taint_after_visit: BTreeSet<String> = BTreeSet::new();
                 if self.returns_bool
                     && origin.raw
                     && (origin.membership || origin.filtered || origin.raw_iter || is_direct_raw_iter(&m.receiver))
-                    && matches!(
-                        method.as_str(),
-                        "for_each"
-                            | "try_for_each"
-                            | "inspect"
-                            | "fold"
-                            | "try_fold"
-                            | "rfold"
-                            | "try_rfold"
-                            | "map"
-                            | "and_then"
-                            | "then"
-                            | "map_or"
-                            | "map_or_else"
-                            | "is_some_and"
-                            | "is_none_or"
-                            | "is_ok_and"
-                            | "is_err_and"
-                            | "filter"
-                            | "filter_map"
-                            | "flat_map"
-                            | "any"
-                            | "all"
-                            | "find"
-                            | "find_map"
-                            | "position"
-                            | "rposition"
-                            | "reduce"
-                            | "try_reduce"
-                    )
+                    && is_raw_callback_combinator(method.as_str())
                 {
                     let filtered_or_lookup = origin.membership || origin.filtered;
                     for arg in &m.args {
-                        let effects = scan_branch_effects_expr(arg, &self.bindings);
+                        let effects = scan_branch_effects_expr(arg, &self.bindings, &self.names, &self.self_type);
                         let arg_origin = self.origin(arg);
                         if if filtered_or_lookup {
                             effects.found_non_true_assign || arg_origin.has_mutation
@@ -1988,7 +2321,7 @@ impl<'ast> Visit<'ast> for Flow {
                 if m_origin.prefix && m_origin.membership {
                     self.issue("boolean membership match on retained prefix requires CompleteSet");
                 }
-                let mut match_taint_after_visit: Vec<String> = vec![];
+                let mut match_taint_after_visit: BTreeSet<String> = BTreeSet::new();
                 if self.returns_absence {
                     let is_raw_lookup_match = m_origin.raw
                         && m_origin.membership
@@ -2004,7 +2337,7 @@ impl<'ast> Visit<'ast> for Flow {
                         if self.returns_bool {
                             for arm in &m.arms {
                                 for sub in std::iter::once(arm.body.as_ref()).chain(arm.guard.as_ref().map(|(_, g)| g.as_ref())) {
-                                    let effects = scan_branch_effects_expr(sub, &self.bindings);
+                                    let effects = scan_branch_effects_expr(sub, &self.bindings, &self.names, &self.self_type);
                                     if effects.found_return {
                                         self.issue("absence match on raw collection lookup requires CompleteSet");
                                     }
@@ -2034,7 +2367,7 @@ impl<'ast> Visit<'ast> for Flow {
                         if self.returns_bool {
                             for arm in &m.arms {
                                 for sub in std::iter::once(arm.body.as_ref()).chain(arm.guard.as_ref().map(|(_, g)| g.as_ref())) {
-                                    let effects = scan_branch_effects_expr(sub, &self.bindings);
+                                    let effects = scan_branch_effects_expr(sub, &self.bindings, &self.names, &self.self_type);
                                     if effects.found_return {
                                         self.issue("guarded membership match on raw collection requires CompleteSet");
                                     }
@@ -2058,7 +2391,7 @@ impl<'ast> Visit<'ast> for Flow {
             }
             Expr::ForLoop(f) => {
                 let iter_origin = self.origin(&f.expr);
-                let mut taint_after_visit: Vec<String> = vec![];
+                let mut taint_after_visit: BTreeSet<String> = BTreeSet::new();
                 let filtered_or_lookup = iter_origin.membership || iter_origin.filtered;
                 if self.returns_bool
                     && iter_origin.raw
@@ -2069,7 +2402,7 @@ impl<'ast> Visit<'ast> for Flow {
                             "could_be" | "established" | "directory_matches_reader" | "competing_footers_unreachable"
                         ))
                 {
-                    let effects = scan_branch_effects_block(&f.body, &self.bindings);
+                    let effects = scan_branch_effects_block(&f.body, &self.bindings, &self.names, &self.self_type);
                     if effects.found_return {
                         self.issue("raw absence through early return requires CompleteSet");
                     }
@@ -2089,11 +2422,11 @@ impl<'ast> Visit<'ast> for Flow {
             }
             Expr::While(w) => {
                 let cond_mem = self.cond_membership_origin(&w.cond);
-                let mut taint_after_visit: Vec<String> = vec![];
+                let mut taint_after_visit: BTreeSet<String> = BTreeSet::new();
                 if self.returns_absence {
                     self.check_if_let_raw_absence(&w.cond, None);
                     if self.returns_bool && cond_mem.raw && cond_mem.membership {
-                        let effects = scan_branch_effects_block(&w.body, &self.bindings);
+                        let effects = scan_branch_effects_block(&w.body, &self.bindings, &self.names, &self.self_type);
                         if effects.found_return {
                             self.issue("raw absence through early return requires CompleteSet");
                         }
@@ -2103,7 +2436,19 @@ impl<'ast> Visit<'ast> for Flow {
                         taint_after_visit = effects.assigned_true;
                     }
                 }
-                visit::visit_expr(self, expr);
+                self.scopes.push(HashMap::new());
+                self.visit_expr(&w.cond);
+                self.bind_cond_lets(&w.cond);
+                self.visit_block(&w.body);
+                if let Some(declared) = self.scopes.pop() {
+                    for (name, previous) in declared {
+                        if let Some(origin) = previous {
+                            self.bindings.insert(name, origin);
+                        } else {
+                            self.bindings.remove(&name);
+                        }
+                    }
+                }
                 for name in taint_after_visit {
                     if let Some(existing) = self.bindings.get_mut(&name) {
                         existing.raw = true;
@@ -2121,7 +2466,7 @@ impl<'ast> Visit<'ast> for Flow {
                 if self.returns_absence && i.else_branch.is_some() && cond.raw && cond.membership {
                     self.issue("unmodeled raw-membership if/else polarity requires CompleteSet");
                 }
-                let mut taint_after_visit: Vec<String> = vec![];
+                let mut taint_after_visit: BTreeSet<String> = BTreeSet::new();
                 if self.returns_absence {
                     self.check_if_let_raw_absence(&i.cond, i.else_branch.as_ref().map(|(_, e)| e.as_ref()));
                     if self.returns_bool
@@ -2129,7 +2474,7 @@ impl<'ast> Visit<'ast> for Flow {
                         && cond_mem.membership
                         && !(self.file == "package.rs" && matches!(self.function.as_str(), "could_be" | "established"))
                     {
-                        let effects = scan_branch_effects_block(&i.then_branch, &self.bindings);
+                        let effects = scan_branch_effects_block(&i.then_branch, &self.bindings, &self.names, &self.self_type);
                         if effects.found_return {
                             self.issue("raw absence through early return requires CompleteSet");
                         }
@@ -2142,7 +2487,22 @@ impl<'ast> Visit<'ast> for Flow {
                 if i.else_branch.is_some() && self.conditional_outcome(&i.cond) {
                     self.issue("absence polarity: package lookup if-let/matches else collapse is unsupported; use explicit Resolution arms");
                 }
-                visit::visit_expr(self, expr);
+                self.scopes.push(HashMap::new());
+                self.visit_expr(&i.cond);
+                self.bind_cond_lets(&i.cond);
+                self.visit_block(&i.then_branch);
+                if let Some(declared) = self.scopes.pop() {
+                    for (name, previous) in declared {
+                        if let Some(origin) = previous {
+                            self.bindings.insert(name, origin);
+                        } else {
+                            self.bindings.remove(&name);
+                        }
+                    }
+                }
+                if let Some((_, else_expr)) = &i.else_branch {
+                    self.visit_expr(else_expr);
+                }
                 for name in taint_after_visit {
                     if let Some(existing) = self.bindings.get_mut(&name) {
                         existing.raw |= cond_mem.raw;
@@ -2198,6 +2558,24 @@ impl<'ast> Visit<'ast> for Flow {
                 } else {
                     None
                 };
+                let mut short_circuit_taint: BTreeSet<String> = BTreeSet::new();
+                if self.returns_bool && matches!(b.op, BinOp::And(_) | BinOp::Or(_)) {
+                    let lhs_mem = self.cond_membership_origin(&b.left);
+                    if lhs_mem.raw && lhs_mem.membership {
+                        let effects = scan_branch_effects_expr(&b.right, &self.bindings, &self.names, &self.self_type);
+                        if matches!(b.op, BinOp::And(_)) {
+                            if effects.found_return {
+                                self.issue("raw absence through early return requires CompleteSet");
+                            }
+                            if effects.found_non_true_assign {
+                                self.issue("raw absence through conditional assignment requires CompleteSet");
+                            }
+                            short_circuit_taint = effects.assigned_true;
+                        } else if effects.found_any_return || effects.found_non_true_assign || !effects.assigned_true.is_empty() {
+                            self.issue("raw absence through short-circuit branch requires CompleteSet");
+                        }
+                    }
+                }
                 if let Some(value) = value {
                     let negative = (matches!(b.op, BinOp::Eq(_)) && !value) || (matches!(b.op, BinOp::Ne(_)) && value);
                     if matches!(b.op, BinOp::Eq(_) | BinOp::Ne(_)) {
@@ -2210,6 +2588,13 @@ impl<'ast> Visit<'ast> for Flow {
                     self.issue("unmodeled membership boolean comparison requires CompleteSet");
                 } else {
                     visit::visit_expr(self, expr);
+                }
+                for name in short_circuit_taint {
+                    if let Some(existing) = self.bindings.get_mut(&name) {
+                        existing.raw = true;
+                        existing.membership = true;
+                        existing.bool_membership = true;
+                    }
                 }
             }
             Expr::Closure(cl) => {
@@ -2253,13 +2638,15 @@ impl<'ast> Visit<'ast> for Flow {
             }
             Expr::Macro(m) => self.visit_macro_tokens(&m.mac),
             Expr::Assign(a) => {
-                if let Expr::Path(p) = a.left.as_ref() {
-                    let old = self.origin(&a.left);
+                let next = self.origin(&a.right);
+                if let Some(lhs) = assigned_root_binding(&a.left) {
+                    let old = self.bindings.get(&lhs).cloned().unwrap_or_default();
                     if old.prefix || old.outcome || old.callable.is_some() {
                         self.issue("reassignment of tracked observation/callable provenance is unsupported");
                     }
-                    let next = self.origin(&a.right);
-                    self.bindings.insert(tokens(p), merge_assigned_origin(old, next));
+                    self.bindings.insert(lhs, merge_assigned_origin(old, next));
+                } else if self.returns_bool && next.raw && (next.membership || next.filtered || next.filtered_count) {
+                    self.issue("raw absence through unmodeled assignment destination requires CompleteSet");
                 }
                 visit::visit_expr(self, expr);
             }
@@ -2324,6 +2711,48 @@ fn analyze_with_eval_count(sig: &Signature, block: &Block, names: &Names, file: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_mutator_wrappers_deduplicate_written_variables() {
+        let mut body = String::from("let mut found = false; let mut wrap0 = || found = true;");
+        for i in 1..=14 {
+            let prev = i - 1;
+            body.push_str(&format!(" let mut wrap{i} = || {{ wrap{prev}(); wrap{prev}(); }};"));
+        }
+        let code = format!("fn f() -> bool {{ {body} !found }}");
+        let item: ItemFn = syn::parse_str(&code).unwrap();
+        let names = Names::default();
+        let mut audit = Flow {
+            names,
+            bindings: HashMap::new(),
+            scopes: vec![],
+            issues: vec![],
+            calls: vec![],
+            file: "lib.rs".into(),
+            returns_absence: true,
+            returns_bool: true,
+            function: "f".into(),
+            self_type: String::new(),
+            negative: false,
+            accessors: vec![],
+            scrub_paths: vec![],
+            membership_calls: vec![],
+            scalar_reads: vec![],
+            callable_context: 0,
+            state_depth: 0,
+            state_predicates: vec![],
+            origin_evals: std::cell::Cell::new(0),
+        };
+        for stmt in &item.block.stmts {
+            audit.visit_stmt(stmt);
+        }
+        for i in 0..=14 {
+            let name = format!("wrap{i}");
+            let orig = audit.bindings.get(&name).unwrap_or_else(|| panic!("missing binding {name}"));
+            assert_eq!(orig.mutates_true.len(), 1, "wrap{i} mutates_true must deduplicate to 1 (got {:?})", orig.mutates_true);
+            assert!(orig.mutates_true.contains("found"));
+        }
+    }
 
     #[test]
     fn nested_block_initializers_avoid_exponential_origin_retraversal() {
@@ -2800,6 +3229,102 @@ mod tests {
                 "closure returning local bool set inside if get().is_some() then !lookup()",
                 "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let lookup = || { let mut found = false; if reached.get(x).is_some() { found = true; } found }; !lookup() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
+            (
+                "turbofish Iterator::sum::<usize> == 0",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| Iterator::sum::<usize>(reached.iter().map(|r| usize::from(r == x))) == 0; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "turbofish Iterator::product::<usize> != 0",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| Iterator::product::<usize>(reached.iter().map(|r| usize::from(r != x))) != 0; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "turbofish Iterator::for_each::<_> |= accumulator",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut found = false; Iterator::for_each::<_>(reached.iter(), |r| found |= r == x); !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "iter().map_while callback |= accumulator",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut found = false; reached.iter().map_while(|r| { found |= r == x; Some(()) }).count(); !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "associated Iterator::map_while callback |= accumulator",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut found = false; Iterator::map_while(reached.iter(), |r| { found |= r == x; Some(()) }).count(); !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "iter().skip_while callback |= accumulator",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut found = false; reached.iter().skip_while(|r| { found |= *r == x; true }).count(); !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "iter().flat_map(then_some).count() == 0",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.iter().flat_map(|r| (r == x).then_some(())).count() == 0; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "iter().map(then_some).flatten().count() == 0",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| reached.iter().map(|r| (r == x).then_some(())).flatten().count() == 0; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "parenthesized late assignment (hit) = r.get(x); hit.is_none()",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let hit; (hit) = reached.get(x); hit.is_none() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "tuple field late assignment state.0 = r.get(x); state.0.is_none()",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut state = (None,); state.0 = reached.get(x); state.0.is_none() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "closure tuple field late assignment state.0 = r.get(x) then lookup().is_none()",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let lookup = || { let mut state = (None,); state.0 = reached.get(x); state.0 }; lookup().is_none() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "closure conditional return true on r.get(x).is_some() then !lookup()",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let lookup = || { if reached.get(x).is_some() { return true; } false }; !lookup() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "loop conditional break true on r.get(x).is_some() then !hit",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let hit = loop { if reached.get(x).is_some() { break true; } break false; }; !hit }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "short-circuit && { found = true; true } then !found",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut found = false; let _ = reached.contains(x) && { found = true; true }; !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "short-circuit || { absent = true; true } then absent",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut absent = false; let _ = reached.contains(x) || { absent = true; true }; absent }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "branch-local alias let mut call = mark; call(); inside if get().is_some()",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut found = false; let mut mark = || found = true; if reached.get(x).is_some() { let mut call = mark; call(); } !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "branch-local alias let mut call = mark; call(); inside get().map()",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut found = false; let mut mark = || found = true; reached.get(x).map(|_| { let mut call = mark; call(); }); !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "computed if-selected mutator (if true { mark } else { mark })() inside get().map()",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut found = false; let mut mark = || found = true; reached.get(x).map(|_| (if true { mark } else { mark })()); !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "dereferenced accumulator *p = *p || r == x in raw for loop",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let mut found = false; let p = &mut found; for r in reached.iter() { *p = *p || r == x; } !found }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "associated AtomicBool::fetch_or in raw for loop",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let found = std::sync::atomic::AtomicBool::new(false); for r in reached.iter() { std::sync::atomic::AtomicBool::fetch_or(&found, r == x, std::sync::atomic::Ordering::Relaxed); } !found.load(std::sync::atomic::Ordering::Relaxed) }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "is_disjoint set relation on raw HashSet",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| std::collections::HashSet::from([x.clone()]).is_disjoint(reached); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "negated is_subset set relation on raw HashSet",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| !std::collections::HashSet::from([x.clone()]).is_subset(reached); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "std::iter::empty().chain(reached.iter()).all(r != x)",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| std::iter::empty().chain(reached.iter()).all(|r| r != x); (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "if let Some(hit) = Some(reached.contains(x)) { !hit } else { false }",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| if let Some(hit) = Some(reached.contains(x)) { !hit } else { false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
         ] {
             let (_, issues) = analyze_lib(code);
             assert!(
@@ -2853,6 +3378,14 @@ mod tests {
             (
                 "positive while let over get() early return true",
                 "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { while let Some(_) = reached.get(x) { return true; } false }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "positive late-assigned closure lookup().is_some()",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let lookup = || { let hit; hit = reached.get(x); hit }; lookup().is_some() }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "positive loop conditional break true without negation",
+                "fn f(reached: &HashSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| { let hit = loop { if reached.get(x).is_some() { break true; } break false; }; hit }; (usize::from(reached.contains(id)), usize::from(g(id))) }",
             ),
         ] {
             let (_, issues) = analyze_lib(code);

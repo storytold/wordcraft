@@ -926,6 +926,94 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         'lib.rs',
         lambda s: s + '\nfn closure_return_branch_tainted_bool_neg_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure branch-tainted bool return !lookup test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let lookup = || { let mut found = false; if reached.get(x).is_some() { found = true; } found }; !lookup() }; (usize::from(reached.contains(a)), f(b)) }\n',
     )
+    mutations['turbofish Iterator::sum eq zero inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_turbofish_sum_zero_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure Iterator::sum::<usize> == 0 test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| Iterator::sum::<usize>(reached.iter().map(|r| usize::from(r == x))) == 0; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['turbofish Iterator::product ne zero inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_turbofish_product_ne_zero_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure Iterator::product::<usize> != 0 test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| Iterator::product::<usize>(reached.iter().map(|r| usize::from(r != x))) != 0; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['turbofish Iterator::for_each |= accumulator inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_turbofish_for_each_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure Iterator::for_each::<_> test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; Iterator::for_each::<_>(reached.iter(), |r| found |= r == x); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter map_while |= accumulator inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_map_while_bitor_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure map_while |= test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; reached.iter().map_while(|r| { found |= r == x; Some(()) }).count(); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['associated Iterator::map_while |= accumulator inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_assoc_map_while_bitor_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure Iterator::map_while |= test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; Iterator::map_while(reached.iter(), |r| { found |= r == x; Some(()) }).count(); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter skip_while |= accumulator inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_skip_while_bitor_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure skip_while |= test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; reached.iter().skip_while(|r| { found |= *r == x; true }).count(); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter flat_map count eq zero inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_flat_map_count_zero_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure flat_map().count() == 0 test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.iter().flat_map(|r| (r == x).then_some(())).count() == 0; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter map flatten count eq zero inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_map_flatten_count_zero_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure map().flatten().count() == 0 test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.iter().map(|r| (r == x).then_some(())).flatten().count() == 0; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['parenthesized late assign raw get then is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_paren_late_assign_get_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure (hit) = get() test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let hit; (hit) = reached.get(x); hit.is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['tuple field late assign raw get then is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_tuple_late_assign_get_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure state.0 = get() test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut state = (None,); state.0 = reached.get(x); state.0.is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['closure tuple field late assign raw get then is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_inner_tuple_late_assign_get_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure inner state.0 = get() test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let lookup = || { let mut state = (None,); state.0 = reached.get(x); state.0 }; lookup().is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['closure conditional return true on raw get then negated'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_cond_return_true_neg_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure conditional return true !lookup test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let lookup = || { if reached.get(x).is_some() { return true; } false }; !lookup() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['loop conditional break true on raw get then negated'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_loop_cond_break_true_neg_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure loop break true !hit test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let hit = loop { if reached.get(x).is_some() { break true; } break false; }; !hit }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['short-circuit && assign found true then negated'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_short_circuit_and_assign_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure && { found = true; true } !found test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let _ = reached.contains(x) && { found = true; true }; !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['short-circuit || assign absent true inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_short_circuit_or_assign_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure || { absent = true; true } test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut absent = false; let _ = reached.contains(x) || { absent = true; true }; absent }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['branch-local alias call = mark inside raw if get().is_some()'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_if_local_alias_mark_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure if { let mut call = mark; call(); } test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let mut mark = || found = true; if reached.get(x).is_some() { let mut call = mark; call(); } !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['branch-local alias call = mark inside raw get().map()'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_map_local_alias_mark_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure map(|_| { let mut call = mark; call(); }) test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let mut mark = || found = true; reached.get(x).map(|_| { let mut call = mark; call(); }); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['computed if-selected mutator inside raw get().map()'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_map_if_selected_mark_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure map(|_| (if true { mark } else { mark })()) test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let mut mark = || found = true; reached.get(x).map(|_| (if true { mark } else { mark })()); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['dereferenced accumulator *p = *p || match in raw for loop'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_for_deref_accum_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure for *p = *p || r == x test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let p = &mut found; for r in reached.iter() { *p = *p || r == x; } !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['associated AtomicBool::fetch_or in raw for loop'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_for_atomic_fetch_or_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure for AtomicBool::fetch_or test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let found = std::sync::atomic::AtomicBool::new(false); for r in reached.iter() { std::sync::atomic::AtomicBool::fetch_or(&found, r == x, std::sync::atomic::Ordering::Relaxed); } !found.load(std::sync::atomic::Ordering::Relaxed) }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['HashSet::is_disjoint on raw collection inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_is_disjoint_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure is_disjoint test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| std::collections::HashSet::from([x.clone()]).is_disjoint(reached); (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['if let Some(hit) = Some(raw contains) negated inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_if_let_some_wrap_contains_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure if let Some(hit) = Some(contains) test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| if let Some(hit) = Some(reached.contains(x)) { !hit } else { false }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
     return mutations
 
 
@@ -1206,6 +1294,28 @@ MUTATION_INVENTORY = (
     'local mutator mark() invoked inside raw if get().is_some()',
     'raw iter map sum eq zero inside closure',
     'local closure returning local bool set inside raw if then negated',
+    'turbofish Iterator::sum eq zero inside closure',
+    'turbofish Iterator::product ne zero inside closure',
+    'turbofish Iterator::for_each |= accumulator inside closure',
+    'raw iter map_while |= accumulator inside closure',
+    'associated Iterator::map_while |= accumulator inside closure',
+    'raw iter skip_while |= accumulator inside closure',
+    'raw iter flat_map count eq zero inside closure',
+    'raw iter map flatten count eq zero inside closure',
+    'parenthesized late assign raw get then is_none',
+    'tuple field late assign raw get then is_none',
+    'closure tuple field late assign raw get then is_none',
+    'closure conditional return true on raw get then negated',
+    'loop conditional break true on raw get then negated',
+    'short-circuit && assign found true then negated',
+    'short-circuit || assign absent true inside closure',
+    'branch-local alias call = mark inside raw if get().is_some()',
+    'branch-local alias call = mark inside raw get().map()',
+    'computed if-selected mutator inside raw get().map()',
+    'dereferenced accumulator *p = *p || match in raw for loop',
+    'associated AtomicBool::fetch_or in raw for loop',
+    'HashSet::is_disjoint on raw collection inside closure',
+    'if let Some(hit) = Some(raw contains) negated inside closure',
 )
 POSITIVE_INVENTORY = (
     'body/0',
@@ -1460,6 +1570,28 @@ EXPECTED_REJECTIONS = {
     'local mutator mark() invoked inside raw if get().is_some()': 'lib.rs::closure_if_get_call_mark_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     'raw iter map sum eq zero inside closure': 'lib.rs::closure_iter_map_sum_zero_probe: raw absence through filtered iterator count requires CompleteSet',
     'local closure returning local bool set inside raw if then negated': 'lib.rs::closure_return_branch_tainted_bool_neg_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'turbofish Iterator::sum eq zero inside closure': 'lib.rs::closure_turbofish_sum_zero_probe: raw absence through filtered iterator count requires CompleteSet',
+    'turbofish Iterator::product ne zero inside closure': 'lib.rs::closure_turbofish_product_ne_zero_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'turbofish Iterator::for_each |= accumulator inside closure': 'lib.rs::closure_turbofish_for_each_probe: raw absence through conditional assignment requires CompleteSet',
+    'raw iter map_while |= accumulator inside closure': 'lib.rs::closure_map_while_bitor_probe: raw absence through conditional assignment requires CompleteSet',
+    'associated Iterator::map_while |= accumulator inside closure': 'lib.rs::closure_assoc_map_while_bitor_probe: raw absence through conditional assignment requires CompleteSet',
+    'raw iter skip_while |= accumulator inside closure': 'lib.rs::closure_skip_while_bitor_probe: raw absence through conditional assignment requires CompleteSet',
+    'raw iter flat_map count eq zero inside closure': 'lib.rs::closure_flat_map_count_zero_probe: raw absence through filtered iterator count requires CompleteSet',
+    'raw iter map flatten count eq zero inside closure': 'lib.rs::closure_map_flatten_count_zero_probe: raw absence through filtered iterator count requires CompleteSet',
+    'parenthesized late assign raw get then is_none': 'lib.rs::closure_paren_late_assign_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'tuple field late assign raw get then is_none': 'lib.rs::closure_tuple_late_assign_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'closure tuple field late assign raw get then is_none': 'lib.rs::closure_inner_tuple_late_assign_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'closure conditional return true on raw get then negated': 'lib.rs::closure_cond_return_true_neg_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'loop conditional break true on raw get then negated': 'lib.rs::closure_loop_cond_break_true_neg_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'short-circuit && assign found true then negated': 'lib.rs::closure_short_circuit_and_assign_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'short-circuit || assign absent true inside closure': 'lib.rs::closure_short_circuit_or_assign_probe: raw absence through short-circuit branch requires CompleteSet',
+    'branch-local alias call = mark inside raw if get().is_some()': 'lib.rs::closure_if_local_alias_mark_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'branch-local alias call = mark inside raw get().map()': 'lib.rs::closure_map_local_alias_mark_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'computed if-selected mutator inside raw get().map()': 'lib.rs::closure_map_if_selected_mark_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'dereferenced accumulator *p = *p || match in raw for loop': 'lib.rs::closure_for_deref_accum_probe: raw absence through conditional assignment requires CompleteSet',
+    'associated AtomicBool::fetch_or in raw for loop': 'lib.rs::closure_for_atomic_fetch_or_probe: raw absence through conditional assignment requires CompleteSet',
+    'HashSet::is_disjoint on raw collection inside closure': 'lib.rs::closure_is_disjoint_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'if let Some(hit) = Some(raw contains) negated inside closure': 'lib.rs::closure_if_let_some_wrap_contains_probe: unmodeled raw-membership callable flow requires CompleteSet',
 }
 
 def inventory_check(actual, expected, kind):
@@ -1479,7 +1611,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 217 or inventory_digest() != '7a938c50f55d98b8724619638dec120f46bf66bf95e6d80741ade9ebfdc5a836':
+    if len(MUTATION_INVENTORY) != 239 or inventory_digest() != '99a03fd70de6daea57995100b7d175fbc4601b60d0c91e8ed4bc86162b0fc6d6':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 
