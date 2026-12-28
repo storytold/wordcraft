@@ -1,5 +1,6 @@
 use super::*;
 
+mod compare_drop_cap;
 mod compare_stage0;
 mod compare_tracked_deletions;
 
