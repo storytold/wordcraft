@@ -3179,8 +3179,9 @@ fn eligible_empty_store_items(
     }
     let mut all_empty: std::collections::BTreeSet<PartId> = std::collections::BTreeSet::new();
     for rp in &pkg.rels {
+        let mut rp_unique_cache: Option<bool> = None;
         if pkg_inv_ok {
-            let rp_unique = has_unique_rels_owner(pkg, &rp.name);
+            let rp_unique = *rp_unique_cache.get_or_insert_with(|| has_unique_rels_owner(pkg, &rp.name));
             if !rp_unique || rp.incomplete || !rp.inventory_complete {
                 pkg_inv_ok = false;
                 if !collect_all_empty {
@@ -3199,6 +3200,7 @@ fn eligible_empty_store_items(
                 && rel.target_mode == package::TargetMode::Internal
                 && let Some(target) = &rel.target_abs
                 && is_empty_entry(pkg, target)
+                && *rp_unique_cache.get_or_insert_with(|| has_unique_rels_owner(pkg, &rp.name))
                 && has_unique_rels_owner(pkg, target)
             {
                 all_empty.insert(PartId::new(target));
@@ -3499,7 +3501,11 @@ fn local_binding_eligible_empty_items(
             if eligible_empty_items.contains(item) {
                 continue;
             }
-            if let Some(rp) = package::rels_part(pkg, &rels_part_name(item.as_str())) {
+            let rels_name = rels_part_name(item.as_str());
+            if !has_unique_rels_owner(pkg, &rels_name) {
+                continue;
+            }
+            if let Some(rp) = package::rels_part(pkg, &rels_name) {
                 for rel in &rp.rels {
                     if rel.role.kind() == Some("customXmlProps")
                         && rel.target_mode == package::TargetMode::Internal
@@ -26435,32 +26441,139 @@ mod round5_completeness_tests {
                 }
             }
         }
-        // 24.2 exemption control: `w:contentPart` still exempts `customXml` `text/xml` even when
-        // Pass-1 retained `m` is preserved across Pass-2 recollection.
-        for (zip_label, rev) in [("forward", false), ("reverse", true)] {
-            let bytes = build_zip(
-                vec![
-                    ("[Content_Types].xml", ct_rel_pair.as_str()),
-                    ("_rels/.rels", root_rels.as_str()),
-                    ("word/document.xml", doc_cp_m.as_str()),
-                    ("word/_rels/document.xml.rels", doc_rels_cxml.as_str()),
-                    ("word/m_item.xml", "<item/>"),
-                    ("word/b.xml", b_use_fg.as_str()),
-                    ("word/_rels/b.xml.rels", b_rels_fg_only.as_str()),
-                    ("word/x.xml", x_ref_f.as_str()),
-                    ("word/_rels/x.xml.rels", b_rels_f.as_str()),
-                    ("word/f.xml", ""),
-                    ("word/_rels/f.xml.rels", f_rels.as_str()),
-                    ("word/g.xml", ""),
-                    ("word/_rels/g.xml.rels", f_rels.as_str()),
-                    ("word/pf.xml", pf.as_str()),
-                ],
-                rev,
-            );
-            let report = validate_bytes_limited(&bytes, limits1);
+        // 24.2 / 25.13 exemption control: `w:contentPart` still exempts `customXml` `text/xml`
+        // for both nonempty and zero-byte targets (the zero-byte target keeps `m` live in Pass-1
+        // `rel_ids` so `m` is actually saved in `positive_pass1_used_rels` before Pass 2).
+        for (item_label, item_body) in [("empty target (saved slot)", ""), ("nonempty target", "<item/>")] {
+            for (zip_label, rev) in [("forward", false), ("reverse", true)] {
+                let bytes = build_zip(
+                    vec![
+                        ("[Content_Types].xml", ct_rel_pair.as_str()),
+                        ("_rels/.rels", root_rels.as_str()),
+                        ("word/document.xml", doc_cp_m.as_str()),
+                        ("word/_rels/document.xml.rels", doc_rels_cxml.as_str()),
+                        ("word/m_item.xml", item_body),
+                        ("word/b.xml", b_use_fg.as_str()),
+                        ("word/_rels/b.xml.rels", b_rels_fg_only.as_str()),
+                        ("word/x.xml", x_ref_f.as_str()),
+                        ("word/_rels/x.xml.rels", b_rels_f.as_str()),
+                        ("word/f.xml", ""),
+                        ("word/_rels/f.xml.rels", f_rels.as_str()),
+                        ("word/g.xml", ""),
+                        ("word/_rels/g.xml.rels", f_rels.as_str()),
+                        ("word/pf.xml", pf.as_str()),
+                    ],
+                    rev,
+                );
+                let report = validate_bytes_limited(&bytes, limits1);
+                assert!(
+                    !report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/m_item.xml")),
+                    "24.2/25.13 contentPart exemption control {item_label} ({zip_label}): {report:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn colliding_empty_store_rels_do_not_create_order_dependent_cross_store_mismatch() {
+        const G: &str = "{55555555-0000-0000-0000-000000000000}";
+        const G_OTHER: &str = "{55555555-0000-0000-0000-000000000099}";
+        let root_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/comments.xml" ContentType="{}"/><Override PartName="/word/p0.xml" ContentType="application/xml"/><Override PartName="/word/p1.xml" ContentType="application/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::COMMENTS_CONTENT_TYPE,
+        );
+        let doc_xml = format!(
+            r#"<w:document xmlns:w="{NS_W}"><w:body><w:sdt><w:sdtPr><w:dataBinding w:storeItemID="{G}"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:body></w:document>"#
+        );
+        let doc_rels = relationships(&rel("comments", "comments.xml"));
+        let comments_xml = format!(
+            r#"<w:comments xmlns:w="{NS_W}"><w:comment w:id="0"><w:sdt><w:sdtPr><w:dataBinding w:storeItemID="{G_OTHER}"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:comment></w:comments>"#
+        );
+        let a_rels = relationships(&format!("{}{}", rel("customXml", "e.xml"), rel("customXml", "n.xml")));
+        let n_rels = relationships(&rel("customXmlProps", "p0.xml"));
+        let e_rels_p1 = relationships(&rel("customXmlProps", "p1.xml"));
+        let e_rels_blank = relationships("");
+        let props_g = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{G}"/>"#);
+
+        let build = |e_twins: Vec<(&str, &str)>| {
+            let mut entries = vec![
+                ("[Content_Types].xml", ct.as_str()),
+                ("_rels/.rels", root_rels.as_str()),
+                ("word/document.xml", doc_xml.as_str()),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("word/comments.xml", comments_xml.as_str()),
+                ("word/a.xml", "<root/>"),
+                ("word/_rels/a.xml.rels", a_rels.as_str()),
+                ("word/e.xml", ""),
+                ("word/n.xml", "<item/>"),
+                ("word/_rels/n.xml.rels", n_rels.as_str()),
+                ("word/p0.xml", props_g.as_str()),
+                ("word/p1.xml", props_g.as_str()),
+            ];
+            entries.extend(e_twins);
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, body) in entries {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+
+        // 25.1: Swapping only colliding `word/_rels/e.xml.rels` (links to P1) and blank
+        // `word/_rels/E.xml.rels` must produce identical CT-MISMATCH findings (neither order
+        // may leak an ambiguous twin's GUID into cross-store recovery for N -> P0).
+        let limits1 = Limits { facts: 1, ..Limits::default() };
+        let r_p1_first = validate_bytes_limited(
+            &build(vec![("word/_rels/e.xml.rels", e_rels_p1.as_str()), ("word/_rels/E.xml.rels", e_rels_blank.as_str())]),
+            limits1,
+        );
+        let r_blank_first = validate_bytes_limited(
+            &build(vec![("word/_rels/E.xml.rels", e_rels_blank.as_str()), ("word/_rels/e.xml.rels", e_rels_p1.as_str())]),
+            limits1,
+        );
+        let ct_parts =
+            |r: &Report| -> Vec<Option<String>> { r.findings.iter().filter(|f| f.rule == "CT-MISMATCH").map(|f| f.part.clone()).collect() };
+        assert_eq!(ct_parts(&r_p1_first), ct_parts(&r_blank_first), "25.1: colliding E .rels order must not change CT-MISMATCH findings");
+        assert!(ct_parts(&r_p1_first).is_empty(), "25.1: colliding E .rels must not leak P1's GUID into P0 recovery: {r_p1_first:?}");
+
+        // Control: removing the colliding blank twin makes `word/_rels/e.xml.rels` unique and
+        // recovers both P0 and P1 CT-MISMATCH in both ZIP orders at facts = 1.
+        for rev in [false, true] {
+            let mut entries = vec![
+                ("[Content_Types].xml", ct.as_str()),
+                ("_rels/.rels", root_rels.as_str()),
+                ("word/document.xml", doc_xml.as_str()),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("word/comments.xml", comments_xml.as_str()),
+                ("word/a.xml", "<root/>"),
+                ("word/_rels/a.xml.rels", a_rels.as_str()),
+                ("word/e.xml", ""),
+                ("word/_rels/e.xml.rels", e_rels_p1.as_str()),
+                ("word/n.xml", "<item/>"),
+                ("word/_rels/n.xml.rels", n_rels.as_str()),
+                ("word/p0.xml", props_g.as_str()),
+                ("word/p1.xml", props_g.as_str()),
+            ];
+            if rev {
+                entries.reverse();
+            }
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, body) in entries {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            let report = validate_bytes_limited(&zip.finish().unwrap().into_inner(), limits1);
             assert!(
-                !report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/m_item.xml")),
-                "24.2 contentPart exemption control ({zip_label}): {report:?}"
+                report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/p0.xml")),
+                "25.1 unique control (rev={rev}): P0 must get CT-MISMATCH: {report:?}"
+            );
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/p1.xml")),
+                "25.1 unique control (rev={rev}): P1 must get CT-MISMATCH: {report:?}"
             );
         }
     }
