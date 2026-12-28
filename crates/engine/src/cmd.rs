@@ -144,23 +144,23 @@ pub fn sel_result(s: &Session) -> CmdResult {
     Ok(json!({"anchor": pos_json(&s.sel.anchor), "focus": pos_json(&s.sel.focus)}))
 }
 
-/// The paths the selection covers, without their stories. Only for read-only checks that do not
-/// resolve a paragraph: a disjoint column can span stories, so editing consumers must use
-/// [`selected_positions`] and resolve each paragraph with its own story.
+/// The paths the selection covers, without their stories: those between its ends (not the next
+/// one when it ends at that one's start, #418) or, for whole table cells that aren't one run of
+/// the text (part of a column), just the cells' own. They all lie in the selection's focus story,
+/// so a caller resolves them there; [`selected_positions`] gives each paragraph with its story.
 pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
     selected_positions(s).into_iter().map(|p| p.path).collect()
 }
 
-/// The paragraphs the selection covers, with the story each one belongs to. A disjoint column can
-/// span stories (a body table and a header table at the same cell coordinates), so callers that
-/// edit paragraphs must not resolve every path in the focus story.
+/// The paragraphs the selection covers, with the story each one belongs to: those between its
+/// ends (not the next one when it ends at that one's start, #418) or, for whole table cells that
+/// aren't one run of the text (part of a column), just the cells' own.
 pub fn selected_positions(s: &Session) -> Vec<Pos> {
-    // WordCraft-Nav: a style "Select All Instances" is a disjoint column of paragraphs, not a
-    // table cell range. Honour its segments whatever produced them, so formatting applies only to
-    // the matching paragraphs and not to everything between the first and last instance.
-    if let Some(segs) = s.column_segments() {
-        // Select All on a widely used style can produce thousands of segments. Keep a set of the
-        // already emitted paragraph keys instead of rescanning `out` for every segment.
+    if s.cell_range().is_some()
+        && let Some(segs) = s.column_segments()
+    {
+        // Keep a set of the already emitted paragraph keys instead of rescanning `out` for every
+        // segment.
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<Pos> = Vec::new();
         for (a, _) in segs {
@@ -266,9 +266,10 @@ pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Pa
     Ok(true)
 }
 
-/// Remove the paragraph at `path` when it is empty, carries no section break and another
-/// paragraph follows in the same container: the next paragraph keeps its own properties. Returns
-/// `false`, changing nothing, otherwise.
+/// Remove the paragraph at `path` when it is empty, carries no section break and either another
+/// paragraph follows in the same container (that paragraph keeps its own properties) or a
+/// paragraph precedes it and a table follows (the paragraph stood between them). Returns `false`,
+/// changing nothing, otherwise.
 pub fn remove_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
     let empty = s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none());
     if !empty {

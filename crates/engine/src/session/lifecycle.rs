@@ -143,7 +143,6 @@ impl Session {
             password_rev,
             protect_facts: std::sync::Mutex::new(None),
             format_state: std::sync::Mutex::new(None),
-            style_counts: std::sync::Mutex::new(None),
             ime_body_epoch,
             ime_state_revision: None,
             ime_state_seen: None,

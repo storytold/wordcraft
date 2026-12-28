@@ -51,7 +51,8 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
 
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
 /// the section break on it), `props` the paragraph's own formatting change. If the next
-/// paragraph moves into this path, return how many bytes of this paragraph precede it.
+/// paragraph moves into this path (or, when an empty paragraph between a paragraph and a table
+/// goes away, the table), return how many bytes of this paragraph precede it.
 fn resolve_para(
     s: &mut Session,
     story: StoryRef,
@@ -369,8 +370,9 @@ fn resolved_offset(s: &Session, end: &Pos, resolution: Resolution<'_>) -> usize 
     end.off - removed
 }
 
-/// The next paragraph has moved into `path` (empty removal) or been appended to its surviving
-/// prefix (join). Later siblings, including a table containing an endpoint, shift one block back.
+/// The next block (a paragraph, or a table after an empty paragraph removed between a paragraph
+/// and it) has moved into `path` (empty removal) or the next paragraph been appended to its
+/// surviving prefix (join). Later siblings, including a table containing an endpoint, shift one block back.
 fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, prefix_len: usize, offsets: &mut [usize; 2]) {
     let depth = path.parent().len();
     for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(offsets) {
