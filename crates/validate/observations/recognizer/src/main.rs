@@ -221,7 +221,10 @@ impl Audit {
         self.units.push(json!({"name":name,"header":header,"body":body}));
     }
     fn function(&mut self, sig: &Signature, block: &Block) {
-        let semantic = semantics::analyze(sig, block, &self.names, &self.file, &self.self_type, self.in_unit == 0);
+        let mut fn_names = self.names.clone();
+        let mut fn_templates = self.templates.clone();
+        precollect_names_from_block(block, &mut fn_templates, &mut fn_names, 0);
+        let semantic = semantics::analyze(sig, block, &fn_names, &self.file, &self.self_type, self.in_unit == 0);
         self.units.push(json!({"name":ident(&sig.ident),"header":tokens(sig),"body":tokens(block),"semantic":semantic}));
         self.in_unit += 1;
         self.scope.push(format!("<function {}>", ident(&sig.ident)));
@@ -247,6 +250,9 @@ impl Audit {
         }
         match syn::parse2::<File>(stream) {
             Ok(file) => {
+                for item in &file.items {
+                    self.names.record_item(item);
+                }
                 self.depth += 1;
                 self.visit_file(&file);
                 self.depth -= 1;
@@ -268,7 +274,8 @@ impl Audit {
 impl<'ast> Visit<'ast> for Audit {
     fn visit_block(&mut self, block: &'ast Block) {
         let saved = self.names.clone();
-        self.names.record_block_items(block);
+        let mut block_templates = self.templates.clone();
+        precollect_names_from_block(block, &mut block_templates, &mut self.names, 0);
         visit::visit_block(self, block);
         self.names = saved;
     }
@@ -682,11 +689,57 @@ impl<'ast> Visit<'ast> for Audit {
     }
 }
 
+fn precollect_names_from_items(items: &[Item], templates: &mut HashMap<String, Template>, names: &mut semantics::Names, depth: usize) {
+    if depth >= 32 {
+        return;
+    }
+    for item in items {
+        names.record_item(item);
+        match item {
+            Item::Macro(m) if tokens(&m.mac.path) == "macro_rules" => {
+                if let Some(name) = &m.ident
+                    && let Ok(t) = template(&m.mac)
+                {
+                    templates.insert(ident(name), t);
+                }
+            }
+            Item::Macro(m) => {
+                let name = tokens(&m.mac.path);
+                if let Some(t) = templates.get(&name).cloned()
+                    && let Ok(stream) = instantiate(&t, Some(m.mac.tokens.clone()))
+                    && let Ok(expanded) = syn::parse2::<File>(stream)
+                {
+                    precollect_names_from_items(&expanded.items, templates, names, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn precollect_names_from_block(block: &Block, templates: &mut HashMap<String, Template>, names: &mut semantics::Names, depth: usize) {
+    if depth >= 32 {
+        return;
+    }
+    let items: Vec<Item> = block
+        .stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Item(item) => Some(item.clone()),
+            _ => None,
+        })
+        .collect();
+    precollect_names_from_items(&items, templates, names, depth);
+}
+
 fn audit(name: &str, source: &str, templates: HashMap<String, Template>) -> Check<(Value, HashMap<String, Template>)> {
     let file = syn::parse_file(source).map_err(|e| format!("Rust parse failed: {e}"))?;
+    let mut names = semantics::Names::from_file(&file);
+    let mut pre_templates = templates.clone();
+    precollect_names_from_items(&file.items, &mut pre_templates, &mut names, 0);
     let mut audit = Audit {
         file: name.into(),
-        names: semantics::Names::from_file(&file),
+        names,
         self_type: String::new(),
         error: None,
         units: vec![],
