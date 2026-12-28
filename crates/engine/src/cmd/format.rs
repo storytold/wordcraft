@@ -169,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("format.changeCase", "Change Case", "Home › Font", change_case)
             .key("Shift+F3")
             .params(r#"{"mode"?: "sentence|lower|upper|title|toggle"}"#),
-        CommandSpec::new("format.clear", "Clear All Formatting", "Home › Font", clear),
+        CommandSpec::new("format.clear", "Clear All Formatting", "Home › Font", |s, _| clear(s, false)),
         // Word's Ctrl+Space; ⌘Space is Spotlight, so Word for Mac uses ⌃Space.
         CommandSpec::new("format.resetChar", "Reset Character Formatting", "Home › Font", reset_char).key(super::mac_or("Ctrl+Space", "Mod+Space")),
         CommandSpec::new("format.spacing", "Character Spacing", "Home › Font › Font › Advanced", |s, v| {
@@ -243,7 +243,7 @@ fn selected_text_box(s: &Session) -> Option<(Pos, Pos)> {
 
 /// The non-empty rows of a column selection, if one is active. Of whole cells, every paragraph:
 /// an empty one's mark takes the formatting.
-fn column_rows(s: &Session) -> Option<Vec<(Pos, Pos)>> {
+pub(super) fn column_rows(s: &Session) -> Option<Vec<(Pos, Pos)>> {
     let segs = s.column_segments()?;
     let cells = s.cell_range().is_some();
     let rows: Vec<(Pos, Pos)> = segs
@@ -906,18 +906,35 @@ fn convert_chars(src: &str, mode: &str, para_start: bool, turkic: &[bool]) -> Ve
     out
 }
 
-/// `format.clear` (Clear All Formatting): direct character formatting off and the paragraphs back
-/// to Normal, for the selection or a selected text box's text; at a caret, for what's typed next.
-fn clear(s: &mut Session, _: &Value) -> CmdResult {
-    match selected_text_box(s).or_else(|| target(s)) {
+/// The end of a proper text subrange of one paragraph. At the next paragraph's start,
+/// the selection includes the preceding break. End the character change before the next mark.
+fn partial_paragraph_end(doc: &Document, a: &Pos, b: &Pos) -> Option<Pos> {
+    if a.story != b.story {
+        return None;
+    }
+    let para = doc.para_at(a)?;
+    let end = if a.path == b.path {
+        b.off
+    } else if b.off == 0 && doc.para_paths_in(a, b).len() == 1 {
+        para.len()
+    } else {
+        return None;
+    };
+    (a.off < end && (a.off > 0 || end < para.len())).then(|| Pos { off: end, ..a.clone() })
+}
+
+/// Clear character formatting from the target. Ordinary partial selections keep paragraph
+/// formatting. Each row of a block selection uses the block's paragraph reset behavior.
+pub(super) fn clear(s: &mut Session, reset_paragraphs: bool) -> CmdResult {
+    let text_box = selected_text_box(s);
+    let ordinary_range = !reset_paragraphs && text_box.is_none() && !s.sel.is_collapsed();
+    match text_box.or_else(|| target(s)) {
         Some((a, b)) => {
-            s.doc.format_range(&a, &b, &|c| *c = c.cleared())?;
-            // Clear Formatting also resets the paragraph to Normal.
-            s.doc.format_paragraphs(&a, &b, &|p| {
-                let num = p.numbering;
-                *p = Default::default();
-                p.numbering = num.filter(|_| false);
-            })?;
+            let partial_end = if ordinary_range { partial_paragraph_end(&s.doc, &a, &b) } else { None };
+            s.doc.format_range(&a, partial_end.as_ref().unwrap_or(&b), &|c| *c = c.cleared())?;
+            if partial_end.is_none() {
+                s.doc.format_paragraphs(&a, &b, &|p| *p = Default::default())?;
+            }
         }
         None => {
             s.pending = Some(CharProps::default());

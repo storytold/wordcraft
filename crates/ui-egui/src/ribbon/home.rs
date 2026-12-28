@@ -1,20 +1,22 @@
 use craft::behavior::{EditEvent, IconId, keyed};
 use craft::menu::{CommandRef, RibbonGroup, RibbonRow};
+use craft::theme::Mode;
 use craft::theme::variant::Tone;
 use craft::theme::{Emphasis, Variant};
 use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, Entry, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    ActivateOn, Bind, BodyCx, CollectionEvent, Entry, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
 };
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::{HAlign, TextRun};
+use craft::ui::runtime::env::Env;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use wordcraft_doc::props::Align;
 
-use super::common::{centred_two_rows, icon_only, menu_button, painted_ibeam_over, two_rows};
+use super::common::{centred_two_rows, icon_only, menu_button, two_rows};
 use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
@@ -58,7 +60,6 @@ fn wheel_run_box<R>(
     let run = ui.data(|d| d.get_temp::<WheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
     let mut value = run.as_ref().map_or(current, |run| run.to.as_str()).to_string();
     let (edit, extra) = show(ui, &mut value);
-    painted_ibeam_over(ui, &edit.response);
     // The wheel proposes with a gesture, which commits in a later pass, usually one with no wheel input.
     let (wheeled, enter) = ui.input(|i| {
         let mut wheeled = false;
@@ -207,9 +208,6 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     }
 }
 
-/// The bullets of the Bullet Library, in tile order.
-const BULLETS: [&str; 7] = ["•", "○", "▪", "◆", "➢", "✓", "–"];
-
 /// Change List Level › and Define New Bullet… at the foot of the Bullets drop-down (#2786).
 /// Change List Level is for a paragraph in a list of its own numbering, the one `para.listLevel`
 /// changes (a style's numbering it leaves alone).
@@ -225,33 +223,57 @@ fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "defineBullet"}))).label(tl!("Define New Bullet…").to_string()).show(ui);
 }
 
+/// Whether applying Numbering or Bullets leaves blank paragraphs without a list label.
+fn skip_blank_list_paragraphs_option(ui: &mut Ui, app: &mut WordApp) {
+    let checked = app.session.prefs.skip_blank_list_paragraphs;
+    MenuItem::command(CommandRef::with_params("file.options", json!({"skipBlankListParagraphs": !checked})))
+        .label(tl!("Skip blank paragraphs").to_string())
+        .check(checked)
+        .show(ui);
+}
+
 /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
 fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+    use crate::bullet_library as library;
     MenuItem::heading(tl!("Bullet Library").to_string()).show(ui);
-    let source = keyed(&BULLETS, |c| *c);
+    let dark = Env::of(ui).view().mode() == Mode::Dark;
+    let defs = library::shown(&app.ui.bullet_library);
+    let key = |d: &crate::dialogs_bullet::DefineBulletForm| d.params().to_string();
+    let source = keyed(&defs, key);
     let out = TileGrid::new(tl!("Bullet Library").to_string())
         .caption(CaptionPlace::None)
         .select(SelectMode::None)
         .activate(ActivateOn::Click)
-        .card_columns(BULLETS.len())
+        .card_columns(library::BUILTIN.len())
+        // No wider than its columns: the menu is, and a grid as wide would show more in a row than it has the height for.
+        .sizing(Sizing::Content)
         .thumb_size(ThumbSize::Small)
-        // One row, all shown; the menu's body is the one scroll.
+        // The rows, all shown; the menu's body is the one scroll.
         .natural_height(true)
-        .show_items(ui, &source, &mut |c, _| {
-            let c: &'static str = c;
-            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c)).tooltip(symbol_tip(c, ""))
+        .show_items(ui, &source, &mut |k, _| {
+            let Some(def) = defs.iter().find(|d| key(d) == *k).cloned() else { return Tile::new("") };
+            let (name, tip) = (library::describe(&def, def.ch.clone()), library::describe(&def, symbol_tip(&def.ch, "")));
+            let paint = move |cx: &craft::ui::primitives::ContentPainterCx<'_>, r| {
+                if library::is_builtin(&def) { paint_bullet(cx, r, &def.ch) } else { library::paint(cx, r, &def, dark) }
+            };
+            Tile::new(name).thumb(ThumbAspect::SQUARE, paint).tooltip(tip)
         });
     for event in &out.response.events {
-        if let CollectionEvent::Activate(c) = event {
-            let _ = app.run("para.bullets", json!({"kind": c}));
+        if let CollectionEvent::Activate(k) = event
+            && let Some(def) = defs.iter().find(|d| key(d) == *k)
+        {
+            let (id, params) = library::apply_command(def);
+            let _ = app.run(id, params);
             cx.request_close();
         }
     }
     MenuItem::command(CommandRef::with_params("para.bullets", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
     bullet_list_items(ui, app);
+    Divider::horizontal().show(ui);
+    skip_blank_list_paragraphs_option(ui, app);
 }
 
-/// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
+/// One built-in Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
 fn paint_bullet(cx: &craft::ui::primitives::ContentPainterCx<'_>, r: egui::Rect, c: &str) {
     let ink = cx.ink();
     if c == "➢" {
@@ -418,7 +440,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .icon(crate::icons::spec("effects"))
                         .tooltip(tl!("Text Effects and Typography").to_string());
                     menu_button(ui, face, tl!("Text Effects and Typography").to_string(), None, |ui, cx| text_effects_menu(ui, cx, app));
-                    crate::colors::highlight_split(ui, app, tl!("Text Highlight Color"));
+                    crate::colors::highlighter_split(ui, app, tl!("Text Highlight Color"));
                     crate::colors::font_color_split(ui, app, tl!("Font Color"), Target::cmd("format.color").remember(Remember::FontColor));
                 }
             });
@@ -460,6 +482,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             MenuItem::command(CommandRef::with_params("para.numbering", json!({"off": true})))
                                 .label(tl!("None").to_string())
                                 .show(ui);
+                            Divider::horizontal().show(ui);
+                            skip_blank_list_paragraphs_option(ui, app);
                         })),
                     )
                     .icon(crate::icons::spec("numbering"))
@@ -477,6 +501,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             // reads as its first three levels, number then (translated) style name.
                             for (numbers, k) in [
                                 (["1", "1.1", "1.1.1"], "headings"),
+                                (["1", "1.01", "1.01.01"], "paddedHeadings"),
+                                (["1", "1(a)", "1(a)(1)"], "statute"),
                                 (["Article I.", "Section 1.01", "(a)"], "article"),
                                 (["I.", "A.", "1."], "outlineHeadings"),
                                 (["Chapter 1", "", ""], "chapter"),

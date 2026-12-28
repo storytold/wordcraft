@@ -649,7 +649,7 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
         x += c.adv;
     }
     let font_notice = b.merge_font_notices(cl.clusters.iter().map(|cluster| cluster.font_notice));
-    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, font_notice })
+    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, text_x: 0.0, font_notice })
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of
@@ -751,6 +751,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     let b = Builder {
         env,
         db,
+        exact_lines: matches!(rp.line_spacing, wordcraft_doc::props::LineSpacing::Exactly(_)),
         styles: Vec::new(),
         style_index: Default::default(),
         glyphs: Vec::new(),
