@@ -45,6 +45,8 @@ jobs:
       # Panics keep their file:line; backtraces lose function names.
       dev-strip: true
       cold-build: ${{ github.event_name == 'schedule' }}
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
 
   # The gate deletes the entry its own save replaced. When a push to main saved one during the nightly
   # run, another is left; cache-prune.yml follows pushes only.
