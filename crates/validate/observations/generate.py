@@ -878,6 +878,54 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         'lib.rs',
         lambda s: s + '\nfn closure_cell_set_false_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure Cell::set(false) test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let missing = std::cell::Cell::new(true); if reached.get(x).is_some() { missing.set(false); } missing.get() }; (usize::from(reached.contains(a)), f(b)) }\n',
     )
+    mutations['raw iter map for_each conditional absent false inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_iter_map_for_each_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure iter().map().for_each() test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut absent = true; reached.iter().map(|r| r == x).for_each(|hit| { if hit { absent = false; } }); absent }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['associated Iterator::for_each over raw iter map inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_assoc_iter_map_for_each_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure Iterator::for_each over map test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut absent = true; Iterator::for_each(reached.iter().map(|r| r == x), |hit| { if hit { absent = false; } }); absent }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['for loop over raw iter map |= accumulator negated inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_for_iter_map_bitor_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure for iter().map() |= test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; for hit in reached.iter().map(|r| r == x) { found |= hit; } !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['local closure late assign raw get then is_none'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_late_assign_get_is_none_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure late assign get is_none test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let lookup = || { let hit; hit = reached.get(x); hit }; lookup().is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['local closure late assign raw contains return then negated'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_late_assign_contains_ret_neg_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure late assign contains return !lookup test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let lookup = || { let hit; hit = reached.contains(x); return hit; }; !lookup() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['loop break raw get then is_none inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_loop_break_get_is_none_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure loop break get is_none test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let hit = loop { break reached.get(x); }; hit.is_none() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['unconditional Cell::set in raw for loop then negated'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_for_cell_set_neg_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure for Cell::set test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let found = std::cell::Cell::new(false); for r in reached.iter() { found.set(found.get() || r == x); } !found.get() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['tuple field assign true inside raw if get().is_some()'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_tuple_field_assign_true_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure tuple field state.0 = true test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut state = (false,); if reached.get(x).is_some() { state.0 = true; } !state.0 }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['local mutator mark() invoked inside raw get().map()'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_get_map_call_mark_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure get().map(|_| mark()) test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let mut mark = || found = true; reached.get(x).map(|_| mark()); !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['local mutator mark() invoked inside raw if get().is_some()'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_if_get_call_mark_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure if get().is_some() mark() test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let mut found = false; let mut mark = || found = true; if reached.get(x).is_some() { mark(); } !found }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['raw iter map sum eq zero inside closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_iter_map_sum_zero_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure iter().map().sum() == 0 test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| reached.iter().map(|r| usize::from(r == x)).sum::<usize>() == 0; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
+    mutations['local closure returning local bool set inside raw if then negated'] = (
+        'lib.rs',
+        lambda s: s + '\nfn closure_return_branch_tainted_bool_neg_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, bool) { observation_contract! { rules: "-"; collections: "-"; scope: "closure branch-tainted bool return !lookup test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let lookup = || { let mut found = false; if reached.get(x).is_some() { found = true; } found }; !lookup() }; (usize::from(reached.contains(a)), f(b)) }\n',
+    )
     return mutations
 
 
@@ -1146,6 +1194,18 @@ MUTATION_INVENTORY = (
     'unsupported production module',
     'unsupported trait body',
     'unsupported union item',
+    'raw iter map for_each conditional absent false inside closure',
+    'associated Iterator::for_each over raw iter map inside closure',
+    'for loop over raw iter map |= accumulator negated inside closure',
+    'local closure late assign raw get then is_none',
+    'local closure late assign raw contains return then negated',
+    'loop break raw get then is_none inside closure',
+    'unconditional Cell::set in raw for loop then negated',
+    'tuple field assign true inside raw if get().is_some()',
+    'local mutator mark() invoked inside raw get().map()',
+    'local mutator mark() invoked inside raw if get().is_some()',
+    'raw iter map sum eq zero inside closure',
+    'local closure returning local bool set inside raw if then negated',
 )
 POSITIVE_INVENTORY = (
     'body/0',
@@ -1388,6 +1448,18 @@ EXPECTED_REJECTIONS = {
     'aliased closure passed to get().into_iter().for_each': 'lib.rs::closure_aliased_for_each_mark_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     'raw get().map(|_| found = true) then negated': 'lib.rs::closure_get_map_assign_neg_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     'Cell::set(false) inside raw if get().is_some()': 'lib.rs::closure_cell_set_false_probe: raw absence through conditional assignment requires CompleteSet',
+    'raw iter map for_each conditional absent false inside closure': 'lib.rs::closure_iter_map_for_each_probe: raw absence through conditional assignment requires CompleteSet',
+    'associated Iterator::for_each over raw iter map inside closure': 'lib.rs::closure_assoc_iter_map_for_each_probe: raw absence through conditional assignment requires CompleteSet',
+    'for loop over raw iter map |= accumulator negated inside closure': 'lib.rs::closure_for_iter_map_bitor_probe: raw absence through conditional assignment requires CompleteSet',
+    'local closure late assign raw get then is_none': 'lib.rs::closure_late_assign_get_is_none_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'local closure late assign raw contains return then negated': 'lib.rs::closure_late_assign_contains_ret_neg_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'loop break raw get then is_none inside closure': 'lib.rs::closure_loop_break_get_is_none_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'unconditional Cell::set in raw for loop then negated': 'lib.rs::closure_for_cell_set_neg_probe: raw absence through conditional assignment requires CompleteSet',
+    'tuple field assign true inside raw if get().is_some()': 'lib.rs::closure_tuple_field_assign_true_probe: raw absence through conditional assignment requires CompleteSet',
+    'local mutator mark() invoked inside raw get().map()': 'lib.rs::closure_get_map_call_mark_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'local mutator mark() invoked inside raw if get().is_some()': 'lib.rs::closure_if_get_call_mark_probe: raw absence through a local boolean still requires completeness-carrying evidence',
+    'raw iter map sum eq zero inside closure': 'lib.rs::closure_iter_map_sum_zero_probe: raw absence through filtered iterator count requires CompleteSet',
+    'local closure returning local bool set inside raw if then negated': 'lib.rs::closure_return_branch_tainted_bool_neg_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
 }
 
 def inventory_check(actual, expected, kind):
@@ -1407,7 +1479,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 205 or inventory_digest() != '5d81ce1773c934e6a937c4cbf586447978a8a4600710889117999aa496e7e031':
+    if len(MUTATION_INVENTORY) != 217 or inventory_digest() != '7a938c50f55d98b8724619638dec120f46bf66bf95e6d80741ade9ebfdc5a836':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 
