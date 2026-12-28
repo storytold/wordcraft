@@ -889,6 +889,39 @@ fn activating_the_selected_result_row_ends_the_search_session() {
 }
 
 #[test]
+fn enter_on_the_only_result_ends_the_search_session() {
+    // "worn xx word": "word" has one match, at the end, so Enter and Shift+Enter both wrap
+    // back onto it and the selection does not move. Stepping is explicit navigation all the
+    // same: the next query edit searches from that match, not from where the session
+    // began — the rule a results-row pick already follows.
+    let text = "worn xx word";
+    for (modifiers, key_name) in [(egui::Modifiers::NONE, "Enter"), (egui::Modifiers::SHIFT, "Shift+Enter")] {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), Services::default());
+        app.session.view.nav_pane = true;
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+        h.run_steps(2);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+        h.step();
+        h.event(egui::Event::Text("word".into()));
+        h.run_steps(2);
+        let word = text.find("word").unwrap();
+        assert_eq!(h.state().session.sel.ordered().0.off, word, "{key_name}: the search lands on the only match");
+
+        h.key_press_modifiers(modifiers, egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().session.sel.ordered().0.off, word, "{key_name}: the step wraps back onto the only match");
+
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+        h.step();
+        h.key_press(egui::Key::Backspace);
+        h.run_steps(2);
+        let s = &h.state().session;
+        assert_eq!(s.selected_text(), "wor", "{key_name}");
+        assert_eq!(s.sel.ordered().0.off, word, "{key_name}: the shortened query searches from the match the step left, not back to worn");
+    }
+}
+
+#[test]
 fn find_in_navigation_pane_searches_from_the_selection_and_keeps_the_origin() {
     let text = "Kilns fire clay. Kilns cool. Kilns warm.";
     let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), Services::default());

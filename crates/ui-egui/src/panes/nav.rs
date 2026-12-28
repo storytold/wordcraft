@@ -86,6 +86,10 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         && out.submitted
         && !q.is_empty()
     {
+        // Stepping ends the search session, as following a results-row pick does: the next
+        // query edit starts from where the step lands, not from the origin the search began
+        // at — even when the step wraps back onto the match already selected.
+        clear_origin(app, ui);
         let _ = app.run(step, json!({"text": q}));
         app.nav_results_gen = Some(app.session.find.results_gen);
     }
