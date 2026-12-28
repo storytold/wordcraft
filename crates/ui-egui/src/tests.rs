@@ -1975,8 +1975,45 @@ fn password_retry_restores_the_native_backing_path() {
     let error = a.execute("file.saveAs", json!({"path": alias, "copy": true})).unwrap_err();
     assert!(error.contains("working document"), "{error}");
 
-    let mut other = app();
     let data = wordcraft_engine::cmd::insert::base64_encode(&bytes);
+    for decoded in [false, true] {
+        let mut edited = app();
+        edited.open_native_bytes(&path, &data).unwrap();
+        answer(&mut edited, "sesame");
+        if decoded {
+            advance(&mut edited);
+        }
+        edited.run("text.insert", json!({"text": "my edit"})).unwrap();
+        edited.status = None;
+        advance(&mut edited);
+        assert!(edited.session.path.is_none() && edited.session.dirty);
+        assert!(body_text(&edited).contains("my edit"));
+        assert!(status_text(&edited).is_some_and(|text| text.contains(if decoded { "Save As" } else { "Open the file again" })));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        let mut changed = app();
+        changed.open_native_bytes(&path, &data).unwrap();
+        answer(&mut changed, "sesame");
+        advance(&mut changed);
+        // The second comparison succeeded but its result has not been applied yet.
+        let pending = changed.native_open.as_ref().unwrap();
+        while !pending.check.is_finished() {
+            std::thread::yield_now();
+        }
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.write_all(&[bytes[0] ^ 1]).unwrap();
+        file.set_modified(modified).unwrap();
+        advance(&mut changed);
+        assert!(changed.session.path.is_none() && changed.session.dirty);
+        assert_eq!(std::fs::read(&path).unwrap()[0], bytes[0] ^ 1);
+        std::fs::write(&path, &bytes).unwrap();
+    }
+
+    let mut other = app();
     other.open_native_bytes(&path, &data).unwrap();
     let mut late = app();
     late.open_native_bytes(&path, &data).unwrap();

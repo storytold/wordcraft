@@ -191,11 +191,15 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(25));
         return;
     }
-    if app.session.document_id() != pending.document
-        || app.session.rev() != pending.revision
-        || app.session.password_rev() != pending.password_revision
-        || app.dialog_host.get::<PasswordPrompt>().is_some()
-    {
+    if app.session.document_id() != pending.document || app.dialog_host.get::<PasswordPrompt>().is_some() {
+        return;
+    }
+    if app.session.rev() != pending.revision || app.session.password_rev() != pending.password_revision {
+        if pending.password.is_some() {
+            app.status_long(tl!("The document changed while checking the file. Open the file again."));
+        } else if app.session.path.is_none() {
+            app.status_long(tl!("The document changed while checking the file. Use Save As to choose a destination."));
+        }
         return;
     }
     let NativeOpen { path, password, roots, check, .. } = pending;
