@@ -731,9 +731,11 @@ pub fn autofit_kept_columns(doc: &wordcraft_doc::Document, t: &Table, room: Opti
     }
     scale_to_own_width(t, &mut grid);
     let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
-    // Hidden text takes its room only while it is shown, and the view can change after this.
-    let fits = [false, true].into_iter().all(|show_hidden| {
-        let content = crate::pass::with_measuring_ctx(doc, show_hidden, |ctx| column_content(ctx, t, style.as_ref(), 1, (&grid, None)).0);
+    // Hidden text and field codes take their room only while they are shown, and the view can
+    // change after this.
+    let fits = [(false, false), (true, false), (false, true), (true, true)].into_iter().all(|(show_hidden, field_codes)| {
+        let opts = crate::LayoutOptions { show_hidden, field_codes, ..Default::default() };
+        let content = crate::pass::with_measuring_ctx(doc, &opts, |ctx| column_content(ctx, t, style.as_ref(), 1, (&grid, None)).0);
         content.len() == grid.len() && shortfall(&grid, &content) < 0.01
     });
     fits.then_some(grid)

@@ -727,24 +727,15 @@ fn automatic_sizing_refuses_what_layout_may_size_otherwise() {
     let mut s = autofit_fixture();
     s.doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows[0].cells[0].blocks = vec![word(true)];
     assert_refused(&mut s, "automatic");
-    // A page total is known only once the document is laid out.
-    let mut s = autofit_fixture();
-    let mut p = Paragraph::new();
-    p.insert_object(
-        0,
-        InlineObject::Field {
-            instr: r"NUMPAGES \* CardText".into(),
-            result: "one".into(),
-            locked: false,
-            dirty: false,
-            code: false,
-            form: String::new(),
-        },
-        &CharProps::default(),
-    )
-    .unwrap();
-    s.doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows[0].cells[0].blocks = vec![para_block(p)];
-    assert_refused(&mut s, "automatic");
+    // So does a field's code. A page total is known only once the document is laid out.
+    for instr in [format!("REF {}", "a".repeat(100)), r"NUMPAGES \* CardText".to_string()] {
+        let mut s = autofit_fixture();
+        let mut p = Paragraph::new();
+        let field = InlineObject::Field { instr, result: "one".into(), locked: false, dirty: false, code: false, form: String::new() };
+        p.insert_object(0, field, &CharProps::default()).unwrap();
+        s.doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows[0].cells[0].blocks = vec![para_block(p)];
+        assert_refused(&mut s, "automatic");
+    }
     // A table without a width much wider than its column is shrunk to it.
     let mut s = autofit_fixture();
     for i in [0, 1] {
