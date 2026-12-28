@@ -79,6 +79,7 @@ struct Shaped<'a> {
     drop_cap_w: f32,
     maths: Vec<(usize, Arc<crate::math::MathLayout>)>,
     check_boxes: Vec<usize>,
+    qr_codes: crate::qr::Symbols,
     text_objects: Vec<usize>,
     enclosures: Vec<(usize, Enclosed)>,
     rubies: Vec<RubyLayout>,
@@ -206,6 +207,7 @@ impl<'a> Shaped<'a> {
             drop_cap_w: 0.0,
             maths: Vec::new(),
             check_boxes: Vec::new(),
+            qr_codes: Default::default(),
             text_objects: Vec::new(),
             enclosures: Vec::new(),
             rubies: Vec::new(),
@@ -457,6 +459,10 @@ impl<'a> Shaped<'a> {
                 shaded.shading = Some(FIELD_SHADING);
             }
             self.b.shape_atomic(&field_code_text(instr), slot.start, slot.end, &Arc::new(shaded));
+        } else if !*locked && let Some(symbol) = crate::qr::Symbol::from_field(instr) {
+            let side = symbol.side();
+            self.b.clusters.push(slot.cluster(ClKind::Object(k), side, (side, 0.0)));
+            self.qr_codes.insert(k, Arc::new(symbol));
         } else if *locked && crate::fields::field_name(instr) == "PAGEREF" {
             // A locked page reference keeps its result, as Word prints and exports it.
             self.b.shape_atomic(result, slot.start, slot.end, &linked(rc, instr));
@@ -799,6 +805,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         drop_cap_w,
         maths,
         check_boxes,
+        qr_codes,
         text_objects,
         enclosures,
         rubies,
@@ -830,6 +837,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         drop_cap_w,
         maths,
         check_boxes,
+        qr_codes,
         text_objects,
         rubies,
         displays,

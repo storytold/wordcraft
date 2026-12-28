@@ -98,6 +98,8 @@ pub struct ParaLayout {
     pub maths: Vec<(usize, Arc<crate::math::MathLayout>)>,
     /// The legacy check boxes among its objects (inline objects' indexes).
     pub check_boxes: Vec<usize>,
+    /// Encoded barcode fields by inline object index.
+    pub(crate) qr_codes: crate::qr::Symbols,
     /// Inline objects that hold text (text boxes and shapes with a story): a line of them is not
     /// a line of only pictures, and keeps its font's descent (#2454).
     pub text_objects: Vec<usize>,
