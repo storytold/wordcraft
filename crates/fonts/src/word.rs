@@ -744,7 +744,16 @@ fn remember_list_resolution(db: &FontDb, generation: u64, key: (u64, usize), fam
     result
 }
 
-/// Resolve a single family or a semicolon-separated fallback list.
+/// The first name of a CSS-style list (`Verdana, Geneva, sans-serif`), which some programs write as
+/// one font name. Word draws such text in that font and tries no later name: its PDFs of public
+/// documents (the neurotic_docx_bench fixtures, #12477) have Verdana, Roboto or Helvetica for the 32
+/// lists that start with one of them, and Cambria for a list that starts with a quoted name
+/// (`"Calibri", Arial, sans-serif`), though Calibri and Arial are installed.
+fn comma_list_head(family: &str) -> Option<&str> {
+    family.split_once(',').map(|(first, _)| first.trim()).filter(|first| !first.is_empty())
+}
+
+/// Resolve a single family, a CSS-style list or a semicolon-separated fallback list.
 fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
     if !family.contains(';') {
         let base = if family.trim().eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(family) };
@@ -752,6 +761,8 @@ fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
             (family.to_string(), false, None)
         } else if base != family && db.has_family(base) {
             (base.to_string(), false, None)
+        } else if let Some(first) = comma_list_head(family).filter(|first| db.has_family(first)) {
+            (first.to_string(), false, None)
         } else {
             (substitute(db, base).unwrap_or(crate::FALLBACK_FAMILY).to_string(), true, core_metric_font(base))
         };
@@ -1391,6 +1402,24 @@ mod tests {
 
         assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Arial".to_owned())]), 1);
         assert_eq!(choose("Arial;Source Sans 3"), ("Arial".into(), false, None));
+    }
+
+    /// #12477: a CSS-style list written as one font name is drawn in its first font, as in Word, which
+    /// tries neither the later names nor a quoted one. A font whose own name has the comma wins.
+    #[test]
+    fn a_comma_list_is_drawn_in_its_first_font() {
+        const FACE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        let db = FontDb::test_fonts();
+        let choose = |family: &str| {
+            let (chosen, substituted, _) = resolve_family(&db, family);
+            (chosen, substituted)
+        };
+        assert_eq!(choose("Source Serif 4, Inter, sans-serif"), ("Source Serif 4".into(), false));
+        for other in ["No Such Font, Source Serif 4, serif", "\"Source Serif 4\", Inter, serif", ", Inter"] {
+            assert!(choose(other).1, "{other}");
+        }
+        assert_eq!(db.add_document_fonts(vec![(FACE.to_vec(), "Inter, Bold".to_owned())]), 1);
+        assert_eq!(choose("Inter, Bold"), ("Inter, Bold".into(), false));
     }
 
     /// Semicolon-separated fallback lists resolve to the first installed family, or to a

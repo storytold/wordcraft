@@ -537,6 +537,17 @@ fn an_east_asian_font_is_shown_as_the_face_its_text_is_drawn_in() {
     assert!(crate::cmd::font::east_asian_shown_as(&doc, "JetBrains Mono", "JetBrains Mono").is_none(), "installed");
 }
 
+/// #12477: a CSS-style font list whose first font is installed isn't reported as missing, and a DOCX
+/// save keeps the name as it was.
+#[test]
+fn a_css_font_list_is_drawn_in_its_first_font_and_saved_unchanged() {
+    const LIST: &str = "Source Sans 3, No Such Font, sans-serif";
+    let doc = doc_of(vec![para_in("Text", LIST)]);
+    let loaded = wordcraft_docx::read(&crate::io::save_bytes("out.docx", &doc).unwrap()).unwrap();
+    assert_eq!(loaded.body[0].as_para().unwrap().runs[0].props.font.as_deref(), Some(LIST));
+    assert!(missing_in(loaded).is_empty());
+}
+
 /// A semicolon-separated LibreOffice font fallback list is not reported as missing when any
 /// candidate is installed, and substitutes by candidate family when none is.
 #[test]

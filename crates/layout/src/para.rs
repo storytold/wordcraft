@@ -531,6 +531,12 @@ mod tests {
         assert_eq!(lookup_family(&d, "No Such Roman Font"), MISSING_ROMAN_FONT);
         let installed = wordcraft_fonts::FALLBACK_FAMILY;
         assert_eq!(lookup_family(&d, installed), installed);
+        // A CSS-style list is drawn in its first font (#12477), whatever its class; when that one
+        // isn't installed, as any missing font.
+        let list = format!("{installed}, No Such Font, serif");
+        d.settings.roman_fonts.push(list.clone());
+        assert_eq!(lookup_family(&d, &list), list);
+        assert_eq!(lookup_family(&d, "No Such Font, sans-serif"), lookup_family(&d, "No Such Swiss Font"));
         for kept in ["Wingdings", "Angsana New", "Times New Roman", "Liberation Sans;Arial"] {
             assert_eq!(lookup_family(&d, kept), kept, "{kept}");
         }

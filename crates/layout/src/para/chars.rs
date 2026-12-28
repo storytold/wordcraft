@@ -194,8 +194,8 @@ fn lookup_in<'f>(db: &wordcraft_fonts::FontDb, doc: &'f Document, font: &'f str,
         return font;
     }
     let installed = |f: &str| db.has_family(f) || db.has_family(wordcraft_fonts::word::charset_base_family(f));
-    // A fallback list is there when one of its candidates is.
-    let missing = if font.contains(';') { wordcraft_fonts::word::resolve_in(db, font, false, false).substituted } else { !installed(font) };
+    // A fallback list is there when one of its candidates is, a CSS-style one (`,`) when its first is.
+    let missing = if font.contains([';', ',']) { wordcraft_fonts::word::resolve_in(db, font, false, false).substituted } else { !installed(font) };
     if !missing {
         return font;
     }
