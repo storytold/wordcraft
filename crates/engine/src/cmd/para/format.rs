@@ -1,7 +1,8 @@
 use super::{Align, CmdError, CmdResult, LineSpacing, NumRef, ParaProps, Pos, Session, Value, json, p, sel_result};
 
-/// Resolved paragraph props of the selection: those of the paragraph the caret is in, or of the
-/// last paragraph a selection covers when it ends at the next paragraph's start.
+/// Resolved paragraph props of the selection, with the paragraph's table style as layout does:
+/// those of the paragraph the caret is in, or of the last paragraph a selection covers when it
+/// ends at the next paragraph's start.
 pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
     // A selection ending at the next paragraph's start doesn't format that paragraph (#418), so
     // its state comes from the last paragraph it does cover.
@@ -14,7 +15,10 @@ pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
         at = Pos { path: last, off: 0, ..at };
     }
     let props = s.doc.para_at(&at).map(|p| p.props.clone()).unwrap_or_default();
-    s.doc.styles.resolve_para(&props)
+    // Resolve as layout does, with the table style of the table the paragraph is in: its spacing
+    // and alignment are what the page shows.
+    let table = table_style_para(&s.doc, s.sel.focus.story, &at.path);
+    s.doc.styles.resolve_para_in(&props, table.as_ref())
 }
 
 /// The paragraph formatting of the table style of the table the paragraph at `path` is in, as

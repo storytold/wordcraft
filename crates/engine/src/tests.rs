@@ -15772,6 +15772,26 @@ fn remove_space_after_clears_automatic_spacing_across_the_selection() {
     assert!(spacing(&s, 0).before_auto, "the style's Auto before is kept");
 }
 
+/// The toggles decide between adding and removing space from what the page shows, so with the
+/// paragraph's table style: Table Grid has no space after, and the first click adds it.
+#[test]
+fn spacing_toggles_read_the_spacing_the_table_style_gives() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    assert!(s.sel.focus.path.cell().is_some(), "the caret is in the cell");
+    let shown = |s: &Session| {
+        let (tp, _, _) = s.sel.focus.path.cell().unwrap();
+        let table = s.doc.table(StoryRef::Body, &tp).unwrap();
+        let grid = s.doc.styles.table_style(table.props.style.as_deref().unwrap()).unwrap().para;
+        s.doc.styles.resolve_para_in(&s.doc.para_at(&s.sel.focus).unwrap().props, Some(&grid))
+    };
+    assert_eq!(shown(&s).space_after, 0.0, "Table Grid shows no space after");
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+    assert_eq!(shown(&s).space_after, 8.0, "the first click adds the space");
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+    assert_eq!(shown(&s).space_after, 0.0, "the second click removes it");
+}
+
 /// Spacing in lines (`w:beforeLines`, from WPS Office and East Asian Word files) wins over the
 /// points, so setting the space in points cancels it (`Some(0.0)`, which also beats lines
 /// inherited from the style), as Word does; spacing in lines left alone is kept.
