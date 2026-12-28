@@ -214,9 +214,11 @@ fn a_floating_object_after_trailing_spaces_leaves_them_out_of_the_alignment() {
                 d.insert_object(&Pos::body(0, text.len()), picture(80.0, 40.0, float.clone()), &Default::default()).unwrap();
             }
             let l = lay(&d);
-            let lines = l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.lines.clone()) } else { None });
-            let lines = lines.unwrap();
+            let para = l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.clone()) } else { None });
+            let para = para.unwrap();
+            let lines = &para.lines;
             assert_eq!(lines.len(), 1);
+            assert_eq!(para.caret_limit(0), Some(lines[0].right), "the caret stays at the edge");
             lines[0].cl_left(lines[0].c0).unwrap()
         };
         assert!(left(false) > 100.0, "{align:?}");
