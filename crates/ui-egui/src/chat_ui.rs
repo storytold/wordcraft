@@ -260,15 +260,16 @@ pub fn when(at: i64, now_ms: f64) -> String {
 
 /// The local time zone's offset from UTC (milliseconds): the browser's on the web. The desktop
 /// build shows UTC for messages before today (it reads no time zone database).
-fn local_offset_ms(now: i64) -> i64 {
+fn local_offset_ms(at_ms: i64) -> i64 {
     #[cfg(target_arch = "wasm32")]
     {
-        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(now as f64));
+        let date = js_sys::Date::new(&js_sys::wasm_bindgen::JsValue::from_f64(at_ms as f64));
         let minutes = date.get_timezone_offset();
         if minutes.is_finite() { -(minutes as i64) * 60_000 } else { 0 }
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let _ = at_ms;
         0
     }
 }

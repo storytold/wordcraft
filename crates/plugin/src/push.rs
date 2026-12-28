@@ -115,14 +115,13 @@ fn enqueue(q: &mut VecDeque<Pushed>, bytes: &mut usize, lost: &mut Vec<(String, 
     *bytes = bytes.saturating_add(size);
 }
 
-/// A queued message's approximate footprint (JSON values dominate; small markers are tiny).
+/// A queued message's approximate footprint (JSON values dominate). Control markers are not
+/// payload and take no part in the payload count/byte budgets, so they count as zero.
 fn queued_size(p: &Pushed) -> usize {
-    p.plugin.len()
-        + match &p.incoming {
-            Incoming::Message(v) => serde_json::to_vec(v).map_or(0, |b| b.len()),
-            Incoming::Exited(s) => s.len(),
-            Incoming::Overlong | Incoming::Flood | Incoming::SyncLost => 0,
-        }
+    match &p.incoming {
+        Incoming::Message(v) => p.plugin.len() + serde_json::to_vec(v).map_or(0, |b| b.len()),
+        Incoming::Exited(_) | Incoming::Overlong | Incoming::Flood | Incoming::SyncLost => 0,
+    }
 }
 
 /// Everything pushed since the last call, oldest first.
@@ -226,6 +225,14 @@ mod tests {
         assert!(q.iter().any(|p| matches!(p.incoming, Incoming::Exited(_))));
         assert!(q.iter().any(|p| p.plugin == "org.test.payload"));
         assert_eq!(bytes, queued_size(q.back().unwrap()));
+    }
+
+    #[test]
+    fn rebuilding_queued_bytes_ignores_control_markers() {
+        let marker = Pushed { plugin: "org.test.marker".into(), incoming: Incoming::Exited("a long exit reason".into()), generation: 0 };
+        let message = Pushed { plugin: "org.test.payload".into(), incoming: Incoming::Message(serde_json::json!({"x": 1})), generation: 0 };
+        assert_eq!(queued_size(&marker), 0);
+        assert_eq!(queued_size(&message), message.plugin.len() + serde_json::to_vec(&serde_json::json!({"x": 1})).unwrap().len());
     }
 
     #[test]

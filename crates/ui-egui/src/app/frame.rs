@@ -232,6 +232,9 @@ impl WordApp {
         // dialog, Share). Draw them before hosted dialogs so an open Save Changes prompt keeps
         // the top modal layer when a VBA editor is also open (#8297).
         crate::office_dialog::show(self, ctx);
+        if moved(self) {
+            return;
+        }
         crate::dialogs::host::prepare(self);
         let had_dialogs = !self.dialog_host.is_empty();
         self.dialog_host.run(ui);

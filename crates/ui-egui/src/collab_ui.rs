@@ -447,7 +447,10 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
         ctx.move_to_top(shown.response.layer_id);
         ctx.memory_mut(|m| m.set_modal_layer(shown.response.layer_id));
     }
-    if !open || (in_room && app.session.active_room().is_none()) {
+    // Escape closes Share like the generic dialogs, unless it is closing a popup (a combo box's
+    // list, a colour picker) or hosted dialogs are open above it.
+    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && app.dialog_host.is_empty();
+    if !open || escape || (in_room && app.session.active_room().is_none()) {
         action = Action::Close;
     }
     match action {
@@ -478,22 +481,23 @@ fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool) -> Action {
         ui.label(RichText::new(tl!("Live sessions need a co-editing add-in (a transport). Add one in File › Options › Add-ins.")).color(t.text_dim));
     }
     egui::Grid::new("share_grid").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
-        ui.label(tl!("Connection:"));
+        let connection_label = ui.label(tl!("Connection:"));
         // The id, not the label, is the value: two add-ins may share a label, and the picked one
         // must be the one whose row was chosen. The closed field shows the label.
         let current = d.transports.get(d.transport).map(|(id, _)| id.clone()).unwrap_or_default();
         let options: Vec<Entry<String>> =
             d.transports.iter().map(|(id, label)| Entry::new(id.clone(), label.clone()).closed_label(label.clone())).collect();
         let mut picked = current.clone();
-        ComboBox::new("", Bind::bound(&mut picked), &options).show(ui);
+        let combo = ComboBox::new("", Bind::bound(&mut picked), &options).show(ui);
+        let _ = combo.edit.response.labelled_by(connection_label.id);
         if picked != current
             && let Some(i) = d.transports.iter().position(|(id, _)| *id == picked)
         {
             d.transport = i;
         }
         ui.end_row();
-        ui.label(tl!("Your name:"));
-        ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(240.0));
+        let name_label = ui.label(tl!("Your name:"));
+        ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(240.0)).labelled_by(name_label.id);
         ui.end_row();
         ui.label(tl!("Your colour:"));
         let mut c = color(&d.color);
@@ -502,8 +506,9 @@ fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool) -> Action {
         }
         ui.end_row();
         if d.join {
-            ui.label(tl!("Invitation:"));
-            ui.add(egui::TextEdit::singleline(&mut d.link).desired_width(240.0).hint_text(tl!("Paste the invitation link")));
+            let invitation_label = ui.label(tl!("Invitation:"));
+            ui.add(egui::TextEdit::singleline(&mut d.link).desired_width(240.0).hint_text(tl!("Paste the invitation link")))
+                .labelled_by(invitation_label.id);
             ui.end_row();
         }
     });

@@ -38,6 +38,8 @@ pub const API_METHODS: &[&str] =
 
 /// Most requirement sets and methods kept from a manifest.
 const MAX_REQUIREMENTS: usize = 200;
+/// Most controls kept from one ribbon group or menu in a manifest.
+const MAX_CONTROLS: usize = 200;
 
 /// What an Office add-in may do with the document (`<Permissions>`), weakest first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -580,7 +582,10 @@ fn controls(
             items.push(c);
         }
     }
-    for c in items.into_iter().take(200) {
+    if items.len() > MAX_CONTROLS {
+        return Err(format!("{MANIFEST_FILE}: too many controls in one group ({}, limit {MAX_CONTROLS})", items.len()));
+    }
+    for c in items {
         let Some(action) = c.child("Action") else { continue };
         let what = match action.xsi_type() {
             "ShowTaskpane" => match https_url(&res.get(action.child("SourceLocation"))) {

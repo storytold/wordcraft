@@ -127,7 +127,7 @@ pub fn host_call(s: &mut Session, plugin: &str, method: &str, params: &Value) ->
         "host/message" => {
             let text: String = params.get("text").and_then(Value::as_str).unwrap_or("").chars().take(4000).collect();
             s.status = text.clone();
-            s.ui_requests.push(json!({"status": text}));
+            s.push_ui_request(json!({"status": text}));
             // vbOK: the message doesn't wait for the user yet.
             Ok(json!({"result": 1}))
         }
