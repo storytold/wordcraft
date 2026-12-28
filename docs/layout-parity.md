@@ -362,6 +362,8 @@ The layout used for stored page numbers omits hidden text and does not depend on
 
 ## Revision history
 
+> 2026-12-28 · In the mode 14 cases reported in #6830, a three-line continuation now splits two and one before a continuous section break. A following line sits under the third line. A new two-line paragraph stays together when it starts in the second column. The separate spacing issue is tracked in #6833.
+
 > 2026-12-25 · Checked the two consecutive merges for #9142. [#9090](https://github.com/storytold/wordcraft/commit/a21324bf78a171995d64298c8957c5d329c1eea3) clarified the AutoFit summary and table row for #9077. [#6361](https://github.com/storytold/wordcraft/commit/6f7b8156dc9a13c41239f70621209a868aa74450) added the wrap thresholds for #6316. The test `stale_grid_and_row_totals_have_opposite_half_point_boundaries` checks both AutoFit comparisons at equality.
 > 2026-12-25 · CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).
 > 2026-12-25 · Joined paragraphs keep the full height of a shared line through consecutive hidden marks (#7834).
