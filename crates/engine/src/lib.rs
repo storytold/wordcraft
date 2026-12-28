@@ -8,6 +8,7 @@
 
 pub mod catalog;
 pub mod cmd;
+pub mod custom_dict;
 pub(crate) mod doc_state;
 pub mod file_access;
 pub(crate) mod ime;
@@ -15,7 +16,9 @@ pub mod io;
 mod io_ext;
 pub mod keymap;
 pub(crate) mod locale;
+pub mod malloc_tuning;
 pub mod math_gallery;
+pub mod normal_template;
 pub mod packs;
 pub(crate) mod prefs;
 pub mod print;
@@ -37,7 +40,7 @@ pub use locale::{set_bookmark_error, set_reference_error, system_locale};
 pub use ribbon::RibbonLayout;
 pub use session::{
     CellRange, ColumnBlock, DocInfo, DocState, EditSnapshot, FindState, MathEdit, Prefs, Selection, Session, StylesPaneDock, UNDO_LIST_MAX,
-    ViewState, WindowView, blank_document, next_math_session, set_system_locale,
+    ViewState, WindowView, next_math_session, set_system_locale,
 };
 /// The outcome a command reports for IME receipt classification.
 ///
@@ -82,6 +85,8 @@ pub enum CmdError {
     Params(String),
     #[error("not available: {0}")]
     Disabled(String),
+    #[error("the clipboard is empty")]
+    ClipboardEmpty,
     #[error("{0}")]
     Failed(String),
 }
@@ -182,6 +187,11 @@ pub mod p {
     pub fn str<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
         v.get(k).and_then(Value::as_str)
     }
+    /// Field text with the vertical tab many programs write for a manual line break turned into `\n`:
+    /// the .docx writer cannot hold the vertical tab (#3383).
+    pub fn line_feeds(text: &str) -> String {
+        text.replace('\u{B}', "\n")
+    }
     pub fn req_str<'a>(v: &'a Value, k: &str) -> Result<&'a str, CmdError> {
         str(v, k).ok_or_else(|| CmdError::Params(format!("`{k}` (string) is required")))
     }
@@ -201,6 +211,37 @@ pub mod p {
     }
     pub fn bool(v: &Value, k: &str) -> Option<bool> {
         v.get(k).and_then(Value::as_bool)
+    }
+    /// Check the argument names before editing. A shortcut may supply null instead of an empty object.
+    pub(crate) fn only_keys(v: &Value, allowed: &[&str]) -> Result<(), CmdError> {
+        if v.is_null() {
+            return Ok(());
+        }
+        let args = v.as_object().ok_or_else(|| CmdError::Params("expected a parameter object".into()))?;
+        if let Some(key) = args.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(CmdError::Params(format!("unknown parameter `{key}`")));
+        }
+        Ok(())
+    }
+    /// Read an optional properties object. Unknown non-null keys are refused: the parsed value is
+    /// serialized back, and every non-null input key must be one the value can produce. `None` when
+    /// `k` is absent. A known field set to `null` is accepted and keeps its current value (the
+    /// overlay applies only `Some` fields); an unknown key set to `null` is still ignored.
+    pub fn props<T>(v: &Value, k: &str) -> Result<Option<T>, CmdError>
+    where
+        T: serde::de::DeserializeOwned + serde::Serialize,
+    {
+        let Some(raw) = v.get(k) else { return Ok(None) };
+        let parsed: T = serde_json::from_value(raw.clone()).map_err(|e| CmdError::Params(e.to_string()))?;
+        let normalized = serde_json::to_value(&parsed).map_err(|e| CmdError::Params(e.to_string()))?;
+        if let (Some(input), Some(output)) = (raw.as_object(), normalized.as_object()) {
+            for (key, value) in input {
+                if !value.is_null() && !output.contains_key(key) {
+                    return Err(CmdError::Params(format!("unknown field `{key}` in `{k}`")));
+                }
+            }
+        }
+        Ok(Some(parsed))
     }
     /// The `value` param, or the first positional-ish string.
     pub fn value(v: &Value) -> Option<&Value> {

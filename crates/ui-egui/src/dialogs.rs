@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::WordApp;
 
 mod bookmarks;
+pub(crate) mod chrome;
 mod customize_keyboard;
 mod enclose;
 mod find;
@@ -26,6 +27,7 @@ mod paste_special;
 mod phonetic;
 pub(crate) mod prompts;
 mod search_commands;
+pub(crate) mod set_default;
 mod simple_forms;
 pub(crate) mod style_forms;
 mod styles;
@@ -65,7 +67,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         "enclose" => enclose::open(app, name, params, parent),
         "defineBullet" => dialogs_bullet::open(app, name, params, parent),
         "paragraph" | "asianTypography" => paragraph::open(app, name, params, parent),
-        "tabs" | "borders" | "pageBorders" | "shading" => dialogs_para::open(app, name, params, parent),
+        "paragraphSort" | "tabs" | "borders" | "pageBorders" | "shading" => dialogs_para::open(app, name, params, parent),
         "defineList" | "trackChangesOptions" => dialogs_lists::open(app, name, params, parent),
         "dateTime" | "columns" | "symbol" | "specialCharacters" | "field" | "insertSmartArt" | "changeChartType" | "insertChart" | "chartData"
         | "dropCap" => dialogs_insert::open(app, name, params, parent),
@@ -73,7 +75,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         "link" => link::open(app, name, params, parent),
         "bookmark" | "icons" => bookmarks::open(app, name, params, parent),
         "pasteSpecial" => paste_special::open(app, name, params, parent),
-        "renameDocument" | "insertTable" | "watermark" | "fieldCode" | "editFieldCode" | "tableCellMargins" => {
+        "renameDocument" | "insertTable" | "watermark" | "fieldCode" | "editFieldCode" | "tableCellMargins" | "chartTitle" => {
             simple_forms::open(app, name, params, parent)
         }
         "wordCount" | "zoom" => dialogs_view::open(app, name, params, parent),
@@ -91,7 +93,8 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         // Search opens in the title bar's box when the window shows it; its module decides.
         "commands" => search_commands::open(app, name, params, parent),
         "find" | "replace" | "goto" => find_replace::open(app, name, params, parent),
-        "password" | "encryptPassword" | "discardRecovery" => prompts::open(app, name, params, parent),
+        "password" | "encryptPassword" | "discardRecovery" | "reclaimBackups" => prompts::open(app, name, params, parent),
+        "designSetDefault" | "resetDefaults" => set_default::open(app, name, params, parent),
         "newStyle" | "modifyStyle" => style_forms::open(app, name, params, parent),
         "manageStyles" => styles::open(app, name, params, parent),
         "templates" | "organizer" => dialogs_templates::open(app, name, params, parent),

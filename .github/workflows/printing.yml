@@ -1,4 +1,4 @@
-# Exercise the native print host and all UI tests on PRs; the broad FreeBSD/ARM64 gates
+# Exercise the native print host and all UI tests on Windows and macOS on PRs; the broad FreeBSD/ARM64 gates
 # stay on their existing nightly/release schedule.
 name: Printing
 
@@ -9,6 +9,7 @@ on:
       - 'craft-i18n.rev'
       - 'apps/wordcraft/**'
       - 'apps/wordcraft-web/**'
+      - 'crates/engine/src/file_access.rs'
       - 'crates/ui-egui/**'
       - '.github/workflows/printing.yml'
   push:
@@ -18,6 +19,7 @@ on:
       - 'craft-i18n.rev'
       - 'apps/wordcraft/**'
       - 'apps/wordcraft-web/**'
+      - 'crates/engine/src/file_access.rs'
       - 'crates/ui-egui/**'
       - '.github/workflows/printing.yml'
   workflow_dispatch:
@@ -25,36 +27,47 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR branch cancels its older run. On main the running one finishes, because only
+# a finished gate leg saves the dependency cache; of the runs waiting behind it, the newest is kept.
 concurrency:
   group: printing-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The print host and UI tests on Linux, Windows and macOS, through the suite's shared gate: it
-  # checks out craft-i18n (craft-i18n.rev) and craft-fonts, and installs the Ubuntu packages through
-  # install-apt-packages, which falls back to mirrors outside ubuntu.com (as on 11 Nov 2026).
+  # The print host and UI tests on Windows and macOS, through the suite's shared gate: it checks out
+  # craft-i18n (craft-i18n.rev) and craft-fonts. Linux is not repeated here: ci.yml's gate runs
+  # `cargo xtask ci` there, which already covers fmt, workspace clippy, every test and the wasm build.
   native:
     name: Print
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
-      os: '["ubuntu-24.04","windows-latest","macos-latest"]'
-      timeout-minutes: 90
+      os: '["windows-latest","macos-latest"]'
+      # A Windows gate leg without a cache can take over 90 minutes, and a leg that times out saves none.
+      timeout-minutes: 120
       # The catalogs include CJK interface languages, so the UI tests need the suite's fonts, as in
       # the gate (same commit as ci.yml and release.yml).
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      packages: >-
-        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev
-        libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers
+      craft-fonts-ref: c1db6d1a8ed772191241c3d185e2104be84d8691
       # No nextest: the tests run with cargo test, as before.
       tools: ""
       # Its own cache, apart from ci.yml's gate, which builds the whole workspace.
       cache-version: v1-printing
-      command: |
-        cargo fmt --all -- --check
+      # The lint legs keep no cache: their entries (2.3 GB) do not fit the repository's 10 GB cache
+      # budget beside the gate legs'. A cold lint leg is still shorter than its gate leg.
+      lint-cache: false
+      # Test binaries without debug info: they link faster and shrink to about a third, and panics
+      # keep their file:line.
+      dev-strip: true
+      # Clippy on its own leg beside the tests, off their critical path. fmt is platform-independent
+      # and runs in ci.yml. The web app's wasm build, once: ci.yml's `cargo xtask wasm` checks the
+      # library crates and ui-egui, not apps/wordcraft-web.
+      lint-command: |
         cargo clippy -p wordcraft -p wordcraft-ui-egui --all-targets --locked -- -D warnings
-        cargo test -p wordcraft -p wordcraft-ui-egui --locked
-        # Browser compatibility, once.
-        if [ "$RUNNER_OS" = Linux ]; then
+        if [ "$RUNNER_OS" = macOS ]; then
           cargo check -p wordcraft-web --target wasm32-unknown-unknown --locked
+        fi
+      command: |
+        cargo test -p wordcraft -p wordcraft-ui-egui --locked
+        if [ "$RUNNER_OS" = Windows ]; then
+          cargo test -p wordcraft-engine --lib --locked -- file_access::tests
         fi

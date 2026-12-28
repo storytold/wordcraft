@@ -17,12 +17,14 @@ impl WordApp {
         ui.read_aloud_rate = self.session.read_aloud.rate();
         ui.read_aloud_skip_citations = self.session.read_aloud.skip_citations;
         ui.dark_page = self.session.view.dark_mode;
+        ui.numerals = self.session.view.numeral;
         ui.nav_pane = self.session.view.nav_pane;
         ui.styles_pane_dock = self.session.view.styles_pane_dock;
         ui.check_spelling = self.session.view.proofing;
         ui.keyboard = Shortcuts(self.session.keymap().clone());
         ui.ribbon = self.session.ribbon.clone();
         ui.ink_pens = self.session.view.draw.pens.clone();
+        ui.recent = ui.recent.iter().map(|p| crate::prefs::contract_recent_path(p)).collect();
         ui
     }
 
@@ -35,6 +37,8 @@ impl WordApp {
         self.ui.tab = DEFAULT_TAB.into();
         let recent_fonts = recent_fonts_from(self.ui.font_picker.recent.iter().map(String::as_str));
         self.ui.font_picker.recent = recent_fonts;
+        let mut seen_recent = std::collections::HashSet::with_capacity(self.ui.recent.len());
+        self.ui.recent = self.ui.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
         // Settings from before the theme setting: their dark-mode switch picks Dark or Light.
         if let Some(dark) = self.ui.legacy_dark.take() {
             self.ui.theme = if dark { theme::Appearance::Dark } else { theme::Appearance::Light };
@@ -52,13 +56,22 @@ impl WordApp {
             self.session.author = author;
         }
         self.session.initials = std::mem::take(&mut self.ui.initials).chars().take(wordcraft_engine::cmd::options::MAX_INITIALS_CHARS).collect();
-        for w in std::mem::take(&mut self.ui.dictionary).iter().take(MAX_DICTIONARY) {
-            let w = w.trim();
-            if !w.is_empty() && w.chars().count() <= wordcraft_engine::cmd::options::MAX_WORD_CHARS {
-                wordcraft_engine::proof::add_word(w);
+        // A bound custom dictionary file is the source of truth: `load_user_dictionary` reads it
+        // at start-up. Restoring the `ui.json` copy first would let a missing or unreadable file's
+        // words reach the default `custom-dictionary.txt` on the next Add to Dictionary (#5840).
+        let saved_words = std::mem::take(&mut self.ui.dictionary);
+        if self.ui.editing.custom_dictionary.is_none() {
+            for w in saved_words.iter().take(MAX_DICTIONARY) {
+                let w = w.trim();
+                if !w.is_empty() && w.chars().count() <= wordcraft_engine::cmd::options::MAX_WORD_CHARS {
+                    wordcraft_engine::proof::add_word(w);
+                }
             }
         }
         self.session.prefs = std::mem::take(&mut self.ui.editing);
+        if self.session.prefs.default_zoom.is_some() {
+            self.session.apply_document_zoom();
+        }
         // Check spelling as you type follows the saved preference (#1792).
         self.session.view.proofing = self.session.prefs.check_spelling;
         self.session.view.read_page_color = self.session.prefs.read_page_color;
@@ -69,6 +82,7 @@ impl WordApp {
         self.session.read_aloud.set_rate(self.ui.read_aloud_rate);
         self.session.read_aloud.skip_citations = self.ui.read_aloud_skip_citations;
         self.session.view.dark_mode = self.ui.dark_page;
+        self.session.view.numeral = self.ui.numerals;
         self.session.view.nav_pane = self.ui.nav_pane;
         self.session.view.styles_pane_dock = self.ui.styles_pane_dock;
         self.session.view.proofing = self.ui.check_spelling;
@@ -110,11 +124,15 @@ impl WordApp {
     pub(crate) fn save_prefs_step(&mut self, ctx: &egui::Context) {
         let Some(settings) = self.settings.clone() else { return };
         let current = self.prefs();
-        let result = {
+        let (result, merged) = {
             let mut store = settings.lock();
             store.set(current);
-            store.tick(craft::ui::runtime::motion::now())
+            let result = store.tick(craft::ui::runtime::motion::now());
+            (result, store.take_merged_change().then(|| store.get().clone()))
         };
+        if let Some(merged) = merged {
+            self.take_merged_lists(merged);
+        }
         if let Some(at) = result.next_deadline {
             ctx.request_repaint_after(at.saturating_duration_since(craft::ui::runtime::motion::now()));
         }
@@ -131,17 +149,52 @@ impl WordApp {
     pub(crate) fn flush_prefs(&mut self) -> Option<Result<(), String>> {
         let settings = self.settings.clone()?;
         let current = self.prefs();
-        let mut store = settings.lock();
-        store.set(current);
-        match store.flush() {
+        let (flushed, merged) = {
+            let mut store = settings.lock();
+            store.set(current);
+            let flushed = store.flush();
+            (flushed, store.take_merged_change().then(|| store.get().clone()))
+        };
+        if let Some(merged) = merged {
+            self.take_merged_lists(merged);
+        }
+        match flushed {
             Ok(()) => Some(Ok(())),
             Err(e) => {
-                drop(store);
                 let e = e.to_string();
                 self.status(crate::i18n::fmt(tl!("Could not save the preferences: {error}"), &[("error", e.as_str())]));
                 Some(Err(e))
             }
         }
+    }
+
+    /// Takes the lists that a save merged with another WordCraft process's changes
+    /// ([`craft::settings::SettingsStore::take_merged_change`]): those that [`Prefs`]' merge rule
+    /// merges entry by entry, each as [`WordApp::apply_prefs`] takes it. Without them, the next save
+    /// would write this process's lists over the merged ones and undo the other process's additions
+    /// and removals. Every other setting keeps this process's value. So does the dictionary: its words
+    /// are the spell checker's, one set for the whole process, which Add to Dictionary merges with the
+    /// dictionary file.
+    fn take_merged_lists(&mut self, merged: Prefs) {
+        let mut seen_recent = std::collections::HashSet::with_capacity(merged.recent.len());
+        self.ui.recent = merged.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
+        self.ui.recent_symbols = merged.recent_symbols;
+        self.ui.recent_colors = merged.recent_colors;
+        self.ui.font_picker.recent = recent_fonts_from(merged.font_picker.recent.iter().map(String::as_str));
+        self.ui.font_picker.favorites = merged.font_picker.favorites;
+        self.ui.caption_labels = merged.caption_labels;
+        self.ui.bullet_library = merged.bullet_library;
+        let (ours, theirs) = (&mut self.session.prefs.autocorrect, merged.editing.autocorrect);
+        ours.entries = theirs.entries;
+        ours.removed = theirs.removed;
+        ours.exceptions = theirs.exceptions;
+        ours.exceptions_removed = theirs.exceptions_removed;
+        ours.initial_caps_exceptions = theirs.initial_caps_exceptions;
+        self.session.ribbon.tabs = merged.ribbon.tabs;
+        self.session.ribbon.qat = merged.ribbon.qat;
+        let reg = self.session.registry.clone();
+        self.session.ribbon.retain_known(&reg);
+        self.session.view.draw.pens = merged.ink_pens;
     }
 
     /// The screen mode the document window is in: the one mapping of the view's Full Screen,

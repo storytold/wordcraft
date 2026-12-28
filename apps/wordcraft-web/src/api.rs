@@ -27,6 +27,7 @@ const POLL_MS: i32 = 16;
 pub fn install(ctx: egui::Context) -> Receiver<ControlRequest> {
     let (queue, requests) = channel::<ControlRequest>();
     let request: Request = Rc::new(move |method, params| {
+        let params = super::page_params::control_params(&method, params);
         let (control, reply) = ControlRequest::new(method, params);
         if queue.send(control).is_err() {
             return Box::pin(async { json!({"ok": false, "error": "the app is not running"}) });

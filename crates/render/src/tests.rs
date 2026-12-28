@@ -265,7 +265,7 @@ fn stem_darkening_follows_the_macos_curve() {
     assert_eq!(stem_darkening(f64::NAN), 0.0);
     assert_eq!(stem_darkening(-5.0), 0.0);
     // Small text grows in proportion to its pixel size...
-    assert!((stem_darkening(10.0) - 10.0 * 0.0121 * 2.25 / 2.0).abs() < 1e-9);
+    assert!((stem_darkening(10.0) - 10.0 * 0.0121).abs() < 1e-9);
     // ...body text on a Retina screen hits the 0.3 px cap...
     assert_eq!(stem_darkening(30.0), 0.3);
     assert_eq!(stem_darkening(72.0), 0.3);
@@ -283,12 +283,29 @@ fn text_darkening_adds_ink_on_screen_only() {
     let d = Document::from_text("Marketing analytics lead with twelve years of measurement work.");
     let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
     let plain = render_page(&d, &l.pages[0], 2.0, &RenderOptions::default());
-    let dark = render_page(&d, &l.pages[0], 2.0, &RenderOptions { text_darkening: true, ..Default::default() });
+    let dark = render_page(&d, &l.pages[0], 2.0, &RenderOptions { text_darkening: 1.0, ..Default::default() });
     let (a, b) = (ink(&plain), ink(&dark));
     // About 0.3 px more on every edge of an 11 pt line at 2x: clearly more ink, not bold.
     assert!(b as f64 > a as f64 * 1.08 && (b as f64) < a as f64 * 1.6, "plain {a}, darkened {b}");
     // Off by default: exports and thumbnails are untouched.
-    assert!(!RenderOptions::default().text_darkening);
+    assert_eq!(RenderOptions::default().text_darkening, 0.0);
+}
+
+#[test]
+fn text_darkening_is_a_strength() {
+    let d = Document::from_text("Marketing analytics lead with twelve years of measurement work.");
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let at = |strength: f32| ink(&render_page(&d, &l.pages[0], 2.0, &RenderOptions { text_darkening: strength, ..Default::default() }));
+    // The system's lighter, default and stronger steps each add ink.
+    let (none, light, default, strong) = (at(0.0), at(0.5), at(1.0), at(1.5));
+    assert!(none < light && light < default && default < strong, "{none} {light} {default} {strong}");
+    assert_eq!(none, ink(&render_page(&d, &l.pages[0], 2.0, &RenderOptions::default())));
+    // No more than twice the default, and junk is no darkening at all.
+    assert_eq!(at(2.0), at(50.0));
+    assert_eq!(at(2.0), at(f32::INFINITY.min(f32::MAX)));
+    for junk in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+        assert_eq!(at(junk), none, "{junk}");
+    }
 }
 
 /// Inked pixels that are only partly covered (grey): an edge between two pixel rows.
@@ -301,6 +318,315 @@ fn ink_columns(img: &Rendered) -> (usize, usize) {
     let w = img.width as usize;
     let inked: Vec<usize> = img.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[0] < 250).map(|(i, _)| i % w.max(1)).collect();
     (inked.iter().copied().min().unwrap_or(0), inked.iter().copied().max().unwrap_or(0))
+}
+
+/// The first and last pixel rows with any ink.
+fn ink_row_span(img: &Rendered) -> (usize, usize) {
+    let w = img.width as usize;
+    let inked: Vec<usize> = img.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[0] < 250).map(|(i, _)| i / w.max(1)).collect();
+    (inked.iter().copied().min().unwrap_or(0), inked.iter().copied().max().unwrap_or(0))
+}
+
+/// One line of flat-footed capitals in a bundled face: no letter dips under the baseline.
+fn flat_capitals() -> (Document, wordcraft_layout::DocLayout) {
+    let mut d = Document::from_text("THE FELT HILT FILE LIFT HEFT TILT");
+    let styles = std::sync::Arc::make_mut(&mut d.styles);
+    styles.default_chr.font = Some("Source Sans 3".into());
+    styles.default_chr.size = Some(12.0);
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    (d, l)
+}
+
+#[test]
+fn a_snapped_baseline_ends_the_letters_on_a_whole_pixel_row() {
+    let (d, l) = flat_capitals();
+    let snap = RenderOptions { baseline_snap: true, ..Default::default() };
+    // Scales that put the baseline at different places between two pixel rows.
+    let mut sharper = 0;
+    for scale in [1.0, 1.25, 1.45, 96.0 / 72.0 * 1.45, 2.0, 2.3] {
+        let plain = render_page(&d, &l.pages[0], scale, &RenderOptions::default());
+        let snapped = render_page(&d, &l.pages[0], scale, &snap);
+        // The row under the letters' feet: all of it white once the baseline is on a pixel
+        // boundary, where the unsnapped feet leave a grey row or end a row early.
+        let (_, foot) = ink_row_span(&snapped);
+        let w = snapped.width as usize;
+        let foot_row = &snapped.pixels[foot * w * 4..(foot + 1) * w * 4];
+        let darkest = foot_row.as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap_or(255);
+        assert!(darkest < 16, "scale {scale}: the feet fill their last row (darkest pixel {darkest})");
+        let (g0, g1) = (grey(&plain), grey(&snapped));
+        assert!(g1 <= g0, "scale {scale}: grey pixels: plain {g0}, snapped {g1}");
+        sharper += usize::from(g1 < g0);
+        // The same weight, and nothing moves sideways.
+        let (a, b) = (ink(&plain), ink(&snapped));
+        assert!((b as f64 - a as f64).abs() < a as f64 * 0.02, "scale {scale}: ink: plain {a}, snapped {b}");
+        assert_eq!(ink_columns(&plain), ink_columns(&snapped), "scale {scale}");
+        // No more than half a pixel up or down.
+        let ((t0, b0), (t1, b1)) = (ink_row_span(&plain), ink_row_span(&snapped));
+        assert!(t0.abs_diff(t1) <= 1 && b0.abs_diff(b1) <= 1, "scale {scale}: plain {t0}..{b0}, snapped {t1}..{b1}");
+    }
+    assert!(sharper >= 3, "snapping sharpened {sharper} of 6 scales");
+    // Off by default: exports and thumbnails are untouched.
+    assert!(!RenderOptions::default().baseline_snap);
+}
+
+#[test]
+fn rotated_views_keep_their_baselines() {
+    let (d, l) = flat_capitals();
+    let snap = RenderOptions { baseline_snap: true, ..Default::default() };
+    let view = Affine::translate((300.0, -50.0)) * Affine::rotate(0.3) * Affine::scale(1.9);
+    let plain = render_region(&d, &l.pages[0], 600, 300, view, &RenderOptions::default());
+    assert!(ink(&plain) > 0);
+    assert_eq!(plain.pixels, render_region(&d, &l.pages[0], 600, 300, view, &snap).pixels);
+}
+
+#[test]
+fn darkening_thickens_stems_and_leaves_the_tops_and_feet_of_letters_alone() {
+    let (d, l) = flat_capitals();
+    let snap = RenderOptions { baseline_snap: true, ..Default::default() };
+    let dark = RenderOptions { text_darkening: 1.0, ..snap.clone() };
+    for scale in [1.0, 1.45, 2.0] {
+        let plain = render_page(&d, &l.pages[0], scale, &snap);
+        let darkened = render_page(&d, &l.pages[0], scale, &dark);
+        // More ink, in the same pixel rows: nothing is added above the letters or under them
+        // (the stroke this replaces put a third of a pixel of grey on both).
+        assert!(ink(&darkened) as f64 > ink(&plain) as f64 * 1.05, "scale {scale}");
+        assert_eq!(ink_row_span(&plain), ink_row_span(&darkened), "scale {scale}");
+        // Sideways, less than a pixel each way.
+        let ((l0, r0), (l1, r1)) = (ink_columns(&plain), ink_columns(&darkened));
+        assert!(l1 <= l0 && l0 - l1 <= 1 && r1 >= r0 && r1 - r0 <= 1, "scale {scale}: plain {l0}..{r0}, darkened {l1}..{r1}");
+    }
+}
+
+#[test]
+fn widening_moves_edges_sideways_away_from_the_ink() {
+    // A 10 x 10 square with a 4 x 4 hole, the hole running the other way round.
+    let mut ring = kurbo::Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1);
+    ring.move_to((3.0, 3.0));
+    for p in [(3.0, 7.0), (7.0, 7.0), (7.0, 3.0)] {
+        ring.line_to(p);
+    }
+    ring.close_path();
+    for path in [ring.clone(), ring.reverse_subpaths()] {
+        let wide = widened(&path, 0.5);
+        // The square is 1 wider and the hole 1 narrower; neither is any taller.
+        let b = wide.bounding_box();
+        assert_eq!((b.x0, b.x1, b.y0, b.y1), (-0.5, 10.5, 0.0, 10.0));
+        assert!((wide.area().abs() - (11.0 * 10.0 - 3.0 * 4.0)).abs() < 1e-9, "{}", wide.area());
+        assert_eq!(wide.elements().len(), path.elements().len());
+    }
+    // A round shape: wider, no taller, and its top and bottom points stay put.
+    let disc = kurbo::Circle::new((0.0, 0.0), 5.0).to_path(1e-3);
+    let b = widened(&disc, 0.25).bounding_box();
+    assert!((b.width() - 10.5).abs() < 0.02 && (b.height() - 10.0).abs() < 0.02, "{b:?}");
+    // Nothing to widen, or nothing to widen by: the path comes back as it was.
+    let line = BezPath::from_vec(vec![kurbo::PathEl::MoveTo((0.0, 0.0).into()), kurbo::PathEl::LineTo((5.0, 5.0).into())]);
+    for (path, d) in [(&line, 0.5), (&ring, 0.0), (&ring, -1.0), (&ring, f64::NAN), (&ring, f64::INFINITY), (&BezPath::new(), 0.5)] {
+        assert_eq!(widened(path, d).elements(), path.elements(), "{d}");
+    }
+    // Hostile outlines don't panic: points that aren't numbers, and one point repeated.
+    let mut odd = BezPath::new();
+    odd.move_to((f64::NAN, 0.0));
+    odd.line_to((1.0, f64::INFINITY));
+    odd.quad_to((2.0, 2.0), (0.0, 0.0));
+    let _ = widened(&odd, 0.5);
+    let mut same = BezPath::new();
+    same.move_to((1.0, 1.0));
+    for _ in 0..50 {
+        same.line_to((1.0, 1.0));
+    }
+    same.line_to((4.0, 1.0));
+    same.line_to((4.0, 5.0));
+    same.close_path();
+    assert_eq!(widened(&same, 0.5).elements().len(), same.elements().len());
+}
+
+/// The sum of one colour channel's distance from white.
+fn channel_ink(img: &Rendered, channel: usize) -> u64 {
+    img.pixels.as_chunks::<4>().0.iter().map(|p| 255 - p[channel] as u64).sum()
+}
+
+#[test]
+fn lcd_text_takes_each_channel_from_around_its_own_stripe() {
+    let d = Document::from_text("Nobody has assembled this board yet. Italic and round strokes gain the most.");
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let (w, h) = (700, 200);
+    let view = Affine::scale(1.25);
+    let lcd = |order| RenderOptions { lcd: Some(order), ..Default::default() };
+    let grey = render_region(&d, &l.pages[0], w, h, view, &RenderOptions::default());
+    let rgb = render_region(&d, &l.pages[0], w, h, view, &lcd(LcdOrder::Rgb));
+    let bgr = render_region(&d, &l.pages[0], w, h, view, &lcd(LcdOrder::Bgr));
+    assert!(ink(&grey) > 0);
+    // The page a third of a pixel to the right and to the left, in greyscale.
+    let moved = |dx: f64| render_region(&d, &l.pages[0], w, h, Affine::translate((dx, 0.0)) * view, &RenderOptions::default());
+    let (right, left) = (moved(1.0 / 3.0), moved(-1.0 / 3.0));
+    let mut coloured = 0;
+    let rasters = [&grey, &rgb, &bgr, &right, &left].map(|r| r.pixels.as_chunks::<4>().0);
+    for i in 0..rasters[0].len() {
+        let [g, c, m, r, l] = rasters.map(|px| px[i]);
+        // Green sits in the middle of the pixel: it and the alpha are the greyscale raster's.
+        assert_eq!((c[1], c[3]), (g[1], g[3]));
+        // Red is what a pixel a third to the left would see, blue a third to the right.
+        assert_eq!((c[0], c[2]), (r[0], l[2]), "pixel {i}");
+        // BGR stripes are the mirror image.
+        assert_eq!((m[0], m[1], m[2], m[3]), (c[2], c[1], c[0], c[3]));
+        coloured += usize::from(c[0] != c[2]);
+    }
+    assert!(coloured > 200, "{coloured} pixels have red and blue apart");
+    // No colour cast: each channel carries the same ink, to within a hundredth.
+    let [r, g, b] = [0, 1, 2].map(|c| channel_ink(&rgb, c) as f64);
+    assert!((r - g).abs() < g * 0.01 && (b - g).abs() < g * 0.01, "{r} {g} {b}");
+    // Off by default: exports and thumbnails are untouched.
+    assert_eq!(RenderOptions::default().lcd, None);
+}
+
+#[test]
+fn lcd_changes_nothing_but_text() {
+    let lcd = RenderOptions { lcd: Some(LcdOrder::Rgb), ..Default::default() };
+    // A page with no text: the same raster, from one pass.
+    let mut blank = Document::from_text("");
+    blank.settings.page_color = Some(Rgb(0x20, 0x60, 0xA0));
+    let l = layout(&blank, &mut LayoutCache::new(), &LayoutOptions::default());
+    assert_eq!(render_page(&blank, &l.pages[0], 0.5, &lcd).pixels, render_page(&blank, &l.pages[0], 0.5, &RenderOptions::default()).pixels);
+    // A page with text on a page colour: pixels differ only where the text is.
+    let mut d = Document::from_text("Coloured paper under one line of text.");
+    d.settings.page_color = Some(Rgb(0xFF, 0xF0, 0xC0));
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let (grey, sub) = (render_page(&d, &l.pages[0], 1.25, &RenderOptions::default()), render_page(&d, &l.pages[0], 1.25, &lcd));
+    let w = grey.width as usize;
+    let paper = grey.pixels[..4].to_vec();
+    let inked: Vec<usize> = grey.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[..] != paper[..]).map(|(i, _)| i).collect();
+    let (top, bottom) = (inked.iter().map(|i| i / w).min().unwrap(), inked.iter().map(|i| i / w).max().unwrap());
+    let (first, last) = (inked.iter().map(|i| i % w).min().unwrap(), inked.iter().map(|i| i % w).max().unwrap());
+    let mut changed = 0;
+    for (i, (a, b)) in grey.pixels.as_chunks::<4>().0.iter().zip(sub.pixels.as_chunks::<4>().0).enumerate() {
+        if a != b {
+            changed += 1;
+            let (x, y) = (i % w, i / w);
+            assert!((top..=bottom).contains(&y) && x + 1 >= first && x <= last + 1, "pixel {x},{y} is outside the text");
+        }
+    }
+    assert!(changed > 50, "{changed}");
+}
+
+#[test]
+fn lcd_channels_never_exceed_the_alpha() {
+    // Premultiplied pixels: a colour above its alpha would be brighter than white.
+    let mut px = vec![10, 20, 30, 40, 200, 200, 200, 255];
+    take_lcd_channels(&mut px, &[90, 0, 0, 255, 7, 0, 0, 255], &[0, 0, 80, 255, 0, 0, 9, 255]);
+    assert_eq!(px, [40, 20, 40, 40, 7, 200, 9, 255]);
+    // Rasters of other sizes leave the rest alone and don't panic.
+    let mut px = vec![1, 2, 3, 255, 4, 5, 6, 255, 9];
+    take_lcd_channels(&mut px, &[50, 0, 0, 255], &[]);
+    assert_eq!(px, [1, 2, 3, 255, 4, 5, 6, 255, 9]);
+}
+
+/// The glyph runs of `text` in a bundled face at 12 pt, as the page draws them, each changed by
+/// `change`; and the area they are in.
+fn glyph_runs(text: &str, change: impl Fn(&mut Draw)) -> (Document, Vec<Draw>, wordcraft_geom::Rect) {
+    let mut d = Document::from_text(text);
+    let styles = std::sync::Arc::make_mut(&mut d.styles);
+    styles.default_chr.font = Some("Source Sans 3".into());
+    styles.default_chr.size = Some(12.0);
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let mut runs: Vec<Draw> = page_layers(&d, page, &DisplayOptions::default())
+        .into_iter()
+        .flat_map(|(_, items)| items)
+        .filter(|it| matches!(it, Draw::Glyphs { .. }))
+        .collect();
+    assert!(!runs.is_empty());
+    runs.iter_mut().for_each(change);
+    (d, runs, wordcraft_geom::Rect::new(0.0, 0.0, page.w, 200.0))
+}
+
+/// How much is drawn on nothing: the sum of the pixels' opacity.
+fn opacity(img: &Rendered) -> u64 {
+    img.pixels.as_chunks::<4>().0.iter().map(|p| p[3] as u64).sum()
+}
+
+#[test]
+fn synthetic_bold_is_darkened_too() {
+    // A face with no bold of its own is made bold by stroking its outlines. The stroke reaches
+    // further than the darkening does, so it has to stroke the darkened outline: the darkening
+    // then moves the bold text's edges as far as the regular text's, and adds about as much ink.
+    let added = |bold: bool, scale: f32| {
+        let (d, runs, area) = glyph_runs("Bold made by stroking the outline", |run| {
+            if let Draw::Glyphs { synth_bold, .. } = run {
+                *synth_bold = bold;
+            }
+        });
+        let dark = RenderOptions { text_darkening: 1.0, ..Default::default() };
+        let (plain, darkened) =
+            (opacity(&render_items(&d, &runs, area, scale, &RenderOptions::default())), opacity(&render_items(&d, &runs, area, scale, &dark)));
+        assert!(plain > 0 && darkened > plain, "bold {bold}: plain {plain}, darkened {darkened}");
+        (darkened - plain) as f64
+    };
+    for scale in [1.0, 2.0] {
+        let (regular, bold) = (added(false, scale), added(true, scale));
+        assert!(bold > regular * 0.75, "scale {scale}: ink added: {regular} regular, {bold} bold");
+    }
+}
+
+#[test]
+fn stretched_hinted_text_is_darkened_as_far_as_unstretched() {
+    // One letter, hinted, at its own width and scaled to 400 % (`w:w`): the darkening moves each
+    // edge the same distance on screen, so it adds about the same ink to both.
+    let added = |stretch: f32| {
+        let (d, runs, area) = glyph_runs("H", |run| {
+            if let Draw::Glyphs { x_scale, .. } = run {
+                *x_scale = stretch;
+            }
+        });
+        let hint = RenderOptions { hinting: true, ..Default::default() };
+        let dark = RenderOptions { text_darkening: 1.0, ..hint.clone() };
+        let (plain, darkened) = (opacity(&render_items(&d, &runs, area, 2.0, &hint)), opacity(&render_items(&d, &runs, area, 2.0, &dark)));
+        assert!(darkened > plain, "stretch {stretch}: plain {plain}, darkened {darkened}");
+        (darkened - plain) as f64
+    };
+    let (own, stretched) = (added(1.0), added(4.0));
+    assert!(stretched < own * 1.5 && stretched > own * 0.6, "ink added: {own} unstretched, {stretched} stretched");
+    // The conversion itself: a widening of `px` device pixels, in outline units, is `px` again
+    // once the outline is on screen.
+    for (hinted, font_px, stretch) in [(true, 0.02, 1.0), (true, 0.02, 4.0), (false, 0.02, 1.0), (false, 0.02, 4.0)] {
+        let on_screen = if hinted { stretch } else { font_px * stretch };
+        assert!((0.25 / widen_unit(hinted, font_px, stretch) * on_screen - 0.25).abs() < 1e-12, "{hinted} {stretch}");
+    }
+}
+
+#[test]
+fn an_area_rendered_to_a_pixel_size_fills_it_and_keeps_its_text_on_the_grid() {
+    let (d, l) = flat_capitals();
+    let page = &l.pages[0];
+    let area = wordcraft_geom::Rect::new(0.0, 0.0, page.w, page.h);
+    let snap = RenderOptions { baseline_snap: true, ..Default::default() };
+    // A page 1746.155 × 2469.544 pixels at its scale, made 1746 × 2470: a pixel in two thousand off each way.
+    let scale = 1746.155 / page.w;
+    let (w, h) = (1746, (page.h * scale).round() as u32 + 1);
+    let exact = render_area_to(&d, page, area, w, h, &snap);
+    assert_eq!((exact.width, exact.height), (w, h));
+    // One scale gives the next whole pixel up each way: not the size asked for.
+    let up = render_area(&d, page, area, scale, &snap);
+    assert_eq!(up.width, 1747);
+    // The text is as it is at the page's own scale, feet on a whole pixel row: scaled that little differently
+    // across and down, the page is still upright.
+    let foot_is_dark = |img: &Rendered| {
+        let (_, foot) = ink_row_span(img);
+        let w = img.width as usize;
+        img.pixels[foot * w * 4..(foot + 1) * w * 4].as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap_or(255) < 16
+    };
+    assert!(foot_is_dark(&exact) && foot_is_dark(&up));
+    assert!(is_upright(Affine::scale_non_uniform(2.0, 2.002)) && is_upright(Affine::scale_non_uniform(2.933, 2.9334)));
+    assert!(!is_upright(Affine::scale_non_uniform(2.0, 2.01)));
+    // Hostile sizes and areas: clamped, never a panic.
+    for (area, w, h) in [
+        (wordcraft_geom::Rect::new(0.0, 0.0, 0.0, 0.0), 10, 10),
+        (wordcraft_geom::Rect::new(f32::NAN, f32::INFINITY, f32::NAN, -5.0), 10, 10),
+        (area, 0, 0),
+        (area, u32::MAX, 3),
+    ] {
+        let img = render_area_to(&d, page, area, w, h, &snap);
+        assert!(img.width >= 1 && img.height >= 1 && img.pixels.len() == img.width as usize * img.height as usize * 4);
+    }
 }
 
 #[test]
@@ -383,6 +709,26 @@ fn page_picture_is_painted_behind_the_text() {
     let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
     let img = render_page(&d, &l.pages[0], 1.0, &RenderOptions::default());
     assert_eq!(&img.pixels[0..3], &[255, 255, 255]);
+}
+
+/// A tiled page picture repeats at its natural size at any zoom, also when it is kept reduced
+/// by a step that does not divide its sides (101 px at half size: a tile every 37.875 px).
+#[test]
+fn tiled_page_picture_repeats_at_its_natural_size_when_zoomed_out() {
+    let tile = image::RgbaImage::from_fn(101, 8, |x, _| if x < 4 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255, 255, 255, 255]) });
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(tile), image::ImageFormat::Png).unwrap();
+    let mut d = Document::new();
+    d.media.insert("bg.png".into(), Arc::new(png));
+    d.settings.page_picture = Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "tile".into(), title: String::new() });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let img = render_page(&d, &l.pages[0], 0.5, &RenderOptions::default());
+    let row = |x: u32| img.pixels[((100 * img.width + x) * 4) as usize];
+    let starts: Vec<u32> = (1..img.width).filter(|&x| row(x) < 128 && row(x - 1) >= 128).collect();
+    assert!(starts.len() >= 6, "{starts:?}");
+    for (k, x) in starts.iter().enumerate() {
+        let want = (k + 1) as f64 * 37.875;
+        assert!((f64::from(*x) - want).abs() <= 1.5, "band {k} starts at {x}, want {want}: {starts:?}");
+    }
 }
 
 /// Read Mode's Page Color: the reading paper replaces the document's page color and page
@@ -475,13 +821,17 @@ fn decode_budget_is_checked_from_the_header() {
     let img = image::RgbaImage::from_fn(16, 8, |x, y| image::Rgba([x as u8, y as u8, 9, 255]));
     let buf = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img.clone()), image::ImageFormat::Png).unwrap();
     // Decode, the RGBA conversion and the premultiplied copy are charged: two buffers at peak.
-    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1024).is_some());
-    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1023).is_none());
+    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1024).is_ok());
+    // Past the budget it is refused as too large, so the grey box says so (#5637).
+    assert_eq!(
+        decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1023).err(),
+        Some(wordcraft_geom::picture::Refusal::TooLarge { width: 16, height: 8 })
+    );
     // 16-bit RGBA decodes to 8 bytes a pixel, alive with its RGBA8 copy: 12 bytes a pixel.
     let img16 = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(16, 8, |x, y| image::Rgba([x as u16 * 999, y as u16, 9, 65535]));
     let wide = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba16(img16).clone(), image::ImageFormat::Png).unwrap();
-    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1024).is_none(), "two RGBA8 buffers' worth is not enough for RGBA16");
-    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1536).is_some());
+    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1024).is_err(), "two RGBA8 buffers' worth is not enough for RGBA16");
+    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1536).is_ok());
     // A header (valid CRC) claiming 60000x60000 with no pixel data reads fine, then the budget refuses it.
     let hdr = ihdr_only_png(60_000, 60_000);
     assert_eq!(image_size(&hdr), Some((60_000, 60_000)));
@@ -567,18 +917,18 @@ fn pictures_too_large_for_the_cache_are_kept_smaller() {
     let px = vello_cpu::color::PremulRgba8 { r: 40, g: 80, b: 120, a: 200 };
     // 6000 × 6000 is 144 MB of RGBA, past the 128 MB cache.
     let big = Pixmap::from_parts(vec![px; 6000 * 6000], 6000, 6000);
-    let small = cacheable(big);
+    let small = cacheable(Arc::new(big));
     let bytes = small.width() as usize * small.height() as usize * 4;
     assert!(bytes <= CACHE_BYTES / 2, "{} x {}", small.width(), small.height());
     assert!(small.width() >= 3000 && small.width() == small.height(), "aspect kept");
     assert!(small.data().iter().all(|p| (p.r, p.g, p.b, p.a) == (40, 80, 120, 200)), "flat stays flat");
-    let mut cache = MediaCache { map: HashMap::new(), bytes: 0 };
+    let mut cache = MediaCache::default();
     // A source file larger than the whole cache (an uncompressed BMP, say) doesn't count against it.
     let src = Arc::new(vec![0u8; CACHE_BYTES + 1]);
-    cache.insert("big", &src, Some(Arc::new(small)), bytes);
+    cache.insert("big", &src, Some(small), bytes);
     assert!(cache.get("big", &src).is_some(), "cached");
     // Pictures the cache holds as they are keep their size.
-    assert_eq!(cacheable(Pixmap::from_parts(vec![px; 100 * 50], 100, 50)).width(), 100);
+    assert_eq!(cacheable(Arc::new(Pixmap::from_parts(vec![px; 100 * 50], 100, 50))).width(), 100);
 }
 
 #[test]
@@ -1156,11 +1506,11 @@ fn emf_with_1bpp_bitmap(w: i32, h: i32) -> Vec<u8> {
 fn a_metafile_with_a_huge_bitmap_is_parsed_once() {
     // 8000 x 5000 is 160 MB of RGBA, past the 128 MB cache, from a 5 MB file.
     let mut d = Document::new();
-    // A key of its own: the vector cache is global and tests running in threads share `image1.emf`.
     let key = "huge-parsed-once.emf";
     d.media.insert(key.to_string(), Arc::new(emf_with_1bpp_bitmap(8000, 5000)));
-    let first = vector_for(&d, key).expect("the metafile reads");
-    let again = vector_for(&d, key).expect("the metafile reads");
+    let cache = media::VectorCache::default();
+    let first = vector_for(&cache, &d, key).expect("the metafile reads");
+    let again = vector_for(&cache, &d, key).expect("the metafile reads");
     assert!(Arc::ptr_eq(&first, &again), "the second repaint reuses the parsed picture");
     assert!(first.bytes() <= CACHE_BYTES / 8, "{} bytes", first.bytes());
 }
@@ -1177,18 +1527,19 @@ fn huge_metafiles_do_not_push_a_small_one_out_of_the_cache() {
         // Distinct bytes per file (the width differs; 8000 x 5000 is the most pixels a metafile decodes), so each is its own cache entry.
         d.media.insert(k.clone(), Arc::new(emf_with_1bpp_bitmap(8000 - n as i32, 5000)));
     }
-    let small_first = vector_for(&d, small).expect("the small metafile reads");
+    let cache = media::VectorCache::default();
+    let small_first = vector_for(&cache, &d, small).expect("the small metafile reads");
     for round in 0..2 {
         for k in &huge {
-            assert!(vector_for(&d, k).is_some(), "round {round}");
+            assert!(vector_for(&cache, &d, k).is_some(), "round {round}");
         }
     }
-    let kept: Vec<_> = huge.iter().map(|k| vector_for(&d, k).unwrap()).collect();
-    let again: Vec<_> = huge.iter().map(|k| vector_for(&d, k).unwrap()).collect();
+    let kept: Vec<_> = huge.iter().map(|k| vector_for(&cache, &d, k).unwrap()).collect();
+    let again: Vec<_> = huge.iter().map(|k| vector_for(&cache, &d, k).unwrap()).collect();
     for (a, b) in kept.iter().zip(&again) {
         assert!(Arc::ptr_eq(a, b), "a huge metafile is parsed once while four are drawn together");
     }
-    assert!(Arc::ptr_eq(&small_first, &vector_for(&d, small).unwrap()), "the small metafile is still cached");
+    assert!(Arc::ptr_eq(&small_first, &vector_for(&cache, &d, small).unwrap()), "the small metafile is still cached");
 }
 
 /// Time of three repaints of a picture with a 160 MB bitmap:
@@ -1198,10 +1549,249 @@ fn huge_metafiles_do_not_push_a_small_one_out_of_the_cache() {
 fn huge_metafile_repaint_time() {
     let mut d = Document::new();
     let key = d.add_media(emf_with_1bpp_bitmap(8000, 5000), "emf");
+    let cache = media::VectorCache::default();
     for n in 1..=4 {
         let t = std::time::Instant::now();
-        assert!(vector_for(&d, &key).is_some());
+        assert!(vector_for(&cache, &d, &key).is_some());
         eprintln!("repaint {n}: vector_for {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+/// A 400 mm square EMF (1600 device units of 0.25 mm) with `n` shapes in a grid, ellipses and
+/// rectangles in turn, filled red and outlined with the default pen.
+fn emf_with_shapes(n: usize) -> Vec<u8> {
+    let mut h = vec![0u8; 88];
+    h[0..4].copy_from_slice(&1u32.to_le_bytes());
+    h[4..8].copy_from_slice(&88u32.to_le_bytes());
+    h[8..24].copy_from_slice(&le32(&[0, 0, 1600, 1600]));
+    h[24..40].copy_from_slice(&le32(&[0, 0, 40000, 40000]));
+    h[40..44].copy_from_slice(&0x464D_4520u32.to_le_bytes());
+    h[72..88].copy_from_slice(&le32(&[1000, 1000, 250, 250]));
+    let mut emf = [h, emf_rec(39, &le32(&[1, 0, 0x0000_00FF, 0])), emf_rec(37, &le32(&[1]))].concat();
+    let side = (n as f64).sqrt().ceil().max(1.0) as usize;
+    let cell = (1600 / side).max(2) as i32;
+    for i in 0..n {
+        let (x, y) = ((i % side) as i32 * cell, (i / side) as i32 * cell);
+        emf.extend(emf_rec(if i % 2 == 0 { 42 } else { 43 }, &le32(&[x, y, x + cell - 1, y + cell - 1])));
+    }
+    emf.extend(emf_rec(14, &[0; 12]));
+    emf
+}
+
+/// The paths of placed metafile items, to compare two placements.
+fn placed_paths(items: &[PlacedItem]) -> Vec<BezPath> {
+    items
+        .iter()
+        .filter_map(|it| match it {
+            PlacedItem::Path { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A metafile picture drawn again in the same frame with the same crop (the page redrawn after an
+/// edit elsewhere on it, the next tile of a zoomed-in page) reuses its placed items; another frame
+/// or crop places it anew, and coming back to the first frame gives the first placement again.
+#[test]
+fn a_metafile_drawn_again_in_the_same_frame_reuses_its_placement() {
+    let mut doc = Document::new();
+    let key = doc.add_media(emf_with_shapes(20), "emf");
+    let cache = media::VectorCache::default();
+    let v = vector_for(&cache, &doc, &key).expect("a picture");
+    let place = |rect, crop| placed_for(&cache, &doc, &key, &v, rect, crop);
+    let (a, b) = (kurbo::Rect::new(10.0, 10.0, 80.0, 80.0), kurbo::Rect::new(10.0, 10.0, 45.0, 45.0));
+    let (whole, cropped) = ([0.0; 4], [0.25, 0.0, 0.0, 0.0]);
+    let first = place(&a, &whole);
+    assert_eq!(placed_paths(&first).len(), 20);
+    assert!(Arc::ptr_eq(&first, &place(&a, &whole)), "the same frame and crop reuse the placement");
+    let smaller = place(&b, &whole);
+    assert!(!Arc::ptr_eq(&first, &smaller));
+    assert_ne!(placed_paths(&first), placed_paths(&smaller), "another frame is placed anew");
+    let cut = place(&a, &cropped);
+    assert_ne!(placed_paths(&first), placed_paths(&cut), "another crop is placed anew");
+    assert_eq!(placed_paths(&first), placed_paths(&place(&a, &whole)), "back in the first frame");
+}
+
+#[test]
+fn retaining_a_metafile_placement_does_not_evict_another_parsed_drawing() {
+    let mut doc = Document::new();
+    let first_key = doc.add_media(emf_with_shapes(20), "emf");
+    let second_key = "second.emf";
+    // Keep this source owned only by the media map. The deduplication index used by
+    // add_media retains a separate strong reference after removing the map entry.
+    doc.media.insert(second_key.into(), Arc::new(emf_with_shapes(21)));
+    let cache = media::VectorCache::default();
+    let first = vector_for(&cache, &doc, &first_key).expect("first drawing");
+    let second = vector_for(&cache, &doc, second_key).expect("second drawing");
+    // Simulate a full cache without allocating a large metafile.
+    lock(&cache).insert(second_key, &doc.media[second_key], Some(Arc::clone(&second)), CACHE_BYTES - first.bytes());
+
+    let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let placed = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    assert_eq!(placed_paths(&placed).len(), 20);
+    let drawn_again = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    assert!(!Arc::ptr_eq(&placed, &drawn_again), "the placement is used for one draw when the cache is full");
+    assert!(Arc::ptr_eq(&first, &vector_for(&cache, &doc, &first_key).expect("first drawing is still cached")));
+    assert!(Arc::ptr_eq(&second, &vector_for(&cache, &doc, second_key).expect("second drawing is still cached")));
+    assert_eq!(lock(&cache).bytes, CACHE_BYTES);
+
+    drop(doc.media.remove(second_key));
+    let placed = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    let drawn_again = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    assert!(Arc::ptr_eq(&placed, &drawn_again), "a dropped source must not crowd out a live placement");
+    assert!(lock(&cache).bytes < CACHE_BYTES);
+}
+
+/// Parsing another drawing into a cache that kept placements have filled drops those placements and
+/// keeps every parsed drawing, so drawings redrawn in turn are not parsed again.
+#[test]
+fn parsing_a_drawing_drops_kept_placements_before_evicting_parsed_drawings() {
+    let mut doc = Document::new();
+    let keys: Vec<String> = [20, 21, 22].iter().map(|n| format!("drawing{n}.emf")).collect();
+    for (key, n) in keys.iter().zip([20, 21, 22]) {
+        doc.media.insert(key.clone(), Arc::new(emf_with_shapes(n)));
+    }
+    let filler_key = "filler.emf";
+    doc.media.insert(filler_key.into(), Arc::new(vec![0]));
+    let cache = media::VectorCache::default();
+    let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let draw = |key: &str| {
+        let v = vector_for(&cache, &doc, key).expect("a drawing");
+        let items = placed_for(&cache, &doc, key, &v, &frame, &[0.0; 4]);
+        (v, items)
+    };
+    let (first, first_items) = draw(&keys[0]);
+    let (second, second_items) = draw(&keys[1]);
+    let third_bytes = media::build_vector(&doc.media[&keys[2]]).expect("a drawing").bytes();
+    // Leave room for the third drawing's parse only after the first drawing's placement is dropped.
+    let used = lock(&cache).bytes;
+    let filler = CACHE_BYTES - third_bytes + 1 - used;
+    lock(&cache).insert(filler_key, &doc.media[filler_key], None, filler);
+    assert!(lock(&cache).bytes + third_bytes > CACHE_BYTES);
+
+    let (third, _) = draw(&keys[2]);
+    assert!(lock(&cache).bytes <= CACHE_BYTES);
+    let cached = |key: &str| vector_for(&cache, &doc, key).expect("a drawing");
+    assert!(Arc::ptr_eq(&first, &cached(&keys[0])), "the first drawing is still parsed");
+    assert!(Arc::ptr_eq(&second, &cached(&keys[1])), "the second drawing is still parsed");
+    assert!(Arc::ptr_eq(&third, &cached(&keys[2])), "the third drawing is cached");
+    let (again, again_items) = draw(&keys[0]);
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(placed_paths(&first_items), placed_paths(&again_items), "the dropped placement is made again alike");
+    let (_, second_again) = draw(&keys[1]);
+    assert!(Arc::ptr_eq(&second_items, &second_again), "only the oldest placement was dropped");
+}
+
+#[test]
+fn a_detailed_metafile_is_charged_for_the_paths_that_are_placed() {
+    let mut emf = red_right_half_emf()[..88].to_vec();
+    let mut polyline = le32(&[0, 0, 100, 100, 500]);
+    for i in 0..500 {
+        polyline.extend(le32(&[i % 100, i % 99]));
+    }
+    let record = emf_rec(4, &polyline);
+    for _ in 0..5000 {
+        emf.extend(&record);
+    }
+    emf.extend(emf_rec(14, &[0; 12]));
+    let mut doc = Document::new();
+    let key = doc.add_media(emf, "emf");
+    let cache = media::VectorCache::default();
+    let first = vector_for(&cache, &doc, &key).expect("a detailed drawing");
+    let parsed = lock(&cache).bytes;
+    let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let paths = placed_for(&cache, &doc, &key, &first, &frame, &[0.0; 4]);
+    assert!(!paths.is_empty() && paths.len() < 5000, "only the placed part of the drawing is kept");
+    let placed = lock(&cache).bytes;
+    let path_bytes: usize = paths
+        .iter()
+        .map(|item| match item {
+            PlacedItem::Path { path, .. } => std::mem::size_of_val(path.elements()),
+            _ => 0,
+        })
+        .sum();
+    assert!(path_bytes > 0 && placed >= parsed + path_bytes && placed <= CACHE_BYTES, "the cache charges for the retained paths");
+
+    let again = vector_for(&cache, &doc, &key).expect("the same detailed drawing");
+    assert!(Arc::ptr_eq(&first, &again), "a redraw reuses the parsed drawing");
+    let paths_again = placed_for(&cache, &doc, &key, &again, &frame, &[0.0; 4]);
+    assert!(Arc::ptr_eq(&paths, &paths_again), "a redraw reuses the placed paths");
+    assert_eq!(lock(&cache).bytes, placed, "a redraw does not charge for the same paths twice");
+}
+
+#[test]
+fn the_metafile_placement_charge_counts_each_shared_region_once() {
+    let charge = |lefts: [i32; 4]| {
+        let mut emf = red_right_half_emf()[..88].to_vec();
+        for left in lefts {
+            emf.extend(emf_rec(33, &[]));
+            emf.extend(emf_rec(30, &le32(&[left, 0, 100, 100])));
+            emf.extend(emf_rec(43, &le32(&[0, 0, 100, 100])));
+            emf.extend(emf_rec(34, &le32(&[-1])));
+        }
+        emf.extend(emf_rec(14, &[0; 12]));
+        let mut doc = Document::new();
+        let key = doc.add_media(emf, "emf");
+        let cache = media::VectorCache::default();
+        let vector = vector_for(&cache, &doc, &key).expect("a clipped drawing");
+        let parsed = lock(&cache).bytes;
+        let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let items = placed_for(&cache, &doc, &key, &vector, &frame, &[0.0; 4]);
+        assert_eq!(items.len(), 4);
+        let placed = lock(&cache).bytes;
+        placed - parsed
+    };
+    let same = charge([10, 10, 10, 10]);
+    let runs = charge([10, 10, 20, 20]);
+    let alternating = charge([10, 20, 10, 20]);
+    assert!(runs > same);
+    assert_eq!(alternating - runs, 2 * (runs - same));
+}
+
+/// Time of drawing a page with a metafile of 1,000, 10,000 and 100,000 shapes again (as after an
+/// edit elsewhere on the page) and in 16 tiles at 400 % (a zoomed-in page):
+/// `cargo test -p wordcraft-render --release --lib -- --ignored --nocapture metafile_redraw_time`.
+#[test]
+#[ignore = "timing only"]
+fn metafile_redraw_time() {
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for n in [1_000, 10_000, 100_000] {
+        let mut d = Document::new();
+        let media = d.add_media(emf_with_shapes(n), "emf");
+        let mut p = wordcraft_doc::Paragraph::new();
+        let obj = wordcraft_doc::para::InlineObject::Image {
+            media,
+            w: 300.0,
+            h: 300.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        p.insert_object(0, obj, &Default::default()).unwrap();
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+        let (page, opts) = (&l.pages[0], RenderOptions::default());
+        render_page(&d, page, 1.0, &opts);
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            f();
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        let redraw = median((0..9).map(|_| time(&|| drop(render_page(&d, page, 1.0, &opts)))).collect());
+        let (tw, th) = (page.w / 4.0, page.h / 4.0);
+        let tiles = || {
+            for i in 0..16 {
+                let area = wordcraft_geom::Rect::new((i % 4) as f32 * tw, (i / 4) as f32 * th, tw, th);
+                drop(render_area(&d, page, area, 4.0, &opts));
+            }
+        };
+        let tiled = median((0..9).map(|_| time(&tiles)).collect());
+        eprintln!("RESULT n={n} redraw_ms={redraw:.2} tiles16_ms={tiled:.2}");
     }
 }
 
@@ -1237,7 +1827,7 @@ fn heavy_geometry_still_leaves_the_bitmaps_a_cacheable_size() {
     assert!(size + geometry <= CACHE_BYTES, "{size} bytes");
     // The shrunk picture is accepted by the cache and hit again.
     let src = Arc::new(vec![0u8; 1]);
-    let mut c: MediaCache<u8> = MediaCache { map: Default::default(), bytes: 0 };
+    let mut c: MediaCache<u8> = MediaCache::default();
     c.insert("heavy", &src, 7, size + geometry);
     assert_eq!(c.get("heavy", &src), Some(7));
     // Just under and just over the eighth: both shrink the bitmap to a positive size, none to nothing.
@@ -1879,6 +2469,46 @@ fn shape_line_caps_reach_the_screen() {
     }
 }
 
+/// A dotted line with round or square caps keeps its gaps, as in Word: the caps stay inside each
+/// dot. A 4 pt `sysDot` line paints 4 pt dots 4 pt apart (before, the caps closed the gaps).
+#[test]
+fn capped_dotted_lines_keep_their_gaps() {
+    use wordcraft_doc::{
+        connector::{LineCap, ShapeExtra},
+        line_dash::LineDash,
+        para::{Anchor, Float, InlineObject, Wrap},
+    };
+    for kind in [ShapeKind::Line, ShapeKind::StraightConnector] {
+        for cap in [LineCap::Flat, LineCap::Square, LineCap::Round] {
+            let shape = InlineObject::Shape {
+                kind,
+                w: 40.0,
+                h: 0.0,
+                fill: None,
+                stroke: Some(Rgb::BLACK),
+                stroke_width: 4.0,
+                float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 100.0, y: 100.0, ..Default::default() },
+                story: None,
+                freeform: None,
+                effects: Default::default(),
+                extra: ShapeExtra { cap, dash: LineDash::SystemDot, ..Default::default() },
+            };
+            let mut p = wordcraft_doc::Paragraph::new();
+            p.insert_object(0, shape, &Default::default()).unwrap();
+            let mut d = Document::new();
+            d.body = vec![wordcraft_doc::para_block(p)];
+            let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+            let image = render_page(&d, &l.pages[0], 4.0, &RenderOptions::default());
+            let painted = |x_pt: f32| image.pixel((x_pt * 4.0) as u32, 400)[0] < 80;
+            // Flat: dots 100–104, 108–112 pt. Square and round: the same, centred on 100 and 108.
+            let (dot, gap) = if cap == LineCap::Flat { (102.0, 106.0) } else { (100.5, 104.0) };
+            assert!(painted(dot), "{kind:?} {cap:?}: first dot");
+            assert!(!painted(gap), "{kind:?} {cap:?}: the gap after it");
+            assert!(painted(gap + 4.0), "{kind:?} {cap:?}: second dot");
+        }
+    }
+}
+
 #[test]
 fn zero_width_connector_dashes() {
     use wordcraft_doc::{
@@ -2051,6 +2681,35 @@ fn rules_of_one_width_cover_the_same_whole_pixels_at_every_zoom() {
     }
     assert!(snap_rule(Affine::rotate(0.3), (0.0, 0.0, 9.0, 0.0), 0.5).is_none());
     assert!(snap_rule(Affine::scale(2.0), (0.0, 0.0, 9.0, 4.0), 0.5).is_none());
+}
+
+#[test]
+fn rules_snap_by_the_scale_across_them_on_a_page_scaled_a_little_differently_each_way() {
+    // A page raster made to fill a whole number of pixels is scaled a pixel in a thousand or two
+    // differently across and down. A level rule lies where the scale down the page puts it, and
+    // an upright one where the scale across does.
+    for (kx, ky) in [(2.0, 2.002), (2.002, 2.0), (2.933, 2.9334), (1.3333, 1.3329)] {
+        let view = Affine::new([kx, 0.0, 0.0, ky, 37.3, 12.9]);
+        assert!(is_upright(view));
+        for i in 0..40 {
+            let pos = 10.0 + f64::from(i) * 17.37;
+            let (w_h, (_, oy)) = snap_rule(view, (5.0, pos, 400.0, pos), 0.5).unwrap();
+            let (w_v, (ox, _)) = snap_rule(view, (pos, 5.0, pos, 400.0), 0.5).unwrap();
+            for (w, centre, lies) in [(w_h, (pos + oy) * ky + 12.9, pos * ky + 12.9), (w_v, (pos + ox) * kx + 37.3, pos * kx + 37.3)] {
+                let edge = centre - w / 2.0;
+                assert!((edge - edge.round()).abs() < 1e-9, "scales {kx} {ky}: edge {edge} is off the pixel grid");
+                // Snapped onto the grid from where it lies: never further than its own width and half a pixel.
+                assert!((centre - lies).abs() <= w / 2.0 + 0.5 + 1e-9, "scales {kx} {ky}: moved {} px", centre - lies);
+            }
+        }
+    }
+    // The case from review: a level rule at 250 pt, half a point wide, at 2.0 across and 2.002 down, is a pixel
+    // wide and centred on 500.5 already. It stays there.
+    let view = Affine::scale_non_uniform(2.0, 2.002);
+    let (w, (_, oy)) = snap_rule(view, (5.0, 250.0, 400.0, 250.0), 0.5).unwrap();
+    assert_eq!(w, 1.0);
+    assert!(((250.0 + oy) * 2.002 - 500.5).abs() < 1e-9, "centre {}", (250.0 + oy) * 2.002);
+    assert_eq!((rule_scale(view, true), rule_scale(view, false)), (2.002, 2.0));
 }
 
 /// The same three pictures that don't draw as in the PDF test: each stays a grey box, and the page's
