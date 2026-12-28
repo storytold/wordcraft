@@ -388,6 +388,8 @@ fn listed(format: &Value, keys: &[&str]) -> Vec<String> {
                 "lineExactly" => line("exactly"),
                 // List 0 takes away the numbering a style inherits.
                 "numbering" if v["num"] == 0 => (key, json!(false)),
+                // Stops that only clear, or an empty list, leave the style without tab stops of its own.
+                "tabs" => (key, json!(v.as_array().is_some_and(|stops| stops.iter().any(|stop| stop["align"] != "clear")))),
                 // Sides that are all off take away the borders a style inherits.
                 "borders" => (key, json!(serde_json::from_value::<Borders>(v.clone()).is_ok_and(|b| b.any_visible()))),
                 _ => (key, v.clone()),
@@ -418,5 +420,16 @@ mod tests {
             assert!(text.contains(part), "{part} in {text}");
         }
         assert!(!text.contains("Not Borders"), "a drawn side is a border: {text}");
+    }
+
+    /// #10817: a style that only clears inherited tab stops has none of its own.
+    #[test]
+    fn description_names_tabs_only_when_a_stop_is_set() {
+        let clear = json!({"pos": 36.0, "align": "clear", "leader": "none"});
+        let left = json!({"pos": 72.0, "align": "left", "leader": "none"});
+        for (tabs, says) in [(json!([]), "Not Tabs"), (json!([clear]), "Not Tabs"), (json!([clear, left]), "Tabs")] {
+            let text = describe(&json!({"type": "paragraph", "format": {"tabs": tabs}}));
+            assert_eq!(text.split(", ").last(), Some(says), "{tabs}");
+        }
     }
 }
