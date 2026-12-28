@@ -578,17 +578,102 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
     acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
 }
 
+/// Everything read from the archive once, before any name is resolved.
+pub(crate) struct ReadPackage {
+    pub entries: Vec<Entry>,
+    collapsed_names: HashSet<String>,
+    entries_truncated: bool,
+    unknown_unreadable: bool,
+    directory_truncated: bool,
+}
+
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
 /// (after a `PKG-NOT-ZIP` finding, or a coverage note for an encrypted package): every
 /// other problem becomes a finding or a coverage note.
+#[cfg(test)]
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
+    let read = read(bytes, acc)?;
+    Some(assemble(read, acc))
+}
+
+/// Visit order for the examined entry prefix: archive order when no non-directory names collide by
+/// ASCII case; otherwise folded-name order with colliding names sorted descending by trimmed and
+/// raw spelling (so `word/footnotes.xml` precedes `word/Footnotes.xml` and `word/x` precedes
+/// `/word/x`), while non-colliding repeated names keep their relative archive order.
+fn read_order(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> (Vec<usize>, HashSet<String>) {
     observation_contract! {
-        rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        rules: "-";
+        collections: "type.HashMap*2,type.HashSet*2,type.Vec*2";
+        scope: "examined entry prefix visit order; no absence is concluded";
+        loss: "raw entries may be an examined prefix";
+        fallback: "non-colliding names keep archive order; colliding names use a fixed spelling order";
+        package_loss: "independent";
+    }
+
+    let mut order: Vec<usize> = (0..limit).collect();
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    let mut collided = HashSet::new();
+    for i in 0..limit {
+        let Some(name) = zip.name_for_index(i).map(|n| n.trim_start_matches('/')) else { continue };
+        if name.ends_with('/') {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if *seen.entry(key.clone()).or_insert(name) != name {
+            collided.insert(key);
+        }
+    }
+    if !collided.is_empty() {
+        order.sort_by_cached_key(|&i| {
+            let raw = zip.name_for_index(i).unwrap_or("");
+            let trimmed = raw.trim_start_matches('/');
+            let key = trimmed.to_ascii_lowercase();
+            let spelling = collided.contains(&key).then(|| std::cmp::Reverse((trimmed.to_string(), raw.to_string())));
+            (key, spelling)
+        });
+    }
+    (order, collided)
+}
+
+/// Exact decoded entry names that appear more than once in the examined central-directory prefix
+/// and belong to a case-colliding group. Because the zip reader retains whichever copy appeared
+/// last, these bodies depend on archive order and are treated as unavailable.
+fn unstable_collided_names(bytes: &[u8], limit: usize, collided_names: &HashSet<String>) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.decoded_names*1,type.HashMap*2,type.HashSet*3";
+        scope: "examined central-directory prefix exact duplicates inside case-colliding groups";
+        loss: "raw central directory may be truncated or unparseable";
+        fallback: "only proven prefix duplicates are marked unstable; directory checks handle truncation or disagreement";
+        package_loss: "independent";
+    }
+
+    if collided_names.is_empty() {
+        return HashSet::new();
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    if let Some(dir) = find_eocd(bytes).as_ref().and_then(|sel| central_directory(bytes, limit, sel)) {
+        for name in dir.decoded_names {
+            *counts.entry(name).or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(name, count)| *count > 1 && collided_names.contains(&name.trim_start_matches('/').to_ascii_lowercase()))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Read the archive entries and run package-directory checks (`PKG-NOT-ZIP`, `PKG-DUP-ENTRY`,
+/// `PKG-CASE-COLLISION`) before resolving any part name.
+pub(crate) fn read(bytes: &[u8], acc: &mut Acc) -> Option<ReadPackage> {
+    observation_contract! {
+        rules: "PKG-NOT-ZIP";
+        collections: "field.entries*5,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
-        package_loss: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN";
+        package_loss: "independent";
     }
 
     acc.ran("PKG-NOT-ZIP");
@@ -603,12 +688,19 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let limit = zip.len().min(limits.entries);
+    let (order, collided_names) = read_order(&zip, limit);
+    let collided = !collided_names.is_empty();
+    let unstable = unstable_collided_names(bytes, limits.entries, &collided_names);
     let mut entries = Vec::new();
     let mut total: u64 = 0;
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
     // nothing can be concluded about what is absent from the package while it is set.
     let mut unknown_unreadable = false;
-    for i in 0..limit {
+    for i in order {
+        if let Some(raw) = zip.name_for_index(i).filter(|name| unstable.contains(*name)) {
+            entries.push(blank_entry(raw.trim_start_matches('/').to_string(), false));
+            continue;
+        }
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
         // the same index, so the recovered name can never disagree with the entry that failed.
@@ -617,6 +709,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
             Ok(f) => f,
             Err(_) => {
                 let described = match &name {
+                    Some(n) if collided => format!("entry ({n})"),
                     Some(n) => format!("entry {i} ({n})"),
                     None => format!("entry {i}"),
                 };
@@ -708,6 +801,27 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_unknown_unreadable();
     }
     check_case_collisions(cd.as_ref(), &entries, acc);
+    Some(ReadPackage { entries, collapsed_names, entries_truncated, unknown_unreadable, directory_truncated })
+}
+
+/// Resolve manifest, relationships, alignment, root parts, reachability, and lookup indexes over
+/// the already-read entries in their current order.
+pub(crate) fn assemble(read: ReadPackage, acc: &mut Acc) -> Package {
+    observation_contract! {
+        rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN";
+        collections: "field.bytes*1,field.collapsed_names*1,field.entries*3,field.incomplete*6,field.rels*1,parser.parse_content_types*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN";
+    }
+
+    let mut entries = read.entries;
+    let collapsed_names = read.collapsed_names;
+    let entries_truncated = read.entries_truncated;
+    let unknown_unreadable = read.unknown_unreadable;
+    let directory_truncated = read.directory_truncated;
+    let limits = acc.limits;
 
     let ct_at = entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml"));
     acc.ran("PKG-NO-CONTENT-TYPES");
@@ -823,7 +937,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
     let rels_index = build_rels_index(&rels);
     let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
-    Some(Package {
+    Package {
         entries,
         entry_index,
         collapsed_names,
@@ -842,7 +956,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         entries_truncated,
         identity_incomplete: unknown_unreadable,
         directory_truncated,
-    })
+    }
 }
 
 fn main_selection(main: Option<String>, package_rels_collapsed: bool, main_ambiguous: bool, discovery_complete: bool) -> Resolution<String> {
@@ -2135,7 +2249,7 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
 fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_complete: bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,type.HashMap*1";
+        collections: "field.rels*1,type.HashMap*2";
         scope: "internal part-name spelling alignment of resolved relationship targets; no absence is concluded";
         loss: "raw entries may be an examined prefix";
         fallback: "an unmatched target, or any target while entry discovery is incomplete, keeps its resolved spelling";
@@ -2145,7 +2259,10 @@ fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_
     if !entries_complete {
         return;
     }
-    let stored: HashMap<String, &str> = entries.iter().filter(|e| !e.is_dir).map(|e| (e.name.to_ascii_lowercase(), e.name.as_str())).collect();
+    let stored: HashMap<String, &str> = entries.iter().filter(|e| !e.is_dir).fold(HashMap::new(), |mut map, e| {
+        map.entry(e.name.to_ascii_lowercase()).or_insert(e.name.as_str());
+        map
+    });
     for rel in rels.iter_mut().flat_map(|rp| rp.rels.iter_mut()) {
         let (Some(target), Some(spelled)) = (rel.target_abs.as_mut(), rel.target_spelled.as_ref()) else { continue };
         let target_key = target.to_ascii_lowercase();

@@ -3,6 +3,7 @@ mod common;
 
 mod alt_entity_expansion;
 mod ambiguous_sources;
+mod case_collisions;
 mod coreprop_timestamp;
 mod doctype_ownership;
 mod entry_point_profiles;
