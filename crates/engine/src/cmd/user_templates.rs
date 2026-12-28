@@ -365,7 +365,7 @@ mod tests {
     /// was saved (#11818).
     #[test]
     fn new_from_template_has_no_save_date_of_its_own_yet() {
-        let d = scratch("saved");
+        let d = scratch("savedate");
         let path = d.join("Dated.dotx");
         let mut t = Session::new(wordcraft_doc::Document::new());
         t.run("document.setText", &json!({"text": "Dated"})).unwrap();
