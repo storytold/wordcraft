@@ -545,16 +545,31 @@ fn subtree_deletion_map(root: &wordcraft_doc::Blocks) -> std::collections::HashM
         }
         let has = match blk {
             Block::Para(p) => p.mark.del.is_some() || p.runs.iter().any(|r| r.props.del.is_some()),
-            Block::Table(t) => t
-                .rows
-                .iter()
-                .flat_map(|r| r.cells.iter())
-                .flat_map(|c| c.blocks.iter())
-                .any(|child| map.get(&(std::ptr::from_ref(&**child) as usize)).copied().unwrap_or(false)),
+            Block::Table(t) => t.rows.iter().flat_map(|r| r.cells.iter()).any(|c| {
+                c.props.del.is_some() || c.blocks.iter().any(|child| map.get(&(std::ptr::from_ref(&**child) as usize)).copied().unwrap_or(false))
+            }),
         };
         map.insert(key, has);
     }
     map
+}
+
+/// Remove tracked columns before pairing tables. A removed last table must
+/// leave a valid paragraph at the end of its story or enclosing cell.
+fn accept_deleted_columns(blocks: &mut wordcraft_doc::Blocks) {
+    let count = blocks.len();
+    blocks.retain_mut(|block| {
+        if block.as_table().is_some_and(|t| t.rows.iter().flat_map(|r| &r.cells).any(|c| c.props.del.is_some()))
+            && let Block::Table(table) = Arc::make_mut(block)
+        {
+            table.accept_deleted_cells(None);
+            return !table.rows.is_empty();
+        }
+        true
+    });
+    if blocks.len() != count && blocks.last().is_none_or(|b| b.as_table().is_some()) {
+        blocks.push(para_block(Paragraph::new()));
+    }
 }
 
 /// Accepts pre-existing tracked deletions across `root` and all nested table cells iteratively
@@ -570,6 +585,7 @@ fn accept_container_deletions(
     let deletion_map = subtree_deletion_map(root);
     let mut stack: Vec<(&mut wordcraft_doc::Blocks, Option<&mut wordcraft_doc::section::SectionProps>)> = vec![(root, last_section)];
     while let Some((blocks, last_sect)) = stack.pop() {
+        accept_deleted_columns(blocks);
         let mut any_mark_del = false;
         for b in blocks.iter_mut() {
             if let Block::Para(p) = &**b {
@@ -613,6 +629,9 @@ fn block_has_deletions(b: &Block) -> bool {
             }
             Block::Table(t) => {
                 for cell in t.rows.iter().flat_map(|r| r.cells.iter()) {
+                    if cell.props.del.is_some() {
+                        return true;
+                    }
                     stack.extend(cell.blocks.iter().map(|x| &**x));
                 }
             }
@@ -627,6 +646,7 @@ fn accept_loose_block_deletions(
     deleted_notes: &mut std::collections::HashSet<u32>,
     deleted_boxes: &mut std::collections::HashSet<u32>,
 ) {
+    accept_deleted_columns(blocks);
     for b in blocks.iter_mut() {
         if !block_has_deletions(b) {
             continue;
@@ -642,6 +662,7 @@ fn accept_loose_block_deletions(
                 }
                 Block::Table(t) => {
                     for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+                        accept_deleted_columns(&mut cell.blocks);
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -2520,7 +2541,6 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
                 if let Some(ch) = preserve_base_fmt(&ca.props, &cb.props, strip_cell_props, |c| &c.fmt_change) {
                     cb.props.fmt_change = Some(ch);
                 }
-                cb.props.del = cb.props.del.or(ca.props.del);
                 if cb.props.merge_change.is_none() && ca.props.merge_change.is_some() {
                     cb.props.merge_change = ca.props.merge_change;
                 }
@@ -2558,6 +2578,9 @@ fn para_has_pending_deletions(p: &Paragraph) -> bool {
 fn table_has_pending_deletions(t: &wordcraft_doc::table::Table) -> bool {
     let mut stack = vec![t];
     while let Some(tbl) = stack.pop() {
+        if tbl.rows.iter().flat_map(|row| &row.cells).any(|cell| cell.props.del.is_some()) {
+            return true;
+        }
         for blk in tbl.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks) {
             match &**blk {
                 Block::Para(p) if para_has_pending_deletions(p) => return true,
@@ -2583,7 +2606,12 @@ fn preserve_base_table_pending_deletions(base: &wordcraft_doc::table::Table, out
             if !row_shell_compatible(ra, rb) {
                 continue;
             }
+            let same_columns = ra.cells.iter().zip(&rb.cells).all(|(a, b)| a.span() == b.span() && a.props.vmerge == b.props.vmerge);
             for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
+                if same_columns && ca.controls == cb.controls && ca.props.del.is_some() && cb.props.del.is_none() {
+                    cb.props.del = ca.props.del;
+                    kept = kept.saturating_add(1);
+                }
                 if ca.blocks.len() != cb.blocks.len() {
                     continue;
                 }

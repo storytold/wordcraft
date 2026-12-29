@@ -703,3 +703,42 @@ fn accepting_the_only_column_removes_the_table() {
     assert!(table(&s).is_none());
     assert!(s.doc.para_at(&s.sel.focus).is_some());
 }
+
+#[test]
+fn deleted_column_compare_and_combine_do_not_depend_on_formatting() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.table", json!({"rows":1, "cols":2}));
+    let plain = s.doc.clone();
+    run(&mut s, "review.trackChanges", json!({"value":true}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    let path = std::env::temp_dir().join(format!("wc-deleted-column-{}.json", std::process::id()));
+    crate::io::save_path(&path, &s.doc).unwrap();
+    let mut compare = Session::new(s.doc.clone());
+    run(&mut compare, "review.compare", json!({"path":path}));
+    assert_eq!(table(&compare).unwrap().cols(), 1);
+    crate::io::save_path(&path, &plain).unwrap();
+    run(&mut s, "review.combine", json!({"path":path, "formatting":false}));
+    let _ = std::fs::remove_file(path);
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(table(&s).unwrap().cols(), 1);
+}
+
+#[test]
+fn deleted_column_navigation_can_resolve_a_coincident_mark_first() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.table", json!({"rows":1, "cols":2}));
+    run(&mut s, "review.trackChanges", json!({"value":true}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    let rev = crate::cmd::new_revision(&mut s, wordcraft_doc::RevisionKind::Format);
+    caret_in(&mut s, 0, 0, 0);
+    let at = s.sel.focus.clone();
+    let p = s.doc.para_mut(at.story, &at.path).unwrap();
+    p.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(rev, p.mark.clone());
+    p.mark.bold = Some(true);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "review.nextChange", json!({}));
+    run(&mut s, "review.nextChange", json!({}));
+    run(&mut s, "review.reject", json!({}));
+    assert!(s.doc.para_at(&at).unwrap().mark.fmt_change.is_none());
+    assert!(table(&s).unwrap().rows[0].cells[0].props.del.is_some());
+}

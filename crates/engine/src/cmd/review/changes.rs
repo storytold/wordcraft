@@ -211,7 +211,7 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
 /// Select change `c` and remember which style or table change it is, if it is one.
 fn select_change(s: &mut Session, c: &Change) {
     s.sel = Selection { anchor: c.a.clone(), focus: c.b.clone() };
-    s.review_target = c.rev.filter(|_| c.style.is_some() || c.scope.is_some()).map(|rev| ReviewTarget {
+    s.review_target = c.rev.filter(|_| c.style.is_some() || c.scope.is_some() || (c.kind == "format" && c.a == c.b)).map(|rev| ReviewTarget {
         document: s.document_id(),
         sel: s.sel.clone(),
         style: c.style.clone(),
@@ -1131,7 +1131,19 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             // that starts there too.
             None => match t.scope {
                 Some(scope) => resolve_scope(s, t.sel.anchor.story, &t.sel.anchor.path, scope, accept)?,
-                None => false,
+                None => {
+                    // A navigated paragraph mark can occupy exactly the same
+                    // position as a deleted cell. Resolve only that mark.
+                    let at = &t.sel.anchor;
+                    if s.doc.para_at(at).is_some_and(|p| at.off == p.len() && p.mark.fmt_change.as_ref().is_some_and(|ch| ch.rev == t.rev)) {
+                        let p = s.doc.para_mut(at.story, &at.path)?;
+                        fmt_revisions::resolve_char(&mut p.mark, accept);
+                        p.touch();
+                        true
+                    } else {
+                        false
+                    }
+                }
             },
         };
         if done {
