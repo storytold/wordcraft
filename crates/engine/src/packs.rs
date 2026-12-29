@@ -156,8 +156,9 @@ pub fn set_backend(backend: Option<Arc<dyn Backend>>) {
 /// (`user`: an Install click may turn downloading on) or as an agent (the CLI, headless MCP: it
 /// never can). The pack index is the pinned one, or `CRAFT_LANGUAGE_PACK_INDEX` (a URL or a path,
 /// for testing packs before they are published), which the font store reads itself. Returns
-/// whether there is a store folder. In the Flatpak, the Language packs of its earlier private
-/// store are first copied into the shared one, which the sandbox's mount hides them behind.
+/// whether there is a store folder. In the Flatpak, startup waits up to five seconds to copy
+/// missing Language packs from the old private store into the shared one. An interrupted copy
+/// can resume on the next launch.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn use_font_store(user: bool) -> bool {
     #[cfg(target_os = "linux")]
@@ -1142,6 +1143,9 @@ impl Backend for FixedBackend {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod flatpak_store;
+
     /// CP4.4 (`cargo xtask language`): a build embeds English Language data and nothing it
     /// wasn't asked to. A Language build names the locales it embeds in `CRAFT_PROOF_EMBED`
     /// (`en` alone: English only); the default embeds the carry-over locales too, until Language
