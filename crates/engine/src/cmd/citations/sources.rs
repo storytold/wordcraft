@@ -33,6 +33,48 @@ fn auto_tag_base(src: &Source) -> String {
     format!("{name}{year}")
 }
 
+/// A local comparison key for the DOI field. Accept bare names, the DOI label,
+/// and both forms of the resolver link. Only ASCII case is insignificant.
+/// No punctuation is stripped from the suffix of a bare DOI.
+fn doi_key(value: &str) -> Option<String> {
+    let lower = value.trim().to_ascii_lowercase();
+    let value = lower.strip_prefix("doi:").unwrap_or(&lower).trim_start();
+    let name = ["https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/"]
+        .iter()
+        .find_map(|prefix| value.strip_prefix(prefix))
+        .map_or(value, |path| path.split(['?', '#']).next().unwrap_or_default());
+    let (registrant, suffix) = name.strip_prefix("10.")?.split_once('/')?;
+    if suffix.is_empty()
+        || suffix.chars().any(|c| c.is_whitespace() || c.is_control())
+        || registrant.split('.').any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Groups of sources with a shared DOI, ordered by comparison key. Indices
+/// stay in document order so duplicate titles and tags remain distinguishable.
+pub fn shared_dois(sources: &[Source]) -> std::collections::BTreeMap<String, Vec<usize>> {
+    let mut groups = std::collections::BTreeMap::new();
+    for (i, source) in sources.iter().enumerate() {
+        if let Some(key) = doi_key(&source.doi) {
+            groups.entry(key).or_insert_with(Vec::new).push(i);
+        }
+    }
+    groups.retain(|_, indices| indices.len() > 1);
+    groups
+}
+
+pub(super) fn shared_doi_groups(s: &mut Session, _: &Value) -> CmdResult {
+    let sources = &s.doc.sources;
+    let groups = shared_dois(sources).into_iter().map(|(doi, indices)| {
+        let tags: Vec<_> = indices.into_iter().filter_map(|i| sources.get(i)).map(|source| &source.tag).collect();
+        json!({"doi": doi, "tags": tags})
+    });
+    Ok(Value::Array(groups.collect()))
+}
+
 /// Manage Sources: applies `add`, `remove` and `import` (in that order) and returns the
 /// document's sources. `import` reads a Word bibliography file (`b:Sources`, #2640).
 pub(super) fn sources(s: &mut Session, v: &Value) -> CmdResult {

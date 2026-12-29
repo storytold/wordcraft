@@ -359,16 +359,32 @@ impl WordForm for SourceManagerForm {
 }
 
 /// The row text of a source: `tag — who; title; year`, `who` the corporate author when there is one.
-fn row_text(s: &Source) -> String {
+fn row_text(s: &Source, shared: Option<&str>) -> String {
     let who = if s.corporate.trim().is_empty() { s.author.as_str() } else { s.corporate.trim() };
     let parts: Vec<&str> = [who, s.title.as_str(), s.year.as_str()].into_iter().filter(|x| !x.is_empty()).collect();
-    format!("{} — {}", s.tag, parts.join("; "))
+    let details = parts.join("; ");
+    if let Some(doi) = shared {
+        // Keep the identifying tag visible even when the DOI is long.
+        crate::i18n::fmt(tl!("{tag} — Shared DOI — {details} ({doi})"), &[("tag", &s.tag), ("details", &details), ("doi", doi)])
+    } else {
+        format!("{} — {details}", s.tag)
+    }
 }
 
 /// Copies the document's sources into the manager before every run.
 fn prepare_manager(app: &mut WordApp, id: DialogId) {
-    let rows: Vec<String> = app.session.doc.sources.iter().map(row_text).collect();
-    let tags: Vec<String> = app.session.doc.sources.iter().map(|s| s.tag.clone()).collect();
+    let sources = &app.session.doc.sources;
+    let groups = wordcraft_engine::cmd::citations::shared_dois(sources);
+    let mut shared = vec![None; sources.len()];
+    for (doi, indices) in &groups {
+        for &index in indices {
+            if let Some(slot) = shared.get_mut(index) {
+                *slot = Some(doi.as_str());
+            }
+        }
+    }
+    let rows = sources.iter().zip(shared).map(|(s, doi)| row_text(s, doi)).collect();
+    let tags: Vec<String> = sources.iter().map(|s| s.tag.clone()).collect();
     if let Some(host) = app.dialog_host.get_mut_by_id::<FormHost<SourceManagerForm>>(id) {
         let form = host.form_mut();
         form.rows = rows;
