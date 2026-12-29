@@ -480,9 +480,16 @@ pub(super) fn cached_toc_tabs(s: &Session) -> Vec<(String, Vec<TabStop>)> {
 
 pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
     let title = checked_title(v)?.unwrap_or("Contents").to_string();
+    // Only a refresh can run with tracking. Insertion and replacement change whole
+    // paragraphs and bookmarks that Reject All cannot restore. Refuse replacement
+    // before converting any imported range field, and insertion before deleting text.
+    let replace = v.as_object().is_some_and(|m| !m.is_empty());
+    let untracked = || CmdError::Disabled("Inserting or replacing a table of contents is unavailable while Track Changes is on".into());
+    if replace && s.doc.settings.track_changes {
+        return Err(untracked());
+    }
     let tabs = cached_toc_tabs(s);
     range_toc_to_field(s)?;
-    let replace = v.as_object().is_some_and(|m| !m.is_empty());
     // Replacing a table puts the new one where the old one was, in place of an empty paragraph.
     let mut placeholder = false;
     let at = match toc_range(s) {
@@ -507,6 +514,7 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
             s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(start), off: 0 });
             s.sel.focus.clone()
         }
+        None if s.doc.settings.track_changes => return Err(untracked()),
         None => delete_selection(s)?,
     };
     if at.story != StoryRef::Body || at.path.depth() > 0 {
