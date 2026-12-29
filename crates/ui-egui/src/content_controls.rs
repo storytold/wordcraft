@@ -262,7 +262,7 @@ impl Component for ContentControls<'_> {
         }
         if let Some(button) = self.button {
             let node = access.node(PartRef::from(BUTTON), Role::BUTTON);
-            node.name = Name::Text(tl!("Choose item").to_string());
+            node.name = Name::Text(if matches!(button.popup, PopupKind::Dialog) { tl!("Choose date") } else { tl!("Choose item") }.to_string());
             node.has_popup(button.popup).expanded(button.expanded);
         }
     }
@@ -670,7 +670,7 @@ mod tests {
         let mut h = harness(app);
         focus_font_size(&mut h);
         let story = wordcraft_doc::StoryRef::Body;
-        let opener = h.get_by_label("Choose item").rect().center();
+        let opener = h.get_by_role_and_label(egui::accesskit::Role::Button, "Choose date").rect().center();
         click_at(&mut h, opener);
         assert!(popup_open(h.state()), "the calendar is open");
         assert_eq!(h.state().session.doc.plain_text(story), "2000-01-15tail text", "the date starts at the fixture value");
