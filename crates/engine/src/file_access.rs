@@ -1038,7 +1038,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(base);
             return;
         }
-        let e = roots.check(&s(&link), Access::Read).unwrap_err();
+        let e = roots.check(&s(link), Access::Read).unwrap_err();
         assert!(e.contains("drive-relative"), "{e}");
         let _ = std::fs::remove_dir_all(base);
     }
