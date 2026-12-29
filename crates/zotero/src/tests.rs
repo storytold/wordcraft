@@ -656,6 +656,74 @@ fn a_new_field_is_never_empty_so_zotero_keeps_a_new_bibliography() {
     assert_eq!(z.text(), "Text. Doe, J. (2020).");
 }
 
+/// #8453: a bibliography field inserted while the caret sits in a footnote citation (the
+/// state `Document_complete` leaves) belongs in the text body, not in that footnote.
+#[test]
+fn bibliography_inserted_from_a_footnote_caret_lands_in_the_body() {
+    let mut z = Z::new("Text. ", 6);
+    z.begin();
+    let cite_id = z.cite(1, "(Doe 2020)");
+    z.ok("Document_complete", json!([1]));
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 0]));
+    let bib_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, bib_id, BIBL]));
+    let text = z.ok("Field_getText", json!([1, bib_id]));
+    assert!(!text.as_str().unwrap().is_empty(), "Zotero would unlink this bibliography");
+    z.ok("Field_setText", json!([1, bib_id, r"{\rtf Doe, J. (2020).\par}", true]));
+    z.ok("Document_complete", json!([1]));
+    assert!(z.text().contains("Doe, J. (2020)."), "bibliography text in body: {}", z.text());
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f, json!([[cite_id, bib_id], [CITE, BIBL], [1, 0]]));
+    // A refresh setting the same BIBL code again leaves the body field where it is.
+    z.ok("Field_setCode", json!([1, bib_id, BIBL]));
+    assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"])), f);
+}
+
+#[test]
+fn bibliography_inserted_with_note_type_1_lands_in_the_body() {
+    let mut z = Z::new("Text. ", 6);
+    z.begin();
+    let cite_id = z.cite(1, "(Doe 2020)");
+    z.ok("Document_complete", json!([1]));
+    assert_eq!(note_count(&z.s.doc, wordcraft_doc::PartKind::Footnote), 1);
+    // Caret at the end of the last body paragraph: insertField(1) creates a transient footnote.
+    let last_path = z.s.doc.para_paths(StoryRef::Body).pop().unwrap();
+    let last_len = z.s.doc.para(StoryRef::Body, &last_path).unwrap().len();
+    z.s.sel = Selection::caret(Pos::new(StoryRef::Body, last_path, last_len));
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 1]));
+    assert_eq!(note_count(&z.s.doc, wordcraft_doc::PartKind::Footnote), 2);
+    let bib_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, bib_id, BIBL]));
+    assert_eq!(note_count(&z.s.doc, wordcraft_doc::PartKind::Footnote), 1);
+    let text = z.ok("Field_getText", json!([1, bib_id]));
+    assert!(!text.as_str().unwrap().is_empty(), "Zotero would unlink this bibliography");
+    z.ok("Field_setText", json!([1, bib_id, r"{\rtf Doe, J. (2020).\par}", true]));
+    z.ok("Document_complete", json!([1]));
+    assert!(z.text().contains("Doe, J. (2020)."), "bibliography text in body: {}", z.text());
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f, json!([[cite_id, bib_id], [CITE, BIBL], [1, 0]]));
+}
+
+#[test]
+fn bibliography_moved_out_of_a_shared_note_keeps_field_ids() {
+    let mut z = Z::new("Text. ", 6);
+    z.begin();
+    // The bibliography placeholder goes into a new footnote first; a citation follows it there.
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 1]));
+    let bib_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, bib_id, "TEMP"]));
+    let roe_id = z.cite(1, "(Roe 2021)");
+    let zane_id = z.cite(1, "(Zane 2022)");
+    // Now the code becomes BIBL: the field relocates to the body, ahead of both citations in
+    // list order (a rotation, not an adjacent swap), and every id must still map correctly.
+    z.ok("Field_setCode", json!([1, bib_id, BIBL]));
+    z.ok("Field_setText", json!([1, bib_id, r"{\rtf Doe, J. (2020).\par}", true]));
+    z.ok("Document_complete", json!([1]));
+    assert!(z.text().contains("Doe, J. (2020)."), "bibliography text in body: {}", z.text());
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f, json!([[roe_id, zane_id, bib_id], [CITE, CITE, BIBL], [1, 1, 0]]));
+}
+
 /// #898: a click just after a citation puts the caret before its hidden field end. Zotero must
 /// see that caret outside the citation (as in Word), and a citation added there goes after the
 /// first one, not inside its result.

@@ -346,7 +346,8 @@ impl Bridge {
                 Ok(Value::Null)
             }
             "Field_setCode" => {
-                let (_, f) = self.field(s, arg_id(c, 1)?)?;
+                let id = arg_id(c, 1)?;
+                let (_, f) = self.field(s, id)?;
                 let code = arg_str(c, 2)?;
                 self.begin_edit(s);
                 let p = s.doc.para_mut(f.start.story, &f.start.path).map_err(|e| e.to_string())?;
@@ -356,6 +357,11 @@ impl Bridge {
                 }
                 p.touch();
                 Self::end_edit(s);
+                // A bibliography field belongs in the text, never in a note (#8453): Zotero may
+                // have inserted it at a caret sitting in a footnote, or asked for a note outright.
+                if code.trim().get(..4).is_some_and(|k| k.eq_ignore_ascii_case("BIBL")) {
+                    self.convert_field(s, id, 0)?;
+                }
                 Ok(Value::Null)
             }
             "Document_importDocument" | "Document_exportDocument" => {
@@ -423,10 +429,11 @@ impl Bridge {
         Ok(())
     }
 
-    /// Move a citation to the text (`note` 0), a footnote (1) or an endnote (2). The field keeps
-    /// its place in document order, so its id stays valid.
+    /// Move a citation to the text (`note` 0), a footnote (1) or an endnote (2). Moving between
+    /// stories can change the field's place in document order, so its id is kept attached by
+    /// rotating `ids` to the field's new index (below).
     fn convert_field(&mut self, s: &mut Session, id: u64, note: i64) -> Result<(), String> {
-        let (_, f) = self.field(s, id)?;
+        let (k, f) = self.field(s, id)?;
         let target = match note {
             1 => Some(PartKind::Footnote),
             2 => Some(PartKind::Endnote),
@@ -447,7 +454,7 @@ impl Bridge {
         let frag = s.doc.copy_range(&f.start, &f.after());
         s.doc.delete_range(&f.start, &f.after()).map_err(|e| e.to_string())?;
         // Where the citation goes in the text: where it was, or where its note's mark was.
-        let at = match f.start.story {
+        let mut at = match f.start.story {
             StoryRef::Body => f.start.clone(),
             StoryRef::Part(pid) => match remove_empty_note(s, &f) {
                 Some(p) => p,
@@ -473,8 +480,20 @@ impl Bridge {
                     return Err(e.to_string());
                 }
                 let c = s.sel.focus.clone();
+                at = c.clone();
                 s.doc.insert_fragment(&c, &frag).map_err(|e| e.to_string())?;
             }
+        }
+        // Keep the moved field's id attached to it: ids are positional, and moving between
+        // stories can change the field's index when it was not last in its note (the fields
+        // behind it keep their relative order, so this is a rotation, not a swap).
+        let list = self.fields(s);
+        if let Some(k2) = list.iter().position(|f| f.start == at)
+            && k2 != k
+            && k < self.ids.len()
+        {
+            let moved = self.ids.remove(k);
+            self.ids.insert(k2.min(self.ids.len()), moved);
         }
         s.sel = saved;
         Self::end_edit(s);
