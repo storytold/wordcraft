@@ -10,7 +10,7 @@
 
 use craft::behavior::kurbo::{BezPath, Point};
 use craft::behavior::overlay::{Align, Side};
-use craft::behavior::{CancelReason, Cursor, CursorIcon, IconId, Metrics, PaintedCursor, Sense};
+use craft::behavior::{CancelReason, Cursor, CursorIcon, IconId, Metrics, PaintedCursor, PointerGlyph, Sense};
 use craft::pages::ui::{PageBody, PlacedPage};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::IconButton;
@@ -283,29 +283,47 @@ impl CanvasTool for InkCanvasTool<'_> {
         }
     }
 
-    fn paint(&self, draw: &Draw<'_>, _cx: &ToolContext<'_>) {
-        let Some(d) = &self.app.canvas.ink else { return };
-        let Some(pg) = placed(self.body.pages, d.page) else { return };
-        let set = self.app.session.view.draw.settings(d.tool);
-        let alpha = (d.tool.alpha() * 255.0).round() as u8;
+    fn paint(&self, draw: &Draw<'_>, cx: &ToolContext<'_>) {
+        // A hovering pen previews exactly the dot a press here would draw. Once a stroke
+        // starts, only its own preview paints, including for a translucent highlighter.
+        let hover;
+        let (tool, pg, points) = if let Some(d) = &self.app.canvas.ink {
+            let Some(pg) = placed(self.body.pages, d.page) else { return };
+            (d.tool, pg, d.pts.as_slice())
+        } else {
+            let Some(tool) = self.app.session.view.draw.mode.pen() else { return };
+            let Some(pointer) = cx.pointer.as_ref().filter(|p| p.clicks == 0) else { return };
+            let Some(pg) = page_under(self.body.pages, pointer.pos).filter(|p| p.rect.contains(pointer.pos)) else { return };
+            hover = [page_xy(pg, pointer.pos)];
+            (tool, pg, hover.as_slice())
+        };
+        let set = self.app.session.view.draw.settings(tool);
+        let alpha = (tool.alpha() * 255.0).round() as u8;
         let color = screen_ink(crate::canvas::dark_page(self.app), set.color, alpha);
         let width = (set.width * pg.scale as f32).max(1.0);
-        let pts: Vec<Pos2> = d.pts.iter().map(|p| screen_of(pg, *p)).collect();
-        if let [only] = pts.as_slice() {
-            draw.data_fill(&PaintShape::Circle(*only, width / 2.0), DataColor::new(color));
+        if let [only] = points {
+            draw.data_fill(&PaintShape::Circle(screen_of(pg, *only), width / 2.0), DataColor::new(color));
         } else {
+            let pts = points.iter().map(|p| screen_of(pg, *p)).collect();
             draw.stroke(&PaintShape::Path(pts), DataStrokeWidth::Data(DataWidth::points(width)), StrokeColor::Data(DataColor::new(color)));
         }
     }
 
-    /// A painted crosshair, as the table pen has: the system one on Windows is a monochrome XOR
-    /// cursor that turns white, and so vanishes, over a white page (#7802).
+    /// Keep the painted crosshair visible over white pages on Windows (#7802).
+    /// The ribbon icon beside it identifies the tool even when two pens use the same ink.
     fn cursor(&self, _cx: &ToolContext<'_>) -> Cursor {
         if matches!(self.app.canvas.ink_ui.lasso, Some(LassoDrag::Move { .. })) {
-            Cursor::System(CursorIcon::Grabbing)
-        } else {
-            Cursor::Painted(PaintedCursor::Crosshair)
+            return Cursor::System(CursorIcon::Grabbing);
         }
+        let icon = match self.app.session.view.draw.mode {
+            DrawMode::Pen(InkTool::Pen) => "pen",
+            DrawMode::Pen(InkTool::Pencil) => "pencil",
+            DrawMode::Pen(InkTool::Highlighter) => "highlight",
+            DrawMode::Eraser => "eraser",
+            DrawMode::Lasso => "lasso",
+            DrawMode::Select => return Cursor::System(CursorIcon::Default),
+        };
+        Cursor::Painted(PaintedCursor::pointer_tool(PointerGlyph::Crosshair, crate::icons::id(icon)))
     }
 
     fn command_form(&self) -> ToolPath {
