@@ -268,10 +268,12 @@ fn text_effects_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
 /// Like Layout › Text Direction, centre within the cell or text box before
 /// falling back to the section. Name the target so the scope is clear before a click.
 fn vertical_center_button(ui: &mut Ui, app: &WordApp) {
-    let (label, cmd) = if app.session.sel.focus.path.cell().is_some() {
-        (tl!("Center Vertically in Cell"), CommandRef::with_params("table.properties", json!({"valign": "center"})))
-    } else if wordcraft_engine::cmd::objects::text_box_target(&app.session).is_some() {
+    // Match shape.alignText for mixed selections, including a text box
+    // whose anchor happens to be inside a table cell.
+    let (label, cmd) = if !wordcraft_engine::cmd::objects::text_box_targets(&app.session).is_empty() {
         (tl!("Center Vertically in Text Box"), CommandRef::with_params("shape.alignText", json!({"anchor": "ctr"})))
+    } else if app.session.sel.focus.path.cell().is_some() {
+        (tl!("Center Vertically in Cell"), CommandRef::with_params("table.properties", json!({"valign": "center"})))
     } else {
         (tl!("Center Vertically on Page"), CommandRef::with_params("layout.verticalAlign", json!({"value": "center"})))
     };
