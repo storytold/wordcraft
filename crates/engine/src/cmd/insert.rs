@@ -13,11 +13,11 @@ mod items;
 mod links;
 mod objects;
 
-pub(crate) use header_footer::saved_copy;
 use header_footer::{create_hf, edit_hf, header_footer, new_empty_headers, remove_first_hf, strip_headers};
+pub(crate) use header_footer::{remove_all_headers_footers, saved_copy};
 pub use items::{
     DropCapState, default_date_picture, default_time_picture, drop_cap_state, format_date, format_date_at, format_date_at_in, format_date_in,
-    format_date_parts, format_date_parts_in,
+    format_date_parts, format_date_parts_in, valid_date_picture,
 };
 use items::{cover_page, date_time, drop_cap, drop_cap_off, field, page_number, symbol};
 pub(crate) use links::bookmark_end_in_paragraph;

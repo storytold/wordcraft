@@ -16,6 +16,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+# Files of other crates that this crate's tests read: a pull request that changes them runs these tests too.
+[package.metadata.craft]
+reads = ["crates/validate/corpus/calibration"]
+
 [dependencies]
 wordcraft-doc = { workspace = true }
 wordcraft-engine = { workspace = true }

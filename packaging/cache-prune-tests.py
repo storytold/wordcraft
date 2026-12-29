@@ -131,7 +131,7 @@ class CachePruneWorkflow(unittest.TestCase):
         # PyYAML reads the bare `on:` key as the boolean True.
         triggers = self.document.get("on", self.document.get(True))
         self.assertEqual(set(triggers), {"workflow_run"})
-        self.assertEqual(triggers["workflow_run"], {"workflows": ["CI"], "types": ["completed"], "branches": ["main"]})
+        self.assertEqual(triggers["workflow_run"], {"workflows": ["CI", "Printing"], "types": ["completed"], "branches": ["main"]})
 
     def test_prune_step_is_pinned_to_the_reviewed_full_commit(self):
         match = re.fullmatch(re.escape(PRUNE_ACTION) + r"@([0-9a-f]{40})", self.prune["uses"])
