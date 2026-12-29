@@ -19,6 +19,7 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod default_apps;
+mod first_theme;
 mod gpu_limits;
 mod gpu_memory;
 mod launch_profile;
@@ -31,6 +32,7 @@ mod primary;
 mod process_identity;
 mod profile_root;
 mod region;
+mod start_failure;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,7 +42,6 @@ use craft::automation::control::ControlChannel;
 use craft::dialogs::service::{FilePanels, FileService};
 use craft::host::target::{Backend, ShellInfo};
 use craft::host::{Host, Wake};
-use craft::platform::appearance::SystemReader;
 use craft::platform::clipboard::{Clipboard, ClipboardImage, SystemClipboard};
 use craft::platform::default_app::{DefaultApp, DefaultAppError};
 use craft::platform::logs::{self, LogNames, crash};
@@ -879,6 +880,16 @@ fn main() -> eframe::Result {
     let x11 = false;
     // What the OS asks of a running app arrives here; its wake repaints once the window exists.
     let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    // Started here so that the desktop's answer is in, or nearly, when the first window is drawn.
+    let follows_system = settings.lock().get().theme == wordcraft_ui_egui::theme::Appearance::System;
+    let first_theme = first_theme::FirstTheme::start(follows_system, {
+        let repaint = repaint.clone();
+        move || {
+            if let Some(ctx) = repaint.get() {
+                ctx.request_repaint();
+            }
+        }
+    });
     let (intake, sender) = FileIntake::new(Wake::new({
         let repaint = repaint.clone();
         move || {
@@ -940,7 +951,7 @@ fn main() -> eframe::Result {
         };
         // The interface language: the saved choice, else the system's.
         let lang = wordcraft_ui_egui::i18n::Lang::from_pref(&settings.lock().get().language);
-        let (file_service, panels) = FileService::new(Wake::new(wake.clone()));
+        let (file_service, panels) = FileService::new(Wake::new(wake));
         let host = Arc::new(
             Host::builder(wordcraft_ui_egui::APP)
                 .i18n(wordcraft_ui_egui::i18n::catalogs())
@@ -952,7 +963,7 @@ fn main() -> eframe::Result {
         let shell = ShellInfo::current().backend(if x11 { Backend::X11 } else { Backend::from_env() });
         let mut spec = InstallSpec::new(shell, Arc::new(SystemWindows))
             .app_id(wordcraft_ui_egui::os_window::app_id())
-            .system(SystemReader::start(wake))
+            .system(first_theme.into_reader())
             .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
             .placement(placement);
         // The runtime and eframe must agree on the root.
@@ -1121,6 +1132,10 @@ fn main() -> eframe::Result {
     // The app is dropped by now: whatever it saved on the way out is in the store.
     if let Err(e) = exit_settings.lock().flush() {
         log::warn!("preferences: {e}");
+    }
+    // Say why instead of exiting silently (`start_failure`).
+    if let Err(e) = &result {
+        start_failure::report(e);
     }
     result
 }

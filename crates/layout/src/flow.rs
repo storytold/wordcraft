@@ -1,4 +1,4 @@
-use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layout_box, natural_width, push_para};
+use super::boxes::{Band, BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layout_box, natural_width, push_para};
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
@@ -81,7 +81,11 @@ fn place_para_joined(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, (block,
     q.props.space_before_lines = Some(0.0);
     q.props.space_before_auto = Some(false);
     let outer = ctx.joined.replace(Joining::new(q.rev, 0.0));
-    let (gap, areas) = j.fit(ctx, &q, pb.col_w(), None);
+    let Some((gap, areas)) = j.fit(ctx, &q, pb.col_w(), None) else {
+        ctx.joined = outer;
+        place_para_alone(ctx, pb, p, block, body_top);
+        return;
+    };
     if gap > 0.0 {
         q.props.space_before = Some(gap);
         ctx.joined = Some(Joining::new(q.rev, gap));
@@ -378,7 +382,7 @@ fn strip_mark(page: &mut Page, drawn: usize, keep_others: bool) {
 
 /// How many times one body paragraph is laid out again for the page numbers of the later pages
 /// it runs onto (#1352).
-const MAX_PAGE_RELAYS: usize = 64;
+pub(crate) const MAX_PAGE_RELAYS: usize = 64;
 
 /// Run `f`, a layout of a paragraph again, with the automatic equation numbers it counted from
 /// (`eq_start`) the first time, and leave the count where it was: laying it out again doesn't
@@ -906,8 +910,8 @@ impl<'a> Flow<'a> {
 
     /// The end of the lines on this page after widow/orphan control, and keeping the rows beside
     /// floating objects together.
-    /// Also says whether, balancing from Word 2013's layout, widow/orphan control alone moved every
-    /// line back (the next column has them, #6821).
+    /// Also says whether, while balancing columns, widow/orphan control alone moved every
+    /// line back (the next column has them, #6821, #6830).
     fn settled_end(&self, ctx: &Ctx, pb: &PageBuilder, fit: &Fit) -> (usize, bool) {
         let (n, l0, mut l1) = (self.n(), self.l0, fit.l1);
         // Widow/orphan control (2-line minimum at either end). Balancing the columns of a
@@ -917,7 +921,13 @@ impl<'a> Flow<'a> {
         // one (#6821).
         let strict = Self::strict_widow_control(ctx, pb);
         if fit.forced.is_none() && l1 < n && self.pl.rp.widow_control && n >= 2 {
-            if l1 - l0 == 1 && l0 == 0 && (!self.fresh(pb) || strict) {
+            if !strict && Self::balancing_last_page(pb) && ((l0 > 0 && n - l0 == 3) || (l0 == 0 && n == 2 && pb.col > 0)) {
+                // Before mode 15 a three-line continuation splits two and one. A new pair
+                // stays together after column one, though a two-line tail can split (#6830).
+                if l1 == l0 + 1 {
+                    return (l0, true);
+                }
+            } else if l1 - l0 == 1 && l0 == 0 && (!self.fresh(pb) || strict) {
                 l1 = l0; // orphan: move the first line to the next page
             } else if n - l1 == 1 && (l1 - l0 >= 3 || (l0 > 0 && l1 - l0 >= 2)) {
                 l1 -= 1; // widow: take one more line along
@@ -940,12 +950,15 @@ impl<'a> Flow<'a> {
         (l1, moved_on)
     }
 
+    fn balancing_last_page(pb: &PageBuilder) -> bool {
+        !pb.relaxed && pb.balance.is_some_and(|(page, _)| page + 1 == pb.pages.len())
+    }
+
     /// Whether the columns of this page are being balanced (`balance_columns`) and the document
     /// has Word 2013's layout: Word then keeps the lines of a paragraph together that widow or
-    /// orphan control would split, at the top of a column as anywhere (#6821). Before compatibility
-    /// mode 15 it splits them.
+    /// orphan control would split, at the top of a column as anywhere (#6821).
     fn strict_widow_control(ctx: &Ctx, pb: &PageBuilder) -> bool {
-        ctx.doc.settings.effective_compat_mode() >= 15 && !pb.relaxed && pb.balance.is_some_and(|(page, _)| page + 1 == pb.pages.len())
+        ctx.doc.settings.effective_compat_mode() >= 15 && Self::balancing_last_page(pb)
     }
 
     /// Nothing fits on this page: move to the next column or page, and place the floats again
@@ -992,14 +1005,18 @@ impl<'a> Flow<'a> {
         };
         if l0 == 0
             && rooms.above
-            && let Some((page, col, end)) = pb.para_end
+            && let Some((page, col, end, above)) = pb.para_end
             && page == pb.pages.len()
             && col == pb.col
+            && Band::reaches_up(above, &self.pl, x, self.width, None)
         {
             edges.up = (y - end).max(0.0);
         }
         let end = push_para(&mut items, (StoryRef::Body, &[self.block as u32]), &self.pl, (l0, l1), (x, y), self.width, edges);
-        pb.para_end = Some((pb.pages.len(), pb.col, end));
+        // What follows joins the fill that is drawn.
+        let before = pb.para_end.map_or((end, None), |(_, _, end, band)| (end, band));
+        let (end, band) = Band::after(before, (end, &self.pl), &items, (x, self.width, None));
+        pb.para_end = Some((pb.pages.len(), pb.col, end, band));
         // Late floats whose anchor line came here after all are placed with these lines.
         self.late.piece = (pb.pages.len(), pb.col);
         if !pb.web && !self.late.placed.is_empty() {
@@ -1229,10 +1246,10 @@ fn notes_limit(pb: &PageBuilder, new_notes: &[NoteBox], line_notes: &[NoteBox]) 
 
 /// How much of the line has to fit. Multiple spacing above single puts its extra leading below
 /// the text (see `baseline_offset`), and Word lets that leading of a page's last line run into the
-/// bottom margin: only the text has to fit (observed: a double-spaced 12pt line stays on the page
-/// while its text ends above the margin, about half a line lower than when the whole line must
-/// fit). Only the bottom margin takes that leading, or the top of a footer that reaches above it
-/// (see [`PageBuilder::at_margin`]): footnotes (`free` is false) keep the whole line clear of them.
+/// bottom margin: only the text has to fit, so a multiple-spaced line stays on the page while its
+/// text ends above the margin (#7109). Only the bottom margin takes that leading, or the top of a
+/// footer that reaches above it (see [`PageBuilder::at_margin`]): footnotes (`free` is false) keep
+/// the whole line clear of them.
 fn fit_height(pb: &PageBuilder, l: &para::Line, rp: &wordcraft_doc::resolve::ResolvedPara, free: bool) -> f32 {
     let at_margin = pb.at_margin();
     match rp.line_spacing {

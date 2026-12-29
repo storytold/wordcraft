@@ -26,6 +26,8 @@ pub use fields::{
 pub(crate) use fields::{page_at, page_formats, page_label, page_text, refresh_template_fields};
 pub(super) use notes::note_options;
 use notes::{note, note_refs};
+pub(super) use numbers::in_merged_cell;
+pub(crate) use properties::bookmark_holds_equation;
 pub use properties::{bookmark_text, date_picture};
 #[cfg(test)]
 use toc::cached_toc_tabs;
@@ -33,10 +35,18 @@ pub use toc::{caret_in_toc, leader, level_range, toc_instr, update_toc};
 pub(crate) use toc::{headings, toc_bookmark};
 use toc::{insert_toc, remove_toc, toc_range};
 
+// Captions can split a picture paragraph and change its formatting. A revision on just
+// the caption text could not restore that paragraph or remove the inserted block.
+fn can_insert_caption(s: &Session) -> Option<&'static str> {
+    let settings = &s.doc.settings;
+    (settings.track_changes || settings.protection.as_deref() == Some("trackedChanges"))
+        .then_some("Inserting a caption is unavailable while Track Changes is on")
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("references.toc", "Table of Contents", "References › Table of Contents", insert_toc).params(
-            r#"{"levels"?: 1-9, "title"?: string (at most 1024 characters), "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none", "hyperlinks"?: bool, "headingStyles"?: bool, "outlineLevels"?: bool, "tcFields"?: bool, "styleLevels"?: {style name: 1-9}} (replaces an existing table; {} updates it)"#,
+            r#"{"levels"?: 1-9, "title"?: string (at most 1024 characters), "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none", "hyperlinks"?: bool, "headingStyles"?: bool, "outlineLevels"?: bool, "tcFields"?: bool, "styleLevels"?: {style name: 1-9}} (replaces an existing table; {} updates it; while Track Changes is on only updates are available)"#,
         ),
         CommandSpec::new("references.updateToc", "Update Table", "References › Table of Contents", |s, _| {
             update_toc(s)?;
@@ -93,6 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .pure(),
         CommandSpec::new("references.caption", "Insert Caption", "References › Captions", caption)
+            .when(can_insert_caption)
             .params(r#"{"label"?: "Figure|Table|Equation|any label", "text"?: string, "position"?: "below|above", "excludeLabel"?: bool, "format"?: "ARABIC|alphabetic|ALPHABETIC|roman|ROMAN", "chapter"?: heading level 1-9, "separator"?: "-|.|:|—|–"}"#),
         // F9: update fields; the selected ones that showed their code show their result again.
         CommandSpec::new("references.updateFields", "Update Field", "References", |s, v| {

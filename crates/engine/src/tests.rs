@@ -25,6 +25,7 @@ mod format_painter;
 mod home_borders_cells;
 mod ime_noop;
 mod language_on_blocks;
+mod line_breaks_in_fields;
 mod linked_styles;
 mod normal_template;
 mod page_number_formats_in_lists;
@@ -32,8 +33,10 @@ mod para_tools;
 mod paragraph_sort;
 mod paste_line_breaks;
 mod paste_table_in_cell;
+mod read_line_breaks;
 mod replace_all_caret;
 mod revision_checks;
+mod run_guard;
 mod similar;
 mod table_sort;
 mod typing;
@@ -1565,6 +1568,34 @@ fn find_replace() {
     assert_eq!(text(&s), "fox dog fox\nCat bird");
     let r = run(&mut s, "edit.find", json!({"text": "\\b\\w{3}\\b", "regex": true, "matchCase": false}));
     assert_eq!(r["count"], 4);
+}
+
+#[test]
+fn inserting_text_rejects_mistyped_options_before_replacing_a_selection() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("keep this"));
+    run(&mut s, "select.all", json!({}));
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+    for (key, value) in [("paragraph", json!(true)), ("raw", json!("yes")), ("paragraphs", json!(1))] {
+        let err = s.run("text.insert", &json!({"text": "replacement", (key): value})).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains(key)));
+        assert_eq!(text(&s), "keep this");
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.undo_mark(), undo);
+    }
+}
+
+#[test]
+fn paragraph_shortcuts_reject_unexpected_arguments_before_changing_style() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("leave this paragraph alone"));
+    let undo = s.undo_mark();
+    let before = s.doc.para_at(&s.sel.focus).unwrap().props.clone();
+    let err = s.run("para.heading1", &json!({"level": 2})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains("level")));
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props, before);
+    assert_eq!(s.undo_mark(), undo);
+    run(&mut s, "para.heading1", json!(null));
+    assert_ne!(s.doc.para_at(&s.sel.focus).unwrap().props, before);
 }
 
 #[test]
@@ -3808,6 +3839,46 @@ fn cut_clears_the_cells_a_merged_cell_widens_the_copy_to() {
     assert_eq!(cells[4..], ["C2", "A3", "B3", "C3"], "the rest stays");
 }
 
+/// A column with a cell merged across the table is not the whole table: Backspace and Delete Columns take that column alone,
+/// as without a merged cell, and Cut leaves the table.
+#[test]
+fn a_column_with_a_cell_merged_across_is_not_the_whole_table() {
+    let cells = |s: &Session| body_table_cells(s).concat();
+    for merged in [None, Some(0), Some(1), Some(2)] {
+        let mut s = table3_doc();
+        if let Some(row) = merged {
+            select_table_cells(&mut s, (row, row), (0, 2));
+            run(&mut s, "table.merge", json!({}));
+        }
+        let before = cells(&s);
+        for (col, letter) in ["A", "B", "C"].into_iter().enumerate() {
+            // The merged cell holds the text of its three cells.
+            let is_merged = |cell: &String| cell.len() > 2;
+            let kept: Vec<String> = before.iter().filter(|cell| is_merged(cell) || !cell.starts_with(letter)).cloned().collect();
+            let emptied: Vec<String> =
+                before.iter().map(|cell| if is_merged(cell) || cell.starts_with(letter) { String::new() } else { cell.clone() }).collect();
+            // The merged cell widens what Cut takes to every column.
+            let cut = if merged.is_some() { vec![String::new(); before.len()] } else { emptied.clone() };
+            for (command, left) in [("text.backspace", &kept), ("table.deleteColumn", &kept), ("text.delete", &emptied), ("edit.cut", &cut)] {
+                select_table_cells(&mut s, (0, 2), (col, col));
+                run(&mut s, command, json!({}));
+                assert_eq!(cells(&s), *left, "{command}, column {letter}, merged row {merged:?}");
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(cells(&s), before, "one undo step: {command}, column {letter}, merged row {merged:?}");
+            }
+        }
+    }
+    // Every row one cell: the selected column has every cell, and is the table.
+    let mut s = table3_doc();
+    for row in 0..3 {
+        select_table_cells(&mut s, (row, row), (0, 2));
+        run(&mut s, "table.merge", json!({}));
+    }
+    select_table_cells(&mut s, (0, 2), (0, 0));
+    run(&mut s, "edit.cut", json!({}));
+    assert_eq!(body_table_cells(&s), Vec::<Vec<String>>::new());
+}
+
 /// #1744 review: an empty cell's selection enables Cut but not the Spike, which takes text only.
 #[test]
 fn spike_stays_disabled_on_an_empty_cell_selection() {
@@ -3928,6 +3999,78 @@ fn cut_and_copy_are_disabled_without_a_selection() {
     run(&mut s, "select.text", json!({"text": "Hello"}));
     for id in ["edit.cut", "edit.copy"] {
         assert!(s.why_disabled(id).is_none(), "{id} with a selection");
+    }
+}
+
+/// Merge A1 and B1, then remove C3 without shrinking the grid. Start in B3.
+fn table_with_a_short_last_row() -> Session {
+    let mut s = table3_doc();
+    select_table_cells(&mut s, (0, 0), (0, 1));
+    run(&mut s, "table.merge", json!({}));
+    select_table_cells(&mut s, (2, 2), (2, 2));
+    run(&mut s, "table.deleteCells", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 2, 1, 0], "off": 0}}));
+    s
+}
+
+#[test]
+fn deleting_columns_from_a_short_row_keeps_the_column_beyond_it() {
+    let mut s = table_with_a_short_last_row();
+    run(&mut s, "table.selectRow", json!({}));
+    let before = s.doc.clone();
+    run(&mut s, "table.deleteColumn", json!({}));
+    assert_eq!(table_texts(&s), [["C1"], ["C2"]]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn cutting_the_column_ending_in_a_short_row_clears_every_cell_it_copies() {
+    let mut s = table_with_a_short_last_row();
+    run(&mut s, "table.selectColumn", json!({}));
+    let before = s.doc.clone();
+    let copied = body_table_cells(&s).remove(0);
+    let cleared = vec![String::new(); copied.len()];
+    run(&mut s, "edit.cut", json!({}));
+    let cut = s.doc.clone();
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    // The endpoints take the whole table, including C1 and C2 outside the widened slice.
+    assert_eq!(body_table_cells(&s), [copied, cleared]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, cut);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn cutting_a_column_checks_the_lock_beyond_the_merged_cells() {
+    let mut s = table_with_a_short_last_row();
+    let b3 = s.sel.focus.clone();
+    // The merge widens B to A and B. Only the whole-table copy takes C2.
+    let c2 = Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![1, 1, 2, 0]), 0);
+    run(&mut s, "caret.set", json!({"pos": c2}));
+    run(&mut s, "developer.checkBox", json!({"tag": "keep"}));
+    assert!(s.doc.control_ranges(StoryRef::Body).iter().any(|r| r.start == c2 && !r.control.block));
+    for locked in [true, false] {
+        run(&mut s, "developer.properties", json!({"control": "keep", "lockDelete": locked}));
+        run(&mut s, "caret.set", json!({"pos": b3}));
+        run(&mut s, "table.selectColumn", json!({}));
+        let before = s.doc.clone();
+        let cut = s.run("edit.cut", &json!({}));
+        let clip = s.clipboard.as_ref().unwrap();
+        assert_eq!(clip.blocks.as_slice(), std::slice::from_ref(before.body[1].as_ref()));
+        if locked {
+            assert!(cut.is_err());
+            assert!(s.status.contains("can't be deleted"), "{}", s.status);
+            assert_eq!(s.doc, before);
+            assert_eq!(cells(&s), Some(((0, 2), (1, 1))));
+        } else {
+            cut.unwrap();
+            assert!(s.doc.para_at(&c2).is_some_and(|p| p.is_empty()), "C2 stays but its contents go");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, before);
+        }
     }
 }
 
@@ -7720,6 +7863,222 @@ fn typed_paragraphs_are_capped_for_every_caller() {
     assert!(!body_texts(&s).iter().any(|p| p.contains('y')));
 }
 
+/// A panic in the checks and hooks after a successful command is an error, and the document,
+/// selection, undo and redo history and unsaved-changes flag are as they were before the command
+/// (#3721).
+#[test]
+fn panic_after_a_command_is_an_error_and_restores_the_document() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Kept "}));
+    // Caret movement ends the typing group, so Undo takes back only the second insert.
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text": "undone"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.can_redo());
+    let (text_before, sel_before, undo_before, dirty_before) = (text(&s), s.sel.clone(), s.undo_labels(), s.dirty);
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    let e = s.run("text.insert", &json!({"text": "Lost"})).unwrap_err().to_string();
+    assert!(e.contains("text.insert panicked: injected after-command panic"), "{e}");
+    assert_eq!(text(&s), text_before);
+    assert_eq!(s.sel, sel_before);
+    assert_eq!(s.undo_labels(), undo_before);
+    assert!(s.can_redo(), "the redo step survives");
+    assert_eq!(s.dirty, dirty_before);
+    run(&mut s, "text.insert", json!({"text": "again"}));
+    assert_eq!(text(&s), "Kept again");
+}
+
+/// A command that doesn't change the document (caret movement) has no document snapshot: a panic
+/// in its hooks puts the selection back where it was (#3721).
+#[test]
+fn panic_after_a_caret_move_puts_the_selection_back() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Some words"}));
+    let sel_before = s.sel.clone();
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    let e = s.run("caret.docStart", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("caret.docStart panicked"), "{e}");
+    assert_eq!(s.sel, sel_before);
+    run(&mut s, "caret.docStart", json!({}));
+    assert_eq!(s.sel.focus.off, 0);
+}
+
+/// Bold at a collapsed caret only sets the formatting waiting there; when a hook after it panics,
+/// that formatting is what it was, so later typing isn't bold (#3721).
+#[test]
+fn panic_after_formatting_at_the_caret_keeps_the_waiting_formatting() {
+    let mut s = s();
+    // After a space, not inside a word (where Bold would format the word).
+    run(&mut s, "text.insert", json!({"text": "Some words "}));
+    let pending_before = s.pending.clone();
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    let e = s.run("format.bold", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("format.bold panicked"), "{e}");
+    assert_eq!(s.pending, pending_before);
+    run(&mut s, "format.bold", json!({}));
+    assert_ne!(s.pending, pending_before, "without the panic Bold waits at the caret");
+}
+
+/// The hooks after a caret move drop a picked Drawing Canvas member; when one of them panics, the
+/// member stays picked with the selection it was picked in (#3721).
+#[test]
+fn panic_after_a_caret_move_keeps_the_picked_canvas_member() {
+    let mut s = s();
+    run(&mut s, "insert.canvas", json!({}));
+    run(&mut s, "insert.shape", json!({"kind": "ellipse", "width": 100, "height": 50}));
+    run(&mut s, "select.member", json!({"index": 0}));
+    assert!(crate::cmd::canvas::selected_member(&s).is_some());
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    let e = s.run("caret.right", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("caret.right panicked"), "{e}");
+    assert_eq!(crate::cmd::canvas::selected_member(&s).map(|(_, i, _)| i), Some(0));
+}
+
+/// A failed `select.member` leaves the member that was picked before it, not the one it picked
+/// before a hook panicked (#3721).
+#[test]
+fn panic_after_picking_a_canvas_member_keeps_the_one_picked_before() {
+    let mut s = s();
+    run(&mut s, "insert.canvas", json!({}));
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 100, "height": 40}));
+    run(&mut s, "insert.shape", json!({"kind": "ellipse", "width": 50, "height": 50}));
+    run(&mut s, "select.member", json!({"index": 0}));
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    let e = s.run("select.member", &json!({"index": 1})).unwrap_err().to_string();
+    assert!(e.contains("select.member panicked"), "{e}");
+    assert_eq!(crate::cmd::canvas::selected_member(&s).map(|(_, i, _)| i), Some(0));
+}
+
+/// A failed caret move keeps the typing group open: typing after it joins the same undo step,
+/// although the move closes the group before it runs (#3721).
+#[test]
+fn panic_after_a_caret_move_keeps_the_typing_group() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Some words"}));
+    assert!(s.typing_open());
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    assert!(s.run("caret.docStart", &json!({})).is_err());
+    assert!(s.typing_open(), "the typing group is still open");
+}
+
+/// Placing the caret ends column selection mode with the block; when a hook after it panics,
+/// both are back, so the arrow keys still extend the block (#3721).
+#[test]
+fn panic_after_placing_the_caret_keeps_column_mode() {
+    let mut s = column_doc();
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+    run(&mut s, "select.column", json!({}));
+    run(&mut s, "caret.right", json!({}));
+    run(&mut s, "caret.down", json!({}));
+    let rows = s.column_segments().map(|c| c.len());
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    assert!(s.run("caret.set", &json!({"pos": {"block": 2, "off": 0}})).is_err());
+    assert!(s.column_mode, "column mode is still on");
+    assert_eq!(s.column_segments().map(|c| c.len()), rows);
+    let r = run(&mut s, "caret.right", json!({}));
+    assert_eq!(r["rows"], json!(["bc", "bc"]));
+}
+
+/// A command that opens a document and leaves the first one active, then fails in a hook after
+/// it, closes the document it opened again (#3721).
+#[test]
+fn panic_after_a_command_that_opens_a_document_behind_closes_it() {
+    let mut s = s();
+    let open_behind = crate::CommandSpec::new("test.openBehind", "Open Behind", "Test", |s, _| {
+        let home = s.document_id();
+        s.add_document(wordcraft_doc::Document::from_text("Other"));
+        s.activate(home)?;
+        Ok(json!({}))
+    })
+    .pure();
+    let mut specs = s.registry.all().to_vec();
+    specs.push(open_behind);
+    s.registry = std::sync::Arc::new(crate::Registry::new(specs));
+    let (home, docs_before) = (s.document_id(), s.documents().len());
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    assert!(s.run("test.openBehind", &json!({})).is_err());
+    assert_eq!(s.document_id(), home);
+    assert_eq!(s.documents().len(), docs_before, "the document it opened is closed");
+}
+
+/// A command that ends in another document (File › New) settles there under the guard too: a
+/// panic while settling closes the document it opened and leaves the first one shown, with its
+/// text, selection and undo and redo history as they were (#3721).
+#[test]
+fn panic_settling_in_a_new_document_closes_it_and_restores_the_first() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Kept "}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text": "undone"}));
+    run(&mut s, "edit.undo", json!({}));
+    let home = s.document_id();
+    let (docs_before, text_before, sel_before, undo_before) = (s.documents().len(), text(&s), s.sel.clone(), s.undo_labels());
+    assert!(s.can_redo());
+    crate::session::PANIC_SETTLING_ELSEWHERE.with(|f| f.set(true));
+    let e = s.run("file.new", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("file.new panicked: injected settle-elsewhere panic"), "{e}");
+    assert_eq!(s.document_id(), home, "the first document is shown");
+    assert_eq!(s.documents().len(), docs_before, "the new document is closed");
+    assert_eq!(text(&s), text_before);
+    assert_eq!(s.sel, sel_before);
+    assert_eq!(s.undo_labels(), undo_before);
+    assert!(s.can_redo(), "the redo step survives");
+    run(&mut s, "file.new", json!({}));
+    assert_eq!(s.documents().len(), docs_before + 1);
+}
+
+/// A command that edits the first document and then opens another, panicking while settling
+/// there, leaves the first document with its text, revision, unsaved-changes flag and undo and
+/// redo history as they were.
+#[test]
+fn panic_settling_after_an_edit_and_a_new_document_restores_the_edit() {
+    let mut s = s();
+    let edit_then_new = crate::CommandSpec::new("test.editThenNew", "Edit Then New", "Test", |s, _| {
+        s.run("text.insert", &json!({"text": " lost"}))?;
+        s.add_document(wordcraft_doc::Document::from_text("Other"));
+        Ok(json!({}))
+    });
+    let mut specs = s.registry.all().to_vec();
+    specs.push(edit_then_new);
+    s.registry = std::sync::Arc::new(crate::Registry::new(specs));
+    run(&mut s, "text.insert", json!({"text": "Kept"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text": " undone"}));
+    run(&mut s, "edit.undo", json!({}));
+    // As if just saved: the failed edit must not leave it marked unsaved.
+    s.dirty = false;
+    let (home, docs_before, text_before, undo_before, rev_before) = (s.document_id(), s.documents().len(), text(&s), s.undo_labels(), s.rev());
+    crate::session::PANIC_SETTLING_ELSEWHERE.with(|f| f.set(true));
+    assert!(s.run("test.editThenNew", &json!({})).is_err());
+    assert_eq!(s.document_id(), home);
+    assert_eq!(s.rev(), rev_before, "no layout of the edit is kept for the restored text");
+    assert!(!s.dirty, "the first document is still saved");
+    assert_eq!(s.documents().len(), docs_before);
+    assert_eq!(text(&s), text_before);
+    assert_eq!(s.undo_labels(), undo_before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(text(&s), "Kept undone");
+}
+
+/// A panic in a command's `enabled` check, before anything ran, is an error too, and the session
+/// carries on as before (#3721).
+#[test]
+fn panic_in_a_commands_enabled_check_is_an_error() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Kept"}));
+    let (text_before, undo_before) = (text(&s), s.undo_labels());
+    let boom = crate::CommandSpec::new("test.boom", "Boom", "Test", |_, _| Ok(json!({}))).when(|_| panic!("enabled check"));
+    let mut specs = s.registry.all().to_vec();
+    specs.push(boom);
+    s.registry = std::sync::Arc::new(crate::Registry::new(specs));
+    let e = s.run("test.boom", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("test.boom panicked: enabled check"), "{e}");
+    assert_eq!(text(&s), text_before);
+    assert_eq!(s.undo_labels(), undo_before);
+    run(&mut s, "text.insert", json!({"text": " too"}));
+    assert_eq!(text(&s), "Kept too");
+}
+
 fn hostile_junk() -> [serde_json::Value; 10] {
     [
         json!(null),
@@ -7755,8 +8114,11 @@ fn hostile_params_never_panic() {
         for j in &junk {
             let mut s = Session::new(crate::sample::sample_document());
             assert_ne!(s.read_aloud.backend, crate::speech::Backend::System, "tests must never start real speech");
+            // `run` turns a panic into an error, so the test counts the panics it caught (#3721).
+            crate::session::PANICS_CAUGHT.with(|n| n.set(0));
             let r = s.run(spec.id, j);
             assert!(!caught_panic(&reg, &r), "{} panicked on {j}: {r:?}", spec.id);
+            assert_eq!(crate::session::PANICS_CAUGHT.with(std::cell::Cell::get), 0, "{} with {j}: {r:?}", spec.id);
             s.clamp_selection();
             let _ = s.layout();
         }
@@ -9942,6 +10304,49 @@ fn props_reader_refuses_unknown_keys() {
     // The renamed paragraph fields round-trip under their wire names.
     let read: ParaProps = p::props(&json!({"props": {"autoSpaceDE": true, "autoSpaceDN": false}}), "props").unwrap().unwrap();
     assert_eq!((read.auto_space_de, read.auto_space_dn), (Some(true), Some(false)));
+}
+
+#[test]
+fn styles_create_refuses_an_unknown_parent_without_applying_a_new_style() {
+    let mut s = s();
+    let before = s.doc.clone();
+    for parent in [json!("Heding 1"), json!(""), json!(42)] {
+        let result = s.run("styles.create", &json!({"name":"Callout","basedOn":parent}));
+        let Err(crate::CmdError::Params(message)) = result else { panic!("unexpected result for {parent}: {result:?}") };
+        if let Some(name) = parent.as_str().filter(|n| !n.is_empty()) {
+            assert!(message.contains(name), "{message}");
+        }
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), 0);
+    }
+    let result = s.run("styles.create", &json!({"name":"Callout","basedOn":"   "}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
+    assert_eq!(s.doc, before);
+    assert_eq!(s.undo_depth(), 0);
+    let result = s.run("styles.create", &json!({"name":"Callout","basedOn":""}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
+    run(&mut s, "styles.create", json!({"name":"Callout","basedOn":" heading 1 "}));
+    assert_eq!(s.doc.styles.find("Callout").unwrap().based_on.as_deref(), Some("Heading1"));
+}
+
+#[test]
+fn styles_create_finds_a_parent_whose_stored_name_has_padding_as_written() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+    let mut s = s();
+    Arc::make_mut(&mut s.doc.styles).upsert(Style {
+        id: "Padded".into(),
+        name: " Heading 1 ".into(),
+        kind: StyleKind::Paragraph,
+        ..Default::default()
+    });
+    run(&mut s, "styles.create", json!({"name":"Callout","basedOn":" Heading 1 "}));
+    assert_eq!(s.doc.styles.find("Callout").unwrap().based_on.as_deref(), Some("Padded"));
+    // A stored style with a blank name is not a parent a blank `basedOn` can pick.
+    Arc::make_mut(&mut s.doc.styles).upsert(Style { id: "Blank".into(), name: "  ".into(), kind: StyleKind::Paragraph, ..Default::default() });
+    let before = s.doc.clone();
+    let result = s.run("styles.create", &json!({"name":"Other","basedOn":"  "}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
+    assert_eq!(s.doc, before);
 }
 
 /// #12137: Enter follows the paragraph style ID, even when the command named it by its display name.
@@ -17224,6 +17629,135 @@ fn rtf_list_round_trip_keeps_text() {
     }
 }
 
+/// #2080: defaults apply on New/Open, saved zoom wins unless explicitly overridden.
+#[test]
+fn default_document_zoom_respects_saved_zoom_and_explicit_override() {
+    use wordcraft_doc::{Document, Zoom, ZoomFit};
+    let mut session = s();
+    run(&mut session, "file.options", json!({"defaultZoom": 125}));
+    assert_eq!(session.view.zoom, 1.0, "changing the preference does not zoom this document");
+    run(&mut session, "file.new", json!({}));
+    assert_eq!(session.view.zoom, 1.25);
+    assert!(!session.dirty && session.doc.settings.zoom.is_none());
+    let mut doc = Document::from_text("Synthetic zoom fixture");
+    doc.settings.zoom = Some(Zoom { percent: 175, fit: Some(ZoomFit::OnePage) });
+    let bytes = wordcraft_docx::write(&doc).unwrap();
+    let data = cmd::insert::base64_encode(&bytes);
+    run(&mut session, "file.open", json!({"path": "synthetic.docx", "data": data}));
+    assert_eq!(session.view.zoom, 1.75);
+    assert_eq!(session.view.fit, "onePage");
+    run(&mut session, "file.options", json!({"overrideDocumentZoom": true}));
+    assert_eq!(session.view.zoom, 1.75, "the preference leaves the current view alone");
+    run(&mut session, "file.open", json!({"path": "synthetic.docx", "data": data}));
+    assert_eq!(session.view.zoom, 1.25);
+    assert!(session.view.fit.is_empty());
+    assert_eq!(session.doc.settings.zoom, doc.settings.zoom, "opening does not rewrite the stored zoom");
+    assert!(!session.dirty);
+    run(&mut session, "file.open", json!({"path": "synthetic.txt", "data": cmd::insert::base64_encode(b"plain text")}));
+    assert_eq!(session.view.zoom, 1.25);
+    run(&mut session, "file.options", json!({"defaultZoom": "pageWidth"}));
+    run(&mut session, "file.new", json!({"template": "letter"}));
+    assert_eq!(session.view.fit, "pageWidth");
+    assert!(session.view.single_column);
+    run(&mut session, "file.options", json!({"defaultZoom": "document"}));
+    run(&mut session, "file.open", json!({"path": "synthetic.docx", "data": data}));
+    assert_eq!(session.view.fit, "onePage");
+    assert_eq!(session.view.zoom, 1.75);
+    let mut legacy = Session::new(Document::new());
+    legacy.view.zoom = 0.8;
+    legacy.view.fit = "pageWidth".into();
+    legacy.set_document(doc);
+    assert_eq!(legacy.view.zoom, 0.8, "without a preference, non-file document switches keep their old view");
+    assert_eq!(legacy.view.fit, "pageWidth");
+}
+
+/// #2080: opening a second document applies the default without resetting either parked view.
+#[test]
+fn default_document_zoom_keeps_independent_open_document_views() {
+    let mut session = s();
+    run(&mut session, "file.options", json!({"defaultZoom": 125}));
+    run(&mut session, "text.insert", json!({"text": "Keep this synthetic document"}));
+    run(&mut session, "view.zoom", json!({"value": 175}));
+    let first = session.document_id();
+    run(
+        &mut session,
+        "file.open",
+        json!({
+            "path": "synthetic-second-zoom.txt",
+            "data": cmd::insert::base64_encode(b"Second synthetic document")
+        }),
+    );
+    let second = session.document_id();
+    assert_ne!(first, second);
+    assert_eq!(session.documents().len(), 2);
+    assert_eq!(session.view.zoom, 1.25);
+    run(&mut session, "view.zoom", json!({"value": 160}));
+    session.activate(first).unwrap();
+    assert!(session.dirty, "the unsaved first document remains open");
+    assert_eq!(session.view.zoom, 1.75);
+    run(&mut session, "file.options", json!({"defaultZoom": 200}));
+    assert_eq!(session.view.zoom, 1.75, "changing defaults leaves the current view alone");
+    session.activate(second).unwrap();
+    assert_eq!(session.view.zoom, 1.6, "activating an open document keeps its own zoom");
+}
+
+/// #2080: replacing the last closed document uses configured defaults without changing legacy views.
+#[test]
+fn default_document_zoom_applies_when_closing_the_last_document() {
+    for (preference, zoom, fit) in [(json!(125), 1.25, ""), (json!("pageWidth"), 1.0, "pageWidth")] {
+        let mut session = s();
+        run(&mut session, "file.options", json!({"defaultZoom": preference}));
+        run(&mut session, "view.zoom", json!({"value": 175}));
+        let closed = session.document_id();
+        session.close_document(closed).unwrap();
+        assert_ne!(session.document_id(), closed);
+        assert_eq!(session.documents().len(), 1);
+        assert_eq!(session.view.zoom, zoom);
+        assert_eq!(session.view.fit, fit);
+        assert!(!session.dirty && session.doc.settings.zoom.is_none());
+    }
+    let mut legacy = s();
+    legacy.view.zoom = 0.8;
+    legacy.view.fit = "onePage".into();
+    let closed = legacy.document_id();
+    legacy.close_document(closed).unwrap();
+    assert_eq!(legacy.view.zoom, 0.8, "no configured default keeps the previous zoom");
+    assert_eq!(legacy.view.fit, "onePage");
+}
+
+/// #2080: invalid options are atomic and legacy saved preferences keep their other values.
+#[test]
+fn default_document_zoom_validates_options_and_saved_preferences() {
+    use wordcraft_doc::{Zoom, ZoomFit};
+    let mut session = s();
+    for value in [json!(0), json!(501), json!(-1), json!(125.5), json!(true), json!({}), json!([]), json!("invalid")] {
+        let prefs = session.prefs.clone();
+        assert!(session.run("file.options", &json!({"defaultZoom": value, "units": "centimeters"})).is_err());
+        assert_eq!(session.prefs, prefs);
+    }
+    run(&mut session, "file.options", json!({"defaultZoom": "onePage", "overrideDocumentZoom": true}));
+    assert_eq!(session.prefs.default_zoom, Some(Zoom { percent: 100, fit: Some(ZoomFit::OnePage) }));
+    let before = session.prefs.clone();
+    assert!(session.run("file.options", &json!({"defaultZoom": 200, "overrideDocumentZoom": "yes"})).is_err());
+    assert_eq!(session.prefs, before);
+    run(&mut session, "file.options", json!({"defaultZoom": null}));
+    assert!(session.prefs.default_zoom.is_none());
+    for value in [
+        json!(false),
+        json!("onePage"),
+        json!({"percent": 0}),
+        json!({"percent": 501}),
+        json!({"percent": 125.5}),
+        json!({"percent": 100, "fit": "invalid"}),
+    ] {
+        let prefs: crate::Prefs = serde_json::from_value(json!({"defaultZoom": value, "ignoreNumbers": false})).unwrap();
+        assert!(prefs.default_zoom.is_none());
+        assert!(!prefs.ignore_numbers);
+    }
+    let legacy: crate::Prefs = serde_json::from_value(json!({"ignoreNumbers": false})).unwrap();
+    assert!(legacy.default_zoom.is_none() && !legacy.override_document_zoom);
+}
+
 /// #3490: `table.cellMargins` preserves existing margins for any sides not passed.
 #[test]
 fn table_cell_margins_preserves_unpassed_sides() {
@@ -17330,6 +17864,29 @@ fn a_body_replacement_ends_equation_editing() {
     assert!(s.math.is_some());
     run(&mut s, "document.setText", json!({"text": "x+y"}));
     assert!(s.math.is_none(), "the old equation's editing session is gone");
+}
+
+/// A command that types into an equation and then opens a document, panicking while settling
+/// there, leaves the equation and its editing session as they were before it (#3721).
+#[test]
+fn panic_settling_after_typing_in_an_equation_restores_the_equation_session() {
+    let mut s = s();
+    let type_then_new = crate::CommandSpec::new("test.typeThenNew", "Type Then New", "Test", |s, _| {
+        s.run("equation.type", &json!({"text": "z"}))?;
+        s.add_document(wordcraft_doc::Document::from_text("Other"));
+        Ok(json!({}))
+    });
+    let mut specs = s.registry.all().to_vec();
+    specs.push(type_then_new);
+    s.registry = std::sync::Arc::new(crate::Registry::new(specs));
+    run(&mut s, "insert.equation", json!({"linear": "x+y"}));
+    let (home, doc_before, math_before) = (s.document_id(), s.doc.clone(), s.math.clone());
+    assert!(math_before.is_some());
+    crate::session::PANIC_SETTLING_ELSEWHERE.with(|f| f.set(true));
+    assert!(s.run("test.typeThenNew", &json!({})).is_err());
+    assert_eq!(s.document_id(), home);
+    assert!(s.doc.same_content(&doc_before));
+    assert_eq!(s.math, math_before, "the editing session is the one before the command");
 }
 
 /// A failed command that cleared the equation session puts it back with the document.
@@ -17986,6 +18543,59 @@ fn a_single_file_web_page_saved_as_doc_opens_by_content() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn mhtml_pictures_with_case_distinct_paths_survive_docx_conversion() {
+    use wordcraft_doc::InlineObject;
+    // Original synthetic archive. Compare the bytes reached from each paragraph after reopening,
+    // since keeping both media parts alone would miss two references to the same picture.
+    let red = tiny_png();
+    let blue = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(3, 2, image::Rgba([0, 0, 255, 255]))),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let part = |name: &str, png: &[u8]| {
+        let data = wordcraft_formats::model::base64_encode(png);
+        format!(
+            "--B\r\nContent-Type: image/png\r\nContent-Location: https://example.invalid/reports/{name}\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{data}\r\n"
+        )
+    };
+    let upper = part("Item.png", &red);
+    let lower = part("item.png", &blue);
+    for (first, second) in [(&upper, &lower), (&lower, &upper)] {
+        for prefix in ["", "https://example.invalid/reports/"] {
+            let archive = format!(
+                "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=B\r\n\r\n\
+                 --B\r\nContent-Type: text/html\r\nContent-Location: https://example.invalid/reports/index.html\r\n\r\n\
+                 <p><img src=\"{prefix}Item.png\"></p><p><img src=\"{prefix}item.png\"></p>\r\n{first}{second}--B--\r\n"
+            );
+            let chunk = docx_with_chunk(r#"<w:altChunk r:id="rIdC"/>"#, "mht", "message/rfc822", archive.as_bytes());
+            for (name, bytes) in [("report.mht", archive.as_bytes()), ("chunk.docx", chunk.as_slice())] {
+                let doc = crate::io::open_bytes(name, bytes).unwrap();
+                let saved = crate::io::save_bytes("converted.docx", &doc).unwrap();
+                let reopened = crate::io::open_bytes("converted.docx", &saved).unwrap();
+                let pictures: Vec<_> = reopened
+                    .para_paths(StoryRef::Body)
+                    .iter()
+                    .filter_map(|path| reopened.para(StoryRef::Body, path))
+                    .map(|para| {
+                        para.objects
+                            .iter()
+                            .filter_map(|object| match object {
+                                InlineObject::Image { media, .. } => Some(reopened.media[media].as_slice()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                assert_eq!(pictures, [vec![red.as_slice()], vec![blue.as_slice()]], "{name}, prefix {prefix:?}");
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn alt_chunks_open_in_place_as_word_brings_them_in() {
     let png = wordcraft_formats::model::base64_encode(&tiny_png());
     let mht = format!(
@@ -18090,6 +18700,89 @@ fn text_from_file_brings_the_files_pictures() {
     assert_eq!(listed.len(), 1);
     assert_ne!(listed[0], our_list);
     assert!(s.doc.numbering.level(listed[0], 0).is_some_and(|l| l.format == wordcraft_doc::section::NumFormat::Bullet));
+}
+
+#[test]
+fn page_keys_and_clicks_stay_on_the_target_copy_of_a_repeated_table_heading() {
+    use wordcraft_doc::{Block, Document, Paragraph, Table, para_block};
+
+    // One tall body row per page, all under the same heading.
+    let mut table = Table::new(4, 1, 360.0);
+    table.rows[0].props.header = true;
+    table.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Heading", Default::default()))];
+    for row in table.rows.iter_mut().skip(1) {
+        row.props.height = Some(400.0);
+        row.props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+    }
+    let mut doc = Document::new();
+    doc.body.insert(0, Arc::new(Block::Table(table)));
+    let mut s = Session::new(doc);
+    run(&mut s, "caret.docStart", json!({}));
+    let heading = s.sel.focus.clone();
+    let layout = s.layout();
+    assert!(layout.pages.len() >= 3);
+    let at = layout.caret(&heading).unwrap();
+    for (command, target) in [("caret.pageDown", 1), ("caret.pageDown", 2), ("caret.pageUp", 1)] {
+        run(&mut s, command, json!({}));
+        assert_eq!(s.sel.focus.path, heading.path);
+        assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, target, "{command}");
+    }
+    run(&mut s, "caret.set", json!({"page": 2, "x": at.x, "y": at.top + at.height / 2.0}));
+    assert_eq!(s.sel.focus.path, heading.path);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 2);
+    assert_eq!(layout.caret_on(&heading, layout.pages.len()).unwrap().page, at.page);
+
+    // Document Start must still go to the original row, even from the same offset.
+    run(&mut s, "caret.docStart", json!({}));
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, at.page);
+}
+
+#[test]
+fn down_from_bottom_of_table_page_moves_to_next_page_heading_copy() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Table, para_block};
+
+    // One tall body row per page, all under a repeated heading row.
+    let mut table = Table::new(4, 1, 360.0);
+    table.rows[0].props.header = true;
+    table.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Heading", Default::default()))];
+    for (i, row) in table.rows.iter_mut().skip(1).enumerate() {
+        row.props.height = Some(400.0);
+        row.props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+        row.cells[0].blocks = vec![para_block(Paragraph::with_text(&format!("Row {}", i + 1), Default::default()))];
+    }
+    let mut doc = Document::new();
+    doc.body.insert(0, Arc::new(Block::Table(table)));
+    let mut s = Session::new(doc);
+    run(&mut s, "caret.docStart", json!({}));
+    let layout = s.layout();
+    assert!(layout.pages.len() >= 3);
+
+    // Down from page 0 heading -> Row 1 on page 0.
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 1, 0, 0]));
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 0);
+
+    // Down from Row 1 on page 0 -> repeated Heading on page 1, not page 0.
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 0, 0, 0]));
+    assert_eq!(s.page_hint, 1);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 1);
+
+    // Down again -> Row 2 on page 1, then repeated Heading on page 2.
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 2, 0, 0]));
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 1);
+
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 0, 0, 0]));
+    assert_eq!(s.page_hint, 2);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 2);
+
+    // Up from the repeated Heading on page 2 -> Row 2 on page 1.
+    run(&mut s, "caret.up", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 2, 0, 0]));
+    assert_eq!(s.page_hint, 1);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 1);
 }
 
 #[test]
