@@ -88,6 +88,7 @@ impl WordApp {
         self.session.view.proofing = self.ui.check_spelling;
         self.session.prefs.check_spelling = self.ui.check_spelling;
         *self.session.keymap_mut() = std::mem::take(&mut self.ui.keyboard).0;
+        wordcraft_engine::keymap::restore_field_shortcut(self.session.keymap_mut());
         // Ribbon and toolbar commands this version doesn't have are dropped.
         let reg = self.session.registry.clone();
         self.session.ribbon = std::mem::take(&mut self.ui.ribbon);

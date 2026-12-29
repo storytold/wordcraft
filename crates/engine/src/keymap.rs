@@ -67,6 +67,19 @@ fn entry<'a>(lists: &'a mut BTreeMap<&'static str, Vec<(String, Chord)>>, spec: 
     lists.entry(spec.id).or_insert_with(|| default_chords(spec, platform))
 }
 
+/// Preserve assignments made before Linux gained the alternate Field shortcut.
+/// Explicit Field customizations already contain the user's complete key list.
+pub fn restore_field_shortcut(saved: &mut Overrides) {
+    if !cfg!(target_os = "linux") || saved.get(&CommandRef::new("insert.field").key()).is_some() {
+        return;
+    }
+    let platform = Platform::current();
+    let Some((_, alternate)) = legacy_chord("Mod+Shift+I", platform) else { return };
+    if saved.iter().any(|(_, keys)| keys.iter().any(|key| legacy_chord(key, platform).is_some_and(|(_, c)| c == alternate))) {
+        let _ = saved.insert(CommandRef::new("insert.field").key(), vec!["Mod+F9".into()]);
+    }
+}
+
 /// The overrides an old saved `{"assigned": {key: command}, "removed": [key]}` map stands for: an
 /// assigned key joins its command's keys and leaves the command that had it built in; a removed
 /// built-in key leaves its command. Only commands whose keys differ from their built-in ones get
@@ -113,6 +126,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restoring_a_field_shortcut_respects_existing_assignments() {
+        let mut s = crate::Session::new(wordcraft_doc::Document::new());
+        assert!(s.keymap_mut().insert(CommandRef::new("format.bold").key(), vec!["Ctrl+Shift+I".into()]));
+        restore_field_shortcut(s.keymap_mut());
+        assert_eq!(holder(&mut s, "Mod+Shift+I").as_deref(), Some("format.bold"));
+        assert_eq!(holder(&mut s, "Mod+F9").as_deref(), Some("insert.field"));
+        assert!(s.keymap_mut().insert(CommandRef::new("insert.field").key(), Vec::new()));
+        restore_field_shortcut(s.keymap_mut());
+        assert!(keys(&mut s, "insert.field").is_empty());
+    }
 
     /// The keys a command has, through the command.
     fn keys(s: &mut crate::Session, id: &str) -> Vec<String> {
