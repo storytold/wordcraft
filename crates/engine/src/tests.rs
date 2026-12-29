@@ -11064,6 +11064,41 @@ fn style_inspector_reports_and_clears_levels() {
 }
 
 #[test]
+fn style_inspector_list_restart_shares_the_definition_but_has_its_own_start() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First\nRestart"));
+    run(&mut s, "select.all", json!({}));
+    let list = run(&mut s, "list.define", json!({"levels":[{"format":"decimal","start":4,"alignedAt":6,"indentAt":24}]}));
+    run(&mut s, "caret.set", json!({"pos":Pos::body(1,0)}));
+    run(&mut s, "para.restartNumbering", json!({}));
+    let restarted = run(&mut s, "styles.inspect", json!({}))["paragraph"]["list"].clone();
+    assert_eq!(restarted["source"], "direct");
+    assert_ne!(restarted["num"], list["num"]);
+    assert_eq!(restarted["startOverride"], 4);
+    assert_eq!(restarted["definition"]["indentAt"], 24.0);
+    run(&mut s, "caret.set", json!({"pos":Pos::body(0,0)}));
+    let first = run(&mut s, "styles.inspect", json!({}))["paragraph"]["list"].clone();
+    assert_eq!(first["num"], list["num"]);
+    assert_eq!(first["abstractId"], restarted["abstractId"]);
+    assert!(first["startOverride"].is_null());
+}
+
+#[test]
+fn style_inspector_list_inherits_the_level_unless_directly_removed() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First\nChapter"));
+    let list = run(&mut s, "list.define", json!({"levels":[{},{"format":"upperRoman","start":3}]}));
+    run(&mut s, "styles.modify", json!({"style":"Heading1","para":{"numbering":{"num":list["num"],"level":1}}}));
+    run(&mut s, "caret.set", json!({"pos":Pos::body(1,0)}));
+    run(&mut s, "para.heading1", json!({}));
+    let inspected = run(&mut s, "styles.inspect", json!({}));
+    let info = &inspected["paragraph"]["list"];
+    assert_eq!(info["source"], "style");
+    assert_eq!(info["level"], 1);
+    assert_eq!(info["definition"]["format"], "upperRoman");
+    run(&mut s, "para.numbering", json!({"off":true}));
+    assert!(run(&mut s, "styles.inspect", json!({}))["paragraph"]["list"].is_null());
+}
+
+#[test]
 fn style_inspector_pane_and_hostile_params() {
     let mut s = Session::new(crate::sample::sample_document());
     let r = run(&mut s, "styles.inspector", json!({}));
