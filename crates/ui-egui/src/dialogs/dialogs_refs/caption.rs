@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::Block;
 use wordcraft_engine::Selection;
 
-use super::labels::{BUILT_IN_LABELS, NUMBER_FORMATS, SEPARATORS, own_labels};
+use super::labels::{BUILT_IN_LABELS, NUMBER_FORMATS, SEPARATORS, caption_labels};
 use crate::WordApp;
 use crate::dialogs::host::{Asks, ChildAnswer, Filed, WordForm, open_form};
 use egui::Ui;
@@ -27,9 +27,11 @@ pub(super) const DELETE_LABEL: u32 = 1;
 #[serde(rename_all = "camelCase", default)]
 pub struct CaptionForm {
     pub label: String,
-    /// Built-in labels and the user's own (kept with the interface settings, like Word's
-    /// Normal template keeps them).
+    /// Built-in, personal and document labels, each once.
     pub labels: Vec<String>,
+    /// A document can supply a name to use, but not a preference to delete.
+    #[serde(skip)]
+    document_only: Vec<String>,
     pub text: String,
     /// `below` or `above`.
     pub position: String,
@@ -58,7 +60,9 @@ struct CaptionPreview {
 
 impl CaptionForm {
     pub fn read(app: &WordApp) -> CaptionForm {
-        let labels = own_labels(app);
+        let labels = caption_labels(app);
+        let document_only: Vec<_> =
+            labels.iter().filter(|l| !BUILT_IN_LABELS.contains(&l.as_str()) && !app.ui.caption_labels.contains(l)).cloned().collect();
         // In a table the caption is for the table, unless a picture or shape in it is selected.
         let in_table = wordcraft_engine::cmd::objects::object_selection(&app.session).is_none()
             && app.session.sel.focus.path.depth() > 0
@@ -69,10 +73,11 @@ impl CaptionForm {
                 .get(app.session.sel.focus.path.0.first().copied().unwrap_or(0) as usize)
                 .is_some_and(|b| matches!(&**b, Block::Table(_)));
         let last = &app.ui.last_caption_label;
-        let label = if labels.contains(last) { last.as_str() } else { "Figure" };
+        let label = if labels.contains(last) && !document_only.contains(last) { last.as_str() } else { "Figure" };
         CaptionForm {
             label: if in_table { "Table" } else { label }.into(),
             labels,
+            document_only,
             text: String::new(),
             position: "below".into(),
             exclude_label: false,
@@ -83,6 +88,16 @@ impl CaptionForm {
             preview: None,
             deleted: Vec::new(),
         }
+    }
+
+    /// Only built-ins are translatable. If their translation is itself a label, show the
+    /// actual sequence names so the two choices are distinguishable.
+    pub(super) fn display_label<'a>(&self, name: &'a str) -> &'a str {
+        if !BUILT_IN_LABELS.contains(&name) {
+            return name;
+        }
+        let translated = tl!(name);
+        if self.labels.iter().any(|l| l == translated) { name } else { translated }
     }
 
     /// The number as it will show (`Figure 1-A`).
@@ -169,7 +184,7 @@ impl WordForm for CaptionForm {
             self.text = text;
         }
         let label_title = Label::from(tl!("Label:").to_string());
-        let labels: Vec<Entry<String>> = self.labels.iter().map(|l| Entry::new(l.clone(), Label::from(tl!(l).to_string()))).collect();
+        let labels: Vec<Entry<String>> = self.labels.iter().map(|l| Entry::new(l.clone(), Label::from(self.display_label(l).to_string()))).collect();
         if let Some(label) = Field::new(label_title.clone())
             .show(ui, |ui, _| Select::new(label_title.clone(), Bind::given(Mixed::Same(self.label.clone())), &labels).show(ui).value().cloned())
             .inner
@@ -205,7 +220,7 @@ impl WordForm for CaptionForm {
         if Button::new(Label::from(tl!("New Label…").to_string())).show(ui).clicked() {
             asks.push(Asks::Open("newLabel".to_string(), Value::Null));
         }
-        let custom = !BUILT_IN_LABELS.contains(&self.label.as_str());
+        let custom = !BUILT_IN_LABELS.contains(&self.label.as_str()) && !self.document_only.contains(&self.label);
         if Button::new(Label::from(tl!("Delete Label").to_string())).enabled(custom).show(ui).clicked() {
             self.labels.retain(|l| *l != self.label);
             self.deleted.push(std::mem::replace(&mut self.label, "Figure".into()));
@@ -222,6 +237,7 @@ impl WordForm for CaptionForm {
         match key.as_str() {
             "newLabel" => {
                 if let Some(name) = serde_json::from_value::<NewLabelForm>(value).ok().and_then(|f| f.label()) {
+                    self.document_only.retain(|l| *l != name);
                     if !self.labels.contains(&name) {
                         self.labels.push(name.clone());
                     }
@@ -249,6 +265,9 @@ impl WordForm for CaptionForm {
             Filed::Act(DELETE_LABEL) => {
                 let gone = std::mem::take(&mut self.deleted);
                 app.ui.caption_labels.retain(|l| !gone.contains(l));
+                if !gone.is_empty() {
+                    let _ = app.flush_prefs();
+                }
             }
             _ => {}
         }
@@ -310,6 +329,7 @@ impl WordForm for NewLabelForm {
             && !app.ui.caption_labels.contains(&name)
         {
             app.ui.caption_labels.push(name);
+            let _ = app.flush_prefs();
         }
     }
 }

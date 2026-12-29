@@ -1,0 +1,1 @@
+- 2026-12-29 · Insert Caption offers labels already used in the document and picks up custom labels saved by another WordCraft process when the dialog opens. A translated built-in label and a custom label with the same display name appear as distinct choices.
