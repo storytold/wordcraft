@@ -177,6 +177,15 @@ impl NativeCheck {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn native_check_failed(app: &mut WordApp, decoded: bool) {
+    if decoded && app.session.path.is_none() {
+        app.status_long(tl!("The file could not be checked. Use Save As to save this document under a new name."));
+    } else {
+        app.status(tl!("The file could not be checked.").to_string());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn check_native_open(app: &mut WordApp, ctx: &egui::Context, path: std::path::PathBuf, params: Value, password: Option<Secret>) {
     use wordcraft_engine::file_access;
     let roots = file_access::current();
@@ -189,7 +198,7 @@ fn check_native_open(app: &mut WordApp, ctx: &egui::Context, path: std::path::Pa
         (params, version)
     });
     let Ok(check) = worker else {
-        app.status(tl!("The file could not be checked.").to_string());
+        native_check_failed(app, password.is_none());
         return;
     };
     app.native_open = Some(NativeOpen {
@@ -225,7 +234,7 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
         // Keep only the input and verify again after cancellation.
         if let NativeCheck::Running(worker) = pending.check {
             let Ok((params, _)) = worker.join() else {
-                app.status(tl!("The file could not be checked.").to_string());
+                native_check_failed(app, pending.password.is_none());
                 return;
             };
             pending.check = NativeCheck::Deferred(params);
@@ -252,7 +261,7 @@ pub(crate) fn poll_native_open(app: &mut WordApp, ctx: &egui::Context) {
         NativeCheck::Running(worker) => worker,
     };
     let Ok((params, version)) = worker.join() else {
-        app.status(tl!("The file could not be checked.").to_string());
+        native_check_failed(app, password.is_none());
         return;
     };
     wordcraft_engine::file_access::confine(roots.as_ref(), || {
