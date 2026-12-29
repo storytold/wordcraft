@@ -114,6 +114,10 @@ pub(super) fn shape_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             .show(ui);
                     }
                 });
+                Divider::horizontal().show(ui);
+                for (axis, label) in [("horizontal", tl!("Distribute Horizontally")), ("vertical", tl!("Distribute Vertically"))] {
+                    MenuItem::command(CommandRef::with_params("canvas.distribute", json!({"axis": axis}))).label(label).show(ui);
+                }
             });
         });
     }

@@ -392,6 +392,28 @@ fn shape_outline_weight_keeps_a_canvas_borders_colour() {
     assert_eq!(selected_outline(&h.state().session), blue.map(|c| (c, 3.0)), "a new weight keeps the border blue");
 }
 
+#[test]
+fn canvas_distribution_becomes_available_after_adding_a_second_shape() {
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    let shape = json!({"kind": "rectangle", "width": 40, "height": 20});
+    a.run("insert.canvas", json!({})).unwrap();
+    a.run("insert.shape", shape.clone()).unwrap();
+    let mut h = tab_harness(a, "Shape Format");
+    click_button(&mut h, "Drawing");
+    assert!(h.get(menu_row("Distribute Horizontally")).accesskit_node().is_disabled());
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 3);
+    h.state_mut().run("insert.shape", shape).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    click_button(&mut h, "Drawing");
+    assert!(!h.get(menu_row("Distribute Vertically")).accesskit_node().is_disabled());
+    click_row(&mut h, "Distribute Vertically");
+    let list = h.state_mut().session.run("canvas.member", &json!({})).unwrap();
+    let first = &list["members"][0];
+    let second = &list["members"][1];
+    assert!(first["y"].as_f64().unwrap() + first["height"].as_f64().unwrap() < second["y"].as_f64().unwrap());
+}
+
 fn select_two_shapes(a: &mut WordApp) {
     a.run("insert.shape", json!({"kind": "rectangle", "width": 80, "height": 40})).unwrap();
     a.run("arrange.bounds", json!({"page": 0, "x": 100, "y": 150})).unwrap();
