@@ -273,7 +273,7 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
     s.sel = Selection::caret(at);
     s.touch();
     // The table before may fill its page, which leaves the paragraph here without a break too.
-    if only_break && s.layout().pages.len() >= l.pages.len() {
+    if drop_break && s.layout().pages.len() >= l.pages.len() {
         return Err(CmdError::Failed(format!("page {} stays without its page break: the table before it leaves no room on its page", k + 1)));
     }
     sel_result(s)
