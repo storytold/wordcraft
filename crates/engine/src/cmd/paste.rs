@@ -19,7 +19,7 @@ use wordcraft_doc::styles::{StyleKind, StyleSheet};
 use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, Pos};
 use wordcraft_layout::fields::FieldCtx;
 
-use super::{delete_selection, sel_result};
+use super::sel_result;
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 /// Largest clipboard payload Paste Special accepts, in bytes.
@@ -159,8 +159,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         if let Some(own) = p::bool(v, "privateClipboard") {
             req["privateClipboard"] = json!(own);
         }
-        // Only the newest dialog request matters; older ones would pin their payloads.
-        s.ui_requests.retain(|r| r["open"] != "pasteSpecial");
+        // Only the newest dialog request matters (`push_ui_request` drops the older ones).
         s.push_ui_request(req);
         return Ok(json!({"formats": formats_json(&ids)}));
     };
@@ -179,7 +178,14 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             format!("the clipboard has no {fmt} content (available: {})", ids.join(", "))
         }));
     };
-    let frag = match fmt {
+    // This document's own copy as HTML or RTF, which can be what a tracked cut took away.
+    let own = owns_clipboard(v)
+        && match fmt {
+            "html" => html_matches_clipboard(&src, &s.clipboard_html),
+            "rtf" => src == s.clipboard_rtf,
+            _ => false,
+        };
+    let mut frag = match fmt {
         "text" => {
             super::paste_text_spaced(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
             let mut r = sel_result(s)?;
@@ -199,6 +205,10 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
+    // Not with text boxes: read from HTML or RTF, they have lost what their links are found by.
+    if own && frag.parts.is_empty() {
+        frag.source = s.clipboard.as_ref().and_then(|copy| copy.source);
+    }
     insert_spaced(s, frag)?;
     let mut r = sel_result(s)?;
     r["pastedAs"] = json!(fmt);
@@ -312,7 +322,14 @@ pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
 fn rich_document(v: &Value) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
     let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html, text).ok());
+    let doc = fits("html").and_then(|html| match import_html(html, text) {
+        Ok(d) => Some(d),
+        Err(_) => {
+            // The error can quote the clipboard's content, so it is not logged.
+            log::warn!("paste: html import failed");
+            None
+        }
+    });
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
@@ -749,12 +766,24 @@ pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdErr
 /// The space is added once the control placeholder is gone and the selection deleted, and gets the
 /// revision of the pasted text (also when that is a tracked move), so it is rejected, accepted and
 /// undone with it.
-fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+    // Repaired once the new content is in, not by the deletion: a copy of a linked text box
+    // pasted over that box takes its place in the chain (#11477).
+    let before = super::anchored_text_boxes_before_delete(s);
+    replace_with_fragment(s, frag, spaced)?;
+    if let Some(before) = before {
+        super::repair_deleted_text_boxes(s, &before);
+    }
+    Ok(())
+}
+
+/// [`insert_fragment`], leaving the chains of the linked text boxes it removes to its caller.
+fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
     let space = spaced && wants_space(s, first_char(&frag));
-    let mut at = delete_selection(s)?;
+    let mut at = super::delete_selection_effect(s)?.at;
     let track = s.doc.settings.track_changes;
     let mut rid = None;
     if track {

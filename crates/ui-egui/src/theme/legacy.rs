@@ -340,6 +340,11 @@ pub struct Tokens {
     pub close_hover: Color32,
     pub close_pressed: Color32,
     pub on_close: Color32,
+    /// A small page picture in a menu or gallery (a list-level tile): white in the light theme,
+    /// dimmed in the dark one as [`crate::previews::dim`] dims the galleries' pages, and the grey
+    /// line of text drawn on it.
+    pub page: Color32,
+    pub page_line: Color32,
 }
 
 impl Tokens {
@@ -406,6 +411,8 @@ impl Tokens {
             close_hover: Color32::from_rgb(0xC4, 0x2B, 0x1C),
             close_pressed: Color32::from_rgb(0xA6, 0x23, 0x16),
             on_close: Color32::WHITE,
+            page: Color32::WHITE,
+            page_line: Color32::from_rgb(0x76, 0x76, 0x76),
         }
     }
     pub fn dark() -> Self {
@@ -474,6 +481,9 @@ impl Tokens {
             close_hover: Color32::from_rgb(0xD6, 0x3C, 0x2C),
             close_pressed: Color32::from_rgb(0xB3, 0x30, 0x23),
             on_close: Color32::WHITE,
+            // `previews::dim` takes white to this.
+            page: Color32::from_rgb(0xC8, 0xC8, 0xC8),
+            page_line: Color32::from_rgb(0x6E, 0x6E, 0x6E),
         }
     }
 }

@@ -263,8 +263,9 @@ impl DriverProperties {
         self.feedback = self.feedback.take().filter(|(_, printer, _)| printer == queue);
     }
 
-    fn take_for(self, document: u64, queue: Option<&str>) -> Option<craft::print::DriverSettings> {
-        self.settings.filter(|(doc, settings)| *doc == document && queue == Some(settings.printer())).map(|(_, settings)| settings)
+    fn take_settings_for(&mut self, document: u64, queue: Option<&str>) -> Option<craft::print::DriverSettings> {
+        let matches = self.settings.as_ref().is_some_and(|(doc, settings)| *doc == document && queue == Some(settings.printer()));
+        matches.then(|| self.settings.take().map(|(_, settings)| settings)).flatten()
     }
 }
 
@@ -375,6 +376,7 @@ fn job_of(settings: &Settings, collate: bool, options: Vec<(String, String)>) ->
         title: "WordCraft document".into(),
         options,
         driver_settings: None,
+        windows_route: craft::print::WindowsRoute::Xps,
     }
 }
 
@@ -483,10 +485,9 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         if exact {
             job.scaling = craft::print::Scaling::Exact;
         }
-        let properties = std::mem::take(&mut app.print.driver_properties);
         if app.ui.backstage
             && app.ui.backstage_page == "print"
-            && let Some(settings) = properties.take_for(app.session.document_id(), job.printer.as_deref())
+            && let Some(settings) = app.print.driver_properties.take_settings_for(app.session.document_id(), job.printer.as_deref())
         {
             // The driver's own two-sided and colour choices are this job's: the job's duplex and
             // grayscale win over the dialog's, so they are set from the accepted settings here. Only
@@ -522,6 +523,28 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
 
 #[cfg(test)]
 mod tests {
+    use super::DriverProperties;
+
+    fn test_driver_settings(queue: &str) -> craft::print::DriverSettings {
+        let mut bytes = vec![0; 156];
+        bytes[68..70].copy_from_slice(&156u16.to_le_bytes());
+        craft::print::DriverSettings::new(queue, craft::print::rgb::DevMode::from_bytes(bytes).unwrap())
+    }
+
+    #[test]
+    fn take_settings_for_leaves_other_document_settings_and_feedback_intact() {
+        let mut props = DriverProperties {
+            settings: Some((1, test_driver_settings("Test queue"))),
+            feedback: Some((1, "Test queue".into(), "driver error".into())),
+        };
+        assert!(props.take_settings_for(2, Some("Test queue")).is_none());
+        assert!(props.take_settings_for(1, Some("Other queue")).is_none());
+        assert!(props.feedback.is_some(), "feedback for document 1 must remain");
+        assert!(props.take_settings_for(1, Some("Test queue")).is_some(), "accepted settings for document 1 must remain");
+        assert!(props.take_settings_for(1, Some("Test queue")).is_none(), "accepted settings are consumed once");
+        assert!(props.feedback.is_some(), "taking settings must not drop feedback");
+    }
+
     /// Every Layout › Size paper has a printer media name (#2108) the spooler accepts as a keyword.
     #[test]
     fn every_paper_size_has_a_media_name() {
