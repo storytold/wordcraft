@@ -1767,12 +1767,32 @@ fn ctrl_paragraph_arrows_skip_a_vertical_merge_continuation() {
             run(&mut h, "caret.set", json!({"pos": from}));
             let modifiers = Modifiers::CTRL | Modifiers::COMMAND | extra;
             batch_frame(&mut h, vec![egui::Event::ModifiersChanged(modifiers), key_event(key, true, modifiers), key_event(key, false, modifiers)]);
-            let selection = &h.state().session.sel;
-            assert_eq!(&selection.focus, target);
+            let session = &h.state().session;
+            // Shift across cell boundaries displays whole cells while retaining the logical endpoints for the next move.
+            let selection = session.sel_ends();
+            assert_eq!(&selection.focus, target, "{key:?} shift={shift}");
             assert_eq!(&selection.anchor, if shift { from } else { target });
+            if shift {
+                let cells = session.cell_range().expect("Shift across cell boundaries selects whole cells");
+                assert_eq!((&cells.table, cells.rows, cells.cols), (&Path::top(0), (1, 2), (0, 0)));
+                assert_eq!(&session.sel.anchor, &above);
+                let end = session.doc.para_at(&below).unwrap().len();
+                assert_eq!(session.sel.focus, Pos { off: end, ..below.clone() });
+            } else {
+                assert!(session.cell_range().is_none());
+                assert_eq!(&session.sel.focus, target);
+            }
             batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
         }
     }
+
+    // An ordinary empty cell remains a paragraph stop.
+    let empty = cell(2, 1);
+    assert!(layout.paragraph_has_height(&empty, 0));
+    run(&mut h, "caret.set", json!({"pos": &below}));
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    batch_frame(&mut h, vec![egui::Event::ModifiersChanged(ctrl), key_event(Key::ArrowDown, true, ctrl), key_event(Key::ArrowDown, false, ctrl)]);
+    assert_eq!(h.state().session.sel, wordcraft_engine::Selection::caret(empty));
     assert_eq!(h.state().session.doc, before);
 }
 
