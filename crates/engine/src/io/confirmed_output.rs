@@ -105,7 +105,7 @@ mod native {
         let directory = open_parent(parent)?;
         let target = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name);
         // O_PATH|O_NOFOLLOW retains an entry identity without read-opening a FIFO or device.
-        let entry = match OpenOptions::new().read(true).custom_flags(0o10000000 | 0o400000).open(&target) {
+        let entry = match OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(&target) {
             Ok(handle) => {
                 let info = handle.metadata()?;
                 if !info.is_file() && !info.file_type().is_symlink() {
@@ -127,8 +127,12 @@ mod native {
         Ok(Captured { directory, entry, password_loss_confirmed: false, recovery_root: None, unregistered: Default::default() })
     }
     impl Captured {
-        fn validate(&self, directory: &File, target: &Path) -> io::Result<()> {
-            if identity(&directory.metadata()?) != identity(&self.directory.metadata()?) {
+        fn selected_parent(&self, parent: &Path) -> io::Result<bool> {
+            Ok(identity(&fs::metadata(parent)?) == identity(&self.directory.metadata()?))
+        }
+
+        fn validate(&self, parent: &Path, target: &Path) -> io::Result<()> {
+            if !self.selected_parent(parent)? {
                 return Err(io::Error::other("The confirmed output directory changed"));
             }
             let expected = self.entry.as_ref().map(|value| &value.facts);
@@ -164,7 +168,7 @@ mod native {
                 };
                 match fs::DirBuilder::new().mode(0o700).create(&path) {
                     Ok(()) => {
-                        let dir = OpenOptions::new().read(true).custom_flags(0o200000 | 0o400000).open(&path)?;
+                        let dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path)?;
                         let meta = dir.metadata()?;
                         if meta.mode() & 0o077 != 0 || meta.uid() != fs::metadata("/proc/self")?.uid() {
                             return Err(io::Error::other("Unable to reserve a private output directory"));
@@ -284,7 +288,7 @@ mod native {
     }
 
     pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<fs::Metadata> {
-        publish_checked(path, bytes, Some(captured), |_| Ok(()), || Ok(()))
+        publish_checked(path, bytes, captured, |_| Ok(()), || Ok(()))
     }
     #[cfg(test)]
     fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -293,12 +297,12 @@ mod native {
 
     #[cfg(test)]
     fn publish_with(path: &Path, bytes: &[u8], before_commit: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
-        publish_checked(path, bytes, None, before_commit, || Ok(())).map(|_| ())
+        publish_checked(path, bytes, &capture(path)?, before_commit, || Ok(())).map(|_| ())
     }
     fn publish_checked(
         path: &Path,
         bytes: &[u8],
-        captured: Option<&Captured>,
+        captured: &Captured,
         before_commit: impl FnOnce(&Path) -> io::Result<()>,
         before_publish: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<fs::Metadata> {
@@ -308,27 +312,21 @@ mod native {
     fn publish_with_hooks(
         path: &Path,
         bytes: &[u8],
-        captured: Option<&Captured>,
+        captured: &Captured,
         before_commit: impl FnOnce(&Path) -> io::Result<()>,
         before_publish: impl FnOnce() -> io::Result<()>,
         after_publish: impl FnOnce(),
     ) -> io::Result<fs::Metadata> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = path.file_name().ok_or_else(|| io::Error::other("A document filename is required"))?;
-        // Linux UAPI O_DIRECTORY on the supported x86_64 target rejects FIFOs before opening.
-        let directory = open_parent(parent)?;
-        let parent_info = directory.metadata()?;
-        if !parent_info.is_dir() {
-            return Err(io::Error::other("The output parent is not a directory"));
-        }
+        // Use the directory pinned at confirmation for every operation.
+        let directory = &captured.directory;
         let anchored = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
         let target = anchored.join(name);
-        if let Some(captured) = captured {
-            captured.validate(&directory, &target)?;
-        }
+        captured.validate(parent, &target)?;
         // A link's own mode does not describe the privacy of its target.
         // Replace the entry without following it and keep the new file private.
-        let private_output = captured.is_some_and(|c| c.password_loss_confirmed);
+        let private_output = captured.password_loss_confirmed;
         let permissions = match fs::symlink_metadata(&target) {
             Ok(info) if info.is_symlink() || private_output => {
                 use std::os::unix::fs::PermissionsExt;
@@ -338,7 +336,7 @@ mod native {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let backup = captured.and_then(|c| c.entry.as_ref()).is_some_and(|entry| entry.marker.is_some());
+        let backup = captured.entry.as_ref().is_some_and(|entry| entry.marker.is_some());
         let stage = Stage::create(&anchored, backup)?;
         let leaf = if backup { "backup.orig" } else { "document" };
         let temporary = PathBuf::from(format!("/proc/self/fd/{}/{}", stage.dir.as_raw_fd(), leaf));
@@ -361,24 +359,15 @@ mod native {
             }
             file.sync_all()?;
             before_commit(&temporary)?;
-            if !owns(&temporary, owned) {
-                return Err(io::Error::other("The reserved output file changed"));
-            }
-            if identity(&fs::metadata(parent)?) != identity(&parent_info) {
-                return Err(io::Error::other("The output directory changed"));
-            }
-            if let Some(captured) = captured {
-                captured.validate(&directory, &target)?;
-            }
             before_publish()?;
             if !owns(&temporary, owned) {
                 return Err(io::Error::other("The reserved output file changed"));
             }
-            let existing = captured.and_then(|c| c.entry.as_ref());
-            if let Some(captured) = captured.filter(|_| existing.is_some()) {
-                captured.validate(&directory, &target)?;
-            }
-            if identity(&fs::metadata(parent)?) != identity(&parent_info) {
+            // linkat checks absence atomically. Only an existing destination
+            // needs a second comparison with the captured entry.
+            if captured.entry.is_some() {
+                captured.validate(parent, &target)?;
+            } else if !captured.selected_parent(parent)? {
                 return Err(io::Error::other("The output directory changed"));
             }
             let mut selected = || {
@@ -386,21 +375,19 @@ mod native {
                 if let Some(hook) = after_publish.take() {
                     hook();
                 }
-                owns(path, owned) && fs::metadata(parent).is_ok_and(|info| identity(&info) == identity(&parent_info))
+                owns(path, owned) && captured.selected_parent(parent).unwrap_or(false)
             };
             let prepared = file.metadata()?;
             if private_output && prepared.mode() & 0o077 != 0 {
                 return Err(io::Error::other("The unencrypted output is no longer private"));
             }
-            if let Some(old) = existing {
+            if let Some(old) = &captured.entry {
                 exchange_checked(&temporary, &target, owned, old, selected, |p| {
                     // An open writer may still change the old inode even after
                     // our last check. Keep that inode linked for recovery.
                     if let Some(marker) = old.marker {
-                        if let Some(capture) = captured
-                            && !safe_save::retain_confirmed_backup(capture.recovery_root.as_deref(), &target, p, &stage.path, marker)
-                        {
-                            let _ = capture.unregistered.set(recovery_path(p));
+                        if !safe_save::retain_confirmed_backup(captured.recovery_root.as_deref(), &target, p, &stage.path, marker) {
+                            let _ = captured.unregistered.set(recovery_path(p));
                         }
                         Ok(())
                     } else {
@@ -408,18 +395,16 @@ mod native {
                         fs::remove_file(p)
                     }
                 })?;
-            } else if captured.is_some() {
+            } else {
                 // Linking the open descriptor publishes exactly these bytes and atomically
                 // refuses an intervening entry. A substituted staging name is never used.
                 use rustix::fs::{AtFlags, CWD, linkat};
                 let descriptor = format!("/proc/self/fd/{}", file.as_raw_fd());
-                linkat(CWD, descriptor.as_str(), &directory, name, AtFlags::SYMLINK_FOLLOW).map_err(io::Error::from)?;
+                linkat(CWD, descriptor.as_str(), directory, name, AtFlags::SYMLINK_FOLLOW).map_err(io::Error::from)?;
                 if !selected() {
                     withdraw_link(&target, &temporary.with_file_name("rollback"), owned)?;
                     return Err(io::Error::other("The selected output changed during publication"));
                 }
-            } else {
-                fs::rename(&temporary, &target)?;
             }
             // An in-place edit after publication belongs to another writer.
             // AutoSave must compare against the bytes we prepared.
@@ -636,7 +621,7 @@ mod native {
             let result = publish_checked(
                 &path,
                 b"copy",
-                Some(&captured),
+                &captured,
                 |_| Ok(()),
                 || {
                     OpenOptions::new().write(true).create_new(true).open(&path)?.write_all(b"Another producer")?;
@@ -665,7 +650,7 @@ mod native {
             let path = root.path("copy");
             fs::write(&path, b"old").unwrap();
             let captured = capture(&path).unwrap();
-            assert!(publish_checked(&path, b"copy", Some(&captured), |_| fs::write(&path, b"Concurrent edit"), || Ok(())).is_err());
+            assert!(publish_checked(&path, b"copy", &captured, |_| fs::write(&path, b"Concurrent edit"), || Ok(())).is_err());
             assert_eq!(fs::read(&path).unwrap(), b"Concurrent edit");
             assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
         }
@@ -690,7 +675,7 @@ mod native {
                 let result = publish_checked(
                     &path,
                     b"new",
-                    Some(&captured),
+                    &captured,
                     |_| Ok(()),
                     || {
                         if replace {
@@ -840,7 +825,7 @@ mod native {
                 let error = publish_with_hooks(
                     &path,
                     b"new",
-                    Some(&captured),
+                    &captured,
                     |p| {
                         stage.set(fs::canonicalize(p)?.strip_prefix(&parent).unwrap().to_owned()).unwrap();
                         Ok(())
@@ -871,7 +856,7 @@ mod native {
             let prepared = publish_with_hooks(
                 &path,
                 b"ours",
-                Some(&captured),
+                &captured,
                 |_| Ok(()),
                 || Ok(()),
                 || {
@@ -1055,7 +1040,7 @@ mod native {
                     let result = publish_checked(
                         &path,
                         b"new",
-                        Some(&captured),
+                        &captured,
                         |stage| {
                             staging.set(fs::canonicalize(stage)?).unwrap();
                             Ok(())

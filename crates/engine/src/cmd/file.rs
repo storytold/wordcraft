@@ -588,6 +588,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
                 })?,
                 None => crate::io::save_bytes_with(&name, doc, password, &opts)?,
             };
+            if !target.create_only {
+                crate::io::check_export_target(target.protected_source, &path)?;
+            }
             let output = output.with_recovery_root(recovery_root.as_deref());
             let stamp = crate::io::confirmed_output::write_captured(&output, &bytes)?;
             unregistered_backup = output.unregistered_backup().map(|p| p.display().to_string());
