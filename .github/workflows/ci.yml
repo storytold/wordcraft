@@ -64,12 +64,12 @@ jobs:
       actions: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       # The revision cache-prune.yml pins.
       - name: Prune replaced cache entries
-        uses: storytold/craft-common-actions/actions/cache-prune@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9 # craft-common-actions PR #407 merge (reviewed)
+        uses: storytold/craft-common-actions/actions/cache-prune@fdda8b397ddb85dde4787bd94c395c21990eb080 # craft-common-actions PR #407 merge (reviewed)
         continue-on-error: true
 
   # A failed nightly build saves nothing, so pull requests go on with the entry it was meant to check.
@@ -87,7 +87,7 @@ jobs:
       issues: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Open, update or close the issue

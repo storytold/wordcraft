@@ -28,10 +28,10 @@ jobs:
       contents: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       # A failed pass warns; the next run's prune deletes what it missed.
       - name: Prune replaced cache entries
-        uses: storytold/craft-common-actions/actions/cache-prune@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9 # craft-common-actions PR #407 merge (reviewed)
+        uses: storytold/craft-common-actions/actions/cache-prune@fdda8b397ddb85dde4787bd94c395c21990eb080 # craft-common-actions PR #407 merge (reviewed)
         continue-on-error: true

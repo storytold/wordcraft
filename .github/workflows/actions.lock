@@ -4,24 +4,24 @@
 version: 'v0.0.3'
 workflows:
     '.github/workflows/cache-prune.yml':
-        - 'step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a'
-        - 'storytold/craft-common-actions@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9'
+        - 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c'
+        - 'storytold/craft-common-actions@fdda8b397ddb85dde4787bd94c395c21990eb080'
     '.github/workflows/ci.yml':
-        - 'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
-        - 'storytold/craft-common-actions@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9'
+        - 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c'
+        - 'storytold/craft-common-actions@fdda8b397ddb85dde4787bd94c395c21990eb080'
     '.github/workflows/freebsd.yml': []
     '.github/workflows/house-rules.yml': []
     '.github/workflows/lockfile.yml':
         - 'actions/checkout@v7.0.1'
-        - 'step-security/harden-runner@v2.22.4'
+        - 'step-security/harden-runner@v2.24.1'
     '.github/workflows/nightly-build.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@v7.0.2'
-        - 'step-security/dtolnay-rust-toolchain@v1.0.0'
-        - 'step-security/harden-runner@v2.22.4'
+        - 'step-security/dtolnay-rust-toolchain@v1.0.1'
+        - 'step-security/harden-runner@v2.24.1'
         - 'storytold/craft-common-actions@main'
     '.github/workflows/nightly-cache-cleanup.yml':
-        - 'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
+        - 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c'
     '.github/workflows/nightly-dispatch.yml': []
     '.github/workflows/nightly-sign.yml': []
     '.github/workflows/nightly.yml': []
@@ -29,7 +29,7 @@ workflows:
     '.github/workflows/notify-services.yml': []
     '.github/workflows/packaging-lint.yml':
         - 'actions/checkout@v7.0.1'
-        - 'step-security/harden-runner@v2.22.4'
+        - 'step-security/harden-runner@v2.24.1'
     '.github/workflows/printing.yml': []
     '.github/workflows/release.yml': []
     '.github/workflows/sonarcloud.yml': []
@@ -50,29 +50,24 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'step-security/dtolnay-rust-toolchain@v1.0.0':
-        ref: 'v1.0.0'
-        commit: 'sha1-8dd607977d06adf4ed49b190381e74c17a9dd25f'
+    'step-security/dtolnay-rust-toolchain@v1.0.1':
+        ref: 'v1.0.1'
+        commit: 'sha1-b359fd585504ce357228f3cd44e1f2b184083459'
         owner_id: 88700172
         repo_id: 1249865941
-    'step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a':
-        ref: 'v2.22.4'
-        commit: 'sha1-1d88384fd173af6ecb012dfd0264a306b711241a'
+    'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c':
+        ref: 'v2.24.1'
+        commit: 'sha1-2729a7c62761011636927c1fdd6ae297c79cf96c'
         owner_id: 88700172
         repo_id: 422287306
-    'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab':
-        ref: 'v2.24.0'
-        commit: 'sha1-a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
+    'step-security/harden-runner@v2.24.1':
+        ref: 'v2.24.1'
+        commit: 'sha1-2729a7c62761011636927c1fdd6ae297c79cf96c'
         owner_id: 88700172
         repo_id: 422287306
-    'step-security/harden-runner@v2.22.4':
-        ref: 'v2.22.4'
-        commit: 'sha1-1d88384fd173af6ecb012dfd0264a306b711241a'
-        owner_id: 88700172
-        repo_id: 422287306
-    'storytold/craft-common-actions@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9':
+    'storytold/craft-common-actions@fdda8b397ddb85dde4787bd94c395c21990eb080':
         ref: 'main'
-        commit: 'sha1-b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9'
+        commit: 'sha1-fdda8b397ddb85dde4787bd94c395c21990eb080'
         owner_id: 76897702
         repo_id: 1414429108
     'storytold/craft-common-actions@main':
