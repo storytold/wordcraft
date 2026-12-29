@@ -260,6 +260,10 @@ pub fn cell_margins(doc: &wordcraft_doc::Document, t: &Table, row: usize, cell: 
 /// The most paragraphs [`measure_table_columns`] lays out: a huge table is measured by its first
 /// rows only, so AutoFit stays quick.
 const MEASURE_BUDGET: usize = 4000;
+
+/// How many times wider than its room an automatically sized table without a width of its own can
+/// be before it is shrunk to it.
+const MAX_OVERHANG: f32 = 1.5;
 /// The line length paragraphs are measured at: wide enough that nothing real wraps.
 pub(crate) const MEASURE_WIDE: f32 = 15_840.0;
 /// What an empty cell's text needs (about a paragraph mark), points.
@@ -674,6 +678,100 @@ fn wider_cells(t: &Table, ncols: usize, tw: f32) -> Option<Vec<f32>> {
     (cols.iter().all(|w| *w > 0.0) && cols.iter().sum::<f32>() > tw + 0.5 && merged.iter().all(fits)).then_some(cols)
 }
 
+/// The column widths `t` declares, before AutoFit and the table's own width: its grid, or its
+/// cells' widths where they all agree on other column edges.
+pub fn declared_columns(t: &Table) -> Vec<f32> {
+    preferred_grid(t, t.grid.iter().sum())
+}
+
+/// The columns of a fixed table, scaled to its own width. One that is a share of the page keeps
+/// the width of its grid, since the share scales every column alike, or takes about a page's when the
+/// grid is narrower: it can be in other units.
+pub fn fixed_columns(t: &Table) -> Vec<f32> {
+    let mut grid = declared_columns(t);
+    if t.props.width_pct.is_some_and(|p| p > 0.0) {
+        scale_columns(&mut grid, t.grid.iter().sum::<f32>().max(468.0));
+    } else {
+        scale_to_own_width(t, &mut grid);
+    }
+    grid
+}
+
+fn scale_to_own_width(t: &Table, grid: &mut [f32]) {
+    if let Some(tw) = t.props.width.filter(|w| w.is_finite() && *w > 0.0) {
+        scale_columns(grid, tw);
+    }
+}
+
+/// Scale the columns of a table to its width `tw`.
+fn scale_columns(grid: &mut [f32], tw: f32) {
+    let total: f32 = grid.iter().sum();
+    if total > 0.0 && total < 1.0 {
+        // Divide first: a tiny positive total can overflow the scale factor.
+        grid.iter_mut().for_each(|w| *w = (*w / total) * tw);
+    } else {
+        let k = tw / total.max(1.0);
+        grid.iter_mut().for_each(|w| *w *= k);
+    }
+}
+
+/// The columns of an automatically sized table when AutoFit leaves them as declared: scaled to
+/// the table's own width, with every column as wide as its longest word. `None` when its content
+/// or its cells' preferred widths size them, when they are a share of the page, or when the table
+/// has more than [`MEASURE_BUDGET`] paragraphs to look through or shows a page total. `room` is the
+/// width it is laid out in, when known: a table without a width of its own may be shrunk to it.
+pub fn autofit_kept_columns(doc: &wordcraft_doc::Document, t: &Table, room: Option<f32>) -> Option<Vec<f32>> {
+    if t.props.width_pct.is_some() || is_automatic(t) || !measurable(t, &mut { MEASURE_BUDGET }, 0) {
+        return None;
+    }
+    let mut grid = declared_columns(t);
+    let shrinks = room.is_none_or(|room| grid.iter().sum::<f32>() > room * MAX_OVERHANG);
+    if shrinks && t.props.width.is_none_or(|w| w <= 0.0) {
+        return None;
+    }
+    if t.props.width.filter(|w| w.is_finite() && *w > 0.0).is_some_and(|tw| wider_cells(t, grid.len(), tw).is_some()) {
+        return None;
+    }
+    scale_to_own_width(t, &mut grid);
+    let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+    // Hidden text and field codes take their room only while they are shown, and the view can
+    // change after this.
+    let fits = [(false, false), (true, false), (false, true), (true, true)].into_iter().all(|(show_hidden, field_codes)| {
+        let opts = crate::LayoutOptions { show_hidden, field_codes, ..Default::default() };
+        let content = crate::pass::with_measuring_ctx(doc, &opts, |ctx| column_content(ctx, t, style.as_ref(), 1, (&grid, None)).0);
+        content.len() == grid.len() && shortfall(&grid, &content) < 0.01
+    });
+    fits.then_some(grid)
+}
+
+/// How much `grid`'s columns together lack for their longest words.
+fn shortfall(grid: &[f32], content: &[(f32, f32)]) -> f32 {
+    grid.iter().zip(content).map(|(w, c)| (c.0 - *w).max(0.0)).sum()
+}
+
+/// Whether what `t` holds can be measured outside a layout: it and the tables in it have at most
+/// `budget` paragraphs, counted down, and none shows a page total, known only once the document is
+/// laid out.
+fn measurable(t: &Table, budget: &mut usize, depth: usize) -> bool {
+    t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).all(|b| match &**b {
+        Block::Para(p) => match budget.checked_sub(1) {
+            Some(left) => {
+                *budget = left;
+                !crate::cache::has_total_fields(p)
+            }
+            None => false,
+        },
+        Block::Table(nested) => depth < wordcraft_doc::table::MAX_TABLE_DEPTH && measurable(nested, budget, depth + 1),
+    })
+}
+
+/// How far in from the start margin the edge of a start-aligned table outside floats sits, its
+/// indent included.
+pub fn table_start_offset(doc: &wordcraft_doc::Document, t: &Table, in_cell: bool) -> f32 {
+    let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+    start_offset(doc, t, style.as_ref(), in_cell)
+}
+
 /// The table's column widths before autofit: its grid, or equal shares of `avail` without one,
 /// then the cells' absolute and percentage widths. Nested measurement needs the same preferred
 /// weights as layout before sharing span minima.
@@ -695,6 +793,34 @@ fn preferred_grid(t: &Table, avail: f32) -> Vec<f32> {
     apply_cell_widths(t, &mut grid);
     apply_pct_widths(t, &mut grid, avail);
     grid
+}
+
+/// How far in from the start margin the table's edge sits when it is start-aligned.
+/// Mode 15 puts every table's edge at the margin, and in every mode a table nested in a cell
+/// keeps its edge at the cell's text, so its own margin insets its text (Word's PDFs of
+/// documents in mode 12). Before mode 15 a table outside cells, or floating in one, moves out by
+/// its margin.
+fn start_offset(doc: &wordcraft_doc::Document, t: &Table, style: Option<&TableStyleProps>, in_cell: bool) -> f32 {
+    let margins_def = default_margins(t, style);
+    let indent = t.props.indent.unwrap_or(0.0);
+    let tborders = table_borders(t, style);
+    let rtl = t.props.bidi_visual;
+    if doc.settings.effective_compat_mode() >= 15 || (in_cell && t.props.float.is_none()) {
+        // The border is centred on the edge, so half of it sits outside: Word moves the table in
+        // by that half. Word moves a right-to-left table in by half its first row's last cell's
+        // `w:left` border too, drawn between that cell and the one before it (#8949, measured in
+        // Word for Windows). Word for Windows, Nov 2026: a nested table's 1.5pt left line sits
+        // 0.75pt right of its cell's text in mode 14 and in mode 15, whatever its own margins.
+        let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+        let last_half = if rtl { first_row_left_border(t, &tborders, last) / 2.0 } else { 0.0 };
+        indent + first_row_left_border(t, &tborders, 0) / 2.0 + last_half
+    } else {
+        // A right-to-left table too, though its first cell's left margin is on the cell's far
+        // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
+        // right margin, as in Word (#8517, measured in Word for Windows). A floating one isn't
+        // moved ([`float_offset_shift`]).
+        indent - legacy_outdent(t, style, margins_def)
+    }
 }
 
 fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool, style: Option<&TableStyleProps>, at: Option<&[u32]>) -> TableFrame {
@@ -723,17 +849,11 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     };
     let asked = target.filter(|_| !t.props.fixed).and_then(|tw| wider_cells(t, ncols, tw));
     if let Some(tw) = target {
-        if total > 0.0 && total < 1.0 {
-            // Divide first: a tiny positive total can overflow the scale factor.
-            grid.iter_mut().for_each(|w| *w = (*w / total) * tw);
-        } else {
-            let k = tw / total.max(1.0);
-            grid.iter_mut().for_each(|w| *w *= k);
-        }
+        scale_columns(&mut grid, tw);
         total = tw;
     }
     // A table with its own width keeps it, however far it runs past the margins (as in Word).
-    if target.is_none() && total > avail * 1.5 && !t.props.fixed {
+    if target.is_none() && total > avail * MAX_OVERHANG && !t.props.fixed {
         let k = avail / total.max(1.0);
         grid.iter_mut().for_each(|w| *w *= k);
         total = avail;
@@ -770,33 +890,12 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // Word 2013 and later (compatibility mode 15) put the table's border at the margin (plus its
     // indent); earlier modes line the first cell's text up with it instead, outside cells.
     let margins_def = default_margins(t, style);
-    let indent = t.props.indent.unwrap_or(0.0);
     let tborders = table_borders(t, style);
     // A right-to-left table (`w:bidiVisual`) mirrors: its first column stands at the right, its
     // start alignment and indent are measured from the right margin, and each cell's start
     // (left) border is drawn on its right (cell margins stay on the sides they name).
     let rtl = t.props.bidi_visual;
-    // How far in from the start margin the table's edge sits when it is start-aligned.
-    // Mode 15 puts every table's edge at the margin, and in every mode a table nested in a cell
-    // keeps its edge at the cell's text, so its own margin insets its text (Word's PDFs of
-    // documents in mode 12). Before mode 15 a table outside cells, or floating in one, moves out by
-    // its margin.
-    let start_offset = if ctx.doc.settings.effective_compat_mode() >= 15 || (in_cell && t.props.float.is_none()) {
-        // The border is centred on the edge, so half of it sits outside: Word moves the table in
-        // by that half. Word moves a right-to-left table in by half its first row's last cell's
-        // `w:left` border too, drawn between that cell and the one before it (#8949, measured in
-        // Word for Windows). Word for Windows, Nov 2026: a nested table's 1.5pt left line sits
-        // 0.75pt right of its cell's text in mode 14 and in mode 15, whatever its own margins.
-        let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
-        let last_half = if rtl { first_row_left_border(t, &tborders, last) / 2.0 } else { 0.0 };
-        indent + first_row_left_border(t, &tborders, 0) / 2.0 + last_half
-    } else {
-        // A right-to-left table too, though its first cell's left margin is on the cell's far
-        // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
-        // right margin, as in Word (#8517, measured in Word for Windows). A floating one isn't
-        // moved ([`float_offset_shift`]).
-        indent - legacy_outdent(t, style, margins_def)
-    };
+    let start_offset = start_offset(ctx.doc, t, style, in_cell);
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
     // Keep at least half the fitted width so the position clamp can reduce an excessive indent (#8063).
     let room = (avail - start_offset.max(0.0)).max(acc.min(avail) / 2.0).max(1.0);
@@ -2635,7 +2734,7 @@ fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32, aske
         return;
     }
     let total: f32 = grid.iter().sum();
-    let short: f32 = grid.iter().zip(content).map(|(w, c)| (c.0 - *w).max(0.0)).sum();
+    let short = shortfall(grid, content);
     if let Some(asked) = asked.filter(|a| a.len() == grid.len()) {
         grid.copy_from_slice(asked);
     } else if short < 0.01 {

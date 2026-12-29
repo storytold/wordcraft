@@ -130,6 +130,13 @@ fn new_ctx<'a>(
     }
 }
 
+/// Run `f` with a walk state of its own, to measure content outside a layout.
+pub(crate) fn with_measuring_ctx<T>(doc: &Document, opts: &LayoutOptions, f: impl FnOnce(&mut Ctx) -> T) -> T {
+    let mut cache = LayoutCache::new();
+    reset_cache(doc, &mut cache, opts);
+    f(&mut new_ctx(doc, &mut cache, opts, (&HashMap::new(), None, &Totals::first_guess(1))))
+}
+
 /// The blocks whose paragraph mark takes no room: the empty paragraph ending a section that a
 /// continuous break follows, and empty paragraphs with hidden marks while hidden text is not shown.
 fn section_marks(doc: &Document, opts: &LayoutOptions, sections: &[(usize, &SectionProps)]) -> (Vec<usize>, Vec<usize>) {
