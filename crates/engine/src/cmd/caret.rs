@@ -316,17 +316,35 @@ fn logical_step(s: &mut Session, from: &Pos, is_left: bool, visual_left: Option<
     step_from_edge(s, from, edge, is_left, visual_left)
 }
 
+/// One cluster from the visible `edge`, or None at the paragraph boundary.
+fn grapheme_step(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Option<usize> {
+    let para = s.doc.para_at(from)?;
+    let step = |off| if is_left { para.prev_boundary(off) } else { para.next_boundary(off) };
+    let mut off = step(edge);
+    // The first byte crossed is visible, but a cluster can end in hidden text.
+    if off.abs_diff(edge) > 1
+        && let Some(hides) = hidden_runs(s, para, from, s.layout_hides_deleted(from.story))
+    {
+        // Keep a stop with visible text on either side. Only cross a span if the
+        // step came through hidden text and there is more of it ahead.
+        while hidden_run_edge(para, off, !is_left, &hides) != off {
+            let far = hidden_run_edge(para, off, is_left, &hides);
+            if far == off || wordcraft_doc::cluster::is_cluster_boundary(&para.text, far) {
+                return Some(far);
+            }
+            // The far edge itself splits a cluster. Finish it and check again.
+            off = step(far);
+        }
+    }
+    (off != edge).then_some(off)
+}
+
 /// Step from `edge` one caret stop back or forward. `is_left` is the logical direction; when
 /// the step would leave a table cell, `visual_left` picks the cell on that visual side of the
 /// row instead of document paragraph order (`None`: document order).
 fn step_from_edge(s: &mut Session, from: &Pos, edge: usize, is_left: bool, visual_left: Option<bool>) -> Pos {
-    if let Some(para) = s.doc.para_at(from) {
-        if is_left && edge > 0 {
-            return Pos { off: para.prev_boundary(edge), ..from.clone() };
-        }
-        if !is_left && edge < para.len() {
-            return Pos { off: para.next_boundary(edge), ..from.clone() };
-        }
+    if let Some(off) = grapheme_step(s, from, edge, is_left) {
+        return Pos { off, ..from.clone() };
     }
     let logical = step_to_neighbor(s, from, is_left, !s.view.show_markup);
     let Some(visual_left) = visual_left else { return logical };

@@ -3022,6 +3022,51 @@ fn arrows_cross_hidden_text_in_a_single_step() {
     }
 }
 
+fn check_arrow_stops(s: &mut Session, command: &str, start: usize, stops: &[usize]) {
+    for extend in [false, true] {
+        run(s, "caret.set", json!({"pos": Pos::body(0, start)}));
+        for &off in stops {
+            run(s, command, json!({"extend": extend}));
+            assert_eq!(s.sel.focus, Pos::body(0, off), "{command}, extend={extend}");
+            assert_eq!(s.sel.anchor, Pos::body(0, if extend { start } else { off }));
+        }
+    }
+}
+
+#[test]
+fn grapheme_steps_preserve_hidden_span_edges_but_never_stop_inside() {
+    // Both show “ac”. In the first, the stop after “a” is just before the hidden “b”.
+    // In the second, stepping over the accent lands between two hidden characters.
+    for (text, hidden, after_a) in [("Xabc", "b", 2), ("Xa\u{0301}bc", "\u{0301}b", 5)] {
+        let mut s = typed(text);
+        for part in ["X", hidden] {
+            run(&mut s, "select.text", json!({"text": part}));
+            run(&mut s, "format.hidden", json!({"value": true}));
+        }
+        let before_c = text.len() - 1;
+        check_arrow_stops(&mut s, "caret.right", 0, &[after_a, text.len()]);
+        check_arrow_stops(&mut s, "caret.left", text.len(), &[before_c, 1]);
+
+        run(&mut s, "view.marks", json!({"value": true}));
+        check_arrow_stops(&mut s, "caret.right", 0, &[1, before_c - 1, before_c, text.len()]);
+    }
+}
+
+#[test]
+fn grapheme_steps_cross_adjoining_hidden_and_deleted_runs_without_splitting_a_cluster() {
+    // The boundary between the two stored clusters falls between the hidden
+    // accent and the deleted “b”. Neither outer edge is a cluster boundary.
+    let mut s = typed("a\u{0301}b\u{0302}c");
+    run(&mut s, "select.text", json!({"text": "\u{0301}"}));
+    run(&mut s, "format.hidden", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "b"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    check_arrow_stops(&mut s, "caret.left", 7, &[6, 0]);
+    check_arrow_stops(&mut s, "caret.right", 0, &[6, 7]);
+}
+
 #[test]
 fn arrow_keys_skip_a_deleted_equation_in_no_markup() {
     let mut s = equations_between_a_and_b(1);
