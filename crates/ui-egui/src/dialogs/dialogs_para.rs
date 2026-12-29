@@ -1,6 +1,7 @@
 //! Paragraph dialogs: Tabs, Borders and Shading (#320), and Sort Paragraphs. Each ends by running commands
-//! (`para.tabs`; `para.borders`, `para.shading`, `format.set`, `format.shading`,
-//! `design.pageBorders`; `para.sort`) as one undo step, so agents get the same result without the dialog.
+//! (`para.tabs`; `para.borders`, `para.shading`, `format.set`, `format.shading`, `table.borders`,
+//! `table.shading`, `design.pageBorders`; `para.sort`) as one undo step, so agents get the same result without the
+//! dialog.
 
 use std::borrow::Cow;
 
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use wordcraft_doc::props::{Border, BorderStyle, Borders, Rgb, TabAlign, TabLeader, TabStop};
 use wordcraft_engine::Selection;
+use wordcraft_engine::cmd::table::{self, BlockLines};
 
 use super::host::{Asks, ChildAnswer, DialogHooks, Keyed, Settle, WordForm, captioned, open_form, open_with};
 use crate::WordApp;
@@ -319,6 +321,8 @@ pub enum Setting {
     Shadow,
     /// A box with heavier top and left lines.
     ThreeD,
+    /// Every line of a table or of a block of its cells, those between cells too.
+    All,
     Custom,
 }
 
@@ -331,8 +335,11 @@ pub struct LineForm {
     /// `RRGGBB`, empty for automatic.
     pub color: String,
     pub width: f32,
-    /// Top, bottom, left, right, between.
-    pub sides: [bool; 5],
+    /// Top, bottom, left, right, between (paragraphs, or a table's rows), inside vertical (a table's columns).
+    pub sides: [bool; 6],
+    /// The lines of [`LineForm::sides`] that only a part of the cells have, or that differ among them. OK leaves them
+    /// as they are until the side or a setting is picked.
+    pub partly: [bool; 6],
 }
 
 const TOP: usize = 0;
@@ -340,6 +347,7 @@ const BOTTOM: usize = 1;
 const LEFT: usize = 2;
 const RIGHT: usize = 3;
 const BETWEEN: usize = 4;
+const INSIDE_V: usize = 5;
 
 const STYLES: [(BorderStyle, &str); 8] = [
     (BorderStyle::Single, "Single"),
@@ -355,17 +363,91 @@ const STYLES: [(BorderStyle, &str); 8] = [
 const WIDTHS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.25, 3.0, 4.5, 6.0];
 
 /// The presets, in the order the Setting radio buttons list them.
-const SETTINGS: [Setting; 5] = [Setting::None, Setting::Box, Setting::Shadow, Setting::ThreeD, Setting::Custom];
+const SETTINGS: [(Setting, &str); 5] =
+    [(Setting::None, "None"), (Setting::Box, "Box"), (Setting::Shadow, "Shadow"), (Setting::ThreeD, "3-D"), (Setting::Custom, "Custom")];
+
+/// The presets for a table's cells, where All stands in for the uneven boxes.
+const CELL_SETTINGS: [(Setting, &str); 4] = [(Setting::None, "None"), (Setting::Box, "Box"), (Setting::All, "All"), (Setting::Custom, "Custom")];
 
 /// The picker's edge for each side, in [`LineForm::sides`] order. The picker's inside horizontal line is the line
-/// between paragraphs.
-const EDGES: [(usize, EdgeKey); 5] =
-    [(TOP, EdgeKey::Top), (BOTTOM, EdgeKey::Bottom), (LEFT, EdgeKey::Left), (RIGHT, EdgeKey::Right), (BETWEEN, EdgeKey::InsideHorizontal)];
+/// between paragraphs or a table's rows.
+const EDGES: [(usize, EdgeKey); 6] = [
+    (TOP, EdgeKey::Top),
+    (BOTTOM, EdgeKey::Bottom),
+    (LEFT, EdgeKey::Left),
+    (RIGHT, EdgeKey::Right),
+    (BETWEEN, EdgeKey::InsideHorizontal),
+    (INSIDE_V, EdgeKey::InsideVertical),
+];
+
+/// What a border or a fill applies to: the "Apply to" choice of the Borders and Shading tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApplyTo {
+    #[default]
+    Paragraph,
+    /// The selected text.
+    Text,
+    /// The selected table cells, or the caret's.
+    Cell,
+    /// The caret's table.
+    Table,
+}
+
+const TARGETS: [(ApplyTo, &str); 4] =
+    [(ApplyTo::Paragraph, "Paragraph"), (ApplyTo::Text, "Text"), (ApplyTo::Cell, "Cell"), (ApplyTo::Table, "Table")];
+
+/// What the borders of a [`LineForm`] go around, which decides the settings and the lines it offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Around {
+    Sample(SampleArea),
+    /// Cells of a table, with lines between rows and between columns or not.
+    Cells {
+        inside: [bool; 2],
+    },
+}
+
+impl Around {
+    /// Whether there is a line on `side`.
+    fn has(self, side: usize) -> bool {
+        match (side, self) {
+            (BETWEEN, Around::Cells { inside }) => inside[0],
+            (INSIDE_V, Around::Cells { inside }) => inside[1],
+            (BETWEEN, Around::Sample(area)) => area == SampleArea::Paragraph,
+            (INSIDE_V, Around::Sample(_)) => false,
+            _ => true,
+        }
+    }
+
+    /// The preview: a sample, or the diagram with both inside lines where the cells have them. It has a line for each
+    /// edge it draws, so cells with lines in one direction only get the outer four, and a check box for the inside one.
+    fn look(self, fill: Option<Rgb>) -> EdgeLook {
+        match self {
+            Around::Sample(area) => EdgeLook::sample(area, fill.map(srgba)),
+            Around::Cells { inside: [true, true] } => EdgeLook::Proxy,
+            Around::Cells { .. } => EdgeLook::sample(SampleArea::Text, fill.map(srgba)),
+        }
+    }
+
+    /// The name of the check box for `side`.
+    fn side_name(self, side: usize) -> Label {
+        let cells = matches!(self, Around::Cells { .. });
+        match side {
+            TOP => word(tl!("Top")),
+            BOTTOM => word(tl!("Bottom")),
+            LEFT => word(tl!("Left")),
+            RIGHT => word(tl!("Right")),
+            BETWEEN if cells => word(tl!("Inside Horizontal Border")),
+            BETWEEN => word(tl!("Between")),
+            _ => word(tl!("Inside Vertical Border")),
+        }
+    }
+}
 
 impl LineForm {
     fn read(b: Option<&Borders>) -> LineForm {
         let side = |x: Option<Border>| x.filter(Border::is_visible);
-        let s = b.map(|b| [side(b.top), side(b.bottom), side(b.left), side(b.right), side(b.between)]).unwrap_or_default();
+        let s = b.map(|b| [side(b.top), side(b.bottom), side(b.left), side(b.right), side(b.between), None]).unwrap_or_default();
         let on = s.map(|x| x.is_some());
         let first = s.iter().flatten().next().copied();
         let w = |i: usize| s.get(i).copied().flatten().map(|x| x.width).unwrap_or(0.0);
@@ -393,24 +475,65 @@ impl LineForm {
             color: first.and_then(|f| f.color).map(Rgb::hex).unwrap_or_default(),
             width: if width > 0.0 { width } else { 0.5 },
             sides: on,
+            partly: [false; 6],
         }
     }
 
-    fn apply_setting(&mut self, s: Setting) {
-        self.setting = s;
+    /// The lines of a block of table cells.
+    fn read_cells(b: &BlockLines) -> LineForm {
+        let l = &b.lines;
+        let sides = [l.top, l.bottom, l.left, l.right, l.between, l.inside_v].map(|x| x.filter(Border::is_visible));
+        let [top, left, bottom, right, between, inside_v] = b.partly;
+        let mut form =
+            LineForm { sides: sides.map(|x| x.is_some()), partly: [top, bottom, left, right, between, inside_v], ..LineForm::read(Some(l)) };
+        // The first line's look stands for all of them; `read` doesn't know the inside vertical line.
+        if let Some(first) = sides.iter().flatten().next() {
+            (form.style, form.width) = (first.style, first.width);
+            form.color = first.color.map(Rgb::hex).unwrap_or_default();
+        }
+        let around = Around::Cells { inside: b.inside };
+        let alike = sides.iter().flatten().all(|x| (x.style, x.width, x.color) == (form.style, form.width, Rgb::parse(&form.color)));
+        let exactly = |s: Setting| alike && form.sides == LineForm::sides_of(s, around);
+        form.setting = if form.partly.contains(&true) {
+            Setting::Custom
+        } else if !form.sides.contains(&true) {
+            Setting::None
+        } else if exactly(Setting::Box) {
+            Setting::Box
+        } else if exactly(Setting::All) {
+            Setting::All
+        } else {
+            Setting::Custom
+        };
+        form
+    }
+
+    /// The sides a preset turns on around `around`.
+    fn sides_of(s: Setting, around: Around) -> [bool; 6] {
         match s {
-            Setting::None => self.sides = [false; 5],
-            Setting::Box | Setting::Shadow | Setting::ThreeD => self.sides = [true, true, true, true, false],
-            Setting::Custom if !self.sides.iter().any(|x| *x) => self.sides = [true, true, true, true, false],
-            Setting::Custom => {}
+            Setting::None => [false; 6],
+            Setting::All => std::array::from_fn(|side| around.has(side)),
+            _ => [true, true, true, true, false, false],
         }
     }
 
-    fn toggle(&mut self, side: usize) {
-        if let Some(x) = self.sides.get_mut(side) {
-            *x = !*x;
+    fn apply_setting(&mut self, s: Setting, around: Around) {
+        self.setting = s;
+        if s != Setting::Custom || !(self.sides.contains(&true) || self.partly.contains(&true)) {
+            self.sides = LineForm::sides_of(s, around);
+            self.partly = [false; 6];
         }
-        self.setting = if self.sides.iter().any(|x| *x) { Setting::Custom } else { Setting::None };
+    }
+
+    /// Turns the line on `side` on or off all along.
+    fn set_side(&mut self, side: usize, on: bool) {
+        if let Some(x) = self.sides.get_mut(side) {
+            *x = on;
+        }
+        if let Some(x) = self.partly.get_mut(side) {
+            *x = false;
+        }
+        self.setting = if self.sides.contains(&true) || self.partly.contains(&true) { Setting::Custom } else { Setting::None };
     }
 
     /// The width of `side` under the setting (Shadow and 3-D double their heavier sides).
@@ -428,40 +551,79 @@ impl LineForm {
         Border { style: self.style, width: self.side_width(side), color: Rgb::parse(&self.color), space: 0.0 }
     }
 
+    /// The line on `side` as a command's parameter.
+    fn side_param(&self, side: usize) -> Value {
+        let mut v = json!({"style": self.style.ooxml(), "width": self.side_width(side)});
+        if Rgb::parse(&self.color).is_some() {
+            v["color"] = json!(self.color);
+        }
+        v
+    }
+
     /// The `sides` parameter of `para.borders` / `design.pageBorders`.
     fn sides_param(&self) -> Value {
-        let mut m = serde_json::Map::new();
-        for (i, k) in ["top", "bottom", "left", "right", "between"].into_iter().enumerate() {
+        let on = |side: usize| self.sides.get(side).copied().unwrap_or(false);
+        let keys = ["top", "bottom", "left", "right", "between"].into_iter().enumerate();
+        Value::Object(keys.filter(|(i, _)| on(*i)).map(|(i, k)| (k.to_owned(), self.side_param(i))).collect())
+    }
+
+    /// The `sides` parameter of `table.borders`.
+    fn cell_sides_param(&self) -> Value {
+        let mut m = Map::new();
+        for (i, k) in ["top", "bottom", "left", "right", "insideH", "insideV"].into_iter().enumerate() {
             if self.sides.get(i).copied().unwrap_or(false) {
-                let mut side = json!({"style": self.style.ooxml(), "width": self.side_width(i)});
-                if Rgb::parse(&self.color).is_some() {
-                    side["color"] = json!(self.color);
-                }
-                m.insert(k.into(), side);
+                m.insert(k.into(), self.side_param(i));
+            } else if self.partly.get(i).copied().unwrap_or(false) {
+                m.insert(k.into(), json!("keep"));
             }
         }
         Value::Object(m)
     }
 
-    /// The sides as the picker shows them; the line between paragraphs only where `between` allows it.
-    fn edges(&self, between: bool) -> BorderEdges {
+    /// The sides as the picker shows them, those that `around` has.
+    fn edges(&self, around: Around) -> BorderEdges {
         let mut edges = BorderEdges::default();
         for (side, edge) in EDGES {
-            edges.set(edge, self.sides.get(side).copied().unwrap_or(false) && (side != BETWEEN || between));
+            edges.set(edge, self.sides.get(side).copied().unwrap_or(false) && around.has(side));
         }
         edges
     }
 
     /// Takes the picker's change: each side it flipped is toggled, so the setting follows (Custom, or None when
     /// no side is left).
-    fn take_edges(&mut self, edges: BorderEdges, between: bool) {
+    fn take_edges(&mut self, edges: BorderEdges, around: Around) {
         for (side, edge) in EDGES {
-            if side == BETWEEN && !between {
-                continue;
+            if around.has(side) && edges.get(edge) != self.sides.get(side).copied().unwrap_or(false) {
+                self.set_side(side, edges.get(edge));
             }
-            if edges.get(edge) != self.sides.get(side).copied().unwrap_or(false) {
-                self.toggle(side);
-            }
+        }
+    }
+}
+
+/// What the document shows for one "Apply to" choice.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Shown {
+    lines: LineForm,
+    fill: String,
+    /// Whether there are lines between rows, and between columns.
+    inside: [bool; 2],
+}
+
+/// What the dialog opened over, which [`BordersForm::commands`] compares with.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Basis {
+    paragraph: Shown,
+    /// The selected cells and their table, when the selection is inside one.
+    cells: Option<[Shown; 2]>,
+    page: LineForm,
+}
+
+impl Basis {
+    fn shown(&self, to: ApplyTo) -> &Shown {
+        match (to, &self.cells) {
+            (ApplyTo::Cell, Some([cell, _])) => cell,
+            (ApplyTo::Table, Some([_, table])) => table,
+            _ => &self.paragraph,
         }
     }
 }
@@ -472,23 +634,22 @@ impl LineForm {
 pub struct BordersForm {
     /// 0 Borders, 1 Page Border, 2 Shading.
     pub tab: u8,
+    /// The Borders tab's lines, for what `to` says.
     pub para: LineForm,
-    /// Borders apply to the selected text (a character border) instead of the paragraphs.
-    pub to_text: bool,
+    pub to: ApplyTo,
     pub page: LineForm,
     /// Page borders apply to the whole document instead of this section.
     pub whole_doc: bool,
     /// Fill `RRGGBB`, empty for none.
     pub fill: String,
-    pub fill_to_text: bool,
+    pub fill_to: ApplyTo,
     /// The colours the colour fields offer, filled every pass by `prepare`.
     // PLAN: assumed `Palette` derives Clone, Debug, Default and PartialEq (ribbon-w11, S-L284)
     #[serde(skip)]
     palette: Palette,
-    /// The form as `read` made it, which [`BordersForm::commands`] compares with. It is constant while the dialog is
-    /// open.
+    /// What `read` found. It is constant while the dialog is open.
     #[serde(skip)]
-    basis: Option<Box<BordersForm>>,
+    basis: Box<Basis>,
 }
 
 impl BordersForm {
@@ -496,52 +657,120 @@ impl BordersForm {
         let s = &app.session;
         let rp = s.doc.para_at(&s.sel.focus).map(|p| s.doc.styles.resolve_para(&p.props))?;
         let sect = wordcraft_engine::cmd::page::sect(s);
-        let mut f = BordersForm {
-            tab: tab.min(2),
-            para: LineForm::read(rp.borders.as_ref()),
-            to_text: false,
-            page: LineForm::read(sect.page_borders.as_ref()),
-            whole_doc: true,
-            fill: rp.shading.map(Rgb::hex).unwrap_or_default(),
-            fill_to_text: false,
-            palette: Palette::default(),
-            basis: None,
+        let hex = |c: Option<Rgb>| c.map(Rgb::hex).unwrap_or_default();
+        let cells = |whole: bool| {
+            let b = table::block_lines(s, whole)?;
+            Some(Shown { lines: LineForm::read_cells(&b), fill: hex(table::block_fill(s, whole)), inside: b.inside })
         };
-        f.page.sides[BETWEEN] = false;
-        f.basis = Some(Box::new(f.clone()));
-        Some(f)
+        let mut page = LineForm::read(sect.page_borders.as_ref());
+        page.sides[BETWEEN] = false;
+        let basis = Basis {
+            paragraph: Shown { lines: LineForm::read(rp.borders.as_ref()), fill: hex(rp.shading), inside: [false; 2] },
+            cells: cells(false).zip(cells(true)).map(|(cell, table)| [cell, table]),
+            page: page.clone(),
+        };
+        // The dialog opens on what Home's Borders and Shading buttons change.
+        let cell_if = |cells: bool| if cells && basis.cells.is_some() { ApplyTo::Cell } else { ApplyTo::Paragraph };
+        let to = cell_if(s.cell_range().is_some());
+        let fill_to = cell_if(wordcraft_engine::cmd::para::shades_cells(s));
+        Some(BordersForm {
+            tab: tab.min(2),
+            para: basis.shown(to).lines.clone(),
+            to,
+            page,
+            whole_doc: true,
+            fill: basis.shown(fill_to).fill.clone(),
+            fill_to,
+            palette: Palette::default(),
+            basis: Box::new(basis),
+        })
     }
 
     /// The commands OK runs, in order: only the parts that changed.
     pub fn commands(&self) -> Vec<(&'static str, Value)> {
-        let Some(b) = self.basis.as_deref() else { return Vec::new() };
+        let b = &*self.basis;
         let mut out = Vec::new();
-        if self.para != b.para || self.to_text != b.to_text {
-            if self.to_text {
-                let first = [TOP, LEFT, BOTTOM, RIGHT].into_iter().find(|i| self.para.sides.get(*i).copied().unwrap_or(false));
-                let border = match first {
-                    Some(i) => self.para.border(i),
-                    None => Border { style: BorderStyle::None, width: 0.0, color: None, space: 0.0 },
-                };
-                out.push(("format.set", json!({"props": {"border": border}})));
-            } else {
-                out.push(("para.borders", json!({"sides": self.para.sides_param()})));
-            }
+        if self.para != b.shown(self.to).lines || self.to == ApplyTo::Text {
+            out.push(match self.to {
+                ApplyTo::Paragraph => ("para.borders", json!({"sides": self.para.sides_param()})),
+                ApplyTo::Text => {
+                    let first = [TOP, LEFT, BOTTOM, RIGHT].into_iter().find(|i| self.para.sides.get(*i).copied().unwrap_or(false));
+                    let border = match first {
+                        Some(i) => self.para.border(i),
+                        None => Border { style: BorderStyle::None, width: 0.0, color: None, space: 0.0 },
+                    };
+                    ("format.set", json!({"props": {"border": border}}))
+                }
+                ApplyTo::Cell => ("table.borders", json!({"sides": self.para.cell_sides_param(), "applyTo": "cells"})),
+                ApplyTo::Table => ("table.borders", json!({"sides": self.para.cell_sides_param(), "applyTo": "table"})),
+            });
         }
-        if self.page != b.page || self.whole_doc != b.whole_doc {
+        if self.page != b.page || !self.whole_doc {
             let apply = if self.whole_doc { "document" } else { "section" };
             out.push(("design.pageBorders", json!({"sides": self.page.sides_param(), "applyTo": apply})));
         }
-        if self.fill != b.fill || self.fill_to_text != b.fill_to_text {
+        if self.fill != b.shown(self.fill_to).fill || self.fill_to == ApplyTo::Text {
             let color = Rgb::parse(&self.fill).map(|c| json!(c.hex())).unwrap_or(Value::Null);
-            // Apply to: Paragraph shades the paragraphs even for text selected inside one.
-            out.push(if self.fill_to_text {
-                ("format.shading", json!({"color": color}))
-            } else {
-                ("para.shading", json!({"color": color, "paragraph": true}))
+            out.push(match self.fill_to {
+                // Shades the paragraphs even for text selected inside one.
+                ApplyTo::Paragraph => ("para.shading", json!({"color": color, "paragraph": true})),
+                ApplyTo::Text => ("format.shading", json!({"color": color})),
+                ApplyTo::Cell => ("table.shading", json!({"color": color, "applyTo": "cells"})),
+                ApplyTo::Table => ("table.shading", json!({"color": color, "applyTo": "table"})),
             });
         }
         out
+    }
+
+    /// What the Borders tab's lines go around.
+    fn around(&self) -> Around {
+        match self.to {
+            ApplyTo::Paragraph => Around::Sample(SampleArea::Paragraph),
+            ApplyTo::Text => Around::Sample(SampleArea::Text),
+            ApplyTo::Cell | ApplyTo::Table => Around::Cells { inside: self.basis.shown(self.to).inside },
+        }
+    }
+
+    /// Applies the lines to `to` instead. It takes over the lines `to` has now, except what was edited: which sides
+    /// have a line, as far as `to` has those sides, and the lines' style, colour and width.
+    fn set_to(&mut self, to: ApplyTo) {
+        let was = self.basis.shown(self.to).lines.clone();
+        let of_text = |to: ApplyTo| matches!(to, ApplyTo::Paragraph | ApplyTo::Text);
+        let both_text = of_text(self.to) && of_text(to);
+        self.to = to;
+        if both_text {
+            // Both show the paragraph's lines.
+            return;
+        }
+        let mine = std::mem::replace(&mut self.para, self.basis.shown(to).lines.clone());
+        if (mine.style, mine.width, &mine.color) != (was.style, was.width, &was.color) {
+            (self.para.style, self.para.width, self.para.color) = (mine.style, mine.width, mine.color);
+        }
+        if (mine.setting, mine.sides, mine.partly) == (was.setting, was.sides, was.partly) {
+            return;
+        }
+        let around = self.around();
+        let cells = matches!(around, Around::Cells { .. });
+        self.para.sides = mine.sides;
+        self.para.partly = [false; 6];
+        match mine.setting {
+            Setting::Custom => {
+                self.para.sides[BETWEEN] &= around.has(BETWEEN);
+                self.para.sides[INSIDE_V] &= around.has(INSIDE_V);
+                self.para.setting = if self.para.sides.contains(&true) { Setting::Custom } else { Setting::None };
+            }
+            Setting::Shadow | Setting::ThreeD if cells => self.para.apply_setting(Setting::Box, around),
+            Setting::All if !cells => self.para.apply_setting(Setting::Box, around),
+            setting => self.para.apply_setting(setting, around),
+        }
+    }
+
+    /// Applies the fill to `to` instead, with the fill it has when none was picked yet.
+    fn set_fill_to(&mut self, to: ApplyTo) {
+        if self.fill == self.basis.shown(self.fill_to).fill {
+            self.fill = self.basis.shown(to).fill.clone();
+        }
+        self.fill_to = to;
     }
 
     fn tab_strip(&mut self, ui: &mut Ui) {
@@ -559,24 +788,25 @@ impl BordersForm {
         }
     }
 
-    /// One "Apply to" choice of two: `first` and `second` are the labels of `false` and `true`.
-    fn apply_to(ui: &mut Ui, on: &mut bool, first: Label, second: Label) {
-        if let Some(at) = radios(ui, word(tl!("Apply to:")), &[first, second], usize::from(*on)) {
-            *on = at == 1;
-        }
+    /// The "Apply to" choice of the Borders and Shading tabs, now `to`; Cell and Table are in it inside a table.
+    fn pick_target(&self, ui: &mut Ui, to: ApplyTo) -> Option<ApplyTo> {
+        let targets = if self.basis.cells.is_some() { &TARGETS[..] } else { &TARGETS[..2] };
+        let names: Vec<Label> = targets.iter().map(|(_, name)| word(tl!(name))).collect();
+        let current = targets.iter().position(|(target, _)| *target == to).unwrap_or(0);
+        radios(ui, word(tl!("Apply to:")), &names, current).and_then(|at| targets.get(at)).map(|(target, _)| *target)
     }
 }
 
-/// Setting, style, colour and width on the left; the sample with its side toggles on the right. `area` is what the
-/// borders go around, and the line between paragraphs exists only around a paragraph.
-fn lines(ui: &mut Ui, key: &'static str, l: &mut LineForm, area: SampleArea, fill: Option<Rgb>, palette: &Palette, asks: &mut Vec<Asks>) {
-    let between = area == SampleArea::Paragraph;
+/// Setting, style, colour and width on the left; the sample with its side toggles on the right. `around` is what the
+/// borders go around.
+fn lines(ui: &mut Ui, key: &'static str, l: &mut LineForm, around: Around, fill: Option<Rgb>, palette: &Palette, asks: &mut Vec<Asks>) {
     Row::new().show(ui, |ui, _| {
         Stack::new().show(ui, |ui, _| {
-            let names = [word(tl!("None")), word(tl!("Box")), word(tl!("Shadow")), word(tl!("3-D")), word(tl!("Custom"))];
-            let current = SETTINGS.iter().position(|s| *s == l.setting).unwrap_or(0);
-            if let Some(setting) = radios(ui, word(tl!("Setting:")), &names, current).and_then(|at| SETTINGS.get(at)) {
-                l.apply_setting(*setting);
+            let settings = if matches!(around, Around::Cells { .. }) { &CELL_SETTINGS[..] } else { &SETTINGS[..] };
+            let names: Vec<Label> = settings.iter().map(|(_, name)| word(tl!(name))).collect();
+            let current = settings.iter().position(|(s, _)| *s == l.setting).unwrap_or(0);
+            if let Some((setting, _)) = radios(ui, word(tl!("Setting:")), &names, current).and_then(|at| settings.get(at)) {
+                l.apply_setting(*setting, around);
             }
         });
         Stack::new().show(ui, |ui, _| {
@@ -594,22 +824,20 @@ fn lines(ui: &mut Ui, key: &'static str, l: &mut LineForm, area: SampleArea, fil
             }
         });
         Stack::new().show(ui, |ui, _| {
-            let mut edges = l.edges(between);
-            let sample = EdgeLook::sample(area, fill.map(srgba));
-            let picker = EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut edges)).look(sample).preview(EdgeSize::Sample);
-            let picker = if between { picker.paragraph() } else { picker };
+            let mut edges = l.edges(around);
+            let picker = EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut edges)).look(around.look(fill)).preview(EdgeSize::Sample);
+            let picker = if around == Around::Sample(SampleArea::Paragraph) { picker.paragraph() } else { picker };
             picker.show(ui);
-            l.take_edges(edges, between);
-            let mut sides = vec![(TOP, word(tl!("Top"))), (BOTTOM, word(tl!("Bottom"))), (LEFT, word(tl!("Left"))), (RIGHT, word(tl!("Right")))];
-            if between {
-                sides.push((BETWEEN, word(tl!("Between"))));
-            }
-            for (side, text) in sides {
+            l.take_edges(edges, around);
+            for side in (TOP..=INSIDE_V).filter(|side| around.has(*side)) {
                 let shown = l.sides.get(side).copied().unwrap_or(false);
-                let mut on = shown;
-                Checkbox::new(Bind::bound(&mut on)).label(text).show(ui);
-                if on != shown {
-                    l.toggle(side);
+                let partly = l.partly.get(side).copied().unwrap_or(false);
+                let mut on = if partly { Mixed::Mixed } else { Mixed::Same(shown) };
+                Checkbox::new(Bind::bound_mixed(&mut on)).label(around.side_name(side)).show(ui);
+                if let Mixed::Same(on) = on
+                    && (partly || on != shown)
+                {
+                    l.set_side(side, on);
                 }
             }
         });
@@ -636,22 +864,29 @@ impl WordForm for BordersForm {
         let fill = Rgb::parse(&self.fill);
         match self.tab {
             0 => {
-                let area = if self.to_text { SampleArea::Text } else { SampleArea::Paragraph };
-                lines(ui, "para", &mut self.para, area, fill, &palette, asks);
-                Self::apply_to(ui, &mut self.to_text, word(tl!("Paragraph")), word(tl!("Text")));
+                let around = self.around();
+                lines(ui, "para", &mut self.para, around, fill, &palette, asks);
+                if let Some(to) = self.pick_target(ui, self.to) {
+                    self.set_to(to);
+                }
             }
             1 => {
-                lines(ui, "page", &mut self.page, SampleArea::Page, None, &palette, asks);
-                Self::apply_to(ui, &mut self.whole_doc, word(tl!("This section")), word(tl!("Whole document")));
+                lines(ui, "page", &mut self.page, Around::Sample(SampleArea::Page), None, &palette, asks);
+                let names = [word(tl!("This section")), word(tl!("Whole document"))];
+                if let Some(at) = radios(ui, word(tl!("Apply to:")), &names, usize::from(self.whole_doc)) {
+                    self.whole_doc = at == 1;
+                }
             }
             _ => {
                 captioned_color_row(ui, "fill", word(tl!("Fill")), &mut self.fill, &ColorFieldEmpty::NoColor, &palette, asks);
                 // The same sample as the Borders tab shows, without the lines and not editable.
                 let mut none = BorderEdges::default();
-                let area = if self.fill_to_text { SampleArea::Text } else { SampleArea::Paragraph };
+                let area = if self.fill_to == ApplyTo::Paragraph { SampleArea::Paragraph } else { SampleArea::Text };
                 let sample = EdgeLook::sample(area, Rgb::parse(&self.fill).map(srgba));
                 EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut none)).look(sample).preview(EdgeSize::Sample).enabled(false).show(ui);
-                Self::apply_to(ui, &mut self.fill_to_text, word(tl!("Paragraph")), word(tl!("Text")));
+                if let Some(to) = self.pick_target(ui, self.fill_to) {
+                    self.set_fill_to(to);
+                }
             }
         }
         true
@@ -805,11 +1040,11 @@ mod tests {
         h.run_steps(2);
         let f = h.state_mut().dialog_host.get_mut_by_id::<FormHost<BordersForm>>(id).expect("the form is hosted").form_mut();
         assert_eq!(f.para.setting, Setting::None);
-        f.para.apply_setting(Setting::Box);
+        f.para.apply_setting(Setting::Box, Around::Sample(SampleArea::Paragraph));
         f.para.style = BorderStyle::Double;
         f.para.width = 1.5;
         f.para.color = "1F4E79".into();
-        f.page.apply_setting(Setting::Shadow);
+        f.page.apply_setting(Setting::Shadow, Around::Sample(SampleArea::Page));
         f.fill = "DDEEFF".into();
         let undo_before = h.state().session.undo_labels().len();
         confirm(&mut h, id);
@@ -835,6 +1070,114 @@ mod tests {
         // Unchanged, OK runs nothing.
         let f = BordersForm::read(app, 0).unwrap_or_else(|| panic!("form"));
         assert!(f.commands().is_empty());
+    }
+
+    /// Opens the dialog on tab `name` with the caret in the first cell of a 2 x 2 table, and a way to press its controls.
+    fn open_in_table(name: &str) -> egui_kittest::Harness<'static, WordApp> {
+        let mut app = app_with("");
+        app.run("insert.table", json!({"rows": 2, "cols": 2})).expect("a table is inserted");
+        let mut h = harness(app);
+        h.run_steps(2);
+        crate::dialogs::open(h.state_mut(), name, &json!({})).expect("the dialog opens");
+        h.run_steps(4);
+        h
+    }
+
+    fn press(h: &mut egui_kittest::Harness<'static, WordApp>, role: egui::accesskit::Role, name: &str) {
+        use egui_kittest::kittest::Queryable as _;
+        h.get_by_role_and_label(role, name).click();
+        h.run_steps(4);
+    }
+
+    fn the_table(app: &WordApp) -> &wordcraft_doc::Table {
+        app.session.doc.body.iter().find_map(|b| b.as_table()).expect("the document has a table")
+    }
+
+    /// Whether each cell's top, left, bottom and right show a line, row by row.
+    fn cell_lines(app: &WordApp) -> Vec<[bool; 4]> {
+        let t = the_table(app);
+        let at = (0..t.rows.len()).flat_map(|r| (0..2).map(move |c| (r, c)));
+        at.map(|(r, c)| wordcraft_layout::cell_borders(&app.session.doc, t, r, c))
+            .map(|b| [b.top, b.left, b.bottom, b.right].map(|x| x.is_some_and(|x| x.is_visible())))
+            .collect()
+    }
+
+    /// #2428: inside a table the borders go on what "Apply to" names, not on the paragraph in the cell.
+    #[test]
+    fn borders_apply_to_the_cell_or_the_table() {
+        use egui::accesskit::Role;
+        for (target, setting, want) in [
+            ("Cell", "None", [[false; 4], [true, false, true, true], [false, true, true, true], [true; 4]]),
+            ("Table", "Box", [[true, true, false, false], [true, false, false, true], [false, true, true, false], [false, false, true, true]]),
+            ("Table", "None", [[false; 4]; 4]),
+        ] {
+            let mut h = open_in_table("borders");
+            assert_eq!(cell_lines(h.state()), [[true; 4]; 4], "a new table has every line");
+            press(&mut h, Role::RadioButton, target);
+            press(&mut h, Role::RadioButton, setting);
+            press(&mut h, Role::Button, "OK");
+            assert_eq!(cell_lines(h.state()), want, "{setting} on the {target}");
+            let app = h.state();
+            assert!(app.session.doc.para_at(&app.session.sel.focus).is_some_and(|p| p.props.borders.is_none()), "{target}: the paragraph has none");
+        }
+    }
+
+    /// #2428: a colour picked before "Apply to" goes with the lines the new target has, and doesn't take them off.
+    #[test]
+    fn a_new_target_keeps_its_lines_and_takes_the_picked_colour() {
+        let mut h = open_in_table("borders");
+        let id = h.state().dialog_host.open_dialogs().pop().expect("the dialog is open").id;
+        h.state_mut().dialog_host.get_mut_by_id::<FormHost<BordersForm>>(id).expect("the form is hosted").form_mut().para.color = "C00000".into();
+        press(&mut h, egui::accesskit::Role::RadioButton, "Table");
+        press(&mut h, egui::accesskit::Role::Button, "OK");
+        assert_eq!(cell_lines(h.state()), [[true; 4]; 4]);
+        let app = h.state();
+        let first = wordcraft_layout::cell_borders(&app.session.doc, the_table(app), 0, 0);
+        assert_eq!([first.top, first.right].map(|x| x.and_then(|x| x.color)), [Rgb::parse("C00000"); 2]);
+    }
+
+    /// #2428: a caret in a cell opens Shading on Cell, as Home's button shades it, and Table shades every cell.
+    #[test]
+    fn shading_applies_to_the_cell_or_the_table() {
+        use egui::accesskit::Role;
+        for (target, shaded) in [(None, 1), (Some("Table"), 4)] {
+            let mut h = open_in_table("shading");
+            if let Some(target) = target {
+                press(&mut h, Role::RadioButton, target);
+            }
+            let id = h.state().dialog_host.open_dialogs().pop().expect("the dialog is open").id;
+            h.state_mut().dialog_host.get_mut_by_id::<FormHost<BordersForm>>(id).expect("the form is hosted").form_mut().fill = "DDEEFF".into();
+            press(&mut h, Role::Button, "OK");
+            let cells = the_table(h.state()).rows.iter().flat_map(|r| &r.cells);
+            assert_eq!(cells.filter(|c| c.props.shading == Rgb::parse("DDEEFF")).count(), shaded, "{target:?}");
+            let app = h.state();
+            assert!(app.session.doc.para_at(&app.session.sel.focus).is_some_and(|p| p.props.shading.is_none()), "{target:?}: not the paragraph");
+        }
+    }
+
+    /// #2428: a rule under one row is only a part of the table's inside lines: it shows as mixed, and an edit of
+    /// another side leaves it.
+    #[test]
+    fn a_rule_under_one_row_survives_an_edit_of_the_tables_other_sides() {
+        use egui::accesskit::{Role, Toggled};
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+        let mut app = app_with("");
+        app.run("insert.table", json!({"rows": 3, "cols": 2})).expect("a table is inserted");
+        app.run("table.borders", json!({"applyTo": "table", "sides": {}})).expect("its lines go");
+        app.run("table.borders", json!({"applyTo": "cells", "sides": {"bottom": {}}})).expect("the first cell gets a rule");
+        let mut h = harness(app);
+        h.run_steps(2);
+        crate::dialogs::open(h.state_mut(), "borders", &json!({})).expect("the dialog opens");
+        h.run_steps(4);
+        press(&mut h, Role::RadioButton, "Table");
+        let inside =
+            h.get_all_by_role_and_label(Role::CheckBox, "Inside Horizontal Border").any(|n| n.accesskit_node().toggled() == Some(Toggled::Mixed));
+        assert!(inside, "the rule shows as mixed");
+        press(&mut h, Role::CheckBox, "Top");
+        press(&mut h, Role::Button, "OK");
+        let lines = cell_lines(h.state());
+        assert_eq!(lines[0], [true, false, true, false], "the new top line and the old rule");
+        assert_eq!(lines[1], [true, false, false, false], "no rule under the second cell");
     }
 
     /// #320: what the Tabs dialog answers reaches `para.tabs`: a stop set, a stop cleared, Clear All, and the default

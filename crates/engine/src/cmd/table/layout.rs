@@ -307,6 +307,9 @@ pub(super) fn fix_caret(s: &mut Session, tp: &Path, r: usize, c: usize) -> CmdRe
 }
 
 pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
+    if let Some(sides) = v.get("sides").filter(|x| !x.is_null()) {
+        return super::sides::set(s, sides, applies_to_table(v)?);
+    }
     let kind = p::str(v, "kind").unwrap_or("all");
     let w = p::f32(v, "width").unwrap_or(0.5).clamp(0.25, 6.0);
     let color = p::str(v, "color").and_then(Rgb::parse);
@@ -350,6 +353,19 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     })
 }
 
+/// The `applyTo` parameter of `table.borders` (with `sides`) and `table.shading`: whether the whole table is meant
+/// rather than the selected cells, which is the default.
+pub(super) fn applies_to_table(v: &Value) -> Result<bool, CmdError> {
+    match v.get("applyTo") {
+        None | Some(Value::Null) => Ok(false),
+        Some(x) => match x.as_str() {
+            Some("cells") => Ok(false),
+            Some("table") => Ok(true),
+            _ => Err(CmdError::Params(format!("unknown applyTo `{x}` (cells|table)"))),
+        },
+    }
+}
+
 /// Home › Paragraph › Borders with whole cells selected (the table, rows, columns or a block of
 /// cells): the border goes on the cells as one block, as in Word, not on the paragraphs in them
 /// (#7874). `all` borders every cell, `outside` the block's edges, `inside` the lines between its
@@ -363,35 +379,8 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
         return sel_result(s);
     }
     let t = s.doc.table(range.story, &range.table).ok_or_else(|| CmdError::Disabled("the selection isn't in a table".into()))?;
+    let cells = block_cells(t, range);
     let (g0, g1) = range.cols;
-    let picked = with_merge_runs(t, range.cells(t));
-    // The selected cells' grid columns, row by row from the block's first row.
-    let r0 = picked.iter().map(|&(r, _)| r).min().unwrap_or(range.rows.0);
-    let mut spans: Vec<Vec<(usize, usize)>> = Vec::new();
-    for &(r, c) in &picked {
-        let i = r.saturating_sub(r0);
-        if spans.len() <= i {
-            spans.resize_with(i + 1, Vec::new);
-        }
-        spans[i].push(super::grid_cols(t, r, c));
-    }
-    // Whether a selected cell in row `r` covers any of grid columns `a..=z`.
-    let picked_in = |r: Option<usize>, (a, z): (usize, usize)| {
-        r.and_then(|r| r.checked_sub(r0)).and_then(|i| spans.get(i)).is_some_and(|row| row.iter().any(|&(sa, sz)| sa <= z && sz >= a))
-    };
-    // Each selected cell, and which of its sides (top, left, bottom, right) are on the block's edge:
-    // above and below, where no selected cell lies across that side (a row that skips the selected
-    // grid columns with `w:gridBefore` leaves a gap in the block). A row's first and last cells are
-    // on it too when the row skips grid columns (`w:gridBefore`, `w:gridAfter`): the layout draws
-    // those as the table's outer edge.
-    let cells: Vec<(usize, usize, [bool; 4])> = picked
-        .iter()
-        .map(|&(r, c)| {
-            let (a, z) = super::grid_cols(t, r, c);
-            let last = t.rows.get(r).map_or(0, |row| row.cells.len().saturating_sub(1));
-            (r, c, [!picked_in(r.checked_sub(1), (a, z)), a <= g0 || c == 0, !picked_in(Some(r + 1), (a, z)), z >= g1 || c >= last])
-        })
-        .collect();
     // Whether cell (`r`, `c`) draws a line on side `i`, its own or one the table or its style gives it.
     let resolved = wordcraft_layout::CellBorders::new(&s.doc, t);
     let draws = |r: usize, c: usize, i: usize| side(&resolved.of(r, c), i).is_some_and(|x| x.is_visible());
@@ -414,25 +403,72 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
             covers(drawing.collect(), (a.max(g0), z.min(g1)))
         })
     });
+    set_block_lines(s, range, &cells, |_, i, on_edge| match kind {
+        "all" => Some(b),
+        "none" => Some(nil),
+        "outside" if on_edge => Some(b),
+        "inside" if !on_edge => Some(b),
+        _ if one_side == Some(i) && on_edge => Some(if shown { nil } else { b }),
+        _ => None,
+    })
+}
+
+/// A cell of a block (row, cell index) and which of its sides (top, left, bottom, right) are on the block's edge.
+pub(super) type BlockCell = (usize, usize, [bool; 4]);
+
+/// The cells of the block `range`, a merged cell with its whole run.
+pub(super) fn block_cells(t: &Table, range: &crate::CellRange) -> Vec<BlockCell> {
+    let (g0, g1) = range.cols;
+    let picked = with_merge_runs(t, range.cells(t));
+    // The selected cells' grid columns, row by row from the block's first row.
+    let r0 = picked.iter().map(|&(r, _)| r).min().unwrap_or(range.rows.0);
+    let mut spans: Vec<Vec<(usize, usize)>> = Vec::new();
+    for &(r, c) in &picked {
+        let i = r.saturating_sub(r0);
+        if spans.len() <= i {
+            spans.resize_with(i + 1, Vec::new);
+        }
+        spans[i].push(super::grid_cols(t, r, c));
+    }
+    // Whether a selected cell in row `r` covers any of grid columns `a..=z`.
+    let picked_in = |r: Option<usize>, (a, z): (usize, usize)| {
+        r.and_then(|r| r.checked_sub(r0)).and_then(|i| spans.get(i)).is_some_and(|row| row.iter().any(|&(sa, sz)| sa <= z && sz >= a))
+    };
+    // Each selected cell, and which of its sides (top, left, bottom, right) are on the block's edge:
+    // above and below, where no selected cell lies across that side (a row that skips the selected
+    // grid columns with `w:gridBefore` leaves a gap in the block). A row's first and last cells are
+    // on it too when the row skips grid columns (`w:gridBefore`, `w:gridAfter`): the layout draws
+    // those as the table's outer edge.
+    picked
+        .iter()
+        .map(|&(r, c)| {
+            let (a, z) = super::grid_cols(t, r, c);
+            let last = t.rows.get(r).map_or(0, |row| row.cells.len().saturating_sub(1));
+            (r, c, [!picked_in(r.checked_sub(1), (a, z)), a <= g0 || c == 0, !picked_in(Some(r + 1), (a, z)), z >= g1 || c >= last])
+        })
+        .collect()
+}
+
+/// Set lines of the block `cells` of `range`: `line` gives the border for a side (top, left, bottom, right) of the
+/// cell (row, cell index), told whether that side is on the block's edge; `None` leaves it as it is.
+pub(super) fn set_block_lines(
+    s: &mut Session,
+    range: &crate::CellRange,
+    cells: &[BlockCell],
+    line: impl Fn((usize, usize), usize, bool) -> Option<Border>,
+) -> CmdResult {
+    let t = s.doc.table(range.story, &range.table).ok_or_else(|| CmdError::Disabled("the selection isn't in a table".into()))?;
     // The sides to set: (row, cell, side, border).
     let mut writes: Vec<(usize, usize, usize, Border)> = Vec::new();
-    for (r, c, edge) in cells {
+    for &(r, c, edge) in cells {
         for (i, on_edge) in edge.into_iter().enumerate() {
-            let new = match kind {
-                "all" => Some(b),
-                "none" => Some(nil),
-                "outside" if on_edge => Some(b),
-                "inside" if !on_edge => Some(b),
-                _ if one_side == Some(i) && on_edge => Some(if shown { nil } else { b }),
-                _ => None,
-            };
-            let Some(new) = new else { continue };
+            let Some(new) = line((r, c), i, on_edge) else { continue };
             writes.push((r, c, i, new));
             // Each cell draws its own sides, so a line on the block's edge is also the facing
             // side of the cell beyond it: that gets the same border, or No Border would leave
             // the neighbour's line showing.
             if on_edge {
-                writes.extend(beside(t, r, c, i, (g0, g1)).into_iter().map(|(nr, nc)| (nr, nc, (i + 2) % 4, new)));
+                writes.extend(beside(t, r, c, i, range.cols).into_iter().map(|(nr, nc)| (nr, nc, (i + 2) % 4, new)));
             }
         }
     }
@@ -486,7 +522,7 @@ fn with_merge_runs(t: &Table, mut cells: Vec<(usize, usize)>) -> Vec<(usize, usi
 /// The cells across side `i` (top, left, bottom, right) of cell (`r`, `c`) whose facing edge lies
 /// wholly on that line. Above and below, only cells within grid columns `cols` (the selected
 /// block's), so a wider cell's edge beyond the block keeps its line.
-fn beside(t: &Table, r: usize, c: usize, i: usize, (g0, g1): (usize, usize)) -> Vec<(usize, usize)> {
+pub(super) fn beside(t: &Table, r: usize, c: usize, i: usize, (g0, g1): (usize, usize)) -> Vec<(usize, usize)> {
     let Some(row) = t.rows.get(r) else { return Vec::new() };
     match i {
         1 => c.checked_sub(1).map(|p| vec![(r, p)]).unwrap_or_default(),
@@ -513,7 +549,7 @@ fn beside(t: &Table, r: usize, c: usize, i: usize, (g0, g1): (usize, usize)) -> 
 }
 
 /// Side `i` of `b`: top, left, bottom, right.
-fn side(b: &Borders, i: usize) -> Option<Border> {
+pub(super) fn side(b: &Borders, i: usize) -> Option<Border> {
     match i {
         0 => b.top,
         1 => b.left,

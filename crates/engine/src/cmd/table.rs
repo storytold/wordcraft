@@ -14,6 +14,7 @@ mod clear;
 mod convert;
 mod layout;
 mod select;
+mod sides;
 mod structure;
 
 pub use cells::selected_cells;
@@ -25,10 +26,11 @@ pub(crate) use clear::{backspace_cells, clear_cells};
 use clear::{cell_prefix, guard_delete, text_spans};
 use convert::{formula, from_text, quick_table, sort_table, to_text};
 pub use convert::{text_table_cells, text_table_lines};
-use layout::{autofit, borders, fix_caret, properties, set_column_widths};
+use layout::{applies_to_table, autofit, borders, fix_caret, properties, set_column_widths};
 pub(crate) use layout::{cell_block_borders, sync_cell_widths, text_direction, touch_cells};
 pub(crate) use select::{extend_selection, grow_select_all, select_cell_first, select_range};
 use select::{select_cells, select_column};
+pub use sides::{BlockLines, block_fill, block_lines};
 pub use structure::split_targets;
 pub(super) use structure::{col, row};
 use structure::{del_col, del_row, del_table, merge, split, split_table};
@@ -93,11 +95,14 @@ pub fn specs() -> Vec<CommandSpec> {
         )),
         t(CommandSpec::new("table.shading", "Shading", "Table Design › Table Styles", |s, v| {
             let c = p::str(v, "color").and_then(Rgb::parse);
+            if applies_to_table(v)? {
+                return with_table(s, |t| t.rows.iter_mut().flat_map(|r| &mut r.cells).for_each(|cl| cl.props.shading = c));
+            }
             shade_cells(s, c)
         })
-        .params(r#"{"color": "RRGGBB" | null}"#)),
+        .params(r#"{"color": "RRGGBB" | null, "applyTo"?: "cells|table" (default cells: the selected ones, or the caret's)}"#)),
         t(CommandSpec::new("table.borders", "Borders", "Table Design › Borders", borders)
-            .params(r#"{"kind": "all|outside|inside|none|top|bottom|left|right", "width"?: pt, "color"?: "RRGGBB"}"#)),
+            .params(r#"{"kind"?: "all|outside|inside|none|top|bottom|left|right" (the whole table's), "width"?: pt, "color"?: "RRGGBB", "sides"?: Sides, "applyTo"?: "cells|table"} where Sides = {"top"|"left"|"bottom"|"right"|"insideH"|"insideV": {"style"?, "width"?: pt, "color"?: "RRGGBB"} | "keep"}: exactly these lines (a side not named is off, "keep" leaves it as it is), instead of `kind`, around and between the selected cells or the caret's (`applyTo` cells, the default) or the table's"#)),
         t(CommandSpec::new("table.cellAlign", "Alignment", "Table Layout › Alignment", |s, v| {
             let (h, va) = match p::str(v, "value").unwrap_or("topLeft") {
                 "topLeft" => (Align::Left, VAlign::Top),
