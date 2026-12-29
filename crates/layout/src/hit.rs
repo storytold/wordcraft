@@ -192,7 +192,10 @@ fn group_boxes_in(items: &[Placed]) -> impl Iterator<Item = GroupBox<'_>> + '_ {
 /// The story of the text (not a text box's) near (x, y): body, footnotes, endnotes.
 fn text_at(p: &Page, index: usize, x: f32, y: f32) -> Option<StoryRef> {
     let boxes: Vec<StoryRef> = objects(p, index).filter_map(|o| o.text_box.map(StoryRef::Part)).collect();
-    p.items.iter().find_map(|it| match it {
+    // The two-point allowance below a footnote can reach into the next one.
+    // Keep the first near miss only if no line spans the press.
+    let mut nearby = None;
+    let hit = p.items.iter().find_map(|it| match it {
         Placed::Lines { story, .. } if boxes.contains(story) || *story == crate::DECOR_STORY => None,
         Placed::Lines { story, .. } if it.turned_bounds().is_some() => {
             it.turned_bounds().filter(|r| r.expand(2.0).contains(Point::new(x, y))).map(|_| *story)
@@ -201,10 +204,17 @@ fn text_at(p: &Page, index: usize, x: f32, y: f32) -> Option<StoryRef> {
             let first = para.lines.get(*l0)?;
             let last = para.lines.get(l1.checked_sub(1)?)?;
             let bottom = ly + last.top + last.height - first.top;
-            (y >= *ly - 2.0 && y <= bottom + 2.0 && x >= *lx - 40.0 && x <= lx + last.right + 40.0).then_some(*story)
+            if y >= *ly - 2.0 && y <= bottom + 2.0 && x >= *lx - 40.0 && x <= lx + last.right + 40.0 {
+                if y >= *ly && y < bottom {
+                    return Some(*story);
+                }
+                nearby.get_or_insert(*story);
+            }
+            None
         }
         _ => None,
-    })
+    });
+    hit.or(nearby)
 }
 
 /// The pieces of story `story`'s paragraphs on each page, by paragraph, for the pages looked at

@@ -7305,6 +7305,42 @@ fn footnotes_sit_at_page_bottom() {
     assert!(l.caret_on(&Pos { story: StoryRef::Part(eid), path: Path::top(0), off: 0 }, 0).is_some());
 }
 
+/// #12576: starting a drag near the top of the second footnote must not put
+/// the selection in the first note, even where its click tolerance reaches down.
+#[test]
+fn a_drag_starts_in_the_footnote_under_the_pointer() {
+    crate::test_fonts();
+    let mut d = Document::from_text("First\nSecond");
+    let notes = [("Longer first citation", Pos::body(0, 5)), ("Second citation", Pos::body(1, 6))].map(|(text, anchor)| {
+        let id = footnote(&mut d, &anchor, text);
+        let props = &mut d.para_mut(StoryRef::Part(id), &Path::top(0)).unwrap().props;
+        props.space_before = Some(0.0);
+        props.space_after = Some(0.0);
+        (id, text.len())
+    });
+    let layout = lay(&d);
+    let first = StoryRef::Part(notes[0].0);
+    for (id, len) in notes {
+        let story = StoryRef::Part(id);
+        let start = Pos::new(story, Path::top(0), 0);
+        let end = Pos { off: len, ..start.clone() };
+        let left = layout.caret(&start).unwrap();
+        let right = layout.caret(&end).unwrap();
+        let (page, _, _, top) = note_pieces(&layout, id)[0];
+        assert_eq!(page, 0);
+        // Just above the first note the click allowance still applies. Just
+        // above the second, the pointer is inside the first note.
+        assert_eq!(layout.story_at(0, left.x, top - 1.0), Some(first));
+        for (x, from, to) in [(left.x, &start, &end), (right.x, &end, &start)] {
+            let hit = layout.story_at(0, x, top + 1.0).unwrap();
+            assert_eq!(hit, story, "press at {from:?}");
+            assert_eq!(layout.hit(0, x, top + 1.0, hit).as_ref(), Some(from));
+            let target = layout.caret(to).unwrap();
+            assert_eq!(layout.hit(0, target.x, target.top + target.height / 2.0, hit).as_ref(), Some(to));
+        }
+    }
+}
+
 #[test]
 fn deleted_note_anchors_take_no_number_and_print_no_note() {
     crate::test_fonts();
