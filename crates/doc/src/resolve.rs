@@ -359,7 +359,7 @@ const MAX_LINES: f32 = 132.0;
 impl StyleSheet {
     /// Paragraph properties after defaults and the style chain (without direct formatting).
     pub fn para_style_props(&self, style: &str) -> (ParaProps, CharProps) {
-        self.para_style_props_over(style, self.default_para.clone(), self.default_chr.clone())
+        self.para_style_props_over(style, self.effective_default_para(), self.default_chr.clone())
     }
 
     /// The paragraph style chain of `style` applied over `pp` / `cp`. A style the document doesn't
@@ -391,10 +391,10 @@ impl StyleSheet {
     /// that the chain doesn't set. Formats without table styles state these directly.
     pub fn table_para_patch(&self, p: &ParaProps, table: &ParaProps) -> ParaProps {
         let style = p.style.clone().unwrap_or_else(|| "Normal".into());
-        let mut with = self.default_para.clone();
+        let mut with = self.effective_default_para();
         with.overlay(&ParaProps { style: None, ..table.clone() });
         let (with, _) = self.para_style_props_over(&style, with, CharProps::default());
-        let (without, _) = self.para_style_props_over(&style, self.default_para.clone(), CharProps::default());
+        let (without, _) = self.para_style_props_over(&style, self.effective_default_para(), CharProps::default());
         diff_patch(&with, &without)
     }
 
@@ -431,7 +431,7 @@ impl StyleSheet {
     /// property the paragraph style chain sets, Normal included, beats the table style.
     pub fn resolve_para_in(&self, p: &ParaProps, table: Option<&ParaProps>) -> ResolvedPara {
         let style = p.style.clone().unwrap_or_else(|| "Normal".into());
-        let mut defaults = self.default_para.clone();
+        let mut defaults = self.effective_default_para();
         if let Some(t) = table {
             defaults.overlay(&ParaProps { style: None, ..t.clone() });
         }
@@ -539,6 +539,29 @@ mod tests {
         assert_ne!(s.resolve_char(None, &CharProps::default()).font, "Wingdings");
         let direct = CharProps { sym_font: Some("Wingdings".into()), ..Default::default() };
         assert_eq!(s.resolve_char(None, &direct).font, "Wingdings");
+    }
+
+    /// A file without `w:pPrDefault` leaves paragraph defaults to the application, as Word
+    /// does; an explicit document default or an edit to the omitted default still wins.
+    #[test]
+    fn omitted_paragraph_defaults_use_the_application_defaults() {
+        let mut s = StyleSheet::empty();
+        s.default_para_present = false;
+        let application = StyleSheet::builtin().resolve_para(&ParaProps::default());
+        let omitted = s.resolve_para(&ParaProps::default());
+        assert_eq!(omitted.space_after, application.space_after);
+        assert_eq!(omitted.line_spacing, application.line_spacing);
+
+        s.default_para.space_after = Some(12.0);
+        let edited = s.resolve_para(&ParaProps::default());
+        assert_eq!(edited.space_after, 12.0);
+        assert_eq!(edited.line_spacing, application.line_spacing, "the edit does not discard the other application defaults");
+
+        s.default_para_present = true;
+        s.default_para = ParaProps::default();
+        let explicit = s.resolve_para(&ParaProps::default());
+        assert_ne!(explicit.space_after, application.space_after, "an explicit pPrDefault opts out of the omission fallback");
+        assert_ne!(explicit.line_spacing, application.line_spacing);
     }
 
     /// #5077: a paragraph naming a style the document doesn't define is formatted as Normal,
