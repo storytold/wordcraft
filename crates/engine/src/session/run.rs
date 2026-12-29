@@ -200,6 +200,10 @@ impl Session {
                     Ok(_) => None,
                     Err(e) => Some(e),
                 };
+                if failed.is_none() {
+                    // The save went through: the pre-command snapshot is stale from now on.
+                    self.deferred_rollback = None;
+                }
                 if let Some(e) = failed {
                     // Compensate a save that failed after the command committed: restore the
                     // pre-command document/settings/undo state and publish the rollback to the

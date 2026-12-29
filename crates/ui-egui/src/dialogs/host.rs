@@ -114,7 +114,18 @@ pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) -> Result<(), String> 
             return Err(e);
         }
         if app.dialog.as_ref().is_some_and(|d| d.dirty_vba()) {
-            let e = "a Visual Basic editor with unsaved drafts belongs to another document; switch to that document to save or close it".to_string();
+            // A draft whose module was removed outside the editor is not another document's
+            // editor: it says so, and switching documents does not resolve it (#8297).
+            let removed = matches!(
+                &app.dialog,
+                Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))
+                    if e.document == Some(app.session.document_id())
+            );
+            let e = if removed {
+                "a Visual Basic editor with unsaved drafts belongs to a module that was removed: select that draft and choose Save to recreate the module, or close the editor".to_string()
+            } else {
+                "a Visual Basic editor with unsaved drafts belongs to another document; switch to that document to save or close it".to_string()
+            };
             app.status(e.clone());
             return Err(e);
         }

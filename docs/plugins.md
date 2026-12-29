@@ -463,7 +463,7 @@ command: one undo step, all or nothing (a sync that only reads makes none). Func
 `Office.actions.associate`, and WordCraft waits for `event.completed()`. The whole story, with
 what's covered and what isn't: [officejs.md](officejs.md).
 
-**Objects** (Word JavaScript API; reported as WordApi 1.3, with only these objects):
+**Objects** (the Word JavaScript API objects WordCraft implements):
 
 | Object | Properties | Methods |
 |---|---|---|
@@ -487,14 +487,14 @@ Word's API has no ids for paragraphs and ranges; WordCraft hands out opaque ones
 document's structure changes after it.
 
 **Requirements.** The manifest's `<Requirements>` are checked when the add-in loads, against the
-requirement sets and methods WordCraft's Office.js reports: WordApi 1.3, Settings, Selection,
+requirement sets and methods WordCraft's Office.js reports: Settings, Selection,
 TextCoercion, DocumentEvents and AddinCommands 1.1; `Document.getSelectedDataAsync`, `Document.setSelectedDataAsync`,
 `Settings.get`, `set`, `remove`, `saveAsync` (one table, `wordcraft_plugin::office::API_SETS` and
 `API_METHODS`; a test keeps it equal to the one `isSetSupported` answers from). `<Sets>` lists
-`<Set Name="WordApi" MinVersion="1.3"/>`; a set without `MinVersion` takes the
+`<Set Name="Settings" MinVersion="1.1"/>`; a set without `MinVersion` takes the
 `<Sets DefaultMinVersion="…">` (else 1.1). `<Methods>` lists `<Method Name="…"/>`. An unmet one
 makes the add-in **blocked** ([Requirements](#requirements-manifest-13)): it stays listed in
-File › Options › Add-ins with the reason ("Needs WordApi 1.9; WordCraft supports up to 1.3",
+File › Options › Add-ins with the reason ("Needs Settings 1.2; WordCraft supports up to 1.1",
 "Needs ExcelApi 1.1, which WordCraft doesn't support"), and its buttons and menu items are absent,
 instead of failing at its first call.
 

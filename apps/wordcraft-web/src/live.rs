@@ -685,7 +685,9 @@ impl Live {
             // Leaving the room drops edits that haven't reached it: the first Close says so and
             // keeps the room, a second one is the person's say-so to discard them.
             Event::Close
-                if (self.has_unsent() || self.transport_unsent || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some())))
+                if (self.has_unsent_document_work()
+                    || self.transport_unsent
+                    || (s.dirty && s.active_room().is_some_and(|r| r.refused.is_some())))
                     && !self.close_warned =>
             {
                 self.close_warned = true;
@@ -917,6 +919,11 @@ impl Live {
         self.queue_frame(frame);
     }
 
+    /// Whether the queue holds document work (edits), not only presence traffic.
+    fn has_unsent_document_work(&self) -> bool {
+        self.document_unsent || self.queue.iter().any(|b| matches!(Frame::decode(b), Some(Frame::Update(_))))
+    }
+
     fn queue_frame(&mut self, frame: Vec<u8>) {
         self.queued_bytes = self.queued_bytes.saturating_add(frame.len());
         if self.queued_bytes > MAX_QUEUED_BYTES {
@@ -972,11 +979,14 @@ impl Live {
                 // A Shell Save accepted before this connection dropped was not delegated yet and
                 // will not be replayed by reconnecting: report it failed rather than let a later
                 // Save inherit its obligation.
-                let waiting = self.save_origins.iter().filter(|o| **o == SaveOrigin::Shell).count();
-                if waiting > 0 {
-                    self.save_origins.retain(|o| *o != SaveOrigin::Shell);
-                    for _ in 0..waiting {
+                let shell = self.save_origins.iter().filter(|o| **o == SaveOrigin::Shell).count();
+                let files = self.save_origins.iter().filter(|o| **o == SaveOrigin::File).count();
+                if shell + files > 0 {
+                    self.save_origins.clear();
+                    for _ in 0..shell {
                         self.settle_shell_obligation();
+                    }
+                    for _ in 0..(shell + files) {
                         self.saved(false);
                     }
                     self.out.push(Action::Status(

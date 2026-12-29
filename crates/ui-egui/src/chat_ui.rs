@@ -55,7 +55,13 @@ pub struct ChatUi {
 
 /// My name, for mentions: the room's, else the author name.
 fn my_name(app: &WordApp) -> String {
-    app.session.active_room().map(|r| r.user.name.clone()).unwrap_or_else(|| app.session.author.clone())
+    // The room's name is the room's document's name: after a switch the other document's chat
+    // uses its own author (#8297).
+    app.session
+        .active_room()
+        .filter(|r| r.document == app.session.document_id())
+        .map(|r| r.user.name.clone())
+        .unwrap_or_else(|| app.session.author.clone())
 }
 
 /// Whether the `@` at byte `i` begins a word — the one boundary a mention and its rendering
@@ -357,7 +363,7 @@ pub fn pieces<'a>(line: &'a str, names: &[String]) -> Vec<Piece<'a>> {
 /// The people a mention can name: the room's (others and you) and the chat's authors.
 fn known_names(app: &WordApp) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    if let Some(r) = app.session.active_room() {
+    if let Some(r) = app.session.active_room().filter(|r| r.document == app.session.document_id()) {
         names.push(r.user.name.clone());
         names.extend(r.peers().into_iter().map(|p| p.user.name));
     } else {

@@ -164,6 +164,11 @@ fn set_project(s: &mut Session, bytes: Vec<u8>) {
 
 /// Sends `method` to the macro plugin, answering its host requests, as one undo step `label`.
 fn call(s: &mut Session, label: &str, plugin: &str, method: &str, params: Value) -> CmdResult {
+    // Macro add-ins are programs too: an agent confined to folders can't run them, because the
+    // add-in runs as its own process and reads files outside the roots (#8297).
+    if crate::file_access::current().is_some() {
+        return Err(CmdError::Disabled(format!("{label}: macros can't run while automation is confined to folders")));
+    }
     let plugin = plugin.to_string();
     let method = method.to_string();
     let outer = !s.defer_saves;

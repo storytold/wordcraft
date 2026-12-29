@@ -824,7 +824,7 @@ impl Replica {
                 continue;
             }
             let Ok(u) = Update::decode_v1(&entry.bytes) else { continue };
-            touched = clients_of(&u);
+            touched.extend(clients_of(&u));
             if entry.charge {
                 self.account(entry.bytes.len())?;
                 if let Err(e) = self.integrate(u) {
@@ -1324,6 +1324,9 @@ fn read_roots<T: ReadTxn>(txn: &T, d: &mut Document, base: Option<&Document>, ro
                 d.ribbon = None;
             } else if key == "glossary" && r.contains_key(txn, key) {
                 d.glossary.clear();
+            } else if key == "fitState" && r.contains_key(txn, key) {
+                // An explicit clear (an undone Fit One Page) empties the stored fit state (#8297).
+                d.fit_state = None;
             }
         }
     }

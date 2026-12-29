@@ -709,6 +709,19 @@ impl WordApp {
             check(crate::dialogs::dialogs_developer::dirty_sources(e))?;
         }
         check(self.windows.dirty_vba_sources(doc))?;
+        // A parked editor (another dialog occupies the slot) holds this document's draft too:
+        // Save says so instead of quietly leaving the draft out (#8297).
+        let parked_dirty = self.parked.get(&doc).is_some_and(|p| {
+            p.vba_editor
+                .as_ref()
+                .is_some_and(|d| matches!(d, crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)) if e.dirty || !e.parked.is_empty()))
+        });
+        if parked_dirty {
+            return Err(
+                "a Visual Basic editor with unsaved drafts is parked for this document; close the dialog that occupies the editor and save again"
+                    .into(),
+            );
+        }
         if !foreign_editor {
             crate::dialogs::dialogs_developer::save_drafts(self)?;
         }

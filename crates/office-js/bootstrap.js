@@ -61,7 +61,7 @@
     // Office.js script tags in the written markup first.
     var realWrite = document.write, realWriteln = document.writeln;
     function rewriteMarkup(text) {
-      return text.replace(/<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>/gi, function (tag, a, b, c) {
+      return text.replace(/<script\b[^>]*?\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>/gi, function (tag, a, b, c) {
         var src = a !== undefined ? a : (b !== undefined ? b : c);
         return isOfficeJs(src) ? tag.split(src).join(EMPTY) : tag;
       });

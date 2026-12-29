@@ -105,7 +105,7 @@ fn has_transport() -> bool {
 pub fn title_bar(app: &mut WordApp, ui: &mut Ui, control_h: f32) {
     // Inside craft-live the page has no close button of its own (Nextcloud shows none): Close
     // hands the document back to Nextcloud. Rightmost, as a window's close is.
-    if app.services.host.is_some() {
+    if app.services.host.is_some() && app.services.host_document == Some(app.session.document_id()) {
         close_button(app, ui, control_h);
         ui.add_space(6.0);
     }
@@ -292,7 +292,7 @@ fn session_popover(ui: &mut Ui, app: &mut WordApp) {
         ui.close();
     }
     // Inside craft-live the document is the Nextcloud file: it can be closed, not left.
-    if app.services.host.is_some() {
+    if app.services.host.is_some() && app.services.host_document == Some(app.session.document_id()) {
         if ui.button(tl!("Close")).clicked() {
             let _ = app.run("file.close", json!({}));
             ui.close();

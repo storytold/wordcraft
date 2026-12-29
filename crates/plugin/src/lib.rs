@@ -733,6 +733,8 @@ impl Plugin {
                 self.rollback_reload.store(true, Ordering::Relaxed);
             }
         })?;
+        // The process exists from here on: retire_all can kill it even while `initialize` waits.
+        *lock(&self.kill) = Some(conn.kill_handle());
         let mut host_info =
             json!({"id": HOST_ID, "name": HOST_NAME, "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL, "features": FEATURES});
         if let Some(lang) = host_language() {
@@ -863,10 +865,11 @@ impl Plugin {
                     conn = Some(old);
                 }
             }
-            *lock(&self.notifier) = None;
         }
         drop(guard);
         if conn.is_some() {
+            // Only a retired connection loses its notifier; a timeout alone keeps it (#8297).
+            *lock(&self.notifier) = None;
             if let Some(handle) = lock(&self.kill).take() {
                 handle.terminate();
             }

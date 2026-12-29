@@ -725,6 +725,8 @@ fn set_user(s: &mut Session, prm: &Json) -> CmdResult {
     }
     // Both fields validated before either changes: a refused colour leaves the name alone too.
     if let Some(n) = name {
+        // A protected document keeps its author: the name can't change behind its back (#8297).
+        crate::cmd::protect::check_user_name(s)?;
         s.author = n;
     }
     if let Some(c) = color {

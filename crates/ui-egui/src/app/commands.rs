@@ -60,6 +60,14 @@ impl WordApp {
         let refused = if flushes_comment_drafts(id, &params) { panes::flush_comment_drafts(self).err() } else { None };
         // The host saves or closes the document as it stands, so after the draft is in it. A
         // draft the document refused is not in it: fall through to the unsaved-work guard.
+        // The host saves or closes the document as it stands: its Visual Basic drafts are part of
+        // it, so they are written (or refused) before the host is told (#8297).
+        if refused.is_none() && matches!(id, "file.save" | "file.close") && self.services.host.is_some() {
+            if let Err(e) = self.commit_vba_drafts() {
+                self.status(e.clone());
+                return Err(e);
+            }
+        }
         if refused.is_none()
             && let Some(r) = self.host_command(id, &params)
         {

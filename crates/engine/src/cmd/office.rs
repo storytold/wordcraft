@@ -330,6 +330,9 @@ pub(crate) fn document_settings(id: u64) -> Vec<(String, serde_json::Value)> {
 /// Puts back the settings [`document_settings`] read for a document restored after a failed join.
 pub(crate) fn restore_document_settings(id: u64, settings: Vec<(String, serde_json::Value)>) {
     if let Ok(mut store) = settings_store().lock() {
+        // The snapshot is the document's whole partition: entries the batch added are dropped
+        // too, so a rejected sync leaves no settings behind (#8297).
+        store.retain(|(document, _), _| *document != id);
         for (k, v) in settings {
             store.insert((id, k), v);
         }
