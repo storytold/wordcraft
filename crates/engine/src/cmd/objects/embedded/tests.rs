@@ -91,8 +91,57 @@ fn saving_an_embedded_file_without_a_path_asks_where() {
     assert_eq!(asked["part"], json!(part), "it names the file's part, so a later dialog saves this file");
 }
 
-/// #8823: an object kept in OLE storage, a linked object and a plain picture have no file to save,
-/// and say so rather than writing something else.
+/// #11902: an older Office file is its OLE storage, so it is saved byte for byte, under the extension
+/// it needs to open, whatever the part is called. Saving it leaves the document as it was.
+#[test]
+fn older_office_files_are_saved_as_they_are_stored() {
+    let cases = [
+        ("Old_Worksheet.xls", "Workbook", "Old_Worksheet.xls"),
+        ("oleObject1.bin", "Workbook", "oleObject1.xls"),
+        ("oleObject1.bin", "WordDocument", "oleObject1.doc"),
+        ("oleObject1.bin", "PowerPoint Document", "oleObject1.ppt"),
+    ];
+    let dir = Scratch::new();
+    for (i, (part, stream, name)) in cases.into_iter().enumerate() {
+        let file = older_file(stream, b"the author's work");
+        let mut s = with_object_selected(&stored_docx(part, &file));
+        assert_eq!(s.why_disabled("object.saveEmbedded"), None, "{stream}");
+        let path = dir.0.join(format!("{i}-{name}"));
+        let r = s.run("object.saveEmbedded", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(r["name"], name);
+        assert_eq!(std::fs::read(&path).unwrap(), file, "{stream}");
+        assert!(!s.dirty);
+    }
+}
+
+/// #11902: other programs' objects in OLE storage are still refused, a Microsoft Graph chart among
+/// them: only the version in its first record tells it from a workbook.
+#[test]
+fn only_older_office_files_are_saved_from_ole_storage() {
+    let bof = |version: u16| [&[0x09, 0x08, 16, 0][..], &version.to_le_bytes(), &[5, 0], &[0; 12]].concat();
+    let extension = |stream, content: &[u8]| older_office_extension(&older_file(stream, content));
+    assert_eq!(extension("Workbook", &bof(0x0600)), Some("xls"));
+    assert_eq!(extension("Workbook", &bof(0x0680)), None);
+    // Too short to have a version: a damaged workbook is still the author's file.
+    assert_eq!(extension("Workbook", &bof(0x0680)[..5]), Some("xls"));
+    assert_eq!(extension("Workbook", b""), Some("xls"));
+    let mut s = with_object_selected(&stored_docx("oleObject1.bin", &older_file("CONTENTS", b"another program's data")));
+    let err = s.run("object.saveEmbedded", &json!({"path": "unused.bin"})).unwrap_err().to_string();
+    assert!(err.contains("older format"), "{err}");
+}
+
+/// The storage of an older file whose main stream is `stream`, beside one that Word adds.
+fn older_file(stream: &str, content: &[u8]) -> Vec<u8> {
+    craft_cfb::write_streams(craft_cfb::Version::V3, &[("\u{3}ObjInfo", &[0; 6]), (stream, content)]).unwrap()
+}
+
+/// A document whose object is kept in OLE storage: `part`, in `word/embeddings`, holds `storage`.
+fn stored_docx(part: &str, storage: &[u8]) -> Vec<u8> {
+    ole_docx(("oleObject", &format!("embeddings/{part}"), false), &[(&format!("word/embeddings/{part}"), storage)])
+}
+
+/// #8823: an object whose OLE storage can't be read, a linked object and a plain picture have no
+/// file to save, and say so rather than writing something else.
 #[test]
 fn objects_without_a_stored_file_refuse_to_save_one() {
     let storage = ole_docx(("oleObject", "embeddings/oleObject1.bin", false), &[("word/embeddings/oleObject1.bin", b"\xd0\xcf opaque OLE storage")]);

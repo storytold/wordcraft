@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .when(has_object),
         CommandSpec::new("object.saveEmbedded", "Save Embedded File As", "Picture right-click menu", save_embedded)
             .pure()
-            .params(r#"{"path"?: string} → {saved, path?, name (the file's own name, as `oleObject1.xlsx`), part?, bytes?}  (the file the selected embedded object holds, as it is stored in the document; without a path the app asks where to save it; refused for a linked object, an object kept in OLE storage, an object in an OpenDocument file, or a picture that holds no file, and for a path that is an open document's file by any name)"#)
+            .params(r#"{"path"?: string} → {saved, path?, name (the file's own name, as `oleObject1.xlsx`), part?, bytes?}  (the file the selected embedded object holds, as it is stored in the document; an older Office file kept in OLE storage gets the extension `.xls`, `.doc` or `.ppt`; without a path the app asks where to save it; refused for a linked object, anything else kept in OLE storage, an object in an OpenDocument file, or a picture that holds no file, and for a path that is an open document's file by any name)"#)
             .when(has_embedded_file),
         CommandSpec::new("picture.corrections", "Corrections", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
