@@ -455,21 +455,19 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: Option<&DocLayout>, hide_messag
     export_formats(app, ui);
 }
 
+/// Keep the full text width for fixed columns. Only quantize a value when the user edits it.
+fn section_print_margins(session: &wordcraft_engine::Session) -> PrintMargins {
+    let section = wordcraft_engine::cmd::page::sect(session);
+    let cm = |points: f32| f64::from(points.abs()) * 2.54 / 72.0;
+    PrintMargins { top: cm(section.margin_top), bottom: cm(section.margin_bottom), left: cm(section.margin_left), right: cm(section.margin_right) }
+}
+
 /// Keep the four measurements out of the way until the user overrides the document.
 fn margin_controls(ui: &mut Ui, settings: &mut PrintSettings, session: &wordcraft_engine::Session) -> bool {
     let before = settings.margins;
     let toggle = Checkbox::new(Bind::given(before.is_some())).label(tl!("Custom print margins")).id_salt("print_margins").show(ui);
     if let Some(&enabled) = toggle.value() {
-        settings.margins = enabled.then(|| {
-            let section = wordcraft_engine::cmd::page::sect(session);
-            let cm = |points: f32| (f64::from(points.abs()) * 2.54 / 72.0 * 100.0).round() / 100.0;
-            PrintMargins {
-                top: cm(section.margin_top),
-                bottom: cm(section.margin_bottom),
-                left: cm(section.margin_left),
-                right: cm(section.margin_right),
-            }
-        });
+        settings.margins = enabled.then(|| section_print_margins(session));
     }
     if let Some(m) = &mut settings.margins {
         Text::new(tl!("Applies to all sections for printing only.")).shade(Shade::Muted).show(ui);
@@ -734,6 +732,21 @@ mod tests {
         };
         let (sparse, dense) = (at(1.0), at(2.0));
         assert!(sparse > 0 && dense > sparse * 2, "{dense} {sparse}");
+    }
+
+    /// Rounding 72.2 pt up to 2.55 cm would leave less room than the two fixed columns need.
+    #[test]
+    fn custom_print_margins_preserve_fixed_columns_when_enabled() {
+        let mut doc = wordcraft_doc::Document::from_text("Two columns");
+        doc.last_section.margin_left = 72.2;
+        doc.last_section.margin_right = 72.2;
+        let mut session = wordcraft_engine::Session::new(doc);
+        session.run("layout.columns", &json!({"preset":"left"})).unwrap();
+        let mut app = crate::WordApp::new(session, Default::default());
+        app.print.settings.margins = Some(section_print_margins(&app.session));
+        let preview = layout_of(&app, &mut None).expect("unchanged margins must still fit");
+        let params = app.print.pdf_params("").unwrap();
+        assert_eq!(app.session.print_pdf(&params).unwrap().1.chosen, preview.pages.len());
     }
 
     /// The preview pages as the print job does (#5269 review): without Print Markup tracked
