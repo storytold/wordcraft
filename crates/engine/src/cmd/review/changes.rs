@@ -662,6 +662,39 @@ fn revised_object(obj: &InlineObject) -> bool {
     false
 }
 
+/// A table can contain a revised object or control at any depth. Check the
+/// whole subtree before cloning a shared table just to visit its cells.
+fn revised_table(table: &wordcraft_doc::table::Table) -> bool {
+    use wordcraft_doc::Block;
+    let changed = |wrap: &wordcraft_doc::ControlWrap| wrap.open.iter().any(|c| c.run_props.as_ref().is_some_and(revised));
+    let mut stack = Vec::new();
+    let mut current = table;
+    loop {
+        if changed(&current.controls) {
+            return true;
+        }
+        for row in &current.rows {
+            if changed(&row.controls) {
+                return true;
+            }
+            for cell in &row.cells {
+                if changed(&cell.controls) {
+                    return true;
+                }
+                for block in &cell.blocks {
+                    match block.as_ref() {
+                        Block::Para(p) if p.objects.iter().any(revised_object) => return true,
+                        Block::Para(_) => {}
+                        Block::Table(nested) => stack.push(nested),
+                    }
+                }
+            }
+        }
+        let Some(next) = stack.pop() else { return false };
+        current = next;
+    }
+}
+
 /// A label, guide or control's character properties describe appearance. They
 /// have no text range to delete. Only the enclosing run can remove the object.
 struct Metadata<'a> {
@@ -713,10 +746,10 @@ impl Metadata<'_> {
         let mut current = blocks;
         loop {
             for b in current {
-                if let Block::Para(p) = b.as_ref()
-                    && !p.objects.iter().any(revised_object)
-                {
-                    continue;
+                match b.as_ref() {
+                    Block::Para(p) if !p.objects.iter().any(revised_object) => continue,
+                    Block::Table(t) if std::sync::Arc::strong_count(b) > 1 && !revised_table(t) => continue,
+                    _ => {}
                 }
                 match std::sync::Arc::make_mut(b) {
                     Block::Para(p) => {
@@ -966,9 +999,8 @@ fn rewrite_doc_revisions(doc: &mut wordcraft_doc::Document, remap: &[Option<u32>
 
 /// Retain only revision entries still referenced by `doc`, compacting `doc.revisions` and remapping
 /// surviving references (or clearing invalid out-of-bounds ones). On the common path with no
-/// surviving references, the walk avoids heap allocation for paragraphs, non-nested tables, and
-/// non-nested inline objects (an iterative stack allocates only for tables inside tables or groups
-/// inside groups), `BTreeSet::new()` never allocates, and `doc.revisions.clear()` runs directly
+/// surviving references, the walk avoids heap allocation for paragraphs and non-nested tables.
+/// Inline object metadata was resolved separately. `doc.revisions.clear()` runs directly
 /// without allocating `remap`/`kept` or running the rewrite pass.
 fn retain_referenced_revisions(doc: &mut wordcraft_doc::Document) {
     let old_len = doc.revisions.len();
@@ -1511,4 +1543,32 @@ pub fn tracking_json(m: &wordcraft_layout::display::MarkupOptions) -> Value {
         "moveToMark": m.move_to_mark.name(),
         "moveToColor": hex(m.move_to_color, "byAuthor"),
     })
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, ContentControl, ControlKind, table::Table};
+
+    #[test]
+    fn metadata_keeps_unrevised_tables_shared_and_reaches_nested_controls() {
+        let clean = Arc::new(Block::Table(Table::new(1, 1, 240.0)));
+        let mut nested = Table::new(1, 1, 120.0);
+        let mut control = ContentControl::new(ControlKind::RichText);
+        control.run_props = Some(CharProps { ins: Some(0), ..Default::default() });
+        nested.rows[0].cells[0].controls.open.push(control);
+        let mut outer = Table::new(1, 1, 240.0);
+        outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(nested)), clean.clone()];
+        let original = Arc::new(Block::Table(outer));
+        for accept in [true, false] {
+            let mut blocks = vec![clean.clone(), original.clone()];
+            Metadata { accept, revisions: &[] }.blocks(&mut blocks);
+            assert!(Arc::ptr_eq(&blocks[0], &clean));
+            let children = &blocks[1].as_table().unwrap().rows[0].cells[0].blocks;
+            assert!(Arc::ptr_eq(&children[1], &clean));
+            let nested = children[0].as_table().unwrap();
+            assert!(nested.rows[0].cells[0].controls.open[0].run_props.as_ref().unwrap().ins.is_none());
+        }
+    }
 }
