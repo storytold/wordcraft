@@ -35,22 +35,23 @@ fn story_has_page_field(doc: &wordcraft_doc::Document, story: StoryRef, except: 
     false
 }
 
-fn page_number_paragraph(style: &str, align: Align, x_of_y: bool) -> Result<Paragraph, CmdError> {
+fn page_number_paragraph(style: &str, align: Align, x_of_y: bool, bold: bool) -> Result<Paragraph, CmdError> {
     let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
     let mut para = Paragraph::new().styled(style);
     para.props.align = Some(align);
     para.props.tabs = Some(vec![TabStop { pos: 0.0, align: TabAlign::Clear, leader: Default::default() }]);
+    let number = CharProps { bold: bold.then_some(true), ..Default::default() };
     if x_of_y {
         para.insert_text(0, "Page  of ", &CharProps::default())?;
-        para.insert_object(5, field, &CharProps::default())?;
+        para.insert_object(5, field, &number)?;
         let end = para.len();
         para.insert_object(
             end,
             InlineObject::Field { instr: "NUMPAGES".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() },
-            &CharProps::default(),
+            &number,
         )?;
     } else {
-        para.insert_object(0, field, &CharProps::default())?;
+        para.insert_object(0, field, &number)?;
     }
     Ok(para)
 }
@@ -95,7 +96,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     let id = shown_or_create_hf_part(s, header);
     let story = StoryRef::Part(id);
     let style = if header { "Header" } else { "Footer" };
-    let mut para = page_number_paragraph(style, align, x_of_y)?;
+    let mut para = page_number_paragraph(style, align, x_of_y, false)?;
     // Replace only a top-level paragraph matching our generated structure. User text,
     // field switches/metadata and paragraph/run formatting must not be mistaken for a gallery number.
     // Cached field results and paragraph-mark formatting survive gallery changes and identical requests.
@@ -104,26 +105,27 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
             blocks.iter().enumerate().find_map(|(i, block)| {
                 let Block::Para(existing) = &**block else { return None };
                 let Some(align @ (Align::Left | Align::Center | Align::Right)) = existing.props.align else { return None };
-                [false, true]
-                    .into_iter()
-                    .any(|x_of_y| {
-                        page_number_paragraph(style, align, x_of_y).is_ok_and(|mut p| {
-                            if p.objects.len() != existing.objects.len() {
-                                return false;
-                            }
-                            p.mark = existing.mark.clone();
-                            copy_page_number_results(&mut p, existing);
-                            *existing == p
-                        })
-                    })
-                    .then_some((i, existing))
+                // Older galleries explicitly bolded both numbers. Accept that exact
+                // pattern too and carry the weight over to the requested format.
+                [(false, false), (true, false), (true, true)].into_iter().find_map(|(total, bold)| {
+                    let mut p = page_number_paragraph(style, align, total, bold).ok()?;
+                    if p.objects.len() != existing.objects.len() {
+                        return None;
+                    }
+                    p.mark = existing.mark.clone();
+                    copy_page_number_results(&mut p, existing);
+                    (*existing == p).then_some((i, existing, bold))
+                })
             })
         });
         // More than one PAGE makes ownership ambiguous, including in tables or anchored text
         // boxes. The traversal visits each story once so cycles cannot hang insertion.
-        if let Some((i, existing)) = generated
+        if let Some((i, existing, bold)) = generated
             && !story_has_page_field(&s.doc, story, Some(i))
         {
+            if bold {
+                para = page_number_paragraph(style, align, x_of_y, true)?;
+            }
             para.mark = existing.mark.clone();
             copy_page_number_results(&mut para, existing);
             let replacement = para_block(para);

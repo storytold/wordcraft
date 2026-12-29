@@ -330,7 +330,7 @@ fn reopened_empty_header_footer_mark_is_reused_without_a_blank_line() {
 }
 
 #[test]
-fn changing_the_gallery_does_not_replace_directly_bolded_page_fields() {
+fn changing_the_gallery_preserves_bold_page_fields_in_older_documents() {
     let mut s = Session::new(Document::from_text("Body"));
     let id = s.run("insert.pageNumber", &json!({"format": "x of y"})).unwrap()["story"].as_u64().unwrap() as u32;
     let story = StoryRef::Part(id);
@@ -339,9 +339,17 @@ fn changing_the_gallery_does_not_replace_directly_bolded_page_fields() {
     for off in offsets {
         p.format(off, off + wordcraft_doc::para::OBJ.len_utf8(), &|c| c.bold = Some(true)).unwrap();
     }
-    let before = s.doc.clone();
-    s.run("insert.pageNumber", &json!({"align": "right"})).unwrap();
-    assert_eq!(s.doc, before);
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    for doc in [s.doc, reopened] {
+        let story = StoryRef::Part(doc.last_section.footers.default.unwrap());
+        let mut s = Session::new(doc);
+        s.run("insert.pageNumber", &json!({"align": "right"})).unwrap();
+        assert_eq!(fields(&s.doc, story, "PAGE"), 1);
+        assert_eq!(fields(&s.doc, story, "NUMPAGES"), 0);
+        let p = s.doc.para(story, &Path::top(0)).unwrap();
+        assert_eq!(p.props.align, Some(Align::Right));
+        assert_eq!(p.props_of_char(0).bold, Some(true));
+    }
 }
 
 #[test]
