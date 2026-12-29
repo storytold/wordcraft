@@ -388,14 +388,17 @@ fn create_directly(path: &Path, refused: io::Error, prepare: impl FnOnce(&mut Fi
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(guided(e, "WordCraft can't create files in this folder.")),
         Err(e) => return Err(e),
     };
-    // Closed before its metadata is read: Windows settles a file's last-write time only then.
-    let failed = match prepare(&mut file) {
-        Ok(()) => {
-            return DocumentFile::written(file, path);
-        }
+    #[cfg(any(unix, windows))]
+    let created = super::NativeVersion::snapshot(&file).and_then(|s| s.native.map(|v| v.identity));
+    let failed = match prepare(&mut file).and_then(|()| DocumentFile::written(file, path)) {
+        Ok(saved) => return Ok(saved),
         Err(failed) => failed,
     };
-    drop(file);
+    // A failed adoption can mean another file took the public name.
+    #[cfg(any(unix, windows))]
+    if created.is_none() || crate::file_access::file_identity(path).ok() != created {
+        return Err(attach_cleanup_error(failed, "could not verify the newly created file for cleanup"));
+    }
     match fs::remove_file(path) {
         Ok(()) => Err(failed),
         Err(e) => Err(io::Error::new(failed.kind(), format!("{failed}; removing the incomplete new file also failed ({e})"))),
@@ -1785,7 +1788,13 @@ fn capture_protected_stamp(
             return Err(io::Error::other("destination was replaced during in-place save"));
         }
         #[cfg(unix)]
-        dst.unlock()?;
+        {
+            dst.unlock()?;
+            // A writer ignoring the lock may have edited an already verified
+            // block. Never credit its later stamp to our save.
+            Ok(DocumentFile::held(dst, &meta))
+        }
+        #[cfg(not(unix))]
         DocumentFile::written(dst, destination)
     }
     #[cfg(windows)]
@@ -2902,6 +2911,21 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("injected"));
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_save_cleanup_leaves_a_replacement_alone() {
+        let d = Scratch::new();
+        let path = d.target();
+        let err = create_directly(&path, io::ErrorKind::PermissionDenied.into(), |_| {
+            fs::remove_file(&path)?;
+            fs::write(&path, b"another writer")?;
+            Err(io::Error::other("injected"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("injected"));
+        assert_eq!(fs::read(&path).unwrap(), b"another writer");
     }
 
     /// The direct path never opens an existing file and never runs the save: the original is
@@ -4099,6 +4123,22 @@ mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("300 MiB"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_capture_protected_stamp_does_not_adopt_a_late_edit() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"saved").unwrap();
+        let f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let saved = capture_protected_stamp(f, &path, true, |guard| {
+            file_equals_bytes(guard, b"saved").map_err(WriteNewError::into_io)?;
+            fs::write(&path, b"later edit")
+        })
+        .unwrap();
+        assert_eq!(saved.stamp.len, 5);
+        assert!(!saved.stamp.matches_path(&path));
     }
 
     #[cfg(unix)]
