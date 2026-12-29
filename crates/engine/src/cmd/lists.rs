@@ -277,6 +277,7 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
         Some(n) => levels_of(s, n).ok_or_else(|| CmdError::Params("no such list".into()))?,
         None => (0..LEVELS).map(default_level).collect(),
     };
+    let old_links: Vec<_> = base.iter().map(|l| l.style.clone()).collect();
     let levels: Vec<Level> = base
         .into_iter()
         .enumerate()
@@ -318,6 +319,25 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
             .filter(|path| s.doc.para(story, path).is_some_and(|x| s.doc.styles.resolve_para(&x.props).numbering.is_some_and(|n| n.num != 0)))
             .collect()
     };
+    // Break the old links before installing any new ones, so levels can swap
+    // styles. A style may since have been given a different list or level.
+    let mut changed = Vec::new();
+    if let Some(num) = target {
+        for (i, (old, level)) in old_links.iter().zip(&levels).enumerate() {
+            if old == &level.style {
+                continue;
+            }
+            let Some(style) = old.as_deref().and_then(|id| s.doc.styles.find(id)) else { continue };
+            if style.numbering_from_base || style.para.numbering != Some(NumRef { num, level: i as u8 }) {
+                continue;
+            }
+            let id = style.id.clone();
+            if let Some(st) = Arc::make_mut(&mut s.doc.styles).get_mut(&id) {
+                st.para.numbering = None;
+                changed.push(id);
+            }
+        }
+    }
     // Levels linked to a paragraph style number every paragraph in that style.
     let mut linked = Vec::new();
     for (i, l) in levels.iter().enumerate() {
@@ -328,10 +348,10 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
             linked.push(id);
         }
     }
-    if !linked.is_empty() {
-        let mut inherited = super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles));
-        linked.append(&mut inherited);
-        touch_styles(s, &linked)?;
+    changed.extend_from_slice(&linked);
+    if !changed.is_empty() {
+        changed.extend(super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles)));
+        touch_styles(s, &changed)?;
     }
     // A blank paragraph with no numbering of its own that a linked style numbers in this list now
     // follows that style, whether the link is new or was already there: leave it alone.
@@ -348,16 +368,20 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
     };
     if apply {
         super::para::apply_to_list_targets(s, &list_paths, &blank_paths, &|pp| {
-            // Paragraphs already in a list keep their level.
-            let level = pp.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
-            pp.numbering = Some(NumRef { num, level });
+            // A direct number would hide the linked level and survive unlinking the style.
+            if linked.iter().any(|id| id == pp.style.as_deref().unwrap_or("Normal")) {
+                pp.numbering = None;
+            } else {
+                let level = pp.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
+                pp.numbering = Some(NumRef { num, level });
+                if pp.style.is_none() || pp.style.as_deref() == Some("Normal") {
+                    pp.style = Some("ListParagraph".into());
+                }
+            }
             pp.indent_left = None;
             pp.indent_first = None;
             pp.indent_left_chars = None;
             pp.indent_first_chars = None;
-            if pp.style.is_none() || pp.style.as_deref() == Some("Normal") {
-                pp.style = Some("ListParagraph".into());
-            }
         })?;
     }
     let mut r = sel_result(s)?;
@@ -487,7 +511,7 @@ fn touch_lists(s: &mut Session, nums: &[u32]) -> Result<(), CmdError> {
 
 /// Lay out again every paragraph in one of `styles`.
 fn touch_styles(s: &mut Session, styles: &[String]) -> Result<(), CmdError> {
-    touch_where(s, &|p| p.props.style.as_ref().is_some_and(|st| styles.contains(st)))
+    touch_where(s, &|p| styles.iter().any(|id| id == p.props.style.as_deref().unwrap_or("Normal")))
 }
 
 /// Lay out again every paragraph, in every story, that `f` picks.
@@ -648,6 +672,38 @@ mod tests {
         }
         s.sel = crate::Selection::caret(wordcraft_doc::Pos::body(0, 0));
         s
+    }
+
+    #[test]
+    fn defining_a_list_lets_selected_headings_follow_their_linked_levels() {
+        let mut s = headings("Normal");
+        s.run("select.all", &json!({})).unwrap();
+        let levels = json!([
+            {"style": "Heading1", "format": "decimal", "text": "%1"},
+            {"style": "Heading2", "format": "decimal", "text": "%1.%2"},
+        ]);
+        s.run("list.define", &json!({"levels": levels})).unwrap();
+        let want = [n(Some("1"), "Heading1"), n(Some("1.1"), "Heading2"), n(Some("2"), "ListParagraph")];
+        assert_eq!(numbered(&mut s), want);
+        assert!(s.doc.body.iter().take(2).all(|b| b.as_para().unwrap().props.numbering.is_none()));
+        let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        assert_eq!(numbered(&mut Session::new(back)), want);
+    }
+
+    #[test]
+    fn editing_level_links_releases_only_numbering_still_owned_by_the_list() {
+        let mut s = headings("Heading3");
+        let levels = json!([{"style": "Heading1"}, {"style": "Heading2"}, {"style": "Heading3"}]);
+        let list = s.run("list.define", &json!({"levels": levels, "apply": false})).unwrap()["num"].clone();
+        s.run("list.define", &json!({"levels": [{"style": "Heading3", "text": "Other %1"}], "apply": false})).unwrap();
+        let before = numbered(&mut s);
+        assert!(before.iter().all(|(label, _)| label.is_some()));
+        let edits = json!([{"style": null}, {"style": "Heading4"}, {"style": null}]);
+        s.run("list.define", &json!({"num": list, "levels": edits, "apply": false})).unwrap();
+        assert_eq!(numbered(&mut s), [n(None, "Heading1"), n(None, "Heading2"), before[2].clone()]);
+        assert_eq!(s.doc.styles.get("Heading4").unwrap().para.numbering.unwrap().level, 1);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(numbered(&mut s), before);
     }
 
     /// #1793: the Multilevel List gallery's heading presets number headings through their styles
