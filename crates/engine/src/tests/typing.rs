@@ -2786,6 +2786,93 @@ fn arrow(s: &mut Session, key: &str) {
 }
 
 #[test]
+fn visible_units_join_a_word_and_sentence_across_hidden_punctuation() {
+    for tracked in [true, false] {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "First. Rain. drop falls. End."}));
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 11), "focus": Pos::body(0, 13)}));
+        if tracked {
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "text.delete", json!({}));
+            run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+        } else {
+            run(&mut s, "format.hidden", json!({"value": true}));
+            run(&mut s, "view.marks", json!({"value": false}));
+        }
+        // With the full stop and space out of sight, both halves belong to “Raindrop”.
+        for at in [9, 15] {
+            for (cmd, end) in [("select.word", 18), ("select.sentence", 25)] {
+                run(&mut s, "caret.set", json!({"pos": Pos::body(0, at)}));
+                run(&mut s, cmd, json!({}));
+                assert_eq!((s.sel.anchor.off, s.sel.focus.off), (7, end), "{cmd} at {at}, tracked={tracked}");
+            }
+        }
+        // Drag from the first or last word into the nearer half of the joined word.
+        for (from, to, anchor, focus) in [(2, 9, 0, 18), (26, 15, 28, 7)] {
+            run(&mut s, "caret.set", json!({"pos": Pos::body(0, from)}));
+            run(&mut s, "select.word", json!({}));
+            let drag = json!({"unit": "word", "start": s.sel.anchor, "end": s.sel.focus, "pos": Pos::body(0, to)});
+            run(&mut s, "select.dragUnit", drag);
+            assert_eq!((s.sel.anchor.off, s.sel.focus.off), (anchor, focus));
+        }
+        if tracked {
+            run(&mut s, "review.markup", json!({"value": "allMarkup"}));
+            run(&mut s, "review.trackingOptions", json!({"balloons": "inline"}));
+        } else {
+            run(&mut s, "view.marks", json!({"value": true}));
+        }
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 15)}));
+        run(&mut s, "select.word", json!({}));
+        assert_eq!((s.sel.anchor.off, s.sel.focus.off), (13, 18));
+    }
+}
+
+#[test]
+fn visible_units_leave_hidden_text_at_their_edges_out() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "éblue雪"}));
+    for text in ["é", "雪"] {
+        run(&mut s, "select.text", json!({"text": text}));
+        run(&mut s, "format.hidden", json!({"value": true}));
+    }
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 4)}));
+    run(&mut s, "select.word", json!({}));
+    assert_eq!((s.sel.anchor.off, s.sel.focus.off), ("é".len(), "éblue".len()));
+}
+
+#[test]
+fn visible_units_and_arrows_skip_text_hidden_by_a_table_style() {
+    use wordcraft_doc::styles::TableStyleParts;
+    use wordcraft_doc::{Block, CharProps, Document, Paragraph, Style, StyleKind, Table, para_block};
+
+    // Only the separator inherits Hidden from the first row. The letters override it.
+    let mut p = Paragraph::with_text("ab", CharProps { hidden: Some(false), ..Default::default() });
+    p.insert_text(1, ". ", &CharProps::default()).unwrap();
+    let mut table = Table::new(1, 1, 100.0);
+    table.props.style = Some("HiddenHeader".into());
+    table.rows[0].cells[0].blocks = vec![para_block(p)];
+    let mut doc = Document::new();
+    doc.body = vec![Arc::new(Block::Table(table))];
+    Arc::make_mut(&mut doc.styles).upsert(Style {
+        id: "HiddenHeader".into(),
+        kind: StyleKind::Table,
+        table: Some(TableStyleParts { header_chr: CharProps { hidden: Some(true), ..Default::default() }, ..Default::default() }),
+        ..Default::default()
+    });
+    let mut s = Session::new(doc);
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus.off, 1);
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus.off, "a. b".len());
+    run(&mut s, "select.word", json!({}));
+    assert_eq!((s.sel.anchor.off, s.sel.focus.off), (0, "a. b".len()));
+    s.prefs.marks.hidden = true;
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "select.word", json!({}));
+    assert_eq!((s.sel.anchor.off, s.sel.focus.off), (0, 1));
+}
+
+#[test]
 fn arrow_keys_skip_wholly_deleted_paragraphs_in_no_markup() {
     for (text, last) in [("AB\nCD\nEF", 2), ("AB\nCD\nDE\nEF", 3)] {
         let mut s = typed(text);
@@ -2898,6 +2985,41 @@ fn left_and_right_keys_step_into_and_out_of_an_equation() {
     arrow(&mut s, "Shift+Right");
     arrow(&mut s, "Right");
     assert_eq!((editing(&s), s.sel.anchor.clone(), s.sel.focus.clone()), (None, Pos::body(0, 1), Pos::body(0, 1)));
+}
+
+#[test]
+fn arrows_cross_hidden_text_in_a_single_step() {
+    for in_cell in [false, true] {
+        let mut s = s();
+        if in_cell {
+            run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+        }
+        let start = s.sel.focus.clone();
+        let at = |off| Pos { off, ..start.clone() };
+        run(&mut s, "text.insert", json!({"text": "one très three"}));
+        // Adjacent hidden runs with different formatting and a multibyte character.
+        run(&mut s, "select.text", json!({"text": "trè"}));
+        run(&mut s, "format.bold", json!({}));
+        run(&mut s, "select.text", json!({"text": "très "}));
+        run(&mut s, "format.hidden", json!({"value": true}));
+        let (before, after) = ("one ".len(), "one très ".len());
+        for (command, from, to) in
+            [("caret.right", before, after + 1), ("caret.left", after, before - 1), ("caret.wordRight", 0, after), ("caret.wordLeft", after, 0)]
+        {
+            for extend in [false, true] {
+                run(&mut s, "caret.set", json!({"pos": at(from)}));
+                run(&mut s, command, json!({"extend": extend}));
+                assert_eq!(s.sel.focus, at(to), "{command}, extend={extend}");
+                assert_eq!(s.sel.anchor, at(if extend { from } else { to }));
+            }
+        }
+        run(&mut s, "view.marks", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": start}));
+        run(&mut s, "caret.wordRight", json!({}));
+        assert_eq!(s.sel.focus, at(before));
+        run(&mut s, "caret.right", json!({}));
+        assert_eq!(s.sel.focus, at(before + 1));
+    }
 }
 
 #[test]
