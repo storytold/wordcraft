@@ -811,6 +811,10 @@ fn close_header_preserves_original_body_selection() {
     // Close header and footer.
     s.run("insert.closeHeader", &json!({})).unwrap();
     assert_eq!(s.sel, original, "original body selection was preserved without page argument");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.in_header_footer());
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.sel, original, "undoing an empty footer close keeps the body return position");
 
     // Edit footer explicitly specifying the page of the current section.
     s.sel = original.clone();

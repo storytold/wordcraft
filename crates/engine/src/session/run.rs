@@ -621,7 +621,10 @@ impl Session {
         if !self.ime_origin && !no_op && (ime_outcome.content_changed || ime_outcome.state_changed || (!ime_outcome.classified && mutates)) {
             self.pending_ime_application_change = true;
         }
-        if sel_before.focus.story == StoryRef::Body && self.in_header_footer() && !matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
+        if sel_before.focus.story == StoryRef::Body
+            && self.in_header_footer()
+            && (self.hf_return.is_none() || !matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo"))
+        {
             self.hf_return = Some(sel_before.clone());
         } else if sel_before.focus.story != StoryRef::Body && !self.in_header_footer() {
             // Back in the body: a header or footer entered next starts its own return position

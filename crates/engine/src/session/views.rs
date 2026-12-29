@@ -205,8 +205,7 @@ impl Session {
         if document_id == self.document_id
             && in_header_footer
             && let StoryRef::Part(id) = self.sel.focus.story
-            && (self.doc.story(self.sel.focus.story).is_none()
-                || (sections.len() < section_ends.len() && crate::cmd::page::hf_owner(&sections, id).is_none()))
+            && (self.doc.story(self.sel.focus.story).is_none() || crate::cmd::page::hf_owner(&sections, id).is_none())
         {
             self.return_from_removed_header();
         }
