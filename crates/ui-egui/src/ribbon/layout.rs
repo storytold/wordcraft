@@ -170,6 +170,8 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             let mut before = Some(f64::from(rp.space_before));
             let mut after = Some(f64::from(rp.space_after));
             let caption = |label: &'static str| Text::new(tl!(label)).role(TypeRole::Caption);
+            // `clamp_display(false)`: a value outside a field's range is shown as it is, not clamped and applied, so
+            // switching to this tab edits nothing (#3943). A typed or stepped value is still range-limited.
             // As the old ribbon: two columns of small fields (a header over each label column), labels close to their
             // fields, rows close together, and a wider gap before the Spacing column. Indents show two decimals ("0.00").
             // Each header takes the first of the ribbon's three small rows and the fields, as tall as the small
@@ -179,7 +181,10 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     heading_row(ui, caption("Indent"));
                     Grid::new(&PARAGRAPH_GRID).gap(Gap::Tight).show(ui, |ui, _| {
                         caption("Left:").show(ui);
-                        let field = NumberField::length(tl!("Left"), Bind::bound(&mut left), lengths).range(-792.0..=1584.0).fixed_decimals(2);
+                        let field = NumberField::length(tl!("Left"), Bind::bound(&mut left), lengths)
+                            .range(-792.0..=1584.0)
+                            .clamp_display(false)
+                            .fixed_decimals(2);
                         let out = field.size(ControlSize::Md).show(ui);
                         apply_edits(app, out.edit.events, |app, v: Option<f64>| {
                             if let Some(pt) = v {
@@ -187,7 +192,10 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             }
                         });
                         caption("Right:").show(ui);
-                        let field = NumberField::length(tl!("Right"), Bind::bound(&mut right), lengths).range(-792.0..=1584.0).fixed_decimals(2);
+                        let field = NumberField::length(tl!("Right"), Bind::bound(&mut right), lengths)
+                            .range(-792.0..=1584.0)
+                            .clamp_display(false)
+                            .fixed_decimals(2);
                         let out = field.size(ControlSize::Md).show(ui);
                         apply_edits(app, out.edit.events, |app, v: Option<f64>| {
                             if let Some(pt) = v {
@@ -200,7 +208,10 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     heading_row(ui, caption("Spacing"));
                     Grid::new(&PARAGRAPH_GRID).gap(Gap::Tight).show(ui, |ui, _| {
                         caption("Before:").show(ui);
-                        let field = NumberField::new(tl!("Before"), Bind::bound(&mut before)).unit_kind(UnitKind::Points).range(0.0..=1584.0);
+                        let field = NumberField::new(tl!("Before"), Bind::bound(&mut before))
+                            .unit_kind(UnitKind::Points)
+                            .range(0.0..=1584.0)
+                            .clamp_display(false);
                         let out = field.size(ControlSize::Md).show(ui);
                         apply_edits(app, out.edit.events, |app, v: Option<f64>| {
                             if let Some(pt) = v {
@@ -208,7 +219,10 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             }
                         });
                         caption("After:").show(ui);
-                        let field = NumberField::new(tl!("After"), Bind::bound(&mut after)).unit_kind(UnitKind::Points).range(0.0..=1584.0);
+                        let field = NumberField::new(tl!("After"), Bind::bound(&mut after))
+                            .unit_kind(UnitKind::Points)
+                            .range(0.0..=1584.0)
+                            .clamp_display(false);
                         let out = field.size(ControlSize::Md).show(ui);
                         apply_edits(app, out.edit.events, |app, v: Option<f64>| {
                             if let Some(pt) = v {

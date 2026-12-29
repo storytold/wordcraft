@@ -5,9 +5,8 @@
 //! Word keeps such lines together in the first column that can hold them (the later columns may be
 //! left short or empty), keeps a paragraph with "keep lines together" or "keep with next" whole
 //! there when those rules fit, including in a section that starts and ends on one page. In mode
-//! 14 Word splits two lines one per column. Synthetic tests also cover a footnote and a floating
-//! picture. Mode 14's other layouts (a three-line tail, two and one; the text after the section)
-//! and keep with next on the last lines of a paragraph that began on the page before remain open.
+//! 14 Word splits a two-line tail one per column and a three-line tail two and one (#6830).
+//! Synthetic tests also cover a footnote and a floating picture.
 use crate::*;
 use wordcraft_doc::para::{Anchor, Float, InlineObject, NoteKind, ShapeKind, Wrap};
 use wordcraft_doc::props::{LineSpacing, ParaProps};
@@ -316,10 +315,12 @@ fn a_paragraph_kept_with_the_next_stays_with_it_in_the_first_balanced_column() {
 // C, M: four lines are two and two, six are two, two and two.
 #[test]
 fn longer_tails_are_balanced_as_before() {
-    for cols in [3, 2] {
-        assert_eq!(of(&Case::new(cols, -3, 7))[3..], [0, 0, 1, 1], "{cols} columns, four lines");
+    for compat in [14, 15] {
+        for cols in [3, 2] {
+            assert_eq!(of(&Case { compat, ..Case::new(cols, -3, 7) })[3..], [0, 0, 1, 1], "mode {compat}, {cols} columns, four lines");
+        }
+        assert_eq!(of(&Case { compat, ..Case::new(3, -3, 9) })[3..], [0, 0, 1, 1, 2, 2], "mode {compat}, three columns, six lines");
     }
-    assert_eq!(of(&Case::new(3, -3, 9))[3..], [0, 0, 1, 1, 2, 2], "three columns, six lines");
 }
 
 // O: a four-line paragraph that begins the last page is two and two.
@@ -345,6 +346,31 @@ fn mode_14_still_splits_the_last_two_lines_of_a_continued_paragraph() {
     for cols in [3, 2] {
         let c = Case { compat: 14, ..Case::new(cols, -3, 5) };
         assert_eq!(of(&c)[3..], [0, 1], "{cols} columns");
+    }
+}
+
+// #6830: in mode 14 a three-line continuation divides two and one. A following line
+// goes under the third line, leaving the third column empty even when it is available.
+#[test]
+fn mode_14_splits_a_three_line_tail_after_its_second_line() {
+    for cols in [3, 2] {
+        for q in [false, true] {
+            let (lines, next, pages) = columns(&Case { compat: 14, q, ..Case::new(cols, -3, 6) });
+            assert_eq!(pages, 2);
+            assert_eq!(lines[3..], [0, 0, 1], "{cols} columns, following line {q}");
+            assert_eq!(next, q.then_some(1));
+        }
+    }
+}
+
+// #6830: a two-line paragraph may split at the start of the first column, but stays
+// together when another paragraph has already taken the first column.
+#[test]
+fn mode_14_keeps_a_two_line_paragraph_starting_in_the_second_column() {
+    for cols in [3, 2] {
+        let pair = |before| of(&Case { compat: 14, ..Case::new(cols, before, 2) });
+        assert_eq!(pair(0), [0, 1], "{cols} columns, starts the page");
+        assert_eq!(pair(1), [1, 1], "{cols} columns, follows one line");
     }
 }
 

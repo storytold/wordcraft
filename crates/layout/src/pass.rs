@@ -109,6 +109,7 @@ fn new_ctx<'a>(
         eq_count: 0,
         boxes: wordcraft_doc::BoxBudget::default(),
         chains: Default::default(),
+        cell_pages: Default::default(),
         grid: para::Grid::default(),
         uses_totals: false,
         track_totals: true,
@@ -637,9 +638,18 @@ fn index_lines(pages: &[Page]) -> HashMap<(StoryRef, Path), Vec<(usize, usize)>>
     index
 }
 
-/// One layout pass, numbering footnotes restarted on each page by `note_pages` ([`note_info`]),
-/// with `totals` assumed for the page totals in the body, `marks` for the pages its `PAGEREF`s
-/// show and `chain_pages` for share-sized linked boxes on the pages that drew them
+/// Locations that can change the width of text or the size of a linked box on the next pass.
+#[derive(Default)]
+pub(crate) struct PassPages {
+    pub notes: HashMap<u32, usize>,
+    pub marks: Option<Arc<BookmarkPages>>,
+    pub chains: Arc<textbox::ChainPages>,
+    pub cells: Arc<super::table_flow::CellPages>,
+}
+
+/// One layout pass, numbering footnotes restarted on each page by `found.notes` ([`note_info`]),
+/// with `totals` assumed for the page totals in the body, `found.marks` for the pages its `PAGEREF`s
+/// show and `found.chains` for share-sized linked boxes on the pages that drew them
 /// ([`textbox::chain_pages`]). With `may_repeat`, a pass whose body shows totals that turn out different asks to be
 /// done again. Pages start with the wrap areas of the `early` floats; with `may_rewrap`, a pass
 /// that finds others asks to be done again.
@@ -647,14 +657,15 @@ pub(crate) fn layout_pass(
     doc: &Document,
     cache: &mut LayoutCache,
     opts: &LayoutOptions,
-    (note_pages, marks, chain_pages): (&HashMap<u32, usize>, Option<&Arc<BookmarkPages>>, &Arc<textbox::ChainPages>),
+    found: &PassPages,
     totals: &Totals,
     may_repeat: bool,
     (early, may_rewrap): (&EarlyFloats, bool),
 ) -> Pass {
     reset_cache(doc, cache, opts);
-    let mut ctx = new_ctx(doc, cache, opts, (note_pages, marks, totals));
-    ctx.chains = textbox::Chains::with_pages(Arc::clone(chain_pages));
+    let mut ctx = new_ctx(doc, cache, opts, (&found.notes, found.marks.as_ref(), totals));
+    ctx.cell_pages = Arc::clone(&found.cells);
+    ctx.chains = textbox::Chains::with_pages(Arc::clone(&found.chains));
     let hf = Arc::clone(&ctx.hf);
     let sections = &hf.sections;
     let mode = Mode::of(opts.view);

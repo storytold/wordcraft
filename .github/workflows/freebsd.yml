@@ -29,3 +29,12 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/freebsd.yml@main
     with:
       craft-fonts-ref: c1db6d1a8ed772191241c3d185e2104be84d8691
+      # The Linux runner compiles the workspace and its tests, and the VM only runs the tests. Unlike a
+      # build in the VM, this saves no Cargo cache: that was 7.7 GB a night, which the next run almost
+      # never found and which pushed the caches pull requests need out of the repository's cache limit.
+      host-build: true
+      # A build on Linux can't run FreeBSD doc tests, and it fails while there are any. ci.yml runs
+      # them on every pull request.
+      cargo-test-extra-args: --lib --bins --tests
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
