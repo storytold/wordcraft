@@ -170,13 +170,8 @@ pub(crate) fn anchored_text_boxes_before_delete(s: &Session) -> Option<std::coll
 /// across newly removed followers. Existing hidden links and aliases of still-anchored boxes
 /// remain untouched.
 pub(crate) fn repair_deleted_text_boxes(s: &mut Session, before: &std::collections::BTreeSet<u32>) {
-    let after = s.doc.shown_text_boxes();
-    for chain in s.doc.text_box_chains() {
-        let Some(&head) = chain.first() else { continue };
-        if !before.contains(&head) || after.contains(&head) {
-            continue;
-        }
-        let Some(&succ) = chain.iter().skip(1).find(|id| after.contains(id)) else { continue };
+    let plan = s.doc.plan_text_box_repair(before, &[]);
+    for (head, succ) in plan.promote {
         let blocks = s.doc.parts.get_mut(&head).map(|p| std::mem::take(&mut p.blocks)).unwrap_or_default();
         if let Some(p) = s.doc.parts.get_mut(&head) {
             p.body.next = None;
@@ -185,21 +180,9 @@ pub(crate) fn repair_deleted_text_boxes(s: &mut Session, before: &std::collectio
             p.blocks = blocks;
         }
     }
-    for id in before.intersection(&after) {
-        let next = s.doc.parts.get(id).and_then(|p| p.body.next);
-        if let Some(next) = next.filter(|n| before.contains(n) && !after.contains(n)) {
-            let mut cursor = Some(next);
-            let mut visited = std::collections::BTreeSet::new();
-            while let Some(n) = cursor {
-                if !before.contains(&n) || after.contains(&n) || !visited.insert(n) {
-                    break;
-                }
-                cursor = s.doc.parts.get(&n).and_then(|p| p.body.next);
-            }
-            let successor = cursor.filter(|n| n != id && !visited.contains(n));
-            if let Some(part) = s.doc.parts.get_mut(id) {
-                part.body.next = successor;
-            }
+    for (id, next) in plan.relink {
+        if let Some(part) = s.doc.parts.get_mut(&id) {
+            part.body.next = next;
         }
     }
 }

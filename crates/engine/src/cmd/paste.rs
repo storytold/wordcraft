@@ -766,10 +766,12 @@ pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdErr
 /// The space is added once the control placeholder is gone and the selection deleted, and gets the
 /// revision of the pasted text (also when that is a tracked move), so it is rejected, accepted and
 /// undone with it.
-fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
     // Repaired once the new content is in, not by the deletion: a copy of a linked text box
-    // pasted over that box takes its place in the chain (#11477).
+    // pasted over that box takes its place in the chain (#11477). The paste checks the ids of
+    // its table wrappers against the document as that repair leaves it.
     let before = super::anchored_text_boxes_before_delete(s);
+    frag.boxes_before.clone_from(&before);
     replace_with_fragment(s, frag, spaced)?;
     if let Some(before) = before {
         super::repair_deleted_text_boxes(s, &before);
