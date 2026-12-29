@@ -1233,7 +1233,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.binding_settled_unusable_empty*1,field.bytes*1,field.comment_para_ids*1,field.content_part_exemptions*3,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*3,field.note_listings*1,field.pass1_probed_nonmatch*1,field.positive_bound_empty*1,field.positive_pass1_used_rels*1,field.positive_story_bound_props*1,field.refs*5,field.scan_binding_capped_empty*1,field.scan_excluded_empty*1,field.scan_rel_capped_empty*1,field.scan_unusable_identity_empty*1,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*19";
+        collections: "access.prefix*1,access.retain_budget*1,field.binding_settled_unusable_empty*1,field.bytes*1,field.comment_para_ids*1,field.content_part_exemptions*3,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*3,field.note_listings*1,field.pass1_probed_nonmatch*1,field.positive_bound_empty*1,field.positive_pass1_used_rels*1,field.positive_story_bound_props*1,field.reachable*1,field.refs*5,field.scan_binding_capped_empty*1,field.scan_excluded_empty*1,field.scan_rel_capped_empty*1,field.scan_unusable_identity_empty*1,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*19";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1279,8 +1279,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
     let xml_roles = XmlRoleIndex::from_package(pkg);
     let mut custom_xml_usage_budget = CustomXmlUsageBudget::from_package(pkg, &xml_roles);
-    let established_malformed_reached = established_malformed_reachability(pkg);
-    let mut empty_xml: Vec<(usize, &str, bool, String)> = Vec::new();
+    let mut empty_xml: Vec<(usize, &str, String)> = Vec::new();
     let mut malformed: Vec<PendingMalformed> = Vec::new();
     for (ordinal, e) in pkg.entries.iter().filter(|e| !e.is_dir).enumerate() {
         if !package::is_xml_part(pkg, &e.name) {
@@ -1288,7 +1287,6 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         let l = e.name.to_ascii_lowercase();
         let part_id = PartId::new(&e.name);
-        let entry_reached = established_malformed_reached.contains(&part_id);
         let role = roles.get(&l).copied().unwrap_or_default();
         if role.is_settings() && e.decode_error.is_some() {
             compat_unknown = true;
@@ -1301,7 +1299,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             content_part_incomplete_owners.insert(e.name.clone());
             match err {
                 DecodeError::Malformed(msg) => {
-                    report_malformed(pkg, (ordinal, entry_reached), &e.name, msg, &mut malformed, acc.limits.findings_per_rule);
+                    report_malformed(pkg, (ordinal, pkg.reachable.contains(&l), false), &e.name, msg, &mut malformed, acc.limits.findings_per_rule);
                 }
                 DecodeError::Unsupported(enc) => {
                     acc.note(format!("{} declares the unsupported encoding {enc}; its checks were skipped", e.name));
@@ -1344,15 +1342,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             compat_on |= scanned.malformed.is_none() && scanned.compat_97_2003;
         }
         let is_malformed = scanned.malformed.is_some();
-        record_xml_malformed(
-            pkg,
-            (ordinal, entry_reached),
-            e,
-            scanned.malformed.take(),
-            &mut empty_xml,
-            &mut malformed,
-            acc.limits.findings_per_rule,
-        );
+        record_xml_malformed(pkg, ordinal, e, scanned.malformed.take(), &mut empty_xml, &mut malformed, acc.limits.findings_per_rule);
         for prefix in &scanned.unknown_prefixes {
             acc.add(&XML_UNDECLARED_PREFIX, Some(e.name.clone()), format!("the namespace prefix `{prefix}` used in {} is not declared", e.name));
         }
@@ -1539,53 +1529,75 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
 /// immediately for the severity-ordered flush while preserving original scan ordinals.
 fn record_xml_malformed<'a>(
     pkg: &Package,
-    meta: (usize, bool),
+    ordinal: usize,
     entry: &'a package::Entry,
     error: Option<String>,
-    empty: &mut Vec<(usize, &'a str, bool, String)>,
+    empty: &mut Vec<(usize, &'a str, String)>,
     held: &mut Vec<PendingMalformed>,
     cap: usize,
 ) {
     observation_contract! {
         rules: "XML-MALFORMED";
-        collections: "field.bytes*1,type.Vec*3";
+        collections: "field.bytes*1,field.reachable*1,type.Vec*3";
         scope: "XML parse defect from one ZIP entry";
         loss: "Payload unavailable or XML scan stopped at a resource limit";
         fallback: "Only an observed zero-byte payload can defer to the custom XML binding check";
         package_loss: "independent";
     }
 
-    let (ordinal, reached) = meta;
     let Some(error) = error else { return };
     if entry.bytes.as_ref().is_some_and(Vec::is_empty) {
-        empty.push((ordinal, &entry.name, reached, error));
+        empty.push((ordinal, &entry.name, error));
     } else {
-        report_malformed(pkg, (ordinal, reached), &entry.name, &error, held, cap);
+        let reached = pkg.reachable.contains(&entry.name.to_ascii_lowercase());
+        report_malformed(pkg, (ordinal, reached, false), &entry.name, &error, held, cap);
     }
+}
+
+/// Collect normalized targets of every `customXml` relationship in `pkg.rels` so stricter
+/// malformed-reachability grading applies only to deferred zero-byte custom XML stores.
+fn custom_xml_store_targets(pkg: &Package) -> HashSet<PartId> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,type.HashSet*2";
+        scope: "Normalized target part identities referenced by any customXml relationship in the package";
+        loss: "Truncated archive or relationship discovery";
+        fallback: "Retain every observed customXml target so stricter malformed reachability applies only to deferred zero-byte custom XML stores";
+        package_loss: "independent";
+    }
+
+    let mut targets = HashSet::new();
+    for rp in &pkg.rels {
+        for rel in &rp.rels {
+            if rel.role.kind() == Some("customXml")
+                && let Some(target) = &rel.target_abs
+            {
+                targets.insert(PartId::new(target));
+            }
+        }
+    }
+    targets
 }
 
 /// Hold deferred zero-byte XML parse defects unless the part is established as an unused custom XML
 /// store, and surface missing store identity or usage-budget coverage when the join could not settle a store.
-fn report_empty_xml(
-    pkg: &Package,
-    stores: &StoreConsumption,
-    empty: Vec<(usize, &str, bool, String)>,
-    held: &mut Vec<PendingMalformed>,
-    acc: &mut Acc,
-) {
+fn report_empty_xml(pkg: &Package, stores: &StoreConsumption, empty: Vec<(usize, &str, String)>, held: &mut Vec<PendingMalformed>, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-MALFORMED";
-        collections: "field.identity_unestablished*1,type.Vec*2";
+        collections: "field.identity_unestablished*1,field.reachable*1,type.HashSet*2,type.Vec*2";
         scope: "Zero-byte entries with a parse defect and package-wide custom XML binding facts";
         loss: "Binding, usage budget, incoming relationship inventory, or store identity unavailable";
-        fallback: "Retain the syntax diagnostic unless the item is established as unused; note unestablished store identity or usage-cap coverage";
+        fallback: "Retain the syntax diagnostic unless the item is established as unused; apply stricter reachability only to deferred zero-byte custom XML stores while keeping base grading for non-custom-XML parts; note unestablished store identity or usage-cap coverage";
         package_loss: "independent";
     }
 
     let mut reported_identity_loss = false;
     let mut reported_usage_cap = false;
-    for (ordinal, name, reached, error) in empty {
-        if !reported_identity_loss && stores.identity_unestablished(&PartId::new(name)) {
+    let mut store_targets: Option<HashSet<PartId>> = None;
+    let mut established_reached: Option<HashSet<PartId>> = None;
+    for (ordinal, name, error) in empty {
+        let part_id = PartId::new(name);
+        if !reported_identity_loss && stores.identity_unestablished(&part_id) {
             acc.note("Custom XML store identities were not fully established; unused-store coverage is incomplete".to_string());
             acc.set_incomplete();
             reported_identity_loss = true;
@@ -1596,7 +1608,12 @@ fn report_empty_xml(
             reported_usage_cap = true;
         }
         if !stores.unused_item(name) {
-            report_malformed(pkg, (ordinal, reached), name, &error, held, acc.limits.findings_per_rule);
+            let (reached, strict_reachability) = if store_targets.get_or_insert_with(|| custom_xml_store_targets(pkg)).contains(&part_id) {
+                (established_reached.get_or_insert_with(|| established_malformed_reachability(pkg)).contains(&part_id), true)
+            } else {
+                (pkg.reachable.contains(&name.to_ascii_lowercase()), false)
+            };
+            report_malformed(pkg, (ordinal, reached, strict_reachability), name, &error, held, acc.limits.findings_per_rule);
         }
     }
 }
@@ -2287,16 +2304,20 @@ fn established_malformed_reachability(pkg: &Package) -> HashSet<PartId> {
     seen
 }
 
-/// Hold an `XML-MALFORMED` finding, graded by whether the malformed part is main, independently
-/// reachable, or unused, for the severity-ordered flush at the end of the XML pass: the three
-/// grades share one rule id and therefore one per-rule budget, so direct emission in entry order
-/// would let an unused part's Warning spend the budget ahead of the main part's Corrupt. Retention
-/// per grade is bounded at `cap + 1` held findings, where `cap` is the per-rule budget: the flush
-/// spends the shared budget in severity order, so of one grade only the first `cap` findings
-/// in scan order can ever be recorded and one more proves the budget overflowed. Holding the
-/// rest until the flush would only cost memory, and pruning them here cannot change what the
-/// flush records or whether it reports the overflow.
-fn report_malformed(pkg: &Package, meta: (usize, bool), name: &str, err: &str, pending: &mut Vec<PendingMalformed>, cap: usize) {
+/// Hold an `XML-MALFORMED` finding, graded by whether the malformed part is main, reachable, or
+/// unused, for the severity-ordered flush at the end of the XML pass: the three grades share one
+/// rule id and therefore one per-rule budget, so direct emission in entry order would let an unused
+/// part's Warning spend the budget ahead of the main part's Corrupt. Retention per grade is
+/// bounded at `cap + 1` held findings, where `cap` is the per-rule budget: the flush spends the
+/// shared budget in severity order, so of one grade only the first `cap` findings in scan order
+/// can ever be recorded and one more proves the budget overflowed. Holding the rest until the
+/// flush would only cost memory, and pruning them here cannot change what the flush records or
+/// whether it reports the overflow.
+///
+/// `meta` carries `(ordinal, reached, strict_reachability)`, where `strict_reachability` is `true`
+/// only for deferred zero-byte custom XML stores graded by [`established_malformed_reachability`];
+/// all other malformed parts use base `pkg.reachable` grading (`strict_reachability == false`).
+fn report_malformed(pkg: &Package, meta: (usize, bool, bool), name: &str, err: &str, pending: &mut Vec<PendingMalformed>, cap: usize) {
     observation_contract! {
         rules: "XML-MALFORMED";
         collections: "type.Vec*1";
@@ -2306,7 +2327,7 @@ fn report_malformed(pkg: &Package, meta: (usize, bool), name: &str, err: &str, p
         package_loss: "independent";
     }
 
-    let (ordinal, reached) = meta;
+    let (ordinal, reached, strict_reachability) = meta;
     let is_main = (match &pkg.main {
         Resolution::One(name) => Some(name.as_str()),
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
@@ -2330,7 +2351,8 @@ fn report_malformed(pkg: &Package, meta: (usize, bool), name: &str, err: &str, p
             worst = Some((idx, held.ordinal));
         }
     }
-    let entry = PendingMalformed { grade, ordinal, name: name.to_string(), message: format!("{name} is not well-formed XML: {err}") };
+    let entry =
+        PendingMalformed { grade, strict_reachability, ordinal, name: name.to_string(), message: format!("{name} is not well-formed XML: {err}") };
     if count <= cap {
         pending.push(entry);
     } else if let Some((idx, max_ord)) = worst
@@ -2343,6 +2365,7 @@ fn report_malformed(pkg: &Package, meta: (usize, bool), name: &str, err: &str, p
 /// An `XML-MALFORMED` finding held back so the per-rule budget can be spent in severity order.
 struct PendingMalformed {
     grade: MalformedGrade,
+    strict_reachability: bool,
     ordinal: usize,
     name: String,
     message: String,
@@ -2460,22 +2483,55 @@ fn summarize_uncertain_reachability(pkg: &Package) -> Option<String> {
     Some(format!("{}{suffix} {reason}{disc_suffix}", shown.join(", ")))
 }
 
+/// Summarize once per package any relationships parts whose inventories lost declarations for
+/// base unused `XML-MALFORMED` grading. Returns `None` when every relationships inventory is complete.
+fn summarize_incomplete_inventory(pkg: &Package) -> Option<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1,type.Vec*2";
+        scope: "Package-wide relationship inventory completeness for base unused XML-MALFORMED grading";
+        loss: "Dropped relationship declarations in any relationships part";
+        fallback: "Scan and format the bounded incomplete-source list at most once per package; reuse it for all base unused XML-MALFORMED coverage notes";
+        package_loss: "independent";
+    }
+
+    let mut incomplete_sources: Vec<&str> = Vec::new();
+    for rp in &pkg.rels {
+        if !rp.inventory_complete {
+            incomplete_sources.push(rp.name.as_str());
+        }
+    }
+    if incomplete_sources.is_empty() {
+        return None;
+    }
+    const MAX_NAMED_SOURCES: usize = 50;
+    let shown = &incomplete_sources[..incomplete_sources.len().min(MAX_NAMED_SOURCES)];
+    let suffix = if incomplete_sources.len() > MAX_NAMED_SOURCES {
+        format!(" (and {} more)", incomplete_sources.len() - MAX_NAMED_SOURCES)
+    } else {
+        String::new()
+    };
+    Some(format!("{}{suffix} did not yield a complete relationship inventory", shown.join(", ")))
+}
+
 /// Record the held `XML-MALFORMED` findings, Corrupt first, then Error, then Warning, so a main
 /// or reachable part's finding is never displaced by a Warning from an unused part, whatever the
 /// part order or the budget.
 ///
-/// The unused grade is a negative conclusion drawn from established relationship reachability, so
-/// whenever any relationships part's inventory is incomplete, any `.rels` file collides or
-/// duplicates, or archive entry/directory discovery is incomplete, it is reported as unestablished:
-/// the Warning is still emitted, but the run is marked incomplete (with the affected-source summary
-/// computed at most once per package).
+/// The unused grade is a negative conclusion drawn from relationship reachability:
+/// - For base malformed parts, it checks parsed relationship inventory completeness once per package.
+/// - For deferred zero-byte custom XML stores graded by [`established_malformed_reachability`], it
+///   also checks colliding/duplicated `.rels` parts and archive entry/directory discovery completeness
+///   once per package.
+///
+/// In either case the Warning is still emitted, and the run is marked incomplete with a coverage note.
 fn flush_malformed(pkg: &Package, mut pending: Vec<PendingMalformed>, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-MALFORMED";
         collections: "type.Vec*1";
-        scope: "Held XML parse defects from every part, graded main, independently reachable, or unused; the unused grade reads once-per-package relationship inventory completeness, colliding/duplicated relationships parts, and archive entry/directory discovery completeness";
-        loss: "Per-rule finding budget; dropped relationship declarations; colliding or duplicated relationships parts; truncated archive entry or directory discovery";
-        fallback: "Record Corrupt and Error findings before Warnings so the budget never displaces them; whenever relationship inventories or archive discovery are incomplete or disputed, compute the summary once, retain each unused Warning, and mark the run incomplete with a coverage note naming the part and (once, up to 50 named) the affected sources";
+        scope: "Held XML parse defects from every part, graded main, reachable, or unused; base unused parts check once-per-package relationship inventory completeness while deferred zero-byte custom XML stores also check colliding/duplicated relationships parts and archive entry/directory discovery completeness";
+        loss: "Per-rule finding budget; dropped relationship declarations; and for deferred zero-byte custom XML stores, colliding/duplicated relationships parts or truncated archive entry/directory discovery";
+        fallback: "Record Corrupt and Error findings before Warnings so the budget never displaces them; whenever the applicable reachability summary is incomplete or disputed, compute it once, retain each unused Warning, and mark the run incomplete with a coverage note naming the part and (once, up to 50 named) the affected sources";
         package_loss: "independent";
     }
 
@@ -2485,23 +2541,41 @@ fn flush_malformed(pkg: &Package, mut pending: Vec<PendingMalformed>, acc: &mut 
         Severity::Warning => 2,
     };
     pending.sort_by_key(|p| (rank(p.grade.severity()), p.ordinal));
-    let mut reachability_summary: Option<Option<String>> = None;
+    let mut base_inventory_summary: Option<Option<String>> = None;
+    let mut strict_reachability_summary: Option<Option<String>> = None;
+    let mut strict_sources_noted = false;
     for p in pending {
         match p.grade {
             MalformedGrade::Main => acc.add(&XML_MALFORMED, Some(p.name), p.message),
             MalformedGrade::Reachable => acc.add_graded(&XML_MALFORMED_REACHABLE, Some(p.name), p.message),
             MalformedGrade::Unused => {
-                let summary = reachability_summary.get_or_insert_with(|| summarize_uncertain_reachability(pkg));
-                if let Some(detail) = summary.as_deref() {
-                    acc.set_incomplete();
-                    let name = &p.name;
-                    if !acc.reachability_sources_noted() {
-                        acc.note(format!("reachability of {name} is not established: {detail}; the unused grade rests on incomplete evidence"));
-                        acc.mark_reachability_sources_noted();
-                    } else {
-                        acc.note(format!(
-                            "reachability of {name} is not established: the relationship inventory is incomplete or ambiguous (the affected sources are summarized in an earlier coverage note); the unused grade rests on incomplete evidence"
-                        ));
+                if p.strict_reachability {
+                    let summary = strict_reachability_summary.get_or_insert_with(|| summarize_uncertain_reachability(pkg));
+                    if let Some(detail) = summary.as_deref() {
+                        acc.set_incomplete();
+                        let name = &p.name;
+                        if !strict_sources_noted {
+                            acc.note(format!("reachability of {name} is not established: {detail}; the unused grade rests on incomplete evidence"));
+                            strict_sources_noted = true;
+                        } else {
+                            acc.note(format!(
+                                "reachability of {name} is not established: the relationship inventory is incomplete or ambiguous (the affected sources are summarized in an earlier coverage note); the unused grade rests on incomplete evidence"
+                            ));
+                        }
+                    }
+                } else {
+                    let summary = base_inventory_summary.get_or_insert_with(|| summarize_incomplete_inventory(pkg));
+                    if let Some(detail) = summary.as_deref() {
+                        acc.set_incomplete();
+                        let name = &p.name;
+                        if !acc.reachability_sources_noted() {
+                            acc.note(format!("reachability of {name} is not established: {detail}; the unused grade rests on incomplete evidence"));
+                            acc.mark_reachability_sources_noted();
+                        } else {
+                            acc.note(format!(
+                                "reachability of {name} is not established: the relationship inventory is incomplete (the incomplete sources are summarized in an earlier coverage note); the unused grade rests on incomplete evidence"
+                            ));
+                        }
                     }
                 }
                 acc.add_graded(&XML_MALFORMED_UNUSED, Some(p.name), p.message)
@@ -2962,6 +3036,30 @@ fn rels_owner_name(rels_name: &str) -> Option<String> {
 /// such as `_rels/word/a.xml.rels` (whose canonical form is `word/_rels/a.xml.rels`) return `None`.
 fn canonical_rels_owner_name(rels_name: &str) -> Option<String> {
     let owner = rels_owner_name(rels_name)?;
+    rels_name.eq_ignore_ascii_case(&rels_part_name(&owner)).then_some(owner)
+}
+
+/// The canonical owning part path derived from `rels_name` with original casing preserved for
+/// user-facing coverage notes (e.g. `customXml/_rels/item1.xml.rels` -> `customXml/item1.xml`).
+fn preserve_case_canonical_rels_owner(rels_name: &str) -> Option<String> {
+    let lower = rels_name.to_ascii_lowercase();
+    let (dir, file_start) = match lower.rfind("/_rels/") {
+        Some(pos) => (&rels_name[..pos], pos + "/_rels/".len()),
+        None => {
+            if !lower.starts_with("_rels/") {
+                return None;
+            }
+            ("", "_rels/".len())
+        }
+    };
+    if !lower.ends_with(".rels") || file_start + ".rels".len() > rels_name.len() {
+        return None;
+    }
+    let owner_file = &rels_name[file_start..rels_name.len() - ".rels".len()];
+    if owner_file.is_empty() {
+        return None;
+    }
+    let owner = if dir.is_empty() { owner_file.to_string() } else { format!("{dir}/{owner_file}") };
     rels_name.eq_ignore_ascii_case(&rels_part_name(&owner)).then_some(owner)
 }
 
@@ -4987,15 +5085,54 @@ fn recollect_custom_xml_usage_after_exclusions(
     custom_xml_pass_probe::exit_pass2();
 }
 
+/// User-facing display path for the part owning `rels_name`, preserving original archive entry
+/// casing when uniquely resolved (matching findings) and otherwise preserving the `.rels` casing.
+fn owner_usage_label(pkg: &Package, rels_name: &str) -> String {
+    observation_contract! {
+        rules: "-";
+        collections: "lookup.canonical_entry*1";
+        scope: "Display label for a relationships part owner in custom XML CT-MISMATCH coverage notes";
+        loss: "Absent, ambiguous, or undiscovered owner entry";
+        fallback: "Use the resolved archive entry spelling when unique; otherwise keep the case-preserved canonical owner derived from the rels path or the rels path itself";
+        package_loss: "independent";
+    }
+
+    let Some(owner) = preserve_case_canonical_rels_owner(rels_name) else {
+        return rels_name.to_string();
+    };
+    if !has_unique_rels_owner(pkg, &owner) {
+        return owner;
+    }
+    match canonical_entry(pkg, &owner) {
+        Resolution::One(name) => name,
+        Resolution::Absent => owner,
+        Resolution::Unknown(_) => owner,
+        Resolution::Ambiguous(_) => owner,
+    }
+}
+
+/// Completeness classification of a uniquely resolved and scanned canonical XML owner for
+/// custom XML `CT-MISMATCH` coverage reporting.
+#[derive(Clone, Copy)]
+enum OwnerScanStatus {
+    /// Syntax, relationship usage, and data-binding scans all settled cleanly (or the part is an
+    /// established zero-byte unused custom XML store).
+    Complete,
+    /// Relationship-ID usage or syntax did not settle cleanly (`rel_ids_capped`, `uncertain_rel`,
+    /// or incomplete syntax).
+    RelIncomplete,
+    /// Relationship-ID usage and syntax settled cleanly, and only a `w:dataBinding` element was
+    /// uncertain.
+    BindingUncertain,
+}
+
 /// Availability and completeness of the XML part owning a relationships part for custom XML
 /// explicit-reference consumption checks.
 enum OwnerUsage<'a> {
     /// Package relationships (`_rels/.rels`), or a canonical owner established absent or non-XML.
     NoXmlOwner,
-    /// Uniquely resolved and scanned canonical XML owner `(facts, complete)`.
-    /// `complete` is true when its syntax, usage budget, and binding/relationship scans all
-    /// settled cleanly (or it is an established zero-byte unused custom XML store).
-    Scanned(&'a PartFacts, bool),
+    /// Uniquely resolved and scanned canonical XML owner `(facts, status)`.
+    Scanned(&'a PartFacts, OwnerScanStatus),
     /// Owner is non-canonical, ambiguous (duplicate, case-colliding, or collapsed), undiscovered,
     /// or an unexamined XML part `(ambiguous)`.
     Unavailable(bool),
@@ -5037,11 +5174,17 @@ fn relationship_owner_usage<'a>(
                 XmlClassification::EstablishedXml => {
                     if let Some(source) = xml.parts.get(owner_id) {
                         let empty_unused_store = entry.bytes.as_deref() == Some(&[]) && entry.decode_error.is_none() && stores.unused_item(owner);
-                        let complete = (source.syntax == Completeness::Complete || empty_unused_store)
+                        let rel_complete = (source.syntax == Completeness::Complete || empty_unused_store)
                             && !source.custom_xml_usage.rel_ids_capped
-                            && !source.custom_xml_usage.uncertain_rel
-                            && !source.custom_xml_usage.uncertain_binding;
-                        OwnerUsage::Scanned(source, complete)
+                            && !source.custom_xml_usage.uncertain_rel;
+                        let status = if !rel_complete {
+                            OwnerScanStatus::RelIncomplete
+                        } else if source.custom_xml_usage.uncertain_binding {
+                            OwnerScanStatus::BindingUncertain
+                        } else {
+                            OwnerScanStatus::Complete
+                        };
+                        OwnerUsage::Scanned(source, status)
                     } else {
                         OwnerUsage::Unavailable(false)
                     }
@@ -5972,7 +6115,7 @@ impl CustomXmlContentCheck {
     fn pairing_used<'a, 's>(
         &mut self,
         ctx: (&Package, &'a XmlScan, &'s StoreConsumption),
-        rp: (&RelsPart, &str),
+        rp: (&RelsPart, &str, &str),
         rp_cache: &mut RpPairingCache<'a, 's>,
         rel: (&package::Rel, bool, (usize, usize)),
         acc: &mut Acc,
@@ -5987,7 +6130,7 @@ impl CustomXmlContentCheck {
         }
 
         let (pkg, xml, stores) = ctx;
-        let (rp, rp_key) = rp;
+        let (rp, rp_key, owner_label) = rp;
         let (r, first_with_id, rel_slot) = rel;
         let Some(target) = r.target_abs.as_deref() else { return false };
         let Some(kind) = r.role.kind() else { return false };
@@ -6023,19 +6166,25 @@ impl CustomXmlContentCheck {
                 self.reported_identity_loss = true;
             }
             if first_with_id && !rp_cache.owner_loss_reported {
-                let owner_label = canonical_owner.map_or(rp.name.as_str(), PartId::as_str);
                 let owner_note = match *owner_usage {
-                    OwnerUsage::Scanned(source, false) => Some(if source.custom_xml_usage.rel_ids_capped {
+                    OwnerUsage::Scanned(source, OwnerScanStatus::RelIncomplete) => Some(if source.custom_xml_usage.rel_ids_capped {
                         format!("{} exceeded the relationship consumption fact budget; some content types were not assessed", rp.name)
                     } else {
                         format!("{owner_label} relationship usage was not fully examined; some custom XML content types were not assessed")
                     }),
+                    OwnerUsage::Scanned(_, OwnerScanStatus::BindingUncertain) => {
+                        if stores.story_bindings_complete {
+                            Some(format!("{owner_label} data bindings were not fully examined; some custom XML content types were not assessed"))
+                        } else {
+                            None
+                        }
+                    }
                     OwnerUsage::Unavailable(ambiguous) => Some(if ambiguous {
                         format!("{owner_label} is duplicated or ambiguous; some custom XML content types were not assessed")
                     } else {
                         format!("{owner_label} was not fully examined as XML; some custom XML content types were not assessed")
                     }),
-                    OwnerUsage::NoXmlOwner | OwnerUsage::Scanned(_, true) => None,
+                    OwnerUsage::NoXmlOwner | OwnerUsage::Scanned(_, OwnerScanStatus::Complete) => None,
                 };
                 if let Some(note) = owner_note {
                     rp_cache.owner_loss_reported = true;
@@ -6114,6 +6263,7 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> usize {
         };
         let mut rp_consumption_noted = false;
         let mut rp_cache = RpPairingCache::default();
+        let mut rp_owner_label: Option<String> = None;
         for (rel_idx, r) in rp.rels.iter().enumerate() {
             let first_with_id = bindings.is_first(r);
             let Some(target) = &r.target_abs else { continue };
@@ -6149,7 +6299,9 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> usize {
                     .custom_xml_stores
                     .as_ref()
                     .unwrap_or_else(|| fallback_stores.get_or_init(|| StoreConsumption::from_document(pkg, xml, acc.limits.facts)));
-                if !custom_xml.pairing_used((pkg, xml, stores), (rp, &rp_key), &mut rp_cache, (r, first_with_id, (rp_idx, rel_idx)), acc) {
+                let owner_label = rp_owner_label.get_or_insert_with(|| owner_usage_label(pkg, &rp.name)).as_str();
+                if !custom_xml.pairing_used((pkg, xml, stores), (rp, &rp_key, owner_label), &mut rp_cache, (r, first_with_id, (rp_idx, rel_idx)), acc)
+                {
                     continue;
                 }
             }
@@ -22342,7 +22494,7 @@ mod round5_completeness_tests {
             let store_rels = relationships(&format!(
                 r#"<Relationship Id="e" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="{target}"/>"#
             ));
-            let build = |store_last: bool| {
+            let build = |store_last: bool, bad_body: &str| {
                 let (first_body, second_body) =
                     if store_last { (alt_rels.as_str(), store_rels.as_str()) } else { (store_rels.as_str(), alt_rels.as_str()) };
                 // 10 distinct names + 11th exact duplicate at record 11: at Limits { entries: 10 },
@@ -22356,20 +22508,30 @@ mod round5_completeness_tests {
                     ("word/_rels/a.xml.rels", first_body),
                     ("word/ok.xml", "<ok/>"),
                     ("word/item.xml", ""),
-                    ("word/bad.xml", "<bad>"),
+                    ("word/bad.xml", bad_body),
                     ("pad/", ""),
                     ("word/_rels/a.xml.rels", second_body),
                 ])
             };
 
-            // Under directory_truncated (entries: 10): swapping duplicate bodies MUST NOT flip
-            // Incomplete/Warning to Fail/Error or toggle which malformed part survives a 1-finding cap.
+            // Under directory_truncated (entries: 10): swapping duplicate bodies MUST NOT flip the
+            // deferred zero-byte custom-XML store `item.xml` from Warning to Error or toggle which
+            // malformed part survives a 1-finding cap, while non-custom-XML `word/bad.xml` keeps
+            // its base reachable Error/Fail grading.
             let mut trunc_outcomes = Vec::new();
             let mut trunc_capped_parts = Vec::new();
+            let mut item_only_outcomes = Vec::new();
             for store_last in [false, true] {
-                let bytes = build(store_last);
+                let bytes = build(store_last, "<bad>");
                 let report = validate_bytes_limited(&bytes, Limits { entries: 10, ..Limits::default() });
-                assert_eq!(report.verdict, Verdict::Incomplete, "K1 truncated {target} store_last={store_last}: {report:?}");
+                assert_eq!(report.verdict, Verdict::Fail, "K1 truncated {target} store_last={store_last}: {report:?}");
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/bad.xml") && f.severity == Severity::Error),
+                    "K1 truncated {target} store_last={store_last}: non-custom-XML bad.xml must keep base Error: {report:?}"
+                );
                 assert!(
                     report
                         .findings
@@ -22377,27 +22539,41 @@ mod round5_completeness_tests {
                         .any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/item.xml") && f.severity == Severity::Warning),
                     "K1 truncated {target} store_last={store_last}: {report:?}"
                 );
-                assert!(
-                    report.coverage_notes.iter().any(|n| n.contains("reachability of word/item.xml is not established")),
-                    "K1 truncated {target} store_last={store_last}: must disclose unestablished reachability: {report:?}"
-                );
+                if store_last {
+                    // `zip::ZipArchive` retains the later duplicate body (`second_body`), so when
+                    // `store_last` is true `word/item.xml` is seen as a deferred zero-byte custom
+                    // XML store and discloses unestablished reachability under directory truncation.
+                    assert!(
+                        report.coverage_notes.iter().any(|n| n.contains("reachability of word/item.xml is not established")),
+                        "K1 truncated {target} store_last={store_last}: must disclose unestablished reachability: {report:?}"
+                    );
+                }
                 let summary: Vec<_> = report.findings.iter().map(|f| (f.rule, f.part.clone(), f.severity)).collect();
                 trunc_outcomes.push((report.verdict, summary));
 
                 let capped = validate_bytes_limited(&bytes, Limits { entries: 10, findings_per_rule: 1, ..Limits::default() });
                 let kept: Vec<_> = capped.findings.iter().filter(|f| f.rule == "XML-MALFORMED").map(|f| (f.part.clone(), f.severity)).collect();
+                assert_eq!(kept, vec![(Some("word/bad.xml".to_string()), Severity::Error)], "K1 capped {target} store_last={store_last}: {capped:?}");
                 trunc_capped_parts.push(kept);
+
+                // Without malformed non-custom-XML `bad.xml`, deferred zero-byte store `item.xml`
+                // stays Incomplete/Warning in both duplicate orders.
+                let item_only = validate_bytes_limited(&build(store_last, "<ok/>"), Limits { entries: 10, ..Limits::default() });
+                assert_eq!(item_only.verdict, Verdict::Incomplete, "K1 item-only {target} store_last={store_last}: {item_only:?}");
+                let item_summary: Vec<_> = item_only.findings.iter().map(|f| (f.rule, f.part.clone(), f.severity)).collect();
+                item_only_outcomes.push((item_only.verdict, item_summary));
             }
             assert_eq!(trunc_outcomes[0], trunc_outcomes[1], "K1 truncated {target}: duplicate body order must not change verdict/findings");
             assert_eq!(
                 trunc_capped_parts[0], trunc_capped_parts[1],
                 "K1 truncated capped {target}: duplicate body order must not toggle kept finding"
             );
+            assert_eq!(item_only_outcomes[0], item_only_outcomes[1], "K1 item-only {target}: duplicate body order must not change verdict/findings");
 
             // Non-truncated boundary (entries: 11): duplicate discovery sees both records, reports
             // PKG-DUP-ENTRY, keeps item.xml Warning with reachability note, and keeps bad.xml Error.
             for store_last in [false, true] {
-                let bytes = build(store_last);
+                let bytes = build(store_last, "<bad>");
                 let capped = validate_bytes_limited(&bytes, Limits { entries: 11, findings_per_rule: 1, ..Limits::default() });
                 assert!(capped.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "K1 full {target}: {capped:?}");
                 let malformed: Vec<_> = capped.findings.iter().filter(|f| f.rule == "XML-MALFORMED").collect();
@@ -22429,11 +22605,14 @@ mod round5_completeness_tests {
             ];
             let mut expected_rels_bytes = "_rels/.rels".len();
             for i in 0..n {
-                owned.push((format!("word/unused_{i:03}.xml"), "<broken>".to_string()));
+                owned.push((format!("word/unused_{i:03}.xml"), String::new()));
                 let lower = format!("{dir}/_rels/p{i:03}.xml.rels");
                 let upper = format!("{dir}/_rels/P{i:03}.xml.rels");
                 expected_rels_bytes += lower.len() + upper.len();
-                owned.push((lower, empty_rels.clone()));
+                let store_rels = relationships(&format!(
+                    r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="/word/unused_{i:03}.xml"/>"#
+                ));
+                owned.push((lower, store_rels));
                 owned.push((upper, empty_rels.clone()));
             }
             let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -26921,6 +27100,384 @@ mod round5_completeness_tests {
                 "K8 recovered ({zip_label}): clean recovery must not falsely report budget loss: {recovered:?}"
             );
         }
+    }
+
+    #[test]
+    fn non_custom_xml_malformed_keeps_base_grading_under_truncation_and_duplicate_rels() {
+        let crc32 = |bytes: &[u8]| {
+            let mut crc = !0u32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 0 { crc >> 1 } else { (crc >> 1) ^ 0xedb8_8320 };
+                }
+            }
+            !crc
+        };
+        let build_raw_zip = |entries: &[(&str, &str)]| {
+            let mut out = Vec::new();
+            let mut central = Vec::new();
+            for (name, body) in entries {
+                let offset = u32::try_from(out.len()).unwrap();
+                let nb = name.as_bytes();
+                let bb = body.as_bytes();
+                let size = u32::try_from(bb.len()).unwrap();
+                let crc = crc32(bb);
+                let nlen = u16::try_from(nb.len()).unwrap();
+                out.extend(0x0403_4b50u32.to_le_bytes());
+                for v in [20u16, 0, 0, 0, 0] {
+                    out.extend(v.to_le_bytes());
+                }
+                for v in [crc, size, size] {
+                    out.extend(v.to_le_bytes());
+                }
+                for v in [nlen, 0u16] {
+                    out.extend(v.to_le_bytes());
+                }
+                out.extend(nb);
+                out.extend(bb);
+                central.extend(0x0201_4b50u32.to_le_bytes());
+                for v in [20u16, 20, 0, 0, 0, 0] {
+                    central.extend(v.to_le_bytes());
+                }
+                for v in [crc, size, size] {
+                    central.extend(v.to_le_bytes());
+                }
+                for v in [nlen, 0u16, 0, 0, 0] {
+                    central.extend(v.to_le_bytes());
+                }
+                central.extend(0u32.to_le_bytes());
+                central.extend(offset.to_le_bytes());
+                central.extend(nb);
+            }
+            let cd_offset = u32::try_from(out.len()).unwrap();
+            let cd_size = u32::try_from(central.len()).unwrap();
+            let count = u16::try_from(entries.len()).unwrap();
+            out.extend(central);
+            out.extend(0x0605_4b50u32.to_le_bytes());
+            for v in [0u16, 0, count, count] {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend(cd_size.to_le_bytes());
+            out.extend(cd_offset.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out
+        };
+
+        let root_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let doc_xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#);
+
+        // 1. Non-custom-XML malformed parts (unclosed header, unclosed styles, zero-byte header,
+        //    zero-byte styles, and non-empty malformed customXml item) past the entry limit keep
+        //    base Fail / XML-MALFORMED Error grading.
+        for (label, rel_kind, target, part_name, ct_type, body) in [
+            ("unclosed header", "header", "header1.xml", "word/header1.xml", package::HEADER_CONTENT_TYPE, "<w:hdr>"),
+            ("unclosed styles", "styles", "styles.xml", "word/styles.xml", package::STYLES_CONTENT_TYPE, "<w:styles>"),
+            ("zero-byte header", "header", "header1.xml", "word/header1.xml", package::HEADER_CONTENT_TYPE, ""),
+            ("zero-byte styles", "styles", "styles.xml", "word/styles.xml", package::STYLES_CONTENT_TYPE, ""),
+            ("non-empty customXml item", "customXml", "../customXml/item1.xml", "customXml/item1.xml", "application/xml", "<broken>"),
+        ] {
+            let ct = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/{part_name}" ContentType="{ct_type}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE
+            );
+            let doc_rels = relationships(&format!(
+                r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{rel_kind}" Target="{target}"/>"#
+            ));
+            let bytes = build_raw_zip(&[
+                ("[Content_Types].xml", ct.as_str()),
+                ("_rels/.rels", root_rels.as_str()),
+                ("word/document.xml", doc_xml.as_str()),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                (part_name, body),
+                ("pad/1.bin", ""),
+                ("pad/2.bin", ""),
+                ("pad/3.bin", ""),
+                ("pad/4.bin", ""),
+            ]);
+            let report = validate_bytes_limited(&bytes, Limits { entries: 6, ..Limits::default() });
+            assert_eq!(report.verdict, Verdict::Fail, "{label} truncated: {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some(part_name) && f.severity == Severity::Error),
+                "{label} truncated must stay XML-MALFORMED Error: {report:?}"
+            );
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains(&format!("reachability of {part_name} is not established"))),
+                "{label} truncated must not emit unestablished reachability note: {report:?}"
+            );
+        }
+
+        // 2. Real 20,001-entry default-limit archive with an unclosed header keeps Fail / Error.
+        {
+            let ct = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE,
+                package::HEADER_CONTENT_TYPE
+            );
+            let doc_rels = relationships(&rel("header", "header1.xml"));
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for (name, body) in [
+                ("[Content_Types].xml", ct.as_str()),
+                ("_rels/.rels", root_rels.as_str()),
+                ("word/document.xml", doc_xml.as_str()),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("word/header1.xml", "<w:hdr>"),
+            ] {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            for i in 0..19_996usize {
+                zip.start_file(format!("pad/{i}.bin"), opts).unwrap();
+            }
+            let bytes = zip.finish().unwrap().into_inner();
+            let report = validate_bytes(&bytes);
+            assert_eq!(report.verdict, Verdict::Fail, "20,001-entry unclosed header: {report:?}");
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/header1.xml") && f.severity == Severity::Error),
+                "20,001-entry unclosed header must stay XML-MALFORMED Error: {report:?}"
+            );
+        }
+
+        // 3. Duplicated or case-colliding `document.xml.rels` and duplicated `_rels/.rels` keep
+        //    base XML-MALFORMED Error grading on unclosed and zero-byte non-custom-XML headers.
+        let hdr_ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE
+        );
+        let hdr_rels = relationships(&rel("header", "header1.xml"));
+        for body in ["<w:hdr>", ""] {
+            for (label, extra_name, extra_body) in [
+                ("dup document.xml.rels", "word/_rels/document.xml.rels", hdr_rels.as_str()),
+                ("case-colliding document.xml.rels", "word/_rels/DOCUMENT.xml.rels", hdr_rels.as_str()),
+                ("dup _rels/.rels", "_rels/.rels", root_rels.as_str()),
+            ] {
+                let bytes = build_raw_zip(&[
+                    ("[Content_Types].xml", hdr_ct.as_str()),
+                    ("_rels/.rels", root_rels.as_str()),
+                    ("word/document.xml", doc_xml.as_str()),
+                    ("word/_rels/document.xml.rels", hdr_rels.as_str()),
+                    ("word/header1.xml", body),
+                    (extra_name, extra_body),
+                ]);
+                let report = validate_bytes(&bytes);
+                assert_eq!(report.verdict, Verdict::Fail, "{label} body={body:?}: {report:?}");
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/header1.xml") && f.severity == Severity::Error),
+                    "{label} body={body:?} must keep XML-MALFORMED Error: {report:?}"
+                );
+            }
+        }
+
+        // 4. Unused non-custom-XML malformed part alongside colliding .rels (complete inventories)
+        //    keeps base flush behavior without emitting spurious reachability notes.
+        let orphan_bytes = build_raw_zip(&[
+            ("[Content_Types].xml", hdr_ct.as_str()),
+            ("_rels/.rels", root_rels.as_str()),
+            ("word/document.xml", doc_xml.as_str()),
+            ("word/orphan.xml", "<broken>"),
+            ("word/_rels/foo.xml.rels", &relationships("")),
+            ("word/_rels/FOO.xml.rels", &relationships("")),
+        ]);
+        let orphan_report = validate_bytes(&orphan_bytes);
+        assert!(
+            orphan_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/orphan.xml") && f.severity == Severity::Warning),
+            "orphan: {orphan_report:?}"
+        );
+        assert!(
+            !orphan_report.coverage_notes.iter().any(|n| n.contains("reachability of word/orphan.xml")),
+            "unused non-custom-XML part must keep base flush notes: {orphan_report:?}"
+        );
+
+        // 5. Control: a deferred zero-byte custom-XML store under truncated entry discovery still
+        //    uses stricter reachability (Incomplete / Warning with reachability uncertainty note).
+        let store_ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        );
+        let store_rels = relationships(
+            r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>"#,
+        );
+        let store_bytes = build_raw_zip(&[
+            ("[Content_Types].xml", store_ct.as_str()),
+            ("_rels/.rels", root_rels.as_str()),
+            ("word/document.xml", doc_xml.as_str()),
+            ("word/_rels/document.xml.rels", store_rels.as_str()),
+            ("customXml/item1.xml", ""),
+            ("pad/1.bin", ""),
+            ("pad/2.bin", ""),
+        ]);
+        let store_report = validate_bytes_limited(&store_bytes, Limits { entries: 6, ..Limits::default() });
+        assert_eq!(store_report.verdict, Verdict::Incomplete, "truncated zero-byte store control: {store_report:?}");
+        assert!(
+            store_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("customXml/item1.xml") && f.severity == Severity::Warning),
+            "truncated zero-byte store control must stay Warning: {store_report:?}"
+        );
+        assert!(
+            store_report.coverage_notes.iter().any(|n| n.contains("reachability of customXml/item1.xml is not established")),
+            "truncated zero-byte store control must disclose unestablished reachability: {store_report:?}"
+        );
+    }
+
+    #[test]
+    fn pairing_used_preserves_owner_case_and_avoids_misleading_relationship_usage_note() {
+        const REAL_ID: &str = "{12345678-1234-1234-1234-123456789ABC}";
+        let props_xml = format!(r#"<ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{REAL_ID}"/>"#);
+        let props_rels = relationships(
+            r#"<Relationship Id="p1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="itemProps1.xml"/>"#,
+        );
+        let doc_rels_cxml = r#"<Relationship Id="c1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>"#;
+
+        // 1. Mixed-case `customXml/item1.xml` owner in pairing_used notes: unexamined XML,
+        //    uncertain relationship attribute, case-colliding owner, and lowercased `.rels` name.
+        let unexamined = package(
+            vec![
+                ("customXml/item1.xml", "application/xml", r#"<?xml version="1.0" encoding="us-ascii"?><root/>"#.to_string()),
+                ("customXml/_rels/item1.xml.rels", "", props_rels.clone()),
+                ("customXml/itemProps1.xml", "application/xml", props_xml.clone()),
+            ],
+            doc_rels_cxml,
+        );
+        let report = validate_bytes(&unexamined);
+        assert_eq!(report.verdict, Verdict::Incomplete, "unexamined customXml owner: {report:?}");
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("customXml/item1.xml was not fully examined as XML; some custom XML content types were not assessed")),
+            "must preserve mixed case customXml/item1.xml: {report:?}"
+        );
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("customxml/item1.xml")), "must not print case-folded owner: {report:?}");
+
+        let uncertain_rel = package(
+            vec![
+                ("customXml/item1.xml", "application/xml", r#"<root q:id="p1"/>"#.to_string()),
+                ("customXml/_rels/item1.xml.rels", "", props_rels.clone()),
+                ("customXml/itemProps1.xml", "application/xml", props_xml.clone()),
+            ],
+            doc_rels_cxml,
+        );
+        let report = validate_bytes(&uncertain_rel);
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("customXml/item1.xml relationship usage was not fully examined; some custom XML content types were not assessed")),
+            "uncertain rel must preserve mixed case customXml/item1.xml: {report:?}"
+        );
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("customxml/item1.xml")), "{report:?}");
+
+        let colliding = package(
+            vec![
+                ("customXml/item1.xml", "application/xml", "<root/>".to_string()),
+                ("customXml/ITEM1.xml", "application/xml", "<root/>".to_string()),
+                ("customXml/_rels/item1.xml.rels", "", props_rels.clone()),
+                ("customXml/itemProps1.xml", "application/xml", props_xml.clone()),
+            ],
+            doc_rels_cxml,
+        );
+        let report = validate_bytes(&colliding);
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("customXml/item1.xml is duplicated or ambiguous; some custom XML content types were not assessed")),
+            "colliding owner must preserve mixed case customXml/item1.xml: {report:?}"
+        );
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("customxml/item1.xml")), "{report:?}");
+
+        let lower_rels = package(
+            vec![
+                ("customXml/item1.xml", "application/xml", r#"<?xml version="1.0" encoding="us-ascii"?><root/>"#.to_string()),
+                ("customxml/_rels/item1.xml.rels", "", props_rels.clone()),
+                ("customXml/itemProps1.xml", "application/xml", props_xml.clone()),
+            ],
+            doc_rels_cxml,
+        );
+        let report = validate_bytes(&lower_rels);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("customXml/item1.xml was not fully examined as XML")),
+            "lowercased rels path must resolve entry casing customXml/item1.xml: {report:?}"
+        );
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("customxml/item1.xml")), "{report:?}");
+
+        // 2. Story `w:dataBinding` with no `storeItemID` emits the story-bindings note and MUST NOT
+        //    emit a misleading "relationship usage was not fully examined" note.
+        let doc_blank_binding = replace_part(
+            &package(vec![("customXml/item1.xml", "text/xml", "<root/>".to_string())], doc_rels_cxml),
+            "word/document.xml",
+            &format!(
+                r#"<w:document xmlns:w="{NS_W}"><w:body><w:sdt><w:sdtPr><w:dataBinding/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:body></w:document>"#
+            ),
+        );
+        let report = validate_bytes(&doc_blank_binding);
+        assert_eq!(report.verdict, Verdict::Incomplete, "story blank dataBinding: {report:?}");
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("Story bindings were not fully examined; some custom XML content types were not assessed")),
+            "must keep story-bindings note: {report:?}"
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("relationship usage was not fully examined")),
+            "binding-only uncertainty must not claim relationship usage was not fully examined: {report:?}"
+        );
+
+        // 3. Control: when `word/document.xml` ALSO has an uncertain relationship attribute, both
+        //    notes are genuinely warranted and emitted.
+        let doc_both = replace_part(
+            &doc_blank_binding,
+            "word/document.xml",
+            &format!(
+                r#"<w:document xmlns:w="{NS_W}"><w:body><w:sdt><w:sdtPr><w:dataBinding/></w:sdtPr><w:sdtContent><w:p q:id="c1"/></w:sdtContent></w:sdt></w:body></w:document>"#
+            ),
+        );
+        let report = validate_bytes(&doc_both);
+        assert!(report.coverage_notes.iter().any(|n| n.contains("Story bindings were not fully examined")), "{report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("word/document.xml relationship usage was not fully examined")),
+            "genuine rel uncertainty alongside uncertain binding must still emit relationship-usage note: {report:?}"
+        );
+
+        // 4. Non-story owner with `w:dataBinding` (no `storeItemID`) reports data-binding
+        //    uncertainty with preserved casing, not relationship-usage uncertainty.
+        let non_story_binding = package(
+            vec![
+                ("customXml/item1.xml", "application/xml", format!(r#"<root xmlns:w="{NS_W}"><w:dataBinding/></root>"#)),
+                ("customXml/_rels/item1.xml.rels", "", props_rels),
+                ("customXml/itemProps1.xml", "application/xml", props_xml),
+            ],
+            doc_rels_cxml,
+        );
+        let report = validate_bytes(&non_story_binding);
+        assert_eq!(report.verdict, Verdict::Incomplete, "non-story blank dataBinding: {report:?}");
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("customXml/item1.xml data bindings were not fully examined; some custom XML content types were not assessed")),
+            "non-story uncertain binding must name data bindings with preserved case: {report:?}"
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("relationship usage was not fully examined")),
+            "non-story binding-only uncertainty must not claim relationship usage was not fully examined: {report:?}"
+        );
     }
 }
 
