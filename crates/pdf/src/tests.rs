@@ -464,6 +464,34 @@ fn change_bars_span_neighbouring_revisions_in_the_margin() {
     assert!((start.y - end.y).abs() > 1.0, "leave the unchanged line clear");
 }
 
+#[test]
+fn pdf_change_bars_preserve_header_and_footer_insertions() {
+    use wordcraft_doc::{PartKind, Revision, RevisionKind};
+
+    let mut d = Document::new();
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    let inserted = |text| para_block(Paragraph::with_text(text, CharProps { ins: Some(0), ..Default::default() }));
+    let header = d.add_part(PartKind::Header, vec![inserted("Header insertion")]);
+    let footer = d.add_part(PartKind::Footer, vec![inserted("Footer insertion")]);
+    d.last_section.headers.default = Some(header);
+    d.last_section.footers.default = Some(footer);
+    d.body = vec![para_block(Paragraph::with_text("Unchanged body", CharProps::default()))];
+
+    let bars = |include_markup| {
+        let bytes = export(&d, &PdfOptions { tagged: true, include_markup, compress: false, ..Default::default() }).unwrap();
+        stroked_segments(&bytes)
+            .into_iter()
+            .filter(|(a, b, width)| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() > 1.0 && (width - 0.75).abs() < 0.01)
+            .collect::<Vec<_>>()
+    };
+    let with_markup = bars(true);
+    let [(first, _, _), (second, _, _)] = with_markup.as_slice() else {
+        panic!("expected a bar in both the header and the footer: {with_markup:?}");
+    };
+    assert!((first.y - second.y).abs() > 1.0);
+    assert!(bars(false).is_empty());
+}
+
 /// #5232: the Track Changes Options colours (blue insertions, red deletions) reach the PDF instead
 /// of every revision taking its author's colour.
 #[test]
