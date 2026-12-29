@@ -595,3 +595,20 @@ fn grouped_vertical_merges_across_page_breaks_lay_out_in_linear_time() {
         assert_layout_linear(name, 80, |n| grouped(n, valign, dir), &opts);
     }
 }
+
+/// The caret crossing a table whose style hides its text asks for every cell's formatting (the review of #11528):
+/// the table's rows are counted once for the walk, not again for each cell.
+#[test]
+fn a_walk_over_a_tables_cells_reads_its_rows_once() {
+    let doc = |rows| {
+        let mut d = Document::new();
+        d.body = vec![std::sync::Arc::new(Block::Table(Table::new(rows, 2, 400.0)))];
+        d
+    };
+    assert_linear_steps("cell formatting", 100, doc, |d| {
+        let mut cells = crate::CellChrs::new(d, StoryRef::Body);
+        for path in d.para_paths(StoryRef::Body) {
+            assert!(cells.of(&path).is_some(), "the table has a style");
+        }
+    });
+}

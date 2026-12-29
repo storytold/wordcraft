@@ -2146,17 +2146,38 @@ fn region_text(st: &TableStyleProps, region: Region) -> CellText {
     CellText { para, chr }
 }
 
-/// The character formatting the table style gives the text of the cell the paragraph at `path` is in, as the layout
-/// resolves the paragraph with it (`None` outside a table, or for a table without a style).
-pub fn cell_chr(doc: &wordcraft_doc::Document, story: StoryRef, path: &wordcraft_doc::Path) -> Option<wordcraft_doc::CharProps> {
-    // [.., table, row, cell, block]: the innermost table is the path less its last three steps.
-    let n = path.0.len().checked_sub(3).filter(|&n| n > 0)?;
-    let t = doc.table(story, &wordcraft_doc::Path(path.0.get(..n)?.to_vec()))?;
-    let (ri, ci) = (*path.0.get(n)? as usize, *path.0.get(n + 1)? as usize);
-    let cell = t.rows.get(ri)?.cells.get(ci)?;
-    let st = doc.styles.table_style(t.props.style.as_deref()?)?;
-    let region = region_of(t, Some(&st), ri, t.grid_col(ri, ci), cell.span(), grid_cols(t));
-    Some(region_text(&st, region).chr)
+/// The character formatting table styles give the text of cells, as the layout resolves paragraphs with it. A walk over
+/// many paragraphs keeps one: it resolves a table's style and counts its columns, which reads every row, only once.
+pub struct CellChrs<'a> {
+    doc: &'a wordcraft_doc::Document,
+    story: StoryRef,
+    /// The tables met so far by path, with their style and column count (`None` without a style).
+    tables: std::collections::HashMap<Vec<u32>, Option<(&'a Table, TableStyleProps, usize)>>,
+}
+
+impl<'a> CellChrs<'a> {
+    pub fn new(doc: &'a wordcraft_doc::Document, story: StoryRef) -> Self {
+        CellChrs { doc, story, tables: std::collections::HashMap::new() }
+    }
+
+    /// What the table style gives the text of the cell the paragraph at `path` is in (`None` outside a table, or for
+    /// a table without a style).
+    pub fn of(&mut self, path: &wordcraft_doc::Path) -> Option<wordcraft_doc::CharProps> {
+        // [.., table, row, cell, block]: the innermost table is the path less its last three steps.
+        let n = path.0.len().checked_sub(3).filter(|&n| n > 0)?;
+        let at = path.0.get(..n)?;
+        if !self.tables.contains_key(at) {
+            let styled = self.doc.table(self.story, &wordcraft_doc::Path(at.to_vec())).and_then(|t| {
+                let style = self.doc.styles.table_style(t.props.style.as_deref()?)?;
+                Some((t, style, grid_cols(t)))
+            });
+            self.tables.insert(at.to_vec(), styled);
+        }
+        let (t, style, cols) = self.tables.get(at)?.as_ref()?;
+        let (ri, ci) = (*path.0.get(n)? as usize, *path.0.get(n + 1)? as usize);
+        let cell = t.rows.get(ri)?.cells.get(ci)?;
+        Some(region_text(style, region_of(t, Some(style), ri, t.grid_col(ri, ci), cell.span(), *cols)).chr)
+    }
 }
 
 /// Each column's narrowest and widest content, cell margins included: its longest word and its
