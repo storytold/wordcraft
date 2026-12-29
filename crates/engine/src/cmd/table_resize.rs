@@ -884,9 +884,19 @@ fn whole_table_heights(l: &DocLayout, doc: &Document, target: &ResizeTarget) -> 
         let mine: Vec<_> = boxes.iter().filter(|b| b.story == target.story && b.table == target.table).collect();
         // A page may contain several flow regions, for instance in a multicolumn section.
         // Cells arrive in row/cell order within each fragment, restarting at the header or a
-        // continuation row, or moving back to the top at a column break. Equal tops
-        // on consecutive rows mean each column held just one row.
-        for fragment in mine.chunk_by(|a, b| (a.row == b.row && a.cell < b.cell) || (a.row < b.row && a.rect.y < b.rect.y)) {
+        // continuation row, or moving back to the top at a column break.
+        // Equal tops in the same column can be a zero-height merge start.
+        // Keep those rows together so geometry trims the spanning cell.
+        let mut extent: Option<(f32, f32)> = None;
+        for fragment in mine.chunk_by(|a, b| {
+            let (left, right) = extent.take().unwrap_or((a.rect.x, a.rect.right()));
+            if a.row == b.row && a.cell < b.cell {
+                extent = Some((left.min(b.rect.x), right.max(b.rect.right())));
+                return true;
+            }
+            let overlaps = b.rect.x < right && b.rect.right() > left;
+            a.row < b.row && (a.rect.y < b.rect.y || (a.rect.y == b.rect.y && overlaps))
+        }) {
             let (_, rows) = geometry(t, fragment);
             for row in rows {
                 let height = row.bottom - row.top;

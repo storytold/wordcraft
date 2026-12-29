@@ -201,6 +201,20 @@ fn a_selected_whole_table_scales_rows_on_earlier_pages_too() {
 }
 
 #[test]
+fn whole_table_heights_trim_a_collapsed_merge_start_in_the_same_column() {
+    let mut s = table_session(2, 1);
+    let mut layout = (*s.layout()).clone();
+    let target = tables_on(&layout, &s.doc, 0).into_iter().next().unwrap();
+    for item in &mut layout.pages[0].items {
+        if let Placed::Cell { rect, .. } = item {
+            rect.y = 72.0;
+            rect.h = 180.0;
+        }
+    }
+    assert_eq!(whole_table_heights(&layout, &s.doc, &target), [(0, 0.0), (1, 180.0)]);
+}
+
+#[test]
 fn whole_table_heights_separate_rows_at_the_same_top_in_adjacent_columns() {
     let mut s = table_session(6, 1);
     let section = &mut s.doc.last_section;
