@@ -2598,6 +2598,26 @@ fn page_setup_changes_are_tracked_through_the_last_section() {
     }
 }
 
+#[test]
+fn rejecting_page_setup_keeps_a_later_untracked_section_break() {
+    for kind in ["continuous", "nextPage", "evenPage", "oddPage"] {
+        let mut s = Session::new(Document::from_text("FirstSecond"));
+        let original = s.doc.last_section.clone();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("layout.orientation", &json!({"value": "landscape"})).unwrap();
+        s.run("review.trackChanges", &json!({"value": false})).unwrap();
+        s.run("caret.set", &json!({"pos": {"block": 0, "off": 5}})).unwrap();
+        s.run("layout.break", &json!({"kind": kind})).unwrap();
+        let start = s.doc.last_section.start;
+        s.run("review.rejectAll", &json!({})).unwrap();
+        let sections = s.doc.sections();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].1, &original);
+        assert_eq!(s.doc.last_section.start, start, "{kind}");
+        assert_eq!(s.doc.last_section.landscape, original.landscape);
+    }
+}
+
 /// #5837: rejecting a section's format change keeps what `Reject All` restores `title_page` from.
 #[test]
 fn rejecting_a_section_format_change_keeps_the_compare_title_page() {
