@@ -931,6 +931,7 @@ fn ribbon_groups_fit_above_their_labels() {
             "te" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (te)", "Telu"),
             "ml" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (ml)", "Mlym"),
             "or" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (or)", "Orya"),
+            "ta" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (ta)", "Taml"),
             _ => false,
         };
         if missing_script {

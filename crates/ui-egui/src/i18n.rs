@@ -364,6 +364,7 @@ fn script_is_embedded(code: &str, faces: &[craft::ui::fonts::EmbeddedFace]) -> b
         "ml" => "Mlym",
         "or" => "Orya",
         "gu" => "Gujr",
+        "ta" => "Taml",
         _ => return true,
     };
     faces.iter().any(|f| f.has_script(script))
