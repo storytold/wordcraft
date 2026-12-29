@@ -1,0 +1,1 @@
+- 2026-12-29 · A floating table taller than a page starts at its vertical offset instead of right after the text before it.

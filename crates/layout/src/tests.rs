@@ -13050,6 +13050,40 @@ fn a_floating_table_taller_than_a_page_runs_across_pages() {
     assert_eq!(rows, 80);
 }
 
+/// A floating table taller than a page keeps its vertical offset on the page it starts on, as in
+/// Word, and never starts above the text before it; without room there for its first row it starts
+/// on the next page, at its offset again.
+#[test]
+fn a_floating_table_taller_than_a_page_starts_at_its_offset() {
+    crate::test_fonts();
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::TableFloat;
+    let first_row = |v_rel: Anchor, y: f32, lines: usize| {
+        let mut d = Document::from_text(&vec!["Text"; lines].join("\n"));
+        let mut t = Table::new(80, 1, 300.0);
+        for r in &mut t.rows {
+            r.cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Row", Default::default()))];
+        }
+        t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel, y, overlap: false, ..Default::default() });
+        d.insert_block(StoryRef::Body, &Path::top(lines), wordcraft_doc::Block::Table(t)).unwrap();
+        d.insert_block(StoryRef::Body, &Path::top(lines + 1), wordcraft_doc::Block::Para(Default::default())).unwrap();
+        let l = lay(&d);
+        let c = l.caret(&Pos { story: StoryRef::Body, path: Path(vec![lines as u32, 0, 0, 0]), off: 0 }).unwrap();
+        (c.page, c.top)
+    };
+    let (page, at_text) = first_row(Anchor::Paragraph, 0.0, 3);
+    let (lower_page, lower) = first_row(Anchor::Paragraph, 40.0, 3);
+    assert_eq!((page, lower_page), (0, 0));
+    assert!((lower - at_text - 40.0).abs() < 0.5, "the offset from the text holds: {lower} vs {at_text}");
+    let (_, on_page) = first_row(Anchor::Page, 300.0, 3);
+    assert!((on_page - 300.0).abs() < 5.0, "and the one from the page: {on_page}");
+    let (_, above) = first_row(Anchor::Page, 10.0, 3);
+    assert!((above - at_text).abs() < 0.5, "but never above the text before it: {above} vs {at_text}");
+    let (next, top) = first_row(Anchor::Page, 790.0, 3);
+    assert_eq!(next, 1, "nor where no row fits");
+    assert!(top < 80.0, "which starts at the top of the next page, without room there either: {top}");
+}
+
 /// #534: a table placed on the page (`w:tblpPr w:vertAnchor="page"`) whose anchor comes after a
 /// page full of text goes to the next page with it, like Word, instead of covering that text.
 #[test]
