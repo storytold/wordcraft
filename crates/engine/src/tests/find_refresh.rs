@@ -399,3 +399,35 @@ fn edit_snapshot_restore_preserves_retained_undo_metadata_after_joined_edit() {
     assert_eq!(s.find.results_selection, Some((Pos::body(0, 0), Pos::body(0, 3))));
     assert_eq!(offsets(&mut s), [(0, 3)]);
 }
+
+#[test]
+fn result_refresh_covers_the_note_and_the_body_of_a_search_from_a_note() {
+    let mut s = crate::Session::new(Document::from_text("Main needle."));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "references.footnote", json!({"text": "Note needle."}));
+    let note = s.sel.focus.story;
+    assert_ne!(note, StoryRef::Body);
+    run(&mut s, "edit.find", json!({"text": "needle"}));
+    let places = |s: &mut crate::Session| s.find_results().iter().map(|(a, b)| (a.story, a.off, b.off)).collect::<Vec<_>>();
+    let before = places(&mut s);
+    assert_eq!(before.iter().map(|p| p.0).collect::<Vec<_>>(), [StoryRef::Body, note]);
+
+    // Text typed before the body's match moves it, and leaves the note's where it was.
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "text.insert", json!({"text": "The "}));
+    let (body, in_note) = (before[0], before[1]);
+    assert_eq!(places(&mut s), [(body.0, body.1 + 4, body.2 + 4), in_note]);
+
+    // A match typed into the note is listed too, and Undo takes it off the list.
+    run(&mut s, "caret.set", json!({"pos": Pos { story: note, path: wordcraft_doc::Path::top(0), off: 0 }}));
+    run(&mut s, "text.insert", json!({"text": "needle "}));
+    assert_eq!(places(&mut s).len(), 3);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(places(&mut s).len(), 2);
+
+    // An explicit `story` lists that story alone, also after an edit.
+    run(&mut s, "edit.find", json!({"text": "needle", "story": "body"}));
+    run(&mut s, "text.insert", json!({"text": "needle needle"}));
+    assert_eq!(places(&mut s).iter().map(|p| p.0).collect::<Vec<_>>(), [StoryRef::Body, StoryRef::Body]);
+    assert!(s.run("edit.find", &json!({"text": "needle", "story": "nowhere"})).is_err());
+}

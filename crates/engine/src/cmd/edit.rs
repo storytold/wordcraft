@@ -621,7 +621,7 @@ pub(crate) fn reach_stories(s: &Session, v: &Value) -> Vec<StoryRef> {
 }
 
 /// [`search`] over the given stories at once, in document order.
-fn search_stories(s: &Session, stories: &[StoryRef]) -> Result<Vec<(Pos, Pos)>, CmdError> {
+pub(crate) fn search_stories(s: &Session, stories: &[StoryRef]) -> Result<Vec<(Pos, Pos)>, CmdError> {
     let mut out = Vec::new();
     for story in stories {
         out.extend(search(s, *story)?);
@@ -889,12 +889,10 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
     s.find.scope = Some(stories.clone());
     let found = search_reach(s, v)?;
     // Generation bookkeeping keys the search by its first story, so re-running this search
-    // keeps the generation. The revision-tracked refresh in `find_results` re-searches one
-    // story only, so a multi-story reach carries no revision: Find Next recounts the scope
-    // instead (#3270).
+    // keeps the generation. `find_results` refreshes over every story searched (#3270).
     let story = stories.first().copied().unwrap_or(s.sel.focus.story);
     s.find.set_results(found, story, false);
-    s.find.results_revision = if stories.len() == 1 { Some((s.rev(), story)) } else { None };
+    s.find.results_revision = Some((s.rev(), stories));
     s.find.results_selection = None;
     // Select the first match after the caret.
     let caret = s.sel.focus.clone();
@@ -939,7 +937,7 @@ fn advanced_find(s: &mut Session, v: &Value) -> CmdResult {
     // its query changes, instead of a `edit.find` scope that may be stale by now.
     s.find.scope = Some(vec![story]);
     s.find.set_results(found, story, within.is_some());
-    s.find.results_revision = Some((s.rev(), story));
+    s.find.results_revision = Some((s.rev(), vec![story]));
     s.find.results_selection = within;
     Ok(json!({"count": n, "matches": matches, "highlight": s.find.highlight}))
 }
@@ -955,11 +953,10 @@ fn step(s: &mut Session, dir: i64) -> CmdResult {
 fn step_in(s: &mut Session, dir: i64, stories: &[StoryRef]) -> CmdResult {
     let found = search_stories(s, stories)?;
     // The recount is the same search, so it keeps its generation (keyed by the first story,
-    // as in `find`); the revision-tracked refresh covers one story only, so a multi-story
-    // scope carries no revision and is recounted here instead.
+    // as in `find`).
     let story = stories.first().copied().unwrap_or(s.sel.focus.story);
     s.find.set_results(found, story, false);
-    s.find.results_revision = if stories.len() == 1 { Some((s.rev(), story)) } else { None };
+    s.find.results_revision = Some((s.rev(), stories.to_vec()));
     s.find.results_selection = None;
     let n = s.find.results.len();
     if n == 0 {
@@ -1054,16 +1051,19 @@ fn validate_search_params(s: &Session, v: &Value, requires_query: bool) -> Resul
             }
         } else if SEARCH_BOOL_PARAMS.contains(&key.as_str()) && !value.is_boolean() {
             return Err(CmdError::Params(format!("`{key}` must be a boolean")));
+        } else if key == "story" && !requires_query && serde_json::from_value::<StoryRef>(value.clone()).is_err() {
+            return Err(CmdError::Params("`story` must be \"body\" or {\"part\": id}".into()));
         }
     }
-    // Both replacement commands need a query (given or retained). Keep the established error
+    // Find alone takes a `story` to search (#3270). Both replacement commands need a query
+    // (given or retained). Keep the established error
     // for a missing query even when the caller supplied a misspelled field instead.
     if requires_query {
         need_query(s, v)?;
     }
     if let Some(key) = params.keys().find(|key| {
         let k = key.as_str();
-        !SEARCH_STR_PARAMS.contains(&k) && !SEARCH_BOOL_PARAMS.contains(&k)
+        !SEARCH_STR_PARAMS.contains(&k) && !SEARCH_BOOL_PARAMS.contains(&k) && (requires_query || k != "story")
     }) {
         return Err(CmdError::Params(format!("unknown parameter `{key}`")));
     }

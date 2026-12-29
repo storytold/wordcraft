@@ -112,9 +112,9 @@ pub struct FindState {
     /// for every command.
     #[serde(skip)]
     pub results: std::sync::Arc<Vec<(Pos, Pos)>>,
-    /// Revision and story of `results`; absent when Navigation has cleared its results.
+    /// Revision and searched stories of `results`; absent when Navigation has cleared its results.
     #[serde(skip)]
-    pub results_revision: Option<(u64, StoryRef)>,
+    pub results_revision: Option<(u64, Vec<StoryRef>)>,
     /// Bounds of a selection-limited Advanced Find, adjusted as edits move or clear it.
     #[serde(skip)]
     pub results_selection: Option<(Pos, Pos)>,
@@ -192,7 +192,7 @@ impl FindState {
         StashedResults {
             selection: self.results_selection.clone(),
             results: self.results.clone(),
-            revision: self.results_revision,
+            revision: self.results_revision.clone(),
             current: self.current,
             results_gen: self.results_gen,
             from: self.results_from.clone(),
@@ -245,7 +245,7 @@ impl FindState {
 #[derive(Debug)]
 pub struct StashedResults {
     results: std::sync::Arc<Vec<(Pos, Pos)>>,
-    revision: Option<(u64, StoryRef)>,
+    revision: Option<(u64, Vec<StoryRef>)>,
     selection: Option<(Pos, Pos)>,
     current: usize,
     results_gen: u64,
