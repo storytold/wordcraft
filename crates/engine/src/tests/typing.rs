@@ -4547,6 +4547,25 @@ fn list_paragraph_style_survives_inherited_toggle_off() {
 }
 
 #[test]
+fn clear_direct_paragraph_numbering_can_remove_or_restore_list_membership() {
+    for inherited in [true, false] {
+        let mut s = if inherited {
+            style_inherited_list(wordcraft_doc::numbering::ListKind::Numbered, false)
+        } else {
+            Session::new(wordcraft_doc::Document::from_text("Direct"))
+        };
+        let numbered = |s: &Session| s.doc.styles.resolve_para(&s.doc.para_at(&Pos::body(0, 0)).unwrap().props).numbering.is_some();
+        assert_eq!(numbered(&s), inherited);
+        run(&mut s, "para.numbering", json!({}));
+        assert_eq!(numbered(&s), !inherited);
+        run(&mut s, "para.clearDirect", json!({"properties":["numbering"]}));
+        assert_eq!(numbered(&s), inherited);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(numbered(&s), !inherited);
+    }
+}
+
+#[test]
 fn direct_list_toggle_still_clears_the_automatic_list_paragraph_style() {
     for command in ["para.bullets", "para.numbering"] {
         let mut s = Session::new(wordcraft_doc::Document::from_text("Direct list"));

@@ -418,6 +418,15 @@ there is no selection. The result inherits those values from the style again.
 Other overrides stay in place, and the change is one undo step. Missing and null
 fields still have the existing overlay meaning in `para.set`.
 
+Clearing `numbering` removes the direct list setting. This can take a paragraph
+out of a list or restore a list inherited from its style, including after a direct
+`num: 0` suppressed it. The separate `listItem` field stays untouched.
+
+Clear related overrides together to restore the full style setting. For example,
+setting point spacing over a style's line spacing also writes a zero to
+`spaceBeforeLines`. Clear both `spaceBefore` and `spaceBeforeLines` to inherit
+the style's line spacing again. The same applies to the two after-spacing fields.
+
 The supported property names are:
 
 - Alignment and indents — `align`, `indentLeft`, `indentRight`, `indentFirst`,

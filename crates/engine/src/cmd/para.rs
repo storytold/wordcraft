@@ -245,7 +245,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"props": ParaProps, "onPage"?: {"align"?: "left|center|right|justify|distribute", "left"?: pt, "right"?: pt} (alignment and indents as seen on the page: each paragraph's own direction, after `props`, says which edge is its start)}"#,
         ),
         CommandSpec::new("para.clearDirect", "Clear Direct Paragraph Properties", "Home › Paragraph", clear_direct).params(
-            r#"{"properties": [string] (names of direct ParaProps formatting fields to unset, e.g. "spaceBefore", "pageBreakBefore"; style, list-item membership and revision metadata cannot be cleared here)}"#,
+            r#"{"properties": [string] (names of direct ParaProps formatting fields to unset, e.g. "spaceBefore", "pageBreakBefore"; clearing numbering can change list membership. The style, listItem, numChange and fmtChange fields are excluded)}"#,
         ),
         CommandSpec::new("para.dialog", "Paragraph Settings", "Home › Paragraph", |s, _| {
             s.push_ui_request(json!({"open": "paragraph"}));
