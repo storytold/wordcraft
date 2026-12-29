@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"tab"?: "find|replace|goto" (default replace)}"#)
         .pure(),
         CommandSpec::new("edit.replaceAll", "Replace All", "Home › Editing › Replace", |s, v| replace_all(s, v, MAX_MATCHES))
-            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed."#),
+            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted); replaces in the main text, headers, footers, footnotes, endnotes and text boxes, wherever the caret is. If any one story needs more than 100,000 replacements, nothing is changed. Returns replaced (total) and outsideMain (the subset outside the main text)."#),
         CommandSpec::new("edit.goto", "Go To", "Home › Editing › Find", goto)
             .key("Mod+Alt+G / F5")
             .params(r#"{"page"?: n, "pageBy"?: int (pages forward, negative back, from the caret's page), "bookmark"?: string (selects its text), "paragraph"?: n}; none opens Find and Replace on its Go To tab"#)
@@ -1040,12 +1040,17 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
     let waiting = (s.pending.take(), s.pending_at.take());
     let orig_story = saved_sel.focus.story;
     let mut orig_story_sel = None;
+    let mut outside_main = 0;
     // The main text comes last, so under Track Changes keep the selection from the caret's own
     // story (or restore the saved selection if that story had no match, #9063 / #9186).
     for results in found.into_iter().rev() {
-        let is_orig = results[0].a.story == orig_story;
+        let story = results[0].a.story;
+        let count = results.len();
         replace_found(s, results)?;
-        if s.doc.settings.track_changes && is_orig {
+        if story != StoryRef::Body {
+            outside_main += count;
+        }
+        if s.doc.settings.track_changes && story == orig_story {
             orig_story_sel = Some(s.sel.clone());
         }
     }
@@ -1068,7 +1073,7 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
         }
     }
     s.status = format!("All done. We made {n} replacements.");
-    Ok(json!({"replaced": n}))
+    Ok(json!({"replaced": n, "outsideMain": outside_main}))
 }
 
 /// Captures `(props, mark)` for every paragraph in the same container from `a` through `b`

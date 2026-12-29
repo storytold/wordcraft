@@ -18937,6 +18937,7 @@ fn replace_all_replaces_in_every_story() {
     t.sel = crate::session::Selection::caret(wordcraft_doc::Pos::new(StoryRef::Part(ids[2]), wordcraft_doc::Path::top(0), 0));
     let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
     assert_eq!(r["replaced"], 7, "{r}");
+    assert_eq!(r["outsideMain"], 5, "the footnote counts outside the main text even when the caret is in it");
     assert_eq!(story_text(&t, StoryRef::Body).replace(wordcraft_doc::para::OBJ, ""), "Body: Jane and Jane.");
     // Under Track Changes the replacements are revisions in every story, and nothing breaks.
     let (mut t, ids) = build();
@@ -18961,6 +18962,7 @@ fn replace_all_with_track_changes_keeps_caret_when_original_story_has_no_match()
     run(&mut t, "review.trackChanges", json!({"enabled": true}));
     let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
     assert_eq!(r["replaced"], 1, "{r}");
+    assert_eq!(r["outsideMain"], r["replaced"], "only the header changed");
     assert_eq!(t.sel, before);
     assert!(!t.in_header_footer());
     assert!(
