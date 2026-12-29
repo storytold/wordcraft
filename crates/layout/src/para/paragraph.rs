@@ -461,6 +461,9 @@ impl<'a> Shaped<'a> {
             self.b.shape_atomic(&field_code_text(instr), slot.start, slot.end, &Arc::new(shaded));
         } else if !*locked && let Some(symbol) = crate::qr::Symbol::from_field(instr) {
             let side = symbol.side();
+            // The accessibility walk reads the text at the object cluster. QR
+            // modules have no shaped text or glyph ranges of their own.
+            self.b.shown.push((self.b.clusters.len(), symbol.payload.clone(), Vec::new()));
             self.b.clusters.push(slot.cluster(ClKind::Object(k), side, (side, 0.0)));
             self.qr_codes.insert(k, Arc::new(symbol));
         } else if *locked && crate::fields::field_name(instr) == "PAGEREF" {

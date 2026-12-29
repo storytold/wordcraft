@@ -8,6 +8,12 @@ fn show(instr: &str, code: bool, locked: bool) -> (Vec<Draw>, f32) {
     let field = InlineObject::Field { instr: instr.into(), result: "saved".into(), locked, dirty: false, code, form: String::new() };
     doc.insert_object(&Pos::body(0, 1), field, &Default::default()).unwrap();
     let layout = lay(&doc);
+    if instr == QR && !locked && !code {
+        assert!(layout.pages[0].items.iter().any(|item| matches!(
+            item, Placed::Lines { para, .. } if para.shown.iter().any(|(i, text, _)|
+                text == "https://example.com" && para.clusters.get(*i).is_some_and(|c| c.start == 1))
+        )));
+    }
     let x = |off| layout.caret(&Pos::body(0, off)).unwrap().x;
     (display::page_display(&doc, &layout.pages[0], &Default::default()), x(1 + wordcraft_doc::para::OBJ.len_utf8()) - x(1))
 }

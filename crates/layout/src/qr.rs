@@ -14,7 +14,7 @@ const MODULE_PT: f32 = 3.0;
 /// in modules so that repainting or exporting only has to translate the rectangles.
 #[derive(Debug)]
 pub(crate) struct Symbol {
-    payload: String,
+    pub(crate) payload: String,
     width: usize,
     runs: Vec<(u8, u8, u8)>,
 }
