@@ -84,14 +84,20 @@ fn pages(mode: u32, room: Option<f32>, t: Table) -> Pages {
     names.dedup();
     let written = d.body.iter().map(|b| count_lines(b)).sum::<usize>();
     assert_eq!((placed, names.len()), (written, written), "each line once: {out:?}");
-    for (name, y) in out.iter().flatten() {
-        assert!(*y >= -0.01 && y + LINE <= height + 0.02, "{name} runs off the text area: {out:?}");
+    for (name, y, line) in tall_lines(&d, &laid).iter().flatten() {
+        assert!(*y >= -0.01 && y + line <= height + 0.02, "{name}, {line} tall, runs off the text area: {out:?}");
     }
     out
 }
 
 /// The lines `laid` has on each page.
 fn page_lines(d: &Document, laid: &DocLayout) -> Pages {
+    let lines = tall_lines(d, laid);
+    lines.into_iter().map(|page| page.into_iter().map(|(name, y, _)| (name, y)).collect()).collect()
+}
+
+/// [`page_lines`] with how tall each line is.
+fn tall_lines(d: &Document, laid: &DocLayout) -> Vec<Vec<(String, f32, f32)>> {
     laid.pages
         .iter()
         .map(|page| {
@@ -103,7 +109,7 @@ fn page_lines(d: &Document, laid: &DocLayout) -> Pages {
                 for line in &para.lines[*l0..*l1] {
                     let name = text[line.start..line.stop].trim_matches(|c: char| !c.is_alphanumeric());
                     if !name.is_empty() {
-                        lines.push((name.to_string(), y + line.top - first - page.body.y));
+                        lines.push((name.to_string(), y + line.top - first - page.body.y, line.height));
                     }
                 }
             }
@@ -420,10 +426,13 @@ fn a_first_line_is_raised_only_for_the_page_it_is_on() {
         t
     };
     for mode in [14, 15] {
-        // Taller than the room under the header: raised as far as its space before goes, once.
+        // Taller than the room under the header: raised as far as its space before goes, once. No
+        // page with the header has room for it, so it runs past the end of the text.
         let tall = with_para(para("B", 1).before(30.0).block(), |p| p.props.line_spacing = Some(LineSpacing::Exactly(640.0)));
-        let p = pages(mode, None, row_under(1, tall));
-        assert!(near(top(&p, "B1"), LINE), "mode {mode}: right under the header: {p:?}");
+        let (d, laid) = lay_table(mode, None, row_under(1, tall));
+        let lines = tall_lines(&d, &laid);
+        let b: Vec<_> = lines.iter().flatten().filter(|(name, ..)| name == "B1").collect();
+        assert!(b.len() == 1 && near(b[0].1, LINE) && near(b[0].2, 640.0), "mode {mode}: once, right under the header: {lines:?}");
         // The header isn't repeated on the next page (its cost is over the limit), so the line has
         // room for all of its space there.
         crate::headers::HEADER_ITEMS_CAP.with(|c| c.set(0));
