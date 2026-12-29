@@ -422,6 +422,7 @@ fn continue_page(pb: &mut PageBuilder, sect: &SectionProps, block: usize) {
     let frame = (pb.sect_idx, Arc::new(sect.clone()));
     if let Some(page) = pb.pages.last_mut() {
         page.sect_frames.push(frame);
+        page.continuous_starts.push(block);
     }
     pb.close_column_lines();
     pb.cols = sect.column_boxes();

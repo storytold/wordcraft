@@ -333,6 +333,8 @@ pub struct Page {
     /// section's, then that of each continuous section starting on it, as laid out in the view
     /// (reflowed in the continuous views, unturned in a turned section) ([`share_base_on`]).
     pub sect_frames: Vec<(usize, Arc<SectionProps>)>,
+    /// First body block of each additional continuous section in `sect_frames`.
+    pub continuous_starts: Vec<usize>,
 }
 
 /// The whole layout.

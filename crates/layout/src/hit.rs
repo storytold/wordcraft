@@ -349,7 +349,7 @@ pub fn page_lines(page: &Page, story: StoryRef) -> Vec<LineHit<'_>> {
 struct ColumnRun<'a, 'p> {
     local: &'a [LineHit<'p>],
     edge: Option<&'a LineHit<'p>>,
-    origin: f32,
+    origin: Option<f32>,
 }
 
 fn has_columns(page: &Page) -> bool {
@@ -364,7 +364,14 @@ fn column_run<'a, 'p>(page: &Page, lines: &'a [LineHit<'p>], path: &Path, li: us
     let (before, after) = lines.split_at_checked(here)?;
     let current = after.first().filter(|l| l.para.rp.frame.is_none())?;
     let origin = column_x(page, current);
-    let other = |l: &LineHit<'_>| l.path.depth() == 0 && l.para.rp.frame.is_none() && (column_x(page, l) - origin).abs() > 0.01;
+    let other = |l: &LineHit<'_>| {
+        l.para.rp.frame.is_none()
+            && match (origin, column_x(page, l)) {
+                (Some(a), Some(b)) => (a - b).abs() > 0.01,
+                (None, None) => false,
+                _ => true,
+            }
+    };
     let (local, edge) = if dir < 0 {
         let start = before.iter().rposition(other).map_or(0, |i| i + 1);
         let (previous, local) = before.split_at_checked(start)?;
@@ -379,13 +386,30 @@ fn column_run<'a, 'p>(page: &Page, lines: &'a [LineHit<'p>], path: &Path, li: us
 
 /// The column origin before the paragraph's own mirrored indents shifted its placement.
 /// Only used for upright body text on pages with newspaper columns (never reflowed).
-fn column_x(page: &Page, line: &LineHit<'_>) -> f32 {
-    line.x - crate::flow::mirror_shift(&line.para.rp, page.number, false)
+fn column_x(page: &Page, line: &LineHit<'_>) -> Option<f32> {
+    let block = *line.path.0.first()? as usize;
+    let frame = page.continuous_starts.partition_point(|start| *start <= block);
+    let (_, section) = page.sect_frames.get(frame)?;
+    if section.columns.count <= 1 {
+        return None;
+    }
+    if line.path.depth() == 0 {
+        return Some(line.x - crate::flow::mirror_shift(&line.para.rp, page.number, false));
+    }
+    // A table's cell padding and grid offsets are not text-column boundaries.
+    // Use the column containing the cell, including for right-to-left columns.
+    let x = line.x - page.body.x;
+    let distance = |(left, width): &(f32, f32)| (left - x).max(x - left - width).max(0.0);
+    section.column_boxes().into_iter().min_by(|a, b| distance(a).total_cmp(&distance(b))).map(|(left, _)| page.body.x + left)
 }
 
-/// Keep the desired distance into the column, even across a line too short to reach it.
-fn at_column_x(page: &Page, line: &LineHit<'_>, distance: f32) -> (Pos, f32) {
-    let gx = column_x(page, line) + distance;
+/// Translate the goal only between columns. Entering or leaving a full-width
+/// section keeps its absolute x, even if the destination line is short.
+fn at_column_x(page: &Page, line: &LineHit<'_>, gx: f32, origin: Option<f32>) -> (Pos, f32) {
+    let gx = match (origin, column_x(page, line)) {
+        (Some(from), Some(to)) => gx - from + to,
+        _ => gx,
+    };
     let off = line.para.off_at_x(line.li, gx - line.x);
     (Pos { story: line.story, path: line.path.clone(), off }, gx)
 }
@@ -938,7 +962,7 @@ impl DocLayout {
             return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
         }
         if let Some(ColumnRun { edge: Some(line), origin, .. }) = &column {
-            return Some(at_column_x(page, line, gx - origin));
+            return Some(at_column_x(page, line, gx, *origin));
         }
         // Next/previous page.
         let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
@@ -947,11 +971,9 @@ impl DocLayout {
         if body
             && (column.is_some() || has_columns(p))
             && let Some(line) = if dir < 0 { adjacent.last() } else { adjacent.first() }
-            && line.path.depth() == 0
             && line.para.rp.frame.is_none()
         {
-            let origin = column.map_or(page.body.x, |run| run.origin);
-            return Some(at_column_x(p, line, gx - origin));
+            return Some(at_column_x(p, line, gx, column.and_then(|run| run.origin)));
         }
         let l =
             if dir < 0 { adjacent.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { adjacent.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };

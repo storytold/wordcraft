@@ -88,6 +88,44 @@ fn vertical_arrows_keep_the_goal_across_a_column_break() {
 }
 
 #[test]
+fn vertical_arrows_enter_a_table_at_the_top_of_the_next_column() {
+    let mut doc = Document::from_text("one\ntwo\nthree\nfour\nafter");
+    doc.last_section.columns.count = 2;
+    doc.last_section.page_h = 280.0;
+    doc.last_section.margin_top = 60.0;
+    doc.last_section.margin_bottom = 60.0;
+    let mut table = wordcraft_doc::Table::new(1, 1, 120.0);
+    table.rows[0].props.height = Some(120.0);
+    table.rows[0].props.cant_split = true;
+    doc.insert_block(StoryRef::Body, &Path::top(4), Block::Table(table)).unwrap();
+    let laid = lay(&doc);
+    let from = Pos::body(3, 1);
+    let (to, _) = laid.vertical(&from, None, 1, 0).unwrap();
+    assert!(to.path.cell().is_some(), "entered {to:?} instead of the table");
+    assert!(laid.caret(&to).unwrap().x > laid.caret(&from).unwrap().x);
+}
+
+#[test]
+fn vertical_arrows_keep_page_x_at_a_full_width_section() {
+    use wordcraft_doc::section::SectionStart;
+    for start in [SectionStart::Continuous, SectionStart::NextPage] {
+        let mut doc = Document::from_text(&format!("first{}second\nwide", wordcraft_doc::para::COLUMN_BREAK));
+        let mut narrow = doc.last_section.clone();
+        narrow.columns.count = 2;
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(narrow));
+        doc.last_section.start = start;
+        let layout = lay(&doc);
+        let here = Pos::body(0, "first".len() + wordcraft_doc::para::COLUMN_BREAK.len_utf8() + 2);
+        let caret = layout.caret(&here).unwrap();
+        let (next, goal) = layout.vertical(&here, None, 1, caret.page).unwrap();
+        assert_eq!(next.path, Path::top(1));
+        assert!((goal - caret.x).abs() < 0.01);
+        let (back, _) = layout.vertical(&next, Some(goal), -1, layout.caret(&next).unwrap().page).unwrap();
+        assert_eq!(back, here);
+    }
+}
+
+#[test]
 fn mirrored_margins_put_the_inside_margin_toward_the_binding() {
     crate::test_fonts();
     // #452: inside 108 (plus a 10pt gutter), outside 36. Odd pages: inside on the left; even
