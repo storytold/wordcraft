@@ -203,9 +203,6 @@ pub(crate) struct BackgroundPick {
     /// The document's fill as it was when the picker opened: an answer whose fill has changed
     /// under it (a reload, another fill applied) is dropped rather than written into that fill.
     fill: u64,
-    /// The pane visit the picker was opened on: an answer started before the pane was closed and
-    /// reopened must not land in the new visit's draft, even on the same document.
-    visit: u32,
     /// The pane's close count when the picker opened: a close ends the pick, whether or not the
     /// pane has been reopened by the time the answer is polled.
     closes: u32,
@@ -323,11 +320,8 @@ impl WordApp {
             let stale = background.as_ref().is_some_and(|pick| {
                 pick.document != self.session.document_id()
                     || pick.fill != current_fill
-                    || pick.visit != self.background.visit
-                    // Close forgets the draft but keeps the visit counter, and a queued reopen
-                    // restores the pane before this answer is polled. The close itself is counted
-                    // by the command that closed the pane, so a pick started before it is stale
-                    // however the pane's draws fell.
+                    // The close is counted by the command that closed the pane, so a pick started
+                    // before it is stale however the pane's draws fell.
                     || pick.closes != self.session.view.format_background_closes
                     || !self.session.view.format_background_pane
             });
@@ -1025,7 +1019,6 @@ impl WordApp {
         BackgroundPick {
             document: self.session.document_id(),
             fill: self.fill_key(),
-            visit: self.background.visit,
             closes: self.session.view.format_background_closes,
             fill_type,
             transparency,
@@ -1220,30 +1213,39 @@ mod picture_dispatch_tests {
     #[test]
     fn a_background_picture_accepted_after_a_round_trip_keeps_the_close_count() {
         let (mut app, files) = held_app();
-        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
-        app.run("view.formatBackgroundPane", json!({"value": false})).unwrap();
-        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
         let origin = app.session.document_id();
-        let origin_closes = app.session.view.format_background_closes;
-        assert!(origin_closes > 0);
-        app.pick_background_picture();
-        // The window shows B, whose closed pane gave the draft B's close count, then returns to A
-        // before the answer is polled.
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
         app.session.add_document(wordcraft_doc::Document::new());
         let other = app.session.document_id();
-        // B was created/left with a closed pane that was never counted.
-        app.session.view.format_background_closes = 0;
-        app.background.doc = other;
-        app.background.closes = app.session.view.format_background_closes;
-        assert_eq!(app.background.closes, 0, "B's pane has never been closed");
-        app.show_document(origin).expect("the origin is still open");
+        app.show_document(origin).unwrap();
+        app.run("view.formatBackgroundPane", json!({"value": false})).unwrap();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        let origin_closes = app.session.view.format_background_closes;
+        assert_eq!(origin_closes, 1);
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(h.state().background.doc, origin);
+        assert_eq!(h.state().background.closes, origin_closes);
+        h.state_mut().pick_background_picture();
+        // Show B and draw its open pane through the real pane host; its close count is 0.
+        h.state_mut().show_document(other).unwrap();
+        assert_eq!(h.state().session.view.format_background_closes, 0, "B's pane has never been closed");
+        crate::test_harness::frames(&mut h, 2);
+        h.state_mut().show_document(origin).unwrap();
         let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
         files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
-        app.poll_file_dialog().unwrap().unwrap();
-        assert_eq!(app.background.doc, origin);
-        assert_eq!(app.background.closes, origin_closes, "the accepted pick binds the shown document's close count");
+        h.state_mut().poll_file_dialog().unwrap().unwrap();
+        assert_eq!(h.state().background.doc, origin);
+        assert_eq!(h.state().background.closes, origin_closes, "the accepted pick binds the shown document's close count");
         assert!(
-            matches!(app.background.fill, crate::format_background::DraftFill::Picture { ref data, .. } if data.is_some()),
+            matches!(h.state().background.fill, crate::format_background::DraftFill::Picture { ref data, .. } if data.is_some()),
             "the picked picture is the draft"
         );
     }

@@ -56,9 +56,11 @@ impl AutoSaveBlock {
         }
     }
 
-    /// Whether Save As can lift the block (everywhere but the browser).
+    /// Whether Save As can lift the block. The browser has no Save As, and a password-protected
+    /// document's page-fill block cannot be lifted by Save As: password-capable formats lose the
+    /// fill, and Save As retains the password so it refuses JSON.
     pub fn save_as_helps(&self) -> bool {
-        !matches!(self, AutoSaveBlock::Browser)
+        !matches!(self, AutoSaveBlock::Browser | AutoSaveBlock::PageFills { protected: true, .. })
     }
 }
 

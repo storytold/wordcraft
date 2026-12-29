@@ -1549,17 +1549,34 @@ fn a_json_export_confirmation_keeps_the_agents_write_roots() {
     assert!(a.dialog_host.open_dialogs().is_empty(), "no confirmation opens for a refused destination");
     assert!(!outside.exists());
 
+    let ctx = egui::Context::default();
     let inside = allowed.join("copy.json");
     confine(roots.as_ref(), || a.export_dialog("json"));
     answer(&files, Some(&inside.to_string_lossy()));
     assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"], "exportUnprotectedJson");
-    let ctx = egui::Context::default();
     let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
     assert!(a.dialog_host.confirm_by_id(&ctx, id));
-    // The settle runs outside `confine`: the prompt carries the originating roots.
-    crate::dialogs::host::settle(&mut a, &ctx);
-    assert!(inside.is_file(), "the deferred write stays inside the captured roots");
+    // Settlement under ambient roots that allow nothing still writes inside: the prompt's
+    // captured roots, not the settlement scope, govern the deferred write.
+    let deny = AutomationRoots::none();
+    confine(Some(&deny), || crate::dialogs::host::settle(&mut a, &ctx));
+    assert!(inside.is_file(), "the deferred write uses the captured roots, not ambient deny");
     assert_eq!(saved_text(&inside), UNSAVED);
+
+    // A different ambient write root that excludes the destination must not override the
+    // captured originating roots either.
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let other_roots = AutomationRoots::new(Some(&other), Some(&other)).unwrap();
+    let inside2 = allowed.join("copy2.json");
+    confine(roots.as_ref(), || a.export_dialog("json"));
+    answer(&files, Some(&inside2.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"], "exportUnprotectedJson");
+    let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportUnprotectedJson")).unwrap().id;
+    assert!(a.dialog_host.confirm_by_id(&ctx, id));
+    confine(other_roots.as_ref(), || crate::dialogs::host::settle(&mut a, &ctx));
+    assert!(inside2.is_file(), "settlement roots excluding the destination do not override the captured roots");
+    assert_eq!(saved_text(&inside2), UNSAVED);
     let _ = std::fs::remove_dir_all(dir);
 }
 

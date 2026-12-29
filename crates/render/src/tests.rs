@@ -1115,6 +1115,44 @@ fn visible_fills_in_samples_inside_each_gradient_stop_interval() {
     assert!(worst < 4.5, "the reddish interior blend fails 4.5:1 against black: {worst} in {fills:?}");
 }
 
+/// Accessibility fill samples include the page picture: an opaque picture replaces the fill it
+/// covers, a translucent one blends over it, and Read Mode's paper still wins.
+#[test]
+fn visible_fills_in_composites_the_page_picture() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let white = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 255]))),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let mut d = Document::new();
+    d.media.insert("bg.png".into(), Arc::new(white));
+    d.settings.page_color = Some(Rgb(255, 255, 255));
+    d.settings.page_gradient = Some(Gradient {
+        stops: vec![GradStop { pos: 0.0, color: Rgb(0, 0, 0), transparency: 0.0 }, GradStop { pos: 100.0, color: Rgb(0, 0, 0), transparency: 0.0 }],
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    d.settings.page_picture =
+        Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "frame".into(), title: String::new(), transparency: 0.0 });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let rect = Rect::new(page.w * 0.2, page.h * 0.2, page.w * 0.6, page.h * 0.2);
+    let light = RenderOptions::default();
+    let fills = light.visible_fills_in(&d, page, &[rect]);
+    assert!(!fills.is_empty() && fills.iter().all(|c| *c == Rgb(255, 255, 255)), "the white picture covers the black gradient: {fills:?}");
+    let whole = light.visible_fills_in(&d, page, &[]);
+    assert!(!whole.is_empty() && whole.iter().all(|c| *c == Rgb(255, 255, 255)), "the whole-page fallback too: {whole:?}");
+    d.settings.page_picture.as_mut().unwrap().transparency = 50.0;
+    let mid = light.visible_fills_in(&d, page, &[rect]);
+    assert!(mid.iter().all(|c| c.0.abs_diff(128) <= 2 && c.1.abs_diff(128) <= 2 && c.2.abs_diff(128) <= 2), "half white over black: {mid:?}");
+    let read = RenderOptions { read_paper: Some(Rgb(200, 200, 200)), ..Default::default() };
+    assert_eq!(read.visible_fills_in(&d, page, &[rect]), vec![Rgb(200, 200, 200)]);
+}
+
 /// A page picture is painted after the gradient and pattern; the caret samples the picture where
 /// it covers them, keeping the fill elsewhere and the Read Mode paper override.
 #[test]

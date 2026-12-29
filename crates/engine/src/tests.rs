@@ -4315,6 +4315,39 @@ fn native_json_nesting_stays_bounded() {
     assert_eq!(json_depth(br#"{"a":"[[[{{\"[["}"#), 1);
 }
 
+/// A native `.json` document's page gradient stops are bounded like `design.pageFill`: the
+/// maximum reads back, one past it is refused rather than kept for the UI sampler to walk.
+#[test]
+fn native_json_page_gradient_stops_are_bounded() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let limit = crate::cmd::design::MAX_GRADIENT_STOPS;
+    let stops = |n: usize| {
+        (0..n)
+            .map(|i| GradStop {
+                pos: if n > 1 { i as f32 * 100.0 / (n - 1) as f32 } else { 0.0 },
+                color: wordcraft_doc::Rgb(0, 0, 0),
+                transparency: 0.0,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut d = wordcraft_doc::Document::new();
+    d.settings.page_gradient = Some(Gradient {
+        stops: stops(limit),
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    let at_limit = serde_json::to_vec(&d).unwrap();
+    assert!(crate::io::open_bytes("gradient.json", &at_limit).is_ok(), "{limit} stops load");
+    d.settings.page_gradient.as_mut().unwrap().stops = stops(limit + 1);
+    let over_limit = serde_json::to_vec(&d).unwrap();
+    let error = crate::io::open_bytes("gradient.json", &over_limit).unwrap_err();
+    assert!(error.contains("stops") && error.contains(&limit.to_string()), "{error}");
+    assert!(error.contains(&(limit + 1).to_string()), "the file's count is reported: {error}");
+}
+
 /// #3618: a text box story sits two JSON levels below the body, and its deepest cell still reads
 /// back from a `.json` save with the richest content measured pasted in: a gradient shape, and
 /// gradient text effects changed with Track Changes on (the change keeps the old effects too).

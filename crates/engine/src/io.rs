@@ -330,6 +330,14 @@ fn read_native(bytes: &[u8]) -> Result<Document, String> {
     de.disable_recursion_limit();
     let doc = Document::deserialize(&mut de).map_err(|e| e.to_string())?;
     de.end().map_err(|e| e.to_string())?;
+    // The `design.pageFill` command bounds gradient stops to what the UI and accessibility
+    // sampler can walk; a native file must not carry more, or sampling one paragraph across a
+    // huge stop list would hold the UI thread.
+    if let Some(g) = &doc.settings.page_gradient
+        && g.stops.len() > crate::cmd::design::MAX_GRADIENT_STOPS
+    {
+        return Err(format!("the page gradient has {} stops; at most {} are allowed", g.stops.len(), crate::cmd::design::MAX_GRADIENT_STOPS));
+    }
     Ok(doc)
 }
 

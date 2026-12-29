@@ -3711,6 +3711,7 @@ fn autosave_is_blocked_for_a_page_fill_the_file_cannot_keep() {
     assert!(a.autosaves());
     a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
     assert_eq!(a.autosave_block(), Some(AutoSaveBlock::PageFills { name: "novel.docx".into(), protected: false }));
+    assert!(a.autosave_block().unwrap().save_as_helps(), "Save As to JSON lifts the unprotected block");
     assert!(!a.autosaves());
     let why = a.autosave_block().map(|b| b.reason()).unwrap_or_default();
     assert!(why.contains("novel.docx") && why.contains(".json"), "{why}");
@@ -3718,6 +3719,7 @@ fn autosave_is_blocked_for_a_page_fill_the_file_cannot_keep() {
     // not the document's AutoSave file; the reason says so instead of suggesting Save As .json.
     a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
     assert_eq!(a.autosave_block(), Some(AutoSaveBlock::PageFills { name: "novel.docx".into(), protected: true }));
+    assert!(!a.autosave_block().unwrap().save_as_helps(), "Save As cannot lift a protected page-fill block");
     let why = a.autosave_block().map(|b| b.reason()).unwrap_or_default();
     assert!(why.contains("password-protected") && why.contains("unprotected copy") && !why.contains("Save as a .json"), "{why}");
     let _ = std::fs::remove_dir_all(&dir);

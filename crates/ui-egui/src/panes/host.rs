@@ -32,7 +32,10 @@ pub fn show(app: &mut WordApp, ui: &mut Ui, mut centre: impl FnMut(&mut Ui, &mut
     // fill again, so a stale draft can't overwrite a change made elsewhere. The close is counted
     // by the command that closed the pane, so a close and a reopen queued before this draw — which
     // leaves the pane open here — still forget the draft.
-    if !open.contains(&Pane::FormatBackground) || app.background.closes != app.session.view.format_background_closes {
+    // A close forgets the draft only for the document it belongs to: another document's pane
+    // drawing its own close count must not discard the first document's open pick.
+    let draft_for_shown = app.background.loaded && app.background.doc == app.session.document_id();
+    if !open.contains(&Pane::FormatBackground) || (draft_for_shown && app.background.closes != app.session.view.format_background_closes) {
         crate::format_background::forget(app);
     }
     let requests = {
