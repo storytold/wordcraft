@@ -7,6 +7,9 @@
 //! reach both, so the copy runs there, through the host spawn the updater already needs
 //! (`--talk-name=org.freedesktop.Flatpak`).
 //!
+//! It runs from [`super::use_font_store`], so the app and `wordcraft-cli` (which the Flatpak
+//! ships too) both do it, whichever starts first.
+//!
 //! The copy only happens while the shared store has no Language packs of its own, never
 //! overwrites anything, never writes to the old store and leaves its files in place.
 //! `settings.json` (the choice to allow downloads) is not copied: the person chooses again for
@@ -16,22 +19,29 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Run by `sh -c` on the host with the old store as `$1` and the shared store as `$2`. It only
-/// reads the old store and only deletes its own staging folder `$2/.wordcraft-migrating`.
+/// The file in the shared store that says the old packs were handled.
+const DONE_FILE: &str = ".wordcraft-private-store-copied";
+
+/// Run by `sh -c` on the host with the old store as `$1`, the shared store as `$2` and the name
+/// of the done file as `$3`. It only reads the old store and only deletes staging folders of its
+/// own, `$2/.wordcraft-migrating.*`.
 ///
-/// The file `.wordcraft-private-store-copied` in the shared store says the old packs were
-/// handled, so later starts stop at once and a pack removed later isn't brought back. Packs are
-/// copied into the staging folder and renamed into place, the folder first: a start that stops
-/// part-way leaves no `language-packs` entry, so the next start tries again, and the installed
-/// record is rebuilt from the pack folders when it is missing. Symlinks are not followed or
-/// copied.
+/// The done file in the shared store says the old packs were handled, so later starts stop at
+/// once and a pack removed later isn't brought back. Each run copies into a staging folder of its
+/// own (so two runs at once never share one) and moves the entries into place without replacing
+/// or nesting into anything, the folder first: a run that stops part-way leaves no
+/// `language-packs` entry, so the next start tries again, and the installed record is rebuilt
+/// from the pack folders when it is missing. A move that is refused, because something else
+/// created the entry meanwhile, is a failure: nothing is marked done and the next start sees the
+/// shared store's own packs. Symlinks are not followed, and none is copied, at any depth. Staging
+/// folders of runs that were killed are removed a day later.
 const SCRIPT: &str = r#"
 src=$1
 dst=$2
 case "$src" in /?*) ;; *) exit 1 ;; esac
 case "$dst" in /?*) ;; *) exit 1 ;; esac
-done_file="$dst/.wordcraft-private-store-copied"
-stage="$dst/.wordcraft-migrating"
+case "$3" in ""|*/*) exit 1 ;; esac
+done_file="$dst/$3"
 [ -e "$done_file" ] && exit 0
 have_dir=0
 have_json=0
@@ -43,18 +53,21 @@ if [ -e "$dst/language-packs" ] || [ -L "$dst/language-packs" ] || [ -e "$dst/la
   : > "$done_file"
   exit 0
 fi
-[ -L "$stage" ] && exit 1
-rm -rf "$stage"
-mkdir "$stage" || exit 1
+find "$dst" -maxdepth 1 -type d -name '.wordcraft-migrating.*' -mmin +1440 -prune -exec rm -rf {} + 2>/dev/null
+stage=$(mktemp -d "$dst/.wordcraft-migrating.XXXXXX") || exit 1
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
 if [ "$have_dir" = 1 ]; then
-  cp -RP "$src/language-packs" "$stage/language-packs" || { rm -rf "$stage"; exit 1; }
-  mv -n "$stage/language-packs" "$dst/language-packs" || { rm -rf "$stage"; exit 1; }
+  cp -RP "$src/language-packs" "$stage/language-packs" || exit 1
+  find "$stage/language-packs" -type l -exec rm -f {} + || exit 1
+  mv -T -n "$stage/language-packs" "$dst/language-packs" || exit 1
+  if [ -e "$stage/language-packs" ]; then exit 1; fi
 fi
 if [ "$have_json" = 1 ]; then
-  cp -P "$src/language-packs.json" "$stage/language-packs.json" || { rm -rf "$stage"; exit 1; }
-  mv -n "$stage/language-packs.json" "$dst/language-packs.json" || { rm -rf "$stage"; exit 1; }
+  cp -P "$src/language-packs.json" "$stage/language-packs.json" || exit 1
+  mv -T -n "$stage/language-packs.json" "$dst/language-packs.json" || exit 1
+  if [ -e "$stage/language-packs.json" ]; then exit 1; fi
 fi
-rm -rf "$stage"
 : > "$done_file"
 "#;
 
@@ -73,7 +86,7 @@ fn store_paths(env: impl Fn(&str) -> Option<OsString>, in_flatpak: bool) -> Opti
 
 fn command(private: &Path, shared: &Path) -> Command {
     let mut cmd = Command::new("flatpak-spawn");
-    cmd.arg("--host").arg("sh").arg("-c").arg(SCRIPT).arg("sh").arg::<&OsStr>(private.as_ref()).arg::<&OsStr>(shared.as_ref());
+    cmd.arg("--host").arg("sh").arg("-c").arg(SCRIPT).arg("sh").arg::<&OsStr>(private.as_ref()).arg::<&OsStr>(shared.as_ref()).arg(DONE_FILE);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     cmd
 }
@@ -81,9 +94,14 @@ fn command(private: &Path, shared: &Path) -> Command {
 /// Copy the old private store's Language packs into the shared store, when this is the Flatpak
 /// and the shared store has none. Call before the font store is opened. A failure is logged and
 /// leaves the old files as they were; the next start tries again.
-pub fn migrate_private_store() {
+pub(super) fn migrate_private_store() {
     let in_flatpak = Path::new("/.flatpak-info").exists();
     let Some((private, shared)) = store_paths(|k| std::env::var_os(k), in_flatpak) else { return };
+    // The shared store is mounted at the old store's path inside the sandbox, so a done file in
+    // it is visible here: nothing to start then.
+    if private.join(DONE_FILE).exists() {
+        return;
+    }
     match command(&private, &shared).output() {
         Ok(out) if out.status.success() => {}
         Ok(out) => log::warn!("couldn't copy the Language packs of the old private font store: {}", String::from_utf8_lossy(&out.stderr).trim()),
@@ -111,8 +129,9 @@ fn store_paths_come_from_the_sandbox_and_host_data_homes() {
 #[test]
 fn the_host_script_copies_packs_once_and_never_overwrites() {
     use std::fs;
+    use std::time::{Duration, SystemTime};
     fn run(private: &Path, shared: &Path) -> bool {
-        Command::new("sh").arg("-c").arg(SCRIPT).arg("sh").arg(private).arg(shared).status().unwrap().success()
+        Command::new("sh").arg("-c").arg(SCRIPT).arg("sh").arg(private).arg(shared).arg(DONE_FILE).status().unwrap().success()
     }
     fn old_store(root: &Path) -> PathBuf {
         let private = root.join("private");
@@ -138,7 +157,7 @@ fn the_host_script_copies_packs_once_and_never_overwrites() {
     assert_eq!(fs::read_to_string(shared.join("language-packs/de-DE/pack.toml")).unwrap(), "old");
     assert!(shared.join("language-packs.json").exists());
     assert!(!shared.join("settings.json").exists());
-    assert!(!shared.join(".wordcraft-migrating").exists());
+    assert_eq!(names(&shared), [DONE_FILE, "language-packs", "language-packs.json"]);
     assert_eq!(names(&private), ["language-packs", "language-packs.json", "settings.json"]);
     // A pack removed from the shared store later isn't brought back.
     fs::remove_dir_all(shared.join("language-packs")).unwrap();
@@ -161,15 +180,45 @@ fn the_host_script_copies_packs_once_and_never_overwrites() {
     assert!(run(&root.join("three/empty"), &shared));
     assert!(!shared.exists());
 
-    // A staging folder left by a stopped run is cleared; only that folder is deleted.
+    // Staging folders of runs that were killed: one from a day or more ago is deleted, a recent
+    // one (maybe a run still going) is left, and nothing else in the shared store is touched.
     let (four, shared) = (root.join("four"), root.join("four/shared"));
     let private = old_store(&four);
-    fs::create_dir_all(shared.join(".wordcraft-migrating/junk")).unwrap();
+    fs::create_dir_all(shared.join(".wordcraft-migrating.old/junk")).unwrap();
+    fs::File::open(shared.join(".wordcraft-migrating.old")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3 * 86_400)).unwrap();
+    fs::create_dir_all(shared.join(".wordcraft-migrating.recent")).unwrap();
     fs::write(shared.join("keep.txt"), "mine").unwrap();
     assert!(run(&private, &shared));
     assert!(shared.join("language-packs/de-DE/pack.toml").exists());
-    assert!(!shared.join(".wordcraft-migrating").exists());
+    assert_eq!(names(&shared), [".wordcraft-migrating.recent", DONE_FILE, "keep.txt", "language-packs", "language-packs.json"]);
     assert_eq!(fs::read_to_string(shared.join("keep.txt")).unwrap(), "mine");
+
+    // A symlink inside a pack is not copied, and not followed.
+    let (five, shared) = (root.join("five"), root.join("five/shared"));
+    let private = old_store(&five);
+    std::os::unix::fs::symlink("/outside/missing", private.join("language-packs/de-DE/linked")).unwrap();
+    std::os::unix::fs::symlink("/", private.join("language-packs/root")).unwrap();
+    assert!(run(&private, &shared));
+    assert_eq!(names(&shared.join("language-packs")), ["de-DE"]);
+    assert_eq!(names(&shared.join("language-packs/de-DE")), ["pack.toml"]);
+    assert_eq!(names(&private.join("language-packs/de-DE")), ["linked", "pack.toml"]);
+
+    // Two runs at once each stage on their own: both succeed or fail whole, never leave a
+    // half-copied `language-packs`, and leave no staging folder.
+    let (six, shared) = (root.join("six"), root.join("six/shared"));
+    let private = old_store(&six);
+    for i in 0..20 {
+        fs::write(private.join(format!("language-packs/de-DE/f{i}")), "x".repeat(1000)).unwrap();
+    }
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| run(&private, &shared));
+        let b = s.spawn(|| run(&private, &shared));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a || b);
+    assert_eq!(names(&shared.join("language-packs/de-DE")).len(), 21);
+    assert!(!names(&shared).iter().any(|n| n.starts_with(".wordcraft-migrating")));
+    assert!(!shared.join("language-packs/language-packs").exists());
 
     let _ = fs::remove_dir_all(&root);
 }

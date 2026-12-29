@@ -19,8 +19,6 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod default_apps;
-#[cfg(target_os = "linux")]
-mod flatpak_store;
 mod launch_profile;
 #[cfg(any(target_os = "macos", test))]
 mod native_menu;
@@ -974,9 +972,6 @@ fn main() -> eframe::Result {
         match launch_profile::current().root() {
             Some(root) => wordcraft_engine::packs::use_font_store_in(root.join("FontStore"), true),
             None => {
-                // The Flatpak's earlier private store is hidden by the shared store's mount.
-                #[cfg(target_os = "linux")]
-                flatpak_store::migrate_private_store();
                 wordcraft_engine::packs::use_font_store(true);
             }
         }

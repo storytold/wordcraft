@@ -21,6 +21,8 @@ use serde::Serialize;
 
 use crate::{CmdError, Session};
 
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+mod flatpak_store;
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
 
@@ -154,9 +156,12 @@ pub fn set_backend(backend: Option<Arc<dyn Backend>>) {
 /// (`user`: an Install click may turn downloading on) or as an agent (the CLI, headless MCP: it
 /// never can). The pack index is the pinned one, or `CRAFT_LANGUAGE_PACK_INDEX` (a URL or a path,
 /// for testing packs before they are published), which the font store reads itself. Returns
-/// whether there is a store folder.
+/// whether there is a store folder. In the Flatpak, the Language packs of its earlier private
+/// store are first copied into the shared one, which the sandbox's mount hides them behind.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn use_font_store(user: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    flatpak_store::migrate_private_store();
     match store::FontStoreBackend::new(user) {
         Some(b) => {
             set_backend(Some(Arc::new(b)));
