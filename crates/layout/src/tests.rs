@@ -7369,7 +7369,10 @@ fn turned_text_in_a_footnote_respects_adjacent_notes() {
     let turned = layout.pages[0].items.iter().find_map(Placed::turned_bounds).unwrap();
     let x = turned.x + turned.w / 2.0;
     // Both notes reach into the gap above the table. Keep the first nearby match.
-    assert_eq!(layout.story_at(0, x, turned.y - 1.5), Some(StoryRef::Part(first)));
+    let first_bottom = crate::hit::page_lines(&layout.pages[0], StoryRef::Part(first))[0].bottom;
+    let gap = turned.y - first_bottom;
+    assert!(gap > 0.0 && gap < 4.0, "gap between notes: {gap}");
+    assert_eq!(layout.story_at(0, x, first_bottom + gap / 2.0), Some(StoryRef::Part(first)));
     assert_eq!(layout.story_at(0, x, turned.y + 1.0), Some(StoryRef::Part(middle)));
     // Below the table a direct hit takes priority over the turned text's allowance.
     let (_, _, _, top) = note_pieces(&layout, last)[0];
