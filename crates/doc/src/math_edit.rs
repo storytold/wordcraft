@@ -407,9 +407,32 @@ fn compatible(r: &MRun, style: TypeStyle) -> bool {
     r.nor == style.nor && !r.lit && style.bold.is_none_or(|b| is_bold(r) == b)
 }
 
+fn aligned_row(row: &[MNode]) -> bool {
+    matches!(row, [MNode::Boxed { .. }, MNode::Run(mark), MNode::Boxed { .. }] if mark.text == "&" && !mark.lit)
+}
+
+/// A hit or an arrow can leave the caret next to the alignment mark itself.
+/// Insert into the adjacent editable side so the mark stays a separate run.
+fn insertion_pos(root: &Arg, pos: &MathPos) -> MathPos {
+    let mut pos = clamp(root, pos);
+    if pos.path.len() < MAX_DEPTH
+        && let Some((&(index, row), parent)) = pos.path.split_last()
+        && let Some(MNode::EqArr { rows }) = arg_at(root, parent).and_then(|a| a.get(index))
+        && let Some(nodes) = rows.get(row)
+        && aligned_row(nodes)
+    {
+        let side = if pos.off < 2 { 0 } else { 2 };
+        if let Some(MNode::Boxed { e }) = nodes.get(side) {
+            pos.path.push((side, 0));
+            pos.off = if pos.off == side { 0 } else { units(e) };
+        }
+    }
+    pos
+}
+
 /// Type `text` at `pos`. Returns the caret after it.
 pub fn insert_text(root: &mut Arg, pos: &MathPos, text: &str, style: TypeStyle) -> MathPos {
-    let pos = clamp(root, pos);
+    let pos = insertion_pos(root, pos);
     let n = text.chars().count();
     if n == 0 {
         return pos;
@@ -460,7 +483,7 @@ fn new_run(text: &str, style: TypeStyle, upright: bool) -> MRun {
 /// Insert structures at `pos`. The caret goes to the first empty argument inside them, or after
 /// them.
 pub fn insert_nodes(root: &mut Arg, pos: &MathPos, nodes: Arg) -> MathPos {
-    let pos = clamp(root, pos);
+    let pos = insertion_pos(root, pos);
     let count = nodes.len();
     let total = units(&nodes);
     let Some(a) = arg_at_mut(root, &pos.path) else { return pos };
@@ -852,6 +875,15 @@ pub fn move_vertical(root: &Arg, pos: &MathPos, up: bool) -> Option<MathPos> {
             let target = child(node, t)?;
             let mut path = pos.path.get(..level)?.to_vec();
             path.push((j, t));
+            if let MNode::EqArr { rows } = node
+                && rows.get(c).is_some_and(|row| aligned_row(row))
+                && aligned_row(target)
+                && let Some(&(side, 0)) = pos.path.get(level + 1)
+                && let Some(MNode::Boxed { e }) = target.get(side)
+            {
+                path.push((side, 0));
+                return Some(MathPos { path, off: pos.off.min(units(e)) });
+            }
             let off = if level + 1 == pos.path.len() { pos.off.min(units(target)) } else { units(target) };
             return Some(MathPos { path, off });
         }
@@ -1438,7 +1470,7 @@ fn apply_equation_array_action(rows: &mut Vec<Arg>, caret: usize, action: &str, 
             // Plain stacks and free-form rows still get a single empty argument.
             let mut pos = here(at);
             let row = match rows.get(caret).map(Vec::as_slice) {
-                Some([MNode::Boxed { .. }, MNode::Run(mark), MNode::Boxed { .. }]) if mark.text == "&" && !mark.lit => {
+                Some(row) if aligned_row(row) => {
                     pos.path.push((0, 0));
                     vec![MNode::Boxed { e: Vec::new() }, MNode::Run(MRun::new("&")), MNode::Boxed { e: Vec::new() }]
                 }
@@ -1450,7 +1482,12 @@ fn apply_equation_array_action(rows: &mut Vec<Arg>, caret: usize, action: &str, 
         "eqarr.deleteRow" if rows.len() > 1 => {
             let index = caret.min(rows.len() - 1);
             rows.remove(index);
-            here(index.min(rows.len() - 1))
+            let remaining = index.min(rows.len() - 1);
+            let mut pos = here(remaining);
+            if rows.get(remaining).is_some_and(|row| aligned_row(row)) && pos.path.len() < MAX_DEPTH {
+                pos.path.push((0, 0));
+            }
+            pos
         }
         _ => inner,
     }
@@ -1734,6 +1771,27 @@ mod tests {
         let _ = build_up(&mut eq, &p, false);
         assert!(number_equation(&mut eq));
         assert_eq!(lin(&eq), "E=mc^2#(1)");
+    }
+
+    #[test]
+    fn aligned_rows_keep_the_editable_sides_after_movement_and_deletion() {
+        let row = |left, right| vec![MNode::Boxed { e: parse_linear(left) }, MNode::Run(MRun::new("&")), MNode::Boxed { e: parse_linear(right) }];
+        let mut eq = vec![MNode::EqArr { rows: vec![row("x", "=4"), row("abc", "=2")] }];
+        let left = MathPos::new(vec![(0, 0), (0, 0)], 1);
+        let down = move_vertical(&eq, &left, false).unwrap();
+        assert_eq!(down, MathPos::new(vec![(0, 1), (0, 0)], 1));
+        assert_eq!(move_vertical(&eq, &down, true), Some(left.clone()));
+        let right = MathPos::new(vec![(0, 1), (2, 0)], 2);
+        assert_eq!(move_vertical(&eq, &right, true).unwrap().path, vec![(0, 0), (2, 0)]);
+        let boundary = move_right(&eq, &left).unwrap();
+        let typed = insert_text(&mut eq, &boundary, "z", TypeStyle::default());
+        assert_eq!(typed.path, left.path);
+        let after = apply_structure(&mut eq, &right, 0, "eqarr.deleteRow").unwrap();
+        assert_eq!(after.path, left.path);
+        insert_text(&mut eq, &after, "y", TypeStyle::default());
+        let Some(MNode::EqArr { rows }) = eq.first() else { panic!() };
+        assert!(aligned_row(&rows[0]));
+        assert_eq!(lin(arg_at(&eq, &left.path).unwrap()), "yxz");
     }
 
     #[test]
