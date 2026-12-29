@@ -496,3 +496,15 @@ fn missing_calibri_without_carlito_reports_the_drawn_fallback() {
     assert!(!crate::word::metric_compatible(word, &resolved.face.family));
     assert!(db.has_family(&resolved.face.family), "the notice names the face actually drawn");
 }
+
+#[test]
+fn adding_a_new_face_invalidates_cached_misses_once() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let before = db.generation();
+    let font = hint_reliant_font(660);
+    assert!(db.add_font(font.clone()) > 0);
+    let after = db.generation();
+    assert_ne!(before, after);
+    assert_eq!(db.add_font(font), 0);
+    assert_eq!(db.generation(), after);
+}

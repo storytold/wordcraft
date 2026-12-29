@@ -153,7 +153,11 @@ impl FontDb {
     /// Add a user font (TTF/OTF/TTC bytes). Returns the number of faces added (0 if unparseable or
     /// every face was already present).
     pub fn add_font(&self, bytes: Vec<u8>) -> usize {
-        self.add_fonts(vec![(bytes, None)])
+        let added = self.add_fonts(vec![(bytes, None)]);
+        if added > 0 {
+            self.fonts_changed();
+        }
+        added
     }
 
     /// Add the faces of several font files at once: lookups see all of them or none, never a
