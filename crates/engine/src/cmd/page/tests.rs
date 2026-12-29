@@ -653,6 +653,15 @@ fn repagination_during_shared_footer_edit_preserves_active_section() {
     let secs = s.doc.sections();
     assert_eq!((secs[0].1.page_num_format, secs[0].1.page_num_start), (NumFormat::Decimal, None));
     assert_eq!((secs[1].1.page_num_format, secs[1].1.page_num_start), (NumFormat::LowerRoman, Some(10)));
+
+    // Previous starts in the active section even though both sections share the footer.
+    let story = s.sel.focus.story;
+    s.run("hf.previous", &json!({})).unwrap();
+    assert_eq!(section_index_of_focus(&s), 0);
+    assert_eq!(s.sel.focus.story, story);
+    s.run("hf.next", &json!({})).unwrap();
+    assert_eq!(section_index_of_focus(&s), 1);
+    assert_eq!(s.layout().pages[s.page_hint].section, 1);
 }
 
 /// Section commands follow the page whose header or footer is open, not the body caret's section.

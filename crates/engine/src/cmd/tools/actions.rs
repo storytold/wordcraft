@@ -256,8 +256,10 @@ pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
         Some(PartKind::Footer) => false,
         _ => return Err(CmdError::Disabled("edit a header or footer first".into())),
     };
-    let section = crate::cmd::page::hf_section_of_focus(s);
     let layout = s.layout();
+    // A taller shared footer can push the active section off the hinted page.
+    // Prefer its recorded section while that section still uses this story.
+    let section = crate::cmd::page::section_of_part(s, cur);
     let shown = |p: &wordcraft_layout::Page| if header { p.header_story } else { p.footer_story };
     let slot = layout.pages.get(s.page_hint).filter(|p| p.section == section && shown(p) == Some(cur)).map(|p| p.hf_slot);
     // Stay in the same slot if the adjacent section actually shows it. Otherwise take
