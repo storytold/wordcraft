@@ -15668,6 +15668,38 @@ fn no_balloons_without_anchored_comments() {
     assert_eq!(l.pages[0].markup, 0.0);
 }
 
+/// #12475: only the pages that actually show comments have a shaded margin.
+/// The background has to be drawn before the leaders and the white cards.
+#[test]
+fn print_markup_shades_the_margin_behind_the_comment_cards_only() {
+    use display::Draw;
+    crate::test_fonts();
+    let mut doc = Document::from_text("First\nSecond\nUnmarked");
+    para_props(&mut doc, 2).page_break_before = Some(true);
+    comment_on(&mut doc, 0, 0, 5, "Reviewer", "Check", None);
+    comment_on(&mut doc, 1, 0, 6, "Reviewer", "Check again", None);
+    let plain = lay(&doc);
+    let marked = balloon_layout(&doc);
+    assert_eq!(marked.pages.len(), plain.pages.len());
+    let width = plain.pages[0].w;
+    let draws = |page| display::page_display(&doc, page, &display::DisplayOptions::default());
+    let background = |d: &Draw| {
+        matches!(d, Draw::Fill { rect, color: wordcraft_doc::Rgb(r, g, b), .. }
+        if rect.x == width && rect.right() == marked.pages[0].w && rect.y == 0.0 && rect.bottom() == marked.pages[0].h
+        && r == g && g == b && *r < u8::MAX && *r > u8::MAX / 2)
+    };
+    let items = draws(&marked.pages[0]);
+    assert_eq!(items.iter().filter(|d| background(d)).count(), 1, "one margin shared by both comments");
+    let margin = items.iter().position(background).unwrap();
+    let leader = items.iter().position(|d| matches!(d, Draw::Line { x0, x1, .. } if *x0 == width && *x1 > width)).unwrap();
+    let card =
+        items.iter().position(|d| matches!(d, Draw::Fill { rect, color, .. } if rect.x > width && *color == wordcraft_doc::Rgb::WHITE)).unwrap();
+    assert!(margin < leader && margin < card);
+    assert_eq!(marked.pages[1].w, marked.pages[0].w);
+    assert!(!draws(&marked.pages[1]).iter().any(background));
+    assert!(!draws(&plain.pages[0]).iter().any(background));
+}
+
 /// Hostile comments: parent cycles, a missing text part, and far more comments than fit beside
 /// one page. Nothing panics or hangs, and the cards stay on the page.
 #[test]
