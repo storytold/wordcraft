@@ -2539,6 +2539,20 @@ fn indic_viramas_and_nuktas_stay_inside_words_for_caret_and_selection() {
         run(&mut s, "select.word", json!({}));
         assert_eq!(s.selected_text().trim_end(), word, "Select Word includes the marks in {word}");
     }
+
+    // Bengali nukta is a combining mark too, so Ctrl+Right crosses it inside its word.
+    let bengali = "ক\u{09BC} next";
+    let mut s = typed(bengali);
+    s.sel = crate::Selection::caret(Pos::body(0, "ক".len()));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "ক\u{09BC} ".len()));
+
+    // U+0984 is unassigned and remains a word boundary between its neighbors.
+    let separated = "left\u{0984}right";
+    let mut s = typed(separated);
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "left".len()));
 }
 
 /// Arabic vowel and Quranic marks are individually editable without retyping their base (#4757).
