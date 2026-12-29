@@ -107,7 +107,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
                 let Some(align @ (Align::Left | Align::Center | Align::Right)) = existing.props.align else { return None };
                 // Older galleries explicitly bolded both numbers. Accept that exact
                 // pattern too and carry the weight over to the requested format.
-                [(false, false), (true, false), (true, true)].into_iter().find_map(|(total, bold)| {
+                [(false, false), (false, true), (true, false), (true, true)].into_iter().find_map(|(total, bold)| {
                     let mut p = page_number_paragraph(style, align, total, bold).ok()?;
                     if p.objects.len() != existing.objects.len() {
                         return None;

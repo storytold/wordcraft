@@ -349,6 +349,11 @@ fn changing_the_gallery_preserves_bold_page_fields_in_older_documents() {
         let p = s.doc.para(story, &Path::top(0)).unwrap();
         assert_eq!(p.props.align, Some(Align::Right));
         assert_eq!(p.props_of_char(0).bold, Some(true));
+        s.run("insert.pageNumber", &json!({"align": "left", "format": "x of y"})).unwrap();
+        assert_eq!(fields(&s.doc, story, "NUMPAGES"), 1);
+        let p = s.doc.para(story, &Path::top(0)).unwrap();
+        assert_eq!(p.props.align, Some(Align::Left));
+        assert!(p.objects_with_offsets().all(|(off, _)| p.props_of_char(off).bold == Some(true)));
     }
 }
 
