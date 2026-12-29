@@ -321,6 +321,14 @@ fn hidden_page_answers_document_requests_without_a_frame() {
         tx.send(req).unwrap();
         reply
     };
+    // Simulate a font-generation change without mutating the process-wide font database.
+    let cached = a.session.layout();
+    a.font_generation = wordcraft_fonts::FontDb::global().generation().wrapping_sub(1);
+    let first = queue("document.inspect", json!({}));
+    a.run_hidden_page_requests(&ctx);
+    assert_eq!(first.try_recv().unwrap()["ok"], true);
+    assert!(!std::sync::Arc::ptr_eq(&cached, &a.session.layout()));
+
     let write = queue("engine.execute", json!({"command": "text.insert", "params": {"text": "Hidden"}}));
     let capture = queue("ui.screenshot", json!({}));
     let read = queue("engine.execute", json!({"command": "document.text"}));

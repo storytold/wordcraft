@@ -52,6 +52,9 @@ impl WordApp {
     pub fn run_hidden_page_requests(&mut self, ctx: &egui::Context) {
         self.settle_saves();
         self.drain_inbox();
+        // Font loading can finish after the browser suspended paint frames.
+        // Invalidate layout before answering the first document inspection.
+        self.watch_fonts(ctx);
         if let Some(mut channel) = self.control.take() {
             self.dispatch_requests(ctx, &mut channel);
             self.control = Some(channel);
