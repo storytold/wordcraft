@@ -45,6 +45,43 @@ fn cap(s: &Session, block: usize) -> (u8, bool, f32, Option<String>) {
 }
 
 #[test]
+fn drop_cap_none_overrides_only_the_selected_inherited_caps() {
+    for off in [json!({"position": "none"}), json!({"lines": 0})] {
+        let mut s = inherited_caps();
+        // A direct cap over a style and one with no style cap to fall back to.
+        for i in [1, 2] {
+            s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.drop_cap = Some(2);
+        }
+        s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(2, 5)})).unwrap();
+        let before = s.doc.clone();
+        let outside = cap(&s, 3);
+        s.run("insert.dropCap", &off).unwrap();
+        for i in 0..3 {
+            assert_eq!(cap(&s, i).0, 0, "paragraph {i} still has a drop cap after {off}");
+        }
+        assert_eq!(s.doc.para_at(&Pos::body(2, 0)).unwrap().props.drop_cap, None);
+        assert_eq!(cap(&s, 3), outside);
+        assert_eq!(s.doc.styles, before.styles);
+        let cleared = s.doc.clone();
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc, before);
+        s.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc, cleared);
+    }
+}
+
+#[test]
+fn inherited_cap_can_be_removed_even_when_a_new_one_cannot_be_applied() {
+    let mut s = inherited_caps();
+    s.doc.insert_text(&Pos::body(0, 0), " ", &Default::default()).unwrap();
+    assert_eq!(s.why_disabled("insert.dropCap"), None);
+    assert!(s.run("insert.dropCap", &json!({"position": "margin"})).is_err());
+    s.run("insert.dropCap", &json!({"position": "none"})).unwrap();
+    assert_eq!(cap(&s, 0).0, 0);
+    assert!(s.why_disabled("insert.dropCap").is_some());
+}
+
+#[test]
 fn drop_cap_keep_preserves_inherited_options_across_position_changes() {
     let mut s = inherited_caps();
     s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(2, 5)})).unwrap();

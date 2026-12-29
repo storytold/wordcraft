@@ -2178,6 +2178,80 @@ fn dismissing_a_dialog_from_non_canvas_control_returns_keyboard_focus_to_page() 
     assert_eq!(body_of(h.state()), "!?", "typing reached the document canvas after Cancel");
 }
 
+/// #4076: a modeless form must leave the page usable even after its list has taken the keyboard.
+#[test]
+fn a_page_click_beside_cross_reference_moves_the_caret_but_font_blocks_it() {
+    use craft::ui::runtime::overlay::{OpenFilter, any_open};
+    use egui::{Event, Key, PointerButton, accesskit::Role};
+
+    let doc = wordcraft_doc::Document::from_text("Juniper\nBefore the bend");
+    let mut app = WordApp::new(Session::new(doc), crate::Services::default());
+    app.run("styles.apply", json!({"style": "Heading 1"})).unwrap();
+    app.run("view.zoom", json!({"value": 150})).unwrap(); // Leave the text to the left of both forms.
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(0.1).build_eframe(|_| app);
+    h.run_steps(6);
+
+    let target = Pos::body(1, 2);
+    let c = h.state_mut().session.layout().caret(&target).expect("caret in Before");
+    let at = crate::canvas::page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).unwrap();
+    let click = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.event(Event::PointerMoved(at));
+        h.step();
+        h.event(button(true));
+        h.step();
+        let origin = h.ctx.input(|i| i.pointer.press_origin()).expect("the press reached egui");
+        assert_eq!(crate::canvas::pos_from_screen(h.state_mut(), origin).as_ref(), Some(&target), "same text under the press");
+        let page_pressed = h.state().canvas.drag_selecting();
+        h.event(button(false));
+        h.run_steps(3);
+        assert!(!h.ctx.input(|i| i.pointer.primary_down()), "the button was released");
+        page_pressed
+    };
+
+    // Prove this click places a caret, then move away so a blocked click cannot pass.
+    assert!(click(&mut h), "the unobstructed page took the press");
+    let landed = h.state().session.sel.clone();
+    assert!(landed.is_collapsed() && landed.focus == target);
+    h.key_press(Key::ArrowRight);
+    h.run_steps(3);
+    let start = h.state().session.sel.clone();
+    assert_ne!(start.focus, target);
+
+    h.state_mut().run("format.fontDialog", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(at.x < h.get_by_role_and_label(Role::Dialog, "Font").rect().left());
+    assert!(any_open(&h.ctx, OpenFilter::Modal), "Font has a modal layer");
+    assert!(!click(&mut h), "Font blocks the page press");
+    assert_eq!(h.state().session.sel, start);
+    assert!(is_open(h.state(), "font"));
+    press(&mut h, "Cancel");
+    assert!(!is_open(h.state(), "font"));
+
+    h.state_mut().run("insert.crossReference", json!({})).unwrap();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::ListItem, "Juniper").click();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::ListItem, "Juniper").is_focused());
+    assert!(!h.state().canvas.focused(&h.ctx));
+    assert!(at.x < h.get_by_role_and_label(Role::Dialog, "Cross-reference").rect().left());
+    assert_eq!(h.state().session.sel, start);
+    let page_pressed = click(&mut h);
+    assert!(is_open(h.state(), "crossReference"), "the form stays open beside the document");
+    let host_modal = h.state().modal_open();
+    let layer_modal = any_open(&h.ctx, OpenFilter::Modal);
+    let row_focused = h.get_by_role_and_label(Role::ListItem, "Juniper").is_focused();
+    let page_focused = h.state().canvas.focused(&h.ctx);
+    assert_eq!(h.state().session.sel, landed, "modal: host={host_modal}, layer={layer_modal}; page press={page_pressed}; row focus={row_focused}");
+    assert!(page_focused && !row_focused, "caret moved, but focus: row={row_focused}, page={page_focused}");
+
+    assert!(!body_of(h.state()).contains('x'), "the text has no x yet");
+    h.event(Event::Text("x".into()));
+    h.run_steps(2);
+    assert!(body_of(h.state()).contains('x'), "typing after the page click reaches the document");
+    assert!(is_open(h.state(), "crossReference"), "the form is still open after typing");
+}
+
 /// Which dialogs leave the window working (#3859, Word for Mac 16.114.1): `shows_modal` and
 /// `modal_open` agree with it for each.
 #[test]
@@ -2310,6 +2384,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         "enclose",
         "phonetic",
         "asianTypography",
+        "paragraphSort",
         "tabs",
         "borders",
         "pageBorders",
@@ -2359,7 +2434,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         assert!(is_open(&a, "find"), "{name} opens the one Find and Replace dialog");
     }
     // Needs a selected chart: nothing opens without one.
-    for name in ["changeChartType", "chartData", "nonsense"] {
+    for name in ["changeChartType", "chartData", "chartTitle", "nonsense"] {
         let mut a = app_with("x");
         assert!(super::open(&mut a, name, &json!({})).is_none(), "{name}: no dialog");
         assert!(open_keys(&a).is_empty(), "{name}: nothing is open");
@@ -3801,4 +3876,22 @@ fn modify_style_for_new_documents_with_a_read_only_template() {
     assert!(is_open(h.state(), "modifyStyle"), "the dialog stays open");
     let fields = fields_of(h.state(), "modifyStyle");
     assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
+}
+
+#[test]
+fn special_characters_uses_the_dialog_width_for_names_and_shortcuts() {
+    let mut h = app_harness(app_with("Text"));
+    h.run_steps(3);
+    super::open(h.state_mut(), "specialCharacters", &json!({})).unwrap();
+    h.run_steps(5);
+    use egui::accesskit::Role;
+    let dialog = h.get_by_role_and_label(Role::Dialog, "Symbol").rect();
+    let table = h.get_by_role_and_label(Role::Table, "Special Characters").rect();
+    let names = h.get_by_role_and_label(Role::ColumnHeader, "Special Characters").rect();
+    let shortcuts = h.get_by_role_and_label(Role::ColumnHeader, "Shortcut key:").rect();
+    assert!(dialog.contains_rect(table) && table.contains_rect(shortcuts));
+    assert!(names.right() <= shortcuts.left());
+    let left = table.left() - dialog.left();
+    let right = dialog.right() - table.right();
+    assert!(right <= left * 2.0, "table {table:?} leaves unused space in {dialog:?}");
 }
