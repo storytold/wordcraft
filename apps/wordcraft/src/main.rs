@@ -243,16 +243,12 @@ fn prefs_enabled() -> bool {
     std::env::var_os("WORDCRAFT_NO_PREFS").is_none()
 }
 
-fn load_prefs(app: &mut WordApp) {
-    if !prefs_enabled() {
-        return;
-    }
-    if let Some(p) = prefs_path()
-        && let Ok(bytes) = std::fs::read(&p)
-        && let Some(ui) = UiState::from_json(&bytes)
-    {
-        app.apply_prefs(ui);
-    }
+/// Compare future changes against the exact settings this window loaded. Another
+/// process may change the file during startup. Capture the baseline before migration.
+fn load_prefs(app: &mut WordApp, saved: UiState) -> Option<serde_json::Value> {
+    let baseline = serde_json::to_value(&saved).ok();
+    app.apply_prefs(saved);
+    baseline
 }
 
 /// Fonts the user added (#582) live in `fonts` in the settings folder: load them, and store fonts
@@ -335,10 +331,12 @@ impl prefs_saver::Store for AppPrefs<'_> {
         // Preserve top-level settings written by newer versions. The initial
         // comparison uses only settings this version knows how to edit.
         let mut disk: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        disk.as_object_mut()?.remove("dark");
+        let settings = disk.as_object_mut()?;
+        settings.remove("dark");
+        settings.remove("interfaceSize");
         let known = serde_json::to_value(UiState::from_json(&bytes)?).ok()?;
         for (key, value) in known.as_object()? {
-            disk.as_object_mut()?.insert(key.clone(), value.clone());
+            settings.insert(key.clone(), value.clone());
         }
         Some(disk)
     }
@@ -346,14 +344,6 @@ impl prefs_saver::Store for AppPrefs<'_> {
         let path = self.path.as_deref().ok_or("no settings folder")?;
         store_prefs(path, bytes)
     }
-}
-
-/// `ui.json` at `path` as this WordCraft reads it and would write it back: settings it only reads
-/// to migrate them (the old dark-mode switch) or doesn't know (a newer version's) are left out,
-/// so a save never brings them back.
-fn read_prefs_as_saved(path: &std::path::Path) -> Option<serde_json::Value> {
-    let ui = UiState::from_json(&std::fs::read(path).ok()?)?;
-    serde_json::to_value(ui).ok()
 }
 
 /// One frame's part in saving the preferences as they change (#5740): the check, when due, and
@@ -639,7 +629,7 @@ fn main() -> eframe::Result {
             session.system_region = region;
             let mut app = WordApp::new(session, services(file_dialog, &cc.egui_ctx));
             app.set_startup_update_check(true);
-            load_prefs(&mut app);
+            let baseline = saved.and_then(|ui| load_prefs(&mut app, ui));
             // After the preferences, so the reason it gives is in the interface language.
             if updates_unsafe {
                 app.disable_self_update();
@@ -697,7 +687,7 @@ fn main() -> eframe::Result {
             // reading is this run's to save.
             let saver = if prefs_enabled() {
                 let mut store = AppPrefs { app: &app, path: prefs_path() };
-                let start = store.path.as_deref().and_then(read_prefs_as_saved).or_else(|| prefs_saver::Store::current(&mut store));
+                let start = baseline.or_else(|| prefs_saver::Store::current(&mut store));
                 start.map(|v| prefs_saver::PrefsSaver::new(v, std::time::Instant::now()))
             } else {
                 None
@@ -838,10 +828,10 @@ mod launch_arg_tests {
 
 #[cfg(test)]
 mod prefs_tests {
-    use super::{AppPrefs, Services, Session, UiState, WordApp, prefs_saver, read_prefs_as_saved, save_changed_prefs, write_prefs};
+    use super::{AppPrefs, Services, Session, UiState, WordApp, load_prefs, prefs_saver, save_changed_prefs, write_prefs};
     use prefs_saver::Store;
 
-    /// One frame as the desktop app runs its saver part (`App::logic` → [`save_changed_prefs`]),
+    /// One frame as the desktop app runs its saver part (`App::ui` → [`save_changed_prefs`]),
     /// at `now`, with `events` as its input; the wake-up it asked for, if any.
     fn frame(
         ctx: &egui::Context,
@@ -910,17 +900,41 @@ mod prefs_tests {
     fn a_migrated_setting_is_saved_and_the_old_key_goes() {
         let dir = temp("migrate");
         let path = dir.join("ui.json");
-        std::fs::write(&path, br#"{"dark": true, "recent": [], "futureSetting": 42}"#).unwrap();
+        std::fs::write(&path, br#"{"dark": true, "interfaceSize": 125, "uiScale": "auto", "recent": [], "futureSetting": 42}"#).unwrap();
         let ctx = egui::Context::default();
         let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
-        app.apply_prefs(UiState::from_json(&std::fs::read(&path).unwrap()).unwrap());
+        let baseline = load_prefs(&mut app, UiState::from_json(&std::fs::read(&path).unwrap()).unwrap()).unwrap();
         let t0 = std::time::Instant::now();
-        let mut saver = prefs_saver::PrefsSaver::new(read_prefs_as_saved(&path).unwrap(), t0);
+        let mut saver = prefs_saver::PrefsSaver::new(baseline, t0);
         frame(&ctx, &mut saver, &app, &path, t0 + prefs_saver::INTERVAL, Vec::new());
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["theme"], serde_json::json!(app.ui.theme), "{saved}");
         assert!(saved.get("dark").is_none(), "{saved}");
+        assert!(saved.get("interfaceSize").is_none(), "{saved}");
+        assert_eq!(saved["uiScale"], "auto");
         assert_eq!(saved["futureSetting"], 42);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_windows_change_during_startup_survives_the_first_save() {
+        let dir = temp("startup");
+        let path = dir.join("ui.json");
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        let mut settings = serde_json::to_value(app.prefs()).unwrap();
+        settings["checkSpelling"] = serde_json::json!(true);
+        let loaded = UiState::from_json(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        // Another window saves after this one has read the file, before it creates its saver.
+        settings["checkSpelling"] = serde_json::json!(false);
+        std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let baseline = load_prefs(&mut app, loaded).unwrap();
+        assert!(app.session.view.proofing);
+        let mut saver = prefs_saver::PrefsSaver::new(baseline, std::time::Instant::now());
+        app.session.author = "Local edit".into();
+        saver.flush(&mut AppPrefs { app: &app, path: Some(path.clone()) });
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["checkSpelling"], false);
+        assert_eq!(saved["author"], "Local edit");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
