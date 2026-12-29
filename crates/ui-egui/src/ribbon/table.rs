@@ -159,6 +159,8 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
         let codec = NumberCodec::new(env_units.length_reader(units), 2).fixed();
         let out = NumberField::length(label, Bind::given(Some(f64::from(value))), units)
             .range(CELL_SIZE_RANGE)
+            // A width or height outside the range is shown as it is: showing the tab edits nothing (#3943).
+            .clamp_display(false)
             .edit_target((&app.session.sel.anchor, &app.session.sel.focus))
             .codec(codec.clone())
             .commit_typed(true)
