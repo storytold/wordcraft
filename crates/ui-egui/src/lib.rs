@@ -290,8 +290,8 @@ pub const DEFAULT_TAB: &str = "Home";
 
 /// Most recent documents kept (File › Options › Advanced offers 0–50, as Word does).
 pub const MAX_RECENT: usize = 50;
-/// Most custom dictionary words read back from `ui.json`.
-pub const MAX_DICTIONARY: usize = 10_000;
+/// Keep the browser's restore limit in sync with what dictionary import can save.
+pub const MAX_DICTIONARY: usize = wordcraft_engine::custom_dict::MAX_CUSTOM_WORDS;
 /// Fonts kept under Recently Used Fonts, about as many as Word shows.
 pub const MAX_RECENT_FONTS: usize = 10;
 /// The longest family name Recently Used Fonts keeps, the longest `format.font` accepts.
