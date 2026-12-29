@@ -3477,3 +3477,23 @@ fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
     assert_eq!(widths(h.state()), before, "the column keeps its width");
     assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 }
+
+#[test]
+fn cover_menu_explains_the_missing_title_and_uses_it_once_set() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Body")), crate::Services::default());
+    let mut h = tab_harness(app, "Insert");
+    let choice = "From document properties";
+    click_button(&mut h, "Cover Page");
+    let row = h.get(menu_row(choice));
+    assert!(row.accesskit_node().is_disabled());
+    assert!(row.accesskit_node().description().is_some_and(|s| s.contains("File")));
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 3);
+    h.state_mut().run("file.properties", json!({"title":"Study"})).unwrap();
+    click_button(&mut h, "Cover Page");
+    click_row(&mut h, choice);
+    let doc = &h.state().session.doc;
+    let first = doc.para_at(&doc.start_of(wordcraft_doc::StoryRef::Body)).unwrap();
+    assert_eq!(first.plain_text().trim(), "Study");
+    assert_eq!(first.props.align, Some(wordcraft_doc::props::Align::Center));
+}
