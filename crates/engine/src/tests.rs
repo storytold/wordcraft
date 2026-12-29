@@ -19650,14 +19650,18 @@ fn export_copy_keeps_distinct_missing_names() {
     let source = temp.0.join("Report.txt");
     let copy = temp.0.join("report.txt");
     std::fs::write(&source, "saved").unwrap();
-    if copy.exists() {
-        return;
-    }
+    let folded = copy.exists();
     let mut s = Session::new(wordcraft_doc::Document::new());
     run(&mut s, "file.open", json!({"path": source}));
     std::fs::remove_file(&source).unwrap();
-    run(&mut s, "file.saveAs", json!({"path": copy, "copy": true}));
-    assert!(copy.exists() && !source.exists());
+    let result = s.run("file.saveAs", &json!({"path": copy, "copy": true}));
+    if folded {
+        assert!(result.unwrap_err().to_string().contains("working document"));
+        assert!(!copy.exists());
+    } else {
+        result.unwrap();
+        assert!(copy.exists() && !source.exists());
+    }
 }
 
 #[cfg(any(unix, windows))]

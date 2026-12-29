@@ -282,18 +282,25 @@ mod native {
         Ok(())
     }
 
+    fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    }
+
     // Never unlink the public name after a separate identity check. Move
     // the entry into the pinned private directory and inspect what moved.
-    fn withdraw_link(target: &Path, private: &Path, owned: (u64, u64)) -> io::Result<()> {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        let move_exclusive = |from: &Path, to: &Path| renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from);
+    fn withdraw_new(target: &Path, stage: &Path, owned: (u64, u64)) -> io::Result<()> {
+        let linked = owns(stage, owned);
+        let rollback = stage.with_file_name("rollback");
+        let private = if linked { rollback.as_path() } else { stage };
         if !owns(target, owned) {
             return Ok(());
         }
         move_exclusive(target, private)?;
         if owns(private, owned) {
-            // The original staging link is retained on a failed publication.
-            return fs::remove_file(private);
+            // A rename consumed the staging name. Keep the withdrawn file
+            // there, including late writes. Only discard a redundant link.
+            return if linked && owns(stage, owned) { fs::remove_file(private) } else { Ok(()) };
         }
         // A successor won the race. Restore it without replacing a newer
         // arrival. If that fails, leave it intact for recovery.
@@ -415,13 +422,19 @@ mod native {
                     }
                 })?;
             } else {
-                // Linking the open descriptor publishes exactly these bytes and atomically
-                // refuses an intervening entry. A substituted staging name is never used.
+                // Prefer publishing the descriptor. Filesystems such as FAT
+                // refuse hard links but support an exclusive rename from the
+                // private stage. Neither operation replaces a late arrival.
                 use rustix::fs::{AtFlags, CWD, linkat};
                 let descriptor = format!("/proc/self/fd/{}", file.as_raw_fd());
-                linkat(CWD, descriptor.as_str(), directory, name, AtFlags::SYMLINK_FOLLOW).map_err(io::Error::from)?;
+                if let Err(err) = linkat(CWD, descriptor.as_str(), directory, name, AtFlags::SYMLINK_FOLLOW) {
+                    if !matches!(err, rustix::io::Errno::PERM | rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) || !owns(&temporary, owned) {
+                        return Err(err.into());
+                    }
+                    move_exclusive(&temporary, &target)?;
+                }
                 if !selected() {
-                    withdraw_link(&target, &temporary.with_file_name("rollback"), owned)?;
+                    withdraw_new(&target, &temporary, owned)?;
                     return Err(io::Error::other("The selected output changed during publication"));
                 }
             }
@@ -819,13 +832,31 @@ mod native {
                     fs::remove_file(&target).unwrap();
                     fs::write(&target, b"successor").unwrap();
                 }
-                withdraw_link(&target, &rollback, owned).unwrap();
+                withdraw_new(&target, &stage, owned).unwrap();
                 assert!(!rollback.exists());
                 assert_eq!(target.exists(), replaced);
                 if replaced {
                     assert_eq!(fs::read(target).unwrap(), b"successor");
                 }
             }
+        }
+
+        #[test]
+        fn exclusive_publication_preserves_arrivals_and_withdraws_without_a_hard_link() {
+            let root = Fixture::new();
+            let stage = root.path("stage");
+            let target = root.path("target");
+            fs::write(&stage, b"ours").unwrap();
+            let owned = identity(&fs::metadata(&stage).unwrap());
+            fs::write(&target, b"arrival").unwrap();
+            assert!(move_exclusive(&stage, &target).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"arrival");
+            fs::remove_file(&target).unwrap();
+            move_exclusive(&stage, &target).unwrap();
+            fs::write(&target, b"late edit").unwrap();
+            withdraw_new(&target, &stage, owned).unwrap();
+            assert!(!target.exists());
+            assert_eq!(fs::read(&stage).unwrap(), b"late edit");
         }
 
         #[test]
