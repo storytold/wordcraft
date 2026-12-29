@@ -362,7 +362,7 @@ The layout used for stored page numbers omits hidden text and does not depend on
 
 ## Revision history
 
-> 2026-12-29 · Documents that omit `w:pPrDefault` now use WordCraft's application paragraph defaults during style resolution (8 pt after, 1.15 line spacing), while a plain open and save keeps the omitted element omitted (#12474). Source-format adoption and template application keep those effective defaults, and Fit One Page scales and stores them when spacing is reduced. The regression tests check omitted, edited and explicit defaults, adoption, template application and Fit One Page.
+> 2026-12-29 · Documents that omit `w:pPrDefault` now use WordCraft's application paragraph defaults during style resolution (8 pt after, 1.15 line spacing), while a plain open and save keeps the omitted element omitted (#12474). Source-format adoption and template application keep those effective defaults, and Fit One Page scales and stores them when spacing is reduced; saving the document keeps those edited defaults. The regression tests check omitted, edited and explicit defaults, adoption, template application, and Fit One Page through a DOCX save and reopen.
 
 > 2026-12-28 · In the mode 14 cases reported in #6830, a three-line continuation now splits two and one before a continuous section break. A following line sits under the third line. A new two-line paragraph stays together when it starts in the second column. The separate spacing issue is tracked in #6833.
 
