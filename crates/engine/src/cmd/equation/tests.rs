@@ -1297,3 +1297,21 @@ fn bold_range_respects_fraction_arguments_and_rejects_stale_positions() {
     s.run("equation.boldRange", &across).unwrap();
     assert!(runs_bold(&s.doc, &at).iter().all(|r| r.1));
 }
+
+#[test]
+fn bold_range_respects_formatting_only_protection() {
+    for value in [true, false] {
+        let mut s = session();
+        s.run("insert.equation", &json!({"linear":"abc"})).unwrap();
+        let mut args = json!({"anchor":{"off":0}, "focus":{"off":2}, "value":true});
+        if !value {
+            s.run("equation.boldRange", &args).unwrap();
+        }
+        args["value"] = json!(value);
+        s.run("review.restrict", &json!({"mode":"none", "formatting":true})).unwrap();
+        let before = s.doc.clone();
+        let err = s.run("equation.boldRange", &args).unwrap_err();
+        assert!(err.to_string().contains("formatting is limited"), "{err}");
+        assert_eq!(s.doc, before);
+    }
+}
