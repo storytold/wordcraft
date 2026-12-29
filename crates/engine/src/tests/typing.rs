@@ -531,6 +531,35 @@ fn autocorrect_as_you_type() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "½ cup. iPhone. See readme.txt ");
 }
 
+/// #735: preserve lowercase after Hungarian ordinals and abbreviations. A period after
+/// an ordinary word (even one ending in a digit), or a question mark, still ends a sentence.
+#[test]
+fn hungarian_sentence_capitals_distinguish_ordinals_from_sentence_endings() {
+    let mut s = s();
+    run(&mut s, "review.language", json!({"lang":"hu-HU","default":true}));
+    typ(&mut s, "A 3. fejezet pl. egy minta. új rész? igen. A 2026. év. A változat x2. kész ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A 3. fejezet pl. egy minta. Új rész? Igen. A 2026. év. A változat x2. Kész ");
+}
+
+#[test]
+fn hungarian_sentence_exceptions_follow_the_run_then_the_editing_language() {
+    let mut s = s();
+    typ(&mut s, "Lásd");
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "review.language", json!({"lang":"hu"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    typ(&mut s, " pl. ezt stb. is ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Lásd pl. ezt stb. is ");
+
+    let mut s = self::s();
+    s.set_editing_language(Some("hu-HU"));
+    Arc::make_mut(&mut s.doc.styles).default_chr.lang = None;
+    typ(&mut s, "A 12. év ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A 12. év ");
+    let english = typed("Step 3. next pl. next ");
+    assert_eq!(english.doc.plain_text(StoryRef::Body), "Step 3. Next pl. Next ");
+}
+
 /// #11595: an IME commits a Vietnamese word together with its finishing delimiter.
 #[test]
 fn ime_word_boundary_runs_sentence_autocorrect_and_has_its_own_undo() {

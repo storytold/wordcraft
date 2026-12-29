@@ -153,7 +153,7 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
     } else {
         last
     };
-    let mut sentence = !keep_i && sentence_on && starts_sentence(before_word, &exceptions) && should_capitalize(first, next);
+    let mut sentence = !keep_i && sentence_on && starts_sentence(before_word, &exceptions, lang.as_deref()) && should_capitalize(first, next);
     let prev = if sentence { prev_token(before_word) } else { String::new() };
     // Typing the word again after backspacing an automatic capital: the user doesn't want it
     // (Word's "Automatically add words to list"); an exception, so no capital this time either.
@@ -384,12 +384,17 @@ pub(super) const NOT_SENTENCE_END: &[&str] = &[
     "ltd.", "co.", "vol.", "a.m.", "p.m.",
 ];
 
+/// Additional Hungarian abbreviations from #735. "dr." stays in the user-configurable list above.
+const HUNGARIAN_NOT_SENTENCE_END: &[&str] = &[
+    "pl.", "kb.", "ill.", "ún.", "vö.", "ld.", "uo.", "id.", "ifj.", "özv.", "u.", "krt.", "sz.", "szerk.", "ford.", "kör.", "évf.", "old.", "stb.",
+];
+
 /// Names of days, capitalised as you type (Capitalize names of days).
 const DAYS: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 
 /// Does a word typed after `before` (the paragraph text up to the word) begin a sentence?
 /// `exceptions` are the lowercase abbreviations whose full stop doesn't end one.
-fn starts_sentence(before: &str, exceptions: &[String]) -> bool {
+fn starts_sentence(before: &str, exceptions: &[String], lang: Option<&str>) -> bool {
     let t = before.trim_end();
     if t.is_empty() {
         return true;
@@ -403,6 +408,13 @@ fn starts_sentence(before: &str, exceptions: &[String]) -> bool {
     }
     let prev = t.rsplit(char::is_whitespace).next().unwrap_or(t).trim_start_matches(|c: char| "\"'“‘([".contains(c));
     let lower = prev.to_lowercase();
+    // A Hungarian ordinal has only digits before the period. "x2." can still end a sentence.
+    if let Some(stem) = lower.strip_suffix('.')
+        && lang.and_then(wordcraft_proof::PackLocale::new).is_some_and(|tag| matches!(tag.primary(), "hu" | "hun"))
+        && (HUNGARIAN_NOT_SENTENCE_END.contains(&lower.as_str()) || (!stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return false;
+    }
     // "J." (an initial) or a known abbreviation.
     let initial = prev.chars().count() == 2 && prev.chars().next().is_some_and(char::is_uppercase);
     !initial && !exceptions.contains(&lower)
