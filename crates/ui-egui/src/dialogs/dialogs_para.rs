@@ -609,7 +609,7 @@ struct Shown {
     inside: [bool; 2],
 }
 
-/// What was edited on the Borders tab, so that another "Apply to" can take it over.
+/// What was edited on the Borders and Shading tabs, so that another "Apply to" can take it over.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Edits {
     /// The lines as the target now chosen took them over, or as a setting left them: later edits are what differs.
@@ -621,6 +621,9 @@ struct Edits {
     style: Option<BorderStyle>,
     width: Option<f32>,
     color: Option<String>,
+    /// The fill as its target took it over, and the fill picked since the dialog opened.
+    fill_from: String,
+    fill: Option<String>,
 }
 
 impl Edits {
@@ -754,7 +757,7 @@ impl BordersForm {
             fill: basis.shown(fill_to).fill.clone(),
             fill_to,
             palette: Palette::default(),
-            edits: Box::new(Edits { from: basis.shown(to).lines.clone(), ..Edits::default() }),
+            edits: Box::new(Edits { from: basis.shown(to).lines.clone(), fill_from: basis.shown(fill_to).fill.clone(), ..Edits::default() }),
             basis: Box::new(basis),
         })
     }
@@ -819,12 +822,17 @@ impl BordersForm {
         }
     }
 
-    /// Applies the fill to `to` instead, with the fill it has when none was picked yet.
+    /// Applies the fill to `to` instead, with the fill it has unless one was picked under any target so far.
     fn set_fill_to(&mut self, to: ApplyTo) {
-        if self.fill == self.basis.shown(self.fill_to).fill {
-            self.fill = self.basis.shown(to).fill.clone();
+        if self.fill_to == to {
+            return;
         }
         self.fill_to = to;
+        if self.fill != self.edits.fill_from {
+            self.edits.fill = Some(self.fill.clone());
+        }
+        self.fill = self.edits.fill.clone().unwrap_or_else(|| self.basis.shown(to).fill.clone());
+        self.edits.fill_from.clone_from(&self.fill);
     }
 
     fn tab_strip(&mut self, ui: &mut Ui) {
@@ -962,6 +970,9 @@ impl WordForm for BordersForm {
     fn keep_on_set(&mut self, before: &Self) {
         self.basis = before.basis.clone();
         self.edits = before.edits.clone();
+        if self.para.setting != before.para.setting {
+            self.edits.pick(self.para.setting, &self.para);
+        }
         // A new target takes over its own lines and fill, as when it is picked in the dialog.
         let (to, fill_to) = (self.to, self.fill_to);
         (self.to, self.fill_to) = (before.to, before.fill_to);
@@ -1264,6 +1275,36 @@ mod tests {
         assert!(h.state().dialog_host.is_empty(), "OK closed the dialog");
         assert_eq!(h.state().session.doc.body, before);
         assert_eq!(h.state().session.undo_labels().len(), undo, "no command ran");
+    }
+
+    /// #2428: a picked fill stays picked when a target in between has that fill already.
+    #[test]
+    fn a_picked_fill_passes_through_a_target_that_has_it() {
+        let mut app = app_with("");
+        app.run("insert.table", json!({"rows": 2, "cols": 2})).expect("a table is inserted");
+        app.run("table.shading", json!({"color": "112233", "applyTo": "table"})).expect("the table is shaded");
+        app.run("table.shading", json!({"color": "DDEEFF"})).expect("the caret's cell is shaded");
+        let mut form = BordersForm::read(&app, 2).expect("a paragraph holds the caret");
+        form.set_fill_to(ApplyTo::Paragraph);
+        assert_eq!(form.fill, "", "nothing was picked, so it shows the paragraph's");
+        form.fill = "DDEEFF".into();
+        form.set_fill_to(ApplyTo::Cell);
+        form.set_fill_to(ApplyTo::Table);
+        assert_eq!(form.fill, "DDEEFF");
+    }
+
+    /// #2428: None set from outside for one cell means None for the table too, its inside lines included.
+    #[test]
+    fn a_setting_set_from_outside_goes_to_the_new_target() {
+        let mut h = open_in_table("borders", 2, &[]);
+        let id = h.state().dialog_host.open_dialogs().pop().expect("the dialog is open").id;
+        let ctx = h.ctx.clone();
+        let none = serde_json::to_value(LineForm { style: BorderStyle::Single, width: 0.5, ..LineForm::default() }).expect("the lines are JSON");
+        for (field, value) in [("to", json!("cell")), ("para", none), ("to", json!("table"))] {
+            h.state_mut().dialog_host.set_json_field(&ctx, id, field, value).expect("it is a field");
+        }
+        confirm(&mut h, id);
+        assert_eq!(cell_lines(h.state()), [[false; 4]; 4]);
     }
 
     /// #2428: a caret in a cell opens Shading on Cell, as Home's button shades it, and Table shades every cell.
