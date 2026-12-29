@@ -133,6 +133,14 @@ pub fn is_empty_file(_path: &std::path::Path) -> bool {
     false
 }
 
+pub(crate) fn check_export_target(source: Option<&std::path::Path>, output: &std::path::Path) -> Result<(), String> {
+    let Some(source) = source else { return crate::file_access::check_write(&output.to_string_lossy()) };
+    if copy_aliases_source(source, output)? {
+        return Err("An export copy cannot replace the working document".into());
+    }
+    Ok(())
+}
+
 /// Check the export destination under the same access rules as the eventual write.
 pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::Path) -> Result<bool, String> {
     crate::file_access::check_write(&output.to_string_lossy())?;
@@ -1279,8 +1287,9 @@ impl std::fmt::Display for ChangedOnDisk {
 impl std::error::Error for ChangedOnDisk {}
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct DocumentSaveTarget<'a> {
+    pub(crate) protected_source: Option<&'a std::path::Path>,
     pub(crate) create_only: bool,
     pub(crate) allow_in_place: bool,
     pub(crate) recovery_root: Option<&'a std::path::Path>,
@@ -1295,19 +1304,23 @@ fn write_checked(
     bytes: &[u8],
     unchanged: Option<FileStamp>,
     policy: safe_save::FallbackPolicy,
-    recovery_root: Option<&std::path::Path>,
+    target: DocumentSaveTarget<'_>,
 ) -> Result<FileStamp, String> {
     let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
-    let check = |held: Option<safe_save::SaveFile<'_>>| match unchanged {
-        Some(stamp) => {
-            if !stamp.matches_save(path, held) {
-                return Err(std::io::Error::other(ChangedOnDisk(name())));
-            }
-            Ok(())
+    let check = |held: Option<safe_save::SaveFile<'_>>| {
+        // Rendering may take seconds. Recheck the source at the same point
+        // as AutoSave, including on retries and before moving a file aside.
+        if target.protected_source.is_some() && !target.create_only {
+            check_export_target(target.protected_source, path).map_err(std::io::Error::other)?;
         }
-        None => Ok(()),
+        if let Some(stamp) = unchanged
+            && !stamp.matches_save(path, held)
+        {
+            return Err(std::io::Error::other(ChangedOnDisk(name())));
+        }
+        Ok(())
     };
-    match safe_save::write_checked(path, bytes, policy, unchanged.is_some(), recovery_root, check) {
+    match safe_save::write_checked(path, bytes, policy, unchanged.is_some(), target.recovery_root, check) {
         Ok(meta) => Ok(FileStamp::of(&meta)),
         Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) => Err(e.to_string()),
         Err(e) => Err(format!("{}: {e}", path.display())),
@@ -1509,14 +1522,7 @@ pub fn save_path_checked(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
 ) -> Result<FileStamp, String> {
-    save_path_checked_for_document(
-        path,
-        doc,
-        password,
-        opts,
-        unchanged,
-        DocumentSaveTarget { create_only: false, allow_in_place: false, recovery_root: None },
-    )
+    save_path_checked_for_document(path, doc, password, opts, unchanged, DocumentSaveTarget::default())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1537,7 +1543,7 @@ pub(crate) fn save_path_checked_for_document(
     } else {
         safe_save::FallbackPolicy::ReplaceOnly
     };
-    save_generated_path(path, unchanged, policy, target.recovery_root, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
+    save_generated_path(path, unchanged, policy, target, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1552,16 +1558,47 @@ pub(crate) fn save_path_checked_for_document(
     save_path_checked(path, doc, password, opts, unchanged)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_export(path: &str, bytes: &[u8], protected_source: Option<&std::path::Path>) -> Result<(), String> {
+    crate::file_access::check_write(path)?;
+    let target = DocumentSaveTarget { protected_source, ..Default::default() };
+    write_checked(path.as_ref(), bytes, None, safe_save::FallbackPolicy::ReplaceOnly, target).map(|_| ())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write_export(path: &str, bytes: &[u8], _: Option<&std::path::Path>) -> Result<(), String> {
+    write_file(path, bytes)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn export_copy_rechecks_aliases_after_rendering() {
+    let dir = crate::tests::ExportTestDir::new("late-alias");
+    let source = dir.0.join("document.txt");
+    let output = dir.0.join("copy.txt");
+    std::fs::write(&source, b"original").unwrap();
+    check_export_target(Some(&source), &output).unwrap();
+    let target = DocumentSaveTarget { protected_source: Some(&source), ..Default::default() };
+    let result = save_generated_path(&output, None, safe_save::FallbackPolicy::ReplaceOnly, target, || {
+        std::fs::hard_link(&source, &output).unwrap();
+        Ok(b"export".to_vec())
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    assert_eq!(std::fs::read(&output).unwrap(), b"original");
+}
+
 /// Write a PDF and report the non-metric substitutions used in that output.
 pub(crate) fn save_pdf_with_font_notices(
     path: &std::path::Path,
     doc: &Document,
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
+    #[cfg(not(target_arch = "wasm32"))] target: DocumentSaveTarget<'_>,
 ) -> Result<(FileStamp, Vec<(&'static str, String)>), String> {
     let mut notices = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
-    let stamp = save_generated_path(path, unchanged, safe_save::FallbackPolicy::ReplaceOnly, None, || {
+    let stamp = save_generated_path(path, unchanged, safe_save::FallbackPolicy::ReplaceOnly, target, || {
         crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
     })?;
     #[cfg(target_arch = "wasm32")]
@@ -1576,12 +1613,12 @@ fn save_generated_path(
     path: &std::path::Path,
     unchanged: Option<FileStamp>,
     policy: safe_save::FallbackPolicy,
-    recovery_root: Option<&std::path::Path>,
+    target: DocumentSaveTarget<'_>,
     generate: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
     let bytes = generate()?;
-    write_checked(path, &bytes, unchanged, policy, recovery_root)
+    write_checked(path, &bytes, unchanged, policy, target)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1609,7 +1646,7 @@ pub fn save_text_path(path: &std::path::Path, text: &str) -> Result<(), String> 
 /// file that still has that stamp (see [`write_checked`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_text_path_checked(path: &std::path::Path, text: &str, unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
-    save_text_path_checked_for_document(path, text, unchanged, DocumentSaveTarget { create_only: false, allow_in_place: false, recovery_root: None })
+    save_text_path_checked_for_document(path, text, unchanged, DocumentSaveTarget::default())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1621,7 +1658,7 @@ pub(crate) fn save_text_path_checked_for_document(
 ) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
     let policy = if target.allow_in_place { safe_save::FallbackPolicy::AllowInPlace } else { safe_save::FallbackPolicy::ReplaceOnly };
-    write_checked(path, text.as_bytes(), unchanged, policy, target.recovery_root)
+    write_checked(path, text.as_bytes(), unchanged, policy, target)
 }
 
 #[cfg(target_arch = "wasm32")]
