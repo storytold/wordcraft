@@ -260,11 +260,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         );
     }
     let password = p::str(v, "password");
-    // How the file looks before it is read (none for bytes passed in): one another program
-    // replaces while it is being read then no longer matches, and AutoSave leaves it (#7069).
-    let disk_stamp = if p::str(v, "data").is_none() { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
-    // An empty file opens as a new blank document that saves back to it (#1384).
-    let (doc, encrypted) = read_document(s, path, v)?;
+    let Opened { doc, encrypted, file, markdown } = read_document(s, path, v)?;
     match s.used_because() {
         None => s.set_document(doc),
         Some(why) => {
@@ -279,12 +275,12 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.pending_native_source = None;
     s.path = Some(path.into());
-    s.disk_stamp = disk_stamp;
-    s.source_file = disk_stamp.and_then(|stamp| crate::io::pin_source(path.as_ref(), Some(stamp)));
+    s.disk_stamp = file.as_ref().map(|f| f.stamp);
+    s.source_file = file.and_then(|f| f.source);
     s.display_path_only = p::str(v, "data").is_some();
     // A Markdown file's own text, for the view to show and Save to write back as it is.
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
-        s.md_file = markdown_file_text(path, v);
+        s.md_file = markdown.unwrap_or_else(|| markdown_file_text(path, v));
     }
     // Like Word, a document opened with a password is saved with it again.
     if encrypted {
@@ -324,31 +320,54 @@ pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::Fil
     }
 }
 
+struct Opened {
+    doc: Document,
+    encrypted: bool,
+    file: Option<crate::io::DocumentFile>,
+    markdown: Option<super::md_source::FileText>,
+}
+
 /// The document the file at `path` holds (or its bytes, base64 in `data`, with `path` only
 /// naming it), read with `password`, and whether it was encrypted: what `file.open` and
 /// `file.newFromTemplate` read. An empty file (File Explorer's New › Microsoft Word Document makes
 /// one) is a new blank document (#1384). Plain text and Markdown carry no language, so they are
 /// in the editing language.
-fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
+fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<Opened, CmdError> {
+    let (file, markdown);
     let password = p::str(v, "password");
     let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
+        (file, markdown) = (None, None);
         let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
         if bytes.is_empty() {
             (s.normal_document(), false)
         } else {
             crate::io::open_bytes_in(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
         }
-    } else if crate::io::is_empty_file(std::path::Path::new(path)) {
-        (s.normal_document(), false)
     } else {
-        crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = std::path::Path::new(path);
+            let (bytes, opened) = crate::io::read_document_source(path).map_err(CmdError::Failed)?;
+            file = Some(opened);
+            markdown = super::md_source::is_markdown_file(path).then(|| super::md_source::FileText::from_bytes(&bytes));
+            if bytes.is_empty() {
+                (s.normal_document(), false)
+            } else {
+                crate::io::parse_path_bytes(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            (file, markdown) = (None, None);
+            crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
+        }
     };
     let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
     // They also take the Normal template's formatting (#4237).
     if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
         s.apply_normal_to_import(&mut doc);
     }
-    Ok((doc, encrypted))
+    Ok(Opened { doc, encrypted, file, markdown })
 }
 
 /// File › New from a template (#2852): a new, untitled document with the template's content,
@@ -359,7 +378,7 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bo
 /// saving it asks where to write, and a protected template's password doesn't come along.
 pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     let path = p::req_str(v, "path")?;
-    let (mut doc, _) = read_document(s, path, v)?;
+    let mut doc = read_document(s, path, v)?.doc;
     doc.settings.attached_template = Some(path.to_string());
     // A new document: not created when the template was. Saving stamps its creation date.
     doc.core.created.clear();
@@ -586,6 +605,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     if written.is_err() || as_copy || !saves_document {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let crate::io::DocumentFile { stamp, source } = written.map_err(CmdError::Failed)?;
+    #[cfg(target_arch = "wasm32")]
     let stamp = written.map_err(CmdError::Failed)?;
     let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
     if let Some(warning) = radio_warning {
@@ -604,7 +626,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         s.display_path_only = false;
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
-        s.source_file = crate::io::pin_source(&path, Some(stamp));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.source_file = source;
+        }
         s.dirty = false;
         s.relayout();
         // What the file holds now.
