@@ -267,6 +267,15 @@ impl WordApp {
         {
             return Err(e);
         }
+        // A programmatic host Close commits this document's Visual Basic drafts first too, as
+        // the interactive `run` path does (#8297).
+        if id == "file.close"
+            && self.services.host.is_some()
+            && self.services.host_document == Some(self.session.document_id())
+            && let Err(e) = self.commit_vba_drafts()
+        {
+            return Err(e);
+        }
         if let Some(r) = self.host_command(id, &params) {
             return r;
         }

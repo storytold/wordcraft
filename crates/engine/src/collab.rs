@@ -150,6 +150,8 @@ pub struct Room {
     exited_at: Option<u64>,
     /// The session's `rev` when the document was last synced.
     synced_rev: u64,
+    /// The last flush committed a shared local undo step for the command just run.
+    last_shared: bool,
     /// The selection as Yjs relative positions, while remote changes are applied.
     pinned: Option<(Vec<u8>, Vec<u8>)>,
     /// Order of shared and formatting-only steps moved to redo by local Undo, newest last.
@@ -517,6 +519,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         last_awareness_at: 0,
         exited_at: None,
         synced_rev: s.rev(),
+        last_shared: false,
         pinned: None,
         redo_order: std::collections::VecDeque::new(),
         outbox: Default::default(),
@@ -1022,6 +1025,7 @@ fn too_large(r: &mut Room) {
 }
 
 fn flush(s: &mut Session, r: &mut Room, join: bool) {
+    r.last_shared = false;
     if !r.replica.is_ready() || r.refused.is_some() || s.rev() == r.synced_rev {
         return;
     }
@@ -1042,6 +1046,7 @@ fn flush(s: &mut Session, r: &mut Room, join: bool) {
     }
     match committed {
         Ok(Some(update)) => {
+            r.last_shared = true;
             if r.message.as_deref().is_some_and(|m| m.starts_with("this change can't be shared:")) {
                 r.message = None;
             }
@@ -1094,6 +1099,29 @@ pub(crate) fn after_command(s: &mut Session, join: bool) {
         return;
     }
     flush(s, &mut r, join);
+    s.collab.room = Some(r);
+}
+
+/// A deferred save failed after the command's change was already shared: undo that shared
+/// step on the replica and send the reverted update to peers, dropping it from the redo stack
+/// so neither Undo nor Redo can bring the rejected batch back (#8297).
+pub(crate) fn rollback_failed_save(s: &mut Session) {
+    let Some(mut r) = s.collab.room.take() else { return };
+    if s.document_id() == r.document && r.replica.is_ready() && r.last_shared {
+        match r.replica.undo() {
+            Ok(Some(update)) => {
+                r.replica.clear_redo();
+                if let Ok(Some(out)) = r.replica.refresh(&s.doc) {
+                    apply_refreshed(s, &mut r, out, false);
+                }
+                send_update(&r, &update);
+                r.synced_rev = s.rev();
+            }
+            Ok(None) => {}
+            Err(e) => log::warn!("collab {}: rolling back a failed deferred save failed: {e}", r.room),
+        }
+        r.last_shared = false;
+    }
     s.collab.room = Some(r);
 }
 

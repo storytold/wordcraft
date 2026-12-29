@@ -853,6 +853,8 @@ impl Plugin {
             }
         };
         let mut conn = None;
+        let mut retired_kill = None;
+        let was_failed = self.failed();
         {
             let (state, failures) = &mut *guard;
             *failures = failures.saturating_add(pending);
@@ -862,20 +864,23 @@ impl Plugin {
                     state,
                     State::Failed(format!("stopped after {failures} failures: a request timed out while waiting for its lock")),
                 ) {
+                    // Clear only the retired connection's handles while the state lock is held,
+                    // so a plugin restarted in the meantime keeps its own (#8297).
+                    *lock(&self.notifier) = None;
+                    retired_kill = lock(&self.kill).take();
                     conn = Some(old);
                 }
             }
         }
         drop(guard);
-        if conn.is_some() {
-            // Only a retired connection loses its notifier; a timeout alone keeps it (#8297).
-            *lock(&self.notifier) = None;
-            if let Some(handle) = lock(&self.kill).take() {
-                handle.terminate();
-            }
-            if let Some(conn) = conn {
-                conn.shutdown();
-            }
+        if let Some(handle) = retired_kill {
+            handle.terminate();
+        }
+        if let Some(conn) = conn {
+            conn.shutdown();
+        }
+        if self.failed() != was_failed {
+            refresh();
         }
     }
 

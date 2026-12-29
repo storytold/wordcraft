@@ -983,6 +983,9 @@ impl Live {
                 let files = self.save_origins.iter().filter(|o| **o == SaveOrigin::File).count();
                 if shell + files > 0 {
                     self.save_origins.clear();
+                    // The failed Save is settled below: a later Save must start a new obligation
+                    // instead of reusing the deferred request of the failed one.
+                    self.save_when_ready = None;
                     for _ in 0..shell {
                         self.settle_shell_obligation();
                     }

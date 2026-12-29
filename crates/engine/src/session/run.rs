@@ -228,7 +228,7 @@ impl Session {
                         }
                         crate::cmd::office::restore_document_settings(document, settings);
                         if self.collab.room.is_some() && self.document_id() == document {
-                            crate::collab::after_command(self, false);
+                            crate::collab::rollback_failed_save(self);
                         }
                     }
                     return Err(e);

@@ -401,7 +401,7 @@ fn sync(s: &mut Session, v: &Value) -> CmdResult {
     s.defer_saves = true;
     let results = s.one_step("Office Add-in", |s| run_actions(s, &addin, office.permissions, &actions).map_err(|e| CmdError::Failed(e.to_string())));
     s.defer_saves = !outer;
-    if results.is_ok() && s.deferred_save.is_some() {
+    if results.is_ok() && s.deferred_save.is_some() && s.deferred_rollback.is_none() {
         s.deferred_rollback = rollback;
     }
     Ok(json!({"results": results?}))

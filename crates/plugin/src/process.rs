@@ -488,25 +488,24 @@ mod native {
             if tail.is_empty() { message } else { format!("{message}: {tail}") }
         }
 
-        /// Asks the plugin to exit, then makes sure it has.
+        /// Asks the plugin to exit, then waits briefly for it. The child stays in its shared
+        /// slot throughout, so a concurrent [`super::KillHandle::terminate`] never finds it
+        /// missing and can always stop the process (#8297).
         pub fn shutdown(self) {
             let _ = self.to_plugin.try_send(b"{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n".to_vec());
             let deadline = Instant::now() + Duration::from_millis(500);
             while Instant::now() < deadline {
-                let Some(mut child) = self.child.lock().ok().and_then(|mut g| g.take()) else { return };
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        let _ = child.wait();
-                        return;
-                    }
-                    Ok(None) => {
-                        if let Ok(mut g) = self.child.lock() {
-                            *g = Some(child);
-                        } else {
+                {
+                    let Ok(mut guard) = self.child.lock() else { return };
+                    let Some(child) = guard.as_mut() else { return };
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            let _ = child.wait();
                             return;
                         }
+                        Ok(None) => {}
+                        Err(_) => return,
                     }
-                    Err(_) => return,
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }

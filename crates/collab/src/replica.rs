@@ -731,7 +731,15 @@ impl Replica {
         // rejected block cannot leave earlier blocks integrated in the live Yrs document.
         match self.preflight_update(update) {
             Preflight::Valid => {}
-            Preflight::PendingParent(missing) => return self.hold(update, charge, hash, missing),
+            Preflight::PendingParent(missing) => {
+                let mut missing = missing;
+                for c in self.gap_missing(&u) {
+                    if !missing.contains(&c) {
+                        missing.push(c);
+                    }
+                }
+                return self.hold(update, charge, hash, missing);
+            }
             Preflight::Invalid => return Err(CollabError::Corrupt("the update couldn't be applied atomically".into())),
         }
         if self.gap(&u) {
@@ -791,6 +799,7 @@ impl Replica {
                 if !check {
                     continue;
                 }
+                let mut gap_missing = None;
                 let pre = {
                     let entry = &self.held[i];
                     let Ok(u) = Update::decode_v1(&entry.bytes) else {
@@ -798,10 +807,18 @@ impl Replica {
                         break;
                     };
                     if self.gap(&u) {
-                        continue;
+                        gap_missing = Some(self.gap_missing(&u));
+                        Preflight::PendingParent(Vec::new())
+                    } else {
+                        self.preflight_update(&entry.bytes)
                     }
-                    self.preflight_update(&entry.bytes)
                 };
+                if let Some(missing) = gap_missing {
+                    // Wait for every client whose earlier clocks are missing too, so the entry
+                    // wakes when a gap client (not only its missing parent) arrives (#8297).
+                    self.held[i].missing = missing;
+                    continue;
+                }
                 match pre {
                     Preflight::Valid => {
                         next = Some((i, true));
@@ -1040,6 +1057,11 @@ impl Replica {
 
     pub fn can_redo(&self) -> bool {
         self.undo.can_redo()
+    }
+
+    /// Discards the redo stack, so a rolled-back change cannot be redone.
+    pub fn clear_redo(&mut self) {
+        self.undo.clear_redo();
     }
 
     // ------------------------------------------------------------ sync

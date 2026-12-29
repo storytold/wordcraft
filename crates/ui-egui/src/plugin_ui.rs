@@ -364,6 +364,16 @@ fn newly_blocked(
     current.iter().filter(|c| !confirmed.iter().any(|k| conflict_id(k) == conflict_id(c))).cloned().collect()
 }
 
+/// Reloads the folder restored after a failed update, keeping the add-in's disabled preference.
+fn reload_restored(app: &mut WordApp, dir: &std::path::Path) {
+    if let Ok(p) = wordcraft_plugin::load(dir) {
+        let id = p.manifest.id.clone();
+        if app.session.prefs.disabled_plugins.contains(&id) {
+            let _ = wordcraft_plugin::set_enabled(&id, false);
+        }
+    }
+}
+
 /// Loads an add-in unpacked by a download thread, carrying any checked user consent.
 fn load_unpacked(app: &mut WordApp, dir: &std::path::Path, force: bool) -> Result<Value, String> {
     // The consent decision is committed now: the candidate may become discoverable on restart.
@@ -626,7 +636,7 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             let outcome =
                 load_unpacked(app, dir, force).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
             if outcome.is_err() && published.settle(false) {
-                let _ = wordcraft_plugin::load(dir);
+                reload_restored(app, dir);
             }
             drop(published);
             if let Ok((id, _)) = &outcome {
@@ -645,7 +655,7 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
                     })?;
                     let out = load_unpacked(app, &published.dir, false).map(|info| (info, release));
                     if out.is_err() && published.settle(false) {
-                        let _ = wordcraft_plugin::load(&published.dir);
+                        reload_restored(app, &published.dir);
                     }
                     drop(published);
                     out
