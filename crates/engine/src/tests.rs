@@ -2865,6 +2865,65 @@ fn paste_keeps_the_first_section_break_without_a_foreign_header() {
     assert_unlinked(&s);
 }
 
+// The two documents use the same part ids for different headers and footers.
+fn reusable_section(label: &str) -> wordcraft_doc::Document {
+    use wordcraft_doc::{Document, PartKind, Path, SectionProps, section::SectionStart};
+    let mut doc = Document::from_text(&format!("{label}\nEnd"));
+    let mut section = SectionProps { start: SectionStart::OddPage, title_page: true, ..Default::default() };
+    section.headers.first = Some(doc.add_part(PartKind::Header, Document::from_text(label).body));
+    section.footers.default = Some(doc.add_part(PartKind::Footer, Document::from_text(label).body));
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(section));
+    doc
+}
+
+#[test]
+fn quick_parts_keep_section_references_only_in_the_source_document() {
+    let mut s = Session::new(reusable_section("One"));
+    let source = s.document_id();
+    let original = s.doc.sections()[0].1.clone();
+    select(&mut s, (0, 0), (1, 0));
+    run(&mut s, "insert.quickParts", json!({"save": "Opening"}));
+    s.add_document(reusable_section("Two"));
+    run(&mut s, "insert.quickParts", json!({"insert": "Opening"}));
+    let sections = s.doc.sections();
+    assert_eq!(sections.len(), 3);
+    let pasted = sections[0].1;
+    assert_eq!(pasted.start, original.start);
+    assert_eq!((pasted.headers, pasted.footers, pasted.title_page), Default::default());
+    assert_eq!(sections[1].1, &original, "the destination keeps its own references");
+
+    s.activate(source).unwrap();
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.quickParts", json!({"insert": "Opening"}));
+    assert_eq!(s.doc.sections()[1].1, &original, "the stored copy is still local here");
+}
+
+#[test]
+fn spike_keeps_section_references_per_piece_in_either_document() {
+    let mut s = Session::new(reusable_section("One"));
+    let first = s.document_id();
+    let original = s.doc.sections()[0].1.clone();
+    select(&mut s, (0, 0), (1, 0));
+    run(&mut s, "edit.spike", json!({}));
+    let second = s.add_document(reusable_section("Two"));
+    select(&mut s, (0, 0), (1, 0));
+    run(&mut s, "edit.spike", json!({}));
+
+    s.activate(first).unwrap();
+    run(&mut s, "insert.autoText", json!({"insert": "Spike"}));
+    s.activate(second).unwrap();
+    run(&mut s, "edit.insertSpike", json!({}));
+    for (document, local, foreign) in [(second, 1, 0), (first, 0, 1)] {
+        s.activate(document).unwrap();
+        let sections = s.doc.sections();
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[local].1, &original);
+        let pasted = sections[foreign].1;
+        assert_eq!(pasted.start, original.start);
+        assert_eq!((pasted.headers, pasted.footers, pasted.title_page), Default::default());
+    }
+}
+
 #[test]
 fn pasted_rtf_sections_link_their_headers_to_the_previous() {
     // #1378: the RTF's own header part ids mean nothing in this document; a pasted section

@@ -370,9 +370,10 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
     Ok(pasted)
 }
 
-fn copied_fragment(s: &Session, source: &Fragment) -> Result<Fragment, CmdError> {
+pub(super) fn copied_fragment(s: &Session, source: &Fragment) -> Result<Fragment, CmdError> {
     let mut fragment = source.clone();
     s.remap_pasted_radio_forms(&mut fragment)?;
+    fragment.for_each_foreign_piece(s.document_id(), unlink_sections);
     Ok(fragment)
 }
 

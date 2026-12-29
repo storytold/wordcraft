@@ -333,8 +333,8 @@ fn spike(s: &mut Session, _: &Value) -> CmdResult {
 
 /// Ctrl+Shift+F3: insert everything the Spike collected, in order, and empty it.
 fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
-    let mut frag = s.building_blocks.get(SPIKE).cloned().ok_or_else(|| CmdError::Disabled("edit.insertSpike: the Spike is empty".into()))?;
-    s.remap_pasted_radio_forms(&mut frag)?;
+    let spike = s.building_blocks.get(SPIKE).ok_or_else(|| CmdError::Disabled("edit.insertSpike: the Spike is empty".into()))?;
+    let frag = super::paste::copied_fragment(s, spike)?;
     super::paste::insert(s, frag)?;
     s.building_blocks.remove(SPIKE);
     sel_result(s)
