@@ -453,6 +453,12 @@ impl StackDialog for ModifyStyleDialog {
     }
 }
 
+fn script_uses_latin_fallback(app: &WordApp, id: &str, is_char: bool) -> bool {
+    let styles = &app.session.doc.styles;
+    let base = if is_char { "Normal" } else { id };
+    styles.para_style_props(base).1.font_cs.is_none() && (!is_char || styles.chain(id).iter().all(|s| s.chr.font_cs.is_none()))
+}
+
 /// Brings the recent fonts in for the font box.
 fn modify_prepare(app: &mut WordApp, id: DialogId) {
     let settings = app.font_picker_settings();
@@ -485,7 +491,20 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
             .map(|_| app.session.doc.styles.para_style_props(&form.id).0.bidi.unwrap_or(false))
             .unwrap_or(form.bidi);
         let mut commands = Vec::new();
-        if let Some(params) = form.edited_params(|name| app.previews.font_stored(name), current_bidi) {
+        if let Some(mut params) = form.edited_params(|name| app.previews.font_stored(name), current_bidi) {
+            // If Complex scripts only mirrored Font, changing Font would otherwise
+            // silently change both boxes. A stored or inherited fontCs wins.
+            if let Some(chr) = params.get_mut("chr").and_then(Value::as_object_mut)
+                && chr.contains_key("font")
+                && !chr.contains_key("fontCs")
+                && let Some(start) = form.start.as_deref()
+                && let Some(current) = ModifyStyleForm::read(app, &form.id)
+                && current.font_cs == start.font_cs
+                && current.font == current.font_cs
+                && script_uses_latin_fallback(app, &form.id, form.is_char)
+            {
+                chr.insert("fontCs".into(), json!(current.font_cs));
+            }
             commands.push(("styles.modify".to_string(), params));
         }
         if form.new_documents {

@@ -3170,6 +3170,21 @@ fn manage_styles_opens_on_caret_style() {
 }
 
 #[test]
+fn modify_style_keeps_the_displayed_complex_script_font_when_it_fell_back_to_latin() {
+    let mut a = app_with("Heading عنوان");
+    a.run("styles.modify", json!({"style":"Normal","chr":{"font":"Georgia"}})).unwrap();
+    let mut h = app_harness(a);
+    h.run_steps(2);
+    open_named(&mut h, "modifyStyle", json!({"style":"Normal"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["fontCs"], "Georgia");
+    set_field(&mut h, "modifyStyle", "font", json!("Cambria"));
+    press(&mut h, "OK");
+    let style = h.state().session.doc.styles.get("Normal").unwrap();
+    assert_eq!(style.chr.font.as_deref(), Some("Cambria"));
+    assert_eq!(style.chr.font_cs.as_deref(), Some("Georgia"));
+}
+
+#[test]
 fn modify_style_keeps_the_complex_script_font_independent() {
     use egui::accesskit::Role;
 
