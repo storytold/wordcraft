@@ -1960,6 +1960,7 @@ fn enter_alt(
             fld_inexact: false,
             fld_extra: (0, 0),
             fld_extra_range: None,
+            fld_net: None,
         });
         if !state.alt_noted {
             acc.note(format!(
@@ -2008,8 +2009,6 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
         Some((_, most)) => (0, most),
         None => (0, 0),
     };
-    // Each branch's ends that found nothing open come before the begins it leaves open, so they are counted first.
-    hand_out_fld_extra_ends(state, extra);
     // A count the block inherited as only an upper bound may really be 0.
     let fld_in_least = if closed.fld_in_inexact { 0 } else { closed.fld_in };
     let (fewest, most) = match (closed.fld_min_open, closed.fld_max_open) {
@@ -2017,10 +2016,14 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
         (Some(min), Some(max)) => (min.min(fld_in_least), max.max(closed.fld_in)),
         _ => (fld_in_least, closed.fld_in),
     };
+    // Branches that end and begin fields around the block differently may still all leave the same number open.
+    let (extra, (fewest, most)) = same_fld_net(state, &closed, extra).unwrap_or((extra, (fewest, most)));
     // When every outcome holds such an end, every begin the block started from is closed in every outcome, so
     // what the block leaves open was opened in its branches after that end (unless a noncanonical spelling makes
     // that count unreliable).
     let settled = extra.0 > 0 && !state.fld_skipped_noncanonical;
+    // Each branch's ends that found nothing open come before the begins it leaves open, so they are counted first.
+    hand_out_fld_extra_ends(state, extra);
     hand_out_fld_begins(state, (fewest, most), settled);
     if closed.pending_dml_findings.is_empty() {
         return;
@@ -3449,6 +3452,9 @@ struct AltCtx {
     fld_extra: (u32, u32),
     /// The fewest and most such ends any closed branch of this block held (`None` before the first closes).
     fld_extra_range: Option<(u32, u32)>,
+    /// What every closed branch of this block does to the count of open fields around it, its begins less its ends:
+    /// `Some(None)` when branches differ or one's counts aren't exact (`None` before the first closes).
+    fld_net: Option<Option<i64>>,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -4108,7 +4114,38 @@ fn close_fld_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
     let least_open = if std::mem::take(&mut ctx.fld_inexact) { 0 } else { open };
     ctx.fld_min_open = Some(ctx.fld_min_open.map_or(least_open, |min| min.min(least_open)));
     let (least, most) = std::mem::take(&mut ctx.fld_extra);
+    let net = (least_open == open && least == most).then(|| i64::from(open) - i64::from(least));
+    ctx.fld_net = Some(ctx.fld_net.map_or(net, |known| known.filter(|_| known == net)));
     ctx.fld_extra_range = Some(ctx.fld_extra_range.map_or((least, most), |(lo, hi)| (lo.min(least), hi.max(most))));
+}
+
+/// The extra ends and open begins to hand outward for a block whose every outcome changes the count of open fields
+/// around it alike, though some outcomes close and reopen a field there and others leave it alone (#11454). With
+/// enough visible begins open for every such end, each outcome does the same as the one with the most ends, so the
+/// counts are certain. `None` when outcomes may differ, or when no end reaches outside the block.
+fn same_fld_net(state: &State, closed: &AltCtx, (_, ends): (u32, u32)) -> Option<((u32, u32), (u32, u32))> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let net = closed.fld_net.flatten()?;
+    // Without a `mc:Fallback` the block may render nothing, which changes nothing.
+    let alike = closed.fld_fallback_seen || net == 0;
+    if ends == 0 || !alike || closed.fld_in != 0 || state.fld_skipped_noncanonical {
+        return None;
+    }
+    // The enclosing branches may already have closed some of the visible begins.
+    let used: i64 = state.alt_stack.iter().map(|outer| i64::from(outer.fld_extra.1)).sum();
+    if state.fld_depth - used < i64::from(ends) {
+        return None;
+    }
+    let open = u32::try_from(i64::from(ends) + net).ok()?;
+    Some(((ends, ends), (open, open)))
 }
 
 /// Hand the fewest and most begins a closed `mc:AlternateContent` block leaves open outward: to the enclosing

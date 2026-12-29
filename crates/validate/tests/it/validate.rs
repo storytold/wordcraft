@@ -3012,6 +3012,38 @@ fn fld_end_in_every_alternative_with_an_unresolved_fallback_is_not_unbalanced() 
     assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
 }
 
+/// One alternative ends the visible field and begins another, the other leaves it open: one field is open after the
+/// block either way, so the pairing after it is certain (#11454).
+#[test]
+fn fld_replaced_in_one_alternative_only_leaves_the_same_balance() {
+    let (begin, end) = ("<w:fldChar w:fldCharType=\"begin\"/>", "<w:fldChar w:fldCharType=\"end\"/>");
+    let replaced = format!("{end}{begin}");
+    let choice = |inner: &str| format!("<mc:Choice Requires=\"w\">{inner}</mc:Choice>");
+    let fallback = |inner: &str| format!("<mc:Fallback>{inner}</mc:Fallback>");
+    let block = |branches: &str| format!("<mc:AlternateContent>{branches}</mc:AlternateContent>");
+    let choice_only = block(&choice(&replaced));
+    let blocks = [
+        block(&(choice(&replaced) + &fallback("<w:t/>"))),
+        block(&(choice("<w:t/>") + &fallback(&replaced))),
+        block(&(choice(&choice_only) + &fallback("<w:t/>"))),
+        choice_only,
+    ];
+    for block in &blocks {
+        let check = |before: &str, after: &str| {
+            let mut d = Doc::minimal();
+            d.set_document(&format!("<w:p><w:r>{before}</w:r><w:r>{block}</w:r><w:r>{after}</w:r></w:p>"));
+            validate(&d)
+        };
+        let balanced = check(begin, end);
+        assert_eq!(balanced.verdict, Verdict::Pass, "{block}: {balanced:?}");
+        let one_too_many = check(begin, &format!("{end}{end}"));
+        assert!(has(&one_too_many, "FLD-UNBALANCED"), "{block}: {one_too_many:?}");
+        assert_ne!(check(begin, "").verdict, Verdict::Pass, "{block}: the field is left open");
+        // With no field open before the block, an alternative's end may be extra: not certain.
+        assert_ne!(check("", "").verdict, Verdict::Pass, "{block}");
+    }
+}
+
 /// A nested block leaves 0 or 1 begins open, so an end after it in the same branch may close nothing there: with
 /// the inner block empty in one outcome, the outer Choice closes the visible begin and then has an extra end, so
 /// the visible end after the block cannot be paired for certain and the part cannot pass (#11454).
