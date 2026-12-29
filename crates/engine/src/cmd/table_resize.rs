@@ -884,8 +884,9 @@ fn whole_table_heights(l: &DocLayout, doc: &Document, target: &ResizeTarget) -> 
         let mine: Vec<_> = boxes.iter().filter(|b| b.story == target.story && b.table == target.table).collect();
         // A page may contain several flow regions, for instance in a multicolumn section.
         // Cells arrive in row/cell order within each fragment, restarting at the header or a
-        // continuation row, or moving back to the top at a column break.
-        for fragment in mine.chunk_by(|a, b| (a.row == b.row && a.cell < b.cell) || (a.row < b.row && a.rect.y <= b.rect.y)) {
+        // continuation row, or moving back to the top at a column break. Equal tops
+        // on consecutive rows mean each column held just one row.
+        for fragment in mine.chunk_by(|a, b| (a.row == b.row && a.cell < b.cell) || (a.row < b.row && a.rect.y < b.rect.y)) {
             let (_, rows) = geometry(t, fragment);
             for row in rows {
                 let height = row.bottom - row.top;

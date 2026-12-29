@@ -201,6 +201,37 @@ fn a_selected_whole_table_scales_rows_on_earlier_pages_too() {
 }
 
 #[test]
+fn whole_table_heights_separate_rows_at_the_same_top_in_adjacent_columns() {
+    let mut s = table_session(6, 1);
+    let section = &mut s.doc.last_section;
+    section.page_h = 300.0;
+    section.margin_top = 30.0;
+    section.margin_bottom = 30.0;
+    section.columns.count = 2;
+    let (path, _, _) = s.sel.focus.path.cell().unwrap();
+    let table = s.doc.table_mut(s.sel.focus.story, &path).unwrap();
+    set_widths(table, vec![120.0]);
+    for row in &mut table.rows {
+        row.props.height = Some(180.0);
+        row.props.height_rule = HeightRule::Exact;
+        row.props.cant_split = true;
+    }
+    s.touch();
+    let layout = s.layout();
+    let boxes = cell_boxes(&layout, 0);
+    let cells: Vec<_> = boxes.iter().filter(|b| b.table == path).collect();
+    assert_eq!(cells.len(), 2);
+    assert_ne!(cells[0].rect.x, cells[1].rect.x);
+    assert_eq!(cells[0].rect.y, cells[1].rect.y);
+    let target = tables_on(&layout, &s.doc, 0).into_iter().find(|t| t.table == path).unwrap();
+    let heights = whole_table_heights(&layout, &s.doc, &target);
+    assert_eq!(heights.len(), 6);
+    for (row, height) in heights {
+        assert!((height - cells[0].rect.h).abs() < 0.1, "row {row}: {height}");
+    }
+}
+
+#[test]
 fn a_selected_whole_table_scales_the_full_height_of_a_split_row() {
     let mut s = table_session(2, 1);
     s.doc.last_section.page_h = 300.0;
