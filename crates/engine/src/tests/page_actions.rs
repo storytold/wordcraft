@@ -341,23 +341,23 @@ fn delete_page_takes_a_table_whose_first_cell_starts_with_a_table() {
 }
 
 #[test]
-fn delete_page_refuses_a_last_page_that_stays_without_its_break() {
-    // Page Break Before starts the page, and the table leaves no room on its own page either, so
-    // an empty page would stay whether the paragraph had text or not.
-    for text in ["", "Bravo"] {
+fn delete_page_refuses_a_last_page_that_would_stay_empty() {
+    // The table leaves no room on its page, so an empty page would stay whether the paragraph after
+    // it had text or not, and whether Page Break Before put it there or not.
+    for (text, page_break_before) in [("", Some(true)), ("Bravo", Some(true)), ("Bravo", None)] {
         let mut d = Document::new();
         let mut table = Table::new(1, 1, 468.0);
         table.rows[0].props.height = Some(640.0);
         table.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::Exact;
         let mut last = wordcraft_doc::Paragraph::with_text(text, Default::default());
-        last.props.page_break_before = Some(true);
+        last.props.page_break_before = page_break_before;
         d.body = vec![std::sync::Arc::new(Block::Table(table)), para_block(last)];
         let mut s = Session::new(d);
         assert_eq!(pages(&mut s), 2);
         let before = s.doc.clone();
         let refused = s.run("page.delete", &json!({"page": 1}));
-        assert!(matches!(refused, Err(CmdError::Failed(_))), "{text:?}: {refused:?}");
-        assert_eq!(s.doc, before, "{text:?}: the text and the break stay");
+        assert!(matches!(refused, Err(CmdError::Failed(_))), "{text:?} {page_break_before:?}: {refused:?}");
+        assert_eq!(s.doc, before, "{text:?} {page_break_before:?}: nothing is deleted");
     }
 }
 

@@ -272,9 +272,13 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.sel = Selection::caret(at);
     s.touch();
-    // The table before may fill its page, which leaves the paragraph here without a break too.
-    if drop_break && s.layout().pages.len() >= l.pages.len() {
-        return Err(CmdError::Failed(format!("page {} stays without its page break: the table before it leaves no room on its page", k + 1)));
+    // Deleting the last page takes the page away, or nothing: what is left of it may not fit on the page before, such as
+    // the paragraph after a table that fills its page. A tracked deletion keeps its text, and the page, until accepted.
+    if last && k > 0 && !s.doc.settings.track_changes && s.layout().pages.len() >= l.pages.len() {
+        return Err(CmdError::Failed(format!(
+            "page {} would stay as an empty page: the page before has no room for the paragraph left on it",
+            k + 1
+        )));
     }
     sel_result(s)
 }
