@@ -17442,9 +17442,13 @@ fn word_xml_alt_chunks_share_limits_and_cannot_restart_nested_imports() {
     let xml = |inner: &str| {
         format!(r#"<x:wordDocument xmlns:x="http://schemas.microsoft.com/office/word/2003/wordml"><x:body>{inner}</x:body></x:wordDocument>"#)
     };
-    for inner in ["<x:altChunk/>", "<x:binData>AA==</x:binData>", "<x:binaryData>AA==</x:binaryData>"] {
-        let host = docx_with_chunk(chunk, "xml", "application/xml", xml(inner).as_bytes());
-        assert!(matches!(crate::io::read_docx(&host, None), Err(wordcraft_docx::DocxError::Limit(_))));
+    let host = docx_with_chunk(chunk, "xml", "application/xml", xml("<x:altChunk/>").as_bytes());
+    assert!(matches!(crate::io::read_docx(&host, None), Err(wordcraft_docx::DocxError::Limit(_))));
+    for inner in ["<x:binData>AA==</x:binData>", "<x:binaryData>AA==</x:binaryData>"] {
+        let body = format!("{chunk}<w:p><w:r><w:t>After</w:t></w:r></w:p>");
+        let host = docx_with_chunk(&body, "xml", "application/xml", xml(inner).as_bytes());
+        let doc = crate::io::open_bytes("host.docx", &host).unwrap();
+        assert_eq!(doc.plain_text(StoryRef::Body), "After");
     }
     // A single reference fits. Every reference to the same part must count.
     let part = xml(&format!("<x:p/><!--{}-->", " ".repeat(128 * 1024)));

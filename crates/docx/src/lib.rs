@@ -98,8 +98,10 @@ impl XmlChunkBudget {
         while let Some(event) = events.next().map_err(|e| DocxError::Xml(e.to_string()))? {
             if let craft_xml::Event::Start { name, .. } = event {
                 self.elements.set(self.elements.get().checked_sub(1).ok_or_else(over)?);
-                if matches!(name.as_str(), "altChunk" | "binaryData" | "binData") {
-                    return Err(DocxError::Limit("embedded Word XML cannot contain nested imports or binary data".into()));
+                match name.as_str() {
+                    "altChunk" => return Err(DocxError::Limit("embedded Word XML cannot contain nested imports".into())),
+                    "binaryData" | "binData" => return Err(DocxError::Xml("binary pictures in embedded Word XML are unsupported".into())),
+                    _ => {}
                 }
             }
         }
