@@ -58,10 +58,6 @@ impl eframe::App for App {
         #[cfg(target_os = "macos")]
         apple_events::poll(&self.6, &mut self.0, ctx);
         self.0.logic(ctx);
-        // A changed setting is saved now, not only on a clean exit (#5740).
-        if let Some(saver) = &mut self.5 {
-            save_changed_prefs(saver, &mut AppPrefs { app: &self.0, path: prefs_path() }, ctx, std::time::Instant::now());
-        }
         self.3.show(frame);
         let mut window = self.4;
         // Only until the off-screen check below has run: it is the one reader.
@@ -132,6 +128,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.0.ui(ui);
         self.3.show(frame);
+        // Include changes made by dialogs and by the UI on an otherwise idle frame.
+        if let Some(saver) = &mut self.5 {
+            save_changed_prefs(saver, &mut AppPrefs { app: &self.0, path: prefs_path() }, ui.ctx(), std::time::Instant::now());
+        }
     }
     fn on_exit(&mut self) {
         print::finish_pending_jobs();
@@ -331,7 +331,16 @@ impl prefs_saver::Store for AppPrefs<'_> {
         serde_json::to_value(self.app.prefs()).map_err(|e| log::warn!("preferences: cannot serialize: {e}")).ok()
     }
     fn disk(&mut self) -> Option<serde_json::Value> {
-        self.path.as_deref().and_then(read_prefs_as_saved)
+        let bytes = std::fs::read(self.path.as_deref()?).ok()?;
+        // Preserve top-level settings written by newer versions. The initial
+        // comparison uses only settings this version knows how to edit.
+        let mut disk: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        disk.as_object_mut()?.remove("dark");
+        let known = serde_json::to_value(UiState::from_json(&bytes)?).ok()?;
+        for (key, value) in known.as_object()? {
+            disk.as_object_mut()?.insert(key.clone(), value.clone());
+        }
+        Some(disk)
     }
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         let path = self.path.as_deref().ok_or("no settings folder")?;
@@ -688,7 +697,7 @@ fn main() -> eframe::Result {
             // reading is this run's to save.
             let saver = if prefs_enabled() {
                 let mut store = AppPrefs { app: &app, path: prefs_path() };
-                let start = prefs_saver::Store::disk(&mut store).or_else(|| prefs_saver::Store::current(&mut store));
+                let start = store.path.as_deref().and_then(read_prefs_as_saved).or_else(|| prefs_saver::Store::current(&mut store));
                 start.map(|v| prefs_saver::PrefsSaver::new(v, std::time::Instant::now()))
             } else {
                 None
@@ -901,7 +910,7 @@ mod prefs_tests {
     fn a_migrated_setting_is_saved_and_the_old_key_goes() {
         let dir = temp("migrate");
         let path = dir.join("ui.json");
-        std::fs::write(&path, br#"{"dark": true, "recent": []}"#).unwrap();
+        std::fs::write(&path, br#"{"dark": true, "recent": [], "futureSetting": 42}"#).unwrap();
         let ctx = egui::Context::default();
         let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
         app.apply_prefs(UiState::from_json(&std::fs::read(&path).unwrap()).unwrap());
@@ -911,6 +920,7 @@ mod prefs_tests {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["theme"], serde_json::json!(app.ui.theme), "{saved}");
         assert!(saved.get("dark").is_none(), "{saved}");
+        assert_eq!(saved["futureSetting"], 42);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

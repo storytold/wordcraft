@@ -9,8 +9,8 @@
 //! Several WordCraft processes can run at once, each with its own copy of the preferences. A
 //! save writes only the settings this process changed: each top-level setting it left alone is
 //! kept as the file has it, so one process doesn't put back what another changed meanwhile. When
-//! two change the same setting, the last to save wins. A process doesn't take in what another
-//! saved until it starts again.
+//! two change the same setting, the last to save wins. Simultaneous writes can still race
+//! between reading and replacing the file. Other processes reload on their next start.
 
 use serde_json::{Map, Value};
 use std::time::{Duration, Instant};
@@ -61,6 +61,9 @@ impl PrefsSaver {
         let current = store.current()?;
         if current != self.base {
             self.save(now, current, store);
+            if self.failing {
+                return Some(self.next.saturating_duration_since(now));
+            }
         }
         None
     }
@@ -97,11 +100,12 @@ impl PrefsSaver {
 
 /// The preferences to write: `disk`'s, with each top-level setting `current` changed since `base`
 /// (or that `disk` lacks) taken from `current`. Without a readable `disk` (or with `current` not
-/// an object), `current`. Settings only `disk` has stay; the app's [`Store`] gives the file as
-/// this version reads it, so those are ones this version writes only when they aren't empty.
+/// an object), `current`. Keys this process removed disappear. Unknown keys
+/// and changes made only by another process survive.
 fn merge(base: &Value, current: &Value, disk: Option<Value>) -> Value {
     let (Some(mine), Some(Value::Object(mut out))) = (current.as_object(), disk) else { return current.clone() };
     let before = base.as_object().cloned().unwrap_or_else(Map::new);
+    out.retain(|key, _| !before.contains_key(key) || mine.contains_key(key));
     for (key, value) in mine {
         if before.get(key) != Some(value) || !out.contains_key(key) {
             out.insert(key.clone(), value.clone());
@@ -220,7 +224,7 @@ mod tests {
         let mut saver = PrefsSaver::new(start, t0);
         m.prefs["proofing"] = json!(false);
         let t1 = t0 + INTERVAL;
-        assert_eq!(saver.tick(t1, &mut m), None);
+        assert_eq!(saver.tick(t1, &mut m), Some(RETRY));
         assert_eq!(m.writes, 0);
         assert!(saver.tick(t1 + INTERVAL, &mut m).is_some(), "not before the retry is due");
         m.fail = false;
@@ -232,6 +236,7 @@ mod tests {
     fn merging_keeps_unknown_and_unchanged_settings() {
         let base = json!({"a": 1, "b": 2});
         assert_eq!(merge(&base, &json!({"a": 1, "b": 3}), Some(json!({"a": 9, "b": 2, "z": 0}))), json!({"a": 9, "b": 3, "z": 0}));
+        assert_eq!(merge(&base, &json!({"a": 1}), Some(json!({"a": 9, "b": 2, "z": 0}))), json!({"a": 9, "z": 0}));
         // A setting the file lacks is written; an unreadable file is replaced.
         assert_eq!(merge(&base, &json!({"a": 1, "b": 2, "c": 4}), Some(json!({"a": 1}))), json!({"a": 1, "b": 2, "c": 4}));
         assert_eq!(merge(&base, &json!({"a": 5}), None), json!({"a": 5}));
