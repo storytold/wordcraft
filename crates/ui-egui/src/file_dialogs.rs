@@ -162,6 +162,12 @@ pub(crate) struct FilePanelQueue {
 enum FilePick {
     Queued(PickRequest),
     Submitted(PickId),
+    #[cfg(target_os = "linux")]
+    Checking {
+        worker: std::thread::JoinHandle<Result<wordcraft_engine::io::confirmed_output::CapturedOutput, String>>,
+        draft: Box<crate::dialogs::prompts::SaveDraft>,
+        loses_password: bool,
+    },
 }
 
 /// A dialog queued for, or submitted to, the file service.
@@ -267,6 +273,28 @@ impl WordApp {
     /// Pick up the answer of an open file dialog, if it has arrived (every frame, from `logic`),
     /// and finish what it was for. `None` while there is nothing to finish.
     pub(crate) fn poll_file_dialog(&mut self) -> Option<Result<Value, String>> {
+        #[cfg(target_os = "linux")]
+        if let FilePick::Checking { worker, .. } = &self.file_dialog.as_ref()?.pick {
+            if !worker.is_finished() {
+                if let Some(ctx) = &self.ctx {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(25));
+                }
+                return None;
+            }
+            let PendingDialog { pick: FilePick::Checking { worker, draft, loses_password }, after: AfterPick::SaveAs { after, .. }, roots } =
+                self.file_dialog.take()?
+            else {
+                return Some(Err("The save request no longer matches the selected file.".into()));
+            };
+            return Some(wordcraft_engine::file_access::confine(roots.as_ref(), || {
+                if !draft.matches(self) {
+                    return self
+                        .finish_save_as(after, Some(Err("The document changed while checking the destination. Choose Save As again.".into())));
+                }
+                let output = worker.join().unwrap_or_else(|_| Err("Could not verify the save destination".into()));
+                self.confirm_format(after, output, loses_password)
+            }));
+        }
         let FilePick::Submitted(id) = self.file_dialog.as_ref()?.pick else { return None };
         let picked = self.host.files().take_answer(id)?;
         let d = self.file_dialog.take()?;
@@ -331,6 +359,8 @@ impl WordApp {
     fn forget_file_pick(&mut self, pick: FilePick) {
         match pick {
             FilePick::Submitted(id) => self.host.files().forget(id),
+            #[cfg(target_os = "linux")]
+            FilePick::Checking { .. } => {} // Dropping the read-only result cancels the save.
             FilePick::Queued(_) => {
                 if let Some(queue) = &mut self.file_panel_queue {
                     queue.waiting.retain(|&owner| owner != self.windows.shown());
@@ -618,12 +648,21 @@ impl WordApp {
                                 | "png"
                         )
                     {
-                        let output = wordcraft_engine::io::confirmed_output::capture_output(std::path::Path::new(path));
-                        return match output {
-                            Ok(output) => {
-                                crate::dialogs::prompts::open_save_format_loss(self, after, output, loses_password);
-                                Ok(json!({"pending": "saveFormatLoss"}))
+                        use wordcraft_engine::io::confirmed_output::{OutputCheck, begin_capture};
+                        return match begin_capture(std::path::Path::new(path)) {
+                            Ok(OutputCheck::Reading(worker)) => {
+                                let draft = Box::new(crate::dialogs::prompts::SaveDraft::current(self));
+                                self.file_dialog = Some(PendingDialog {
+                                    pick: FilePick::Checking { worker, draft, loses_password },
+                                    after: AfterPick::SaveAs { after, document },
+                                    roots: wordcraft_engine::file_access::current(),
+                                });
+                                if let Some(ctx) = &self.ctx {
+                                    ctx.request_repaint();
+                                }
+                                Ok(json!({"pending": "checkingDestination"}))
                             }
+                            Ok(OutputCheck::Ready(output)) => self.confirm_format(after, Ok(*output), loses_password),
                             Err(error) => self.finish_save_as(after, Some(Err(error))),
                         };
                     }
@@ -631,6 +670,22 @@ impl WordApp {
                 let result = picked.map(|path| self.run("file.save", json!({"path": path})));
                 self.finish_save_as(after, result)
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn confirm_format(
+        &mut self,
+        after: AfterSave,
+        output: Result<wordcraft_engine::io::confirmed_output::CapturedOutput, String>,
+        loses_password: bool,
+    ) -> Result<Value, String> {
+        match output {
+            Ok(output) => {
+                crate::dialogs::prompts::open_save_format_loss(self, after, output, loses_password);
+                Ok(json!({"pending": "saveFormatLoss"}))
+            }
+            Err(error) => self.finish_save_as(after, Some(Err(error))),
         }
     }
 

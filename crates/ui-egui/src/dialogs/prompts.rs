@@ -428,13 +428,39 @@ fn settle_discard(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Sett
 }
 
 #[cfg(target_os = "linux")]
-struct SaveFormatLoss {
-    after: crate::file_dialogs::AfterSave,
+pub(crate) struct SaveDraft {
     document: u64,
     revision: u64,
     password: Option<wordcraft_engine::Password>,
     password_revision: u64,
     markdown: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl SaveDraft {
+    pub(crate) fn current(app: &WordApp) -> Self {
+        Self {
+            document: app.session.document_id(),
+            revision: app.session.rev(),
+            password: app.session.password.clone(),
+            password_revision: app.session.password_rev(),
+            markdown: app.session.md_source.as_ref().map(|src| src.text.clone()),
+        }
+    }
+
+    pub(crate) fn matches(&self, app: &WordApp) -> bool {
+        self.document == app.session.document_id()
+            && self.revision == app.session.rev()
+            && self.password == app.session.password
+            && self.password_revision == app.session.password_rev()
+            && self.markdown.as_deref() == app.session.md_source.as_ref().map(|src| src.text.as_str())
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SaveFormatLoss {
+    after: crate::file_dialogs::AfterSave,
+    draft: SaveDraft,
     loses_password: bool,
     roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
     output: wordcraft_engine::io::confirmed_output::CapturedOutput,
@@ -455,17 +481,8 @@ pub(crate) fn open_save_format_loss(
         prompt = prompt.paragraph(tl!("The saved file will not be password protected."));
     }
     let closing = matches!(after, crate::file_dialogs::AfterSave::Closing);
-    let prompt = prompt.tag(SaveFormatLoss {
-        after,
-        document: app.session.document_id(),
-        revision: app.session.rev(),
-        password: app.session.password.clone(),
-        password_revision: app.session.password_rev(),
-        markdown: app.session.md_source.as_ref().map(|src| src.text.clone()),
-        loses_password,
-        roots: wordcraft_engine::file_access::current(),
-        output,
-    });
+    let prompt =
+        prompt.tag(SaveFormatLoss { after, draft: SaveDraft::current(app), loses_password, roots: wordcraft_engine::file_access::current(), output });
     let id = open_with(app, None, Keyed::new("saveFormatLoss", prompt), DialogHooks { prepare: None, settle: settle_save_format_loss });
     if let Some(close) = &mut app.closing
         && close.window == app.windows.shown()
@@ -513,12 +530,7 @@ pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, i
                 close.format_prompt = None;
             }
         }
-        let write = matches!(answer.choice, PromptChoice::Proceed)
-            && pending.document == app.session.document_id()
-            && pending.revision == app.session.rev()
-            && pending.password == app.session.password
-            && pending.password_revision == app.session.password_rev()
-            && pending.markdown.as_deref() == app.session.md_source.as_ref().map(|src| src.text.as_str());
+        let write = matches!(answer.choice, PromptChoice::Proceed) && pending.draft.matches(app);
         let result = if write {
             let path = pending.output.path().to_string_lossy().into_owned();
             app.session.confirmed_output = Some(if pending.loses_password { pending.output.confirm_password_loss() } else { pending.output });

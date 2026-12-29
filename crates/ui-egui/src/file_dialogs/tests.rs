@@ -479,7 +479,7 @@ fn a_failed_autosave_switch_save_as_says_so_and_leaves_autosave_off() {
 #[cfg(target_os = "linux")]
 #[test]
 fn save_as_format_loss_requires_current_consent_and_destination() {
-    for action in ["cancel", "replace", "edit", "password", "continue"] {
+    for action in ["cancel", "replace", "edit", "password", "continue", "edit-during-check"] {
         let dir = scratch(&format!("save-as-loss-{action}"));
         let path = dir.join("converted.odt");
         std::fs::write(&path, b"Existing destination").unwrap();
@@ -487,7 +487,26 @@ fn save_as_format_loss_requires_current_consent_and_destination() {
         typed(&mut app);
         app.save_as_dialog();
         answer(&files, path.to_str());
-        assert_eq!(app.poll_file_dialog().unwrap().unwrap()["pending"], "saveFormatLoss");
+        assert_eq!(app.poll_file_dialog().unwrap().unwrap()["pending"], "checkingDestination");
+        assert!(app.dialog_host.open_dialogs().is_empty());
+        if action == "edit-during-check" {
+            app.run("text.insert", json!({"text": " Changed before the worker result"})).unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let result = loop {
+            if let Some(result) = app.poll_file_dialog() {
+                break result;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        if action == "edit-during-check" {
+            assert!(app.dialog_host.open_dialogs().is_empty() && app.session.dirty);
+            assert_eq!(std::fs::read(&path).unwrap(), b"Existing destination");
+            std::fs::remove_dir_all(dir).unwrap();
+            continue;
+        }
+        assert_eq!(result.unwrap()["pending"], "saveFormatLoss");
         assert_eq!(std::fs::read(&path).unwrap(), b"Existing destination");
         let id = app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("saveFormatLoss")).unwrap().id;
         let context = egui::Context::default();

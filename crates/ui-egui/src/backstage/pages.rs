@@ -48,7 +48,7 @@ pub(super) fn recovery(ui: &mut Ui, app: &mut WordApp) {
     #[cfg(target_os = "linux")]
     if retained > 0 {
         let _ = Text::new(tl!(
-            "Close other editors before saving or reclaiming backups. Changes they write to an older version during cleanup can be lost."
+            "Save changes separately and close other editors first. Cleanup can miss late edits if locking is unavailable or ignored. Discard deletes the backup without checking for edits."
         ))
         .show(ui);
     }

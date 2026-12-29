@@ -79,10 +79,13 @@ expires after 24 hours (`RETAINED_BACKUP_MAX_AGE`): the recovery scan deletes ex
 save keeps at most two per folder. "Reclaim temporary save backups" in the Recover page deletes all
 retained backups at once. It asks for confirmation first, because the previous versions kept beside
 the documents are deleted permanently; the saved documents themselves are not touched.
+
 On Linux, confirming a format change can also retain the previous version. Another editor
 may still have that version open. Save its changes under a separate name and close it before
-continuing. Wordcraft checks for changes before deleting a backup, but an editor that ignores
-the file lock can still write between the check and deletion. Those last edits can be lost.
+continuing. Automatic cleanup and Reclaim check for changes before deletion. If locking
+is unavailable or another editor ignores the lock, edits written between that check and
+deletion can be lost. Discard deletes the selected recovery copy and its retained backup
+without checking for edits or taking the lock. Close the other editor before discarding.
 
 Over-limit writes report an error and retain the previous valid copy. A failure caused by the
 snapshot itself (the size limit, the folder or disk budget, a value the format cannot keep) is

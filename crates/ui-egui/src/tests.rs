@@ -3071,6 +3071,17 @@ fn a_save_that_drops_content_does_not_continue() {
         a.run("file.close", json!({})).unwrap();
         a.status = None;
         let r = a.run("ui.saveChanges", json!({"answer": "save"})).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(r["pending"], "saveFormatLoss");
+            assert!(!std::path::Path::new(&picked).exists(), "{ext}: wait for consent");
+            let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("saveFormatLoss")).unwrap().id;
+            let ctx = egui::Context::default();
+            assert!(a.dialog_host.confirm_by_id(&ctx, id));
+            crate::dialogs::prompts::settle_save_format_loss(&mut a, &ctx, id);
+            assert!(a.closing.is_none(), "{ext}: the Close was cancelled");
+        }
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(r["done"], false, "{ext}: the Close was cancelled");
         assert!(dir.join(format!("novel.{ext}")).exists(), "{ext}: the copy was written");
         assert_eq!(prompt(&a), None);

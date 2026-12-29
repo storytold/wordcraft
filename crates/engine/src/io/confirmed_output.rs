@@ -100,6 +100,10 @@ mod native {
         OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(path)
     }
     pub(super) fn capture(path: &Path) -> io::Result<Captured> {
+        pin(path)?.verify()
+    }
+
+    pub(super) fn pin(path: &Path) -> io::Result<Captured> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = path.file_name().ok_or_else(|| io::Error::other("A document filename is required"))?;
         let directory = open_parent(parent)?;
@@ -114,9 +118,7 @@ mod native {
                 if info.is_file() {
                     crate::file_access::check_read(&path.to_string_lossy()).map_err(io::Error::other)?;
                 }
-                let mut marker = None;
-                let content = fingerprint(&handle, &info, Some(&mut marker))?;
-                Some(CapturedEntry { facts: EntryFacts::from(&info), handle, content, marker })
+                Some(CapturedEntry { facts: EntryFacts::from(&info), handle, content: None, marker: None })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
@@ -127,6 +129,20 @@ mod native {
         Ok(Captured { directory, entry, password_loss_confirmed: false, recovery_root: None, unregistered: Default::default() })
     }
     impl Captured {
+        pub(super) fn verify(mut self) -> io::Result<Self> {
+            if let Some(entry) = &mut self.entry {
+                let info = entry.handle.metadata()?;
+                if EntryFacts::from(&info) != entry.facts {
+                    return Err(io::Error::other("The selected file changed before verification"));
+                }
+                entry.content = fingerprint(&entry.handle, &info, Some(&mut entry.marker))?;
+                if EntryFacts::from(&entry.handle.metadata()?) != entry.facts {
+                    return Err(io::Error::other("The selected file changed during verification"));
+                }
+            }
+            Ok(self)
+        }
+
         fn selected_parent(&self, parent: &Path) -> io::Result<bool> {
             Ok(identity(&fs::metadata(parent)?) == identity(&self.directory.metadata()?))
         }
@@ -1173,6 +1189,32 @@ impl CapturedOutput {
         &self.path
     }
 }
+/// Pin the selected directory and entry under the caller's access policy.
+/// Only the descriptor-based read runs on the worker. No writable output
+/// is returned to the dialog until verification finishes.
+#[cfg(target_os = "linux")]
+pub enum OutputCheck {
+    Ready(Box<CapturedOutput>),
+    Reading(std::thread::JoinHandle<Result<CapturedOutput, String>>),
+}
+
+#[cfg(target_os = "linux")]
+pub fn begin_capture(path: &std::path::Path) -> Result<OutputCheck, String> {
+    crate::file_access::check_write(&path.to_string_lossy())?;
+    let captured = native::pin(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let path = path.to_owned();
+    if !captured.replaces_entry() {
+        return Ok(OutputCheck::Ready(Box::new(CapturedOutput { path, captured })));
+    }
+    std::thread::Builder::new()
+        .spawn(move || {
+            let captured = captured.verify().map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(CapturedOutput { path, captured })
+        })
+        .map(OutputCheck::Reading)
+        .map_err(|e| e.to_string())
+}
+
 pub fn capture_output(path: &std::path::Path) -> Result<CapturedOutput, String> {
     #[cfg(target_os = "linux")]
     {
