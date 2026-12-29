@@ -2395,9 +2395,25 @@ fn structural_break_bounds_use_fitted_blocks_for_a_too_deep_table() {
 
     // At a depth where the table is fitted away, the exposed empty Heading2 is the endpoint
     // placeholder and is excluded. The insertion path and the break-bounds path must agree.
-    let deep = Pos { story: StoryRef::Body, path: Path(vec![0; MAX_TABLE_DEPTH * 3 + 1]), off: 0 };
+    let mut deep_doc = doc(&["x", ""]);
+    for _ in 0..MAX_TABLE_DEPTH {
+        let at = deepest(&deep_doc);
+        deep_doc.insert_block(StoryRef::Body, &at, Block::Table(Table::new(1, 1, 100.0))).unwrap();
+    }
+    let deep = Pos { story: StoryRef::Body, path: deepest(&deep_doc), off: 0 };
+    assert_eq!(deep.path.depth(), MAX_TABLE_DEPTH, "no room is left for a table here");
     let fitted = super::fitted_fragment_blocks(&frag, &deep);
     assert!(!super::structural_heading(&d, &fitted, frag.trailing_endpoint_is_placeholder), "fitted endpoint placeholder must not be structural");
+
+    // The insertion itself agrees: the fitted fragment is not structural, so it reports no
+    // structural break bounds with Track Changes on, and is not structural with it off either.
+    for track in [true, false] {
+        let mut dest = deep_doc.clone();
+        dest.settings.track_changes = track;
+        let (_, breaks, structural) = dest.insert_fragment_with_breaks(&deep, &frag).unwrap();
+        assert!(!structural, "a table fitted away at the depth limit leaves no structural heading (track {track})");
+        assert!(breaks.is_none(), "a non-structural paste reports no structural break bounds (track {track})");
+    }
 }
 
 /// An empty heading copied as the endpoint of a normal range carries the paragraph break for an
