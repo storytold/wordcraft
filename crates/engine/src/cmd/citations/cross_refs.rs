@@ -21,7 +21,7 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
                 && let Ok((_, end)) = caption_number(&s.doc, &pos)
             {
                 let start = leading_breaks(&s.doc, &pos);
-                s.doc.copy_range(&Pos { off: start, ..pos.clone() }, &Pos { off: end, ..pos.clone() }).plain_text().trim().to_owned()
+                caption_text(&s.doc, &pos, start, end)?.trim().to_owned()
             } else {
                 text.split(':').next().unwrap_or(&text).trim().to_string()
             }
@@ -31,7 +31,7 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
                 return Err(CmdError::Params("a number-only reference needs a caption target, not a named bookmark".into()));
             }
             let (start, end) = caption_number(&s.doc, &pos)?;
-            s.doc.copy_range(&Pos { off: start, ..pos.clone() }, &Pos { off: end, ..pos.clone() }).plain_text()
+            caption_text(&s.doc, &pos, start, end)?
         }
         "aboveBelow" => {
             if pos < s.sel.focus {
@@ -209,10 +209,16 @@ fn caption_number(doc: &Document, pos: &Pos) -> Result<(usize, usize), CmdError>
                     let start = chapter
                         .filter(|start| {
                             let gap = start + MARK..off;
-                            if para.objects_with_offsets().any(|(i, obj)| gap.contains(&i) && !obj.is_marker()) {
-                                return false;
+                            let mut omitted = para.deleted_ranges();
+                            let mut dead = omitted.iter().peekable();
+                            for (i, obj) in para.objects_with_offsets().filter(|(i, _)| gap.contains(i)) {
+                                while dead.next_if(|r| r.end <= i).is_some() {}
+                                if !obj.is_marker() && !dead.peek().is_some_and(|r| r.contains(&i)) {
+                                    return false;
+                                }
                             }
-                            let between = para.text.get(gap).unwrap_or_default().replace(wordcraft_doc::para::OBJ, "");
+                            omitted.extend([0..gap.start, gap.end..para.len()]);
+                            let between = para.text_without(&omitted);
                             between.trim() == "\u{2011}" || CHAPTER_SEPARATORS.contains(&between.trim())
                         })
                         .unwrap_or(off);
@@ -225,14 +231,33 @@ fn caption_number(doc: &Document, pos: &Pos) -> Result<(usize, usize), CmdError>
     Err(CmdError::Params("a number-only reference needs a caption with a SEQ field".into()))
 }
 
+/// A caption reference shows the text as it will read after accepting deletions.
+fn caption_text(doc: &Document, pos: &Pos, start: usize, end: usize) -> Result<String, CmdError> {
+    let para = doc.para_at(pos).ok_or_else(|| CmdError::Params("cross-reference target is gone".into()))?;
+    let mut omitted = para.deleted_ranges();
+    omitted.extend([0..start, end..para.len()]);
+    Ok(para.text_without(&omitted))
+}
+
 /// Reuse an existing number-only bookmark, including one imported from a DOCX. Do not
 /// reuse a bookmark that includes the label or the caption text.
 fn number_bookmark(para: &Paragraph, start: usize, end: usize) -> Option<&str> {
     let InlineObject::BookmarkStart { name } = para.object_at(start.checked_sub(MARK)?)? else { return None };
-    match para.object_at(end) {
-        Some(InlineObject::BookmarkEnd { name: last }) if name == last && name.starts_with("_Ref") => Some(name),
-        _ => None,
+    if !name.starts_with("_Ref") {
+        return None;
     }
+    // A longer label-and-number bookmark may end at this same position.
+    let mut at = end;
+    for (offset, object) in para.objects_with_offsets().filter(|(i, _)| *i >= end) {
+        if at != offset || !object.is_marker() {
+            break;
+        }
+        if matches!(object, InlineObject::BookmarkEnd { name: last } if last == name) {
+            return Some(name);
+        }
+        at = at.saturating_add(MARK);
+    }
+    None
 }
 
 /// The hidden `_Ref` bookmark around the target paragraph or the requested part of a caption,

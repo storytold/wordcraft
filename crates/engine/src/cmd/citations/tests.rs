@@ -1140,6 +1140,7 @@ fn caption_number_only_skips_hidden_sequences_and_keeps_a_commented_chapter_sepa
     caption.insert_text(0, "Figure ", &plain).unwrap();
     caption.insert_object(caption.len(), field("SEQ Figure \\h", ""), &plain).unwrap();
     caption.insert_object(caption.len(), field("STYLEREF 1 \\s", "4"), &plain).unwrap();
+    caption.insert_text(caption.len(), "old", &CharProps { del: Some(0), ..Default::default() }).unwrap();
     caption.insert_text(caption.len(), "\u{2011}", &plain).unwrap();
     caption.insert_object(caption.len(), InlineObject::CommentStart { id: 1 }, &plain).unwrap();
     caption.insert_object(caption.len(), field("SEQ Figure", "7"), &plain).unwrap();
@@ -1148,4 +1149,10 @@ fn caption_number_only_skips_hidden_sequences_and_keeps_a_commented_chapter_sepa
     s.run("caret.docEnd", &json!({})).unwrap();
     let params = json!({"to":"figure","target":"Figure","show":"numberOnly"});
     assert_eq!(s.run("insert.crossReference", &params).unwrap()["inserted"], "4\u{2011}7");
+    let refs = s.doc.bookmarks().len();
+    s.run("insert.crossReference", &json!({"to":"figure","target":"Figure","show":"number"})).unwrap();
+    s.run("insert.crossReference", &params).unwrap();
+    assert_eq!(s.doc.bookmarks().len(), refs + 1, "interleaved modes reuse the same number bookmark");
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert!(!fields(&s).iter().any(|(code, result)| code.starts_with("REF ") && result.contains("old")));
 }

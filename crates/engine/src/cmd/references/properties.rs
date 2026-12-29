@@ -113,5 +113,11 @@ pub(super) fn bookmark_text_at(doc: &wordcraft_doc::Document, name: &str, start:
         .into_iter()
         .find(|o| *o > start.off && matches!(para.object_at(*o), Some(InlineObject::BookmarkEnd { name: n }) if n == name))
         .unwrap_or(para.len());
+    // A generated cross-reference should not bring back deleted caption text on F9.
+    if name.starts_with("_Ref") && para.runs.iter().any(|r| r.props.del.is_some()) {
+        let mut omitted = para.deleted_ranges();
+        omitted.extend([0..start.off, end..para.len()]);
+        return Some(para.text_without(&omitted).trim().to_owned());
+    }
     Some(doc.copy_range(start, &Pos { off: end, ..start.clone() }).plain_text().trim().to_string())
 }
