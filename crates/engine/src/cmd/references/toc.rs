@@ -244,7 +244,7 @@ fn is_left_alone_in_its_container(s: &Session, path: &Path) -> bool {
 
 /// An entry's text: the heading's text on one line after its number, or `None` when it has none.
 fn entry_text(number: Option<String>, text: &str) -> Option<String> {
-    let t = text.replace(['\u{000C}', '\n', '\t'], " ").trim().to_string();
+    let t = wordcraft_doc::para::one_line(&text.replace('\t', " "));
     (!t.is_empty()).then(|| number.map_or_else(|| t.clone(), |n| format!("{n}{t}")))
 }
 

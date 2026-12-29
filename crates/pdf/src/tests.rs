@@ -2662,6 +2662,22 @@ fn heading_one_tags(pdf: &hayro_syntax::Pdf) -> usize {
     catalog.get::<Dict>(b"StructTreeRoot").and_then(|tree| tree.get::<Object>(b"K")).map_or(0, count)
 }
 
+/// A break inside a heading is a space in its bookmark, not a control character.
+#[test]
+fn outline_titles_leave_out_breaks() {
+    use hayro_syntax::object::{Dict, String as PdfString};
+
+    for mark in ['\u{c}', '\u{e}', '\n'] {
+        let mut d = Document::from_text("Earlier text");
+        d.body.push(para_block(Paragraph::with_text(&format!("Kilns{mark}and clay"), CharProps::default()).styled("Heading1")));
+        let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
+        let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+        let first = catalog.get::<Dict<'_>>(b"Outlines").unwrap().get::<Dict<'_>>(b"First").unwrap();
+        let title = first.get::<PdfString<'_>>(b"Title").unwrap();
+        assert_eq!(String::from_utf8_lossy(title.as_bytes()), "Kilns and clay", "{mark:?}");
+    }
+}
+
 #[test]
 fn outline_keeps_visible_objects() {
     use hayro_syntax::object::{Array, Dict};

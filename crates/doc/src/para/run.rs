@@ -12,6 +12,12 @@ pub const PAGE_BREAK: char = '\u{000C}';
 /// Column break (Ctrl+Shift+Enter).
 pub const COLUMN_BREAK: char = '\u{000E}';
 
+/// `text` on one line, as a list of titles shows it: each break or control character in it is a
+/// space, but tabs stay.
+pub fn one_line(text: &str) -> String {
+    text.replace(|c: char| c != '\t' && c.is_control(), " ").trim().to_owned()
+}
+
 /// Optional hyphen (Ctrl+-).
 pub const SOFT_HYPHEN: char = '\u{00AD}';
 

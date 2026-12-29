@@ -1,0 +1,1 @@
+- 2026-12-29 · A page or column break inside a heading or caption is a space in tables of contents, lists of figures, cross-references and PDF bookmarks.

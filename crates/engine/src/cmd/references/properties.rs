@@ -1,4 +1,5 @@
 use super::{FieldCode, InlineObject, NumFormat, Pos};
+use wordcraft_doc::para::{COLUMN_BREAK, PAGE_BREAK};
 
 /// The summary property a TITLE, SUBJECT, AUTHOR, KEYWORDS or COMMENTS field shows.
 pub(super) fn summary_property<'a>(core: &'a wordcraft_doc::CoreProps, field: &str) -> &'a str {
@@ -124,5 +125,5 @@ pub(super) fn bookmark_text_at(doc: &wordcraft_doc::Document, name: &str, start:
         .into_iter()
         .find(|o| *o > start.off && matches!(para.object_at(*o), Some(InlineObject::BookmarkEnd { name: n }) if n == name))
         .unwrap_or(para.len());
-    Some(doc.copy_range(start, &Pos { off: end, ..start.clone() }).plain_text().trim().to_string())
+    Some(doc.copy_range(start, &Pos { off: end, ..start.clone() }).plain_text().replace([PAGE_BREAK, COLUMN_BREAK], " ").trim().to_string())
 }

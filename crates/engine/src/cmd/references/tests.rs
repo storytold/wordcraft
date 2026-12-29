@@ -2210,3 +2210,41 @@ fn rejecting_one_reference_keeps_the_caret_in_a_still_referenced_note() {
     assert!(s.doc.shown_stories().contains(&caret.story));
     assert_eq!(s.sel.focus, caret);
 }
+
+/// A break inside a heading isn't part of its name: neither in its entry, where it would break the
+/// column again, nor in a reference to it.
+#[test]
+fn a_break_in_a_heading_stays_out_of_its_entry_and_references() {
+    use wordcraft_doc::para::{COLUMN_BREAK, PAGE_BREAK};
+    for mark in [COLUMN_BREAK, PAGE_BREAK] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("\nx{mark}Kilns{mark}and clay")));
+        s.run("caret.set", &json!({"pos": Pos::body(1, 0), "extend": false})).unwrap();
+        s.run("para.heading1", &json!({})).unwrap();
+        s.run("caret.set", &json!({"pos": Pos::body(0, 0), "extend": false})).unwrap();
+        s.run("references.toc", &json!({})).unwrap();
+        let entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some("TOC1")).expect("an entry");
+        assert!(entry.plain_text().starts_with("x Kilns and clay"), "{mark:?}: {:?}", entry.plain_text());
+        assert_eq!(crate::cmd::citations::ref_targets(&s, "heading")[0].0, "x Kilns and clay", "{mark:?}");
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("insert.crossReference", &json!({"to": "heading", "target": "x Kilns and clay"})).unwrap();
+        let refs: Vec<_> = fields(&s).into_iter().filter(|(i, _)| i.trim_start().starts_with("REF")).map(|(_, r)| r).collect();
+        assert_eq!(refs, ["x Kilns and clay"], "{mark:?}");
+    }
+}
+
+#[test]
+fn a_break_in_a_caption_stays_out_of_the_list_of_figures() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Kiln"));
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln and clay"})).unwrap();
+    let path =
+        s.doc.para_paths(StoryRef::Body).into_iter().find(|p| s.doc.para(StoryRef::Body, p).unwrap().plain_text().ends_with("and clay")).unwrap();
+    let caption = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+    caption.insert_text(caption.len() - "and clay".len(), "\u{e}", &Default::default()).unwrap();
+    s.touch();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({})).unwrap();
+    let texts: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect();
+    assert!(texts.iter().any(|t| t == "Figure 1: Kiln  and clay\t1"), "{texts:?}");
+}

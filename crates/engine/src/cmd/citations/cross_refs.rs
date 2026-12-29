@@ -96,7 +96,7 @@ fn captions(s: &Session) -> Vec<(String, Pos, Option<String>)> {
         .into_iter()
         .filter_map(|path| {
             let p = s.doc.para(StoryRef::Body, &path).filter(|p| is_caption(&s.doc, p))?;
-            let text = p.plain_text();
+            let text = wordcraft_doc::para::one_line(&p.plain_text());
             let label = caption_label(p, &text);
             Some((text, Pos { story: StoryRef::Body, path, off: 0 }, label))
         })
@@ -140,7 +140,7 @@ pub fn ref_targets(s: &Session, to: &str) -> Vec<(String, Pos)> {
                     && is_caption(&s.doc, p)
                     && p.plain_text().starts_with(label)
                 {
-                    targets.push((p.plain_text(), Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
+                    targets.push((wordcraft_doc::para::one_line(&p.plain_text()), Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
                 }
             }
         }
@@ -150,7 +150,7 @@ pub fn ref_targets(s: &Session, to: &str) -> Vec<(String, Pos)> {
                     && s.doc.styles.resolve_para(&p.props).outline_level.is_some()
                     && !p.plain_text().trim().is_empty()
                 {
-                    targets.push((p.plain_text().trim().to_string(), Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
+                    targets.push((wordcraft_doc::para::one_line(&p.plain_text()), Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
                 }
             }
         }
