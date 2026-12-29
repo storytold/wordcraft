@@ -170,6 +170,8 @@ pub struct CanvasState {
     /// Whether the document has tracked formatting changes, moves and deletions, by document
     /// revision: finding out walks every paragraph, too slow for every frame (#811).
     markup_facts: Cell<Option<((u64, u64), [bool; 3])>>,
+    /// Tracked changes for the margin, before the current layout supplies their anchors.
+    revision_balloons: Cell<Option<balloons::RevisionBalloons>>,
     pub scroll_to_caret: bool,
     /// Set while a pointer-triggered command runs through `WordApp::run_keep_view`
     /// to suppress automatic scrolling to the caret.
@@ -504,6 +506,7 @@ impl Default for CanvasState {
             page_bodies: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
+            revision_balloons: Cell::new(None),
             scroll_to_caret: true,
             keep_view: false,
             nav_to_caret: false,
