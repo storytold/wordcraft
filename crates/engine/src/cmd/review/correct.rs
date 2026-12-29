@@ -589,6 +589,11 @@ pub struct Corrections {
     /// The first [`Paragraph::rev`] of a paragraph that got new ones only because its revisions
     /// were renumbered, by those it got: nothing was edited, so what was found for it still holds.
     renumbered: std::collections::HashMap<u64, u64>,
+    /// [`poll`] holds jobs to hand in again: [`Self::renumbered`] is still needed.
+    held: bool,
+    /// Stories that went while jobs were under way, with how many of those are still to come: what
+    /// they found there is not for the story that has the number since.
+    gone: Vec<(u64, StoryRef, usize)>,
     /// Set by a front end that calls [`poll`]: Enter then doesn't wait for the correction.
     pub in_background: bool,
 }
@@ -606,6 +611,25 @@ impl Corrections {
 
     pub(crate) fn put_back(&mut self, waiting: Vec<Suggestion>) {
         self.suggestions = waiting;
+    }
+
+    /// Whether anything waits, or is looked for, that [`Self::let_go`] could take out.
+    pub(crate) fn any(&self) -> bool {
+        !self.suggestions.is_empty() || !self.ready.is_empty() || self.under_way > 0
+    }
+
+    /// Drops what was found in `stories` of `document`, which are no longer there (a text box that
+    /// was cut): the next text box can take their number.
+    pub(crate) fn let_go(&mut self, document: u64, stories: impl Iterator<Item = StoryRef>) {
+        for story in stories {
+            self.suggestions.retain(|x| x.document != document || x.story != story);
+            for f in self.ready.iter_mut().filter(|f| f.document == document) {
+                f.paragraphs.retain(|p| p.story != story);
+            }
+            if self.under_way > 0 {
+                self.gone.push((document, story, self.under_way));
+            }
+        }
     }
 
     /// `rev`, or the one it had before its paragraph's revisions were renumbered.
@@ -649,8 +673,14 @@ impl Corrections {
         let Some((_, found)) = &self.worker else { return };
         loop {
             match found.lock().unwrap_or_else(std::sync::PoisonError::into_inner).try_recv() {
-                Ok(f) => {
+                Ok(mut f) => {
                     self.under_way = self.under_way.saturating_sub(1);
+                    // The jobs come back in the order they were handed in.
+                    f.paragraphs.retain(|p| !self.gone.iter().any(|(document, story, _)| *document == f.document && *story == p.story));
+                    self.gone.retain_mut(|(_, _, left)| {
+                        *left -= 1;
+                        *left > 0
+                    });
                     self.ready.push(f);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -660,6 +690,7 @@ impl Corrections {
         // The thread is gone: the next job starts another.
         self.worker = None;
         self.under_way = 0;
+        self.gone.clear();
     }
 }
 
@@ -686,6 +717,7 @@ pub fn poll(s: &mut Session) {
     if s.corrections.ready.iter().any(|f| f.document == document) {
         let ready = s.corrections.ready.iter().filter(|f| f.document == document);
         let jobs: Vec<Found> = if ready.clone().count() > 1 { ready.cloned().collect() } else { Vec::new() };
+        s.corrections.held = !jobs.is_empty();
         // Refused in a document that can't be edited now: what was found for it is let go.
         if s.run("review.finishCorrections", &json!({})).is_err() {
             s.corrections.ready.retain(|f| f.document != document);
@@ -697,6 +729,7 @@ pub fn poll(s: &mut Session) {
                 }
             }
         }
+        s.corrections.held = false;
     }
 }
 
@@ -766,7 +799,7 @@ fn find_again(s: &Session, story: StoryRef, path: &Path, rev: u64) -> Option<Pat
 /// the revisions it names get other numbers. What was found for it goes on waiting.
 fn drop_unused_revisions(s: &mut Session) {
     let c = &mut s.corrections;
-    if c.suggestions.is_empty() && c.ready.is_empty() && c.under_way == 0 {
+    if c.suggestions.is_empty() && c.ready.is_empty() && c.under_way == 0 && !c.held {
         c.renumbered.clear();
         return super::changes::drop_unused_revisions(&mut s.doc);
     }
@@ -915,6 +948,9 @@ fn scope(s: &Session, v: &Value) -> Result<Vec<(StoryRef, Path)>, CmdError> {
             Ok(stories(&s.doc).into_iter().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |path| (st, path))).collect())
         }
         Some("selection") => {
+            if s.sel.anchor.story != s.sel.focus.story {
+                return Err(CmdError::Params("`scope`: the selection goes from one story to another".into()));
+            }
             let whole = [s.sel.ordered()].map(|(a, b)| (a.clone(), b.clone()));
             // Some cells of the rows, or a block: not all that is between its corners.
             let parts = s.column_segments().unwrap_or(&whole);
@@ -1550,22 +1586,80 @@ mod tests {
         }
     }
 
-    #[test]
-    fn one_refused_job_does_not_lose_the_others() {
-        let mut s = session("We recieved it.\nYou ate a apple.\nWe recieved it.");
-        s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 15)})).unwrap();
-        s.run("review.restrict", &json!({"exception": "add"})).unwrap();
-        s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    /// One background job for each of the paragraphs `places`, all done when this returns.
+    fn look_for(s: &mut Session, places: &[usize]) {
         s.corrections.in_background = true;
-        for i in [1, 0, 2] {
-            let place = [(StoryRef::Body, Path::top(i))];
-            let job = prepare(&s, &place, &mut Outcome::default());
+        for i in places {
+            let job = prepare(s, &[(StoryRef::Body, Path::top(*i))], &mut Outcome::default());
             s.corrections.start(job);
         }
         while s.corrections.under_way() {
             s.corrections.collect();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_refused_job_does_not_lose_one_whose_revisions_were_renumbered() {
+        let mut s = session("You ate a apple.\nWe recieved it.\nYou ate a apple.");
+        s.sel = crate::Selection::caret(Pos::body(0, 0));
+        s.run("review.correctAll", &json!({"scope": "selection"})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.sel = crate::Selection::caret(Pos::body(1, 15));
+        s.run("text.insert", &json!({"text": " Good", "raw": true})).unwrap();
+        s.run("review.trackChanges", &json!({"value": false})).unwrap();
+        s.run("select.range", &json!({"anchor": Pos::body(1, 0), "focus": Pos::body(1, 20)})).unwrap();
+        s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+        look_for(&mut s, &[1, 2]);
+        s.run("review.clearCorrectionMarks", &json!({})).unwrap();
+        s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+        poll(&mut s);
+        let clean = without_marks(&s.doc).unwrap();
+        assert!(text(&clean).contains("We received it."), "{}", text(&clean));
+        assert_eq!(clean.para(StoryRef::Body, &Path::top(2)).unwrap().text, "You ate a apple.");
+    }
+
+    #[test]
+    fn a_pasted_text_box_does_not_take_the_correction_of_the_one_cut() {
+        for background in [false, true] {
+            let mut s = session("Body");
+            let id = s.run("insert.textBox", &json!({"text": "We recieved it."})).unwrap()["story"].as_u64().unwrap() as u32;
+            s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: s.doc.end_of(StoryRef::Body) };
+            s.corrections.in_background = background;
+            s.run("review.suggestCorrections", &json!({"background": background})).unwrap();
+            s.run("edit.cut", &json!({})).unwrap();
+            assert!(!s.doc.parts.contains_key(&id));
+            s.run("edit.paste", &json!({})).unwrap();
+            // The copy took the number of the box that went. A job for it is not one for that box.
+            assert!(s.doc.plain_text(StoryRef::Part(id)).contains("recieved"));
+            wait(&mut s);
+            assert_eq!(suggestions_waiting(&s).count(), 0, "background: {background}");
+            s.run("review.suggestCorrections", &json!({"background": background})).unwrap();
+            wait(&mut s);
+            assert_eq!(suggestions_waiting(&s).count(), 1);
+            assert_eq!(s.run("review.takeCorrection", &json!({})).unwrap()["corrected"], 1);
+        }
+    }
+
+    #[test]
+    fn a_selection_across_stories_is_refused() {
+        let mut s = session("We recieved it.");
+        let id = s.run("insert.textBox", &json!({"text": "We recieved it."})).unwrap()["story"].as_u64().unwrap() as u32;
+        let inside = Pos { story: StoryRef::Part(id), ..Pos::body(0, 3) };
+        s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: inside };
+        for command in ["review.correctAll", "review.suggestCorrections"] {
+            assert!(s.run(command, &json!({"scope": "selection"})).is_err());
+        }
+        assert!(!has_marks(&s.doc) && suggestions_waiting(&s).count() == 0);
+    }
+
+    #[test]
+    fn one_refused_job_does_not_lose_the_others() {
+        let mut s = session("We recieved it.\nYou ate a apple.\nWe recieved it.");
+        s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 15)})).unwrap();
+        s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+        s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+        look_for(&mut s, &[1, 0, 2]);
         poll(&mut s);
         assert_eq!(text(&without_marks(&s.doc).unwrap()), "We received it.\nYou ate a apple.\nWe recieved it.");
         assert!(s.corrections.ready.is_empty());

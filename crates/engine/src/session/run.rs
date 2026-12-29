@@ -99,6 +99,7 @@ impl Session {
         let sel_before = self.sel.clone();
         // Neither are the corrections that wait: one that is refused can be taken later.
         let corrections_before = (id == "review.takeCorrection").then(|| self.corrections.waiting());
+        let parts_before: Option<Vec<u32>> = self.corrections.any().then(|| self.doc.parts.keys().copied().collect());
         let result = self.run_command(id, params);
         // A command that moves the selection (a caret or select command, Next Comment, Find…)
         // ends the change Next / Previous Change selected, unless it is that navigation or the
@@ -113,6 +114,10 @@ impl Session {
         }
         if result.is_ok() {
             self.settle_carried(carried_before);
+            if self.document_id == document_before {
+                let gone = parts_before.into_iter().flatten().filter(|id| !self.doc.parts.contains_key(id));
+                self.corrections.let_go(document_before, gone.map(wordcraft_doc::StoryRef::Part));
+            }
         } else if self.document_id == document_before {
             (self.pending, self.pending_at) = waiting_before;
             if let Some(waiting) = corrections_before {
