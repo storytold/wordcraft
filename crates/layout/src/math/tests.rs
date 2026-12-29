@@ -481,3 +481,84 @@ fn an_equation_with_a_size_of_its_own_is_all_that_size() {
     });
     assert!(lay(&mixed, 9.0).width < own.width);
 }
+
+/// #8269: the gallery and the equation use the same accent node. Even with
+/// just the bundled fonts, an arrow must be visible above its entire base.
+#[test]
+fn arrow_accents_are_visible_without_a_missing_glyph_box() {
+    crate::test_fonts();
+    let (face, _) = wordcraft_fonts::math::resolve_math("Cambria Math");
+    for (base, input) in [("A", "A"), ("i", "i"), ("ABCD", "(ABCD)"), ("", "⬚")] {
+        let plain = (!base.is_empty()).then(|| lay(base, false));
+        for (chr, left, right) in [('\u{20D6}', 2, 0), ('\u{20D7}', 0, 2), ('\u{20E1}', 2, 2), ('\u{20D0}', 1, 0), ('\u{20D1}', 0, 1)] {
+            let ink = Rgb(20, 75, 110);
+            let style = ResolvedChar { color: TextColor::Rgb(ink), ..rc() };
+            let m = layout_equation(&Math::default(), &format!("{input}{chr}"), &style, base.is_empty(), 400.0, &MathProps::default(), &mut 0);
+            assert!(m.slots.iter().any(|slot| slot.path == [(0, 0)]), "{input} {chr:?} has no editable base");
+            for item in &m.items {
+                if let MItem::Glyphs { glyphs, .. } = item {
+                    assert!(glyphs.iter().all(|g| g.0 != 0), "{input} {chr:?} has a missing glyph");
+                }
+            }
+            if face.glyph_for(chr) != 0 || FontDb::global().fallback_for(chr, face.id()).is_some_and(|f| f.glyph_for(chr) != 0) {
+                continue; // A real font supplies the accent and determines its shape.
+            }
+            if let Some(p) = &plain {
+                assert!(m.ascent > p.ascent && (m.width - p.width).abs() < 0.01, "{input} {chr:?}");
+            }
+            let top = plain.as_ref().map_or_else(
+                || {
+                    m.items
+                        .iter()
+                        .filter_map(|item| match item {
+                            MItem::ScreenOnly(inner) => match **inner {
+                                MItem::Line { y0, y1, width, .. } => Some(y0.max(y1) + width / 2.0),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .reduce(f32::max)
+                        .expect("gallery placeholder")
+                },
+                |p| p.ascent,
+            );
+            assert_arrow(&m, top, ink, left, right);
+        }
+    }
+}
+
+fn assert_arrow(m: &MathLayout, top: f32, ink: Rgb, left: i32, right: i32) {
+    let mut shaft = None;
+    let mut heads = Vec::new();
+    for item in &m.items {
+        if let MItem::Line { x0, y0, x1, y1, width, color, dotted } = *item {
+            assert!(!dotted && color == ink && width > 0.0);
+            assert!(y0.min(y1) - width / 2.0 > top && y0.max(y1) + width / 2.0 <= m.ascent + 0.01);
+            if (y1 - y0).abs() < 0.01 {
+                assert!(shaft.replace((x0.min(x1), x0.max(x1), y0)).is_none(), "multiple shafts");
+            } else {
+                heads.push((x0, y0, x1, y1));
+            }
+        }
+    }
+    let (lo, hi, y) = shaft.expect("arrow shaft");
+    let mid = (lo + hi) / 2.0;
+    assert!(hi - lo >= m.width * 0.9, "shaft does not span the base");
+    let mut strokes = [[0, 0]; 2];
+    for (x0, y0, x1, y1) in heads {
+        let (tip, tail, end) = if (y0 - y).abs() < 0.01 {
+            (x0, x1, y1)
+        } else {
+            assert!((y1 - y).abs() < 0.01);
+            (x1, x0, y0)
+        };
+        let side = usize::from(tip > mid);
+        assert!((tip - [lo, hi][side]).abs() < 0.01 && tail > lo && tail < hi);
+        if left > 0 && right > 0 {
+            assert_eq!(side, usize::from(tail > mid), "arrowheads cross");
+        }
+        strokes[side][usize::from(end < y)] += 1;
+    }
+    let expected = [left, right].map(|n| [i32::from(n > 0), i32::from(n == 2)]);
+    assert_eq!(strokes, expected, "arrowhead strokes");
+}
