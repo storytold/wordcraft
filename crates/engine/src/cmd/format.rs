@@ -993,6 +993,13 @@ pub(super) fn shading_props<'a>(v: &'a Value, sections: &[&str]) -> Result<std::
     for &section in sections {
         let Some(props) = v.get(section) else { continue };
         if !p::str(props, "shading").is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+            // False is an unset overlay flag. Serde omits it, so normalize it
+            // before props checks input keys against the serialized patch.
+            if props.get("shadingAuto") == Some(&Value::Bool(false))
+                && let Some(fields) = params.to_mut().get_mut(section).and_then(Value::as_object_mut)
+            {
+                fields.remove("shadingAuto");
+            }
             continue;
         }
         if props.get("shadingAuto").is_some() {

@@ -13059,6 +13059,15 @@ fn no_shading_overrides_an_inherited_fill_until_cleared() {
     assert_eq!(fills(&s, 0), (red, red));
     run(&mut s, "para.shading", json!({"color": "none"}));
     assert_eq!(fills(&s, 0), (red, None));
+    for cmd in ["format.set", "para.set"] {
+        run(&mut s, cmd, json!({"props": {"shadingAuto": false}}));
+        assert_eq!(fills(&s, 0), (red, None), "false by itself must leave a fill or a no-fill override alone");
+    }
+    for cmd in ["format.set", "para.set"] {
+        run(&mut s, cmd, json!({"props": {"shading": "0000FF", "shadingAuto": false}}));
+    }
+    let blue = wordcraft_doc::Rgb::parse("0000FF");
+    assert_eq!(fills(&s, 0), (blue, blue));
 }
 
 /// #4685: Home › Paragraph › Shading on text selected inside a paragraph shades that text, as in
