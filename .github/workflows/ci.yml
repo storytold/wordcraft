@@ -69,7 +69,7 @@ jobs:
           egress-policy: audit
       # The revision cache-prune.yml pins.
       - name: Prune replaced cache entries
-        uses: storytold/craft-common-actions/actions/cache-prune@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9 # craft-common-actions PR #407 merge (reviewed)
+        uses: storytold/craft-common-actions/actions/cache-prune@main
         continue-on-error: true
 
   # A failed nightly build saves nothing, so pull requests go on with the entry it was meant to check.
