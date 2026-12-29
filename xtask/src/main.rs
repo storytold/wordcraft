@@ -5,6 +5,7 @@
 
 mod assets;
 mod cache_units;
+mod commands;
 mod docx_corpus;
 mod ico;
 mod layers;
@@ -40,6 +41,7 @@ commands:
                   (--all-pages renders every page; --cli uses an existing wordcraft-cli;
                   `docx-corpus --help` lists all options)
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
+  commands        generate docs/commands.md from the command-line registry
   parity          recompute the Word feature-parity summary in docs/parity-checklist.md
   version [set X.Y.Z[-pre]]
                   show the workspace version, or set it and update Cargo.lock
@@ -64,6 +66,7 @@ fn main() -> ExitCode {
         Some("corpus") => cmd_corpus(rest.contains(&"--download")),
         Some("docx-corpus") => docx_corpus::run(&rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
+        Some("commands") => commands::run(&root()),
         Some("parity") => parity::run(&root()),
         Some("ico") => ico::run(&rest),
         Some("visual-diff") => visual_diff::run(&rest),
