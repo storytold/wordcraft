@@ -15737,19 +15737,59 @@ fn comment_balloons_anchor_at_the_end_of_a_multiparagraph_range() {
     assert!(comment_lines(&l_across, 0).is_empty());
     assert!(!comment_lines(&l_across, 1).is_empty());
 
-    // Hidden deleted end: falls back to the visible start so the comment is not lost.
+    // Hidden deleted end: falls back to the visible start so the leader does not attach to a
+    // collapsed or hidden line.
     let mut hidden_end = Document::from_text("Kept start\nGone end");
     let del_props = CharProps { del: Some(0), ..Default::default() };
     let gone = hidden_end.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
     gone.runs = vec![wordcraft_doc::para::Run { len: gone.len(), props: del_props.clone() }];
-    gone.mark = del_props;
+    gone.mark = del_props.clone();
     let part =
         hidden_end.add_part(wordcraft_doc::PartKind::Comment, vec![wordcraft_doc::para_block(Paragraph::with_text("Kept", CharProps::default()))]);
     hidden_end.comments.insert(0, wordcraft_doc::Comment { author: "Ana".into(), part, ..Default::default() });
-    hidden_end.insert_object(&Pos::body(1, "Gone end".len()), InlineObject::CommentEnd { id: 0 }, &CharProps::default()).unwrap();
-    hidden_end.insert_object(&Pos::body(0, 0), InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
+    hidden_end.insert_object(&Pos::body(1, "Gone end".len()), InlineObject::CommentEnd { id: 0 }, &del_props).unwrap();
+    let start_pos = Pos::body(0, 0);
+    hidden_end.insert_object(&start_pos, InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
     let l_hidden = layout(&hidden_end, &mut LayoutCache::new(), &LayoutOptions { hide_deleted: true, comment_balloons: true, ..Default::default() });
-    assert!(!comment_lines(&l_hidden, 0).is_empty());
+    let hidden_pw = l_hidden.pages[0].w - balloons::MARKUP_AREA;
+    let start_caret = l_hidden.caret(&start_pos).unwrap();
+    let hidden_leader = l_hidden.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Rule { x0, y0, x1, y1, .. } if (*x1 - hidden_pw).abs() < 0.5 && (*y0 - *y1).abs() < 0.5 => Some((*x0, *y0)),
+            _ => None,
+        })
+        .expect("fallback leader to the page edge");
+    assert!(
+        (hidden_leader.0 - start_caret.x).abs() < 0.5 && (hidden_leader.1 - (start_caret.top + start_caret.height)).abs() < 0.5,
+        "hidden deleted end falls back to start: {hidden_leader:?} vs {start_caret:?}"
+    );
+
+    // A deleted CommentEnd run inside a still-visible paragraph also falls back to the start.
+    let mut hidden_run = Document::from_text("Kept deleted");
+    let p0 = hidden_run.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p0.runs = vec![
+        wordcraft_doc::para::Run { len: "Kept ".len(), props: CharProps::default() },
+        wordcraft_doc::para::Run { len: "deleted".len(), props: del_props.clone() },
+    ];
+    let part =
+        hidden_run.add_part(wordcraft_doc::PartKind::Comment, vec![wordcraft_doc::para_block(Paragraph::with_text("Run", CharProps::default()))]);
+    hidden_run.comments.insert(0, wordcraft_doc::Comment { author: "Ana".into(), part, ..Default::default() });
+    hidden_run.insert_object(&Pos::body(0, "Kept deleted".len()), InlineObject::CommentEnd { id: 0 }, &del_props).unwrap();
+    hidden_run.insert_object(&start_pos, InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
+    let l_run = layout(&hidden_run, &mut LayoutCache::new(), &LayoutOptions { hide_deleted: true, comment_balloons: true, ..Default::default() });
+    let run_pw = l_run.pages[0].w - balloons::MARKUP_AREA;
+    let run_start = l_run.caret(&start_pos).unwrap();
+    let run_leader_x = l_run.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Rule { x0, y0, x1, y1, .. } if (*x1 - run_pw).abs() < 0.5 && (*y0 - *y1).abs() < 0.5 => Some(*x0),
+            _ => None,
+        })
+        .expect("fallback leader on visible paragraph");
+    assert!((run_leader_x - run_start.x).abs() < 0.5, "deleted end run falls back to start x: {run_leader_x} vs {}", run_start.x);
 }
 
 /// The first paragraph's lines on page one: (top, bottom, left, right), relative to its column.

@@ -21,6 +21,7 @@ use wordcraft_doc::{Document, Paragraph, Pos, StoryRef};
 use wordcraft_geom::Rect;
 
 use crate::display::{author_order, revision_color};
+use crate::hit::Caret;
 use crate::{BoxInput, BoxLayout, Ctx, DocLayout, Edges, Placed, fit_box, layout_box, push_para};
 
 /// Width of the markup area beside each page (points): the editor's.
@@ -37,6 +38,7 @@ const STRIPE: f32 = 3.0;
 const EDGE: f32 = 12.0;
 /// Smallest card height when cards have to be clipped to fit a page.
 const MIN_CARD: f32 = 18.0;
+/// Cap on distinct top-level comments admitted in body scan order (keeps memory and work bounded).
 const MAX_BALLOONS: usize = 5_000;
 const MAX_REPLIES: usize = 200;
 const MAX_PARENT_CHAIN: usize = 64;
@@ -151,6 +153,25 @@ fn author_name(a: &str) -> &str {
     if a.trim().is_empty() { "Author" } else { a }
 }
 
+/// Caret for `pos` when layout shows that position (not inside a left-out run or collapsed
+/// deleted paragraph, which keep zero-height lines for caret lookup).
+fn visible_caret(lay: &DocLayout, pos: &Pos) -> Option<Caret> {
+    let caret = lay.caret_on(pos, 0)?;
+    for (_, it) in lay.pieces(pos.story, &pos.path, caret.page) {
+        let Placed::Lines { para, l0, l1, .. } = it else { continue };
+        let li = para.line_of(pos.off);
+        if li < *l0 || li >= *l1 {
+            continue;
+        }
+        let collapsed = para.height <= 0.0 && para.lines.get(li).is_some_and(|l| l.height <= 0.0);
+        if collapsed || para.left_out.iter().any(|r| r.contains(&pos.off)) {
+            return None;
+        }
+        return Some(caret);
+    }
+    Some(caret)
+}
+
 /// Widen every page by the markup area and place the comment balloons in it.
 pub(crate) fn add(ctx: &mut Ctx, lay: &mut DocLayout) {
     let doc = ctx.doc;
@@ -168,7 +189,9 @@ pub(crate) fn add(ctx: &mut Ctx, lay: &mut DocLayout) {
     // The comment authors in order of first appearance (for their colours), once for every card.
     let authors = author_order(doc.comments.values().map(|c| c.author.as_str()));
     for a in anchors {
-        let Some(caret) = lay.caret_on(&a.primary, 0).or_else(|| a.fallback.as_ref().and_then(|p| lay.caret_on(p, 0))) else { continue };
+        let Some(caret) = visible_caret(lay, &a.primary).or_else(|| a.fallback.as_ref().and_then(|p| lay.caret_on(p, 0))) else {
+            continue;
+        };
         let Some(c) = doc.comments.get(&a.id) else { continue };
         let color = revision_color(authors.get(c.author.as_str()).copied().unwrap_or(0));
         let mut thread = vec![a.id];
