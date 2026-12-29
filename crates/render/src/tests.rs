@@ -1188,6 +1188,68 @@ fn visible_fills_in_keeps_gradient_stops_under_a_transparent_picture() {
     assert!(fills.iter().any(|c| c.luma() < 8.0), "the black stop is sampled through the transparent picture: {fills:?}");
 }
 
+/// Picture samples for a text rectangle read the picture where the rectangle sits, not on the
+/// gradient line through the page centre: a black band low on the page stays black for text there
+/// and the white band above stays white for text at the top.
+#[test]
+fn visible_fills_in_samples_pictures_inside_the_text_rectangle() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let bands = image::RgbaImage::from_fn(8, 8, |_, y| if y < 3 { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([0, 0, 0, 255]) });
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(bands), image::ImageFormat::Png).unwrap();
+    let mut d = Document::new();
+    d.media.insert("bands.png".into(), Arc::new(png));
+    d.settings.page_gradient = Some(Gradient {
+        stops: vec![
+            GradStop { pos: 0.0, color: Rgb(255, 255, 255), transparency: 0.0 },
+            GradStop { pos: 100.0, color: Rgb(255, 255, 255), transparency: 0.0 },
+        ],
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    d.settings.page_picture =
+        Some(wordcraft_doc::PagePicture { media: "bands.png".into(), fill_type: "frame".into(), title: String::new(), transparency: 0.0 });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let light = RenderOptions::default();
+    for (top, want) in [(0.08, Rgb(255, 255, 255)), (0.85, Rgb(0, 0, 0))] {
+        let rect = Rect::new(page.w * 0.2, page.h * top, page.w * 0.6, page.h * 0.08);
+        let fills = light.visible_fills_in(&d, page, &[rect]);
+        assert!(!fills.is_empty() && fills.iter().all(|c| *c == want), "text at {:.0}% reads the picture there: {fills:?}", top * 100.0);
+    }
+}
+
+/// Unsorted stops from a native file keep the same narrow-interval sampling: the blend between
+/// 50.61% red and 51.69% green is still found beside black text.
+#[test]
+fn visible_fills_in_sorts_gradient_stop_intervals() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let mut d = Document::new();
+    d.settings.page_gradient = Some(Gradient {
+        stops: vec![
+            GradStop { pos: 51.69, color: Rgb(0, 255, 0), transparency: 0.0 },
+            GradStop { pos: 20.0, color: Rgb(255, 255, 255), transparency: 0.0 },
+            GradStop { pos: 80.0, color: Rgb(255, 255, 255), transparency: 0.0 },
+            GradStop { pos: 50.61, color: Rgb(255, 0, 0), transparency: 0.0 },
+            GradStop { pos: 0.0, color: Rgb(255, 255, 255), transparency: 0.0 },
+            GradStop { pos: 100.0, color: Rgb(255, 255, 255), transparency: 0.0 },
+        ],
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let rect = Rect::new(page.w * 0.12, page.h * 0.2, page.w * 0.76, page.h * 0.6);
+    let fills = RenderOptions::default().visible_fills_in(&d, page, &[rect]);
+    let worst = fills.iter().map(|c| contrast(*c, Rgb::BLACK)).fold(f32::INFINITY, f32::min);
+    assert!(worst < 4.5, "the narrow reddish blend is sampled despite unsorted stops: {worst} in {fills:?}");
+}
+
 /// A page picture is painted after the gradient and pattern; the caret samples the picture where
 /// it covers them, keeping the fill elsewhere and the Read Mode paper override.
 #[test]

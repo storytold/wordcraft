@@ -360,7 +360,10 @@ impl RenderOptions {
             let (p0, p1) = (*p0, *p1);
             let d = (p1.0 - p0.0, p1.1 - p0.1);
             let dd = (d.0 * d.0 + d.1 * d.1).max(1e-6);
-            let stop_ts: Vec<f32> = g.stops.iter().filter(|s| s.pos.is_finite()).map(|s| (s.pos / 100.0).clamp(0.0, 1.0)).collect();
+            let mut stop_ts: Vec<f32> = g.stops.iter().filter(|s| s.pos.is_finite()).map(|s| (s.pos / 100.0).clamp(0.0, 1.0)).collect();
+            // A native file can keep its stops out of order; sort them before building the
+            // intervals so adjacent windows are the real stop intervals.
+            stop_ts.sort_by(f32::total_cmp);
             let t_of = |x: f32, y: f32| ((x - p0.0) * d.0 + (y - p0.1) * d.1) / dd;
             for r in rects {
                 // The part of the rectangle inside the page's fill area; outside it the paper shows.
@@ -373,6 +376,34 @@ impl RenderOptions {
                 let corners = [t_of(x0, y0), t_of(x1, y0), t_of(x1, y1), t_of(x0, y1)];
                 let tmin = corners.iter().copied().fold(f32::INFINITY, f32::min).clamp(0.0, 1.0);
                 let tmax = corners.iter().copied().fold(f32::NEG_INFINITY, f32::max).clamp(0.0, 1.0);
+                // A point inside the clipped rectangle with the same gradient projection `t`,
+                // so picture sampling reflects where the text actually sits (not the gradient
+                // line's midpoint through the page).
+                let point_at = |t: f32| -> (f32, f32) {
+                    let (qx, qy) = (p0.0 + d.0 * t, p0.1 + d.1 * t);
+                    let (nx, ny) = (-d.1, d.0);
+                    let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
+                    if nx.abs() > 1e-9 {
+                        let (a, b) = ((x0 - qx) / nx, (x1 - qx) / nx);
+                        lo = lo.max(a.min(b));
+                        hi = hi.min(a.max(b));
+                    } else if qx < x0 || qx > x1 {
+                        return (qx.clamp(x0, x1), qy.clamp(y0, y1));
+                    }
+                    if ny.abs() > 1e-9 {
+                        let (a, b) = ((y0 - qy) / ny, (y1 - qy) / ny);
+                        lo = lo.max(a.min(b));
+                        hi = hi.min(a.max(b));
+                    } else if qy < y0 || qy > y1 {
+                        return (qx.clamp(x0, x1), qy.clamp(y0, y1));
+                    }
+                    if lo.is_finite() && hi.is_finite() && lo <= hi {
+                        let s = (lo + hi) / 2.0;
+                        ((qx + nx * s).clamp(x0, x1), (qy + ny * s).clamp(y0, y1))
+                    } else {
+                        (qx.clamp(x0, x1), qy.clamp(y0, y1))
+                    }
+                };
                 // Endpoints and uniform samples across the span the rectangle covers, so a
                 // colour between two stops (which can have worse contrast than either) is seen.
                 const STEPS: usize = 32;
@@ -398,12 +429,14 @@ impl RenderOptions {
                     }
                 }
                 for t in ts {
-                    let (x, y) = (p0.0 + d.0 * t, p0.1 + d.1 * t);
                     if picture {
-                        // The finished fill at the stop/interval position: an opaque picture
-                        // replaces the gradient here, a transparent one leaves it visible.
+                        // The finished fill at the stop/interval position inside the rectangle:
+                        // an opaque picture replaces the gradient here, a transparent one leaves
+                        // it visible.
+                        let (x, y) = point_at(t);
                         unders.push(self.fill_at(doc, page, x, y));
                     } else {
+                        let (x, y) = (p0.0 + d.0 * t, p0.1 + d.1 * t);
                         let (colour, alpha) = paint.at(x, y);
                         unders.push(composite(colour, alpha, paper));
                     }
