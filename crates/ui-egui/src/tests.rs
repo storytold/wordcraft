@@ -2154,6 +2154,8 @@ fn password_retry_restores_the_native_backing_path() {
         changed.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"original")).unwrap();
         assert!(changed.session.path.is_none() && changed.session.dirty);
         assert_eq!(changed.execute("file.save", json!({})).unwrap()["saved"], false);
+        crate::dialogs::prompts::native_check_failed(&mut changed, true);
+        assert!(status_text(&changed).is_some_and(|text| text.contains("Save As")));
         let alias = dir.join("plain-alias.txt");
         std::fs::hard_link(&plain, &alias).unwrap();
         for dest in [&plain, &alias] {

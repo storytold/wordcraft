@@ -149,8 +149,12 @@ fn retained_metadata(path: &Path, expected: Option<&str>) -> Option<io::Result<f
         return Some(metadata);
     }
     if let Err(err) = restore_interrupted_retirement(path, expected) {
-        log::warn!("recovery: retaining registration for {}: {err}", path.display());
-        return None;
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return None;
+        }
+        // A vanished candidate is not evidence that the registration is
+        // stale. Only the subsequent lookup of backup.orig may establish that.
+        return Some(Err(io::Error::other(err)));
     }
     Some(fs::symlink_metadata(path))
 }
@@ -174,17 +178,21 @@ fn restore_interrupted_retirement(path: &Path, expected: Option<&str>) -> io::Re
         if !name.to_str().and_then(|n| n.strip_prefix(".retiring-")).is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit())) {
             continue;
         }
-        let Some(mut file) = open_external_backup_for_check(&entry.path(), false)? else { continue };
-        file.try_lock().map_err(io::Error::from)?;
-        let meta = file.metadata()?;
-        if meta.len() > MAX_IN_PLACE_BACKUP_BYTES || Some(crate::io::backup_open_file_fingerprint(&mut file)?.as_str()) != expected {
-            return Err(io::Error::other("retiring backup needs manual inspection"));
-        }
-        let selected = rustix::fs::statat(&parent, &name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
-        if selected.st_dev != meta.dev() || selected.st_ino != meta.ino() {
-            return Err(io::Error::other("retiring backup changed"));
-        }
-        renameat_with(&parent, &name, &parent, "backup.orig", RenameFlags::NOREPLACE)?;
+        let restore = || -> io::Result<()> {
+            let Some(mut file) = open_external_backup_for_check(&entry.path(), false)? else { return Ok(()) };
+            file.try_lock().map_err(io::Error::from)?;
+            let meta = file.metadata()?;
+            if meta.len() > MAX_IN_PLACE_BACKUP_BYTES || Some(crate::io::backup_open_file_fingerprint(&mut file)?.as_str()) != expected {
+                return Err(io::Error::other("retiring backup needs manual inspection"));
+            }
+            let selected = rustix::fs::statat(&parent, &name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+            if selected.st_dev != meta.dev() || selected.st_ino != meta.ino() {
+                return Err(io::Error::other("retiring backup changed"));
+            }
+            renameat_with(&parent, &name, &parent, "backup.orig", RenameFlags::NOREPLACE)?;
+            Ok(())
+        };
+        restore().map_err(|err| io::Error::new(err.kind(), format!("{} (check {} for manual recovery)", err, entry.path().display())))?;
         break;
     }
     Ok(())
@@ -572,14 +580,15 @@ impl Store {
             }
         }
         self.entries = entries;
-        let ip_unreadable = self.scan_in_place()?;
+        let mut detail = String::new();
+        let ip_unreadable = self.scan_in_place(&mut detail)?;
         if unreadable || ip_unreadable {
-            Ok(ScanStatus::Partial("Some recovery files could not be read. Earlier valid copies are listed when available.".into()))
+            Ok(ScanStatus::Partial(format!("Some recovery files could not be read. Earlier valid copies are listed when available.{detail}")))
         } else {
             Ok(ScanStatus::Complete)
         }
     }
-    fn scan_in_place(&mut self) -> Result<bool, String> {
+    fn scan_in_place(&mut self, detail: &mut String) -> Result<bool, String> {
         let mut ip_entries = BTreeMap::new();
         let mut unreadable = false;
         let base = in_place_dir(&self.root);
@@ -596,7 +605,7 @@ impl Store {
             if !e.file_type().map_err(|e| e.to_string())?.is_dir() {
                 continue;
             }
-            match self.scan_in_place_entry(&id, &e.path()) {
+            match self.scan_in_place_entry(&id, &e.path(), detail) {
                 Ok(Some(entry)) => {
                     ip_entries.insert(id, entry);
                 }
@@ -607,7 +616,7 @@ impl Store {
         self.in_place_entries = ip_entries;
         Ok(unreadable)
     }
-    fn scan_in_place_entry(&mut self, id: &str, dir: &Path) -> Result<Option<InPlaceEntry>, ()> {
+    fn scan_in_place_entry(&mut self, id: &str, dir: &Path, detail: &mut String) -> Result<Option<InPlaceEntry>, ()> {
         let guard = if self.locks.contains_key(&(LockKind::InPlace, id.to_string())) {
             None
         } else {
@@ -680,6 +689,7 @@ impl Store {
                 }
                 Err(e) => {
                     drop(guard);
+                    detail.push_str(&format!(" {}: {e}", ext_path.display()));
                     log::warn!("recovery: unreadable retained backup {}: {e}", ext_path.display());
                     return Err(());
                 }

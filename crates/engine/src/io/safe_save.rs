@@ -120,6 +120,57 @@ pub(super) fn write_checked(
     write_checked_with_ops(path, bytes, SavePolicy { fallback: policy, conditional, recovery_root }, check, &mut RealOps)
 }
 
+// Prefer complete, atomic publication. Some volumes support neither a
+// no-replace rename nor hard links. Only exclusive creation is safe there.
+fn save_new_document(
+    path: &Path,
+    bytes: &[u8],
+    mut check: impl FnMut() -> io::Result<()>,
+    publish: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<fs::Metadata> {
+    match Temporary::create_with_attributes(path, false, 0) {
+        Ok(mut temp) => {
+            temp.file()?.write_all(bytes)?;
+            sync_file(temp.file()?)?;
+            drop(temp.file.take());
+            let meta = fs::metadata(&temp.path)?;
+            check()?;
+            match publish(&temp.path) {
+                Ok(()) => {
+                    temp.committed = true;
+                    return Ok(meta);
+                }
+                Err(e)
+                    if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied)
+                        || (cfg!(windows) && e.raw_os_error() == Some(1)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(e) => return Err(e),
+    }
+    check()?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ, deny writers and replacement until close.
+    }
+    let mut file = options.open(path)?;
+    // The name is visible during this fallback. Never unlink it on failure:
+    // another writer may already have replaced the directory entry.
+    file.write_all(bytes)
+        .and_then(|()| sync_file(&file))
+        .map_err(|err| attach_cleanup_error(err, &format!("an incomplete file may remain at {}", path.display())))?;
+    #[cfg(unix)]
+    if !same_unix_file(&file.metadata()?, &fs::symlink_metadata(path)?) {
+        return Err(io::Error::other("another writer replaced the new document during Save As"));
+    }
+    drop(file);
+    fs::metadata(path)
+}
+
 fn write_checked_with_ops(
     path: &Path,
     bytes: &[u8],
@@ -127,6 +178,9 @@ fn write_checked_with_ops(
     mut check: impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     ops: &mut impl SaveOps,
 ) -> io::Result<fs::Metadata> {
+    if save.fallback == FallbackPolicy::CreateOnly {
+        return save_new_document(path, bytes, || check(None), |from| ops.restore_no_replace(from, path)).map_err(explain);
+    }
     let existing = match fs::metadata(path) {
         Ok(meta) if meta.is_file() => Some(meta),
         Ok(_) => None,
@@ -934,6 +988,9 @@ fn retire_verified_backup(dir: &Path, guard: &mut File, fp: FileFingerprint) -> 
             rustix::fs::statat(&parent, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
                 .is_ok_and(|entry| entry.st_dev == meta.dev() && entry.st_ino == meta.ino())
         });
+    // This only retires a superseded version. The advisory lock cannot
+    // prevent a writer with an old descriptor changing it between the last
+    // fingerprint check and unlink. Such late writes can lose their last name.
     if verified && rustix::fs::unlinkat(&parent, name.as_str(), rustix::fs::AtFlags::empty()).is_ok() {
         return true;
     }
@@ -2285,13 +2342,6 @@ impl Temporary {
     ) -> io::Result<fs::Metadata> {
         drop(self.file.take());
         let meta = fs::metadata(&self.path)?;
-        if save.fallback == FallbackPolicy::CreateOnly {
-            if let Err(err) = check(None).and_then(|()| ops.restore_no_replace(&self.path, destination)) {
-                return Err(self.discard_reporting(err, ops));
-            }
-            self.committed = true;
-            return Ok(meta);
-        }
         let replacing = fs::symlink_metadata(destination).is_ok();
         let err = match try_rename(&self.path, destination, replacing, check, ops) {
             Ok(()) => {
@@ -2714,13 +2764,40 @@ mod tests {
     }
 
     #[test]
+    fn create_only_save_on_a_volume_without_links_never_replaces_a_competitor() {
+        for competitor in [false, true] {
+            let d = Scratch::new();
+            let path = d.target();
+            let result = save_new_document(
+                &path,
+                b"Document",
+                || Ok(()),
+                |_| {
+                    if competitor {
+                        fs::write(&path, b"Existing")?;
+                    }
+                    Err(io::ErrorKind::Unsupported.into())
+                },
+            );
+            assert_eq!(result.is_ok(), !competitor);
+            assert_eq!(fs::read(&path).unwrap(), if competitor { b"Existing" } else { b"Document" });
+            assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn create_only_save_preserves_a_competing_file_created_during_preparation() {
         let d = Scratch::new();
         let path = d.target();
-        let result = replace_with(&path, false, FallbackPolicy::CreateOnly, &mut |_| Ok(()), |file| {
-            file.write_all(b"Document")?;
-            fs::write(&path, b"Other writer")
-        });
+        let result = save_new_document(
+            &path,
+            b"Document",
+            || Ok(()),
+            |temp| {
+                fs::write(&path, b"Other writer")?;
+                RealOps.restore_no_replace(temp, &path)
+            },
+        );
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"Other writer");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
