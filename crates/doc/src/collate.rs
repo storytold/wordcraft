@@ -6,7 +6,7 @@
 //! Polish puts `ą` right after `a` and `ż` after `ź` after `z`, Swedish puts `å ä ö` after `z`,
 //! Czech puts `ch` after `h`, Spanish `ñ` after `n`, Hungarian `cs`, `gy`, `sz`… after their
 //! first letter. The per-language tables follow the published alphabets of those languages.
-//! Text without diacritics sorts exactly as a case-insensitive code-point compare.
+//! Thai compares the initial consonant before a visually leading vowel and uses tones to break ties.
 
 use std::cmp::Ordering;
 
@@ -177,8 +177,8 @@ pub fn language(lang: Option<&str>) -> String {
     lang.and_then(|l| l.split(['-', '_']).next()).unwrap_or("").trim().to_ascii_lowercase()
 }
 
-fn tailoring(lang: Option<&str>) -> &'static [Tailor] {
-    match language(lang).as_str() {
+fn tailoring(lang: &str) -> &'static [Tailor] {
+    match lang {
         "pl" => PL,
         "cs" => CS,
         "sk" => SK,
@@ -365,8 +365,42 @@ struct Elem<'a> {
     own: bool,
 }
 
+/// Thai dictionary order (ISO/IEC 14651, annex C.2). A visually leading vowel
+/// sorts after its consonant. Only the consonant supplies the index heading.
+/// Tone and sound marks break ties after the full primary comparison.
+/// See https://unicode.org/cldr/charts/48/collation/th.html for mark order.
+fn thai_elem(rest: &str) -> Option<(Elem<'_>, usize)> {
+    let mut chars = rest.chars();
+    let c = chars.next()?;
+    let n = c.len_utf8();
+    let text = rest.get(..n)?;
+    if ('เ'..='ไ').contains(&c) {
+        let consonant = chars.next().filter(|ch| ('ก'..='ฮ').contains(ch))?;
+        let end = n + consonant.len_utf8();
+        let primary = vec![weight(consonant, 0), weight(c, 0)];
+        return Some((Elem { primary, sec: 0, text: rest.get(n..end)?, own: true }, end));
+    }
+    // Nikhahit followed by sara aa is the two-sign spelling of sara am.
+    // On its own, nikhahit sorts just before the vowels.
+    let (primary, sec, len) = match c {
+        '\u{e4d}' if chars.next() == Some('า') => (vec![weight('ำ', 0)], 0, n + 'า'.len_utf8()),
+        '\u{e4d}' => (vec![weight('ฮ', 1)], 0, n),
+        'ำ' => (vec![weight('ำ', 0)], 1, n),
+        'ๅ' => (vec![weight('า', 0)], 1, n),
+        '\u{e3a}' => (vec![weight('ไ', 1)], 0, n), // phinthu follows the vowels
+        '\u{e4e}' => (Vec::new(), 1, n),           // yamakkan
+        '\u{e4c}' => (Vec::new(), 2, n),           // thanthakhat
+        '\u{e47}'..='\u{e4b}' => (Vec::new(), 3 + (c as u32 - 0xe47) as u16, n), // mai taikhu and the four tones
+        _ => return None,
+    };
+    Some((Elem { primary, sec, text, own: false }, len))
+}
+
 /// The next collation element of `rest` (lowercase), and its length in bytes.
-fn next_elem<'a>(rest: &'a str, rules: &[Tailor]) -> Option<(Elem<'a>, usize)> {
+fn next_elem<'a>(rest: &'a str, rules: &[Tailor], thai: bool) -> Option<(Elem<'a>, usize)> {
+    if thai && let Some(element) = thai_elem(rest) {
+        return Some(element);
+    }
     if let Some(r) = rules.iter().filter(|r| rest.starts_with(r.seq)).max_by_key(|r| r.seq.len()) {
         let text = rest.get(..r.seq.len())?;
         return Some((Elem { primary: vec![weight(r.after, r.rank)], sec: r.sec, text, own: true }, r.seq.len()));
@@ -397,11 +431,12 @@ pub struct SortKey {
 /// English).
 pub fn sort_key(s: &str, lang: Option<&str>) -> SortKey {
     let text = lower_composed(s);
-    let rules = tailoring(lang);
+    let lang = language(lang);
+    let rules = tailoring(&lang);
     let mut key = SortKey::default();
     let mut i = 0;
     while let Some(rest) = text.get(i..).filter(|r| !r.is_empty()) {
-        let Some((e, n)) = next_elem(rest, rules) else { break };
+        let Some((e, n)) = next_elem(rest, rules, lang == "th") else { break };
         i += n.max(1);
         if e.primary.is_empty() {
             if let Some(last) = key.secondary.last_mut() {
@@ -427,7 +462,8 @@ pub fn collate(a: &str, b: &str, lang: Option<&str>) -> Ordering {
 /// in English; `Ch` for `chata` in Czech; `A` for `Äpfel` in German, `Ä` in Swedish.
 pub fn heading_letter(s: &str, lang: Option<&str>) -> Option<String> {
     let low = lower_composed(s.trim_start());
-    let (e, _) = next_elem(&low, tailoring(lang))?;
+    let lang = language(lang);
+    let (e, _) = next_elem(&low, tailoring(&lang), lang == "th")?;
     let shown = if e.own || e.sec == 0 {
         e.text.to_string()
     } else {
@@ -498,6 +534,29 @@ mod tests {
             assert_eq!(heading_letter(composed, Some("ru")), heading_letter(decomposed, Some("ru")));
         }
         assert_eq!(sorted(&["к", "и\u{306}", "и"], "ru"), ["и", "и\u{306}", "к"]);
+    }
+
+    #[test]
+    fn thai_leading_vowels_follow_their_consonant_in_words_and_index_headings() {
+        let words = ["งู", "เกาะ", "ไก่", "ขา", "กบ", "แก้ว", "โกง", "ใกล้", "กิน", "คน", "ไข่"];
+        for lang in ["th", "th-TH", "TH_th"] {
+            assert_eq!(sorted(&words, lang), ["กบ", "กิน", "เกาะ", "แก้ว", "โกง", "ใกล้", "ไก่", "ขา", "ไข่", "คน", "งู"]);
+            assert_eq!(heading_letter("ไก่", Some(lang)).as_deref(), Some("ก"));
+            assert_eq!(collate("วันเกิด", "วันจันทร์", Some(lang)), Ordering::Less);
+        }
+        assert_eq!(heading_letter("ไก่", None).as_deref(), Some("ไ"));
+    }
+
+    #[test]
+    fn thai_tones_break_ties_only_after_comparing_the_whole_word() {
+        assert_eq!(sorted(&["เกาะ", "เก้า", "เกา", "เก่า", "เกม", "เก็บ"], "th"), ["เก็บ", "เกม", "เกา", "เก่า", "เก้า", "เกาะ"]);
+        assert_eq!(sorted(&["ก้าง", "ก๋า", "ก๊า", "ก้า", "ก่า", "กา", "กาง"], "th"), ["กา", "ก่า", "ก้า", "ก๊า", "ก๋า", "กาง", "ก้าง"]);
+    }
+
+    #[test]
+    fn thai_vowels_keep_both_spellings_of_sara_am_together() {
+        let words = ["กิ", "กํา", "กา", "กะ", "กำ", "กๅ", "กํ", "ไก", "กฺ"];
+        assert_eq!(sorted(&words, "th-TH"), ["กํ", "กะ", "กา", "กๅ", "กํา", "กำ", "กิ", "ไก", "กฺ"]);
     }
 
     #[test]
