@@ -779,13 +779,13 @@ mod tests {
         app.session.author = "Ann".into();
         app.session.prefs.collab_user_id = "u-ann".into();
         let a = message("aaaaaaaa", "u-bob", "Bob", "first");
-        app.session.doc.chat.messages = vec![a.clone()];
+        std::sync::Arc::make_mut(&mut app.session.doc.chat).messages = vec![a.clone()];
         track(&mut app);
         assert_eq!(app.collab.chat.unread, 0);
         // A concurrent send merges a new message before the existing last one, leaving the tail id
         // unchanged: the whole id set still differs, so the new message counts as unread.
         let b = message("bbbbbbbb", "u-bob", "Bob", "@Ann look");
-        app.session.doc.chat.messages = vec![b, a];
+        std::sync::Arc::make_mut(&mut app.session.doc.chat).messages = vec![b, a];
         track(&mut app);
         assert_eq!(app.collab.chat.unread, 1);
         assert!(app.collab.chat.flash_until > crate::now_ms(), "the merged mention flashes the button");

@@ -568,7 +568,7 @@ fn deleting_a_controls_content_records_the_restored_placeholder() {
     let expected_from = 3 + placeholder.len() + 3;
     assert_eq!(
         r[0]["items"][0]["id"],
-        format!("r:0:{expected_from}-{}", expected_from + 3),
+        format!("r:0:{expected_from}-0:{}", expected_from + 3),
         "the earlier range after the control shifts by the placeholder's bytes, not just -3"
     );
     assert_eq!(r[0]["items"][0]["text"], "XYZ");

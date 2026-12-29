@@ -614,7 +614,7 @@ mod tests {
             &script,
             r#"#!/bin/sh
 while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([^,}]*\),.*/\1/p')
+  id=$(printf '%s\n' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
   [ -z "$id" ] && continue
   case "$line" in
     *macros/record*) printf '{"jsonrpc":"2.0","id":%s,"result":{"source":"Sub Go()\\r\\nEnd Sub"}}\n' "$id" ;;
