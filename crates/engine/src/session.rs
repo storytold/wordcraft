@@ -64,6 +64,7 @@ pub struct Session {
     /// last saved to it: AutoSave writes it only while it still looks so (#7069). `None` when the
     /// document didn't come from that file here.
     pub disk_stamp: Option<crate::io::FileStamp>,
+    pub(crate) source_file: Option<crate::io::SourceFile>,
     /// Guard this native source against export before it is safe to adopt as a save target.
     pub pending_native_source: Option<std::path::PathBuf>,
     /// file.open with inline data supplied a display name, not a backing file.
@@ -320,6 +321,7 @@ impl Session {
     /// actual filesystem path so exports also protect aliases of that file.
     pub fn restore_backing_path(&mut self, path: std::path::PathBuf) {
         self.pending_native_source = None;
+        self.source_file = crate::io::pin_source(&path, self.disk_stamp);
         self.path = Some(path);
         self.display_path_only = false;
     }

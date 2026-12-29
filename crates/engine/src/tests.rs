@@ -19620,6 +19620,29 @@ fn verified_native_data_compares_across_chunks_and_rejects_replacement() {
     assert!(crate::io::verify_native_data(&file, &data).is_none());
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn export_copy_pins_the_source_and_guards_non_adopting_saves() {
+    let temp = ExportTestDir::new("pin-export");
+    let path = temp.0.join("draft.docx");
+    let copy = temp.0.join("copy.txt");
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "text.insert", json!({"text": "original"}));
+    run(&mut s, "file.save", json!({"path": path}));
+    let original = crate::file_access::file_identity(&path).unwrap();
+    assert_eq!(s.source_file.as_ref().unwrap().id, original);
+    std::fs::hard_link(&path, &copy).unwrap();
+    let error = s.run("file.saveAs", &json!({"path": copy})).unwrap_err();
+    assert!(error.to_string().contains("working document"));
+    assert_eq!(crate::file_access::file_identity(&copy).unwrap(), original);
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&copy, "unrelated").unwrap();
+    assert_ne!(crate::file_access::file_identity(&copy).unwrap(), original);
+    run(&mut s, "file.saveAs", json!({"path": copy}));
+    assert_eq!(s.path.as_ref(), Some(&path));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn export_copy_keeps_distinct_missing_names() {
@@ -19963,7 +19986,7 @@ fn a_template_saved_to_another_path_leaves_the_autosave_stamp_alone() {
     std::fs::write(&own, b"external").unwrap();
     s.run("text.insert", &json!({"text": "again "})).unwrap();
     let err = s.run("file.save", &json!({"ifUnchanged": true})).unwrap_err().to_string();
-    assert!(err.contains("changed or removed by another program"), "{err}");
+    assert!(err.contains("changed or removed by another program") && err.contains("failed save"), "{err}");
     assert_eq!(std::fs::read(&own).unwrap(), b"external");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -280,6 +280,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     s.pending_native_source = None;
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
+    s.source_file = disk_stamp.and_then(|stamp| crate::io::pin_source(path.as_ref(), Some(stamp)));
     s.display_path_only = p::str(v, "data").is_some();
     // A Markdown file's own text, for the view to show and Save to write back as it is.
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
@@ -417,7 +418,7 @@ fn copy_source(s: &Session) -> Option<crate::io::ExportSource<'_>> {
     s.pending_native_source
         .as_deref()
         .map(|path| (path, None))
-        .or_else(|| s.path.as_deref().filter(|_| !s.display_path_only).map(|path| (path, s.disk_stamp.and_then(crate::io::FileStamp::origin))))
+        .or_else(|| s.path.as_deref().filter(|_| !s.display_path_only).map(|path| (path, s.source_file.as_ref().map(|source| source.id))))
 }
 
 fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
@@ -445,6 +446,13 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     crate::file_access::check_native_path(&path).map_err(CmdError::Params)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let document_format = ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
+    // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
+    // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
+    // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
+    let own_file = s.path.as_deref() == Some(path.as_path());
+    let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
+    let saves_document = own_file || markdown_to_markdown || document_format;
+    let protect_source = as_copy || !saves_document || s.pending_native_source.is_some();
     #[cfg(not(target_arch = "wasm32"))]
     let create_only = if !as_copy
         && document_format
@@ -452,13 +460,13 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     {
         crate::io::requires_new_destination(source, &path).map_err(CmdError::Params)?
     } else {
-        if as_copy || s.pending_native_source.is_some() {
+        if protect_source {
             check_copy_destination(s, &path)?;
         }
         false
     };
     #[cfg(target_arch = "wasm32")]
-    if as_copy || s.pending_native_source.is_some() {
+    if protect_source {
         check_copy_destination(s, &path)?;
     }
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
@@ -486,7 +494,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(stamp) = unchanged
         && !stamp.matches_path(&path)
     {
-        return Err(CmdError::Failed(format!("{} was changed or removed by another program after it was opened or saved here", name())));
+        return Err(CmdError::Failed(crate::io::ChangedOnDisk(name()).to_string()));
     }
     if as_copy && v.get("password").is_some_and(|pw| !pw.is_null()) {
         return Err(CmdError::Params("`password` changes the document's own saves, so it can't come with `copy` (use file.encrypt)".into()));
@@ -533,12 +541,6 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let doc = copy.as_ref().unwrap_or(&s.doc);
     let mut metric_font_notices = None;
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
-    // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
-    // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
-    // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
-    let own_file = s.path.as_deref() == Some(path.as_path());
-    let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
-    let saves_document = own_file || markdown_to_markdown || document_format;
     #[cfg(not(target_arch = "wasm32"))]
     let recovery_root = s.recovery_root().map(std::path::Path::to_path_buf);
     #[cfg(not(target_arch = "wasm32"))]
@@ -547,7 +549,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let allow_in_place = false;
     #[cfg(not(target_arch = "wasm32"))]
     let target = crate::io::DocumentSaveTarget {
-        protected_source: if as_copy || s.pending_native_source.is_some() { copy_source(s) } else { None },
+        protected_source: if protect_source { copy_source(s) } else { None },
         create_only,
         allow_in_place,
         recovery_root: recovery_root.as_deref(),
@@ -602,6 +604,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         s.display_path_only = false;
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
+        s.source_file = crate::io::pin_source(&path, Some(stamp));
         s.dirty = false;
         s.relayout();
         // What the file holds now.
