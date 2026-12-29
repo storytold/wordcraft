@@ -3832,6 +3832,17 @@ fn find_prefill_preserves_ignored_spaces_and_avoids_expanding_long_queries() {
 }
 
 #[test]
+fn find_prefill_omits_selections_that_need_too_many_break_or_caret_codes() {
+    for text in ["^".repeat(513), "\n".repeat(513)] {
+        let mut a = app_with(&text);
+        a.run("select.all", json!({})).unwrap();
+        let mut h = app_harness(a);
+        open_named(&mut h, "find", json!({}));
+        assert_eq!(fields_of(h.state(), "find")["find"], "");
+    }
+}
+
+#[test]
 fn find_prefill_quotes_literal_carets_and_respects_the_open_dialog_mode() {
     let mut a = app_with("^p\tz");
     a.run("select.all", json!({})).unwrap();

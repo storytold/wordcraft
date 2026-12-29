@@ -79,9 +79,15 @@ fn query(app: &WordApp) -> String {
         }
         query
     };
-    let query = encode(!ignore_space);
-    if !ignore_space && query.chars().count() > wordcraft_engine::cmd::find_pattern::MAX_PATTERN {
-        return encode(false);
+    let max = wordcraft_engine::cmd::find_pattern::MAX_PATTERN;
+    let mut query = encode(!ignore_space);
+    if !ignore_space && query.chars().nth(max).is_some() {
+        query = encode(false);
+    }
+    // A caret or break cannot be shortened without changing its meaning.
+    // Leave the field empty instead of submitting a prefix of the selection.
+    if query.chars().nth(max).is_some() {
+        query.clear();
     }
     query
 }
