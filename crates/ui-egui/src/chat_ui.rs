@@ -127,7 +127,7 @@ pub fn track(app: &mut WordApp) {
             st.unread = unread;
             st.flash_until = flash;
         } else {
-            st.seen = (doc, last, cleared);
+            st.seen = (doc, last.clone(), cleared);
             st.seen_ids = app.session.doc.chat.messages.iter().map(|m| m.id.clone()).collect();
             st.unread = 0;
             st.flash_until = 0.0;
@@ -151,7 +151,8 @@ pub fn track(app: &mut WordApp) {
                 }
             }
         }
-    } else if last != seen_last {
+    }
+    if last != app.collab.chat.seen.1 {
         if !open {
             let me = app.session.chat_user_id();
             let name = my_name(app);

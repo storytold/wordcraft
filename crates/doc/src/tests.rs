@@ -195,6 +195,18 @@ fn free_ids_skip_taken_ones_instead_of_overflowing() {
     assert_eq!(free_id(Some(u32::MAX), [u32::MAX, u32::MAX - 1, u32::MAX - 2].into_iter(), u32::MAX - 2), None);
 }
 
+/// A gap allocation that cannot finish leaves the ids it took undone (#8297).
+#[test]
+fn a_failing_gap_allocation_leaves_the_taken_ids_untouched() {
+    let mut space = crate::IdSpace::default();
+    let mut taken = vec![u32::MAX - 2];
+    // The sequential path would overflow, so the ids come from the gap search; it runs out of
+    // room before it can allocate `n` ids.
+    let out = space.next_many(&mut taken, u32::MAX - 1, 3);
+    assert!(out.is_none(), "no ids when the gap search cannot fill the batch");
+    assert_eq!(taken, vec![u32::MAX - 2], "the ids the failed batch took are given back");
+}
+
 #[test]
 fn parts_and_lists_after_the_largest_ids_take_free_ones() {
     // A file can carry any ids, 0 and u32::MAX included; new ones must not overflow or replace them.

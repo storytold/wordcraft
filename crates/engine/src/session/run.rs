@@ -149,7 +149,7 @@ impl Session {
                 && let Some(e) = self.collab.flush_error.take()
             {
                 self.deferred_save = None;
-                self.deferred_rollback = None;
+                let rollback = self.deferred_rollback.take();
                 self.restore_undo(undo_before);
                 self.typing_open = typing_before;
                 self.sel = sel_before.clone();
@@ -157,6 +157,20 @@ impl Session {
                     (self.pending, self.pending_at) = waiting_before;
                 }
                 self.dirty = dirty_before || self.doc.chat != chat_before;
+                if let Some(rb) = rollback
+                    && rb.document == self.document_id()
+                {
+                    let crate::session::DeferredSaveRollback { document, doc, sel, pending, pending_at, dirty, undo, settings } = rb;
+                    let chat = self.doc.chat.clone();
+                    self.doc = doc;
+                    self.doc.chat = chat;
+                    self.sel = sel;
+                    self.pending = pending;
+                    self.pending_at = pending_at;
+                    self.dirty = dirty || self.doc.chat != chat_before;
+                    self.restore_undo(undo);
+                    crate::cmd::office::restore_document_settings(document, settings);
+                }
                 return Err(CmdError::Failed(e));
             }
         }

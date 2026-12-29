@@ -10,6 +10,21 @@ use wordcraft_engine::doc::{Document, StoryRef};
 
 const PLUGIN: &str = "org.wordcraft.test-engine";
 
+struct TempDirs;
+impl TempDirs {
+    fn clear() {
+        for prefix in ["wordcraft-engine-plugin", "wordcraft-engine-plugin-files"] {
+            let dir = std::env::temp_dir().join(format!("{}-{}", prefix, std::process::id()));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+impl Drop for TempDirs {
+    fn drop(&mut self) {
+        Self::clear();
+    }
+}
+
 fn main() {
     if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
         println!("usage: {} [--list] [--skip NAME] [TEST]", file!());
@@ -81,7 +96,10 @@ fn main() {
         if !selected(name) {
             continue;
         }
+        TempDirs::clear();
+        let _cleanup = TempDirs;
         t();
+        drop(_cleanup);
         println!("test {name} ... ok");
     }
 }

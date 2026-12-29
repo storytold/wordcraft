@@ -1,6 +1,16 @@
 use super::doc_state::{MAX_UNDO, Selection, UNDO_LIST_MAX, Undo, next_math_session};
 use super::{Arc, ColumnBlock, Document, Session};
 
+/// A pre-command checkpoint rebuilt after a reply changed the document or its caret formatting.
+pub(crate) struct UndoSnapshot {
+    pub(crate) doc: Document,
+    pub(crate) sel: Selection,
+    pub(crate) pending: Option<wordcraft_doc::props::CharProps>,
+    pub(crate) pending_at: Option<wordcraft_doc::Pos>,
+    pub(crate) column: Option<ColumnBlock>,
+    pub(crate) formatting_only: bool,
+}
+
 impl Session {
     /// Snapshot for undo before a change. Returns whether it took a step: typing that is
     /// already in an open step is not a new one.
@@ -75,16 +85,16 @@ impl Session {
 
     /// Records a snapshot with explicit pending formatting (used when rebuilding a grouped
     /// pre-command checkpoint after commands changed the caret formatting).
-    pub(crate) fn push_undo_snapshot(
-        &mut self,
-        label: &str,
-        doc: Document,
-        sel: Selection,
-        pending: Option<wordcraft_doc::props::CharProps>,
-        pending_at: Option<wordcraft_doc::Pos>,
-        column: Option<ColumnBlock>,
-    ) {
-        self.push_undo_state(Undo { label: label.to_string(), doc, sel, pending, pending_at, column, formatting_only: false });
+    pub(crate) fn push_undo_snapshot(&mut self, label: &str, snapshot: UndoSnapshot) {
+        self.push_undo_state(Undo {
+            label: label.to_string(),
+            doc: snapshot.doc,
+            sel: snapshot.sel,
+            pending: snapshot.pending,
+            pending_at: snapshot.pending_at,
+            column: snapshot.column,
+            formatting_only: snapshot.formatting_only,
+        });
     }
 
     /// Records a complete pre-command snapshot (document, selection, pending formatting, column).

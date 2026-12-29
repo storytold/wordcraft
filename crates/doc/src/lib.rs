@@ -244,8 +244,12 @@ impl IdSpace {
             // Sequential ids would overflow: fall back to gap allocation, checking every taken id.
             let mut out = Vec::with_capacity(n);
             let mut cursor = floor;
+            let original_len = taken.len();
             for _ in 0..n {
-                let id = self.next(taken.iter().copied(), cursor)?;
+                let Some(id) = self.next(taken.iter().copied(), cursor) else {
+                    taken.truncate(original_len);
+                    return None;
+                };
                 taken.push(id);
                 out.push(id);
                 cursor = id.saturating_add(1);

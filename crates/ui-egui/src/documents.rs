@@ -509,8 +509,8 @@ mod tests {
         let mut a = app();
         let first = a.session.document_id();
         a.dialog = Some(dirty_editor(first));
-        a.run("file.close", json!({"force": true})).unwrap();
-        assert_ne!(a.session.document_id(), first);
+        let r = a.run("file.closeDocument", json!({"id": first, "force": true})).unwrap();
+        assert_ne!(a.session.document_id(), first, "{r}");
         assert!(a.dialog.is_none(), "the discarded document's editor is gone");
         a.run("text.insert", json!({"text": "After"})).unwrap();
         assert_eq!(text(&a), "After");

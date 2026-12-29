@@ -588,11 +588,14 @@ fn run_step(s: &mut Session, v: &Value, edited: &mut bool) -> CmdResult {
                 s.restore_undo((history, Vec::new(), evicted));
                 s.push_undo_snapshot(
                     "Run Add-in Command",
-                    baseline_doc.clone(),
-                    baseline_sel.clone(),
-                    baseline_pending.clone(),
-                    baseline_pending_at.clone(),
-                    baseline_column.clone(),
+                    crate::session::UndoSnapshot {
+                        doc: baseline_doc.clone(),
+                        sel: baseline_sel.clone(),
+                        pending: baseline_pending.clone(),
+                        pending_at: baseline_pending_at.clone(),
+                        column: baseline_column.clone(),
+                        formatting_only: formatting_changed && !doc_changed,
+                    },
                 );
             }
         }

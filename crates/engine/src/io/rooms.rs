@@ -217,12 +217,12 @@ pub fn read(dir: &Path, name: &str) -> Option<String> {
 /// Removes `name` only when its current text is still `keep`, under the write lock: a newer
 /// checkpoint written between the read and removal is left alone (#8297).
 /// Drops `lease`, then removes `name` if `keep` still accepts it, under one checkpoint lock.
-pub fn drop_lease_and_remove_if(dir: &Path, name: &str, lease: u64, keep: impl FnOnce(&str) -> bool) -> bool {
+pub fn drop_lease_and_remove_if(dir: &Path, name: &str, lease: u64, keep: impl FnOnce(&str, bool) -> bool) -> bool {
     with_lock(dir, name, || {
         if !with_lock(dir, ".leases", || drop_lease_inner(dir, name, lease)).unwrap_or(false) {
             return false;
         }
-        if read(dir, name).as_deref().is_some_and(keep) {
+        if read(dir, name).as_deref().is_some_and(|text| keep(text, true)) {
             let _ = std::fs::remove_file(dir.join(name));
         }
         true
@@ -280,7 +280,7 @@ mod tests {
 
 #[cfg(test)]
 mod lease_tests {
-    use super::{drop_lease, renew_lease};
+    use super::{drop_lease, drop_lease_and_remove_if, renew_lease};
 
     fn dir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("wc-lease-{tag}-{}", std::process::id()));
@@ -296,6 +296,22 @@ mod lease_tests {
         renew_lease(&d, "room.json", 2, 60_000).unwrap();
         assert!(!drop_lease(&d, "room.json", 1));
         assert!(drop_lease(&d, "room.json", 2));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_last_lease_taking_the_checkpoint_removes_it_even_when_another_session_wrote_it() {
+        let d = dir("last-writer");
+        std::fs::write(d.join("room.json"), "{\"owner\":99}").unwrap();
+        renew_lease(&d, "room.json", 1, 60_000).unwrap();
+        renew_lease(&d, "room.json", 2, 60_000).unwrap();
+        // The first session leaves while the second still holds a lease: the checkpoint stays.
+        assert!(!drop_lease_and_remove_if(&d, "room.json", 1, |_, _| false));
+        assert!(std::fs::read_to_string(d.join("room.json")).is_ok());
+        // The last session leaves: nobody is left to need it, so it goes even though it was
+        // written by the session that left first (#8297).
+        assert!(drop_lease_and_remove_if(&d, "room.json", 2, |_, last_lease| last_lease));
+        assert!(!d.join("room.json").exists(), "the checkpoint does not outlive the last session");
         let _ = std::fs::remove_dir_all(d);
     }
 

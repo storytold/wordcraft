@@ -969,6 +969,20 @@ impl Live {
                 self.fail(s, &msg);
             }
             _ => {
+                // A Shell Save accepted before this connection dropped was not delegated yet and
+                // will not be replayed by reconnecting: report it failed rather than let a later
+                // Save inherit its obligation.
+                let waiting = self.save_origins.iter().filter(|o| **o == SaveOrigin::Shell).count();
+                if waiting > 0 {
+                    self.save_origins.retain(|o| *o != SaveOrigin::Shell);
+                    for _ in 0..waiting {
+                        self.settle_shell_obligation();
+                        self.saved(false);
+                    }
+                    self.out.push(Action::Status(
+                        tl!("The Save didn't finish before the connection closed: try again when the connection is back").to_string(),
+                    ));
+                }
                 let delay = BACKOFF_MS.get(self.attempts as usize).or(BACKOFF_MS.last()).copied().unwrap_or(30_000);
                 self.attempts = self.attempts.saturating_add(1);
                 self.retry_at = Some(self.now.saturating_add(delay));

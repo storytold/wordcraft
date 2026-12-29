@@ -1392,13 +1392,13 @@ impl Session {
         } else if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
             r.recovery_owned = true;
             r.recovery_owner = owner;
-            if merged {
-                sync1(r);
-            }
         }
         if merged {
             // Importing the checkpoint updated the shared replica even if the write failed;
-            // refresh the displayed model before a command can compute offsets against stale text.
+            // notify peers and refresh the displayed model before a command uses stale offsets.
+            if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
+                sync1(r);
+            }
             let now = self.collab.now;
             let _ = self.collab_poll(now);
         }
@@ -1432,7 +1432,7 @@ mod room_file {
     }
     pub fn remove(_: &Path, _: &str) {}
     pub fn remove_if(_: &Path, _: &str, _: impl FnOnce(&str) -> bool) {}
-    pub fn drop_lease_and_remove_if(_: &Path, _: &str, _: u64, _: impl FnOnce(&str) -> bool) -> bool {
+    pub fn drop_lease_and_remove_if(_: &Path, _: &str, _: u64, _: impl FnOnce(&str, bool) -> bool) -> bool {
         false
     }
     pub fn renew_lease(_: &Path, _: &str, _: u64, _: u64) -> Result<(), String> {
@@ -1484,8 +1484,8 @@ fn remove_recovery(s: &Session, plugin: &str, room: &str, owner: u64, lease: u64
     let name = recovery_name(plugin, room);
     // The lease check, owner check and removal happen under the same checkpoint lock used by
     // restoration, so a restorer cannot renew between the check and the removal (#8297).
-    room_file::drop_lease_and_remove_if(dir, &name, lease, |text| {
-        serde_json::from_str::<Json>(text).ok().and_then(|v| v.get("owner").and_then(Json::as_u64)) == Some(owner)
+    room_file::drop_lease_and_remove_if(dir, &name, lease, |text, last_lease| {
+        last_lease || serde_json::from_str::<Json>(text).ok().and_then(|v| v.get("owner").and_then(Json::as_u64)) == Some(owner)
     });
 }
 

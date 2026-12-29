@@ -16,6 +16,7 @@ pub use documents::{DocInfo, DocState, plugin_document_id};
 use documents::{document_id_mark, next_document_id, untitled_name};
 pub use views::WindowView;
 mod history;
+pub(crate) use history::UndoSnapshot;
 mod ime;
 mod layout;
 mod lifecycle;
