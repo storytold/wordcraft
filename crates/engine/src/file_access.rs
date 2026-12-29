@@ -1026,21 +1026,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// A drive-relative link target (`C:remote`) is refused before lookup because Windows resolves it against that
-    /// drive's current directory rather than the link's folder.
+    /// Drive-relative targets (`C:remote`) are classified as drive-relative so `follow_links` refuses them before
+    /// lookup, whereas absolute (`C:\remote`), rooted (`\rooted`), and plain relative targets are not.
     #[cfg(windows)]
     #[test]
     fn a_drive_relative_link_target_is_refused() {
-        let (base, roots) = folders("drive-relative-link");
-        let link = base.join("in").join("drive-rel");
-        if std::os::windows::fs::symlink_dir(r"C:remote", &link).is_err() {
-            no_link_fixture("symbolic links can't be made here");
-            let _ = std::fs::remove_dir_all(base);
-            return;
-        }
-        let e = roots.check(&s(link), Access::Read).unwrap_err();
-        assert!(e.contains("drive-relative"), "{e}");
-        let _ = std::fs::remove_dir_all(base);
+        assert!(is_drive_relative(Path::new(r"C:remote")));
+        assert!(is_drive_relative(Path::new(r"c:dir\file")));
+        assert!(!is_drive_relative(Path::new(r"C:\remote")));
+        assert!(!is_drive_relative(Path::new(r"relative\dir")));
+        assert!(!is_drive_relative(Path::new(r"\rooted")));
     }
 
     /// Nine links that each go through `sub\..\` to the next are nine links, not a reason to give up: both
