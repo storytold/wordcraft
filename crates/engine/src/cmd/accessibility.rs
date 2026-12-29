@@ -27,10 +27,10 @@ const LONG_DOCUMENT_WORDS: usize = 600;
 /// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
     let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()] };
+    c.missing_headings();
     c.document_language();
     c.run();
     c.visual_headings();
-    c.missing_headings();
     let mut issues: Vec<Value> = c.issues.into_iter().flatten().collect();
     issues.truncate(MAX_ISSUES);
     issues
@@ -83,11 +83,17 @@ impl Checker<'_> {
     fn missing_headings(&mut self) {
         let doc = self.doc;
         let mut words = 0usize;
+        let mut contents = doc.field_ranges(StoryRef::Body);
+        contents.retain(|range| wordcraft_layout::fields::field_name(&range.instr) == "TOC");
+        contents.sort_unstable_by(|a, b| a.start.cmp(&b.start));
+        let mut contents = contents.iter().peekable();
         for path in doc.para_paths(StoryRef::Body) {
             let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
             let resolved = doc.styles.resolve_para(&p.props);
-            // Generated contents entries aren't structural headings or body prose.
-            if resolved.style.starts_with("TOC") {
+            // Imported tables of contents can use custom styles, while ordinary
+            // prose can use a style whose name merely starts with TOC.
+            while contents.next_if(|range| range.end.path < path).is_some() {}
+            if matches!(resolved.style.as_str(), "TOCHeading" | "TOC1" | "TOC2" | "TOC3" | "TOC4" | "TOC5" | "TOC6" | "TOC7" | "TOC8" | "TOC9") {
                 continue;
             }
             let heading = resolved.outline_level.is_some();
@@ -96,11 +102,27 @@ impl Checker<'_> {
             }
             // Count the text a reader receives, including field results and excluding
             // hidden text and tracked deletions. Keep words that straddle formatting runs.
-            let dropped: Vec<_> = p
+            let mut dropped: Vec<_> = p
                 .run_ranges()
                 .filter(|(_, c)| c.del.is_some() || doc.styles.resolve_char(p.props.style.as_deref(), c).hidden)
                 .map(|(range, _)| range)
                 .collect();
+            while let Some(range) = contents.peek().filter(|r| r.start.path <= path) {
+                let from = if range.start.path == path { range.start.off } else { 0 };
+                let to = if range.end.path == path { range.end.off } else { p.len() };
+                dropped.push(from..to);
+                if range.end.path > path {
+                    break;
+                }
+                contents.next();
+            }
+            for (off, obj) in p.objects_with_offsets() {
+                if let InlineObject::Field { instr, .. } = obj
+                    && wordcraft_layout::fields::field_name(instr) == "TOC"
+                {
+                    dropped.push(off..off.saturating_add(OBJ.len_utf8()));
+                }
+            }
             let visible = p.text_without(&dropped);
             if heading && !visible.trim().is_empty() {
                 return;
@@ -659,6 +681,19 @@ mod tests {
 
     fn missing_heading_tip(doc: &Document) -> Option<serde_json::Value> {
         super::check(doc).into_iter().find(|i| i["rule"] == "missingHeadings")
+    }
+
+    #[test]
+    fn accessibility_missing_headings_distinguishes_custom_prose_from_imported_contents() {
+        let mut doc = Document::from_text(&"body ".repeat(super::LONG_DOCUMENT_WORDS));
+        let p = doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("TOCNotes".into());
+        assert!(missing_heading_tip(&doc).is_some());
+        let p = doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.insert_object(p.len(), wordcraft_doc::InlineObject::FieldEnd, &Default::default()).unwrap();
+        p.insert_object(0, wordcraft_doc::InlineObject::FieldStart { instr: "TOC".into(), locked: false, dirty: false }, &Default::default())
+            .unwrap();
+        assert!(missing_heading_tip(&doc).is_none());
     }
 
     #[test]
