@@ -159,8 +159,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         if let Some(own) = p::bool(v, "privateClipboard") {
             req["privateClipboard"] = json!(own);
         }
-        // Only the newest dialog request matters; older ones would pin their payloads.
-        s.ui_requests.retain(|r| r["open"] != "pasteSpecial");
+        // Only the newest dialog request matters (`push_ui_request` drops the older ones).
         s.push_ui_request(req);
         return Ok(json!({"formats": formats_json(&ids)}));
     };
@@ -179,7 +178,14 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             format!("the clipboard has no {fmt} content (available: {})", ids.join(", "))
         }));
     };
-    let frag = match fmt {
+    // This document's own copy as HTML or RTF, which can be what a tracked cut took away.
+    let own = owns_clipboard(v)
+        && match fmt {
+            "html" => html_matches_clipboard(&src, &s.clipboard_html),
+            "rtf" => src == s.clipboard_rtf,
+            _ => false,
+        };
+    let mut frag = match fmt {
         "text" => {
             super::paste_text_spaced(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
             let mut r = sel_result(s)?;
@@ -199,6 +205,10 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
+    // Not with text boxes: read from HTML or RTF, they have lost what their links are found by.
+    if own && frag.parts.is_empty() {
+        frag.source = s.clipboard.as_ref().and_then(|copy| copy.source);
+    }
     insert_spaced(s, frag)?;
     let mut r = sel_result(s)?;
     r["pastedAs"] = json!(fmt);
