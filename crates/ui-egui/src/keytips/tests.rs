@@ -30,6 +30,45 @@ fn bold(h: &mut egui_kittest::Harness<'static, WordApp>) -> bool {
     h.state_mut().session.run("format.state", &serde_json::json!({})).unwrap()["bold"] == true
 }
 
+/// #10442: host visibility is independent of the saved settings and of the other control.
+#[test]
+fn embedded_editors_hide_the_toolbar_and_rulers_independently() {
+    use egui_kittest::kittest::Queryable;
+    use serde_json::json;
+
+    for (toolbar, rulers) in [(true, false), (false, true), (true, true), (false, false)] {
+        let mut a = app();
+        a.ui.tab = "View".into();
+        a.session.ribbon.qat = Some(vec!["format.bold".into()]);
+        a.ui.quick_access_toolbar = true;
+        a.session.view.ruler = true;
+        a.services.hide_quick_access_toolbar = !toolbar;
+        a.services.hide_rulers = !rulers;
+        let mut h = harness(a);
+        assert_eq!(h.query_by_label("Customize Quick Access Toolbar").is_some(), toolbar);
+        for label in ["Left Margin", "Top Margin", "Ruler"] {
+            assert_eq!(h.query_by_label(label).is_some(), rulers, "{label}");
+        }
+        assert!(h.query_by_label("Gridlines").is_some());
+        assert_eq!(h.state().command_enabled("view.ruler"), rulers);
+        assert_eq!(h.state().command_enabled("ui.quickAccessToolbar"), toolbar);
+        if !rulers {
+            assert!(h.state_mut().run("view.ruler", json!({})).is_err());
+        }
+        if !toolbar {
+            assert!(h.state_mut().execute("ui.quickAccessToolbar", json!({})).is_err());
+        }
+        assert!(h.state().ui.quick_access_toolbar && h.state().session.view.ruler);
+        assert!(!bold(&mut h));
+        h.input_mut().events.push(key_event(egui::Key::F10, true, egui::Modifiers::NONE));
+        crate::test_harness::frame(&mut h);
+        assert!(h.state().keytips_active);
+        h.input_mut().events.extend([key_event(egui::Key::Num1, true, egui::Modifiers::NONE), egui::Event::Text("1".into())]);
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(bold(&mut h), toolbar, "only a visible Quick Access button has a numbered shortcut");
+    }
+}
+
 fn painted_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
     fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
         match shape {

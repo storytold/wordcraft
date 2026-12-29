@@ -436,7 +436,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 GroupSpec::new(
                     Some(tl!("Page display")),
                     vec![
-                        b("display.rulers", tl!("Show rulers"), app.session.view.ruler),
+                        b("display.rulers", tl!("Show rulers"), app.session.view.ruler).visible(!app.services.hide_rulers),
                         RowSpec::new("display.numerals", tl!("Numerals:"), RowKind::choice(&s.numeral_id, owned(&s.numerals))),
                     ],
                 ),

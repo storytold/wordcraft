@@ -127,6 +127,8 @@ pub fn start() {
                     let messages = Rc::new(RefCell::new(Vec::new()));
                     let mut services = services(&host, ctx.clone(), dirty, messages.clone(), intake);
                     if let Some(bridge) = &app_bridge {
+                        services.hide_rulers = query_param("rulers").as_deref() == Some("hidden");
+                        services.hide_quick_access_toolbar = query_param("quickAccess").as_deref() == Some("hidden");
                         bridge.connect(&mut services, sender.clone());
                     }
                     let requests = crate::api::install(ctx.clone());

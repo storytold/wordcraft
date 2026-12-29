@@ -72,7 +72,9 @@ pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("view.show", tl!("Show").to_string(), IconId::new("wordcraft.ruler").into()), |ui| {
         // Three rows fill the group's height; a fourth check box would run into its label.
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            show_check(ui, app, "Ruler", "view.ruler", v.ruler);
+            if !app.services.hide_rulers {
+                show_check(ui, app, "Ruler", "view.ruler", v.ruler);
+            }
             show_check(ui, app, "Gridlines", "view.gridlines", v.gridlines);
             show_check(ui, app, "Navigation Pane", "view.navigationPane", v.nav_pane);
         });
