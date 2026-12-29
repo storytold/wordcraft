@@ -1,0 +1,1 @@
+- 2026-12-26 · Before Word 2013 layout, inline pictures wrapped one per line stand as close together as in Word, and an underlined inline picture has its underline in room of its own below it.

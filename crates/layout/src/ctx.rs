@@ -49,6 +49,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) boxes: wordcraft_doc::BoxBudget,
     /// Linked text boxes (Create Link).
     pub(crate) chains: textbox::Chains,
+    pub(crate) cell_pages: Arc<super::table_flow::CellPages>,
     /// The current section's document grid (body text only: none for headers and footers).
     pub(crate) grid: para::Grid,
     /// Whether tracked deletions are left out in the story being laid out
@@ -478,7 +479,11 @@ impl Ctx<'_> {
         if let Some(h) = self.fitted.get(&key) {
             return *h;
         }
+        // The box's own text isn't on the pages of the paragraph holding it (drawing it sees no
+        // page map either), and the key above leaves the map out.
+        let outer = std::mem::take(&mut self.fields.page_from);
         let h = textbox::fitted_height(self, id, w);
+        self.fields.page_from = outer;
         self.fitted.insert(key, h);
         h
     }
@@ -655,6 +660,7 @@ mod tests {
             eq_count: 0,
             boxes: Default::default(),
             chains: Default::default(),
+            cell_pages: Default::default(),
             grid: Default::default(),
             hide_deleted: opts.hides_deleted(StoryRef::Body),
             uses_totals: false,

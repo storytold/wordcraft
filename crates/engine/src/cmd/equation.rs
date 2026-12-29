@@ -294,7 +294,7 @@ fn insert(s: &mut Session, v: &Value) -> CmdResult {
 /// placeholder, and reports a content change.
 fn insert_nodes_as_equation(s: &mut Session, nodes: Arg, v: &Value) -> CmdResult {
     s.math = None;
-    let props = s.typing_props();
+    let mut props = s.typing_props();
     let at = delete_selection(s)?;
     check_nesting(&[], &nodes, &at)?;
     // On an empty line it's a display equation, in text an inline one.
@@ -306,6 +306,7 @@ fn insert_nodes_as_equation(s: &mut Session, nodes: Arg, v: &Value) -> CmdResult
         _ => MathPos::new(Vec::new(), me::units(&nodes)),
     };
     let obj = InlineObject::Equation { linear, display, math: Math { nodes, ..Default::default() } };
+    super::mark_inline_insertion(s, &mut props);
     let end = s.doc.insert_object(&at, obj, &props)?;
     if p::bool(v, "edit").unwrap_or(true) {
         let Some(session) = crate::next_math_session() else {
@@ -372,7 +373,7 @@ fn current(s: &Session) -> Result<MathEdit, CmdError> {
 /// inserts literal runs, while built-up form applies AutoCorrect and build-up before spaces and
 /// relational characters.
 fn type_text(s: &mut Session, v: &Value) -> CmdResult {
-    let text = p::req_str(v, "text")?.to_string();
+    let text = p::line_feeds(p::req_str(v, "text")?);
     let m = current(s)?;
     if text.is_empty() {
         // No normalization, no linear-cache rewrite, no revision: an empty commit is a no-op.
