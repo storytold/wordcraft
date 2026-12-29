@@ -8,7 +8,7 @@ language (`ka`, `ka-GE`, `ka_GE.UTF-8`). The catalog code is `ka`; `ui.language`
 screenshot or a launch while the preference is `auto`. The choice is saved with the other interface
 settings. Document text, command ids, CLI/MCP/control responses and file paths do not change.
 
-craft-i18n's `locales/ka/wordcraft.tsv` (storytold/craft-i18n) has 3,160 entries: every key of the other catalogs (built-in style
+craft-i18n's `locales/ka/wordcraft.tsv` (storytold/craft-i18n) has 3,164 entries: every key of the other catalogs (built-in style
 names, equation gallery labels, paper sizes, watermarks, greetings and citation style names
 included) and everything the interface audit finds. It is written from the meaning of the English
 labels; no proprietary translation resources were consulted. A native speaker reviewed the 2,610
@@ -25,8 +25,9 @@ the rows added since were written the same way, and only their doubtful terms we
 - **Count-neutral numbers.** A Georgian noun stays singular after a numeral, so counts are written as `noun: n` (`სიტყვა: 21`, `მიმღები: {count}`), which
   reads right for every number.
 - **Fonts.** None of the bundled interface faces (Inter, JetBrains Mono) has Georgian. The
-  interface draws it with craft-fonts' Noto Sans Georgian (`Geor`), which release builds embed
-  (the pinned `craft-fonts-ref` includes it) and the web build keeps.
+  interface draws it with craft-fonts' Noto Sans Georgian (`Geor`), which native release builds embed
+  (the pinned `craft-fonts-ref` includes it). The web build embeds only the Japanese face, so it has no
+  Georgian one: it doesn't start in Georgian by itself, and Georgian stays a choice in Options.
 - **Numbers and dates.** The interface uses a decimal comma in its own labels (`სტრიქონთა დაშორება
   1,5`). Lengths, paper and document numbers follow the system region (File › Options › Advanced ›
   Region), not the interface language; there are no Georgian date formats of its own yet.

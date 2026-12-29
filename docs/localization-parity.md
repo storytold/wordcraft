@@ -120,7 +120,7 @@ other catalogs and everything the interface audit finds. It follows `ka-GE` syst
 `{"value":"ka"}`. A native speaker reviewed the 2,610 entries of 2026-10-13 string by string against
 one shared glossary; of the rows added since, only the doubtful terms were reviewed. Counts use
 count-neutral wording (`სიტყვა: 21`). The interface draws Georgian with the craft-fonts Georgian face,
-which release builds embed. Georgian spelling, hyphenation and dates are not added yet; terminology:
+which native release builds embed (the web build has none, so it doesn't start in Georgian by itself). Georgian spelling, hyphenation and dates are not added yet; terminology:
 [`localization-ka.md`](localization-ka.md).
 
 Czech follows `cs-CZ` system locales and `{"value":"cs"}`, with 2,643 entries, including built-in style names and numbered families, the equation
