@@ -563,7 +563,7 @@ pub(crate) fn anchor_lines(p: &Paragraph, pl: &ParaLayout) -> Vec<Option<usize>>
 /// A float placed before its paragraph's objects are drawn.
 pub(crate) struct AnchoredFloat {
     rect: Rect,
-    /// The origin used when the float was placed again from the pushed first line.
+    /// Placement origin when it differs from the final first line.
     pushed_origin: Option<f32>,
 }
 
@@ -627,7 +627,13 @@ fn anchor_floats_but(
                 let seed = early.and_then(|v| v.iter().find(|(b, k, _)| (*b, *k) == (block, oi))).map(|(_, _, a)| a);
                 (r, area) = settle_early(r, area, seed, top, |r| wrap_area(r, &wrap, outline));
             }
-            rects.insert(oi, AnchoredFloat::new(r));
+            let mut placed = AnchoredFloat::new(r);
+            // Continuous layout can push the first line below this drawing.
+            // Retain the origin used by float_rect for drag and anchor changes.
+            if continuous_wrap {
+                placed.pushed_origin = Some(top);
+            }
+            rects.insert(oi, placed);
             // Above the paragraph, beside text laid out before it: the page is laid out again
             // with it known from the start (#2048).
             let above = area.as_ref().filter(|a| text_before && a.0.y < top - 0.5).map(|a| (page, a.clone()));

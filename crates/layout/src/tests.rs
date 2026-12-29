@@ -25971,3 +25971,24 @@ fn bare_code_wingdings_bullet_draws_its_square() {
     // own glyph at the private-use code, keeping Word's line height) or not.
     assert_eq!(label.text, "\u{25AA}");
 }
+
+#[test]
+fn continuous_float_keeps_its_origin_when_it_moves_the_first_line() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let mut d = Document::from_text("Anchor");
+    let float = Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: 0.0, ..Default::default() };
+    d.insert_object(&Pos::body(0, 0), rect_shape(80.0, 100.0, float), &Default::default()).unwrap();
+    for view in [ViewMode::Web, ViewMode::Draft] {
+        let layout = layout(&d, &mut LayoutCache::new(), &LayoutOptions { view, web_width: 540.0, ..Default::default() });
+        let (rect, origin) = layout.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Object { rect, origin, .. } => Some((*rect, *origin)),
+                _ => None,
+            })
+            .unwrap();
+        assert!((rect.y - origin.y).abs() < 0.5, "{view:?}: {rect:?}, {origin:?}");
+    }
+}
