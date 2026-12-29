@@ -10788,6 +10788,119 @@ fn props_colours_take_hex_strings() {
     }
 }
 
+#[test]
+fn hanging_indent_starts_from_each_selected_paragraphs_effective_indent() {
+    for (id, reverse) in [("para.hangingIndent", false), ("para.hangingIndent", true), ("para.removeHanging", false), ("para.removeHanging", true)] {
+        let mut s = s();
+        let reduce = id == "para.removeHanging";
+        run(&mut s, "document.setText", json!({"text": "Styled\nDirect\nAfter"}));
+        if reduce {
+            run(&mut s, "styles.modify", json!({"style": "List Paragraph", "para": {"indentLeft": 72, "indentFirst": -36}}));
+        }
+        run(&mut s, "caret.docStart", json!({}));
+        run(&mut s, "para.style", json!({"style": "List Paragraph"}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(1, 0)}));
+        if reduce {
+            run(&mut s, "para.indents", json!({"left": 72, "firstLine": -36}));
+        } else {
+            run(&mut s, "para.indent", json!({}));
+        }
+        let (a, b) = (Pos::body(0, 0), Pos::body(2, 0));
+        let (anchor, focus) = if reverse { (b, a) } else { (a, b) };
+        run(&mut s, "select.range", json!({"anchor": anchor, "focus": focus}));
+        let indents = |s: &Session| {
+            [0, 1, 2].map(|i| {
+                let p = s.doc.para_at(&Pos::body(i, 0)).unwrap();
+                let r = s.doc.styles.resolve_para(&p.props);
+                (r.indent_left, r.indent_first)
+            })
+        };
+        let before = indents(&s);
+        assert_eq!(before[0], before[1]);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "review.trackingOptions", json!({"trackFormatting": true}));
+        let selection = s.sel.clone();
+        run(&mut s, id, json!({}));
+        let after = indents(&s);
+        assert_eq!(after[0], after[1], "{id}, reverse={reverse}");
+        assert_ne!(after[0], before[0]);
+        assert_eq!(after[0].0 + after[0].1, before[0].0 + before[0].1, "the first line stays put");
+        assert_eq!(after[2], before[2]);
+        assert_eq!(s.sel, selection);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(indents(&s), before);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(indents(&s), after);
+        run(&mut s, "review.rejectAll", json!({}));
+        assert_eq!(indents(&s), before);
+    }
+}
+
+/// Compare with the same start in points, using layout rather than just the style sheet.
+fn check_hanging_step(subject: &mut Session, points: f32) {
+    let mut control = s();
+    run(&mut control, "para.indents", json!({"left": points}));
+    let indents = |s: &mut Session| {
+        let layout = s.layout();
+        let r = layout.para_props_at(&s.sel.focus, 0).unwrap();
+        (r.indent_left, r.indent_first)
+    };
+    for id in ["para.hangingIndent", "para.removeHanging"] {
+        assert_eq!(indents(subject).0, indents(&mut control).0, "same start before {id}");
+        run(subject, id, json!({}));
+        run(&mut control, id, json!({}));
+        assert_eq!(indents(subject), indents(&mut control), "{id}");
+        run(subject, "edit.undo", json!({}));
+        run(&mut control, "edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn hanging_indent_after_removing_bullets_ignores_the_style_but_keeps_a_direct_start() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Item"}));
+    run(&mut s, "para.bullets", json!({}));
+    run(&mut s, "para.bullets", json!({}));
+    run(&mut s, "para.style", json!({"style": "List Paragraph"}));
+    check_hanging_step(&mut s, 0.0);
+    run(&mut s, "para.indents", json!({"left": 54}));
+    check_hanging_step(&mut s, 54.0);
+}
+
+#[test]
+fn hanging_indent_uses_the_list_level_unless_the_numbered_style_overrides_it() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Item"}));
+    run(&mut s, "para.bullets", json!({}));
+    run(&mut s, "para.listLevel", json!({"level": 1}));
+    let n = s.doc.para_at(&s.sel.focus).unwrap().props.numbering.unwrap();
+    let left = s.doc.numbering.level(n.num, n.level).unwrap().indent;
+    check_hanging_step(&mut s, left);
+    run(&mut s, "styles.modify", json!({"style": "List Paragraph", "para": {"numbering": n, "indentLeft": 54}}));
+    run(&mut s, "para.style", json!({"style": "List Paragraph"}));
+    check_hanging_step(&mut s, 54.0);
+}
+
+#[test]
+fn hanging_indent_measures_characters_at_the_paragraph_mark() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Item"}));
+    run(&mut s, "styles.modify", json!({"style": "Normal", "chr": {"size": 12}}));
+    s.doc.para_mut(StoryRef::Body, &s.sel.focus.path).unwrap().mark.size = Some(20.0);
+    run(&mut s, "para.set", json!({"props": {"indentLeftChars": 2, "indentLeft": 40}}));
+    check_hanging_step(&mut s, 40.0);
+}
+
+#[test]
+fn hanging_indent_measures_the_table_styles_characters_in_the_header_row_font() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 1}));
+    run(&mut s, "text.insert", json!({"text": "Header"}));
+    run(&mut s, "table.look", json!({"headerRow": true}));
+    run(&mut s, "table.newStyle", json!({"name": "Orders", "headerRow": {"size": 22}, "para": {"indentLeftChars": 2}}));
+    check_hanging_step(&mut s, 44.0);
+}
+
 /// The Paragraph dialog's indents in points win over indents in characters, as in Word: a
 /// document from WPS with `w:firstLineChars="400" w:firstLine="1417"` set to a first line of
 /// 2.5 cm keeps 2.5 cm, not four characters. The paragraph's own characters and its style's are
