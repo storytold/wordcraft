@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use wordcraft_doc::math::{Arg, MNode, Math, MathJc, parse_linear, to_linear};
 use wordcraft_doc::math_edit::{self as me, MathPos, TypeStyle};
-use wordcraft_doc::math_latex::{parse_latex, to_latex};
+use wordcraft_doc::math_latex::{MAX_LATEX_CHARS, parse_latex, to_latex};
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::{InlineObject, Pos};
 
@@ -278,6 +278,14 @@ fn nodes_from(v: &Value) -> Option<Arg> {
     p::str(v, "linear").map(parse_linear)
 }
 
+/// Replacing source with a parsed prefix would discard the rest of the selection or equation.
+fn latex_replacement(source: &str) -> Result<Arg, CmdError> {
+    if source.chars().nth(MAX_LATEX_CHARS).is_some() {
+        return Err(CmdError::Params(format!("LaTeX source exceeds {MAX_LATEX_CHARS} characters")));
+    }
+    Ok(parse_latex(source))
+}
+
 fn insert(s: &mut Session, v: &Value) -> CmdResult {
     let nodes = match nodes_from(v) {
         Some(n) => n,
@@ -293,7 +301,7 @@ fn insert(s: &mut Session, v: &Value) -> CmdResult {
                 return convert_one(s, &at, professional, true);
             }
             let selected = if s.sel.is_collapsed() { String::new() } else { s.selected_text() };
-            if latex_shortcut { parse_latex(selected.trim()) } else { parse_linear(selected.trim()) }
+            if latex_shortcut { latex_replacement(selected.trim())? } else { parse_linear(selected.trim()) }
         }
     };
     insert_nodes_as_equation(s, nodes, v)
@@ -773,11 +781,11 @@ fn enter(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 /// Built-up ↔ linear form for one equation's nodes.
-fn convert_math(math: &mut Math, professional: bool, latex: bool) {
+fn convert_math(math: &mut Math, professional: bool, latex: bool) -> Result<(), CmdError> {
     if professional {
         if math.linear {
             let text = plain(&math.nodes);
-            math.nodes = if latex { parse_latex(&text) } else { parse_linear(&text) };
+            math.nodes = if latex { latex_replacement(&text)? } else { parse_linear(&text) };
             math.linear = false;
         }
     } else if !math.linear {
@@ -785,6 +793,7 @@ fn convert_math(math: &mut Math, professional: bool, latex: bool) {
         math.nodes = vec![MNode::Run(wordcraft_doc::math::MRun { text, lit: true, ..Default::default() })];
         math.linear = true;
     }
+    Ok(())
 }
 
 /// Converts one equation or all equations between built-up and linear form, honoring LaTeX mode,
@@ -806,7 +815,8 @@ fn convert(s: &mut Session, v: &Value) -> CmdResult {
                     .unwrap_or_default();
                 for off in offs {
                     let at = Pos { story, path: path.clone(), off };
-                    let (_, one) = with_eq(s, &at, |math, _| convert_math(math, professional, latex))?;
+                    let (converted, one) = with_eq(s, &at, |math, _| convert_math(math, professional, latex))?;
+                    converted?;
                     effect.merge(one);
                     n += 1;
                 }
@@ -826,11 +836,8 @@ fn convert(s: &mut Session, v: &Value) -> CmdResult {
 /// Convert an explicitly identified equation, without changing its document selection or its
 /// editing session. The math caret goes to the end of the new representation.
 fn convert_one(s: &mut Session, at: &Pos, professional: bool, latex: bool) -> CmdResult {
-    let mut end = 0;
-    let (_, effect) = with_eq(s, at, |math, _| {
-        convert_math(math, professional, latex);
-        end = me::units(&math.nodes);
-    })?;
+    let (end, effect) = with_eq(s, at, |math, _| convert_math(math, professional, latex).map(|()| me::units(&math.nodes)))?;
+    let end = end?;
     if let Some(m) = s.math.as_mut() {
         m.pos = MathPos::new(Vec::new(), end);
     }

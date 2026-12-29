@@ -94,3 +94,31 @@ fn equation_shortcut_keeps_unicode_input_and_explicit_insertion() {
     assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().object_offsets().len(), 2);
     assert!(matches!(math_at(&s, 0).nodes.as_slice(), [MNode::Script { .. }]));
 }
+
+#[test]
+fn latex_shortcut_never_replaces_source_with_a_parsed_prefix() {
+    let limit = wordcraft_doc::math_latex::MAX_LATEX_CHARS;
+    let source = format!("{}z", "é".repeat(limit));
+    let mut s = Session::new(Document::from_text(&source));
+    s.run("equation.inputFormat", &json!({"format": "latex"})).unwrap();
+    s.run("select.all", &json!({})).unwrap();
+    let refuses = |s: &mut Session| {
+        let before = s.doc.clone();
+        let selection = s.sel.clone();
+        let depth = s.undo_depth();
+        assert!(s.run("insert.equation", &json!({"toggle": true})).is_err());
+        assert_eq!(s.doc, before);
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.undo_depth(), depth);
+    };
+    refuses(&mut s);
+
+    // Exactly the limit is valid, including multibyte characters. A subsequent
+    // edit can push an open linear equation beyond the tokenizer's limit.
+    s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, source.len() - 1)})).unwrap();
+    shortcut(&mut s);
+    shortcut(&mut s);
+    assert!(math_at(&s, 0).linear);
+    s.run("equation.type", &json!({"text": "z"})).unwrap();
+    refuses(&mut s);
+}

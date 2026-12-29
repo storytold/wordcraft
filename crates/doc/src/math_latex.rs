@@ -26,8 +26,11 @@ enum Tok {
 /// Commands whose `{…}` argument is text, where spaces are part of the content.
 const TEXT_COMMANDS: &[&str] = &["text", "textrm", "mbox", "textnormal", "textbf", "textit"];
 
+/// Maximum source length the LaTeX tokenizer consumes, in Unicode scalar values.
+pub const MAX_LATEX_CHARS: usize = 20_000;
+
 fn tokenize(s: &str) -> Vec<Tok> {
-    let cs: Vec<char> = s.chars().take(20_000).collect();
+    let cs: Vec<char> = s.chars().take(MAX_LATEX_CHARS).collect();
     let mut out = Vec::new();
     let mut i = 0;
     // A text command was just read: its `{` starts text, where spaces count (#448).
