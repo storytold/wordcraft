@@ -19203,7 +19203,7 @@ fn template_radio_export_requires_a_confirmed_separate_copy() {
     let before = s.doc.clone();
     let stamp = s.disk_stamp;
 
-    for (name, filename) in [("template", "template.dotx"), ("template.dotm", "template.dotm")] {
+    for (name, filename) in [("template", "template.dotx"), ("template.dotm", "template.dotm"), (".dotx", ".dotx"), (".dotm", ".dotm")] {
         let asked = dir.join(name);
         let output = dir.join(filename);
         std::fs::write(&output, b"existing template").unwrap();
@@ -19234,6 +19234,13 @@ fn template_radio_export_requires_a_confirmed_separate_copy() {
     let err = s.run("file.saveTemplate", &json!({"path": own, "copy": true, "flattenRadioControls": true})).unwrap_err();
     assert!(err.to_string().contains("separate file"));
     assert_eq!(std::fs::read(&own).unwrap(), existing);
+    std::fs::remove_file(&own).unwrap();
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let alias = sub.join("..").join("template.dotx");
+    let err = s.run("file.saveTemplate", &json!({"path":alias,"copy":true,"flattenRadioControls":true})).unwrap_err();
+    assert!(err.to_string().contains("separate file"));
+    assert!(!own.exists());
     assert_eq!(s.doc, before);
     std::fs::remove_dir_all(&dir).unwrap();
 }

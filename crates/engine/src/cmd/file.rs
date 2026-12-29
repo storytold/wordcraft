@@ -560,15 +560,27 @@ pub(super) fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path
         return true;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let (Ok(open), Ok(output)) = (open.canonicalize(), output.canonicalize()) {
-        return open == output;
+    {
+        if let (Ok(open), Ok(output)) = (open.canonicalize(), output.canonicalize()) {
+            return open == output;
+        }
+        // The open file may have been moved or deleted. Resolve its parent
+        // independently so an alternate spelling still hits the copy guard.
+        let parent = |p: &std::path::Path| std::path::absolute(p).ok()?.parent()?.canonicalize().ok();
+        if open.file_name() == output.file_name()
+            && let (Some(a), Some(b)) = (parent(open), parent(output))
+        {
+            return a == b;
+        }
     }
     false
 }
 
 /// Guard a radio conversion before either the native or browser save mutates session state.
 pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &Value) -> Result<Option<&'static str>, String> {
-    let ext = std::path::Path::new(name).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    // Route the guard and the writer through the same format detection, including
+    // names such as ".dotx" that Path::extension treats as extensionless.
+    let ext = crate::io::ext_of(name);
     let word_package = crate::io::is_word_package(&ext);
     if !(word_package || ext == "xml") || !doc.has_radio_controls() {
         return Ok(None);
