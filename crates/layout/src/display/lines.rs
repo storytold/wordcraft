@@ -778,8 +778,19 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             });
             // The last paragraph of a section ends in a section break instead of a plain ¶.
             if let Some(start) = section_break_after(doc, story, path) {
-                let (x0, x1) = if line.rtl { (x + line.left, ex - 2.0) } else { (ex + 2.0, x + line.right) };
-                section_break_mark(start, x0, x1, base, size, alpha, out);
+                let (x0, x1) = match pl.section_mark_margin {
+                    Some((left, right)) => (x + left + 2.0, x + right - 2.0),
+                    None if line.rtl => (x + line.left, ex - 2.0),
+                    None => (ex + 2.0, x + line.right),
+                };
+                // Even a full line has the ordinary paragraph mark's slot at its visual end.
+                if pl.section_mark_margin.is_none() && x1 - x0 < crate::para::PARA_MARK_WIDTH {
+                    let (left, width) = line.mark_box();
+                    let size = (size * 0.8).clamp(6.0, 11.0).min(width / mark_text_width("§", 1.0));
+                    out.push(Draw::MarkText { x: x + left, baseline: base, size, text: "§".into() });
+                } else {
+                    section_break_mark(start, x0, x1, base, size, alpha, out);
+                }
             } else {
                 // Drawn in the paragraph mark's own font, weight and slant, as Word does (the
                 // mark's style is the paragraph's first); a face without a ¶ keeps the fixed one.
@@ -1033,7 +1044,7 @@ pub fn mark_text_width(text: &str, size: f32) -> f32 {
 }
 
 /// A section break mark between `x0` and `x1`: a dotted double rule with the break's name centred
-/// in it (just the name when there is no room for the rule).
+/// in it. Drop the rule, then shorten the label before it could cross into the next column.
 fn section_break_mark(start: SectionStart, x0: f32, x1: f32, base: f32, size: f32, alpha: f32, out: &mut Vec<Draw>) {
     let text = section_break_label(start);
     let lsize = (size * 0.8).clamp(6.0, 11.0);
@@ -1041,7 +1052,22 @@ fn section_break_mark(start: SectionStart, x0: f32, x1: f32, base: f32, size: f3
     let gap = lsize * 0.4;
     let mid = base - size * 0.3;
     let color = Rgb(0x60, 0x60, 0x60);
-    if x1 - x0 <= w + 4.0 * gap {
+    let room = x1 - x0;
+    if room < w {
+        // Keep the type of break visible in ordinary margins. In a narrow gap the
+        // section sign alone can still identify the break.
+        let short = text.replacen("Section Break", "§", 1);
+        for label in [short.as_str(), "§"] {
+            let advance = mark_text_width(label, 1.0);
+            let size = lsize.min(room / advance);
+            if size >= 6.0 {
+                out.push(Draw::MarkText { x: x0 + (room - size * advance) / 2.0, baseline: base, size, text: label.into() });
+                break;
+            }
+        }
+        return;
+    }
+    if room <= w + 4.0 * gap {
         out.push(Draw::MarkText { x: x0, baseline: base, size: lsize, text: text.into() });
         return;
     }

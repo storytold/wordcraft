@@ -337,7 +337,7 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             };
             (pb.y, pb.prev, pb.content_bottom) = (y_left, prev, content_bottom);
             if let Some(page) = pb.page() {
-                strip_mark(page, drawn, true);
+                strip_mark(page, drawn, true, closes_section.then_some(block), ctx.mirror);
             }
         }
         return;
@@ -357,7 +357,7 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             if p.objects.is_empty()
                 && let Some(page) = pb.page()
             {
-                strip_mark(page, drawn, false);
+                strip_mark(page, drawn, false, Some(block), ctx.mirror);
             }
         }
         return;
@@ -366,16 +366,31 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
 }
 
 /// Remove the list label from a mark's lines; optionally keep its other drawing items.
-fn strip_mark(page: &mut Page, drawn: usize, keep_others: bool) {
+fn strip_mark(page: &mut Page, drawn: usize, keep_others: bool, section_end: Option<usize>, mirror: bool) {
+    // The following text can start on the very same line. Reserve the wider page margin
+    // for the break label without moving the caret or taking space from either section.
+    // Mirroring moves the body after layout. Measure from the paragraph so the mark
+    // moves with it, allowing for the space on each side after the move.
+    let (mut left, mut right) = (page.body.x, page.w - page.markup - page.body.right());
+    if mirror && page.number.is_multiple_of(2) {
+        std::mem::swap(&mut left, &mut right);
+    }
+    let margin = if left >= right { (page.body.x - left, page.body.x) } else { (page.body.right(), page.body.right() + right) };
     let tail = page.items.split_off(drawn.min(page.items.len()));
     page.items.extend(tail.into_iter().filter_map(|item| match item {
-        Placed::Lines { story, path, para, l0, l1, x, y, turn } if para.label.is_some() => {
-            let mut bare = (*para).clone();
-            bare.label = None;
-            Some(Placed::Lines { story, path, para: Arc::new(bare), l0, l1, x, y, turn })
+        Placed::Lines { story, path, mut para, l0, l1, x, y, turn } => {
+            let section = story == StoryRef::Body && section_end.is_some_and(|block| path.0.as_slice() == [block as u32]);
+            if para.label.is_some() || section {
+                let bare = Arc::make_mut(&mut para);
+                bare.label = None;
+                if section {
+                    bare.section_mark_margin = Some((margin.0 - x, margin.1 - x));
+                }
+            } else if story == DECOR_STORY && !keep_others {
+                return None;
+            }
+            Some(Placed::Lines { story, path, para, l0, l1, x, y, turn })
         }
-        Placed::Lines { story, .. } if story == DECOR_STORY && !keep_others => None,
-        line @ Placed::Lines { .. } => Some(line),
         other => keep_others.then_some(other),
     }));
 }

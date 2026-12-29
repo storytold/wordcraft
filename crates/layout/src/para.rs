@@ -72,6 +72,9 @@ pub struct ParaLayout {
     pub clusters: Vec<Cluster>,
     pub lines: Vec<Line>,
     pub label: Option<Label>,
+    /// A section mark placed without a line of its own uses this page margin (left and
+    /// right edges relative to the paragraph). Its caret stays at the end of the section.
+    pub(crate) section_mark_margin: Option<(f32, f32)>,
     /// Sum of line heights (without space before/after).
     pub height: f32,
     pub text_len: usize,

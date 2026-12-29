@@ -6191,6 +6191,65 @@ fn a_style_definition_format_change_does_not_draw_change_bars_on_every_line() {
 }
 
 #[test]
+fn empty_breaks_around_columns_keep_their_marks_off_the_text() {
+    crate::test_fonts();
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    for mirrored in [false, true] {
+        let mut d = Document::from_text("Above\n\nLeft\nRight\n\nBelow");
+        d.settings.mirror_margins = mirrored;
+        let first = if mirrored {
+            SectionProps { page_num_start: Some(2), margin_left: 120.0, margin_right: 24.0, ..Default::default() }
+        } else {
+            SectionProps::default()
+        };
+        d.last_section = SectionProps { start: SectionStart::Continuous, page_num_start: None, ..first.clone() };
+        let mut columns = d.last_section.clone();
+        columns.columns.count = 2;
+        columns.columns.separator = true;
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Box::new(first));
+        d.para_mut(StoryRef::Body, &Path::top(4)).unwrap().section = Some(Box::new(columns));
+        let layout = lay(&d);
+        let page = &layout.pages[0];
+        let items = display::page_display(&d, page, &display::DisplayOptions { marks: true, ..Default::default() });
+        let mut labels = 0;
+        for item in &items {
+            if let display::Draw::MarkText { x, size, text, .. } = item {
+                labels += 1;
+                let right = x + display::mark_text_width(text, *size);
+                assert!(*x >= 0.0 && right <= page.w);
+                assert!(right <= page.body.x || *x >= page.body.right(), "{text} occupies {x}..{right} inside {:?}", page.body);
+            }
+        }
+        assert_eq!(labels, 2);
+        assert!(!display::page_display(&d, page, &Default::default()).iter().any(|d| matches!(d, display::Draw::MarkText { .. })));
+    }
+}
+
+#[test]
+fn a_section_mark_on_a_short_line_stays_inside_its_column() {
+    crate::test_fonts();
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut d = Document::from_text("End\nNext");
+    let mut section = SectionProps::default();
+    section.columns.count = 2;
+    section.columns.widths = vec![(72.0, 18.0), (378.0, 0.0)];
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(section));
+    d.last_section.start = SectionStart::Continuous;
+    let layout = lay(&d);
+    let page = &layout.pages[0];
+    let items = display::page_display(&d, page, &display::DisplayOptions { marks: true, ..Default::default() });
+    let (left, right) = items
+        .iter()
+        .find_map(|it| match it {
+            display::Draw::MarkText { x, size, text, .. } => Some((*x, *x + display::mark_text_width(text, *size))),
+            _ => None,
+        })
+        .unwrap();
+    let end = layout.caret(&Pos::body(0, 3)).unwrap();
+    assert!(left >= end.x && right <= page.body.x + 72.0, "mark occupies {left}..{right}");
+}
+
+#[test]
 fn section_breaks_show_with_formatting_marks() {
     crate::test_fonts();
     use wordcraft_doc::section::{SectionProps, SectionStart};
