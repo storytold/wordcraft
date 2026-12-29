@@ -151,3 +151,26 @@ fn a_bottom_aligned_body_table_uses_the_bottom_margin_by_default() {
     let actual = place(Anchor::Paragraph, bottom, 0.0);
     assert!((actual - 630.0).abs() < EPS, "last cell ends at {actual}");
 }
+
+#[test]
+fn bottom_aligned_tables_displaced_past_the_page_edge_move_to_the_next_sheet() {
+    use wordcraft_doc::para::FloatAlign;
+    let mut d = Document::from_text("Title");
+    d.last_section.margin_bottom = 12.0;
+    for _ in 0..2 {
+        let mut table = Table::new(3, 1, 200.0);
+        table.props.float = Some(TableFloat {
+            h_rel: Anchor::Margin,
+            v_rel: Anchor::Paragraph,
+            v_align: Some(FloatAlign::End),
+            overlap: false,
+            ..Default::default()
+        });
+        d.body.push(Arc::new(Block::Table(table)));
+    }
+    let layout = lay(&d);
+    assert_eq!(layout.pages.len(), 2);
+    for page in &layout.pages {
+        assert!(page.items.iter().any(|item| matches!(item, Placed::Cell { rect, row: 2, .. } if rect.bottom() <= d.last_section.page_h + EPS)));
+    }
+}

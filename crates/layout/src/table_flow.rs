@@ -726,7 +726,9 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
             r.bottom() > pb.bottom + 0.01
         } else {
             let covers_text = pb.page().is_some_and(|page| page.items.iter().any(|item| placed_intersects(item, &r)));
-            covers_text && pb.y + h > pb.bottom + 0.01
+            // Collision avoidance can push a default bottom-aligned table
+            // beyond the physical sheet even if it no longer intersects text.
+            (f.v_rel == Anchor::Paragraph && r.bottom() > s.page_h + 0.01) || (covers_text && pb.y + h > pb.bottom + 0.01)
         };
         if attempt == 0 && moves && !pb.at_top() {
             pb.advance(block, body_top);
