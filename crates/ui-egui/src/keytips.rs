@@ -41,36 +41,29 @@ fn control_commands_id() -> egui::Id {
     egui::Id::unique("wc_keytips_menu_buttons")
 }
 
-/// Records (or clears) the command id associated with a ribbon widget so
-/// [`show`] can attach `CommandRef` to its inspected element for language-independent badge placement.
+type ControlCommands = Arc<HashMap<egui::Id, CommandRef>>;
+
+/// Start a fresh record when drawing the ribbon. A sizing pass or a replay
+/// keeps the commands belonging to the most recent real ribbon output.
+pub(crate) fn begin_controls(ctx: &egui::Context) {
+    ctx.data_mut(|d| Arc::make_mut(d.get_temp_mut_or_default::<ControlCommands>(control_commands_id())).clear());
+}
+
+/// Attach the command for badge placement independently of the displayed language.
 pub(crate) fn note_control(ctx: &egui::Context, widget_id: egui::Id, command_id: Option<&str>) {
-    let existing = ctx.data(|d| d.get_temp::<Arc<HashMap<egui::Id, CommandRef>>>(control_commands_id()));
-    let unchanged = match (&existing, command_id) {
-        (Some(map), Some(id)) => map.get(&widget_id).is_some_and(|cmd| cmd.id == id && cmd.params.is_null()),
-        (Some(map), None) => !map.contains_key(&widget_id),
-        (None, None) => true,
-        (None, Some(_)) => false,
-    };
-    if unchanged {
-        return;
-    }
     ctx.data_mut(|d| {
-        let mut map = d.get_temp::<Arc<HashMap<egui::Id, CommandRef>>>(control_commands_id()).map(|a| (*a).clone()).unwrap_or_default();
-        match command_id {
-            Some(id) => {
-                map.insert(widget_id, CommandRef::new(id));
-            }
-            None => {
-                map.remove(&widget_id);
-            }
+        let map = Arc::make_mut(d.get_temp_mut_or_default::<ControlCommands>(control_commands_id()));
+        if let Some(id) = command_id {
+            map.insert(widget_id, CommandRef::new(id));
+        } else {
+            map.remove(&widget_id);
         }
-        d.insert_temp(control_commands_id(), Arc::new(map));
     });
 }
 
 /// Attaches the recorded commands to uncommanded roots so their badges work in every language.
 fn with_control_commands(ctx: &egui::Context, recorded: Arc<Recorded>) -> Arc<Recorded> {
-    let Some(commands) = ctx.data(|d| d.get_temp::<Arc<HashMap<egui::Id, CommandRef>>>(control_commands_id())) else {
+    let Some(commands) = ctx.data(|d| d.get_temp::<ControlCommands>(control_commands_id())) else {
         return recorded;
     };
     if commands.is_empty() || !recorded.elements.iter().any(|e| e.part.is_none() && e.command.is_none() && commands.contains_key(&e.id)) {

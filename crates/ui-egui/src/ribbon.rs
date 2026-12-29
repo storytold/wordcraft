@@ -86,6 +86,9 @@ pub(crate) const RIBBON_LOOK: RibbonLook = RibbonLook::new(36, 17).arrow(10).row
 /// Outlining tabs and showing the available tab strip. The output carries the record of the ribbon's
 /// controls for the keytips.
 pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+    if !ui.is_sizing_pass() {
+        crate::keytips::begin_controls(ui.ctx());
+    }
     if app.session.view.read_mode {
         if !ui.is_sizing_pass() {
             app.chrome.ribbon_context_menu = false;

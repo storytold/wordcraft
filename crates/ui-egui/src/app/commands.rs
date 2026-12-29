@@ -830,6 +830,9 @@ impl WordApp {
                 json!({"collapsed": self.ui.ribbon_collapsed})
             }
             "ui.focusFont" | "ui.focusFontSize" => {
+                if self.ui.tab != "Home" || self.ui.backstage || self.session.view.read_mode || self.ui.ribbon_collapsed {
+                    return Some(Err("open the Home ribbon to focus a font field".into()));
+                }
                 self.chrome.font_focus = Some(craft::keymap::CommandRef::new(id));
                 json!({"pending": id})
             }

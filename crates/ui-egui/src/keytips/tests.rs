@@ -839,6 +839,23 @@ fn press_keytip_seq(h: &mut egui_kittest::Harness<'static, WordApp>, seq: &str) 
     }
 }
 
+#[test]
+fn remounting_the_ribbon_drops_old_font_commands() {
+    let ctx = egui::Context::default();
+    let old = egui::Id::unique("previous font");
+    note_control(&ctx, old, Some("ui.focusFont"));
+    begin_controls(&ctx);
+    note_control(&ctx, egui::Id::unique("new font"), Some("ui.focusFont"));
+    let commands = ctx.data(|d| d.get_temp::<ControlCommands>(control_commands_id())).unwrap();
+    assert_eq!(commands.len(), 1);
+    assert!(!commands.contains_key(&old));
+
+    let mut a = app();
+    a.ui.tab = "Insert".into();
+    assert!(a.run("ui.focusFont", serde_json::json!({})).is_err());
+    assert!(a.chrome.font_focus.is_none());
+}
+
 /// #3092: Alt, H shows badges on the Home font fields. Their letters go to KeyTips,
 /// then the focused box takes the edit without replacing the selected text.
 #[test]
