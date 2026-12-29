@@ -133,6 +133,10 @@ fn every_char_prop_round_trips() {
         font_cs: Some("B Nazanin".into()),
         font_ea: Some("宋体".into()),
         font_ea_theme: Some(wordcraft_doc::props::ThemeFont::MinorEastAsia),
+        // The current DOCX model shares the Western size and emphasis.
+        size_ea: None,
+        bold_ea: None,
+        italic_ea: None,
         size_cs: Some(13.0),
         bold_cs: Some(false),
         italic_cs: Some(true),

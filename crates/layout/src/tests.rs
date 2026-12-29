@@ -17269,6 +17269,41 @@ fn table_cell_footnotes_are_placed() {
 }
 
 #[test]
+fn east_asian_glyphs_inside_one_field_keep_their_own_size_and_text_ranges() {
+    use crate::display::Draw;
+    let chr = wordcraft_doc::CharProps { size: Some(10.0), size_ea: Some(24.0), ..Default::default() };
+    let mut paragraph = wordcraft_doc::Paragraph::default();
+    paragraph
+        .insert_object(
+            0,
+            wordcraft_doc::para::InlineObject::Field {
+                instr: "MERGEFIELD name".into(),
+                result: "A中B".into(),
+                locked: false,
+                dirty: false,
+                code: false,
+                form: String::new(),
+            },
+            &chr,
+        )
+        .unwrap();
+    let mut doc = Document::new();
+    doc.body = vec![wordcraft_doc::para_block(paragraph)];
+    let laid = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
+    let draws = display::page_display(&doc, &laid.pages[0], &Default::default());
+    let mut parts = Vec::new();
+    for draw in &draws {
+        if let Draw::Glyphs { text, ranges, size, .. } = draw
+            && !text.is_empty()
+        {
+            assert!(ranges.iter().all(|r| text.get(r.clone()).is_some()));
+            parts.push((text.as_str(), *size));
+        }
+    }
+    assert_eq!(parts, [("A", 10.0), ("中", 24.0), ("B", 10.0)]);
+}
+
+#[test]
 fn east_asian_text_takes_the_asian_font_and_latin_text_the_latin_font() {
     crate::test_fonts();
     // #505: one run with a Latin font and an Asian font (w:eastAsia) of its own sets each script in

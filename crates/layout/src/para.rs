@@ -36,7 +36,7 @@ use chars::{MISSING_ROMAN_FONT, lookup_family};
 #[cfg(test)]
 use chars::{MISSING_SANS_FONT, lookup_script_family};
 pub(crate) use chars::{caps_char, push_caps};
-pub use chars::{draws_something, east_asian_substitute_face, reported_font_name, substitute_face};
+pub use chars::{draws_something, east_asian_substitute_face, is_mark, reported_font_name, substitute_face};
 #[cfg(test)]
 pub(crate) use chars::{ligature_features, remap_range, thai_run_face};
 pub use grid::{Exclusion, Grid, east_asian as uses_east_asian_font, is_east_asian};
@@ -114,6 +114,8 @@ pub struct ParaLayout {
     /// equations) rather than for the paragraph's own text, by cluster index, sorted, with each of
     /// the cluster's glyphs' byte range in that text (a ligature's glyph spans its letters).
     pub shown: Vec<(usize, String, Vec<std::ops::Range<usize>>)>,
+    /// Glyph spans whose face or size differs from the enclosing atomic field.
+    pub(crate) atomic_styles: Vec<(std::ops::Range<u32>, u32)>,
     /// Shapes drawn around overstruck field text (enclosed characters, `EQ \o`), by cluster index.
     pub enclosures: Vec<(usize, Enclosed)>,
     /// Room after a cluster between Asian text and Latin text or digits ([`auto_space`]), by

@@ -92,6 +92,7 @@ fn collect_glyph_run(
     start: usize,
     style_index: u32,
     style: &crate::para::StyleRun,
+    atomic_styles: &mut Vec<(std::ops::Range<usize>, u32)>,
 ) -> (usize, Vec<(u32, f32, f32)>, String, Vec<std::ops::Range<usize>>) {
     let (pl, para, line, x, base) = (ctx.pl, ctx.para, ctx.line, ctx.x, ctx.base);
     let si = style_index;
@@ -149,6 +150,13 @@ fn collect_glyph_run(
             }
             let b = text.len();
             let cg = pl.glyphs.get(c.g0 as usize..c.g1 as usize).unwrap_or(&[]);
+            if shown.is_some() && !pl.atomic_styles.is_empty() {
+                let i = pl.atomic_styles.partition_point(|(span, _)| span.end <= c.g0);
+                for (span, style) in pl.atomic_styles.iter().skip(i).take_while(|(span, _)| span.start < c.g1) {
+                    let at = |g: u32| glyphs.len() + (g.saturating_sub(c.g0) as usize).min(cg.len());
+                    atomic_styles.push((at(span.start)..at(span.end), *style));
+                }
+            }
             if let Some(shown) = shown
                 && cg.len() > 1
             {
@@ -202,7 +210,8 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             continue;
         };
         let run_start = k;
-        let (run_end, mut glyphs, text, ranges) = collect_glyph_run(ctx, run_start, si, st);
+        let mut spans = Vec::new();
+        let (run_end, glyphs, text, ranges) = collect_glyph_run(ctx, run_start, si, st, &mut spans);
         k = run_end;
         let rc = &st.rc;
         let m = &opts.revisions;
@@ -263,47 +272,76 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             }
             continue;
         }
-        if del_mark == Some(DeleteMark::Hash) {
-            // Each deleted character shows as #.
-            let gid = st.face.glyph_for('#');
-            for g in &mut glyphs {
-                g.0 = gid;
+        let emit =
+            |out: &mut Vec<Draw>, st: &crate::para::StyleRun, mut glyphs: Vec<(u32, f32, f32)>, text: String, ranges: Vec<std::ops::Range<usize>>| {
+                if del_mark == Some(DeleteMark::Hash) {
+                    // Each deleted character shows as #.
+                    let gid = st.face.glyph_for('#');
+                    for g in &mut glyphs {
+                        g.0 = gid;
+                    }
+                }
+                let synth_bold = st.synth_bold || ins_mark == Some(InsertMark::Bold) || del_mark == Some(DeleteMark::Bold);
+                let synth_italic = st.synth_italic || ins_mark == Some(InsertMark::Italic) || del_mark == Some(DeleteMark::Italic);
+                // Text effects draw the letters from their outlines; the glyphs stay, invisible, for
+                // the PDF's text. Not for colour glyphs (no outlines), top-to-bottom text with upright
+                // characters (their outlines would lie on their side), or `#` deletion marks. Text in
+                // revision colours keeps only the legacy effects, not WordArt's.
+                let upright = down && text.chars().any(upright_in_vertical);
+                let art = (!upright && !glyphs.is_empty() && del_mark != Some(DeleteMark::Hash))
+                    .then(|| crate::wordart::run_effects(rc, color, ins.is_none() && del.is_none()))
+                    .flatten()
+                    .filter(|_| !st.face.has_color_glyphs());
+                let has_art = art.is_some();
+                if let Some(mut fx) = art {
+                    if synth_bold {
+                        crate::wordart::embolden(&mut fx, color, st.size);
+                    }
+                    let path = crate::wordart::glyph_path(&st.face, st.size, &glyphs, synth_italic);
+                    out.push(Draw::Art { path, fx: Box::new(fx), color, alpha, text_bg });
+                }
+                if !glyphs.is_empty() {
+                    out.push(Draw::Glyphs {
+                        face: st.face,
+                        size: st.size,
+                        glyphs,
+                        color,
+                        alpha: if has_art { 0.0 } else { alpha },
+                        synth_bold,
+                        synth_italic,
+                        text,
+                        link: rc.link.clone(),
+                        ranges,
+                        text_bg,
+                        x_scale: rc.scale / 100.0,
+                    });
+                }
+            };
+        if spans.is_empty() {
+            emit(out, st, glyphs, text, ranges);
+        } else {
+            // Glyph positions are already in page coordinates. Rebase the
+            // source byte ranges for each piece so PDF text stays searchable.
+            let mut piece = |part: std::ops::Range<usize>, style: &crate::para::StyleRun| {
+                let Some(slice) = ranges.get(part.clone()) else { return };
+                let (Some(first), Some(last)) = (slice.first(), slice.last()) else { return };
+                let Some(gs) = glyphs.get(part) else { return };
+                let mut gs = gs.to_vec();
+                for (_, _, y) in &mut gs {
+                    *y += st.shift - style.shift;
+                }
+                let start = first.start;
+                let label = text.get(start..last.end).unwrap_or_default().to_owned();
+                let offsets = slice.iter().map(|r| r.start.saturating_sub(start)..r.end.saturating_sub(start)).collect();
+                emit(out, style, gs, label, offsets);
+            };
+            let mut from = 0;
+            for (span, style) in spans {
+                piece(from..span.start, st);
+                from = span.end;
+                piece(span, pl.styles.get(style as usize).unwrap_or(st));
             }
-        }
-        let synth_bold = st.synth_bold || ins_mark == Some(InsertMark::Bold) || del_mark == Some(DeleteMark::Bold);
-        let synth_italic = st.synth_italic || ins_mark == Some(InsertMark::Italic) || del_mark == Some(DeleteMark::Italic);
-        // Text effects draw the letters from their outlines; the glyphs stay, invisible, for
-        // the PDF's text. Not for colour glyphs (no outlines), top-to-bottom text with upright
-        // characters (their outlines would lie on their side), or `#` deletion marks. Text in
-        // revision colours keeps only the legacy effects, not WordArt's.
-        let upright = down && text.chars().any(upright_in_vertical);
-        let art = (!upright && !glyphs.is_empty() && del_mark != Some(DeleteMark::Hash))
-            .then(|| crate::wordart::run_effects(rc, color, ins.is_none() && del.is_none()))
-            .flatten()
-            .filter(|_| !st.face.has_color_glyphs());
-        let has_art = art.is_some();
-        if let Some(mut fx) = art {
-            if synth_bold {
-                crate::wordart::embolden(&mut fx, color, st.size);
-            }
-            let path = crate::wordart::glyph_path(&st.face, st.size, &glyphs, synth_italic);
-            out.push(Draw::Art { path, fx: Box::new(fx), color, alpha, text_bg });
-        }
-        if !glyphs.is_empty() {
-            out.push(Draw::Glyphs {
-                face: st.face,
-                size: st.size,
-                glyphs,
-                color,
-                alpha: if has_art { 0.0 } else { alpha },
-                synth_bold,
-                synth_italic,
-                text,
-                link: rc.link.clone(),
-                ranges,
-                text_bg,
-                x_scale: rc.scale / 100.0,
-            });
+            piece(from..glyphs.len(), st);
         }
         // Decorations across the run (underline skips trailing spaces of the line). Right-to-left
         // text inside a run can split it into several visual spans.

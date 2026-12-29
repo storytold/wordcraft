@@ -311,13 +311,14 @@ impl<'a> Shaped<'a> {
         let rp = cx.rp;
         let Some(c) = cx.drop_first.filter(|_| start == 0) else { return 0 };
         let Some(first) = text.get(..c.len_utf8()) else { return 0 };
-        let line_h = (rc.size * 1.2).max(1.0);
+        let size = if !rc.uses_complex(c) && super::grid::east_asian(c) { rc.size_ea.unwrap_or(rc.size) } else { rc.size };
+        let line_h = (size * 1.2).max(1.0);
         let lines = rp.drop_cap as f32;
         // Capital height is ~0.7 em: the letter's cap spans from line 1's caps to line N's baseline.
         let mut big = (**rc).clone();
         big.size_ea = None;
         // `clamp` would panic here when the text itself is larger than 1000 pt.
-        big.size = (((lines - 1.0) * line_h + rc.size * 0.7) / 0.7).min(1000.0).max(rc.size);
+        big.size = (((lines - 1.0) * line_h + size * 0.7) / 0.7).min(1000.0).max(size);
         if let Some(f) = &rp.drop_cap_font {
             big.font = f.clone();
             big.font_cs = f.clone();
@@ -760,6 +761,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         clusters: Vec::new(),
         levels,
         shown: Vec::new(),
+        atomic_styles: Vec::new(),
         substituted: Vec::new(),
         font_notices: Default::default(),
     };
@@ -818,6 +820,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         glyphs: b.glyphs,
         clusters: b.clusters,
         shown: b.shown,
+        atomic_styles: b.atomic_styles,
         lines: Vec::new(),
         label,
         height: 0.0,

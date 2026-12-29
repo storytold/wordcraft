@@ -78,17 +78,26 @@ fn min_para_font_size(
         if matches!(resolved.vert_align, wordcraft_doc::props::VertAlign::Superscript | wordcraft_doc::props::VertAlign::Subscript) {
             continue;
         }
-        let uses_cs = resolved.cs || resolved.rtl || run_text.chars().any(|c| resolved.uses_complex(c));
-        if uses_cs {
-            min_size = min_size.min(resolved.size_cs);
-        }
-        let mut standard = run_text.chars().filter(|&c| !resolved.uses_complex(c));
-        if let Some(size) = resolved.size_ea.filter(|_| !run_text.is_empty()) {
-            for c in standard {
-                min_size = min_size.min(if wordcraft_layout::para::uses_east_asian_font(c) { size } else { resolved.size });
-            }
-        } else if run_text.is_empty() || standard.next().is_some() {
+        if run_text.is_empty() {
             min_size = min_size.min(resolved.size);
+            if resolved.cs || resolved.rtl {
+                min_size = min_size.min(resolved.size_cs);
+            }
+        }
+        // Shaping gives a combining mark its base's script. That size was
+        // already counted, except for a mark at the beginning of a run.
+        for (i, c) in run_text.char_indices() {
+            if i != 0 && wordcraft_layout::para::is_mark(c) {
+                continue;
+            }
+            let size = if resolved.uses_complex(c) {
+                resolved.size_cs
+            } else if wordcraft_layout::para::uses_east_asian_font(c) {
+                resolved.size_ea.unwrap_or(resolved.size)
+            } else {
+                resolved.size
+            };
+            min_size = min_size.min(size);
         }
     }
     min_size
@@ -1154,6 +1163,8 @@ mod tests {
         assert!(unreadable("A漢", large, small));
         assert!(!unreadable("A", large, small));
         assert!(!unreadable("한", small, large));
+        assert!(!unreadable("か\u{3099}", small, large));
+        assert!(!unreadable("\u{a960}\u{d7b0}", small, large));
     }
 
     #[test]

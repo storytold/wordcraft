@@ -23,6 +23,7 @@ pub(super) struct Builder<'a> {
     pub(super) levels: Vec<u8>,
     /// Text drawn by clusters that stand for an object, by cluster index (see `ParaLayout::shown`).
     pub(super) shown: Vec<(usize, String, Vec<std::ops::Range<usize>>)>,
+    pub(super) atomic_styles: Vec<(std::ops::Range<u32>, u32)>,
     /// Fonts asked for that aren't installed, and the faces drawn instead (see
     /// `ParaLayout::substituted`).
     pub(super) substituted: Vec<(String, FaceRef)>,
@@ -866,6 +867,19 @@ impl<'a> Builder<'a> {
         let obj_h = if max_a > first_a { (max_a - shift).max(0.0) } else { 0.0 };
         let obj_d = if max_d > first_d { max_d } else { 0.0 };
         let run_h = if obj_h > 0.0 || obj_d > 0.0 { max_h } else { 0.0 };
+        // Preserve the shaping face and size without adding a caret or line
+        // break inside the field, or a style index to every ordinary glyph.
+        for c in added.iter().filter(|c| c.style != style && c.g0 < c.g1) {
+            if let Some((span, previous)) = self.atomic_styles.last_mut()
+                && span.end == c.g0
+                && *previous == c.style
+                && span.start >= g0
+            {
+                span.end = c.g1;
+            } else {
+                self.atomic_styles.push((c.g0..c.g1, c.style));
+            }
+        }
         self.shown.push((self.clusters.len(), text.to_string(), ranges));
         let font_notice = self.merge_font_notices(added.iter().map(|cluster| cluster.font_notice));
         self.clusters.push(Cluster {
@@ -1114,6 +1128,7 @@ pub(super) fn overstrike(
     let w0 = b.clusters.get(c0..).map(|cs| cs.iter().map(|c| c.adv).fold(0.0f32, f32::max)).unwrap_or(0.0).max(0.0);
     b.clusters.truncate(c0);
     b.glyphs.truncate(g0);
+    b.atomic_styles.truncate(b.atomic_styles.partition_point(|(span, _)| (span.start as usize) < g0));
     b.shown.truncate(s0);
     // The shape's box (`bw` × `bh`, centred `cy` above the baseline) and the text's size.
     let cy = s * 0.34;
@@ -1149,6 +1164,7 @@ pub(super) fn overstrike(
     let trc = if (size - rc.size).abs() > 0.01 {
         let mut r = (**rc).clone();
         r.size = size;
+        r.size_ea = None;
         Arc::new(r)
     } else {
         rc.clone()

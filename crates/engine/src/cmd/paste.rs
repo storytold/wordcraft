@@ -455,14 +455,16 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
                 let src = std::mem::replace(&mut run.props, base.clone());
                 let e = emphasis_of(source_styles, &src);
                 let (bold, italic) = shown_emphasis(text, run_objects, &e, &source_para, &fields);
-                // Apply visible emphasis to both scripts, as the Bold and Italic buttons do.
+                // Apply visible emphasis to all scripts, as the Bold and Italic buttons do.
                 if bold {
                     run.props.bold = Some(true);
                     run.props.bold_cs = Some(true);
+                    run.props.bold_ea = Some(true);
                 }
                 if italic {
                     run.props.italic = Some(true);
                     run.props.italic_cs = Some(true);
+                    run.props.italic_ea = Some(true);
                 }
                 if e.underline.is_some_and(|u| u != wordcraft_doc::props::Underline::None) {
                     run.props.underline = e.underline;
@@ -503,6 +505,8 @@ fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &
         rtl: run.rtl.or(para.rtl),
         bold: run.bold,
         italic: run.italic,
+        bold_ea: run.bold_ea.or(para.bold_ea.map(|_| false)),
+        italic_ea: run.italic_ea.or(para.italic_ea.map(|_| false)),
         bold_cs: run.bold_cs.or(para.bold_cs.map(|_| false)),
         italic_cs: run.italic_cs.or(para.italic_cs.map(|_| false)),
         ..Default::default()
@@ -513,6 +517,9 @@ fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &
         if shown.uses_complex(ch) {
             bold |= shown.bold_cs;
             italic |= shown.italic_cs;
+        } else if wordcraft_layout::para::uses_east_asian_font(ch) {
+            bold |= shown.bold_ea.unwrap_or(shown.bold);
+            italic |= shown.italic_ea.unwrap_or(shown.italic);
         } else {
             bold |= shown.bold;
             italic |= shown.italic;

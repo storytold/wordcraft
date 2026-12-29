@@ -315,3 +315,25 @@ fn east_asian_formatting_follows_styles_and_direct_edits_in_a_mixed_run() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(drawn(&mut s), styled);
 }
+
+#[test]
+fn scaling_styles_and_merging_text_honour_east_asian_properties() {
+    let mut s = Session::new(Document::from_text("漢"));
+    std::sync::Arc::make_mut(&mut s.doc.styles).default_chr.size_ea = Some(16.0);
+    s.run("styles.modify", &json!({"style":"Normal","chr":{"sizeEa":22.0}})).unwrap();
+    s.run("design.scaleFontSizes", &json!({"delta":2})).unwrap();
+    assert_eq!(s.doc.styles.default_chr.size_ea, Some(18.0));
+    assert_eq!(s.doc.styles.get("Normal").unwrap().chr.size_ea, Some(24.0));
+
+    let mut frag = wordcraft_doc::edit::Fragment::from_text("漢");
+    crate::cmd::paste::each_para(&mut frag.blocks[0], 0, &mut |p| {
+        let c = &mut p.runs[0].props;
+        c.bold = Some(false);
+        c.italic = Some(false);
+        c.bold_ea = Some(true);
+        c.italic_ea = Some(true);
+    });
+    crate::cmd::paste::merge_formatting(&s, &mut frag);
+    let props = frag.blocks[0].as_para().unwrap().props_of_char(0);
+    assert_eq!((props.bold_ea, props.italic_ea), (Some(true), Some(true)));
+}

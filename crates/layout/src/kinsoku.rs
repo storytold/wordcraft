@@ -112,7 +112,7 @@ fn is_latin_letter(c: char) -> bool {
 }
 
 /// Hangul jamo, compatibility jamo, extended jamo, syllables and halfwidth Hangul.
-fn is_hangul(c: char) -> bool {
+pub(crate) fn is_hangul(c: char) -> bool {
     matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xFFA0..=0xFFDC)
 }
 
