@@ -318,8 +318,14 @@ pub fn fit_document_typography(doc: &mut Document, delta_pt: f32, space_factor: 
         }
     }
 
-    // Default paragraph formatting
-    scale_para_props(&mut st.default_para, space_factor);
+    // Default paragraph formatting. When spacing is reduced, persist the scaled effective
+    // defaults so a file that omitted w:pPrDefault does not keep its unscaled application defaults.
+    if space_factor < 1.0 - f32::EPSILON {
+        let mut defaults = st.effective_default_para();
+        scale_para_props(&mut defaults, space_factor);
+        st.default_para = defaults;
+        st.default_para_present = true;
+    }
 
     // All named styles (excluding header/footer styles if any)
     for style in &mut st.styles {
@@ -514,6 +520,31 @@ mod tests {
         assert_eq!(p_after.props.space_after, Some(10.8));
         // 1.15 * 0.9 = 1.035 -> clamped to safe line spacing floor (1.15 * 0.94 = 1.081) -> ceil hundredth 1.09
         assert_eq!(p_after.props.line_spacing, Some(LineSpacing::Multiple(1.09)));
+    }
+
+    /// Fit One Page reduces the effective application defaults of a document that omitted
+    /// `w:pPrDefault`, and stores the edited defaults so the reduction survives reopening.
+    #[test]
+    fn fit_one_page_scales_omitted_application_paragraph_defaults() {
+        let mut doc = Document::new();
+        {
+            let styles = Arc::make_mut(&mut doc.styles);
+            styles.default_para = ParaProps::default();
+            styles.default_para_present = false;
+            if let Some(normal) = styles.get_mut("Normal") {
+                normal.para = ParaProps::default();
+            }
+        }
+        let before = doc.styles.resolve_para(&ParaProps::default());
+        fit_document_typography(&mut doc, 0.0, 0.9);
+        let after = doc.styles.resolve_para(&ParaProps::default());
+        assert!(doc.styles.default_para_present, "the scaled defaults are stored as an edit");
+        assert!(after.space_after < before.space_after, "{} < {}", after.space_after, before.space_after);
+        let multiple = |spacing| match spacing {
+            LineSpacing::Multiple(m) => m,
+            other => panic!("expected multiple spacing, got {other:?}"),
+        };
+        assert!(multiple(after.line_spacing) < multiple(before.line_spacing));
     }
 
     #[test]

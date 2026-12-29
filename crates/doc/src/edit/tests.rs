@@ -1649,6 +1649,26 @@ fn adopting_a_document_renumbers_what_it_refers_to() {
     assert_eq!(text(our_note).as_deref(), Some("our note"));
 }
 
+/// Adopting with styles keeps the source's effective paragraph defaults even when its
+/// `w:pPrDefault` was omitted rather than written as zero spacing and single lines.
+#[test]
+fn adopted_kept_styles_keep_omitted_default_paragraph_spacing() {
+    use crate::styles::StyleSheet;
+    let mut ours = doc(&["ours"]);
+    let mut theirs = doc(&["theirs"]);
+    let mut sheet = StyleSheet::empty();
+    sheet.default_para_present = false;
+    theirs.styles = Arc::new(sheet);
+    let expected = theirs.styles.effective_default_para();
+
+    let frag = ours.adopt_with(theirs, true);
+    let Some(Block::Para(p)) = frag.blocks.first() else { panic!("adopted paragraph") };
+    let style = p.props.style.as_deref().expect("adoption assigns the source's default style");
+    let resolved = ours.styles.resolve_para(&ParaProps { style: Some(style.into()), ..Default::default() });
+    assert_eq!(Some(resolved.space_after), expected.space_after);
+    assert_eq!(Some(resolved.line_spacing), expected.line_spacing);
+}
+
 #[test]
 fn a_kept_character_style_leaves_what_it_doesnt_set_to_the_paragraph_style() {
     use crate::styles::{Style, StyleKind, StyleSheet};

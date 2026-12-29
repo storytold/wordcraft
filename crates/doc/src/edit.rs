@@ -1812,9 +1812,9 @@ impl Document {
                 n.num = nums.get(&n.num).copied().unwrap_or(0);
             }
         };
-        // What a style in the other document doesn't set comes from its defaults there, and
-        // Word's own (no space, single lines) where those don't say.
-        let mut para_defaults = src.styles.default_para.clone();
+        // What a style in the other document doesn't set comes from its effective defaults there,
+        // and Word's own (no space, single lines) where those still don't say.
+        let mut para_defaults = src.styles.effective_default_para();
         para_defaults.space_before.get_or_insert(0.0);
         para_defaults.space_after.get_or_insert(0.0);
         para_defaults.line_spacing.get_or_insert(crate::props::LineSpacing::Multiple(1.0));
