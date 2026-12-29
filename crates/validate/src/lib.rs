@@ -12785,6 +12785,66 @@ mod budget_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Major 1 regression: `ArchiveReader::File` with `seek_keeping_buffer` must fill compressed
+    /// input reads across the 64 KiB `BufReader` window boundary up to bounded EOF so `flate2`
+    /// receives the same chunk boundaries as `Cursor<&[u8]>`. Otherwise a corrupt XML DEFLATE
+    /// entry starting at offset 0 charges 65,493 bytes on a regular file vs 57,339 on bytes/pipe,
+    /// flipping a trailing `MEDIA-MAGIC` `Fail` verdict to `Incomplete` on the `total_bytes` cap.
+    #[test]
+    fn corrupt_xml_deflate_crossing_buffer_window_matches_bytes_and_admits_media() {
+        let corrupt_xml = deflate_stored_blocks(&vec![b'a'; 65_510], true);
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let pkg_rels = package_rels();
+        let doc_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#.as_bytes().to_vec();
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let bad_png = vec![b'!'; 8 * 1024];
+        let pkg = raw_zip_entries(&[
+            ("test.xml", 8, 0, 65_510, &corrupt_xml),
+            ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+            ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+            ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+            ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+            ("word/media/image1.png", 0, test_crc32(&bad_png), bad_png.len() as u32, &bad_png),
+        ]);
+
+        let healthy_len = (ct.len() + pkg_rels.len() + doc_rels.len() + doc.len() + bad_png.len()) as u64;
+        let oracle_charged = read_to_end_oracle_charged(&pkg, 0, Limits::default().part_bytes);
+        assert_eq!(oracle_charged, 57_339, "expected cursor oracle to charge 7*8192 - 5 bytes");
+
+        let dir = std::env::temp_dir().join(format!("wc-validate-m1-bufread-{}-{}", std::process::id(), 10776));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Mid-gap budget (61,000 sits between cursor's 57,339 and unaligned BufReader's 65,493):
+        // both path and bytes must admit word/media/image1.png and report MEDIA-MAGIC (Fail).
+        let mid_limits = Limits { total_bytes: healthy_len + 61_000, ..Limits::default() };
+        let mid_rep = assert_path_matches_bytes(&dir, "corrupt-xml-mid", &pkg, mid_limits);
+        assert_eq!(mid_rep.verdict, Verdict::Fail, "{mid_rep:?}");
+        assert!(mid_rep.findings.iter().any(|f| f.rule == "MEDIA-MAGIC"), "{mid_rep:?}");
+        assert!(mid_rep.coverage_notes.iter().any(|n| n.contains("test.xml") && n.contains("could not be decompressed")), "{mid_rep:?}");
+
+        // Exact threshold pin: 57,339 admits the image (Fail), 57,338 skips it (Incomplete).
+        let at_limits = Limits { total_bytes: healthy_len + oracle_charged, ..Limits::default() };
+        let at_rep = assert_path_matches_bytes(&dir, "corrupt-xml-at", &pkg, at_limits);
+        assert_eq!(at_rep.verdict, Verdict::Fail, "{at_rep:?}");
+        assert!(at_rep.findings.iter().any(|f| f.rule == "MEDIA-MAGIC"), "{at_rep:?}");
+
+        let below_limits = Limits { total_bytes: healthy_len + oracle_charged - 1, ..Limits::default() };
+        let below_rep = assert_path_matches_bytes(&dir, "corrupt-xml-below", &pkg, below_limits);
+        assert_eq!(below_rep.verdict, Verdict::Incomplete, "{below_rep:?}");
+        assert!(below_rep.findings.is_empty(), "{below_rep:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M3 regression: multiple referenced mismatched media with non-alphabetical names, a usable
     /// alternate Warning, and multiple deferred TIFF outcomes (`Limited`, `MalformedOrCyclic` with
     /// and without a branch bound) stream through one open reader, preserving exact finding grades,
     /// deferred continuation priority, and full coverage-note sequence across path and bytes.

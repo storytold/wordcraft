@@ -412,9 +412,28 @@ impl Read for ArchiveReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Bytes(cursor) => cursor.read(buf),
-            Self::File(reader) => reader.read(buf),
+            Self::File(reader) => read_filling_buffer(reader, buf),
         }
     }
+}
+
+/// Fill `buf` from a buffered bounded file until `buf` is full or bounded EOF (`Ok(0)`) is
+/// reached, matching `Cursor<&[u8]>::read` chunk boundaries across 64 KiB `BufReader` window
+/// refills and short OS reads while propagating underlying `BoundedFile` errors immediately.
+fn read_filling_buffer(reader: &mut BufReader<BoundedFile>, mut buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut read_total = 0;
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                read_total += n;
+                buf = &mut buf[n..];
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(read_total)
 }
 
 impl Seek for ArchiveReader<'_> {
@@ -1436,9 +1455,9 @@ fn load_opened_entry<R: Read>(
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        scope: "bounded read of one non-directory zip entry under per-part and total byte limits (text parts decoded zero-copy; binary parts streamed through scratch keeping a 4-byte prefix)";
+        loss: "declared or decompressed per-part/total byte limit exceeded, decompression or checksum failure, or underlying I/O error";
+        fallback: "propagate OS I/O errors immediately; skip oversized declared entries or charge partial/decompressed bytes on read failure/overflow, mark the package incomplete with a coverage note, and return an unavailable entry (content_unavailable), or request ReplayCorrupt on a non-checksum compressed binary failure";
         package_loss: "independent";
     }
     let limits = acc.limits;
@@ -5520,5 +5539,88 @@ mod tests {
         assert_eq!(ArchiveReader::Bytes(Cursor::new(&large_zip)).read_exact_at(tail_off, &mut tail_expected).unwrap(), Some(()));
         assert_eq!(large_file_reader.read_exact_at(tail_off, &mut tail_actual).unwrap(), Some(()));
         assert_eq!(tail_actual, tail_expected);
+    }
+
+    #[test]
+    fn archive_reader_file_read_fills_across_window_and_propagates_refill_errors() {
+        struct ShortOrFailingReader {
+            data: Vec<u8>,
+            pos: usize,
+            max_chunk: usize,
+            fail_on_call: Option<usize>,
+            calls: usize,
+        }
+
+        impl Read for ShortOrFailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.fail_on_call == Some(self.calls) {
+                    return Err(std::io::Error::from_raw_os_error(5));
+                }
+                let avail = self.data.len().saturating_sub(self.pos);
+                let n = buf.len().min(avail).min(self.max_chunk);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        impl Seek for ShortOrFailingReader {
+            fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+                let len = self.data.len() as u64;
+                let target: i128 = match style {
+                    SeekFrom::Start(n) => i128::from(n),
+                    SeekFrom::End(off) => i128::from(len) + i128::from(off),
+                    SeekFrom::Current(off) => i128::from(self.pos as u64) + i128::from(off),
+                };
+                if target < 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "negative seek"));
+                }
+                self.pos = (target as usize).min(self.data.len());
+                Ok(self.pos as u64)
+            }
+        }
+
+        let payload: Vec<u8> = (0u8..=255).cycle().take(STREAM_BUF_BYTES + 4096).collect();
+
+        // 1. Short OS reads + unaligned seek across the 64 KiB BufReader window must still fill
+        //    8 KiB requests identically to `Cursor<&[u8]>` right up to bounded EOF.
+        let mut cursor_reader = ArchiveReader::Bytes(Cursor::new(&payload));
+        let mut file_reader = ArchiveReader::from_source(ArchiveSource::File(BoundedFile::from_custom(
+            Box::new(ShortOrFailingReader { data: payload.clone(), pos: 0, max_chunk: 777, fail_on_call: None, calls: 0 }),
+            payload.len() as u64,
+        )));
+        let mut head_c = [0u8; 38];
+        let mut head_f = [0u8; 38];
+        cursor_reader.read_exact(&mut head_c).unwrap();
+        file_reader.read_exact(&mut head_f).unwrap();
+        assert_eq!(head_f, head_c);
+
+        loop {
+            let mut bc = [0u8; 8192];
+            let mut bf = [0u8; 8192];
+            let nc = cursor_reader.read(&mut bc).unwrap();
+            let nf = file_reader.read(&mut bf).unwrap();
+            assert_eq!(nf, nc, "chunk length diverged between File and Bytes");
+            assert_eq!(&bf[..nf], &bc[..nc]);
+            if nc == 0 {
+                break;
+            }
+        }
+
+        // 2. When a read drains buffered bytes and then hits an OS error refilling the next
+        //    window inside the fill-loop, the error must propagate immediately and be recorded.
+        let bounded = BoundedFile::from_custom(
+            Box::new(ShortOrFailingReader { data: payload.clone(), pos: 0, max_chunk: STREAM_BUF_BYTES, fail_on_call: Some(2), calls: 0 }),
+            payload.len() as u64,
+        );
+        let io_slot = bounded.io_error_slot();
+        let mut failing_reader = ArchiveReader::from_source(ArchiveSource::File(bounded));
+        let mut skip = vec![0u8; STREAM_BUF_BYTES - 100];
+        failing_reader.read_exact(&mut skip).unwrap();
+        let mut straddle = [0u8; 256];
+        let err = failing_reader.read(&mut straddle).expect_err("refill EIO must propagate instead of returning partial buffered bytes");
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(io_slot.check().unwrap_err().raw_os_error(), Some(5));
     }
 }

@@ -1034,9 +1034,9 @@ pub(crate) fn decode_strict_owned(mut bytes: Vec<u8>) -> Result<DecodedXml, (Dec
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        scope: "strict XML decoding of one part's owned raw byte buffer (in-place UTF-8 with BOM/declaration tracking or strict UTF-16LE/BE)";
+        loss: "malformed UTF-8 or UTF-16 bytes, or unsupported declared encoding";
+        fallback: "return Err((DecodeError, Option<DoctypeForm>)) with any prolog DOCTYPE form recovered from the valid decoded prefix before dropping raw bytes";
         package_loss: "independent";
     }
     let (encoding, bom_len, residual_bom_len, utf8_declares_utf16) = match xml_encoding_info(&bytes) {
