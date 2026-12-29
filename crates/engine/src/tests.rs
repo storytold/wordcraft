@@ -7323,6 +7323,7 @@ fn updating_a_toc_keeps_the_formatting_of_the_paragraph_it_ends_in() {
     for _ in 0..2 {
         run(&mut s, "references.updateToc", json!({}));
         let after = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.plain_text() == "After").unwrap();
+        assert!(text(&s).contains("One\t1") && !text(&s).contains("Old"), "the table is updated: {}", text(&s));
         assert_eq!((after.props.style.as_deref(), after.props.align), (Some("Quoted"), Some(wordcraft_doc::props::Align::Center)));
     }
 }

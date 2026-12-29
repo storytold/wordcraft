@@ -842,6 +842,8 @@ fn regenerate_toc(
             s.doc.insert_block(StoryRef::Body, &Path::top(start + 1 + k), Block::Para(para))?;
         }
     }
+    // Taking off a break among the entries moves the sections after it.
+    s.doc.sync_compare_hf_title_page();
     s.touch();
     Ok(())
 }
