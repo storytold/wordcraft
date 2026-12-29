@@ -673,6 +673,113 @@ fn selection_bar_clicks_select_lines() {
     assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default);
 }
 
+/// #12592: extending a selection by lines from the selection bar across a page break into a tall
+/// figure and scrolling back up with the mouse wheel must not snap the view back to the figure.
+#[test]
+fn selection_bar_drag_and_wheel_scroll_does_not_snap_back() {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase};
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let mut line_starts = Vec::new();
+    for i in 0..80 {
+        line_starts.push(a.session.sel.focus.clone());
+        a.run("text.insert", json!({"text": format!("Line {i} on page one")})).unwrap();
+        a.run("text.newParagraph", json!({})).unwrap();
+        let end = a.session.sel.focus.clone();
+        let layout = a.session.layout();
+        if layout.caret(&end).is_some_and(|c| c.page == 0 && c.top >= layout.pages[0].body.bottom() - 60.0) {
+            break;
+        }
+    }
+    assert!(line_starts.len() >= 2, "expected multiple lines on page 0");
+    let prev_p0 = line_starts.last().unwrap().clone();
+    let last_p0 = a.session.sel.focus.clone();
+    a.run("text.insert", json!({"text": "Last line on page one"})).unwrap();
+    a.run("text.newParagraph", json!({})).unwrap();
+    a.run("insert.pageBreak", json!({})).unwrap();
+    let img = image::RgbaImage::from_pixel(40, 40, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+    a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 450})).unwrap();
+    let pic_pos = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("text.newParagraph", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "After figure"})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    a.run("view.zoom", json!({"value": 75})).unwrap();
+    a.ui.animations = crate::theme::Animations::Off;
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1000.0, 680.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+
+    let (c_prev, c0, pic_caret) = {
+        let layout = h.state_mut().session.layout();
+        (
+            layout.caret(&prev_p0).expect("previous line on page 0"),
+            layout.caret(&last_p0).expect("last line on page 0"),
+            layout.caret(&pic_pos).expect("picture caret"),
+        )
+    };
+    let pic_rect = h.state_mut().session.layout().object(&pic_pos, pic_caret.page).expect("picture is laid out").rect;
+    assert_ne!(c0.page, pic_caret.page, "the figure must be on the next page");
+
+    let view = h.state().canvas.view_rect().expect("the canvas has been shown");
+    let prev_initial = page_to_screen(h.state_mut(), c_prev.page, 30.0, c_prev.top + c_prev.height * 0.5).expect("page 0 line on screen");
+    h.state_mut().canvas.view.offset.1 += f64::from(prev_initial.y - (view.top() + 70.0));
+    steps(&mut h, 6);
+
+    let prev_margin = page_to_screen(h.state_mut(), c_prev.page, 30.0, c_prev.top + c_prev.height * 0.5).expect("page 0 prev margin on screen");
+    let last_margin = page_to_screen(h.state_mut(), c0.page, 30.0, c0.top + c0.height * 0.5).expect("page 0 last margin on screen");
+    let pic_margin = page_to_screen(h.state_mut(), pic_caret.page, 30.0, pic_rect.y + 40.0).expect("page 1 picture margin on screen");
+    let pic_bottom = page_to_screen(h.state_mut(), pic_caret.page, 30.0, pic_rect.y + pic_rect.h).expect("page 1 picture bottom");
+    assert!(view.contains(prev_margin) && view.contains(last_margin) && view.contains(pic_margin), "margins must be visible in {view:?}");
+    assert!(pic_bottom.y > view.bottom(), "the figure must extend below the viewport: {pic_bottom:?} {view:?}");
+
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let wheel_up = Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        phase: TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+        source: MouseWheelSource::Wheel,
+    };
+
+    // Press in the selection bar on page 0 and drag across the page break into the tall figure.
+    h.event(Event::PointerMoved(prev_margin));
+    h.event(button(prev_margin, true));
+    h.app_frame();
+    assert!(h.state().canvas.unit_drag.is_some(), "pressing in the selection bar starts a unit drag");
+    let before_drag = h.state().canvas.view.offset.1;
+
+    h.event(Event::PointerMoved(pic_margin));
+    h.app_frame();
+    assert!(h.state().session.sel.focus > pic_pos, "dragging beside the figure extends the selection past it");
+    assert_eq!(h.state().canvas.view.offset.1, before_drag, "dragging into the tall figure must not scroll the view");
+
+    // Drag back onto the last line of page 0 (whose line mark reaches page 1) and scroll up.
+    h.event(Event::PointerMoved(last_margin));
+    h.app_frame();
+    assert_eq!(h.state().canvas.view.offset.1, before_drag, "dragging onto the page boundary must not snap back");
+
+    h.event(wheel_up);
+    h.app_frame();
+    assert!(
+        h.state().canvas.view.offset.1 < before_drag - 20.0,
+        "scrolling up while dragging in the selection bar must move the view upward (before={before_drag}, after={})",
+        h.state().canvas.view.offset.1
+    );
+
+    h.event(button(last_margin, false));
+    h.app_frame();
+    assert_eq!(h.state().session.sel.anchor, prev_p0, "selection stays anchored at the starting line");
+}
+
 /// A right-to-left paragraph's selection bar is the right margin; the left margin beside it
 /// is nothing special (a click there is the caret's).
 #[test]
