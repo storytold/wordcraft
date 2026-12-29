@@ -1260,7 +1260,7 @@ fn draw_ink(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     }
     ctx.set_transform(fr.view);
     ctx.set_paint(color(fr.opts.ink(*c), *alpha));
-    let w = if width.is_finite() { width.clamp(0.25, 200.0) } else { 1.0 };
+    let w = if width.is_finite() { width.clamp(0.0625, 200.0) } else { 1.0 };
     ctx.set_stroke(kurbo::Stroke::new(w as f64).with_caps(kurbo::Cap::Round).with_join(kurbo::Join::Round));
     ctx.stroke_path(&path);
 }

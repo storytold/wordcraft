@@ -212,7 +212,7 @@ impl Exporter<'_> {
                 s.set_fill(None);
                 s.set_stroke(Some(Stroke {
                     paint: rgb::Color::new(color.0, color.1, color.2).into(),
-                    width: if width.is_finite() { width.clamp(0.25, 200.0) } else { 1.0 },
+                    width: if width.is_finite() { width.clamp(0.0625, 200.0) } else { 1.0 },
                     opacity: norm(*alpha),
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,

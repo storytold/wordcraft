@@ -316,7 +316,8 @@ fn paint_ink(draw: &Draw<'_>, pg: &PlacedPage, points: &[[f32; 2]], width: f32, 
     let paint = |line: &[[f32; 2]], w: f32, opacity| {
         let pts = line.iter().map(|&p| screen_of(pg, p)).collect();
         let stroke = StrokeColor::Data(DataColor::new(color.gamma_multiply(opacity)));
-        let pixels = if pencil { w * scale } else { (w * scale).max(1.0) };
+        // Keep the base trace (or a tap) visible at low zoom without thickening the grain.
+        let pixels = if pencil && w < width && line.len() > 2 { w * scale } else { (w * scale).max(1.0) };
         draw.stroke(&PaintShape::Path(pts), DataStrokeWidth::Data(DataWidth::points(pixels)), stroke);
     };
     if pencil {
