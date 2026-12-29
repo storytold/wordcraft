@@ -849,7 +849,8 @@ impl WordApp {
             self.last_autosave = now;
             let params = json!({"ifUnchanged": true});
             match self.session.run("file.save", &params) {
-                Ok(result) => self.note_file_on_disk("file.save", &params, &result),
+                Ok(result) if result.get("saved").and_then(Value::as_bool) == Some(true) => self.note_recent_on_disk(true),
+                Ok(_) => {}
                 Err(e) => {
                     log::warn!("AutoSave failed: {e}");
                     self.autosave_path = None;

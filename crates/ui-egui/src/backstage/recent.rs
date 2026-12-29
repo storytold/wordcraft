@@ -151,18 +151,24 @@ fn wake(ctx: &egui::Context, viewports: &Mutex<Vec<egui::ViewportId>>) {
 impl Details {
     /// #5434: a new location can be the same file. Check its former paths off
     /// the UI thread, since a previously accessible mount can stop responding.
-    pub(crate) fn opened(&mut self, path: &Path, stamp: io::FileStamp, recent: &[String], ctx: Option<&egui::Context>) {
+    pub(crate) fn opened(&mut self, path: &Path, stamp: io::FileStamp, recent: &[String], ctx: Option<&egui::Context>, saved: bool) {
         self.opened.retain(|name, _| recent.contains(name));
         let Some(name) = path.to_str() else { return };
-        // A fresh open supersedes a pending missing result even if the stamp is identical.
-        self.moves.retain(|check| check.old != name && check.new != name);
-        let Some(file) = opened_file(path, stamp) else {
+        let observed = opened_file(path, stamp);
+        // Keep the original proof of a move over an in-place save. A fresh open or
+        // a replacement file supersedes any missing-path probe for this destination.
+        self.moves.retain(|check| check.old != name && (check.new != name || (saved && observed.is_some_and(|file| file.0 == check.file.0))));
+        let Some(file) = observed else {
             self.opened.remove(name);
             return;
         };
         self.opened.insert(name.to_owned(), file);
         for (old, seen) in &self.opened {
-            if old == name || *seen != file || Path::new(old).file_name() != path.file_name() {
+            if old == name
+                || *seen != file
+                || Path::new(old).file_name() != path.file_name()
+                || self.moves.iter().any(|check| check.old == *old && check.new == name)
+            {
                 continue;
             }
             let mut check = MoveCheck { old: old.clone(), new: name.to_owned(), file, result: None };
@@ -178,7 +184,10 @@ impl Details {
             return;
         }
         self.moves.retain_mut(|check| {
-            if !recent.contains(&check.new) || self.opened.get(&check.old) != Some(&check.file) || self.opened.get(&check.new) != Some(&check.file) {
+            if !recent.contains(&check.new)
+                || self.opened.get(&check.old) != Some(&check.file)
+                || self.opened.get(&check.new).is_none_or(|file| file.0 != check.file.0)
+            {
                 return false;
             }
             // A date scan may already be reading this path. Retry without blocking the UI
@@ -355,6 +364,28 @@ pub(super) fn file_icon(file: &RecentFile) -> impl Fn(&ContentPainterCx, Rect) +
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn in_place_save_retains_a_pending_move_probe() {
+        let path = std::env::temp_dir().join(format!("wordcraft-move-probe-{}.docx", std::process::id()));
+        std::fs::write(&path, "original").unwrap();
+        let name = path.to_str().unwrap().to_string();
+        let old = format!("{name}.old");
+        let mut recent = vec![name.clone(), old.clone()];
+        let file = opened_file(&path, io::file_stamp(&path).unwrap()).unwrap();
+        let mut details = Details::default();
+        details.opened.insert(old.clone(), file);
+        details.opened.insert(name.clone(), file);
+        let (send, receive) = mpsc::channel();
+        details.moves.push(MoveCheck { old, new: name.clone(), file, result: Some(receive) });
+        std::fs::write(&path, "saved in place").unwrap();
+        details.opened(&path, io::file_stamp(&path).unwrap(), &recent, None, true);
+        send.send(true).unwrap();
+        details.settle_moves(&mut recent, false, &egui::Context::default());
+        assert_eq!(recent, [name]);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn modification_uses_the_local_clock_without_changing_last_opened() {

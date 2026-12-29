@@ -3815,6 +3815,7 @@ fn turning_autosave_on_covers_a_file_only_opened_here() {
     assert!(b.autosaves());
     b.autosave_tick(monotonic_ms() + 20_000.0);
     assert!(!b.session.dirty, "AutoSave wrote the opened file");
+    assert!(!b.saved_here(), "only an explicit save grants permission independent of the switch");
     assert!(b.run("file.autosave", json!({"value": false})).is_ok());
     assert!(!b.autosaves());
     let _ = std::fs::remove_dir_all(&dir);

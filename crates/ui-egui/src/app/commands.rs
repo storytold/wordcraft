@@ -606,12 +606,18 @@ impl WordApp {
             self.read_from = if params.get("data").and_then(Value::as_str).is_some() { None } else { self.session.path.clone() };
             on_disk = self.read_from.is_some();
         }
-        if on_disk
-            && !self.browser_saves()
+        if on_disk {
+            self.note_recent_on_disk(id != "file.open");
+        }
+    }
+
+    /// Recording a new disk stamp does not grant permission to rewrite the file.
+    pub(super) fn note_recent_on_disk(&mut self, saved: bool) {
+        if !self.browser_saves()
             && self.agent_roots().is_none()
             && let (Some(path), Some(stamp)) = (self.session.path.as_deref(), self.session.disk_stamp)
         {
-            self.recent_details.opened(path, stamp, &self.ui.recent, self.ctx.as_ref());
+            self.recent_details.opened(path, stamp, &self.ui.recent, self.ctx.as_ref(), saved);
         }
     }
 
