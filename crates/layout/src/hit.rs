@@ -899,20 +899,20 @@ impl DocLayout {
         Some((Pos { story: pos.story, path: (*path).clone(), off }, gx))
     }
 
-    /// Find a destination cell of a split row when its text lies on a different page from
-    /// the row's nearest line. Stay inside the same table and stop when that row ends.
-    fn split_row_column(
-        &self,
+    /// Find the cell under the goal when its text is indented or on another page.
+    /// Stay inside the destination row, including its continuations.
+    fn split_row_column<'a>(
+        &'a self,
         from: &Pos,
-        target: &LineHit<'_>,
+        target: &LineHit<'a>,
         gx: f32,
-        lines: &[LineHit<'_>],
+        lines: &[LineHit<'a>],
         mut page: usize,
         dir: i32,
-    ) -> Option<(LineHit<'_>, usize)> {
-        let (table, _, _) = from.path.cell()?;
+    ) -> Option<(LineHit<'a>, usize)> {
+        let (table, source_row, _) = from.path.cell()?;
         let (target_table, target_row, target_column) = target.path.cell()?;
-        if table != target_table {
+        if table != target_table || source_row == target_row {
             return None;
         }
         // Spans change cell indices between rows. Follow the goal x in the destination row.
@@ -922,8 +922,9 @@ impl DocLayout {
         }
         let row = &target.path.0[..target.path.0.len() - 2];
         let column_at = |path: &Path| path.0.strip_prefix(row).and_then(|tail| tail.first()).map(|col| *col as usize);
-        if lines.iter().any(|line| column_at(line.path) == Some(column)) {
-            return None;
+        let candidates: Vec<_> = lines.iter().filter(|line| column_at(line.path) == Some(column)).collect();
+        if let Some(line) = nearest(&candidates, dir) {
+            return Some((line.clone(), page));
         }
         let step = if dir < 0 { -1 } else { 1 };
         loop {
@@ -957,7 +958,13 @@ impl DocLayout {
         let lines_on = |page: usize| {
             let Some(p) = self.pages.get(page) else { return Vec::new() };
             if extending {
-                return self.navigation_lines(page, pos.story);
+                let body = self.navigation_lines(page, pos.story);
+                // A selection starting inside a repeated heading can still move within
+                // that copy. From the body, skip copies to preserve document order.
+                if page == c.page && pos.path.cell().is_some() && !body.iter().any(|l| *l.path == pos.path && l.li == l.para.line_of(pos.off)) {
+                    return page_lines(p, pos.story);
+                }
+                return body;
             }
             let lines = page_lines(p, pos.story);
             // A break can fall between paragraphs of the same cell. Match the
@@ -1001,8 +1008,8 @@ impl DocLayout {
             None => in_row(&cands, gx, dir),
         };
         let land = |page, lines: &[LineHit<'_>], line: &LineHit<'_>| {
-            // A line across gx is the cell drawn above or below the caret: keep it. Look for a
-            // split row's cell under gx on another page only when the line found misses gx.
+            // Keep a line spanning gx. Otherwise use the destination cell's bounds
+            // even when its text starts farther right or on a continuation page.
             let on_split_row = if spans_gx(line) { None } else { self.split_row_column(pos, line, gx, lines, page, dir) };
             let (line, page) = on_split_row.as_ref().map_or((line, page), |(hit, p)| (hit, *p));
             let off = line.para.off_at_x(line.li, gx - line.x);

@@ -63,6 +63,53 @@ fn navigation_table_doc(headers: usize) -> Document {
     doc
 }
 
+/// Shift arrows starting in a heading copy move within that copy before leaving it.
+#[test]
+fn vertical_table_page_break_selection_inside_heading_copy() {
+    let layout = lay(&navigation_table_doc(2));
+    let first = Pos::new(StoryRef::Body, Path(vec![1, 0, 1, 0]), 0);
+    let second = Pos::new(StoryRef::Body, Path(vec![1, 1, 1, 0]), 0);
+    for (from, dir, expected) in [(&first, 1, &second), (&second, -1, &first)] {
+        let (to, _, page) = layout.vertical_selection(from, None, dir, 1).unwrap();
+        assert_eq!((&to, page), (expected, 1));
+    }
+}
+
+/// A wrapped heading has distinct lines at the same path on both pages.
+#[test]
+fn vertical_table_page_break_selection_inside_wrapped_heading() {
+    let mut doc = navigation_table_doc(1);
+    let wordcraft_doc::Block::Table(table) = Arc::make_mut(&mut doc.body[1]) else { panic!("table") };
+    let text = "A heading that wraps onto another line in its own column";
+    table.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(text, Default::default()))];
+    let layout = lay(&doc);
+    let path = Path(vec![1, 0, 1, 0]);
+    let lines = crate::hit::page_lines(&layout.pages[1], StoryRef::Body);
+    let second = lines.iter().find(|l| *l.path == path && l.li == 1).unwrap();
+    let from = Pos::new(StoryRef::Body, path.clone(), second.para.lines[1].start);
+    let (to, _, page) = layout.vertical_selection(&from, None, -1, 1).unwrap();
+    assert_eq!((to, page), (Pos::new(StoryRef::Body, path, 0), 1));
+}
+
+/// The cell under the goal x wins even if its neighbour's text is closer.
+#[test]
+fn vertical_table_page_break_indented_destination() {
+    let mut doc = navigation_table_doc(0);
+    let layout = lay(&doc);
+    let lines = crate::hit::page_lines(&layout.pages[1], StoryRef::Body);
+    let first = lines.iter().filter(|l| l.path.0.len() == 4 && l.path.0[2] == 1).min_by(|a, b| a.top.total_cmp(&b.top)).unwrap();
+    let row = first.path.0[1];
+    let pos = |r| Pos::new(StoryRef::Body, Path(vec![1, r, 1, 0]), 0);
+    let target = pos(row);
+    doc.format_paragraphs(&target, &target, &|p| p.indent_left = Some(36.0)).unwrap();
+    let layout = lay(&doc);
+    for (from, dir, page) in [(pos(row - 1), 1, 0), (pos(row + 1), -1, 1)] {
+        assert_eq!(layout.caret(&from).unwrap().page, page);
+        let (to, _, landed) = layout.vertical(&from, None, dir, page).unwrap();
+        assert_eq!((&to, landed), (&target, 1));
+    }
+}
+
 /// Shift+Down/Up cross every table page boundary in the same column, past repeated headings.
 #[test]
 fn vertical_table_page_break_skips_repeated_header() {

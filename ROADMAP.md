@@ -550,7 +550,6 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 | 2026-10-27 | Tracked multi-paragraph replacements keep inserted paragraph breaks on Accept All and original marks on Reject All (#4530) |
 | 2026-11-18 | trivial | Progress log: an MCP tool call with an extra top-level argument still runs (#6972) |
 | 2026-11-20 | trivial | Progress log: `wordcraft-cli mcp` needs both automation roots; `--connect` refused (#7124) |
-| 2026-12-27 | Up/Down in multi-page tables visits heading copies on their displayed page and stays in the same visual column when a short cell ends before the rest of its row (#3591). |
 | 2026-11-17 | trivial | Progress log: file formats, codecs and protocols come from craft-libs (#778) |
 | 2026-11-15 | trivial | Progress log: Get the Missing Fonts (download pages for missing fonts their publisher gives away) |
 | 2026-11-12 | Equations: a Space that finishes a `\name` only replaces it, as it already did for `\int` (#4917), so `\sqrt x` builds √x instead of an empty radical with x beside it, and the report's `16\sqrt(13)/13` builds up to a fraction with a radical (#4255) |
@@ -1163,7 +1162,6 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-11-27 | trivial | Home and Open show a File not found note beside a recent document when a background check confirms its path is missing (#3314). The entry remains available to open or remove, and the note clears if the file returns. |
 | 2026-11-20 | trivial | Progress log: tracked text in revision colours keeps its legacy font effects under WordArt (#2534) |
 | 2026-11-18 | trivial | DOCX validation reports undeclared binary tombstones in coverage notes when relationship discovery establishes that no relationship targets the part. |
-| 2026-12-27 | trivial | Table page navigation (#3591): visit heading copies on their displayed page and stay in the same visual column across split rows. Readiness unchanged. |
 | 2026-11-18 | trivial | DOCX validation excludes the content-type manifest from main-part cardinality and reports untargeted ordinary document parts in coverage when one ordinary main is established. |
 | 2026-11-18 | trivial | DOCX validation warns on an image signature mismatch when the image is unused or can be decoded in another raster format. Used, unusable images retain their error. |
 | 2026-11-18 | trivial | DOCX validation warns once per duplicated folded font name, including case variants. |

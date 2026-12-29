@@ -277,8 +277,6 @@ File > Print offers 2, 4, 6, 9 or 16 logical pages per physical sheet side and l
 
 Table rows and cells inside `mc:AlternateContent` use the same selected-branch policy as paragraphs and runs (#5219), rather than disappearing on open and save. Original synthetic fixtures cover Choice/Fallback selection, namespace aliases, mixed requirements, row/cell order and nested content controls through two DOCX saves. This fixes a focused preservation case; native Word and broader real-world corpus qualification remain open.
 
-Up/Down in multi-page tables (#3591) visits heading copies on their displayed page and follows the visual column across split rows, including when cells to the left span several columns. Shift+Down skips heading copies so the selection extends forward without editing the document.
-
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
 Options > Advanced > Display offers a default document zoom (#2080): 10–500%, One Page, Page Width or Text Width. New and opened documents use the preference; saved document zoom wins unless the explicit override is enabled. Use document zoom restores the existing behavior. Editing the preference does not change the current view or dirty a document. Closing the last document applies the preference to its blank replacement; independent open views retain their own zoom. Translations are proposed separately in craft-i18n#38. Keyboard shortcuts are outside this PR (#1237).
@@ -369,7 +367,6 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 | 2026-11-21 | trivial | Pagination gap #4: strict column balancing measures kept paragraphs again after moving them to account for wrap areas in the new column (#6821). Readiness estimates unchanged |
 | 2026-11-20 | trivial | Gap #14 narrowed: Word 6.0/95 files open with their text, tables, styles and formatting instead of being refused; sections, headers and footers, notes and pictures remain (#6307); ranking unchanged |
 | 2026-11-19 | trivial | Pagination gap #4: strict widow/orphan control releases the wrap area of a float whose anchor moves to another column during balancing (#6821). Readiness estimates unchanged |
-| 2026-12-27 | trivial | Table page navigation (#3591): visit heading copies on their displayed page and stay in the same visual column across split rows. Readiness unchanged. |
 | 2026-11-19 | trivial | #4 narrowed: a narrow Square, Tight or Through logo leaves legacy header lines in place at mode 14. The same lines flow beside the logo at mode 15. Measured in Word for Windows with a synthetic document (#6805). |
 | 2026-11-27 | trivial | Home and Open show a File not found note beside a recent document when a background check confirms its path is missing (#3314). The entry remains available to open or remove, and the note clears if the file returns. |
 | 2026-11-18 | trivial | DOCX validation reports undeclared binary tombstones in coverage notes when relationship discovery establishes that no relationship targets the part. |
