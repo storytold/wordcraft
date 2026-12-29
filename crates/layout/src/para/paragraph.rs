@@ -955,9 +955,18 @@ fn splits_spaced_punctuation(text: &str, i: usize) -> bool {
         return false;
     }
     let left = left.trim_end_matches(' ');
-    left.strip_suffix('«').is_some_and(|s| !s.ends_with(char::is_alphanumeric))
-        || right.strip_prefix('»').is_some_and(|s| !s.starts_with(char::is_alphanumeric))
+    left.strip_suffix('«').is_some_and(|s| s.is_empty() || s.ends_with(char::is_whitespace) || s.ends_with(['(', '[', '{', '“', '‘']))
+        || right.strip_prefix('»').is_some_and(|s| {
+            s.is_empty() || s.starts_with(char::is_whitespace) || s.starts_with([')', ']', '}', '”', '’', ',', '.', ';', ':', '!', '?'])
+        })
         || left.ends_with('—') && right.starts_with('—')
+}
+
+#[test]
+fn spaced_guillemets_allow_breaks_outside_reversed_quotes() {
+    assert!(!splits_spaced_punctuation("Er sagte »…Hallo«", "Er sagte ".len()));
+    assert!(!splits_spaced_punctuation("»Wie geht’s?« fragte er", "»Wie geht’s?« ".len()));
+    assert!(splits_spaced_punctuation("« Bonjour »!", "« Bonjour ".len()));
 }
 
 /// The places a line of `text` may break after. `cs_slash(i)`: whether the slash at offset `i` is in

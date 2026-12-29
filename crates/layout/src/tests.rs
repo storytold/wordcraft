@@ -13322,7 +13322,13 @@ fn a_line_breaks_after_the_space_of_an_opening_bracket() {
 /// A space inside guillemets or a pair of em dashes must not strand either mark (#8502).
 #[test]
 fn spaced_guillemets_and_paired_dashes_wrap_with_their_neighbours() {
-    for (prefix, group) in [("Introduction ", "« Bonjour »"), ("Introduction ", "—  —"), ("»Einleitung« ", "»Hallo«")] {
+    for (prefix, group) in [
+        ("Introduction ", "« Bonjour »"),
+        ("Introduction ", "—  —"),
+        ("»Einleitung« ", "»Hallo«"),
+        ("»Hallo!« ", "antwortete"),
+        ("Französisch ", "« Salut »!"),
+    ] {
         let text = format!("{prefix}{group}");
         let mut d = Document::from_text(&text);
         let mut wrapped = false;
