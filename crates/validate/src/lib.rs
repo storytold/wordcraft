@@ -1554,29 +1554,76 @@ fn record_xml_malformed<'a>(
     }
 }
 
-/// Collect normalized targets of every `customXml` relationship in `pkg.rels` so stricter
-/// malformed-reachability grading applies only to deferred zero-byte custom XML stores.
-fn custom_xml_store_targets(pkg: &Package) -> HashSet<PartId> {
+/// Whether `name` carries an independent non-store part role from its structural OPC identity or
+/// effective content type (manifest, relationships part, main document, or recognized non-store
+/// OOXML content type), rather than a generic XML or custom-XML store payload.
+fn has_non_store_part_role(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashSet*2";
-        scope: "Normalized target part identities referenced by any customXml relationship in the package";
-        loss: "Truncated archive or relationship discovery";
-        fallback: "Retain every observed customXml target so stricter malformed reachability applies only to deferred zero-byte custom XML stores";
+        collections: "field.content_types*1";
+        scope: "Structural OPC identity and effective non-store OOXML content-type role for one deferred zero-byte XML part";
+        loss: "Incomplete or missing content-type manifest";
+        fallback: "Treat manifest, relationships, main document, and recognized non-store OOXML content-type roles as non-store parts so base malformed grading is preserved";
         package_loss: "independent";
     }
 
-    let mut targets = HashSet::new();
+    let lower = name.trim_start_matches('/').to_ascii_lowercase();
+    if lower == "[content_types].xml" || lower.ends_with(".rels") || is_resolved_main(pkg, name) {
+        return true;
+    }
+    pkg.content_types.of(name).is_some_and(|ct| {
+        package::is_main_content_type(ct)
+            || content_type_role(Some(ct)).is_some()
+            || content_type_doctype_role(Some(ct)).is_some()
+            || matches!(ct, package::WEB_SETTINGS_CONTENT_TYPE | package::CUSTOM_XML_PROPS_CONTENT_TYPE | package::CUSTOM_PROPERTIES_CONTENT_TYPE)
+    })
+}
+
+/// Whether a deferred zero-byte part targeted by `customXml` carries only that store role or
+/// also carries an incoming non-`customXml` relationship from a reachable source.
+#[derive(Clone, Copy)]
+enum CustomXmlStoreRole {
+    StoreOnly,
+    DualRole,
+}
+
+/// Classify normalized targets of `customXml` relationships in `pkg.rels` by whether `customXml`
+/// is their only observed incoming relationship role ([`CustomXmlStoreRole::StoreOnly`]) or a
+/// reachable relationships source also targets them with a non-`customXml` relationship
+/// ([`CustomXmlStoreRole::DualRole`]), so stricter malformed reachability applies only when the
+/// part's sole role is a deferred zero-byte custom XML store.
+fn custom_xml_store_roles(pkg: &Package) -> HashMap<PartId, CustomXmlStoreRole> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,type.HashMap*3";
+        scope: "Normalized target part identities targeted by at least one customXml relationship, classified by whether any reachable relationships source also targets them with a non-customXml relationship";
+        loss: "Truncated archive or relationship discovery";
+        fallback: "Keep base malformed grading whenever any reachable relationships source also targets the part with a non-customXml relationship";
+        package_loss: "independent";
+    }
+
+    let mut role_flags: HashMap<PartId, (bool, bool)> = HashMap::new();
     for rp in &pkg.rels {
+        let source_reachable = match rels_owner_name(&rp.name) {
+            Some(owner) => part_reached(pkg, &owner) || is_resolved_main(pkg, &owner),
+            None => rp.name.eq_ignore_ascii_case("_rels/.rels"),
+        };
         for rel in &rp.rels {
-            if rel.role.kind() == Some("customXml")
-                && let Some(target) = &rel.target_abs
-            {
-                targets.insert(PartId::new(target));
+            let Some(target) = &rel.target_abs else { continue };
+            let id = PartId::new(target);
+            if rel.role.kind() == Some("customXml") {
+                role_flags.entry(id).or_default().0 = true;
+            } else if source_reachable {
+                role_flags.entry(id).or_default().1 = true;
             }
         }
     }
-    targets
+    role_flags
+        .into_iter()
+        .filter_map(|(id, (has_store, has_other))| {
+            has_store.then_some((id, if has_other { CustomXmlStoreRole::DualRole } else { CustomXmlStoreRole::StoreOnly }))
+        })
+        .collect()
 }
 
 /// Hold deferred zero-byte XML parse defects unless the part is established as an unused custom XML
@@ -1584,16 +1631,16 @@ fn custom_xml_store_targets(pkg: &Package) -> HashSet<PartId> {
 fn report_empty_xml(pkg: &Package, stores: &StoreConsumption, empty: Vec<(usize, &str, String)>, held: &mut Vec<PendingMalformed>, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-MALFORMED";
-        collections: "field.identity_unestablished*1,field.reachable*1,type.HashSet*2,type.Vec*2";
+        collections: "field.identity_unestablished*1,field.reachable*1,type.HashMap*1,type.HashSet*1,type.Vec*2";
         scope: "Zero-byte entries with a parse defect and package-wide custom XML binding facts";
         loss: "Binding, usage budget, incoming relationship inventory, or store identity unavailable";
-        fallback: "Retain the syntax diagnostic unless the item is established as unused; apply stricter reachability only to deferred zero-byte custom XML stores while keeping base grading for non-custom-XML parts; note unestablished store identity or usage-cap coverage";
+        fallback: "Retain the syntax diagnostic unless the item is established as unused; apply stricter reachability only when the part's sole role is a deferred zero-byte custom XML store while keeping base grading for parts with any other role; note unestablished store identity or usage-cap coverage";
         package_loss: "independent";
     }
 
     let mut reported_identity_loss = false;
     let mut reported_usage_cap = false;
-    let mut store_targets: Option<HashSet<PartId>> = None;
+    let mut store_roles: Option<HashMap<PartId, CustomXmlStoreRole>> = None;
     let mut established_reached: Option<HashSet<PartId>> = None;
     for (ordinal, name, error) in empty {
         let part_id = PartId::new(name);
@@ -1608,10 +1655,13 @@ fn report_empty_xml(pkg: &Package, stores: &StoreConsumption, empty: Vec<(usize,
             reported_usage_cap = true;
         }
         if !stores.unused_item(name) {
-            let (reached, strict_reachability) = if store_targets.get_or_insert_with(|| custom_xml_store_targets(pkg)).contains(&part_id) {
-                (established_reached.get_or_insert_with(|| established_malformed_reachability(pkg)).contains(&part_id), true)
-            } else {
-                (pkg.reachable.contains(&name.to_ascii_lowercase()), false)
+            let store_role = store_roles.get_or_insert_with(|| custom_xml_store_roles(pkg)).get(&part_id).copied();
+            let (reached, strict_reachability) = match store_role {
+                Some(CustomXmlStoreRole::StoreOnly) if !has_non_store_part_role(pkg, name) => {
+                    (established_reached.get_or_insert_with(|| established_malformed_reachability(pkg)).contains(&part_id), true)
+                }
+                Some(CustomXmlStoreRole::StoreOnly | CustomXmlStoreRole::DualRole) => (part_reached(pkg, name), false),
+                None => (pkg.reachable.contains(&name.to_ascii_lowercase()), false),
             };
             report_malformed(pkg, (ordinal, reached, strict_reachability), name, &error, held, acc.limits.findings_per_rule);
         }
@@ -27332,6 +27382,203 @@ mod round5_completeness_tests {
             store_report.coverage_notes.iter().any(|n| n.contains("reachability of customXml/item1.xml is not established")),
             "truncated zero-byte store control must disclose unestablished reachability: {store_report:?}"
         );
+    }
+
+    #[test]
+    fn dual_role_zero_byte_part_keeps_base_malformed_grading_with_extra_custom_xml_edge() {
+        let build_zip = |entries: &[(&str, &str)]| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for (name, body) in entries {
+                zip.start_file(*name, opts).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let root_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let doc_xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#);
+
+        // 1. Dual-role A/B under truncated discovery and colliding .rels: adding an unused
+        //    `customXml` relationship targeting a zero-byte part that already carries another
+        //    role (styles with or without styles+xml CT, header, or hyperlink) must preserve
+        //    base Fail / XML-MALFORMED Error grading.
+        for (label, rel_kind, target, part_name, ct_type) in [
+            ("zero-byte styles with styles+xml CT", "styles", "styles.xml", "word/styles.xml", package::STYLES_CONTENT_TYPE),
+            ("zero-byte styles with generic application/xml CT", "styles", "styles.xml", "word/styles.xml", "application/xml"),
+            ("zero-byte header with header+xml CT", "header", "header1.xml", "word/header1.xml", package::HEADER_CONTENT_TYPE),
+            ("zero-byte hyperlink target with application/xml CT", "hyperlink", "extra.xml", "word/extra.xml", "application/xml"),
+        ] {
+            let ct = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/{part_name}" ContentType="{ct_type}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE
+            );
+            let base_edge = format!(
+                r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{rel_kind}" Target="{target}"/>"#
+            );
+            let both_edges = format!(
+                r#"{base_edge}<Relationship Id="rSpare" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="{target}"/>"#
+            );
+            let rels_without = relationships(&base_edge);
+            let rels_with = relationships(&both_edges);
+
+            let mut ab_trunc = Vec::new();
+            let mut ab_colliding = Vec::new();
+            for (variant, rels_xml) in [("without customXml", rels_without.as_str()), ("with customXml", rels_with.as_str())] {
+                let trunc_bytes = build_zip(&[
+                    ("[Content_Types].xml", ct.as_str()),
+                    ("_rels/.rels", root_rels.as_str()),
+                    ("word/document.xml", doc_xml.as_str()),
+                    ("word/_rels/document.xml.rels", rels_xml),
+                    (part_name, ""),
+                    ("pad/1.bin", ""),
+                    ("pad/2.bin", ""),
+                ]);
+                let report = validate_bytes_limited(&trunc_bytes, Limits { entries: 6, ..Limits::default() });
+                assert_eq!(report.verdict, Verdict::Fail, "{label} ({variant}) truncated: {report:?}");
+                let malformed: Vec<_> = report
+                    .findings
+                    .iter()
+                    .filter(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some(part_name))
+                    .map(|f| f.severity)
+                    .collect();
+                assert_eq!(malformed, vec![Severity::Error], "{label} ({variant}) truncated must keep XML-MALFORMED Error: {report:?}");
+                assert!(
+                    !report.coverage_notes.iter().any(|n| n.contains(&format!("reachability of {part_name} is not established"))),
+                    "{label} ({variant}) truncated must not emit unestablished reachability note: {report:?}"
+                );
+                ab_trunc.push((report.verdict, malformed));
+
+                let colliding_bytes = build_zip(&[
+                    ("[Content_Types].xml", ct.as_str()),
+                    ("_rels/.rels", root_rels.as_str()),
+                    ("word/document.xml", doc_xml.as_str()),
+                    ("word/_rels/document.xml.rels", rels_xml),
+                    ("word/_rels/DOCUMENT.xml.rels", rels_xml),
+                    (part_name, ""),
+                ]);
+                let dup_report = validate_bytes(&colliding_bytes);
+                assert_eq!(dup_report.verdict, Verdict::Fail, "{label} ({variant}) colliding rels: {dup_report:?}");
+                let dup_malformed: Vec<_> = dup_report
+                    .findings
+                    .iter()
+                    .filter(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some(part_name))
+                    .map(|f| f.severity)
+                    .collect();
+                assert_eq!(dup_malformed, vec![Severity::Error], "{label} ({variant}) colliding rels must keep Error: {dup_report:?}");
+                ab_colliding.push((dup_report.verdict, dup_malformed));
+            }
+            assert_eq!(ab_trunc[0], ab_trunc[1], "{label}: extra customXml edge must not weaken truncated base grading");
+            assert_eq!(ab_colliding[0], ab_colliding[1], "{label}: extra customXml edge must not weaken colliding-rels base grading");
+        }
+
+        // 2. Zero-byte customXmlProps target reached via a customXml item under truncated
+        //    discovery keeps base Fail / Error both without and with a spare main customXml edge.
+        {
+            let ct = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/props.xml" ContentType="{}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE,
+                package::CUSTOM_XML_PROPS_CONTENT_TYPE
+            );
+            let item_rels = relationships(
+                r#"<Relationship Id="rProps" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="props.xml"/>"#,
+            );
+            let main_item = r#"<Relationship Id="rItem" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="itemA.xml"/>"#;
+            let spare_props = r#"<Relationship Id="rSpare" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="props.xml"/>"#;
+            let mut ab = Vec::new();
+            for (variant, doc_rels) in
+                [("without spare customXml", relationships(main_item)), ("with spare customXml", relationships(&format!("{main_item}{spare_props}")))]
+            {
+                let bytes = build_zip(&[
+                    ("[Content_Types].xml", ct.as_str()),
+                    ("_rels/.rels", root_rels.as_str()),
+                    ("word/document.xml", doc_xml.as_str()),
+                    ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                    ("word/itemA.xml", "<a/>"),
+                    ("word/_rels/itemA.xml.rels", item_rels.as_str()),
+                    ("word/props.xml", ""),
+                    ("pad/1.bin", ""),
+                    ("pad/2.bin", ""),
+                ]);
+                let report = validate_bytes_limited(&bytes, Limits { entries: 8, ..Limits::default() });
+                assert_eq!(report.verdict, Verdict::Fail, "zero-byte customXmlProps ({variant}): {report:?}");
+                let malformed: Vec<_> = report
+                    .findings
+                    .iter()
+                    .filter(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/props.xml"))
+                    .map(|f| f.severity)
+                    .collect();
+                assert_eq!(malformed, vec![Severity::Error], "zero-byte customXmlProps ({variant}) must stay Error: {report:?}");
+                ab.push((report.verdict, malformed));
+            }
+            assert_eq!(ab[0], ab[1], "spare customXml edge on customXmlProps part must not weaken base grading");
+        }
+
+        // 3. Zero-byte part declared with a non-store OOXML content type (styles+xml) keeps base
+        //    Fail / Error under truncated discovery even if only targeted by a customXml edge.
+        {
+            let ct = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE,
+                package::STYLES_CONTENT_TYPE
+            );
+            let doc_rels = relationships(
+                r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="styles.xml"/>"#,
+            );
+            let bytes = build_zip(&[
+                ("[Content_Types].xml", ct.as_str()),
+                ("_rels/.rels", root_rels.as_str()),
+                ("word/document.xml", doc_xml.as_str()),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("word/styles.xml", ""),
+                ("pad/1.bin", ""),
+                ("pad/2.bin", ""),
+            ]);
+            let report = validate_bytes_limited(&bytes, Limits { entries: 6, ..Limits::default() });
+            assert_eq!(report.verdict, Verdict::Fail, "zero-byte styles+xml CT-only under customXml: {report:?}");
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/styles.xml") && f.severity == Severity::Error),
+                "zero-byte styles+xml CT-only must keep base XML-MALFORMED Error: {report:?}"
+            );
+        }
+
+        // 4. Control: a pure zero-byte custom XML store (application/xml, only targeted by
+        //    customXml) under truncated discovery still takes the strict branch (Incomplete / Warning).
+        {
+            let ct = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE
+            );
+            let doc_rels = relationships(
+                r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>"#,
+            );
+            let bytes = build_zip(&[
+                ("[Content_Types].xml", ct.as_str()),
+                ("_rels/.rels", root_rels.as_str()),
+                ("word/document.xml", doc_xml.as_str()),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("customXml/item1.xml", ""),
+                ("pad/1.bin", ""),
+                ("pad/2.bin", ""),
+            ]);
+            let report = validate_bytes_limited(&bytes, Limits { entries: 6, ..Limits::default() });
+            assert_eq!(report.verdict, Verdict::Incomplete, "pure zero-byte store control: {report:?}");
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("customXml/item1.xml") && f.severity == Severity::Warning),
+                "pure zero-byte store control must stay Warning: {report:?}"
+            );
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("reachability of customXml/item1.xml is not established")),
+                "pure zero-byte store control must disclose unestablished reachability: {report:?}"
+            );
+        }
     }
 
     #[test]

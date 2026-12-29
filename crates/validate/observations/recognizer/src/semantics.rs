@@ -256,8 +256,12 @@ pub(crate) struct Names {
     scalar_consts: HashSet<String>,
     local_types: HashSet<String>,
     has_non_ascii_type: bool,
+    is_observed_provider: bool,
 }
 impl Names {
+    pub(crate) fn set_observed_provider(&mut self, is_provider: bool) {
+        self.is_observed_provider = is_provider;
+    }
     fn record_imports(tree: &UseTree, prefix: String, out: &mut HashMap<String, String>, has_non_ascii_type: &mut bool) {
         match tree {
             UseTree::Path(p) => Self::record_imports(&p.tree, format!("{prefix}{}::", ident(&p.ident)), out, has_non_ascii_type),
@@ -1274,9 +1278,6 @@ fn resolve_local_struct_or_enum(
         let ResolvedLocalPath::Local(name) = names.resolve_path_segments(&segs, self_type) else {
             return None;
         };
-        if name == "CompleteSet" {
-            return None;
-        }
         if let Some((alias_gens, alias_ty)) = names.alias_types.get(&name) {
             if !visited.insert(name) {
                 return None;
@@ -1299,6 +1300,9 @@ fn resolve_local_struct_or_enum(
             cur_subst = Some(next_subst);
             cur = alias_ty;
             continue;
+        }
+        if name == "CompleteSet" && names.is_observed_provider {
+            return None;
         }
         let target_gens =
             names.local_struct_named_fields.get(&name).map(|(g, _)| g).or_else(|| names.local_enum_fields.get(&name).map(|(g, _)| g))?;
@@ -2452,6 +2456,22 @@ impl TypeWalk<'_> {
     fn matches_raw_ident(&self, w: &str) -> bool {
         if self.include_pkg_types { is_raw_collection_ident(w) } else { is_std_raw_collection_ident(w) }
     }
+    fn is_canonical_complete_set(&self, resolved: &ResolvedLocalPath) -> bool {
+        match resolved {
+            ResolvedLocalPath::External(ext) => matches!(
+                ext.as_str(),
+                "observed::CompleteSet" | "crate::observed::CompleteSet" | "self::observed::CompleteSet" | "super::observed::CompleteSet"
+            ),
+            ResolvedLocalPath::Local(name) => {
+                name == "CompleteSet"
+                    && (!self.names.has_local_type_def(name)
+                        || (self.names.is_observed_provider
+                            && self.names.local_struct_fields.contains_key(name)
+                            && !self.names.alias_types.contains_key(name)))
+            }
+            ResolvedLocalPath::Exhausted => false,
+        }
+    }
     fn tick(&mut self, depth: usize) -> bool {
         self.steps += 1;
         #[cfg(test)]
@@ -2560,12 +2580,12 @@ impl TypeWalk<'_> {
                 let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
                 let supplied = extract_supplied_type_args(p);
                 let resolved = self.names.resolve_path_segments(&segs, self.self_type);
+                if self.is_canonical_complete_set(&resolved) {
+                    return false;
+                }
                 let is_local_def = matches!(&resolved, ResolvedLocalPath::Local(n) if self.names.has_local_type_def(n));
                 if !is_local_def {
                     for seg in &p.path.segments {
-                        if ident(&seg.ident) == "CompleteSet" {
-                            continue;
-                        }
                         if let PathArguments::AngleBracketed(ab) = &seg.arguments {
                             for arg in &ab.args {
                                 match arg {
@@ -2863,9 +2883,6 @@ impl TypeWalk<'_> {
                     if !seg_name.is_ascii() {
                         return true;
                     }
-                    if seg_name == "CompleteSet" {
-                        return false;
-                    }
                     if self.matches_raw_ident(&seg_name) {
                         return true;
                     }
@@ -2873,12 +2890,12 @@ impl TypeWalk<'_> {
                 let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
                 let supplied = extract_supplied_type_args(p);
                 let resolved = self.names.resolve_path_segments(&segs, self.self_type);
+                if self.is_canonical_complete_set(&resolved) {
+                    return false;
+                }
                 let is_local_alias = matches!(&resolved, ResolvedLocalPath::Local(n) if self.names.alias_types.contains_key(n));
                 if !is_local_alias {
                     for seg in &p.path.segments {
-                        if ident(&seg.ident) == "CompleteSet" {
-                            continue;
-                        }
                         if let PathArguments::AngleBracketed(ab) = &seg.arguments {
                             for arg in &ab.args {
                                 match arg {
@@ -12560,6 +12577,102 @@ mod tests {
             let full = if body.contains("established_story_roles") { format!("{esr_stub}{body}") } else { body.to_string() };
             let issues = analyze_src(&full);
             assert!(!issues.is_empty(), "{label}: expected rejection issue, got none");
+        }
+    }
+
+    #[test]
+    fn complete_set_exemption_resolves_aliases_instead_of_spelling() {
+        let analyze_fn = |src: &str, fn_name: &str| -> Vec<String> {
+            let file = syn::parse_file(src).unwrap();
+            let names = Names::from_file(&file);
+            let mut all_issues = Vec::new();
+            for item in &file.items {
+                if let Item::Fn(f) = item
+                    && ident(&f.sig.ident) == fn_name
+                {
+                    let mut body_names = names.clone();
+                    body_names.record_block_items(&f.block);
+                    let ctx = AnalyzeCtx {
+                        sig_names: &names,
+                        body_names: &body_names,
+                        file: "lib.rs",
+                        self_type: "",
+                        impl_self_ty: None,
+                        impl_generics: &[],
+                        top_level: true,
+                    };
+                    for v in analyze(&f.sig, &f.block, &ctx)["issues"].as_array().unwrap() {
+                        all_issues.push(v.as_str().unwrap().to_string());
+                    }
+                }
+            }
+            all_issues
+        };
+
+        // A/B: ordinary raw-set alias vs shadowing alias spelled CompleteSet.
+        let baseline = "type ShadowSet<T> = std::collections::BTreeSet<T>; fn miss(s: &ShadowSet<String>, k: &String) -> bool { s.get(k).is_none() }";
+        let shadowed =
+            "type CompleteSet<T> = std::collections::BTreeSet<T>; fn miss(s: &CompleteSet<String>, k: &String) -> bool { s.get(k).is_none() }";
+        let issues_a = analyze_fn(baseline, "miss");
+        let issues_b = analyze_fn(shadowed, "miss");
+        assert!(!issues_a.is_empty(), "baseline alias must reject raw absence");
+        assert_eq!(issues_b, issues_a, "type CompleteSet<T> = BTreeSet<T> must resolve through alias instead of spelling");
+
+        for (label, src) in [
+            (
+                "import alias BTreeSet as CompleteSet",
+                "use std::collections::BTreeSet as CompleteSet; fn miss(s: &CompleteSet<String>, k: &String) -> bool { s.get(k).is_none() }",
+            ),
+            (
+                "module alias std::collections as CompleteSet",
+                "use std::collections as CompleteSet; fn miss(s: &CompleteSet::BTreeSet<String>, k: &String) -> bool { s.get(k).is_none() }",
+            ),
+            (
+                "import alias Option as CompleteSet wrapping raw set",
+                "use std::option::Option as CompleteSet; fn miss(s: CompleteSet<&std::collections::BTreeSet<String>>, k: &String) -> bool { s.unwrap().get(k).is_none() }",
+            ),
+            (
+                "chained alias to raw set",
+                "type Inner<T> = std::collections::BTreeSet<T>; type CompleteSet<T> = Inner<T>; fn miss(s: &CompleteSet<String>, k: &String) -> bool { s.get(k).is_none() }",
+            ),
+            (
+                "defaulted generic CompleteSet alias",
+                "type CompleteSet<T = std::collections::BTreeSet<String>> = T; fn miss(s: &CompleteSet, k: &String) -> bool { s.get(k).is_none() }",
+            ),
+            (
+                "alias CompleteSet to detached raw wrapper",
+                "struct Wrap<'a>(&'a std::collections::BTreeSet<String>); type CompleteSet<'a> = Wrap<'a>; fn miss(s: CompleteSet<'_>, k: &String) -> bool { s.0.get(k).is_none() }",
+            ),
+            (
+                "local struct CompleteSet wrapping raw set outside observed.rs",
+                "struct CompleteSet<'a>(&'a std::collections::BTreeSet<String>); fn miss(s: CompleteSet<'_>, k: &String) -> bool { s.0.get(k).is_none() }",
+            ),
+            (
+                "shadowing CompleteSet bool return via Option alias",
+                "use std::option::Option as CompleteSet; fn miss(r: &std::collections::BTreeSet<String>, k: &String) -> CompleteSet<bool> { Some(r.get(k).is_none()) }",
+            ),
+        ] {
+            let issues = analyze_fn(src, "miss");
+            assert!(!issues.is_empty(), "{label}: expected rejection issue, got none");
+        }
+
+        for (label, src) in [
+            ("canonical use observed::CompleteSet", "use observed::CompleteSet; fn ok(s: &CompleteSet<String>, k: &String) -> bool { s.missing(k) }"),
+            (
+                "canonical use crate::observed::CompleteSet",
+                "use crate::observed::CompleteSet; fn ok(s: &CompleteSet<String>, k: &String) -> bool { s.missing(k) }",
+            ),
+            (
+                "renamed canonical CompleteSet with generic bound",
+                "use observed::CompleteSet as SafeSet; fn ok<T: IntoIterator>(s: &SafeSet<T>, k: &T) -> bool { s.missing(k) }",
+            ),
+            (
+                "type alias to canonical CompleteSet",
+                "use observed::CompleteSet; type SafeSet<T> = CompleteSet<T>; fn ok(s: &SafeSet<String>, k: &String) -> bool { s.missing(k) }",
+            ),
+        ] {
+            let issues = analyze_fn(src, "ok");
+            assert!(issues.is_empty(), "{label}: canonical CompleteSet must stay accepted: {issues:?}");
         }
     }
 }

@@ -272,13 +272,14 @@ impl Audit {
         self.visit_expr(expr);
         self.in_unit -= 1;
     }
-    fn expanded_items(&mut self, stream: TokenStream) {
+    fn expanded_items(&mut self, stream: TokenStream, restore_names: bool) {
         if self.depth >= 32 {
             self.fail("macro expansion depth exceeded".into());
             return;
         }
         match syn::parse2::<File>(stream) {
             Ok(file) => {
+                let saved = restore_names.then(|| self.names.clone());
                 for item in &file.items {
                     if self.in_unit > 0 {
                         self.names.record_block_item(item);
@@ -289,6 +290,9 @@ impl Audit {
                 self.depth += 1;
                 self.visit_file(&file);
                 self.depth -= 1;
+                if let Some(saved) = saved {
+                    self.names = saved;
+                }
             }
             Err(e) => self.fail(format!("unsupported item macro expansion: {e}")),
         }
@@ -490,7 +494,7 @@ impl<'ast> Visit<'ast> for Audit {
                         match instantiate(&t, None) {
                             Ok(stream) => {
                                 self.scope.push(format!("<template {name}>"));
-                                self.expanded_items(stream);
+                                self.expanded_items(stream, true);
                                 self.scope.pop();
                             }
                             Err(e) => self.fail(e),
@@ -520,7 +524,7 @@ impl<'ast> Visit<'ast> for Audit {
                     self.macro_expansions += 1;
                     self.active_macros.insert(name.clone());
                     match instantiate(&t, Some(m.mac.tokens.clone())) {
-                        Ok(stream) => self.expanded_items(stream),
+                        Ok(stream) => self.expanded_items(stream, false),
                         Err(e) => self.fail(e),
                     }
                     self.active_macros.remove(&name);
@@ -820,6 +824,7 @@ fn precollect_names_from_block(
 fn audit(name: &str, source: &str, templates: HashMap<String, Template>) -> Check<(Value, HashMap<String, Template>)> {
     let file = syn::parse_file(source).map_err(|e| format!("Rust parse failed: {e}"))?;
     let mut names = semantics::Names::from_file(&file);
+    names.set_observed_provider(name == "observed.rs");
     let mut pre_templates = templates.clone();
     let mut pre_active = HashSet::new();
     let mut macro_expansions = 0usize;
@@ -1170,5 +1175,41 @@ mod cache_tests {
         let calls = PRECOLLECT_CALLS.with(|c| c.get());
         assert!(err.contains("macro expansion budget exceeded"), "DAG blowup must hit shared budget: {err}");
         assert!(calls <= MAX_MACRO_EXPANSIONS + 2, "prepass calls must stay bounded by MAX_MACRO_EXPANSIONS: calls={calls}");
+    }
+
+    #[test]
+    fn unused_macro_template_names_do_not_leak_into_enclosing_scope() {
+        let issues_for = |src: &str, fn_name: &str| -> Vec<String> {
+            let (out, _) = audit("lib.rs", src, HashMap::new()).unwrap();
+            out["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|u| u["name"].as_str() == Some(fn_name))
+                .flat_map(|u| u["semantic"]["issues"].as_array().into_iter().flatten())
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+
+        // A/B: baseline without unused macro vs identical file with unused macro redefining ReviewSet = u8.
+        let baseline = "type ReviewSet = std::collections::BTreeSet<u8>;\nfn miss(s: &ReviewSet, k: &u8) -> bool { s.get(k).is_none() }\n";
+        let with_unused = "type ReviewSet = std::collections::BTreeSet<u8>;\nmacro_rules! unused { () => { type ReviewSet = u8; }; }\nfn miss(s: &ReviewSet, k: &u8) -> bool { s.get(k).is_none() }\n";
+        let issues_a = issues_for(baseline, "miss");
+        let issues_b = issues_for(with_unused, "miss");
+        assert!(!issues_a.is_empty(), "baseline must reject unchecked raw absence");
+        assert_eq!(issues_b, issues_a, "unused macro template must not leak type ReviewSet = u8 into enclosing scope");
+
+        // Block-local unused macro must likewise not shadow an enclosing collection alias.
+        let block_unused = "type ReviewSet = std::collections::BTreeSet<u8>;\nfn outer(s: &ReviewSet, k: &u8) -> bool {\n    macro_rules! unused { () => { type ReviewSet = u8; }; }\n    fn miss(s: &ReviewSet, k: &u8) -> bool { s.get(k).is_none() }\n    miss(s, k)\n}\n";
+        assert_eq!(issues_for(block_unused, "miss"), issues_a, "block-local unused template must not leak into block scope");
+
+        // Template-local declarations remain active inside the template itself, without leaking out.
+        let template_only_raw = "type ReviewSet = u8;\nmacro_rules! unused {\n    () => {\n        type ReviewSet = std::collections::BTreeSet<u8>;\n        fn bad(s: &ReviewSet, k: &u8) -> bool { s.get(k).is_none() }\n    };\n}\nfn ok(s: &ReviewSet, k: &u8) -> bool { *s == *k }\n";
+        assert!(!issues_for(template_only_raw, "bad").is_empty(), "template body must still audit its own raw collection alias");
+        assert!(issues_for(template_only_raw, "ok").is_empty(), "template-only raw alias must not leak to enclosing ok fn");
+
+        // Actual macro invocation keeps its declared type alias visible in its real scope.
+        let invoked = "macro_rules! def_set { () => { type MacroSet = std::collections::BTreeSet<u8>; }; }\ndef_set!();\nfn miss(s: &MacroSet, k: &u8) -> bool { s.get(k).is_none() }\n";
+        assert!(!issues_for(invoked, "miss").is_empty(), "invoked macro declaration must stay visible in enclosing scope");
     }
 }
