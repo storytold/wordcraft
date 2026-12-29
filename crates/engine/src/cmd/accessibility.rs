@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use wordcraft_doc::fill::Fill;
-use wordcraft_doc::para::{COLUMN_BREAK, InlineObject, OBJ, PAGE_BREAK, ShapeKind};
+use wordcraft_doc::para::{COLUMN_BREAK, InlineObject, NBSP, OBJ, PAGE_BREAK, ShapeKind};
 use wordcraft_doc::props::{Rgb, TextColor, VMerge};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
@@ -68,8 +68,9 @@ impl TypedListMarker {
 }
 
 fn typed_list_prefix(text: &str) -> Option<(TypedListMarker, usize)> {
-    let (token, content) = text.split_once([' ', '\t'])?;
-    let content = content.trim_start_matches([' ', '\t']);
+    let separators = [' ', '\t', NBSP];
+    let (token, content) = text.split_once(separators)?;
+    let content = content.trim_start_matches(separators);
     let first = content.chars().next().filter(|c| c.is_alphabetic())?;
     let marker = match token {
         "-" => TypedListMarker::Bullet('-'),
@@ -1505,6 +1506,31 @@ mod tests {
         assert!(findings.iter().all(|i| i["kind"] == "warning" && i["action"].is_null()));
         assert_eq!(findings[0]["pos"], json!({"story": "body", "path": [1], "off": 0}));
         assert_eq!(s.sel, before);
+    }
+
+    #[test]
+    fn accessibility_warns_for_typed_lists_with_nonbreaking_spaces() {
+        use wordcraft_doc::{Path, StoryRef};
+
+        let paragraphs = [
+            "1.\u{00a0}Alpha",
+            "2.\u{00a0}Beta",
+            "Running prose.",
+            "\u{2022}\u{00a0}Pen",
+            "\u{2022}\u{00a0}Book",
+            "Running prose.",
+            "1.\u{00a0}Hidden",
+            "2.\u{00a0}Visible",
+        ];
+        let mut doc = Document::from_text(&paragraphs.join("\n"));
+        doc.core.title = "Typed list spacing".into();
+        doc.para_mut(StoryRef::Body, &Path::top(6)).unwrap().format(2, 4, &|props| props.hidden = Some(true)).unwrap();
+
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap();
+        let report = Session::new(reopened).run("file.accessibility", &json!({})).unwrap();
+        let starts: Vec<_> =
+            report["issues"].as_array().unwrap().iter().filter(|issue| issue["rule"] == "typedList").map(|issue| issue["where"].clone()).collect();
+        assert_eq!(starts, [json!([0]), json!([3])]);
     }
 
     #[test]
