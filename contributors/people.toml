@@ -206,6 +206,10 @@ display_name = "entropybeater"
 [people.helenkwok]
 real_name = "Helen Kwok"
 
+[people.adikshan11]
+real_name = "Adithya Shankaran"
+sync_github_name = true
+
 [people.ashokram-si]
 real_name = "Ashok Ram"
 
@@ -213,3 +217,6 @@ real_name = "Ashok Ram"
 real_name = "Reuben Grinberg"
 [people.benandez]
 sync_github_name = true
+
+[people.StrajnarFilip]
+real_name = "Filip Strajnar"

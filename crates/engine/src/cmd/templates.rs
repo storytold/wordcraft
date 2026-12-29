@@ -173,6 +173,9 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
     if s.doc.styles.styles.iter().any(|o| o.id != st.id && o.name.eq_ignore_ascii_case(&name)) {
         return Err(CmdError::Failed(format!("a style named `{name}` already exists")));
     }
+    if st.kind == StyleKind::Table {
+        super::table_style::check_normal_table_name(s, &name, Some(&st.id))?;
+    }
     if let Some(x) = Arc::make_mut(&mut s.doc.styles).get_mut(&st.id) {
         x.name = name.clone();
     }
@@ -372,8 +375,12 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
             d.next = next;
             d.linked = linked;
             d.para.numbering = numbering.filter(|n| n.num != 0 || st.para.numbering.is_some_and(|o| o.num == 0));
+            if d.para.numbering.is_some() {
+                d.numbering_from_base = false;
+            }
         }
     }
+    super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut doc.styles));
     json!({"added": added, "replaced": replaced, "skipped": skipped})
 }
 
