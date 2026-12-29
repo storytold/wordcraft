@@ -921,6 +921,414 @@ fn double_clicking_a_word_with_the_format_painter_paints_it() {
     assert!(s.painter.is_none(), "the painter is used up");
 }
 
+/// #6461: with a caret, the ribbon's Text Highlight Color button turns highlighter mode on: a
+/// highlighter pen replaces the I-beam, dragging across words highlights them and the mode stays
+/// on; clicking the button again turns it off, and so does Esc.
+#[test]
+fn the_highlight_button_turns_highlighter_mode_on_and_off() {
+    use craft::behavior::cursor::{Cursor, PaintedCursor};
+    use egui::{Event, Key, PointerButton};
+    use egui_kittest::kittest::Queryable;
+    use wordcraft_doc::props::Highlight;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let text = "Mark these words only";
+    a.run("text.insert", json!({"text": text})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let click = |h: &mut egui_kittest::Harness<'_, WordApp>, at: egui::Pos2| {
+        h.event(Event::PointerMoved(at));
+        h.app_frame();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.app_frame();
+        }
+        h.app_frame();
+        h.app_frame();
+    };
+    // The ribbon button's main part (its menu arrow is to its right; the mini toolbar's is lower down).
+    let button = |h: &egui_kittest::Harness<'_, WordApp>| {
+        h.get_all_by_label("Text Highlight Color")
+            .map(|n| n.rect())
+            .min_by(|a, b| a.min.y.total_cmp(&b.min.y).then_with(|| a.min.x.total_cmp(&b.min.x)))
+            .expect("the ribbon has the button")
+            .center()
+    };
+    let at = |h: &mut egui_kittest::Harness<'_, WordApp>, off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos::body(0, off)).expect("caret");
+        page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("on screen")
+    };
+    let b = button(&h);
+    click(&mut h, b);
+    assert_eq!(h.state().canvas.highlighter.as_deref(), Some("yellow"), "the button turns highlighter mode on");
+    assert!(h.state().session.pending.as_ref().is_none_or(|p| p.highlight.is_none()), "not a colour for what is typed next");
+    // Over the text the system pointer gives way to a drawn highlighter.
+    let (from, to) = (at(&mut h, "Mark ".len()), at(&mut h, "Mark these words".len()));
+    h.event(Event::PointerMoved(from));
+    h.app_frame();
+    assert_eq!(craft::ui::runtime::cursor::current(&h.ctx), Some(Cursor::Painted(PaintedCursor::Hidden)), "a highlighter, not the I-beam");
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::None, "system pointer hidden for the highlighter");
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 4.0)));
+        h.app_frame();
+    }
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    let para = h.state().session.doc.para_at(&Pos::body(0, 0)).expect("paragraph").clone();
+    let hl = |off: usize| para.props_of_char(off).highlight;
+    assert_eq!((hl("Mark ".len()), hl("Mark these words".len() - 1)), (Some(Highlight::Yellow), Some(Highlight::Yellow)), "the dragged words");
+    assert_eq!((hl(0), hl(text.len() - 1)), (None, None), "the rest stays plain");
+    assert_eq!(h.state().canvas.highlighter.as_deref(), Some("yellow"), "the mode stays on after a stroke");
+    // Picking another colour from the menu while highlighter mode is on, at a caret, updates the
+    // pen's colour and leaves no colour for what is typed next.
+    let caret = at(&mut h, 2);
+    click(&mut h, caret);
+    assert!(h.state().session.sel.is_collapsed());
+    let arrow = h
+        .get_all_by_label("Text Highlight Color options")
+        .map(|n| n.rect())
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the ribbon button's menu arrow")
+        .center();
+    click(&mut h, arrow);
+    let turquoise = h.query_all_by_label_contains("Turquoise").next().expect("Turquoise swatch").rect().center();
+    click(&mut h, turquoise);
+    assert_eq!(h.state().canvas.highlighter.as_deref(), Some("cyan"), "menu pick updates the pen's colour");
+    assert!(h.state().session.pending.as_ref().is_none_or(|p| p.highlight.is_none()), "a pick at a caret only changes the pen");
+    let b = button(&h);
+    click(&mut h, b);
+    assert_eq!(h.state().canvas.highlighter, None, "a second click turns it off");
+    // Esc turns it off too.
+    let mid = at(&mut h, 2);
+    click(&mut h, mid);
+    let b = button(&h);
+    click(&mut h, b);
+    assert!(h.state().canvas.highlighter.is_some());
+    h.key_press(Key::Escape);
+    h.app_frame();
+    assert_eq!(h.state().canvas.highlighter, None, "Esc turns it off");
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), text);
+}
+
+/// #6461: in highlighter mode, clicking the header band leaves an earlier body selection plain,
+/// while dragging across that same selection highlights it.
+#[test]
+fn highlighter_highlights_same_range_drag_and_ignores_header_band_click() {
+    use egui::{Event, PointerButton};
+    use wordcraft_doc::props::Highlight;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let text = "Alpha Beta";
+    a.run("text.insert", json!({"text": text})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    h.state_mut().run("select.text", json!({"text": "Beta"})).unwrap();
+    h.state_mut().run("ui.highlighter", json!({"value": true})).unwrap();
+    h.app_frame();
+
+    let hl = |h: &egui_kittest::Harness<'_, WordApp>, off: usize| {
+        h.state().session.doc.para_at(&Pos::body(0, 0)).expect("paragraph").props_of_char(off).highlight
+    };
+    assert!(!h.state().session.sel.is_collapsed());
+    assert_eq!(hl(&h, "Alpha ".len()), None);
+
+    // Single-clicking the header band keeps the body selection intact and does not highlight it.
+    let page = h.state_mut().session.layout().pages[0].clone();
+    let (x, top) = (page.body.x + 20.0, page.body.y / 2.0);
+    assert!(h.state_mut().session.layout().header_footer_zone(0, top).is_some());
+    let header = page_to_screen(h.state_mut(), 0, x, top).expect("header band on screen");
+    assert!(h.state().canvas.view_rect().expect("canvas view").contains(header));
+    h.event(Event::PointerMoved(header));
+    h.app_frame();
+    h.event(Event::PointerButton { pos: header, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    h.event(Event::PointerButton { pos: header, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(!h.state().session.sel.is_collapsed(), "header-band click leaves body selection intact");
+    assert_eq!(hl(&h, "Alpha ".len()), None, "header-band click does not highlight body selection");
+
+    // Dragging across the exact range that was already selected highlights it.
+    let at = |h: &mut egui_kittest::Harness<'_, WordApp>, off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos::body(0, off)).expect("caret");
+        page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("on screen")
+    };
+    let (from, to) = (at(&mut h, "Alpha ".len()), at(&mut h, text.len()));
+    h.event(Event::PointerMoved(from));
+    h.app_frame();
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 4.0)));
+        h.app_frame();
+    }
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!((hl(&h, "Alpha ".len()), hl(&h, text.len() - 1)), (Some(Highlight::Yellow), Some(Highlight::Yellow)));
+    assert_eq!(hl(&h, 0), None);
+    assert_eq!(h.state().canvas.highlighter.as_deref(), Some("yellow"));
+}
+
+/// #6461: in highlighter mode, Shift+clicking text over an unselected Behind Text image extends
+/// the selection and highlights it even though `ObjectGesture::release` clears `dragging`.
+#[test]
+fn highlighter_highlights_shift_click_over_behind_text_image() {
+    use egui::{Event, Modifiers, PointerButton};
+    use wordcraft_doc::props::Highlight;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let text = "Alpha Beta";
+    a.run("text.insert", json!({"text": text})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+    a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 160})).unwrap();
+    let pic_pos = wordcraft_engine::cmd::objects::selected(&a.session).expect("inserted picture selected").0;
+    let body = a.session.layout().pages[0].body;
+    a.run("arrange.bounds", json!({"x": body.x, "y": body.y})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "behindText"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Alpha ".len())})).unwrap();
+    assert!(wordcraft_engine::cmd::objects::object_selection(&h.state().session).is_none(), "Behind Text image starts unselected");
+    h.state_mut().run("ui.highlighter", json!({"value": true})).unwrap();
+    h.app_frame();
+
+    let c = h.state_mut().session.layout().caret(&Pos::body(0, text.len())).expect("end of Beta caret");
+    let pic_rect = h.state_mut().session.layout().object(&pic_pos, 0).expect("Behind Text image on page 0").rect;
+    assert!(pic_rect.contains(wordcraft_geom::Point::new(c.x, c.top + c.height / 2.0)), "target text sits over the Behind Text image: {pic_rect:?}");
+    let to = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("target on screen");
+
+    h.event(Event::PointerMoved(to));
+    h.app_frame();
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT });
+    h.app_frame();
+    assert!(h.state().canvas.object_gesture().is_some(), "press over Behind Text image holds pending_behind gesture");
+    assert!(h.state().canvas.dragging, "press on text starts text selection");
+
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::SHIFT });
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    for _ in 0..3 {
+        h.app_frame();
+    }
+
+    let hl = |h: &egui_kittest::Harness<'_, WordApp>, off: usize| {
+        h.state().session.doc.para_at(&Pos::body(0, 0)).expect("paragraph").props_of_char(off).highlight
+    };
+    assert_eq!((hl(&h, "Alpha ".len()), hl(&h, text.len() - 1)), (Some(Highlight::Yellow), Some(Highlight::Yellow)));
+    assert_eq!(hl(&h, 0), None);
+    assert!(wordcraft_engine::cmd::objects::object_selection(&h.state().session).is_none());
+    assert_eq!(h.state().canvas.highlighter.as_deref(), Some("yellow"));
+}
+
+/// #6461 review: in highlighter mode a Shift+double-click highlights the word it selects, a drag
+/// held off the page keeps the pen (not the I-beam), and an armed Format Painter takes the
+/// release alone.
+#[test]
+fn highlighter_mode_covers_shift_double_click_off_page_drags_and_the_painter() {
+    use craft::behavior::cursor::{Cursor, PaintedCursor};
+    use egui::{Event, Modifiers, PointerButton};
+    use wordcraft_doc::props::Highlight;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let text = "Alpha Beta Gamma";
+    a.run("text.insert", json!({"text": text})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let at = |h: &mut egui_kittest::Harness<'_, WordApp>, off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos::body(0, off)).expect("caret");
+        page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("on screen")
+    };
+    let hl = |h: &egui_kittest::Harness<'_, WordApp>, off: usize| {
+        h.state().session.doc.para_at(&Pos::body(0, 0)).expect("paragraph").props_of_char(off).highlight
+    };
+    let press = |h: &mut egui_kittest::Harness<'_, WordApp>, pos: egui::Pos2, pressed: bool, modifiers: Modifiers| {
+        h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
+        h.app_frame();
+    };
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Alpha B".len())})).unwrap();
+    h.state_mut().run("ui.highlighter", json!({"value": true})).unwrap();
+    h.app_frame();
+
+    // Shift+double-click on Beta: the word it selects is highlighted, to its last letter.
+    let beta = at(&mut h, "Alpha Be".len());
+    h.event(Event::PointerMoved(beta));
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    h.app_frame();
+    for pressed in [true, false, true, false] {
+        press(&mut h, beta, pressed, Modifiers::SHIFT);
+    }
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(hl(&h, "Alpha Beta".len() - 1), Some(Highlight::Yellow), "Shift+double-click highlights the word");
+    assert_eq!(hl(&h, 0), None);
+
+    // With the Format Painter armed, a drag across Gamma pastes the format and highlights nothing.
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 1)})).unwrap();
+    h.state_mut().run("edit.formatPainter", json!({})).unwrap();
+    let (from, to) = (at(&mut h, "Alpha Beta ".len()), at(&mut h, text.len()));
+    h.event(Event::PointerMoved(from));
+    h.app_frame();
+    press(&mut h, from, true, Modifiers::NONE);
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 4.0)));
+        h.app_frame();
+    }
+    press(&mut h, to, false, Modifiers::NONE);
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(hl(&h, text.len() - 1), None, "the painter, not the highlighter, took the release");
+    assert!(h.state().canvas.highlighter.is_some(), "the mode is still on");
+
+    // A drag held off the page keeps the drawn pen.
+    let from = at(&mut h, "Alpha Beta ".len());
+    h.event(Event::PointerMoved(from));
+    h.app_frame();
+    press(&mut h, from, true, Modifiers::NONE);
+    let page = h.state_mut().session.layout().pages[0].clone();
+    let page_left = page_to_screen(h.state_mut(), 0, 0.0, page.body.y).expect("page edge on screen");
+    let off = egui::pos2(page_left.x - 20.0, from.y);
+    assert!(h.state().canvas.view_rect().expect("canvas view").contains(off), "off the page, inside the canvas");
+    h.event(Event::PointerMoved(off));
+    h.app_frame();
+    assert_eq!(craft::ui::runtime::cursor::current(&h.ctx), Some(Cursor::Painted(PaintedCursor::Hidden)), "the pen, not the I-beam");
+    press(&mut h, off, false, Modifiers::NONE);
+}
+
+/// #6461: the Format Painter and highlighter mode can both be on; one Escape turns off both,
+/// rather than leaving highlighter mode on for a second press.
+#[test]
+fn one_escape_turns_off_the_format_painter_and_highlighter() {
+    use egui::{Event, Key, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Mark these words"})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    // A click on the page gives the canvas the keyboard.
+    let c = h.state_mut().session.layout().caret(&Pos::body(0, 2)).expect("caret");
+    let at = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("on screen");
+    h.event(Event::PointerMoved(at));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    h.state_mut().run("ui.highlighter", json!({"value": true})).unwrap();
+    h.state_mut().run("edit.formatPainter", json!({})).unwrap();
+    assert!(h.state().canvas.highlighter.is_some() && h.state().session.painter.is_some(), "both modes are on");
+    h.key_press(Key::Escape);
+    h.app_frame();
+    assert!(h.state().session.painter.is_none(), "the painter is off");
+    assert_eq!(h.state().canvas.highlighter, None, "one Escape turns highlighter mode off too");
+}
+
+/// #6461: with text selected the button highlights it and stays out of highlighter mode;
+/// `value` sets the mode; an unknown colour is refused and changes nothing.
+#[test]
+fn the_highlighter_command_highlights_a_selection_and_refuses_junk() {
+    use wordcraft_doc::props::Highlight;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Alpha Beta"})).unwrap();
+    a.run("select.text", json!({"text": "Beta"})).unwrap();
+    assert_eq!(a.run("ui.highlighter", json!({"color": "green"})).unwrap()["active"], json!(false), "the same result shape");
+    assert_eq!(a.canvas.highlighter, None);
+    assert_eq!(a.session.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char("Alpha ".len()).highlight, Some(Highlight::BrightGreen));
+    assert_eq!(a.run("ui.highlighter", json!({"value": true})).unwrap()["active"], json!(true));
+    assert_eq!(a.canvas.highlighter.as_deref(), Some("yellow"), "the remembered colour");
+    assert!(a.run("ui.highlighter", json!({"color": "plaid"})).is_err());
+    assert!(a.run("ui.highlighter", json!({"color": 7})).is_err(), "a non-string colour is refused");
+    assert!(a.run("ui.highlighter", json!({"value": "true"})).is_err(), "a non-boolean value is refused");
+    assert!(a.canvas.highlighter.is_some(), "a refused value leaves the mode as it was");
+    assert_eq!(a.run("ui.highlighter", json!({"color": "plaid", "value": false})).unwrap()["active"], json!(false), "off needs no colour");
+    assert_eq!(a.canvas.highlighter, None);
+    // The names format.highlight takes: display names and variants as well as OOXML.
+    for name in ["Turquoise", "brightGreen", "gray25"] {
+        a.run("ui.highlighter", json!({"color": name, "value": true})).unwrap();
+        assert_ne!(a.canvas.highlighter.as_deref(), Some("yellow"), "{name} is a colour of its own");
+        a.run("ui.highlighter", json!({"value": false})).unwrap();
+    }
+    // The ribbon is redrawn when the mode changes, so the button's pressed state follows it.
+    let before = a.ribbon_slot_version();
+    a.run("ui.highlighter", json!({"value": true})).unwrap();
+    assert_ne!(a.ribbon_slot_version(), before, "turning the mode on changes the ribbon");
+}
+
+/// #6461: where highlighting is refused, the mode doesn't turn on; and if it is on when
+/// highlighting becomes refused, a stroke turns it off rather than silently highlighting nothing,
+/// and the button stays live so it can turn the mode off.
+#[test]
+fn highlighter_mode_never_draws_a_pen_that_cannot_highlight() {
+    use crate::app::command_board::command_enabled;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Alpha Beta"})).unwrap();
+    a.run("ui.highlighter", json!({"value": true})).unwrap();
+    a.run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+    assert!(!command_enabled(&a, "format.highlight"), "read only refuses highlighting");
+    assert!(command_enabled(&a, "ui.highlighter"), "the button can still turn the mode off");
+    a.run("select.text", json!({"text": "Beta"})).unwrap();
+    super::input::apply_highlighter(&mut a);
+    assert_eq!(a.canvas.highlighter, None, "a refused stroke turns the mode off");
+    assert!(a.status_message().is_some(), "and says so");
+    assert!(a.run("ui.highlighter", json!({"value": true})).is_err(), "the mode won't turn on where it can't highlight");
+    assert_eq!(a.canvas.highlighter, None);
+}
+
 /// #1455: a multi-click with no matching unit drag (Shift+double-click, Shift+triple-click: the
 /// press with Shift starts none) completes in `handle_completed_click`'s `select.word` /
 /// `select.paragraph` fallbacks, which paint with the armed Format Painter and use it up too.
@@ -1300,7 +1708,7 @@ fn double_click_switches_between_header_and_footer() {
 #[test]
 fn only_web_and_email_links_are_followed() {
     for ok in ["https://example.com/a?b#c", "http://example.com", "HTTPS://EXAMPLE.COM", "mailto:someone@example.com"] {
-        assert!(is_followable_link(ok), "{ok}");
+        assert!(followable_link(ok).is_some(), "{ok}");
     }
     for bad in [
         "file:///etc/passwd",
@@ -1316,8 +1724,55 @@ fn only_web_and_email_links_are_followed() {
         "",
         "example.com",
     ] {
-        assert!(!is_followable_link(bad), "{bad:?}");
+        assert!(followable_link(bad).is_none(), "{bad:?}");
     }
+    // Desktop: `webbrowser` would open these as local file paths (#3732).
+    #[cfg(not(target_arch = "wasm32"))]
+    for bad in ["https://example.com:99999/", "https://"] {
+        assert!(followable_link(bad).is_none(), "{bad:?}");
+    }
+}
+
+/// #3732: Ctrl/⌘+click opens the parsed link, not the document's string: scheme and host
+/// lower-cased, `|` percent-encoded.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ctrl_click_opens_the_parsed_link() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("See here")), Default::default());
+    a.run("select.text", json!({"text": "here"})).unwrap();
+    a.run("insert.link", json!({"url": "HTTPS://Example.com/a|b"})).unwrap();
+    a.run("caret.docEnd", json!({})).unwrap();
+    // Read each frame's OpenUrl commands inside the frame.
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = opened.clone();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        move |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+            seen.borrow_mut().extend(ctx.output(|o| {
+                o.commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        egui::OutputCommand::OpenUrl(o) => Some(o.url.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    // Between the link's "e" and "r".
+    let c = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 6 }).unwrap();
+    let at = screen(&mut h, c.x, c.top + c.height / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::COMMAND };
+    h.event_modifiers(press, egui::Modifiers::COMMAND);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    steps(&mut h, 3);
+    assert_eq!(*opened.borrow(), ["https://example.com/a%7Cb"]);
 }
 
 /// Ctrl+click on a link to a bookmark puts the caret at the bookmark's start, as Word does;
@@ -1591,6 +2046,8 @@ fn hiding_white_space_stacks_page_bands_and_keeps_hit_testing() {
     let above_second = page_to_screen(h.state_mut(), 1, body1.x + 20.0, body1.y + 2.0).expect("page 2 on screen");
     assert!(h.state().canvas.shown.pages.iter().filter(|p| p.rect.contains(above_second)).count() == 2, "both pages lie under the point");
     assert_eq!(click(&mut h, above_second), Some(1), "the band of page 2 there belongs to page 2");
+    let under = pos_from_screen(h.state_mut(), above_second).and_then(|pos| layout.caret(&pos)).map(|c| c.page);
+    assert_eq!(under, Some(1), "and so does the text the context menu finds under the pointer");
 }
 
 /// Kittest's `MissingGlyphPolicy::Panic` is right: a missing glyph is a bug. But the interface
@@ -3713,6 +4170,88 @@ fn the_caret_blinks_only_while_the_window_is_active() {
     h.event(egui::Event::WindowFocused(true));
     h.app_frame();
     assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
+}
+
+/// #7674: the shell's measuring run (egui's sizing pass) shows the page in a body without the slots around it, and places
+/// no pages. The page keeps what the window shows, so the real pass after it finds nothing moved and asks for no frame;
+/// stored, the measured body made every pass after a measuring run ask for another, sixty frames a second.
+#[test]
+fn a_measuring_run_leaves_the_page_as_the_window_shows_it() {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static MEASURE: Cell<bool> = const { Cell::new(false) };
+    }
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            if MEASURE.get() {
+                // As the shell measures a slot: the body without the status bar's height, in a pass that draws nothing.
+                let mut rect = ui.max_rect();
+                rect.max.y -= 24.0;
+                ui.scope_builder(egui::UiBuilder::new().sizing_pass().max_rect(rect), |ui| crate::canvas::show(app, ui));
+            }
+            app.ui(ui);
+        },
+        a,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    let next_frame = |h: &H| h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+    let settle = |h: &mut H| {
+        for _ in 0..12 {
+            h.app_frame();
+            if next_frame(h) > Duration::ZERO {
+                break;
+            }
+        }
+    };
+    settle(&mut h);
+    assert!(next_frame(&h) > Duration::ZERO, "the page settles");
+
+    MEASURE.set(true);
+    h.app_frame();
+    h.app_frame();
+    MEASURE.set(false);
+    assert!(next_frame(&h) > Duration::ZERO, "a real pass after a measuring run asks for no frame at once: {:?}", next_frame(&h));
+}
+
+/// A pass that measures the page first, as one with a new window size does, runs it twice: in a measuring run, then in
+/// the run the window shows. Insert › Table's grid and the mini toolbar ask for a preview once a pass, so the first run
+/// leaves the request to the second.
+#[test]
+fn a_measuring_run_leaves_the_preview_to_the_run_the_window_shows() {
+    let app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Lanterns")), Default::default());
+    let asked = std::cell::Cell::new(None::<fn(&mut CanvasState)>);
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            // In every pass, not once a frame: a test beside this one can change the dictionary, which is one for the
+            // whole process, and the frame then takes a second pass.
+            if let Some(ask) = asked.get() {
+                ask(&mut app.canvas);
+            }
+            app.ui(ui);
+        },
+        app,
+    );
+    crate::test_harness::frames(&mut h, 6);
+    let mut previews_at = |height: f32, ask: fn(&mut CanvasState)| {
+        asked.set(Some(ask));
+        h.set_size(egui::vec2(1440.0, height));
+        h.app_frame();
+        page_doc(h.state()) != &h.state().session.doc
+    };
+    assert!(previews_at(890.0, |canvas| canvas.table_preview = Some((2, 2))), "the page shows the table the grid previews");
+    assert!(
+        previews_at(880.0, |canvas| canvas.command_preview = Some(("para.alignRight".into(), json!({})))),
+        "the page shows what the mini toolbar previews"
+    );
 }
 
 /// #8451: when the caret does not animate (software drawing under System, or the caret animation

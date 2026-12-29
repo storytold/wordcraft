@@ -684,6 +684,27 @@ fn deep_nesting_is_bounded() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
 }
 
+/// An equation inserted or edited in WordCraft stores this crate's linear text, which writes a script
+/// on a script as `〖a^b〗^c` (#6075). LaTeX export turns that into a TeX group; the brackets
+/// themselves can't be set by the export's preamble.
+#[test]
+fn a_script_on_a_script_exports_as_a_tex_group() {
+    use wordcraft_doc::math::{MNode, MRun, ScriptKind, to_linear};
+    let run = |t: &str| vec![MNode::Run(MRun::new(t))];
+    let sup = |base, s| MNode::Script { kind: ScriptKind::Sup, base, sub: Vec::new(), sup: s };
+    let linear = to_linear(&[sup(vec![sup(run("a"), run("b"))], run("c"))]);
+    assert_eq!(crate::latex::linear_to_latex(&linear), "{a^b}^c", "{linear}");
+    // The same through a whole `.tex` export of a document holding that equation: the stored
+    // linear text comes out as a TeX group, with no `〖`/`〗` left for pdflatex to stop on.
+    let mut p = Paragraph::with_text("See ", CharProps::default());
+    let n = p.len();
+    p.insert_object(n, InlineObject::Equation { linear: linear.clone(), display: false, math: Default::default() }, &CharProps::default()).unwrap();
+    let mut d = Document::new();
+    d.body = vec![para_block(p)];
+    let tex = String::from_utf8(export("tex", &d).unwrap().unwrap()).unwrap();
+    assert!(tex.contains("{a^b}^c") && !tex.contains('〖') && !tex.contains('〗'), "{tex}");
+}
+
 /// What a document says in an equation or a bookmark name is not written to the exported file as
 /// TeX commands: compiling the export must not read files or run programs the document names.
 #[test]
@@ -1356,8 +1377,8 @@ fn latex_export_keeps_repeated_spaces() {
 }
 
 /// Container `background-color` imports and round-trips as paragraph shading (including mixed
-/// inline highlights and blank lines), while inline `<span style="background-color:...">` and
-/// `<mark>` highlights remain character shading (#6157).
+/// inline highlights and blank lines), while an inline `<span style="background-color:...">` stays
+/// character shading and a `<mark>` is a yellow highlighter mark, as Word reads it (#6157).
 #[test]
 fn html_container_shading_is_paragraph_shading_while_inline_highlight_stays_on_runs() {
     let html = concat!(
@@ -1380,7 +1401,8 @@ fn html_container_shading_is_paragraph_shading_while_inline_highlight_stays_on_r
 
     let Block::Para(mark_hl) = &*doc.body[2] else { panic!("expected mark paragraph") };
     assert_eq!(mark_hl.props.shading, None, "inline <mark> must not become paragraph shading");
-    assert_eq!(mark_hl.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)));
+    assert_eq!(mark_hl.runs.first().and_then(|r| r.props.shading), None, "<mark> is a highlight, not run shading");
+    assert_eq!(mark_hl.runs.first().and_then(|r| r.props.highlight), Some(wordcraft_doc::props::Highlight::Yellow));
 
     let Block::Para(mixed) = &*doc.body[3] else { panic!("expected mixed paragraph") };
     assert_eq!(mixed.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
@@ -1401,8 +1423,9 @@ fn html_container_shading_is_paragraph_shading_while_inline_highlight_stays_on_r
         assert!(p0.runs.iter().all(|r| r.props.shading.is_none()), "{exported}");
         assert_eq!(p1.props.shading, None, "{exported}");
         assert_eq!(p1.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)), "{exported}");
-        assert_eq!(p2.props.shading, None, "<p><mark>x</mark></p> round-trips as run shading: {exported}");
-        assert_eq!(p2.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)), "{exported}");
+        assert_eq!(p2.props.shading, None, "<p><mark>x</mark></p> round-trips as a highlight: {exported}");
+        assert_eq!(p2.runs.first().and_then(|r| r.props.shading), None, "{exported}");
+        assert_eq!(p2.runs.first().and_then(|r| r.props.highlight), Some(wordcraft_doc::props::Highlight::Yellow), "{exported}");
     }
 }
 

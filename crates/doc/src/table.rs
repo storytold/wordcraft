@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::control::ControlWrap;
 use crate::props::{CellProps, RowProps, TableProps, VMerge};
-use crate::{Blocks, Paragraph, para_block};
+use crate::{Blocks, InlineObject, Paragraph, para::OBJ, para_block};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct Cell {
@@ -240,9 +240,16 @@ impl Table {
         }
         // #6326: text typed into a new cell gets the font formatting of the cell it was copied
         // from, as in Word: that of the first character of the source cell's first paragraph (its
-        // mark when it's empty), never a link, revision mark or symbol's own font.
+        // mark when it's empty), never a link, revision mark or symbol's own font. Markers in front
+        // of it (a bookmark's or a comment's start) aren't characters and are skipped, but not the
+        // start of a content control showing its placeholder: the placeholder has its own style.
+        let skip = |o: &InlineObject| o.is_marker() && !matches!(o, InlineObject::ControlStart { control } if control.showing_placeholder);
         for (nc, c) in row.cells.iter_mut().zip(&src.cells) {
-            let mark = c.blocks.iter().find_map(|b| b.as_para()).map(|p| p.props_at(0).formatting().without_symbol());
+            let mark = c.blocks.iter().find_map(|b| b.as_para()).map(|p| {
+                let markers = p.text.chars().zip(&p.objects).take_while(|(ch, o)| *ch == OBJ && skip(o)).count();
+                // `unlinked` first: it drops the link's style only while the link is still there.
+                p.props_of_char(markers * OBJ.len_utf8()).unlinked().formatting().without_symbol()
+            });
             if let Some(mark) = mark
                 && let Some(crate::Block::Para(p)) = nc.blocks.first_mut().map(std::sync::Arc::make_mut)
             {
