@@ -12,16 +12,17 @@ pub fn count_words(s: &str) -> usize {
     // The half-width voiced sound marks belong to the kana before them, not a word of their own.
     let word_char = |c: char| c.is_alphanumeric() && !matches!(c, '\u{FF9E}' | '\u{FF9F}');
     let tokens = s
-        .split(|c: char| c.is_whitespace() || matches!(c, '\u{2014}' | '\u{2013}') || c == para::OBJ || is_cjk_word(c))
+        // A column break (U+000E) separates like the other breaks, but isn't whitespace to Unicode.
+        .split(|c: char| c.is_whitespace() || matches!(c, '\u{2014}' | '\u{2013}' | para::COLUMN_BREAK) || c == para::OBJ || is_cjk_word(c))
         .filter(|w| w.chars().any(word_char))
         .count();
     tokens.saturating_add(s.chars().filter(|c| is_cjk_word(*c)).count())
 }
 
-/// Words in a generated list label: whitespace-separated tokens holding a letter or digit, so a
-/// CJK label such as 第十二章 stays one word (how Word counts those is unverified).
+/// Words in a generated list label: whitespace- or em/en-dash-separated tokens holding a letter
+/// or digit, so a CJK label such as 第十二章 stays one word (how Word counts those is unverified).
 fn count_label_words(s: &str) -> usize {
-    s.split(char::is_whitespace).filter(|w| w.chars().any(char::is_alphanumeric)).count()
+    s.split(|c: char| c.is_whitespace() || matches!(c, '\u{2014}' | '\u{2013}')).filter(|w| w.chars().any(char::is_alphanumeric)).count()
 }
 
 /// A Han ideograph or kana letter (not CJK punctuation), which Word counts as one word.
@@ -140,6 +141,8 @@ pub(crate) enum TextMode {
     Shown,
     /// Without tracked deletions ([`Paragraph::final_text`]).
     Final,
+    /// Displayed characters without tracked deletions ([`Paragraph::shown_final_text`]).
+    ShownFinal,
 }
 
 pub(crate) fn text_of(bl: &Blocks, out: &mut String, depth: usize, mode: TextMode) {
@@ -153,6 +156,7 @@ pub(crate) fn text_of(bl: &Blocks, out: &mut String, depth: usize, mode: TextMod
                     TextMode::Plain => p.plain_text(),
                     TextMode::Shown => p.shown_text(),
                     TextMode::Final => p.final_text(),
+                    TextMode::ShownFinal => p.shown_final_text(),
                 });
                 out.push('\n');
             }

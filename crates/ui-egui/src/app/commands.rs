@@ -58,6 +58,22 @@ impl WordApp {
         if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
             crate::dialogs_smart_art::close_typing_run(self);
         }
+        // A refused Word conversion must also leave a pending edit in the comment pane untouched.
+        if matches!(id, "file.save" | "file.saveAs") && self.session.doc.has_radio_controls() {
+            let target = params.get("path").and_then(Value::as_str).map(str::to_owned).or_else(|| {
+                if self.browser_saves() {
+                    Some(self.web_save_name(id))
+                } else {
+                    self.session.path.as_ref().filter(|_| id == "file.save").map(|path| path.to_string_lossy().into_owned())
+                }
+            });
+            if let Some(target) = target
+                && let Err(error) = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &target, &params)
+            {
+                self.status(error.clone());
+                return Err(error);
+            }
+        }
         // Comment text still being typed is written first, so a save or export has it and a
         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
         // part of it: saving and exporting go on without it (the refusal stays on the status
@@ -93,9 +109,19 @@ impl WordApp {
         };
         let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
         let applied = applied_font(id, &params);
+        // A selection the user makes brings back a mini toolbar that was put away, also over the same text (Ctrl+A in a
+        // document that holds the match alone, Shift+End on a match that ends its line).
+        if id.starts_with("select.") || (id.starts_with("caret.") && params.get("extend").and_then(Value::as_bool) == Some(true)) {
+            self.canvas.mini_dismissed = None;
+        }
         let previous = std::mem::replace(&mut self.user_origin, true);
+        // Find goes to a match to show it, from the dialog, the ribbon or a shortcut alike.
+        let searched = matches!(id, "edit.find" | "edit.findNext" | "edit.findPrevious" | "edit.replace").then(|| self.session.sel.clone());
         let r = if bitmap_if_empty { self.execute_command(id, params, true) } else { self.execute_user(id, params) };
         self.user_origin = previous;
+        if let Some(before) = searched {
+            crate::mini_toolbar::put_away_if_moved(self, &before);
+        }
         if empty_comment
             && let Ok(v) = &r
             && let Some(comment_id) = v.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
@@ -185,10 +211,10 @@ impl WordApp {
         Ok(true)
     }
 
-    /// A copy (File › Export, #6131) writes its bytes with fresh save stamps; the document's own
-    /// are then put back, so its next Save still goes to the original file.
-    fn restore_copy_stamps(&mut self, as_copy: bool, stamps: &SaveStamps) {
-        if as_copy {
+    /// A copy or lossy export (File › Export, #6131, #12145) writes its bytes with fresh save
+    /// stamps; the document's own are then put back, so its next Save still goes to the original file.
+    fn restore_copy_stamps(&mut self, restore: bool, stamps: &SaveStamps) {
+        if restore {
             let (zoom, by, created, modified, revision) = stamps;
             (
                 self.session.doc.settings.zoom,
@@ -292,6 +318,7 @@ impl WordApp {
             // `copy` (File › Export, #6131) writes a copy: the document keeps its unsaved changes,
             // its name and its save stamps, as for a PDF.
             let as_copy = self.copy_save(id, &name, &params)?;
+            let radio_warning = wordcraft_engine::cmd::file::radio_export_warning(&self.session.doc, &name, &params)?;
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
@@ -351,21 +378,20 @@ impl WordApp {
                     return Err(error);
                 }
             };
-            self.restore_copy_stamps(as_copy, &before_stamp);
+            self.restore_copy_stamps(!marked_saved, &before_stamp);
             // The ticket's answer may be a failure: what the save stamped is put back then (`settle_saves`).
-            // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
-            let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
-                (matches!(id, "file.save" | "file.saveAs") && !as_copy).then(|| {
-                    Box::new(move |session: &mut wordcraft_engine::Session| {
-                        (
-                            session.doc.settings.zoom,
-                            session.doc.core.last_modified_by,
-                            session.doc.core.created,
-                            session.doc.core.modified,
-                            session.doc.core.revision,
-                        ) = before_stamp;
-                    }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
-                });
+            // A copy or lossy export already restored its stamps above, so settling it leaves the document's own stamps alone.
+            let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> = marked_saved.then(|| {
+                Box::new(move |session: &mut wordcraft_engine::Session| {
+                    (
+                        session.doc.settings.zoom,
+                        session.doc.core.last_modified_by,
+                        session.doc.core.created,
+                        session.doc.core.modified,
+                        session.doc.core.revision,
+                    ) = before_stamp;
+                }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
+            });
             // Save As tells the host page the document is now this file, which it only is when the
             // save marks it saved. A Save under a name the page never sent (an untitled document,
             // an imported .doc saved as .docx) is a new file too, never an overwrite.
@@ -397,7 +423,11 @@ impl WordApp {
                 undo_stamp,
                 embedded_file: false,
             });
-            return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
+            let mut result = json!({"downloaded": name, "bytes": len, "pendingSave": pending});
+            if let Some(warning) = radio_warning {
+                result["warning"] = json!(warning);
+            }
+            return Ok(result);
         }
         let document = self.session.document_id();
         let body_epoch = self.session.ime_body_epoch();
@@ -520,6 +550,11 @@ impl WordApp {
     /// User commands can ask for a supported Save As target or an opening password (#55).
     /// Scripts and agents use [`WordApp::execute`], which never opens these dialogs.
     pub(crate) fn execute_user(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // A toolbar button supplies no arguments. Use the Print page's current settings
+        // and picker, leaving explicit print jobs and automation on the engine path (#6121).
+        if id == "file.printPdf" && params.as_object().is_some_and(|p| p.is_empty()) && !self.browser_saves() && command_enabled(self, id) {
+            return self.pick_print_pdf();
+        }
         // Legacy Word files are import-only (#2445). Only a user's implicit Save asks for
         // a supported target; scripts and explicitly supplied paths keep their normal errors.
         if id == "file.save"
@@ -766,6 +801,65 @@ impl WordApp {
         log::warn!("dropped a request for document {document}, which no window shows: {req}");
     }
 
+    /// `ui.highlighter {"color"?, "value"?}` (#6461).
+    fn highlighter_command(&mut self, p: &Value) -> Result<Value, String> {
+        let value = match p.get("value") {
+            None => None,
+            Some(v) => Some(v.as_bool().ok_or("`value` must be a boolean")?),
+        };
+        // `value: false` needs no colour, so an unknown one doesn't keep the mode on.
+        if value == Some(false) {
+            self.canvas.highlighter = None;
+            return Ok(json!({"active": false}));
+        }
+        let name = match p.get("color") {
+            None => self.canvas.last_highlight.clone(),
+            Some(v) => v.as_str().ok_or("`color` must be a string")?.to_string(),
+        };
+        let h = colors::highlight_named(&name).ok_or_else(|| format!("unknown highlight colour `{name}`"))?;
+        if value.is_none() && self.canvas.highlighter.is_some() {
+            self.canvas.highlighter = None;
+        } else if !command_enabled(self, "format.highlight") {
+            // Highlighting is refused here (a protected document, say): the mode would only draw
+            // a pen that highlights nothing.
+            return Err("Text Highlight Color is not available here".into());
+        } else if value.is_none() && !self.session.sel.is_collapsed() {
+            self.run("format.highlight", json!({"color": h.ooxml()}))?;
+        } else {
+            self.canvas.highlighter = Some(h.ooxml().to_string());
+        }
+        Ok(json!({"active": self.canvas.highlighter.is_some()}))
+    }
+
+    /// `ui.recoveryReclaim`: no `answer` opens the reclaim confirmation; `answer`
+    /// (`reclaim` or `cancel`) answers it.
+    fn recovery_reclaim_command(&mut self, answer: Option<&str>) -> Result<Value, String> {
+        let Some(answer) = answer else {
+            let count = self.session.recovery_retained_backup_count();
+            dialogs::prompts::open_reclaim_backups(self, count as u64);
+            return Ok(json!({"pending": "reclaimBackups"}));
+        };
+        let Some(id) = dialogs::prompts::pending_reclaim_backups(self) else {
+            return Err("no backup reclaim is pending".into());
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            return Err("no window to answer in".into());
+        };
+        match answer {
+            "cancel" => {
+                self.dialog_host.cancel_by_id(&ctx, id);
+            }
+            "reclaim" => {
+                if let Some(prompt) = self.dialog_host.get_mut_by_id::<dialogs::host::Keyed<craft::ui::dialog::StandardPrompt>>(id) {
+                    prompt.inner_mut().set_choice(craft::ui::dialog::PromptChoice::Proceed);
+                }
+                self.dialog_host.confirm_by_id(&ctx, id);
+            }
+            _ => return Err("`answer` must be reclaim or cancel".into()),
+        }
+        Ok(json!({"answered": answer}))
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -774,6 +868,10 @@ impl WordApp {
                 crate::updates_ui::check(self);
                 Value::Null
             }
+            // The ribbon's Text Highlight Color button (#6461): with text selected it highlights
+            // it; with a caret it turns highlighter mode on, and a second click (or Esc) turns it
+            // off, as in Word. `value` turns the mode on or off whatever is selected.
+            "ui.highlighter" => return Some(self.highlighter_command(p)),
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {
@@ -1071,6 +1169,7 @@ impl WordApp {
                     json!({"pending": "discardRecovery"})
                 }
             }
+            "ui.recoveryReclaim" => return Some(self.recovery_reclaim_command(s("answer"))),
             "ui.saveChanges" => {
                 let answer = match s("answer") {
                     Some("save") => CloseAnswer::Save,
@@ -1185,6 +1284,7 @@ impl WordApp {
                 }
                 json!({"startScreen": self.ui.start_screen})
             }
+            "ui.recentCopyPath" => return Some(self.copy_recent_path(s("path"))),
             "ui.recentRemove" => {
                 // Backstage ▸ Home/Open ▸ Recent: take one document off the list (Word's context
                 // menu Remove). The path must be an entry that is on the list (#2716).
@@ -1208,9 +1308,16 @@ impl WordApp {
             }
             "ui.recentClear" => {
                 // Clear the whole list, as Word's registry clear does for recent documents (#2716).
-                let removed = self.ui.recent.len();
-                self.ui.recent.clear();
-                let saved = self.flush_prefs();
+                let cleared = std::mem::take(&mut self.ui.recent);
+                let mut removed = cleared.len();
+                let mut saved = self.flush_prefs();
+                // The save takes in what another WordCraft process opened meanwhile; that comes off
+                // too, with one more save. Whatever that one takes in was saved after the clear.
+                if !self.ui.recent.is_empty() {
+                    removed += self.ui.recent.iter().filter(|p| !cleared.contains(p)).count();
+                    self.ui.recent.clear();
+                    saved = self.flush_prefs();
+                }
                 if !matches!(saved, Some(Err(_))) {
                     self.status(i18n::fmt(tl!("Removed {count} documents from the recent list"), &[("count", &removed.to_string())]));
                 }
@@ -1363,6 +1470,19 @@ impl WordApp {
         r
     }
 
+    fn copy_recent_path(&mut self, path: Option<&str>) -> Result<Value, String> {
+        let path = path.filter(|p| !p.is_empty()).ok_or("`path` must name a document on the recent list")?;
+        let resolved = crate::prefs::expand_recent_path(path);
+        if !self.ui.recent.iter().any(|r| r == path || r == &resolved) {
+            return Err(tl!("The document is no longer on the recent list.").into());
+        }
+        let copied = system_clipboard::copy_path(self, &resolved)?;
+        if copied {
+            self.status(tl!("Copied the document path"));
+        }
+        Ok(json!({"copied": copied, "queued": !copied}))
+    }
+
     fn clear_command_targets(&mut self, id: &str) {
         // A pending Change Picture only survives until the next action (#147).
         if !matches!(id, "ui.changePicture" | "picture.change" | "insert.picture") {
@@ -1451,6 +1571,7 @@ fn input_dialog_table(id: &str, params: &Value) -> Option<&'static str> {
         "table.split" if no_settings(params) => Some("splitCells"),
         "table.fromText" if no_settings(params) => Some("textToTable"),
         "table.toText" if no_settings(params) => Some("tableToText"),
+        "para.sort" if no_settings(params) => Some("paragraphSort"),
         "para.tabs" if no_settings(params) => Some("tabs"),
         "para.borders" if no_settings(params) => Some("borders"),
         "design.pageBorders" if no_settings(params) => Some("pageBorders"),
@@ -1560,6 +1681,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.caretAnimation"
             | "ui.startScreen"
             | "ui.citations.provider"
+            | "ui.recentCopyPath"
             | "ui.recentRemove"
             | "ui.recentClear"
             | "ui.displayServer"

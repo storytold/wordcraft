@@ -34,6 +34,10 @@
 //! - [`fmt`]: fill `{name}` placeholders after a lookup; translators may reorder them.
 //! - [`fmt_plain`]: [`fmt`] without bidi isolate marks, for text that goes into the document.
 
+mod messages;
+
+pub(crate) use messages::{accessibility_issue, proof_message};
+
 use std::cell::Cell;
 use std::sync::{LazyLock, OnceLock};
 
@@ -332,6 +336,9 @@ pub fn system_region() -> wordcraft_engine::Region {
     let mut region = wordcraft_engine::Region::from_tag(&system.numbers);
     region.letter = Some(system.paper == craft::i18n::Paper::Letter);
     region.inches = Some(system.measurement == craft::i18n::Measurement::Us);
+    // A customised decimal mark (Windows, macOS) is the one lengths are written with, as the
+    // framework's number fields already read it.
+    region.decimal_mark = system.decimal;
     region
 }
 
