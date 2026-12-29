@@ -176,6 +176,15 @@ fn origin_is_tracked(o: &Origin) -> bool {
 fn origin_has_alias(o: &Origin) -> bool {
     !o.alias_targets.is_empty() || !o.shared_aliases.is_empty() || o.alias_overflow || o.shared_alias_overflow
 }
+fn carries_unescapable_raw(o: &Origin, in_bool_fn: bool) -> bool {
+    if o.is_package || o.from_package || o.membership || o.bool_membership || o.filtered_count || o.scalar {
+        return false;
+    }
+    if o.from_established_story_roles {
+        return true;
+    }
+    in_bool_fn && !o.filtered && !o.raw_iter && (o.carries_raw_collection || o.direct_std_collection || o.struct_wrapped_raw)
+}
 fn insert_alias_target(targets: &mut BTreeSet<BindingId>, overflow: &mut bool, id: BindingId) {
     if targets.contains(&id) {
         return;
@@ -1221,6 +1230,36 @@ fn resolve_local_struct_or_enum(
                 Type::Paren(p) => cur = &p.elem,
                 Type::Group(g) => cur = &g.elem,
                 Type::Reference(r) => cur = &r.elem,
+                Type::BareFn(bf) => match &bf.output {
+                    ReturnType::Type(_, out) => cur = out,
+                    ReturnType::Default => return None,
+                },
+                Type::ImplTrait(it) => {
+                    let out = it.bounds.iter().find_map(|b| match b {
+                        TypeParamBound::Trait(tb) => tb.path.segments.iter().find_map(|seg| match &seg.arguments {
+                            PathArguments::Parenthesized(pa) => match &pa.output {
+                                ReturnType::Type(_, out) => Some(out.as_ref()),
+                                ReturnType::Default => None,
+                            },
+                            _ => None,
+                        }),
+                        _ => None,
+                    });
+                    cur = out?;
+                }
+                Type::TraitObject(to) => {
+                    let out = to.bounds.iter().find_map(|b| match b {
+                        TypeParamBound::Trait(tb) => tb.path.segments.iter().find_map(|seg| match &seg.arguments {
+                            PathArguments::Parenthesized(pa) => match &pa.output {
+                                ReturnType::Type(_, out) => Some(out.as_ref()),
+                                ReturnType::Default => None,
+                            },
+                            _ => None,
+                        }),
+                        _ => None,
+                    });
+                    cur = out?;
+                }
                 _ => break,
             }
         }
@@ -2220,6 +2259,7 @@ struct Origin {
     direct_std_collection: bool,
     direct_std_option: bool,
     carries_raw_collection: bool,
+    from_established_story_roles: bool,
     is_local_struct_value: bool,
     local_struct_type: Option<(String, Vec<bool>)>,
     may_be_interior_mut: bool,
@@ -4311,6 +4351,7 @@ fn merge_origins_slice(values: impl IntoIterator<Item = Origin>) -> Origin {
         result.prefix |= v.prefix;
         result.raw |= v.raw;
         result.carries_raw_collection |= v.carries_raw_collection;
+        result.from_established_story_roles |= v.from_established_story_roles;
         result.is_local_struct_value |= v.is_local_struct_value;
         match (&mut result.local_struct_type, v.local_struct_type) {
             (Some((n1, a1)), Some((n2, a2))) if *n1 == n2 && a1.len() == a2.len() => {
@@ -4399,6 +4440,7 @@ fn merge_assigned_origin(old: Origin, next: Origin) -> Origin {
         direct_std_collection: false,
         direct_std_option: old.direct_std_option && next.direct_std_option,
         carries_raw_collection: old.carries_raw_collection || next.carries_raw_collection,
+        from_established_story_roles: old.from_established_story_roles || next.from_established_story_roles,
         is_local_struct_value: old.is_local_struct_value || next.is_local_struct_value,
         local_struct_type: next.local_struct_type.or(old.local_struct_type),
         may_be_interior_mut: old.may_be_interior_mut || next.may_be_interior_mut,
@@ -4873,17 +4915,13 @@ fn is_verified_established_story_roles(func: &Expr, arg_count: usize, file: &str
     if file != "lib.rs" || arg_count != 1 {
         return false;
     }
-    let Expr::Path(p) = unwrap_receiver(func) else {
-        return false;
+    let resolved_name = match names.resolve_file_fn_path(func, "") {
+        Some(ResolvedLocalPath::Local(n)) => n,
+        _ => return false,
     };
-    if p.qself.is_some() || p.path.segments.len() != 1 {
-        return false;
-    }
-    let name = ident(&p.path.segments[0].ident);
-    name == "established_story_roles"
-        && !env.contains_key(&name)
-        && !names.local_fns.contains(&name)
-        && !names.aliases.contains_key(&name)
+    resolved_name == "established_story_roles"
+        && !env.contains_key(&resolved_name)
+        && !names.local_fns.contains(&resolved_name)
         && names
             .file_fn_sigs
             .get("established_story_roles")
@@ -5188,8 +5226,9 @@ fn bind_pattern_in_env(env: &mut Env, ctx: &BindCtx<'_>, pat: &Pat, origin: Orig
         Pat::Reference(p) => bind_pattern_in_env(env, ctx, &p.pat, origin, bound_ids),
         Pat::Tuple(p) => {
             let elem = Origin { is_package: false, ..origin };
-            for sub in &p.elems {
-                bind_pattern_in_env(env, ctx, sub, elem.clone(), bound_ids.as_deref_mut());
+            for (idx, sub) in p.elems.iter().enumerate() {
+                let sub_orig = if elem.from_established_story_roles && p.elems.len() == 3 && idx == 2 { Origin::default() } else { elem.clone() };
+                bind_pattern_in_env(env, ctx, sub, sub_orig, bound_ids.as_deref_mut());
             }
         }
         Pat::Slice(p) => {
@@ -5708,6 +5747,10 @@ impl OriginEnv<'_> {
                 let qself_raw =
                     p.qself.as_ref().is_some_and(|q| type_carries_std_raw_collection(&q.ty, &self.names, self.self_type, self.impl_self_ty, &[]));
                 let qself_outcome = p.qself.as_ref().is_some_and(|q| type_is_resolution(&q.ty, &self.names, self.self_type, self.impl_self_ty, &[]));
+                let is_esr_fn = self.file == "lib.rs"
+                    && p.qself.is_none()
+                    && matches!(self.names.resolve_path_segments(&path_segs, self.self_type), ResolvedLocalPath::Local(ref n) if n == "established_story_roles")
+                    && !self.names.local_fns.contains("established_story_roles");
                 Origin {
                     callable: (lookup(name) || (accessor(name) && qualified) || name == "canonical" || (name == "discovered" && qualified))
                         .then(|| name.into()),
@@ -5716,6 +5759,7 @@ impl OriginEnv<'_> {
                     producer_callable,
                     raw: qself_raw,
                     carries_raw_collection: qself_raw,
+                    from_established_story_roles: is_esr_fn,
                     outcome: qself_outcome,
                     direct_std_option: is_std_none,
                     is_local_struct_value: is_local_unit_val,
@@ -6046,10 +6090,31 @@ impl OriginEnv<'_> {
                         if let Some(cb_ret) = cb_ret_raw {
                             value = merge_origins_slice([value, cb_ret]);
                         }
-                        if is_verified_established_story_roles(&c.func, c.args.len(), self.file, &self.names, &self.env) {
+                        if func_origin.from_established_story_roles
+                            || is_verified_established_story_roles(&c.func, c.args.len(), self.file, &self.names, &self.env)
+                        {
+                            value.raw = true;
                             value.direct_std_collection = true;
                             value.carries_raw_collection = true;
+                            value.from_established_story_roles = true;
                             value.from_package = false;
+                        } else if self.top_level
+                            && self.file == "lib.rs"
+                            && matches!(
+                                (self.self_type, self.function, resolved_op.as_deref()),
+                                ("", "relevant_custom_xml_usage_parts", Some("eligible_empty_store_items"))
+                                    | ("StoreConsumption", "from_document", Some("collect_story_bindings"))
+                            )
+                        {
+                            value.from_established_story_roles = false;
+                        }
+                        if let Some(ResolvedLocalPath::Local(fn_name)) = self.names.resolve_file_fn_path(&c.func, self.self_type)
+                            && !self.env.contains_key(&fn_name)
+                            && !self.names.local_fns.contains(&fn_name)
+                            && self.names.file_fn_sigs.get(&fn_name).is_some_and(|(_, ret)| ret == "bool")
+                        {
+                            value.carries_raw_collection = false;
+                            value.direct_std_collection = false;
                         }
                         if self.top_level
                             && self.self_type.is_empty()
@@ -6127,8 +6192,13 @@ impl OriginEnv<'_> {
                         }
                         if let Some(ret) = func_origin.closure_return {
                             value = merge_origins_slice([value, *ret]);
-                        } else if func_origin.raw || func_origin.carries_raw_collection || func_origin.prefix || func_origin.outcome {
-                            // 31.1 / 32: Calling a raw- or Resolution-returning callable parameter or qself path.
+                        } else if func_origin.raw
+                            || func_origin.carries_raw_collection
+                            || func_origin.prefix
+                            || func_origin.outcome
+                            || func_origin.local_struct_type.is_some()
+                        {
+                            // 31.1 / 32: Calling a raw-, Resolution-, or local-wrapper-returning callable parameter or qself path.
                             value = merge_origins_slice([
                                 value,
                                 Origin {
@@ -6136,6 +6206,7 @@ impl OriginEnv<'_> {
                                     carries_raw_collection: func_origin.carries_raw_collection,
                                     prefix: func_origin.prefix,
                                     outcome: func_origin.outcome,
+                                    local_struct_type: func_origin.local_struct_type.clone(),
                                     wrapped_raw: func_origin.wrapped_raw,
                                     struct_wrapped_raw: func_origin.struct_wrapped_raw,
                                     ..Origin::default()
@@ -7318,6 +7389,7 @@ impl OriginEnv<'_> {
                         bool_membership: origin_with_cb.prefix || origin_with_cb.raw,
                         direct_std_collection: false,
                         carries_raw_collection: false,
+                        from_established_story_roles: false,
                         raw_contains_recv: (origin_with_cb.raw && !matches!(method.as_str(), "remove" | "insert"))
                             .then(|| receiver_name(&m.receiver)),
                         ..origin_with_cb
@@ -7389,6 +7461,7 @@ impl OriginEnv<'_> {
                             bool_membership: origin_with_cb.bool_membership,
                             direct_std_collection: false,
                             carries_raw_collection: origin_with_cb.wrapped_raw,
+                            from_established_story_roles: false,
                             direct_std_option: origin.direct_std_collection || origin.direct_std_option || origin.raw_iter,
                             raw_iter: false,
                             wrapped_raw: origin_with_cb.wrapped_raw || (cb_returns_raw_collection && method == "find_map"),
@@ -7413,6 +7486,7 @@ impl OriginEnv<'_> {
                             && (origin_with_cb.filtered || origin_with_cb.membership || origin_with_cb.query_container),
                         non_monotone_count: origin_with_cb.non_monotone_count || origin_with_cb.query_container,
                         carries_raw_collection: false,
+                        from_established_story_roles: false,
                         scalar: true,
                         ..origin_with_cb
                     },
@@ -7420,6 +7494,7 @@ impl OriginEnv<'_> {
                         filtered_count: origin_with_cb.filtered || origin_with_cb.membership || origin_with_cb.raw_iter,
                         non_monotone_count: origin_with_cb.non_monotone_count || origin_with_cb.prefix || origin_with_cb.raw,
                         carries_raw_collection: false,
+                        from_established_story_roles: false,
                         scalar: true,
                         ..origin_with_cb
                     },
@@ -8170,6 +8245,34 @@ impl<'ast> Visit<'ast> for Flow {
                 let mut call_taint_after_visit: BTreeSet<String> = BTreeSet::new();
                 for (arg_idx, arg) in c.args.iter().enumerate() {
                     let origin = self.origin(arg);
+                    let allowed_roles_helper = self.top_level
+                        && self.file == "lib.rs"
+                        && ((self.self_type.is_empty()
+                            && self.function == "relevant_custom_xml_usage_parts"
+                            && call_fn_name.as_deref() == Some("eligible_empty_store_items")
+                            && arg_idx == 2)
+                            || (self.self_type == "StoreConsumption"
+                                && self.function == "from_document"
+                                && call_fn_name.as_deref() == Some("collect_story_bindings")
+                                && arg_idx == 2));
+                    let is_bool_escape_call = call_is_mutator
+                        || call_is_bidirectional_mutator
+                        || matches!(
+                            call_fn_name.as_deref(),
+                            Some("Ok" | "Err" | "new" | "from" | "identity" | "once" | "repeat" | "from_ref" | "from_mut")
+                        )
+                        || matches!(
+                            unwrap_receiver(&c.func),
+                            Expr::Path(p) if p.path.segments.iter().any(|s| self.names.local_types.contains(&ident(&s.ident)))
+                        );
+                    if carries_unescapable_raw(&origin, self.returns_bool)
+                        && !allowed_roles_helper
+                        && !(arg_idx == 0 && modeled_call_name.is_some())
+                        && !(self.file == "observed.rs" && self.function == "into_complete_set")
+                        && (origin.from_established_story_roles || is_bool_escape_call)
+                    {
+                        self.issue("raw collection escape outside the closed observation grammar requires CompleteSet");
+                    }
                     if origin.outcome {
                         self.issue(
                             "absence polarity: package Resolution must be matched or locally bound; unmodeled callable/argument flow is forbidden",
@@ -8786,9 +8889,23 @@ impl<'ast> Visit<'ast> for Flow {
                 }
                 let mut arg_origins_here: Vec<Origin> = Vec::with_capacity(m.args.len());
                 let mut method_taint_after_visit: BTreeSet<String> = BTreeSet::new();
+                if origin.from_established_story_roles && matches!(method.as_str(), "into" | "try_into") {
+                    self.issue("raw collection escape outside the closed observation grammar requires CompleteSet");
+                }
+                let method_proven_readonly = is_proven_readonly_std_method(method.as_str(), &origin, &m.args, &self.names);
                 for (arg_idx, arg) in m.args.iter().enumerate() {
                     let ao = self.origin(arg);
                     arg_origins_here.push(ao.clone());
+                    let is_bool_escape_method = is_unconditional_mutator_name(method.as_str())
+                        || is_collection_mutator_name(method.as_str())
+                        || is_bidirectional_mutator_name(method.as_str())
+                        || is_interior_mut_method(method.as_str());
+                    if carries_unescapable_raw(&ao, self.returns_bool)
+                        && !allow_cached_init
+                        && (ao.from_established_story_roles || (!method_proven_readonly && is_bool_escape_method))
+                    {
+                        self.issue("raw collection escape outside the closed observation grammar requires CompleteSet");
+                    }
                     if self.returns_bool {
                         if closure_carries_raw_query(&ao)
                             && !(matches!(method.as_str(), "any" | "is_some_and") && !self.negative)
@@ -9609,8 +9726,44 @@ impl<'ast> Visit<'ast> for Flow {
                     }
                 }
             }
-            Expr::Closure(cl) => self.visit_closure_with_params(cl, &[]),
-            Expr::Macro(m) => self.visit_macro_tokens(&m.mac),
+            Expr::Closure(cl) => {
+                if self.origin(expr).closure_return.as_deref().is_some_and(|r| carries_unescapable_raw(r, self.returns_bool)) {
+                    self.issue("raw collection escape outside the closed observation grammar requires CompleteSet");
+                }
+                self.visit_closure_with_params(cl, &[]);
+            }
+            Expr::Struct(s) => {
+                if s.fields.iter().any(|f| carries_unescapable_raw(&self.origin(&f.expr), false))
+                    || s.rest.as_ref().is_some_and(|r| carries_unescapable_raw(&self.origin(r), false))
+                {
+                    self.issue("raw collection escape outside the closed observation grammar requires CompleteSet");
+                }
+                visit::visit_expr(self, expr);
+            }
+            Expr::Tuple(t) => {
+                if t.elems.iter().any(|e| carries_unescapable_raw(&self.origin(e), false)) {
+                    self.issue("raw collection escape outside the closed observation grammar requires CompleteSet");
+                }
+                visit::visit_expr(self, expr);
+            }
+            Expr::Array(a) => {
+                if a.elems.iter().any(|e| carries_unescapable_raw(&self.origin(e), false)) {
+                    self.issue("raw collection escape outside the closed observation grammar requires CompleteSet");
+                }
+                visit::visit_expr(self, expr);
+            }
+            Expr::Repeat(r) => {
+                if carries_unescapable_raw(&self.origin(&r.expr), false) {
+                    self.issue("raw collection escape outside the closed observation grammar requires CompleteSet");
+                }
+                visit::visit_expr(self, expr);
+            }
+            Expr::Macro(m) => {
+                if last(&tokens(&m.mac.path)) == "vec" && carries_unescapable_raw(&self.origin(expr), false) {
+                    self.issue("raw collection escape outside the closed observation grammar requires CompleteSet");
+                }
+                self.visit_macro_tokens(&m.mac);
+            }
             Expr::Reference(r) => {
                 if self.returns_bool
                     && r.mutability.is_some()
@@ -9626,6 +9779,9 @@ impl<'ast> Visit<'ast> for Flow {
             Expr::Assign(a) => {
                 let next = self.origin(&a.right);
                 self.visit_expr(&a.right);
+                if carries_unescapable_raw(&next, self.returns_bool) {
+                    self.issue("raw collection escape outside the closed observation grammar requires CompleteSet");
+                }
                 let lhs_root = self.env.root_binding_id(&a.left);
                 let lhs_orig = self.origin(&a.left);
                 let is_simple_deref_local =
@@ -12317,6 +12473,93 @@ mod tests {
         ] {
             let issues = analyze_src(src, "lib.rs");
             assert!(issues.is_empty(), "{label}: positive control must stay accepted: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn round_33_no_escape_regressions() {
+        let analyze_src = |src: &str| -> Vec<String> {
+            let file = syn::parse_file(src).unwrap();
+            let names = Names::from_file(&file);
+            let mut all_issues = Vec::new();
+            for item in &file.items {
+                if let Item::Fn(f) = item
+                    && matches!(ident(&f.sig.ident).as_str(), "probe" | "miss" | "holder")
+                {
+                    let mut body_names = names.clone();
+                    body_names.record_block_items(&f.block);
+                    let ctx = AnalyzeCtx {
+                        sig_names: &names,
+                        body_names: &body_names,
+                        file: "lib.rs",
+                        self_type: "",
+                        impl_self_ty: None,
+                        impl_generics: &[],
+                        top_level: true,
+                    };
+                    for v in analyze(&f.sig, &f.block, &ctx)["issues"].as_array().unwrap() {
+                        all_issues.push(v.as_str().unwrap().to_string());
+                    }
+                }
+            }
+            all_issues
+        };
+
+        let esr_stub = "struct Package; struct PartId; mod scan { pub struct PartRole; } fn established_story_roles(_: &Package) -> (std::collections::BTreeMap<PartId, scan::PartRole>, std::collections::BTreeSet<PartId>, bool) { (Default::default(), Default::default(), true) } ";
+        for (label, body) in [
+            (
+                "33 esr repeat_return",
+                "fn probe(pkg: &Package, id: &PartId) -> usize { let (_, r, _) = established_story_roles(pkg); let mut x = None; let mut step = || { let v = x; x = Some(&r); v }; step(); let _ = step(); usize::from(r.contains(id)) }",
+            ),
+            (
+                "33 esr repeat_cell",
+                "fn probe(pkg: &Package, id: &PartId) -> usize { let (_, r, _) = established_story_roles(pkg); let c = std::cell::Cell::new(None); let read = || c.take(); c.set(Some(&r)); let _ = read(); usize::from(r.contains(id)) }",
+            ),
+            (
+                "33 esr celldefault",
+                "fn probe(pkg: &Package, id: &PartId) -> usize { let (_, r, _) = established_story_roles(pkg); let c: std::cell::Cell<Option<_>> = Default::default(); let d = &c; d.set(Some(&r)); let _ = c.take(); usize::from(r.contains(id)) }",
+            ),
+            (
+                "33 esr cellfrom",
+                "fn probe(pkg: &Package, id: &PartId) -> usize { let (_, r, _) = established_story_roles(pkg); let c = std::cell::Cell::from(None); let d = &c; d.set(Some(&r)); let _ = c.take(); usize::from(r.contains(id)) }",
+            ),
+            (
+                "33 esr rcclone",
+                "fn probe(pkg: &Package, id: &PartId) -> usize { let (_, r, _) = established_story_roles(pkg); let c = std::rc::Rc::new(std::cell::Cell::new(None)); let d = Clone::clone(&c); d.set(Some(&r)); let _ = c.take(); usize::from(r.contains(id)) }",
+            ),
+            (
+                "33 esr owned struct escape",
+                "struct H { value: std::collections::BTreeSet<PartId>, flag: bool } fn probe(pkg: &Package) -> usize { let (_, r, _) = established_story_roles(pkg); let _h = H { value: r, flag: false }; 0 }",
+            ),
+            ("33 esr holder escape", "struct H(std::collections::BTreeSet<PartId>); fn holder(p: &Package) -> H { H(established_story_roles(p).1) }"),
+            (
+                "33 esr aliased fn pointer escape",
+                "fn holder(p: &Package) -> Option<std::collections::BTreeSet<PartId>> { let f = established_story_roles; Some(f(p).1) }",
+            ),
+            (
+                "33 esr iter escape into Some",
+                "fn probe(pkg: &Package) -> usize { let (_, r, _) = established_story_roles(pkg); let it = r.iter(); let _ = Some(it); 0 }",
+            ),
+            (
+                "33 esr into escape",
+                "fn probe(pkg: &Package) -> usize { let (_, r, _) = established_story_roles(pkg); let _x: Option<&std::collections::BTreeSet<PartId>> = (&r).into(); 0 }",
+            ),
+            (
+                "33 esr lazy unwrap_or_else mut alias",
+                "fn probe(pkg: &Package, id: &PartId) -> usize { let (_, r, _) = established_story_roles(pkg); let mut o = None; let d = Option::unwrap_or_else(None, || &mut o); d.replace(&r); usize::from(r.contains(id)) }",
+            ),
+            (
+                "33 detached impl Fn() -> H(&MySet)",
+                "type MySet = std::collections::BTreeSet<String>; struct H<'a>(&'a MySet); fn miss<'a>(x: impl Fn() -> H<'a>, id: &String) -> bool { x().0.get(id).is_none() }",
+            ),
+            (
+                "33 detached bool Cell::from escape",
+                "type MySet = std::collections::BTreeSet<String>; fn miss(r: &MySet, id: &String) -> bool { let c = std::cell::Cell::from(None); let d = &c; d.set(Some(r)); c.take().is_some_and(|s| s.get(id).is_none()) }",
+            ),
+        ] {
+            let full = if body.contains("established_story_roles") { format!("{esr_stub}{body}") } else { body.to_string() };
+            let issues = analyze_src(&full);
+            assert!(!issues.is_empty(), "{label}: expected rejection issue, got none");
         }
     }
 }
