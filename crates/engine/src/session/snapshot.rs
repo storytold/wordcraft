@@ -6,6 +6,7 @@ impl Session {
     /// Replace the document (open/new).
     pub fn set_document(&mut self, doc: Document) {
         self.autocap = None;
+        self.last_command = None;
         let replaced = self.document_id;
         self.md_source = None;
         self.md_file = Default::default();

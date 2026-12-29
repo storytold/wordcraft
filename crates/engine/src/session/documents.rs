@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use wordcraft_doc::props::CharProps;
 use wordcraft_doc::{Document, Pos, StoryRef};
 use wordcraft_layout::LayoutCache;
@@ -58,6 +58,7 @@ pub struct DocState {
     pub(super) history: Vec<Arc<Undo>>,
     pub(super) undo_evicted: u64,
     pub(super) redo: Vec<Arc<Undo>>,
+    pub(super) last_command: Option<(String, Value)>,
     pub(super) typing_open: bool,
     pub(super) join_next: bool,
     pub(super) equation_join_next: bool,
@@ -119,6 +120,7 @@ impl DocState {
             history: Vec::new(),
             undo_evicted: 0,
             redo: Vec::new(),
+            last_command: None,
             typing_open: false,
             join_next: false,
             equation_join_next: false,
@@ -227,6 +229,7 @@ impl Session {
             history: _,
             undo_evicted: _,
             redo: _,
+            last_command: _,
             typing_open: _,
             join_next: _,
             equation_join_next: _,
@@ -283,7 +286,6 @@ impl Session {
             // What the drawn window knows of the others: its front end sets it as it draws.
             windows: _,
             status: _,
-            last_command: _,
             recording: _,
             macros: _,
             building_blocks: _,
@@ -341,6 +343,7 @@ impl Session {
             history,
             undo_evicted,
             redo,
+            last_command,
             typing_open,
             join_next,
             equation_join_next,
@@ -395,6 +398,7 @@ impl Session {
         swap(&mut self.history, history);
         swap(&mut self.undo_evicted, undo_evicted);
         swap(&mut self.redo, redo);
+        swap(&mut self.last_command, last_command);
         swap(&mut self.typing_open, typing_open);
         swap(&mut self.join_next, join_next);
         swap(&mut self.equation_join_next, equation_join_next);

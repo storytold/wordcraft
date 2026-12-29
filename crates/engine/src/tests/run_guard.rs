@@ -136,6 +136,27 @@ fn a_nested_failure_leaves_the_outer_commands_queue_and_edit_selection() {
     }
 }
 
+#[test]
+fn a_failed_switch_restores_repeat_in_the_document_where_the_command_started() {
+    let mut s = Session::new(Document::new());
+    let first = s.document_id();
+    run(&mut s, "text.insert", json!({"text": "A"}));
+    let second = s.add_document(Document::new());
+    run(&mut s, "text.insert", json!({"text": "B"}));
+    add_command(&mut s, "test.switchAndFail", |s, params| {
+        s.activate(params["target"].as_u64().unwrap())?;
+        Err(crate::CmdError::Failed("after the switch".into()))
+    });
+
+    assert!(s.run("test.switchAndFail", &json!({"target": first})).is_err());
+    assert_eq!(s.document_id(), second);
+    run(&mut s, "edit.repeat", json!({}));
+    assert_eq!(super::text(&s), "BB");
+    s.activate(first).unwrap();
+    run(&mut s, "edit.repeat", json!({}));
+    assert_eq!(super::text(&s), "AA");
+}
+
 /// Every way out of `Session::run` leaves no command counted as running: a later Set As Default
 /// would otherwise hand its change to a command that isn't there.
 #[test]
