@@ -470,3 +470,9 @@ The profile picker tests use original CC0-1.0 synthetic TrueType and CFF OpenTyp
 outlines. [The test generator](apps/wordcraft/src/prefs/test_fonts.rs) builds both
 fonts in memory from the same synthetic contour. The generated fonts are used
 only in disposable test profiles.
+
+## Native Trash support
+
+The native build uses `trash` 5.4.0 and `urlencoding` 2.1.3 under MIT.
+For `jiff`, `jiff-core` and `jiff-static` 1.1.1, the declared licence is
+`Unlicense OR MIT`. WordCraft uses MIT. See [NOTICE](NOTICE).

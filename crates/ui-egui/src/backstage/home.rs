@@ -296,6 +296,12 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             }
             let _ = MenuItem::command(StartRecentCommands::Remove).show(ui);
             let _ = MenuItem::command(StartRecentCommands::Clear).show(ui);
+            #[cfg(not(target_arch = "wasm32"))]
+            if MenuItem::new(tl!("Move to Trash…").to_string()).show(ui).ran {
+                let result = app.run("ui.recentTrash", json!({"path": path.to_string_lossy()}));
+                app.backstage_state.browse_error = None;
+                app.backstage_state.open_error = result.err();
+            }
         });
     }
     *cx.keep::<Option<PathBuf>>() = lead;

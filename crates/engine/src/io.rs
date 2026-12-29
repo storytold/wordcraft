@@ -1170,7 +1170,7 @@ pub fn write_file_beside_open(path: &str, bytes: &[u8], _open: &[std::path::Path
 
 /// Whether `path` names one of the files `open`, by identity; an error when that can't be told.
 #[cfg(not(target_arch = "wasm32"))]
-fn is_an_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> Result<bool, String> {
+pub fn is_an_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> Result<bool, String> {
     use std::io::ErrorKind::NotFound;
     let unknown = |p: &std::path::Path, e: std::io::Error| format!("{}: can't tell whether this is an open document's file: {e}", p.display());
     if open.iter().any(|p| p == path) {

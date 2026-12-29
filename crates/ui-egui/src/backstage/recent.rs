@@ -18,7 +18,7 @@ use wordcraft_engine::{file_access, io};
 
 /// A confirmed missing path is distinct from an unavailable or unsupported metadata read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileDetail {
+pub(super) enum FileDetail {
     Modified(SystemTime),
     Missing,
     Unknown,
@@ -27,7 +27,7 @@ enum FileDetail {
 type Stamps = HashMap<PathBuf, FileDetail>;
 
 /// Skip relative paths, UNC shares and non-regular entries. On Windows also skip reparse points and offline placeholders.
-fn stamp(path: &Path) -> FileDetail {
+pub(super) fn stamp(path: &Path) -> FileDetail {
     if file_access::current().is_some() || !path.is_absolute() || path.to_str().is_none_or(|name| name.starts_with("//")) {
         return FileDetail::Unknown;
     }

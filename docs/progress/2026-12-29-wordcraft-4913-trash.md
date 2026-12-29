@@ -1,0 +1,1 @@
+- 2026-12-29 · On desktop, the Recent menu on Home and Open can move a closed document to the system Trash after you confirm its full path. Remove still only changes the list (#4913).

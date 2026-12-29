@@ -692,6 +692,36 @@ fn recent_menu_copies_the_right_clicked_path_on_home_and_open() {
     }
 }
 
+/// #4913: a move to the Trash needs confirmation for the row that opened
+/// the menu. Escape must leave both the file and the list alone.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recent_trash_asks_about_the_right_clicked_document() {
+    let dir = craft_testkit::TempDir::new("recent-trash").unwrap();
+    let path = dir.file("chosen.docx").unwrap();
+    std::fs::write(&path, "original").unwrap();
+    for page in ["home", "open"] {
+        let mut a = new_app();
+        a.start_screen();
+        let list = vec![dir.file("first.docx").unwrap().display().to_string(), path.display().to_string()];
+        a.ui.recent.clone_from(&list);
+        let mut h = file_page(a, page);
+        recent_row(&h, "first.docx").unwrap().focus();
+        h.run_steps(2);
+        recent_row(&h, "chosen.docx").unwrap().click_secondary();
+        h.run_steps(3);
+        h.get_by_label("Move to Trash…").click();
+        h.run_steps(4);
+        h.get_by_label("Move this file to the Trash?");
+        h.get_by_label(&list[1]);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        assert!(h.query_by_label("Move this file to the Trash?").is_none());
+        assert_eq!(h.state().ui.recent, list);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    }
+}
+
 /// A recent row's Remove (the Delete key on the focused row) and Clear Recent Files (the row's
 /// context menu) end in `ui.recentRemove` and `ui.recentClear`: the app's list loses one entry,
 /// then all of them, and the page stays open.
