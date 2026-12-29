@@ -677,7 +677,7 @@ fn open_dialog(a: &WordApp) -> Option<(String, Value)> {
 
 /// Closes every open dialog.
 fn close_dialogs(a: &mut WordApp, ctx: &egui::Context) {
-    crate::dialogs::close_all(a, ctx);
+    let _ = crate::dialogs::close_all(a, ctx);
 }
 
 /// Offers a picture on the installed clipboard for the next paste.

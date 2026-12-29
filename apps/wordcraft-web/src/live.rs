@@ -1463,7 +1463,7 @@ impl Live {
                     self.settle_shell_obligation();
                 }
                 self.saved(false);
-                self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
+                self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", why)])));
             }
             return;
         }
@@ -1479,7 +1479,7 @@ impl Live {
                     self.settle_shell_obligation();
                 }
                 self.saved(false);
-                self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
+                self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", why)])));
             }
             return;
         }

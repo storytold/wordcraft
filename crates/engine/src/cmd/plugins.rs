@@ -148,10 +148,8 @@ pub fn install_fetched(
     let dir = published.dir.clone();
     wordcraft_plugin::install::clear_pending_consent(&dir).map_err(CmdError::Failed)?;
     let loaded = load_from(s, &dir);
-    if loaded.is_err() {
-        if published.settle(false) && dir.join("plugin.json").is_file() {
-            let _ = wordcraft_plugin::load(&dir);
-        }
+    if loaded.is_err() && published.settle(false) && dir.join("plugin.json").is_file() {
+        let _ = wordcraft_plugin::load(&dir);
     }
     drop(published);
     let mut info = loaded?;

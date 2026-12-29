@@ -59,11 +59,12 @@ fn losses() -> &'static Mutex<Vec<(String, u64)>> {
     L.get_or_init(Default::default)
 }
 
+/// Pushes a connection-level marker tagged with the connection generation that produced it.
+#[cfg(test)]
 pub(crate) fn push(plugin: &str, incoming: Incoming) {
     push_from(plugin, incoming, 0);
 }
 
-/// Pushes a connection-level marker tagged with the connection generation that produced it.
 pub(crate) fn push_from(plugin: &str, incoming: Incoming, generation: u64) {
     let mut q = crate::lock(queue());
     let mut lost = crate::lock(losses());

@@ -447,7 +447,7 @@ pub fn clear_pending_consent(dir: &Path) -> Result<(), String> {
 /// Serializes filesystem publication/recovery of installs under `root`; returns `None` when
 /// another live process is currently publishing a swap.
 pub(crate) fn swap_lock(root: &Path) -> Option<std::fs::File> {
-    let file = std::fs::OpenOptions::new().create(true).write(true).open(root.join(".install-swap.lock")).ok()?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(".install-swap.lock")).ok()?;
     file.try_lock().ok().map(|()| file)
 }
 

@@ -233,8 +233,6 @@ enum Done {
         dir: std::path::PathBuf,
         confirmed: Vec<wordcraft_plugin::requires::Conflict>,
         fetched: Option<Box<wordcraft_plugin::install::Fetched>>,
-        /// Whether unpack set aside an earlier install; a first install has no backup to restore.
-        replaced: bool,
     },
     /// Required add-ins: per add-in, its folder and release, or why it failed.
     Requirements(Vec<(String, Result<(std::path::PathBuf, Option<String>), String>)>),
@@ -296,7 +294,7 @@ pub fn start_install(app: &mut WordApp, url: &str) {
             return Ok(Done::Conflicts(Box::new(fetched), conflicts));
         }
         let dir = fetched.stage(&root)?;
-        Ok(Done::Unpacked { dir, confirmed: Vec::new(), fetched: Some(Box::new(fetched)), replaced: false })
+        Ok(Done::Unpacked { dir, confirmed: Vec::new(), fetched: Some(Box::new(fetched)) })
     });
 }
 
@@ -577,25 +575,6 @@ pub fn poll_events(app: &mut WordApp, ctx: &egui::Context) {
     }
 }
 
-/// The `.replaced-…` directory left beside `dir` when unpack replaced an earlier install.
-fn replaced_backup(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let (Some(id), Some(root)) = (dir.file_name().map(|s| s.to_string_lossy().into_owned()), dir.parent()) else {
-        return None;
-    };
-    let prefix = format!(".replaced-{id}-");
-    std::fs::read_dir(root).ok()?.flatten().find_map(|e| {
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        name.strip_prefix(&prefix).filter(|pid| !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit())).map(|_| e.path())
-    })
-}
-
-/// An update's load: a version that works clears what `unpack` set aside, and one that fails puts
-/// the version it replaced back, so a broken update never leaves the add-in gone (#8297).
-fn settle_update(dir: &std::path::Path, loaded: bool, token: Option<&str>) -> bool {
-    wordcraft_plugin::install::settle_update(dir, loaded, token)
-}
-
 /// Picks up a finished download and loads the add-in (every frame; nothing to do most of them).
 pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
     let Some(rx) = &app.plugin_install.pending else { return };
@@ -646,10 +625,8 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             let dir = &published.dir;
             let outcome =
                 load_unpacked(app, dir, force).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
-            if outcome.is_err() {
-                if published.settle(false) {
-                    let _ = wordcraft_plugin::load(dir);
-                }
+            if outcome.is_err() && published.settle(false) {
+                let _ = wordcraft_plugin::load(dir);
             }
             drop(published);
             if let Ok((id, _)) = &outcome {
@@ -767,7 +744,7 @@ pub fn install_row(app: &mut WordApp, ui: &mut Ui) {
                     if new.is_empty() {
                         spawn(app, move || {
                             let dir = fetched.stage(&root)?;
-                            Ok(Done::Unpacked { dir, confirmed, fetched: Some(Box::new(fetched)), replaced: false })
+                            Ok(Done::Unpacked { dir, confirmed, fetched: Some(Box::new(fetched)) })
                         });
                     } else {
                         let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);
@@ -1003,7 +980,7 @@ mod tests {
             Conflict { dependent: "A".into(), need: "^1.0".into(), version: "2.0".into(), message: "Reports needs X ^1.0; 2.0 doesn't match".into() };
         let same = a.clone();
         let other = Conflict { dependent: "B".into(), ..a.clone() };
-        assert!(newly_blocked(&[same], &[a.clone()]).is_empty(), "the same dependent is already confirmed");
+        assert!(newly_blocked(&[same], std::slice::from_ref(&a)).is_empty(), "the same dependent is already confirmed");
         let new = newly_blocked(&[other], &[a]);
         assert_eq!(new.len(), 1, "a different dependent needs its own confirmation even with the same message");
     }
@@ -1050,7 +1027,7 @@ mod tests {
         let _ = after_run(&mut app, "org.wordcraft.pending-open", &open_request(&path));
         assert!(!app.plugin_open.is_empty(), "the open waits for the password prompt");
         let ctx = crate::test_harness::context();
-        crate::dialogs::host::close_all(&mut app, &ctx);
+        let _ = crate::dialogs::host::close_all(&mut app, &ctx);
         assert!(app.plugin_open.is_empty(), "cancelling the password prompt drops the pending dialog");
         app.execute("file.open", json!({"path": path.to_string_lossy(), "password": "sesame"})).unwrap();
         assert!(app.dialog.is_none(), "the cancelled request brings no dialog back");

@@ -122,7 +122,7 @@ fn settings_payload_ids_are_not_reconciled_with_later_edits() {
         ]),
     );
     assert_eq!(r[0]["id"], "p:0", "the saved payload is returned unchanged, not as a shifted paragraph id");
-    assert_eq!(r[1]["id"].as_str().unwrap().starts_with("p:"), true);
+    assert!(r[1]["id"].as_str().unwrap().starts_with("p:"));
 }
 
 #[test]

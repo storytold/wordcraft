@@ -433,7 +433,7 @@ fn save_module(app: &mut WordApp, e: &mut Editor, name: String, source: String) 
 
 /// Commits the open Visual Basic editor's current and parked drafts before a document save.
 pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
-    let Some(mut dialog) = app.dialog.take() else { return Ok(()) };
+    let Some(dialog) = app.dialog.take() else { return Ok(()) };
     let doc = app.session.document_id();
     if let crate::office_dialog::OfficeDialog::Developer(DevDialog::VisualBasic(mut e)) = dialog {
         let result = (|| -> Result<(), String> {

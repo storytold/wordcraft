@@ -327,7 +327,7 @@ mod install {
         let published = crate::install::publish_staged(&staging).unwrap();
         assert_eq!(published, live);
         assert!(!live.join(crate::install::PENDING_CONSENT).exists(), "publication commits consent before releasing the swap lock");
-        let found = crate::discover_folders(&[], &[root.clone()]);
+        let found = crate::discover_folders(&[], std::slice::from_ref(&root));
         assert!(found.contains(&live));
         assert!(std::fs::read_to_string(live.join("plugin.json")).unwrap().contains("\"New\""), "discovery keeps the approved candidate");
     }
@@ -398,7 +398,7 @@ mod install {
         assert!(backup.join("plugin.json").is_file(), "a failed success record leaves the backup intact for rollback");
         assert!(!crate::install::publication_settled(&live, &published.token), "a directory is not a valid success record");
         assert!(published.settle(false), "a failed startup rollback still restores the backup");
-        assert_eq!(std::fs::read_to_string(live.join("plugin.json")).unwrap(), manifest("acme.settle"));
+        assert_eq!(std::fs::read(live.join("plugin.json")).unwrap(), manifest("acme.settle"));
     }
 
     #[test]
@@ -425,7 +425,7 @@ mod install {
         let backup = root.join(".replaced-acme.fin-4242");
         std::fs::create_dir_all(&backup).unwrap();
         std::fs::write(backup.join("plugin.json"), manifest("acme.fin")).unwrap();
-        let found = crate::discover_folders(&[], &[root.clone()]);
+        let found = crate::discover_folders(&[], std::slice::from_ref(&root));
         assert_eq!(found, vec![root.join("acme.fin")]);
         assert!(root.join("acme.fin/plugin.json").is_file());
         assert!(!backup.exists());

@@ -21,7 +21,7 @@ fn is_open<F: WordForm>(a: &WordApp) -> bool {
 }
 
 fn close(a: &mut WordApp) {
-    close_all(a, &egui::Context::default());
+    let _ = close_all(a, &egui::Context::default());
 }
 
 fn instrs(a: &WordApp) -> Vec<String> {

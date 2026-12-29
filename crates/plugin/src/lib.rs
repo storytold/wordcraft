@@ -878,10 +878,10 @@ impl Plugin {
 
     /// Reloads the plugin registration from the restored folder after a startup rollback.
     fn reload_after_rollback(&self) {
-        if self.rollback_reload.swap(false, Ordering::Relaxed) {
-            if let Err(e) = crate::load(&self.dir) {
-                log::warn!("plugin {}: reloading the restored version failed: {e}", self.manifest.id);
-            }
+        if self.rollback_reload.swap(false, Ordering::Relaxed)
+            && let Err(e) = crate::load(&self.dir)
+        {
+            log::warn!("plugin {}: reloading the restored version failed: {e}", self.manifest.id);
         }
     }
 
@@ -1568,14 +1568,14 @@ pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
         }
         if is_plugin(&root) {
             let scoped = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-            if let Some(parent) = scoped.parent() {
-                if let Some(name) = scoped.file_name().and_then(|n| n.to_str()) {
-                    if let Some(_swap) = crate::install::swap_lock_wait(parent, std::time::Duration::from_secs(2)) {
-                        crate::install::recover_settlements_for(parent, Some(name));
-                    }
-                    if crate::install::has_rollback_marker(parent, name, &scoped) {
-                        continue;
-                    }
+            if let Some(parent) = scoped.parent()
+                && let Some(name) = scoped.file_name().and_then(|n| n.to_str())
+            {
+                if let Some(_swap) = crate::install::swap_lock_wait(parent, std::time::Duration::from_secs(2)) {
+                    crate::install::recover_settlements_for(parent, Some(name));
+                }
+                if crate::install::has_rollback_marker(parent, name, &scoped) {
+                    continue;
                 }
             }
             if root.join(crate::install::PENDING_CONSENT).exists()

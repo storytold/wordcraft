@@ -499,7 +499,7 @@ fn untranslated_interface_text() {
         let drawn = frame(&ctx, &mut app);
         record(&app, &format!("dialog {name}"), drawn);
         // PLAN(dialogs-w13): dg.A1 `close_all(app, ctx)` in `dialogs/host.rs`.
-        crate::dialogs::host::close_all(&mut app, &ctx);
+        let _ = crate::dialogs::host::close_all(&mut app, &ctx);
         if name == "addIns" {
             app.dialog = None;
         }
@@ -532,7 +532,7 @@ fn untranslated_interface_text() {
     let _ = app.run("ui.dialog", json!({"name": "insertSmartArt"}));
     let drawn = frame(&ctx, &mut app);
     record(&app, "dialog insertSmartArt", drawn);
-    crate::dialogs::host::close_all(&mut app, &ctx);
+    let _ = crate::dialogs::host::close_all(&mut app, &ctx);
     let _ = app.run("insert.chart", json!({"type": "column"}));
     let _ = app.run("ui.tab", json!({"tab": "Chart Design"}));
     let drawn = frame(&ctx, &mut app);
@@ -541,7 +541,7 @@ fn untranslated_interface_text() {
         let _ = app.run("ui.dialog", json!({"name": name}));
         let drawn = frame(&ctx, &mut app);
         record(&app, &format!("dialog {name}"), drawn);
-        crate::dialogs::host::close_all(&mut app, &ctx);
+        let _ = crate::dialogs::host::close_all(&mut app, &ctx);
     }
     let _ = app.run("insert.equation", json!({}));
     let _ = app.run("ui.tab", json!({"tab": "Equation"}));
@@ -914,7 +914,7 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
     let drawn = frame_at(&ctx, &mut app, 1600.0);
     let (targets, buttons) = (x_of(&drawn, "Go to what:"), x_of(&drawn, "Next"));
     assert!(targets > buttons, "Go To: targets {targets}, buttons {buttons}");
-    crate::dialogs::host::close_all(&mut app, &ctx);
+    let _ = crate::dialogs::host::close_all(&mut app, &ctx);
     let dialogs = [
         "font",
         "paragraph",
@@ -980,7 +980,7 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
     for name in dialogs {
         let _ = app.run("ui.dialog", json!({"name": name}));
         frame(&ctx, &mut app);
-        crate::dialogs::host::close_all(&mut app, &ctx);
+        let _ = crate::dialogs::host::close_all(&mut app, &ctx);
     }
     let panes: Vec<String> =
         app.session.registry.all().iter().map(|c| c.id.to_string()).filter(|id| id.starts_with("view.") && id.ends_with("Pane")).collect();
@@ -1021,7 +1021,7 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
             frames(&ctx, &mut app, vec![vec![egui::Event::PointerMoved(at)]; 2]);
             frames(&ctx, &mut app, click(at, egui::PointerButton::Primary));
             frames(&ctx, &mut app, escape());
-            crate::dialogs::host::close_all(&mut app, &ctx);
+            let _ = crate::dialogs::host::close_all(&mut app, &ctx);
             app.ui.backstage = false;
             if app.ui.tab != *tab {
                 (_, app) = open(tab);

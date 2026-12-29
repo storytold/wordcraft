@@ -2136,7 +2136,7 @@ fn find_symbol_mark_entry_cross_reference_and_merge_fields_are_modeless() {
         assert_eq!(h.state().dialog_host.shows_modal(), modal, "{name}");
         assert_eq!(h.state().modal_open(), modal, "{name}: modal_open");
         let ctx = h.ctx.clone();
-        close_all(h.state_mut(), &ctx);
+        let _ = close_all(h.state_mut(), &ctx);
         h.run_steps(2);
         assert!(!h.state().dialog_host.shows_modal(), "{name}: closed");
     }
@@ -2504,7 +2504,7 @@ fn dialogs_their_tabs_and_colour_fields_say_what_they_are() {
     assert_eq!(h.get_by_role_and_label(Role::Tab, "Line and Page Breaks").accesskit_node().is_selected(), Some(false));
     assert!(h.query_by_role_and_label(Role::Button, "Indents and Spacing").is_none(), "not a button");
     let ctx = h.ctx.clone();
-    close_all(h.state_mut(), &ctx);
+    let _ = close_all(h.state_mut(), &ctx);
     h.run_steps(2);
     open_named(&mut h, "font", json!({}));
     // The framework's split field has a face and a menu arrow; the latter opens the palette.
@@ -2526,7 +2526,7 @@ fn colour_fields_say_their_label_and_colour_in_the_interface_language() {
     let mut h = app_harness(app);
     for (dialog, names) in [("font", vec!["Font color: Automatic"]), ("borders", vec!["Color: Automatic"]), ("shading", vec!["Fill No Color"])] {
         let ctx = h.ctx.clone();
-        close_all(h.state_mut(), &ctx);
+        let _ = close_all(h.state_mut(), &ctx);
         h.run_steps(2);
         open_named(&mut h, dialog, json!({}));
         for name in names {
@@ -2539,7 +2539,7 @@ fn colour_fields_say_their_label_and_colour_in_the_interface_language() {
     h.run_steps(3);
     assert!(h.query_all_by_role_and_label(Role::Button, "Fill #C00000").next().is_some());
     let ctx = h.ctx.clone();
-    close_all(h.state_mut(), &ctx);
+    let _ = close_all(h.state_mut(), &ctx);
     h.state_mut().run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
     open_named(&mut h, "newTableStyle", json!({}));
     for name in ["Font color: No Color", "Fill color: No Color"] {

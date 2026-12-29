@@ -16,7 +16,7 @@ fn with_lock<T>(dir: &Path, name: &str, f: impl FnOnce() -> T) -> Result<T, Stri
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     private(dir);
     let lock = lock_path(dir, name);
-    let mut file = std::fs::OpenOptions::new().create(true).write(true).open(&lock).map_err(|e| e.to_string())?;
+    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).map_err(|e| e.to_string())?;
     for _ in 0..600 {
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {
@@ -68,6 +68,7 @@ fn with_lock<T>(dir: &Path, name: &str, f: impl FnOnce() -> T) -> Result<T, Stri
 
 /// Writes `body` as `name` in `dir`, making the folder when needed. The previous good copy is
 /// replaced only once the new one is complete (a crash mid-write leaves it intact).
+#[cfg(test)]
 pub fn write(dir: &Path, name: &str, body: &str) -> Result<(), String> {
     update(dir, name, |_| Ok(body.to_string()))
 }
@@ -111,6 +112,7 @@ fn now_ms() -> u64 {
 }
 
 /// Renews `owner`'s lease until `ttl_ms` from now and drops expired leases.
+#[cfg(test)]
 pub fn renew_lease(dir: &Path, name: &str, owner: u64, ttl_ms: u64) -> Result<(), String> {
     // Lease renewal and pruning are one transaction against the lease set.
     with_lock(dir, ".leases", || renew_lease_inner(dir, name, owner, ttl_ms))?
@@ -212,11 +214,6 @@ pub fn read(dir: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-/// Removes `name` in `dir` (nothing when it isn't there).
-pub fn remove(dir: &Path, name: &str) {
-    let _ = with_lock(dir, name, || std::fs::remove_file(dir.join(name)));
-}
-
 /// Removes `name` only when its current text is still `keep`, under the write lock: a newer
 /// checkpoint written between the read and removal is left alone (#8297).
 /// Drops `lease`, then removes `name` if `keep` still accepts it, under one checkpoint lock.
@@ -233,6 +230,7 @@ pub fn drop_lease_and_remove_if(dir: &Path, name: &str, lease: u64, keep: impl F
     .unwrap_or(false)
 }
 
+#[cfg(test)]
 pub fn remove_if(dir: &Path, name: &str, keep: impl FnOnce(&str) -> bool) {
     let _ = with_lock(dir, name, || {
         if read(dir, name).as_deref().is_some_and(keep) {

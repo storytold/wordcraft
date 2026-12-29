@@ -759,6 +759,7 @@ pub fn read_only(s: &Session) -> Option<String> {
 
 /// `edit.undo`, `edit.undoTo` and `edit.redo` in a room: the person's own changes. `None`: not
 /// in a room.
+#[allow(clippy::cognitive_complexity)] // command dispatch table
 pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResult> {
     let undo = match id {
         "edit.undo" | "edit.undoTo" => true,

@@ -361,7 +361,7 @@ fn start_screen_shows_file_home_and_esc_leaves_no_document() {
     // PLAN: assumed the AutoCorrect dialog's host key is "autoCorrect" (dialogs sets)
     assert!(a.dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("autoCorrect")));
     // PLAN: assumed `dialogs::close_all(app: &mut WordApp, ctx: &egui::Context)` (dialogs-w13)
-    crate::dialogs::close_all(a, &ctx);
+    let _ = crate::dialogs::close_all(a, &ctx);
     // Neither keys nor commands reach the hidden placeholder.
     assert!(a.run("text.insert", json!({"text": "Hello"})).is_err());
     assert!(a.execute("format.bold", json!({})).is_err());
@@ -952,7 +952,7 @@ fn focus_mode_search_never_opens_in_the_hidden_box() {
     assert!(!h.state().dialog_host.open_dialogs().is_empty(), "Search opens as the dialog");
     let ctx = h.ctx.clone();
     // PLAN: assumed `dialogs::close_all(app: &mut WordApp, ctx: &egui::Context)` (dialogs-w13)
-    crate::dialogs::close_all(h.state_mut(), &ctx);
+    let _ = crate::dialogs::close_all(h.state_mut(), &ctx);
     h.step();
     h.state_mut().run("view.focus", json!({"value": false})).unwrap();
     h.run_steps(3);

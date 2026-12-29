@@ -63,7 +63,7 @@ impl StackDialog for PasswordPrompt {
     type Result = PasswordReply;
 
     fn id(&self) -> DialogId {
-        dialog_id(&format!("{}-{}", self.key_name(), self.token))
+        dialog_id(format!("{}-{}", self.key_name(), self.token))
     }
 
     fn key(&self) -> Option<&str> {

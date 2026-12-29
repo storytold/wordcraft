@@ -232,6 +232,7 @@ impl Session {
 
     /// Dispatches `id` through the command registry with transactional rollback on failure,
     /// tracking history, undo checkpoints, and IME outcomes.
+    #[allow(clippy::cognitive_complexity)] // command dispatch with rollback bookkeeping
     fn run_command(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
         // The document the command starts in, and the first id a document it opens can have.
         let home = self.document_id;

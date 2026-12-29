@@ -27,7 +27,7 @@ impl Session {
             id: self.document_id,
             sel: self.sel.clone(),
             order: self.order.clone(),
-            disk_stamp: self.disk_stamp.clone(),
+            disk_stamp: self.disk_stamp,
             #[cfg(not(target_arch = "wasm32"))]
             recovery: self.recovery_slot.clone(),
             macros_enabled: self.macros_enabled,

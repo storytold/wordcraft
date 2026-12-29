@@ -160,7 +160,7 @@ impl Windows {
             }
             let Some(ui) = w.ui.as_ref() else { continue };
             if let Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e))) = &ui.dialog {
-                out.extend(crate::dialogs::dialogs_developer::dirty_sources(&e));
+                out.extend(crate::dialogs::dialogs_developer::dirty_sources(e));
             }
         }
         out

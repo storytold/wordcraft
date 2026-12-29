@@ -394,10 +394,6 @@ impl Session {
         !self.redo.is_empty()
     }
 
-    pub(crate) fn formatting_undo_available(&self) -> bool {
-        self.formatting_available(false)
-    }
-
     pub(crate) fn formatting_redo_available(&self) -> bool {
         self.formatting_available(true)
     }
@@ -433,15 +429,6 @@ impl Session {
     /// Where the undo history stands, for [`Session::merge_undo_since`].
     pub fn undo_mark(&self) -> u64 {
         (self.history.len() as u64).saturating_add(self.undo_evicted)
-    }
-
-    /// Drops the steps recorded since `mark`, keeping only the history at the mark.
-    pub(crate) fn drop_undo_since(&mut self, mark: u64) {
-        if mark >= self.undo_evicted {
-            let keep = usize::try_from(mark - self.undo_evicted).unwrap_or(usize::MAX);
-            self.history.truncate(keep);
-            self.typing_open = false;
-        }
     }
 
     /// Makes the steps recorded since `mark` one undo step, the first: a drag that applied its

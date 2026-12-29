@@ -242,7 +242,7 @@ mod tests {
         form.restart[0] = "eachPage".into();
         form.whole = false;
         let params = form.params();
-        crate::dialogs::host::close_all(&mut a, &egui::Context::default());
+        let _ = crate::dialogs::host::close_all(&mut a, &egui::Context::default());
         a.run("references.noteOptions", params).unwrap();
         let o = a.session.doc.note_options(&a.session.doc.last_section, false);
         assert_eq!(o.pos, wordcraft_doc::section::NotePos::BeneathText);

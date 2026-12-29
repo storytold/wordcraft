@@ -451,7 +451,6 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
                             shift_pos(at, &edit.1, pending_follows_focus && pending_at_end);
                         }
                     }
-                    reconciled = edits.len();
                 }
                 // `select()` makes the user's selection; anything else puts it back.
                 if keep_selection {
@@ -478,7 +477,6 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
                 s.sel = user_sel;
                 s.sel.anchor = s.doc.clamp(&s.sel.anchor);
                 s.sel.focus = s.doc.clamp(&s.sel.focus);
-                user_sel = s.sel.clone();
                 restore_settings(&settings_key, settings_had, settings_before.clone());
                 return Err(json!({"code": code, "message": message, "action": i}));
             }
@@ -1266,7 +1264,7 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
     } else {
         // The paste path skips a field end before inserting: record the edit where the text
         // actually starts, not before the marker bytes.
-        let insert_at = if at == to { s.doc.past_field_ends(&at) } else { at.clone() };
+        let insert_at = if at == to { s.doc.past_field_ends(at) } else { at.clone() };
         let before_len = para_len(s, &insert_at.path);
         run(s, "edit.pasteText", json!({"text": text}))?;
         if at.path == to.path && !text.contains('\n') && !text.contains('\r') && s.sel.focus.path == insert_at.path {
@@ -1363,7 +1361,7 @@ fn insert_break(s: &mut Session, at: &Pos, kind: &str) -> R<Value> {
 fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
     if a != b {
         let same_path = a.path == b.path && b.off > a.off;
-        let before_len = same_path.then(|| para_len(s, &a.path)).unwrap_or(0);
+        let before_len = if same_path { para_len(s, &a.path) } else { 0 };
         let paras_before = paths(s).len();
         let body = a.story == StoryRef::Body && b.story == StoryRef::Body;
         on_range(s, a, b, "text.delete", json!({}))?;
