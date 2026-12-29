@@ -2235,6 +2235,103 @@ fn legacy_form_fields_are_drawn() {
     assert!(text.contains("Beta") && !text.contains("Alpha"), "{text}");
 }
 
+/// #8209: legacy form fields are shaded on screen unless the document opts out
+/// (`w:doNotShadeFormData`) or the layout is for output (print/PDF), where Word does
+/// not print form-field shading.
+#[test]
+fn legacy_form_fields_are_shaded_unless_the_document_opts_out() {
+    crate::test_fonts();
+    let text_field = InlineObject::Field {
+        instr: "FORMTEXT".into(),
+        result: "xy".into(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: r#"<w:ffData><w:name w:val="Name"/><w:enabled/><w:textInput><w:maxLength w:val="90"/></w:textInput></w:ffData>"#.into(),
+    };
+    let check_box = InlineObject::Field {
+        instr: "FORMCHECKBOX".into(),
+        result: String::new(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: r#"<w:ffData><w:name w:val="Box"/><w:enabled/><w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox></w:ffData>"#.into(),
+    };
+    let doc_with = |o: InlineObject| {
+        let mut d = Document::from_text("ab");
+        d.insert_object(&Pos::body(0, 1), o, &Default::default()).unwrap();
+        d
+    };
+    let fills = |items: &[display::Draw]| {
+        items.iter().filter_map(|i| if let display::Draw::Fill { rect, text_bg: true, .. } = i { Some(*rect) } else { None }).collect::<Vec<_>>()
+    };
+    let fills_of = |d: &Document, opts: &LayoutOptions| {
+        let l = layout(d, &mut LayoutCache::new(), opts);
+        fills(&display::page_display(d, &l.pages[0], &display::DisplayOptions::default()))
+    };
+    let d = doc_with(text_field.clone());
+    let l = lay(&d);
+    let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions::default());
+    let shaded = fills(&items);
+    assert_eq!(shaded.len(), 1, "text field shaded by default");
+    let (x0, x1) = items
+        .iter()
+        .find_map(|i| {
+            if let display::Draw::Glyphs { text, glyphs, .. } = i {
+                (text == "xy").then(|| (glyphs.iter().map(|g| g.1).fold(f32::MAX, f32::min), glyphs.iter().map(|g| g.1).fold(f32::MIN, f32::max)))
+            } else {
+                None
+            }
+        })
+        .expect("xy glyphs");
+    assert!(shaded[0].x <= x0 + 0.01 && x1 <= shaded[0].x + shaded[0].w + 0.01, "fill covers xy: {shaded:?} vs {x0}..{x1}");
+    let mut opted_out = doc_with(text_field);
+    opted_out.settings.do_not_shade_form_data = true;
+    assert!(fills_of(&opted_out, &LayoutOptions::default()).is_empty(), "setting suppresses shading");
+    // The setting is part of the layout environment: flipping it invalidates cached paragraphs.
+    let mut cache = LayoutCache::new();
+    let first = layout(&d, &mut cache, &LayoutOptions::default());
+    assert_eq!(fills(&display::page_display(&d, &first.pages[0], &display::DisplayOptions::default())).len(), 1, "shaded with a warm cache");
+    let second = layout(&opted_out, &mut cache, &LayoutOptions::default());
+    assert!(
+        fills(&display::page_display(&opted_out, &second.pages[0], &display::DisplayOptions::default())).is_empty(),
+        "setting flip invalidates the cached shaded layout"
+    );
+    let out_opts = LayoutOptions { output_page_refs: true, ..Default::default() };
+    assert!(fills_of(&d, &out_opts).is_empty(), "output layout carries no form shading");
+    // The check box's shading fill covers its square.
+    let d = doc_with(check_box.clone());
+    let l = lay(&d);
+    let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions::default());
+    let square = items
+        .iter()
+        .find_map(|i| {
+            if let display::Draw::Shape { rect, kind: wordcraft_doc::para::ShapeKind::Rectangle, stroke: Some(_), .. } = i {
+                Some(*rect)
+            } else {
+                None
+            }
+        })
+        .expect("one checkbox square");
+    let fills = fills_of(&d, &LayoutOptions::default());
+    assert!(fills.iter().any(|r| r.x <= square.x + 0.01 && square.x + square.w <= r.x + r.w + 0.01), "checkbox shaded: {fills:?} vs {square:?}");
+    let mut opted_out_box = doc_with(check_box);
+    opted_out_box.settings.do_not_shade_form_data = true;
+    assert!(fills_of(&opted_out_box, &LayoutOptions::default()).is_empty(), "setting suppresses checkbox shading");
+    assert!(fills_of(&d, &out_opts).is_empty(), "output layout carries no checkbox shading");
+    // A drop-down's selected entry shades like text.
+    let drop_down = InlineObject::Field {
+        instr: "FORMDROPDOWN".into(),
+        result: String::new(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: r#"<w:ffData><w:name w:val="List"/><w:ddList><w:result w:val="1"/><w:listEntry w:val="Alpha"/><w:listEntry w:val="Beta"/></w:ddList></w:ffData>"#.into(),
+    };
+    let d = doc_with(drop_down);
+    assert_eq!(fills_of(&d, &LayoutOptions::default()).len(), 1, "drop-down entry shaded by default");
+}
+
 #[test]
 fn a_missing_roman_font_is_drawn_as_word_draws_it() {
     crate::test_fonts();

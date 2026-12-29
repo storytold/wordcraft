@@ -178,6 +178,7 @@ pub(crate) fn env_hash(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOpt
     // Output shows page references the editor leaves stored (a missing bookmark's error too).
     opts.output_page_refs.hash(&mut h);
     opts.bookmark_error.hash(&mut h);
+    doc.settings.do_not_shade_form_data.hash(&mut h);
     h.finish()
 }
 

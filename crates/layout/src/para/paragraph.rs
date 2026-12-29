@@ -445,6 +445,17 @@ impl<'a> Shaped<'a> {
         let InlineObject::Field { instr, result, code, locked, .. } = o else { return };
         let env = cx.env;
         let form = if env.field_codes != *code { None } else { o.legacy_form() };
+        // Legacy form fields shade on screen unless the document opts out (#8209); never in
+        // output layout, where Word does not print the shading.
+        let shaded_rc: Option<Arc<ResolvedChar>> =
+            (form.is_some() && !env.doc.settings.do_not_shade_form_data && !cx.env.fields.output_layout).then(|| {
+                let mut shaded = (**rc).clone();
+                if shaded.highlight.is_none() && shaded.shading.is_none() {
+                    shaded.shading = Some(FIELD_SHADING);
+                }
+                Arc::new(shaded)
+            });
+        let rc: &Arc<ResolvedChar> = shaded_rc.as_ref().unwrap_or(rc);
         if let Some(wordcraft_doc::legacy_form::LegacyForm::CheckBox { size, .. }) = form {
             self.check_box((k, slot), rc, size);
         } else if let Some(text) = form.as_ref().and_then(|f| f.shown_text()) {
@@ -472,7 +483,10 @@ impl<'a> Shaped<'a> {
         let (a, d) = self.b.styles.get(slot.style as usize).map_or((rc.size * 0.8, rc.size * 0.2), |s| (s.ascent, s.descent));
         let scale = size.map_or(1.0, |sz| sz / rc.size.max(0.5));
         let (a, d) = (a * scale, d * scale);
-        self.b.clusters.push(slot.cluster(ClKind::Object(k), a + d, (a.max(0.01), d)));
+        // The cluster carries the slot's style; swap in the shaded style when shading applies
+        // so the generic character-fill pass draws the background behind the box (#8209).
+        let style = if rc.shading.is_some() { self.b.style(rc, None, false, false) } else { slot.style };
+        self.b.clusters.push(Slot { style, ..slot }.cluster(ClKind::Object(k), a + d, (a.max(0.01), d)));
         self.check_boxes.push(k);
     }
 

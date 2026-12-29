@@ -36,6 +36,10 @@ pub struct FieldCtx {
     /// `bookmark_error` instead of its result. Off while the pages aren't known yet (the first
     /// pass shows the stored results, the closest guess).
     pub output: bool,
+    /// The layout is for printed/exported output ([`crate::LayoutOptions::output_page_refs`]),
+    /// stable across passes — unlike `output` above, which is only set once page references
+    /// are known. Output-only rendering differences (form-field shading, #8209) gate on this.
+    pub output_layout: bool,
     /// The names of all the document's bookmarks, for output (see `output`): one in a story that
     /// `bookmark_pages` doesn't place (a header, a comment) keeps the field's result.
     pub bookmarks: Arc<HashSet<String>>,

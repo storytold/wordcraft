@@ -100,6 +100,7 @@ fn new_ctx<'a>(
             bookmark_pages: marks.cloned().unwrap_or_default(),
             bookmarks_key: marks_key(marks.map(|m| &**m)),
             output: opts.output_page_refs && marks.is_some(),
+            output_layout: opts.output_page_refs,
             bookmarks: if opts.output_page_refs { Arc::new(bookmark_names(doc)) } else { Arc::default() },
             bookmark_error: opts.bookmark_error.clone().unwrap_or_else(|| BOOKMARK_NOT_DEFINED.into()),
             ..Default::default()
