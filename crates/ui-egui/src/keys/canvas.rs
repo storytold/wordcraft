@@ -436,14 +436,12 @@ fn chars_range(text: &str, r: &std::ops::Range<usize>) -> std::ops::Range<usize>
 /// change, so the platform must discard a late commit for the same composition.
 pub(crate) fn commit_preedit_on_click(app: &mut WordApp, pass: &ToolPass, ctx: &egui::Context) {
     let text = std::mem::take(&mut app.canvas.ime_preedit);
-    app.canvas.ime_preedit_range = None;
     app.canvas.ime_interrupted_preedit = true;
-    type_text(app, pass, ctx, &text, false);
-    pass.ime_application_change(ctx);
+    ime_commit(app, ctx, pass, &text, TextSource::PagePress);
 }
 
 /// A committed IME string.
-fn ime_commit(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, text: &str) {
+fn ime_commit(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, text: &str, source: TextSource) {
     app.canvas.ime_preedit.clear();
     app.canvas.ime_preedit_range = None;
     if text.is_empty() {
@@ -453,6 +451,11 @@ fn ime_commit(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, text: &st
     } else if text.len() <= MAX_IME_COMMIT_BYTES {
         match crate::dialogs_smart_art::type_into(app, ctx, text) {
             crate::dialogs_smart_art::SmartArtTypeResult::Changed => {
+                // Commit while the graphic is still selected. Once the click
+                // moves focus, the pane would cancel this as a removed item.
+                if matches!(source, TextSource::PagePress) {
+                    crate::dialogs_smart_art::close_typing_run(app);
+                }
                 app.session.clear_ime_text_join();
                 app.canvas.ime_join_text = None;
                 pass.ime_application_change(ctx);
@@ -461,7 +464,12 @@ fn ime_commit(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, text: &st
                 app.session.clear_ime_text_join();
                 app.canvas.ime_join_text = None;
             }
-            crate::dialogs_smart_art::SmartArtTypeResult::NotHandled => type_text(app, pass, ctx, text, true),
+            crate::dialogs_smart_art::SmartArtTypeResult::NotHandled => {
+                type_text(app, pass, ctx, text, source);
+                if matches!(source, TextSource::PagePress) {
+                    pass.ime_application_change(ctx);
+                }
+            }
         }
     } else {
         log::warn!("ignoring an IME commit of {} bytes", text.len());
@@ -540,7 +548,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
     match e {
         EditorInput::Text(t) => {
             if std::mem::take(&mut b.committing) {
-                ime_commit(app, ctx, pass, t);
+                ime_commit(app, ctx, pass, t, TextSource::Commit);
             } else if t.chars().all(|c| !c.is_control()) && !t.is_empty() {
                 match crate::dialogs_smart_art::type_into(app, ctx, t) {
                     crate::dialogs_smart_art::SmartArtTypeResult::Changed => {
@@ -552,7 +560,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
                 }
                 // Typing with a text box selected types into it.
                 crate::objects::enter_text_box(app);
-                type_text(app, pass, ctx, t, false);
+                type_text(app, pass, ctx, t, TextSource::Key);
             }
         }
         EditorInput::ImeCommit => {
@@ -782,15 +790,22 @@ pub(super) fn leave_full_screen(app: &mut WordApp, ctx: &egui::Context, key: Key
     true
 }
 
+#[derive(Clone, Copy)]
+enum TextSource {
+    Key,
+    Commit,
+    PagePress,
+}
+
 /// Typed text (a key's text or an input method's commit). Text replacing what an input method's
 /// `DeleteSurrounding` just erased takes the erased text's formatting, never overtypes what
 /// follows, and stays in the typing undo group (#1480).
 ///
-/// `ime` says this text came from an accepted IME commit. Only then is a receipt taken, and only
-/// around the insertion itself: a transformation the engine performs (AutoCorrect, AutoFormat)
-/// makes the frame an application change instead.
-fn type_text(app: &mut WordApp, pass: &ToolPass, ctx: &egui::Context, text: &str, ime: bool) {
-    let before = ime.then(|| ime_stamp(app));
+/// A page press accepts composition text with IME typing rules, but only a platform
+/// commit should produce a receipt for the input method.
+fn type_text(app: &mut WordApp, pass: &ToolPass, ctx: &egui::Context, text: &str, source: TextSource) {
+    let ime = !matches!(source, TextSource::Key);
+    let before = matches!(source, TextSource::Commit).then(|| ime_stamp(app));
     // Where the text lands, so a quote can be checked against what the engine actually inserted.
     let start = app.session.sel.ordered().0;
     let pending_before = app.session.pending.clone();

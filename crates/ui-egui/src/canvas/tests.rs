@@ -2216,6 +2216,40 @@ fn a_page_click_commits_preedit_before_moving_the_caret() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "Firstにほん\nSecond", "no second insert from a late commit");
 }
 
+#[test]
+fn a_page_click_commits_preedit_into_the_selected_smart_art_item() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("First\n\n")), Default::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("insert.smartArt", json!({"layout": "matrix", "height": 72, "items": ["Ada", "Bea"]})).unwrap();
+    let mut h = composing_harness(app);
+    h.event(egui::Event::Ime(egui::ImeEvent::Preedit { text: "かな".into(), active_range_chars: None }));
+    h.app_frame();
+    assert_eq!(h.state().canvas.ime_preedit, "かな");
+    assert!(wordcraft_engine::cmd::smart_art::selected_smart_art(&h.state().session).is_some());
+    let c = h.state_mut().session.layout().caret(&Pos::body(0, 3)).unwrap();
+    let at = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).unwrap();
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.app_frame();
+    }
+    assert!(h.state().canvas.ime_preedit.is_empty(), "click at {at:?} must reach the page text tool");
+    let p = h.state().session.doc.para_at(&Pos::body(2, 0)).unwrap();
+    let item = p
+        .objects
+        .iter()
+        .find_map(|o| match o {
+            wordcraft_doc::InlineObject::Graphic { graphic, .. } => graphic.smart_art.as_ref()?.items.first(),
+            _ => None,
+        })
+        .expect("the graphic stays selected until the click commits the composition");
+    assert_eq!(item.text, "Adaかな");
+    assert_eq!(h.state().session.sel.focus.path, wordcraft_doc::Path::top(0));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    let original = wordcraft_engine::cmd::smart_art::selected_smart_art(&h.state().session).unwrap();
+    assert_eq!(original.items[0].text, "Ada");
+}
+
 /// The composition `text` as this frame drew it.
 fn drawn_composition(h: &H, text: &str) -> Option<egui::epaint::TextShape> {
     h.output().shapes.iter().find_map(|c| match &c.shape {
