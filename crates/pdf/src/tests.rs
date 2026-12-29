@@ -3236,6 +3236,107 @@ fn unexpected_thai_glyph_order_keeps_the_shared_range() {
     assert_eq!(parts, [0..3, 3..9, 3..9, 3..9]);
 }
 
+/// #7473: a precomposed letter shaped as base + combining marks (Cambria's `ccmp`) shares one
+/// range across its glyphs; splitting it into per-glyph ranges gives every glyph a ToUnicode
+/// entry, which spanned runs otherwise leave missing.
+#[test]
+fn precomposed_clusters_decompose_so_every_glyph_maps() {
+    let text = "áé";
+    let glyphs = [(131, 0.0, 0.0), (436, 0.0, 0.0), (135, 0.0, 0.0), (436, 0.0, 0.0)];
+    let ranges = [0..2, 0..2, 2..4, 2..4];
+    let rev: std::collections::HashMap<u32, char> = [(131, 'a'), (436, '\u{0301}'), (135, 'e')].into_iter().collect();
+    let (out, parts, actual) = split_clusters_with_actual(text, &glyphs, &ranges, &rev, true);
+    assert_eq!(out, "a\u{0301}e\u{0301}");
+    assert_eq!(parts, [0..1, 1..3, 3..4, 4..6]);
+    assert_eq!(actual, [(0..3, "á"), (3..6, "é")]);
+    let (out, parts, actual) = split_clusters_with_actual(text, &glyphs, &ranges, &rev, false);
+    assert_eq!(out, "a\u{0301}e\u{0301}");
+    assert_eq!(parts, [0..1, 1..3, 3..4, 4..6]);
+    assert!(actual.is_empty(), "untagged decomposition records no spans");
+}
+
+#[test]
+fn precomposed_three_glyph_cluster_decomposes() {
+    let text = "ấ";
+    let glyphs = [(131, 0.0, 0.0), (500, 0.0, 0.0), (436, 0.0, 0.0)];
+    let ranges = [0..3, 0..3, 0..3];
+    let rev: std::collections::HashMap<u32, char> = [(131, 'a'), (500, '\u{0302}'), (436, '\u{0301}')].into_iter().collect();
+    let (out, parts, actual) = split_clusters_with_actual(text, &glyphs, &ranges, &rev, true);
+    assert_eq!(out, "a\u{0302}\u{0301}");
+    assert_eq!(parts, [0..1, 1..3, 3..5]);
+    assert_eq!(actual, [(0..5, "ấ")]);
+}
+
+#[test]
+fn precomposed_decomposed_source_text_splits() {
+    let text = "a\u{0301}";
+    let glyphs = [(131, 0.0, 0.0), (436, 0.0, 0.0)];
+    let ranges = [0..3, 0..3];
+    let rev: std::collections::HashMap<u32, char> = [(131, 'a'), (436, '\u{0301}')].into_iter().collect();
+    let (out, parts, actual) = split_clusters_with_actual(text, &glyphs, &ranges, &rev, true);
+    assert_eq!(out, "a\u{0301}");
+    assert_eq!(parts, [0..1, 1..3]);
+    assert_eq!(actual, [(0..3, "a\u{0301}")]);
+}
+
+#[test]
+fn precomposed_guards_fall_back_to_shared_ranges() {
+    let ranges = [0..2, 0..2];
+    // A glyph past u16 is drawn as .notdef, whatever the reverse map says.
+    let glyphs = [(131, 0.0, 0.0), (0x1F600, 0.0, 0.0)];
+    let rev: std::collections::HashMap<u32, char> = [(131, 'a'), (0x1F600, '\u{0301}')].into_iter().collect();
+    let (out, parts, actual) = split_clusters_with_actual("á", &glyphs, &ranges, &rev, true);
+    assert_eq!(out, "á");
+    assert_eq!(parts, ranges);
+    assert!(actual.is_empty());
+    // A glyph with no reverse-map char, and one whose char is private-use, likewise stay shared.
+    let glyphs = [(131, 0.0, 0.0), (436, 0.0, 0.0)];
+    for rev in [[(131, 'a')].into_iter().collect::<std::collections::HashMap<u32, char>>(), [(131, 'a'), (436, '\u{F020}')].into_iter().collect()] {
+        let (out, parts, actual) = split_clusters_with_actual("á", &glyphs, &ranges, &rev, true);
+        assert_eq!(out, "á");
+        assert_eq!(parts, ranges);
+        assert!(actual.is_empty());
+    }
+    // A private-use rev char in decomposed source text: NFKD equality alone would engage.
+    let ranges = [0..4, 0..4];
+    let glyphs = [(131, 0.0, 0.0), (436, 0.0, 0.0)];
+    let rev: std::collections::HashMap<u32, char> = [(131, 'a'), (436, '\u{F020}')].into_iter().collect();
+    let (out, parts, actual) = split_clusters_with_actual("a\u{F020}", &glyphs, &ranges, &rev, true);
+    assert_eq!(out, "a\u{F020}");
+    assert_eq!(parts, ranges);
+    assert!(actual.is_empty());
+    // Glyph 0, whatever the reverse map says for it, never engages.
+    let ranges = [0..2, 0..2];
+    let glyphs = [(131, 0.0, 0.0), (0, 0.0, 0.0)];
+    let rev: std::collections::HashMap<u32, char> = [(131, 'a'), (0, '\u{0301}')].into_iter().collect();
+    let (out, parts, actual) = split_clusters_with_actual("á", &glyphs, &ranges, &rev, true);
+    assert_eq!(out, "á");
+    assert_eq!(parts, ranges);
+    assert!(actual.is_empty());
+    // A mis-grouped slice (the e glyph inside á's range) breaks NFKD-sequence equality.
+    let glyphs = [(131, 0.0, 0.0), (436, 0.0, 0.0), (135, 0.0, 0.0)];
+    let ranges = [0..2, 0..2, 0..2];
+    let rev: std::collections::HashMap<u32, char> = [(131, 'a'), (436, '\u{0301}'), (135, 'e')].into_iter().collect();
+    let (out, parts, actual) = split_clusters_with_actual("áe", &glyphs, &ranges, &rev, true);
+    assert_eq!(out, "áe");
+    assert_eq!(parts, ranges);
+    assert!(actual.is_empty());
+}
+
+#[test]
+fn precomposed_mixed_sara_untagged_keeps_sara_shared() {
+    // Latin á decomposes; the Thai Sara Am cluster keeps its shared range untagged (#5883).
+    let text = "á น้ำ";
+    let glyphs = [(131, 0.0, 0.0), (436, 0.0, 0.0), (7, 0.0, 0.0), (3, 0.0, 0.0), (4, 0.0, 0.0), (5, 0.0, 0.0), (6, 0.0, 0.0)];
+    let ranges = [0..2, 0..2, 2..3, 3..12, 3..12, 3..12, 3..12];
+    let rev: std::collections::HashMap<u32, char> =
+        [(131, 'a'), (436, '\u{0301}'), (7, ' '), (3, 'น'), (4, '\u{0E4D}'), (5, '\u{0E49}'), (6, '\u{0E32}')].into_iter().collect();
+    let (out, parts, actual) = split_clusters_with_actual(text, &glyphs, &ranges, &rev, false);
+    assert_eq!(out, "a\u{0301} น้ำ");
+    assert_eq!(parts, [0..1, 1..3, 3..4, 4..13, 4..13, 4..13, 4..13]);
+    assert!(actual.is_empty());
+}
+
 /// The image XObjects in a PDF: (width, height, filters, decoded samples per pixel).
 fn pdf_images(bytes: &[u8]) -> Vec<(u32, u32, Vec<String>, Vec<Vec<u8>>)> {
     use hayro_syntax::object::{Name, Object};

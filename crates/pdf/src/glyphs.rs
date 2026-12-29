@@ -39,7 +39,11 @@ pub(crate) fn left_to_right(glyphs: &[(u32, f32, f32)]) -> bool {
 /// vowel into NIKHAHIT and SARA AA when shaped as separate glyphs, giving each glyph its own
 /// range in the decomposed text so ToUnicode mappings are unique and do not collide with
 /// standalone SARA AA (`\u{0E32}` / `\u{0EB2}`). Clusters of any other script, such as a Devanagari
-/// pre-base vowel or a ligature drawn as two glyphs, keep their shared logical range.
+/// pre-base vowel or a ligature drawn as two glyphs, keep their shared logical range unless every
+/// glyph's reverse-cmap character is exactly the cluster's NFKD sequence, in which case the cluster
+/// splits into per-glyph ranges in decomposed text (with `/ActualText` keeping the original
+/// spelling when the caller allows it), so every glyph carries a codepoint of its own (a precomposed
+/// letter drawn as base + combining marks, #7473).
 #[cfg(test)]
 pub(crate) fn split_clusters<'a>(
     text: &'a str,
@@ -52,21 +56,41 @@ pub(crate) fn split_clusters<'a>(
 }
 
 /// Same as [`split_clusters`], plus `(byte_range_in_output, original_text)` spans for any
-/// compatibility-decomposed Thai/Lao composite vowels so callers can preserve the original source
-/// spelling in `/ActualText` while keeping per-glyph `ToUnicode` entries decomposed.
+/// decomposed cluster (Thai/Lao composite vowels, precomposed letters drawn as base + marks)
+/// so callers can preserve the original source spelling in `/ActualText` while keeping
+/// per-glyph `ToUnicode` entries decomposed.
 ///
-/// When `decompose_sara_am` is `false` (untagged paths that cannot wrap runs in `/ActualText`),
-/// SARA AM clusters keep their shared logical range so `krilla` preserves the original spelling.
+/// When `write_actual` is `false` (untagged paths that cannot wrap runs in `/ActualText`),
+/// SARA AM clusters keep their shared logical range so `krilla` preserves the original spelling;
+/// precomposed clusters still decompose into per-glyph ranges (without spans) so every glyph
+/// has a codepoint of its own (#7473). Spans borrow from the input `text`, never from the
+/// rebuilt string.
 pub(crate) fn split_clusters_with_actual<'a>(
     text: &'a str,
     glyphs: &[(u32, f32, f32)],
     ranges: &[std::ops::Range<usize>],
     rev: &HashMap<u32, char>,
-    decompose_sara_am: bool,
+    write_actual: bool,
 ) -> (std::borrow::Cow<'a, str>, Vec<std::ops::Range<usize>>, Vec<(std::ops::Range<usize>, &'a str)>) {
     let has_sara_am =
-        decompose_sara_am && ranges.iter().any(|r| text.get(r.clone()).is_some_and(|t| t.contains(['\u{0E33}', '\u{0EB3}']) && r.start < r.end));
-    if !has_sara_am {
+        write_actual && ranges.iter().any(|r| text.get(r.clone()).is_some_and(|t| t.contains(['\u{0E33}', '\u{0EB3}']) && r.start < r.end));
+    let mut has_precomposed = false;
+    {
+        let mut i = 0;
+        while i < ranges.len() {
+            let Some(r) = ranges.get(i) else { break };
+            let n = ranges.get(i..).map_or(1, |rest| rest.iter().take_while(|x| *x == r).count()).max(1);
+            if n > 1
+                && let Some(sub) = text.get(r.clone())
+                && glyphs.get(i..i + n).is_some_and(|cluster_glyphs| precomposed_rev_chars(sub, cluster_glyphs, rev).is_some())
+            {
+                has_precomposed = true;
+                break;
+            }
+            i += n;
+        }
+    }
+    if !has_sara_am && !has_precomposed {
         let mut out = ranges.to_vec();
         let mut i = 0;
         while i < ranges.len() {
@@ -106,7 +130,7 @@ pub(crate) fn split_clusters_with_actual<'a>(
         let chars: Vec<(usize, char)> = sub.char_indices().collect();
         let fc = chars.first().map(|c| c.1);
 
-        if n > 1 && sub.contains(['\u{0E33}', '\u{0EB3}']) && fc.is_some_and(|c| c != '\u{0E33}' && c != '\u{0EB3}') {
+        if has_sara_am && n > 1 && sub.contains(['\u{0E33}', '\u{0EB3}']) && fc.is_some_and(|c| c != '\u{0E33}' && c != '\u{0EB3}') {
             let cluster_glyphs = glyphs.get(i..i + n).unwrap_or(&[]);
             if let Some(cluster_out) = out.get_mut(i..i + n) {
                 split_composite_vowel_cluster(sub, &chars, cluster_glyphs, rev, &mut new_text, cluster_out, &mut actual_spans);
@@ -114,6 +138,34 @@ pub(crate) fn split_clusters_with_actual<'a>(
             last_copied = last_copied.max(r.end);
             i += n;
             continue;
+        }
+
+        if n > 1
+            && let Some(cluster_glyphs) = glyphs.get(i..i + n)
+            && let Some(rev_chars) = precomposed_rev_chars(sub, cluster_glyphs, rev)
+        {
+            let mut decomposed = String::new();
+            let mut parts = Vec::with_capacity(n);
+            let mut off = new_text.len();
+            for c in &rev_chars {
+                parts.push(off..off + c.len_utf8());
+                off += c.len_utf8();
+                decomposed.push(*c);
+            }
+            if parts.len() == n
+                && let Some(cluster_out) = out.get_mut(i..i + n)
+                && parts.len() == cluster_out.len()
+            {
+                let segment = new_text.len()..new_text.len() + decomposed.len();
+                new_text.push_str(&decomposed);
+                cluster_out.clone_from_slice(&parts);
+                if write_actual {
+                    actual_spans.push((segment, sub));
+                }
+                last_copied = last_copied.max(r.end);
+                i += n;
+                continue;
+            }
         }
 
         let cluster_start = new_text.len();
@@ -143,6 +195,31 @@ pub(crate) fn split_clusters_with_actual<'a>(
     }
 
     (std::borrow::Cow::Owned(new_text), out, actual_spans)
+}
+
+/// The per-glyph characters of a precomposed cluster's decomposition (#7473): every glyph's
+/// reverse-cmap character, when together they are exactly the cluster text's NFKD decomposition
+/// (a letter and its combining marks). `None` for anything else — Thai/Lao clusters (split by
+/// `split_composite_vowel_cluster`, with its own glyph-order rules), glyphs past u16 drawn as
+/// .notdef, private-use reverse chars, or a sequence that is not the decomposition.
+fn precomposed_rev_chars(sub: &str, cluster_glyphs: &[(u32, f32, f32)], rev: &HashMap<u32, char>) -> Option<Vec<char>> {
+    use unicode_normalization::UnicodeNormalization;
+    if cluster_glyphs.len() < 2 || sub.chars().any(|c| matches!(c, '\u{0E00}'..='\u{0EFF}')) {
+        return None;
+    }
+    let mut rev_chars = Vec::with_capacity(cluster_glyphs.len());
+    for g in cluster_glyphs {
+        if g.0 == 0 || g.0 > 0xFFFF {
+            return None;
+        }
+        let c = *rev.get(&g.0)?;
+        if matches!(c, '\u{E000}'..='\u{F8FF}') {
+            return None;
+        }
+        rev_chars.push(c);
+    }
+    let nfkd: Vec<char> = sub.chars().flat_map(|c| c.nfkd()).collect();
+    (rev_chars == nfkd).then_some(rev_chars)
 }
 
 fn split_one_to_one_cluster(
