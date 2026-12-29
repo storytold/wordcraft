@@ -100,7 +100,20 @@ fn tokenize(s: &str) -> Vec<Tok> {
 
 /// Parse LaTeX math into nodes. Never fails.
 pub fn parse_latex(s: &str) -> Arg {
-    let mut p = Lp { t: tokenize(s), i: 0, depth: 0 };
+    parse_bounded(s).0
+}
+
+/// Return no replacement if parsing discarded part of the source at a size or nesting limit.
+pub fn parse_latex_checked(s: &str) -> Option<Arg> {
+    if s.chars().nth(MAX_LATEX_CHARS).is_some() {
+        return None;
+    }
+    let (nodes, exhausted) = parse_bounded(s);
+    (!exhausted).then_some(nodes)
+}
+
+fn parse_bounded(s: &str) -> (Arg, bool) {
+    let mut p = Lp { t: tokenize(s), i: 0, depth: 0, exhausted: false };
     let mut out = Vec::new();
     while p.i < p.t.len() {
         out.extend(p.seq(false));
@@ -115,9 +128,9 @@ pub fn parse_latex(s: &str) -> Arg {
     }
     let out = merge_runs(out);
     if out.iter().any(|n| matches!(n, MNode::Run(r) if !r.nor && r.text.contains('#'))) {
-        return vec![MNode::EqArr { rows: vec![out] }];
+        return (vec![MNode::EqArr { rows: vec![out] }], p.exhausted);
     }
-    out
+    (out, p.exhausted)
 }
 
 fn run(t: &str) -> MNode {
@@ -128,6 +141,7 @@ struct Lp {
     t: Vec<Tok>,
     i: usize,
     depth: usize,
+    exhausted: bool,
 }
 
 impl Lp {
@@ -140,6 +154,7 @@ impl Lp {
         self.depth += 1;
         let mut out: Arg = Vec::new();
         if self.depth > MAX_DEPTH {
+            self.exhausted = true;
             self.i = self.t.len();
             self.depth -= 1;
             return out;
@@ -153,6 +168,7 @@ impl Lp {
                     self.i += 1;
                     let s = self.arg();
                     if out.last().is_some_and(too_deep) {
+                        self.exhausted = true;
                         // Too deep to wrap (`x^1^1^1…`): the operator is dropped, the script kept.
                         out.extend(s);
                     } else {
@@ -218,8 +234,10 @@ impl Lp {
             }
             toks.push(t);
         }
-        let mut p = Lp { t: toks, i: 0, depth: self.depth };
-        Some(p.seq(false))
+        let mut p = Lp { t: toks, i: 0, depth: self.depth, exhausted: false };
+        let degree = p.seq(false);
+        self.exhausted |= p.exhausted;
+        Some(degree)
     }
 
     /// The text of a `{…}` argument, verbatim.
@@ -292,6 +310,7 @@ impl Lp {
 
     fn atom(&mut self) -> Arg {
         if self.depth > MAX_DEPTH {
+            self.exhausted = true;
             self.i = self.t.len();
             return Vec::new();
         }
@@ -568,6 +587,7 @@ impl Lp {
             self.i += 1;
             let s = self.arg();
             if any_too_deep(&e) {
+                self.exhausted = true;
                 e.extend(s);
                 continue;
             }

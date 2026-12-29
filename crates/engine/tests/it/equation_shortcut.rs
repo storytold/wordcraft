@@ -122,3 +122,31 @@ fn latex_shortcut_never_replaces_source_with_a_parsed_prefix() {
     s.run("equation.type", &json!({"text": "z"})).unwrap();
     refuses(&mut s);
 }
+
+#[test]
+fn latex_shortcut_keeps_unbuilt_commands_and_refuses_excessive_depth() {
+    let mut s = Session::new(Document::new());
+    s.run("equation.inputFormat", &json!({"format": "latex"})).unwrap();
+    shortcut(&mut s);
+    let source = r"\frac{a}{b}";
+    s.run("equation.type", &json!({"text": source})).unwrap();
+    shortcut(&mut s);
+    assert!(matches!(math_at(&s, 0).nodes.as_slice(), [MNode::Run(r)] if r.text == source));
+    shortcut(&mut s);
+    assert!(matches!(math_at(&s, 0).nodes.as_slice(), [MNode::Frac { .. }]));
+
+    let deep = format!("{}z{}", "{".repeat(32), "}".repeat(32));
+    let mut selected = Session::new(Document::from_text(&deep));
+    selected.run("equation.inputFormat", &json!({"format": "latex"})).unwrap();
+    selected.run("select.all", &json!({})).unwrap();
+    let mut linear = Session::new(Document::new());
+    linear.run("equation.inputFormat", &json!({"format": "latex"})).unwrap();
+    shortcut(&mut linear);
+    shortcut(&mut linear);
+    linear.run("equation.type", &json!({"text": deep})).unwrap();
+    for session in [&mut selected, &mut linear] {
+        let before = session.doc.clone();
+        assert!(session.run("insert.equation", &json!({"toggle": true})).is_err());
+        assert_eq!(session.doc, before);
+    }
+}

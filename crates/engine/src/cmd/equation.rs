@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use wordcraft_doc::math::{Arg, MNode, Math, MathJc, parse_linear, to_linear};
 use wordcraft_doc::math_edit::{self as me, MathPos, TypeStyle};
-use wordcraft_doc::math_latex::{MAX_LATEX_CHARS, parse_latex, to_latex};
+use wordcraft_doc::math_latex::{parse_latex, parse_latex_checked, to_latex};
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::{InlineObject, Pos};
 
@@ -280,10 +280,7 @@ fn nodes_from(v: &Value) -> Option<Arg> {
 
 /// Replacing source with a parsed prefix would discard the rest of the selection or equation.
 fn latex_replacement(source: &str) -> Result<Arg, CmdError> {
-    if source.chars().nth(MAX_LATEX_CHARS).is_some() {
-        return Err(CmdError::Params(format!("LaTeX source exceeds {MAX_LATEX_CHARS} characters")));
-    }
-    Ok(parse_latex(source))
+    parse_latex_checked(source).ok_or_else(|| CmdError::Params("LaTeX source is too long or too deeply nested".into()))
 }
 
 fn insert(s: &mut Session, v: &Value) -> CmdResult {
@@ -789,7 +786,12 @@ fn convert_math(math: &mut Math, professional: bool, latex: bool) -> Result<(), 
             math.linear = false;
         }
     } else if !math.linear {
-        let text = if latex { to_latex(&math.nodes) } else { to_linear(&math.nodes) };
+        let text = match math.nodes.as_slice() {
+            _ if !latex => to_linear(&math.nodes),
+            // LaTeX typed without a build-up trigger is still source text.
+            [MNode::Run(r)] if !r.nor && !r.lit && r.sty.is_none() && r.scr == Default::default() && r.text.contains('\\') => r.text.clone(),
+            _ => to_latex(&math.nodes),
+        };
         math.nodes = vec![MNode::Run(wordcraft_doc::math::MRun { text, lit: true, ..Default::default() })];
         math.linear = true;
     }

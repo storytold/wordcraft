@@ -428,7 +428,8 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
 - In LaTeX input mode, Alt+= converts selected LaTeX text into built-up math. In an open equation
   or a selection of exactly one equation, it switches between editable LaTeX and built-up math.
   The equation's document position and selection stay put, and each conversion is undoable.
-  If the LaTeX source exceeds 20,000 characters, conversion fails and the source stays intact.
+  Typed LaTeX commands that have yet to build up keep their original spelling.
+  If the source exceeds 20,000 characters or the parser's nesting limit, conversion fails and the source stays intact.
   At a body caret outside an equation it inserts a new one. This follows the request in #4827 and
   #5381 (`equation_shortcut` and `alt_equals_toggles_latex_without_leaving_the_equation`).
 
