@@ -511,9 +511,9 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     // Build each body lookup once, only when a supported numeric REF needs it.
     let mut numbers = None;
     let mut bookmark_paths = None;
-    let mut character_count = None;
+    let mut refresh_characters = false;
     let formula_bookmarks = FormulaBookmarks::default();
-    let paths: Vec<(StoryRef, Path)> = stories.into_iter().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |p| (st, p))).collect();
+    let paths: Vec<(StoryRef, Path)> = stories.iter().copied().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |p| (st, p))).collect();
     // SET <name> "<text>" (ECMA-376 §17.16.5.58): the values it gives, which REF <name> shows; a
     // REF before the SET shows the last value set, as Word's bookmark does after an update.
     let last_set = set_values(s, &paths);
@@ -621,10 +621,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                     updates.push((k, text_result(instr, v)));
                 }
                 "NUMWORDS" => updates.push((k, count_text(instr, s.doc.word_count()))),
-                "NUMCHARS" => {
-                    let chars = *character_count.get_or_insert_with(|| num_chars(&s.doc));
-                    updates.push((k, count_text(instr, chars)));
-                }
+                "NUMCHARS" => refresh_characters = true,
                 "REVNUM" => updates.push((k, count_text(instr, core.revision as usize))),
                 // DOCPROPERTY <name>: a custom property first, then a built-in one (#1798).
                 "DOCPROPERTY" => {
@@ -658,14 +655,46 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
         }
         para.touch();
     }
-    if !in_body {
-        return Ok(());
+    if in_body {
+        // The contents table first, so the generated lists read their pages with it at its new
+        // length, and again after them, for the headings that new citations and lists move.
+        update_toc(s)?;
+        crate::cmd::citations::update_citations(s)?;
+        update_toc(s)?;
     }
-    // The contents table first, so the generated lists read their pages with it at its new
-    // length, and again after them, for the headings that new citations and lists move.
-    update_toc(s)?;
-    crate::cmd::citations::update_citations(s)?;
-    update_toc(s)
+    // Count once, after all other results have settled. A regenerated contents table
+    // may have moved the fields, so visit their current paths.
+    if refresh_characters {
+        let chars = num_chars(&s.doc);
+        for story in stories {
+            for path in s.doc.para_paths(story) {
+                let Some(p) = s.doc.para(story, &path) else { continue };
+                let counts = p
+                    .objects
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, o)| match o {
+                        InlineObject::Field { instr, locked: false, .. } if wordcraft_layout::fields::field_name(instr) == "NUMCHARS" => {
+                            Some((k, count_text(instr, chars)))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if counts.is_empty() {
+                    continue;
+                }
+                let para = s.doc.para_mut(story, &path)?;
+                for (k, text) in counts {
+                    if let Some(InlineObject::Field { result, dirty, .. }) = para.objects.get_mut(k) {
+                        *result = text;
+                        *dirty = false;
+                    }
+                }
+                para.touch();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refresh every unlocked `DATE` and `TIME` field to now, as Word does whenever it shows,

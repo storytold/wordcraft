@@ -591,6 +591,22 @@ fn header_fields_session(doc: wordcraft_doc::Document, instrs: &[&str]) -> (Sess
 }
 
 #[test]
+fn character_counts_include_refreshed_fields_on_the_first_update() {
+    let mut doc = wordcraft_doc::Document::from_text("\n\n");
+    doc.core.subject = "New subject".into();
+    for (i, code) in ["NUMCHARS", "SUBJECT", "NUMCHARS"].iter().enumerate() {
+        let field =
+            InlineObject::Field { instr: code.to_string(), result: "old".into(), locked: false, dirty: true, code: false, form: String::new() };
+        doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap().insert_object(0, field, &wordcraft_doc::CharProps::default()).unwrap();
+    }
+    let mut s = Session::new(doc);
+    for _ in 0..2 {
+        s.run("references.updateFields", &json!({})).unwrap();
+        assert_eq!(fields(&s).into_iter().map(|(_, r)| r).collect::<Vec<_>>(), ["10", "New subject", "10"]);
+    }
+}
+
+#[test]
 fn odt_character_count_ignores_cached_statistics() {
     let update = |cache: &str| {
         let content = format!(
