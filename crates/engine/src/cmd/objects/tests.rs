@@ -1290,6 +1290,29 @@ fn group_inline_and_floating_shapes_only_promotes_the_mixed_selection() {
 
 /// A group member has no character run to hold its own hyperlink or pending revision.
 #[test]
+fn group_inline_checks_locked_contents_and_tracking_before_removing_members() {
+    for locked in [true, false] {
+        let mut s = inline_picture_session();
+        if locked {
+            s.run("developer.richText", &json!({"tag":"protected"})).unwrap();
+            s.run("developer.properties", &json!({"control":"protected","lockEdit":true})).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        let data = super::super::insert::base64_encode(&png(20, 10));
+        s.run("insert.picture", &json!({"data":data})).unwrap();
+        if !locked {
+            s.run("review.restrict", &json!({"mode":"trackedChanges"})).unwrap();
+        }
+        select_both(&mut s);
+        let before = s.doc.clone();
+        let depth = s.undo_depth();
+        assert!(s.run("arrange.group", &json!({})).is_err());
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), depth);
+    }
+}
+
+#[test]
 fn group_inline_does_not_discard_a_pictures_link_or_revision() {
     for linked in [true, false] {
         let mut s = inline_picture_session();

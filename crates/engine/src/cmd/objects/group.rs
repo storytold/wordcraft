@@ -73,6 +73,15 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
         return Err(CmdError::Disabled("objects on different pages can't be grouped".into()));
     }
     let has_inline = found.iter().any(|(obj, _)| !obj.is_floating());
+    if has_inline {
+        // Promotion deletes the inline characters and inserts one new anchor.
+        // No tracked representation exists for this conversion.
+        if s.doc.settings.track_changes {
+            return Err(CmdError::Disabled("inline drawings cannot be grouped while tracking changes".into()));
+        }
+        let ends: Vec<_> = picks.iter().map(|pos| Pos { off: pos.off.saturating_add(wordcraft_doc::para::OBJ.len_utf8()), ..pos.clone() }).collect();
+        crate::cmd::controls::check_deletions(s, story, picks.iter().zip(&ends))?;
+    }
     // A group member has no character run of its own. Don't lose a link or revision by
     // turning the selected drawings into one floating object.
     if has_inline
@@ -150,6 +159,9 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
     let at = s.doc.clamp(&first);
     s.doc.insert_object(&at, grouped, &wordcraft_doc::CharProps::default())?;
     s.touch();
+    // Removing the inline height can pull the last paragraph back onto the
+    // preceding page. In that case follow its anchor on the remaining page.
+    let page = if has_inline { page.min(s.layout().pages.len().saturating_sub(1)) } else { page };
     let pos = move_object(s, at, Some(page as u64), x0, y0, (w, h))?;
     s.also_selected.clear();
     s.sel = Selection { anchor: pos.clone(), focus: Pos { off: pos.off + len, ..pos.clone() } };
