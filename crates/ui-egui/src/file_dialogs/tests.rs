@@ -1769,6 +1769,20 @@ fn print_to_pdf_never_prints_a_different_document_after_a_switch() {
 /// Original simulated browser selection for #3760. Only a file's reported size is needed.
 /// The stand-in cancels after admission so the test never allocates the selected file.
 #[test]
+fn an_oversized_font_does_not_spend_the_read_budget_for_its_neighbours() {
+    let limit = wordcraft_fonts::MAX_FONT_FILE_BYTES;
+    let mut remaining = limit;
+    let mut accepted = Vec::new();
+    for size in [10, limit + 1, limit - 10, 1] {
+        if super::font_fits_pick(size as u64, remaining) {
+            accepted.push(size);
+            remaining -= size;
+        }
+    }
+    assert_eq!(accepted, [10, limit - 10]);
+}
+
+#[test]
 fn browser_picks_refuse_oversized_files_before_reading_them() {
     use craft::host::{FileError, Files, PendingPick, WriteIntent};
     use std::path::Path;
@@ -1782,6 +1796,9 @@ fn browser_picks_refuse_oversized_files_before_reading_them() {
             self.pick_with_read_limit(req, usize::MAX)
         }
         fn pick_with_read_limit(&self, req: PickRequest, limit: usize) -> PickId {
+            if req.purpose == "font" {
+                assert!(req.by_reference);
+            }
             self.files.queue(if self.size > limit { Picked::Failed("Too large".into()) } else { Picked::Cancelled });
             self.files.pick(req)
         }

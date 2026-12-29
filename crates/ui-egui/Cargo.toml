@@ -60,6 +60,7 @@ craft = { workspace = true, features = ["dialogs", "update"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The browser clock (`SystemTime::now()`/`Instant::now()` panic on wasm32).
 js-sys = "0.3"
+wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
 cfb = { workspace = true }

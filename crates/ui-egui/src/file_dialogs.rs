@@ -153,6 +153,9 @@ impl AfterPick {
             Self::Font => wordcraft_fonts::MAX_FONT_FILE_BYTES,
             _ => return files.pick(request),
         };
+        // A browser selection may contain both valid and oversized fonts.
+        // Ask for handles so each can be refused before reading it independently.
+        let request = if matches!(self, Self::Font) { request.by_reference() } else { request };
         files.pick_with_read_limit(request, limit)
     }
 }
@@ -177,6 +180,51 @@ pub(crate) struct FilePanelQueue {
 enum FilePick {
     Queued(PickRequest),
     Submitted(PickId),
+    #[cfg(target_arch = "wasm32")]
+    ReadingFonts(std::sync::mpsc::Receiver<Picked>),
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn font_fits_pick(size: u64, remaining: usize) -> bool {
+    size <= remaining.min(wordcraft_fonts::MAX_FONT_FILE_BYTES) as u64
+}
+
+/// The browser normally enforces an aggregate budget for a multi-file pick.
+/// Keep that budget for handles too. A skipped file has the same empty entry
+/// the picker reports when a file exceeds the remaining budget.
+#[cfg(target_arch = "wasm32")]
+fn read_fonts(handles: Vec<craft::host::FileHandle>, ctx: Option<egui::Context>) -> FilePick {
+    use craft::platform::browser_files::{PickLimits, take_file};
+    use wasm_bindgen_futures::{JsFuture, spawn_local};
+    let (send, receive) = std::sync::mpsc::channel();
+    spawn_local(async move {
+        let mut files = Vec::new();
+        let mut remaining = PickLimits::DEFAULT.pending_bytes;
+        for handle in handles {
+            // Always release the handle, even for an oversized or excess file.
+            let file = take_file(&handle);
+            if files.len() >= MAX_FONTS_PER_PICK {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if let Some(file) = file
+                && font_fits_pick(handle.size, remaining)
+                && let Ok(buffer) = JsFuture::from(file.array_buffer()).await
+            {
+                let data = js_sys::Uint8Array::new(&buffer);
+                if u64::from(data.length()) == handle.size {
+                    bytes = data.to_vec();
+                    remaining = remaining.saturating_sub(bytes.len());
+                }
+            }
+            files.push((handle.name, bytes));
+        }
+        let _ = send.send(Picked::Contents(files));
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    });
+    FilePick::ReadingFonts(receive)
 }
 
 /// A dialog queued for, or submitted to, the file service.
@@ -280,8 +328,23 @@ impl WordApp {
     /// Pick up the answer of an open file dialog, if it has arrived (every frame, from `logic`),
     /// and finish what it was for. `None` while there is nothing to finish.
     pub(crate) fn poll_file_dialog(&mut self) -> Option<Result<Value, String>> {
-        let FilePick::Submitted(id) = self.file_dialog.as_ref()?.pick else { return None };
-        let picked = self.host.files().take_answer(id)?;
+        let picked = match &self.file_dialog.as_ref()?.pick {
+            FilePick::Queued(_) => return None,
+            FilePick::Submitted(id) => {
+                #[cfg(target_arch = "wasm32")]
+                if let Some(handles) = self.host.files().take_handles(*id) {
+                    self.file_dialog.as_mut()?.pick = read_fonts(handles, self.ctx.clone());
+                    return None;
+                }
+                self.host.files().take_answer(*id)?
+            }
+            #[cfg(target_arch = "wasm32")]
+            FilePick::ReadingFonts(reply) => match reply.try_recv() {
+                Ok(files) => files,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Picked::Cancelled,
+            },
+        };
         let d = self.file_dialog.take()?;
         if matches!(d.after, AfterPick::Recipients) {
             self.recipient_list_pending = false;
