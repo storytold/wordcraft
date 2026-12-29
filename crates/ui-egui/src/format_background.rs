@@ -237,12 +237,14 @@ impl crate::WordApp {
 /// The pane was closed: drop the draft, including any unsaved picture bytes a browser selection
 /// put in it, and read the document's fill afresh next time it opens.
 pub fn forget(app: &mut WordApp) {
-    // The visit counter and the close count survive the draft: the pane's next open is another
-    // visit, and the closes it has already seen are not new ones.
-    let (visit, closes) = (app.background.visit, app.session.view.format_background_closes);
+    // The visit counter, the close count and the reset epoch survive the draft: the pane's next
+    // open is another visit, the closes it has already seen are not new ones, and a pick opened
+    // after a Reset on this document stays current across a round trip through another document.
+    let (visit, closes, epoch) = (app.background.visit, app.session.view.format_background_closes, app.background.epoch);
     app.background = Draft::default();
     app.background.visit = visit;
     app.background.closes = closes;
+    app.background.epoch = epoch;
 }
 
 /// The pane, while open.

@@ -1229,6 +1229,16 @@ mod picture_dispatch_tests {
         assert_eq!(app.background.fill, before, "the pick from before Reset did not become the draft");
     }
 
+    /// Forgetting the draft keeps the reset epoch: a pick opened after a Reset on this document
+    /// is not cancelled by a round trip through another document.
+    #[test]
+    fn forgetting_the_draft_keeps_the_reset_epoch() {
+        let (mut app, _) = held_app();
+        app.background.epoch = 3;
+        crate::format_background::forget(&mut app);
+        assert_eq!(app.background.epoch, 3);
+    }
+
     /// A picture accepted after the window went A → B → A keeps A's close count, so A's next pane
     /// draw does not immediately discard the accepted draft.
     #[test]
