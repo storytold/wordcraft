@@ -501,27 +501,7 @@ fn resize(s: &mut Session, next: &dyn Fn(f32) -> f32) -> CmdResult {
     // Resolve against one immutable snapshot while formatting splits and normalizes runs.
     let styles = s.doc.styles.clone();
     for (a, b) in ranges {
-        for path in s.doc.paths_between(&a, &b) {
-            let p = s.doc.para_mut(a.story, &path)?;
-            let style = p.props.style.clone();
-            let from = if path == a.path { a.off } else { 0 };
-            let to = if path == b.path { b.off } else { p.len() };
-            let format = |c: &mut CharProps| set(c, styles.resolve_char(style.as_deref(), c).size);
-            // Avoid format_range here: its path walk would repeat a paragraph-prefix scan.
-            p.format(from, to, &format)?;
-            // Keep format_range's paragraph-mark rule, including filtering linked marks.
-            if to == p.len() && (from == 0 || path != a.path) {
-                let style = p.mark.style.clone();
-                format(&mut p.mark);
-                if p.mark.link.take().is_some() {
-                    p.mark.style = style.filter(|s| s != "Hyperlink");
-                }
-            }
-        }
-        // An empty selected cell has only its paragraph mark, which needs a new layout too.
-        if a == b {
-            s.doc.para_mut(a.story, &a.path)?.touch();
-        }
+        s.doc.format_range_with_style(&a, &b, &|style, c| set(c, styles.resolve_char(style, c).size))?;
     }
     sel_result(s)
 }
@@ -561,12 +541,10 @@ fn target_has_highlight(s: &Session, h: Highlight) -> bool {
         }
     }
     if let Some((a, b)) = selected_text_box(s).or_else(|| selection(s)) {
-        for path in s.doc.paths_between(&a, &b) {
+        for (path, mark) in s.doc.format_paths(&a, &b) {
             let Some(p) = s.doc.para(a.story, &path) else { continue };
             let from = if path == a.path { a.off } else { 0 };
             let to = if path == b.path { b.off } else { p.len() };
-            // Match format_range: fully selected paragraphs include their mark.
-            let mark = to == p.len() && (from == 0 || path != a.path);
             if !span_matches(p, mark, from, to, &matches, &mut seen) {
                 return false;
             }

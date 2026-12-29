@@ -166,6 +166,10 @@ fn relative_font_sizes_keep_column_cell_and_text_box_targets() {
     for (path, size) in paths.iter().zip([21.0, 11.0]) {
         assert_eq!(s.doc.para(StoryRef::Body, path).unwrap().mark.size, Some(size), "empty cells retain distinct sizes");
     }
+    s.run("format.size", &json!({"size": 16})).unwrap();
+    for path in &paths {
+        assert_eq!(s.doc.para(StoryRef::Body, path).unwrap().mark.size, Some(16.0), "the last empty cell is selected too");
+    }
 
     let mut s = Session::new(Document::from_text("Body"));
     let id = s.run("insert.textBox", &json!({"text": "AB"})).unwrap()["story"].as_u64().unwrap() as u32;
@@ -256,4 +260,101 @@ fn several_selected_paragraph_breaks_report_mixed_mark_sizes() {
     }
     s.run("select.range", &json!({"anchor": Pos::body(0, 6), "focus": Pos::body(2, 0)})).unwrap();
     assert!(s.run("format.state", &json!({})).unwrap()["size"].is_null());
+}
+
+/// Only the break after "First" is selected. An empty paragraph after it has a
+/// break of its own, outside the selection (#12532).
+fn resize_break(text: &str, backwards: bool) {
+    let mut s = Session::new(Document::from_text(text));
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.size", &json!({"size": 12})).unwrap();
+    if text.ends_with('\n') {
+        assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().mark.size, Some(12.0), "Select All includes the final mark");
+    }
+    let a = Pos::body(0, "First".len());
+    let b = Pos::body(1, 0);
+    let (anchor, focus) = if backwards { (&b, &a) } else { (&a, &b) };
+    s.run("select.range", &json!({"anchor": anchor, "focus": focus})).unwrap();
+    let before = s.doc.clone();
+    let selected = s.sel.clone();
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["size"], json!(12.0));
+    for (command, args, expected) in [("format.size", json!({"size": 16}), 16.0_f32), ("format.growFont", json!({}), 18.0)] {
+        let depth = s.undo_depth();
+        s.run(command, &args).unwrap();
+        assert_eq!(s.sel, selected);
+        assert_eq!(s.doc.para_at(&b).unwrap().mark, before.para_at(&b).unwrap().mark, "the next mark after {command}");
+        assert_eq!(s.run("format.state", &json!({})).unwrap()["size"], json!(expected), "{command}");
+        let mark = &s.doc.para_at(&a).unwrap().mark;
+        assert_eq!((mark.size, mark.size_cs), (Some(expected), Some(expected)));
+        assert_eq!(s.undo_depth(), depth + 1);
+        for block in 0..s.doc.body.len() {
+            let at = Pos::body(block, 0);
+            assert_eq!(s.doc.para_at(&at).unwrap().runs, before.para_at(&at).unwrap().runs, "text in paragraph {block}");
+        }
+    }
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["size"], json!(16.0));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn resizing_a_selected_break_leaves_both_words_alone() {
+    resize_break("First\nSecond", false);
+}
+
+#[test]
+fn resizing_a_selected_break_leaves_the_following_empty_paragraph_alone() {
+    resize_break("First\n\nSecond", true);
+    resize_break("First\n", true);
+}
+
+#[test]
+fn resizing_a_selected_break_range_steps_each_mark_from_its_own_size() {
+    let mut doc = Document::from_text("First\n\n\nSecond");
+    for (block, size) in [(0, 16.0), (1, 20.0), (2, 12.0)] {
+        let at = Pos::body(block, 0);
+        doc.para_mut(at.story, &at.path).unwrap().mark.size = Some(size);
+    }
+    let mut s = Session::new(doc);
+    // The first two breaks are selected. The third is the empty paragraph at the endpoint.
+    s.run("select.range", &json!({"anchor": Pos::body(0, 5), "focus": Pos::body(2, 0)})).unwrap();
+    let middle = Pos::body(1, 0);
+    let height = s.layout().caret(&middle).unwrap().height;
+    s.run("format.growFont", &json!({})).unwrap();
+    let marks = [0, 1, 2].map(|block| s.doc.para_at(&Pos::body(block, 0)).unwrap().mark.size);
+    assert_eq!(marks, [Some(18.0), Some(22.0), Some(12.0)]);
+    assert!(s.layout().caret(&middle).unwrap().height > height, "the selected empty line should grow");
+}
+
+#[test]
+fn formatting_a_table_resets_the_last_empty_cell_too() {
+    use wordcraft_doc::{Path, StoryRef};
+
+    let mut s = Session::new(Document::new());
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    s.run("table.selectTable", &json!({})).unwrap();
+    s.run("format.size", &json!({"size": 16})).unwrap();
+    s.run("format.resetChar", &json!({})).unwrap();
+    for col in 0..2 {
+        let p = s.doc.para(StoryRef::Body, &Path(vec![0, 0, col, 0])).unwrap();
+        assert_eq!(p.mark.size, None, "cell {col}");
+    }
+}
+
+#[test]
+fn formatting_a_table_row_from_above_includes_its_last_empty_cell() {
+    use wordcraft_doc::{Path, StoryRef};
+
+    let mut s = Session::new(Document::from_text("Above\n"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("caret.down", &json!({"extend": true})).unwrap();
+    assert_eq!(s.sel.focus.path, Path(vec![1, 0, 1, 0]));
+    let mark = |s: &Session, row| s.doc.para(StoryRef::Body, &Path(vec![1, row, 1, 0])).unwrap().mark.size;
+    let below = mark(&s, 1);
+    s.run("format.size", &json!({"size": 16})).unwrap();
+    assert_eq!(mark(&s, 0), Some(16.0));
+    assert_eq!(mark(&s, 1), below);
 }

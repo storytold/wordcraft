@@ -1575,21 +1575,53 @@ impl Document {
         Ok(self.clamp(&at))
     }
 
-    /// Apply `f` to the character formatting of `a..b`. A collapsed range changes nothing (the
-    /// engine keeps "pending" formatting for the caret instead).
-    pub fn format_range(&mut self, a: &Pos, b: &Pos, f: &dyn Fn(&mut CharProps)) -> Result<()> {
+    /// Paragraphs reached by character formatting and whether to format each mark.
+    /// Every crossed break belongs to the paragraph it ends (#12532). The last
+    /// paragraph contributes its mark when all its text is selected. Merely ending
+    /// at an empty paragraph's start excludes it, except for whole stories or cells.
+    pub fn format_paths(&self, a: &Pos, b: &Pos) -> impl Iterator<Item = (Path, bool)> + use<> {
         let (a, b) = order(a, b);
-        for p in self.paths_between(&a, &b) {
+        let last_mark = self.para_at(&b).is_some_and(|p| b.off == p.len())
+            && if a.path == b.path { a.off == 0 } else { b.off != 0 || self.covers_container(&a, &b) };
+        self.paths_between(&a, &b).into_iter().map(move |path| {
+            let mark = path != b.path || last_mark;
+            (path, mark)
+        })
+    }
+
+    // At an empty final paragraph, Select All and selections widened to whole
+    // table rows reach the end of the story or cell, including its last mark.
+    fn covers_container(&self, a: &Pos, b: &Pos) -> bool {
+        let Some(blocks) = self.container(b.story, &b.path) else { return false };
+        if b.path.last() + 1 != blocks.len() {
+            return false;
+        }
+        let Some(start) = a.path.0.strip_prefix(b.path.parent()) else { return true };
+        a.off == 0 && story_edge(blocks, false).is_some_and(|first| first.0 == start)
+    }
+
+    /// Apply `f` to the character formatting of `a..b`, including the marks
+    /// identified by [`Self::format_paths`] (also for a selected empty cell).
+    pub fn format_range(&mut self, a: &Pos, b: &Pos, f: &dyn Fn(&mut CharProps)) -> Result<()> {
+        self.format_range_with_style(a, b, &|_, c| f(c))
+    }
+
+    /// Like [`Self::format_range`], passing the paragraph style for relative changes.
+    /// A selection of whole cells includes the final cell's mark even when empty.
+    pub fn format_range_with_style(&mut self, a: &Pos, b: &Pos, f: &dyn Fn(Option<&str>, &mut CharProps)) -> Result<()> {
+        let (a, b) = order(a, b);
+        for (p, mark) in self.format_paths(&a, &b) {
             let para = self.para_mut(a.story, &p)?;
             let from = if p == a.path { a.off } else { 0 };
             let to = if p == b.path { b.off } else { para.len() };
-            para.format(from, to, f)?;
-            // A fully selected paragraph also gets the mark formatted (Word does), but a hyperlink
-            // ends before the mark: a linked mark would carry the link into every paragraph Enter
-            // makes from it (issue #413).
-            if to == para.len() && (from == 0 || p != a.path) {
+            let style = para.props.style.clone();
+            let format = |c: &mut CharProps| f(style.as_deref(), c);
+            para.format(from, to, &format)?;
+            // A hyperlink ends before the mark: a linked mark would carry the link into
+            // every paragraph Enter makes from it (issue #413).
+            if mark {
                 let style = para.mark.style.clone();
-                f(&mut para.mark);
+                format(&mut para.mark);
                 if para.mark.link.take().is_some() {
                     para.mark.style = style.filter(|s| s != "Hyperlink");
                 }
