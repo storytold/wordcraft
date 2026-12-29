@@ -1021,6 +1021,36 @@ fn formatting_changes_are_accepted_and_rejected() {
     assert!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
 }
 
+#[test]
+fn rejecting_an_empty_paragraphs_formatting_also_restores_typing() {
+    for command in ["review.reject", "review.rejectAll"] {
+        let mut s = Session::new(Document::new());
+        s.run("format.italic", &json!({})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("format.bold", &json!({})).unwrap();
+        assert!(body_para(&s).mark.fmt_change.is_some());
+        s.run(command, &json!({})).unwrap();
+        assert!(body_para(&s).mark.fmt_change.is_none());
+        assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], false, "{command}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], true);
+        s.run("edit.redo", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": "New"})).unwrap();
+        let typed = body_para(&s).props_of_char(0);
+        assert_eq!((typed.bold, typed.italic), (None, Some(true)), "{command}");
+    }
+
+    // Rejecting another paragraph's mark must not discard a typing choice here.
+    let mut s = Session::new(Document::from_text("\nNext "));
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("format.italic", &json!({})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "word"})).unwrap();
+    assert_eq!(s.doc.body[1].as_para().unwrap().props_of_char(5).italic, Some(true));
+}
+
 /// Clearing formatting in the Style Inspector keeps pending formatting revisions.
 #[test]
 fn inspector_clear_keeps_formatting_changes() {
