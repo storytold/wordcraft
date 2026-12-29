@@ -750,6 +750,42 @@ fn alt_j_t_and_alt_j_l_open_the_table_tabs() {
     }
 }
 
+/// Read the displayed sequence at each launcher, then use it to open that group's
+/// settings. A shortcut that works but has no badge is still undiscoverable.
+#[test]
+fn home_launcher_keytips_open_their_own_panes_and_dialogs() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable as _;
+
+    for group in ["Clipboard", "Font", "Paragraph", "Styles"] {
+        let mut h = harness(app());
+        let button = h.get_by_role_and_label(Role::Button, &format!("{group} settings")).rect();
+        h.input_mut().events.push(key_event(egui::Key::F10, true, egui::Modifiers::NONE));
+        crate::test_harness::frame(&mut h);
+        h.input_mut().events.extend([key_event(egui::Key::H, true, egui::Modifiers::NONE), egui::Event::Text("h".into())]);
+        crate::test_harness::frames(&mut h, 2);
+        assert!(h.state().keytips_active);
+        let (badge, _) = painted_text_rects(&h.output().shapes)
+            .into_iter()
+            .find(|(text, rect)| button.expand(4.0).contains(rect.center()) && !text.is_empty() && text.chars().all(|c| c.is_ascii_uppercase()))
+            .unwrap_or_else(|| panic!("no badge on the {group} launcher"));
+        for ch in badge.chars() {
+            let key = egui::Key::from_name(&ch.to_string()).unwrap();
+            h.input_mut().events.extend([key_event(key, true, egui::Modifiers::NONE), egui::Event::Text(ch.to_ascii_lowercase().to_string())]);
+            crate::test_harness::frame(&mut h);
+        }
+        crate::test_harness::frames(&mut h, 3);
+        let app = h.state();
+        let opened = match group {
+            "Clipboard" => app.session.view.clipboard_pane,
+            "Styles" => app.session.view.styles_pane,
+            _ => app.dialog_host.open_dialogs().iter().any(|d| d.key.as_ref().is_some_and(|key| key.eq_ignore_ascii_case(group))),
+        };
+        assert!(opened, "{badge} should open {group}");
+        assert!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty(), "the letters stay out of the document");
+    }
+}
+
 /// #6461: the Text Highlight Color KeyTip does what a click on the button does: at a caret it
 /// turns highlighter mode on, rather than setting a colour for what is typed next.
 #[test]
