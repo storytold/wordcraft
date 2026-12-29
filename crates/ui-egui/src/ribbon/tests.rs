@@ -2031,6 +2031,60 @@ fn table_design_menu_buttons_enabled_in_table() {
     assert!(!table_button_disabled(&h, "Borders"), "Borders button should be enabled in table");
 }
 
+/// The text in each cell icon moves towards the edge named by the button. Render the ribbon:
+/// the runtime icon names escape the registry's literal-name check, and the lines are inside the SVG texture.
+#[test]
+fn cell_alignment_icons_show_where_the_text_goes() {
+    let _gpu = crate::table_resize::tests::gpu_turn();
+    let mut h = table_tab_harness("Table Layout", false);
+    for theme in ["light", "dark"] {
+        h.state_mut().run("ui.theme", json!({"value": theme})).unwrap();
+        crate::test_harness::frames(&mut h, 4);
+        let image = h.render().unwrap();
+        // Half the theme accent's colour spread keeps antialiased strokes but excludes the faint tint and neutral outline.
+        let spread = |[r, g, b, _]: [u8; 4]| r.max(g).max(b) - r.min(g).min(b);
+        let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+        let threshold = spread(craft::ui::style::rgba_color(env.tokens.color.accent.solid).to_array()) / 2;
+        let line_offsets = |label: &str| {
+            let button = h.get_by_role_and_label(egui::accesskit::Role::Button, label).rect() * h.ctx.pixels_per_point();
+            // Consecutive rows of accent pixels belong to the same text line.
+            let mut lines: Vec<egui::Rect> = Vec::new();
+            for y in button.top() as u32..button.bottom() as u32 {
+                for x in button.left() as u32..button.right() as u32 {
+                    if spread(image.get_pixel(x, y).0) <= threshold {
+                        continue;
+                    }
+                    let p = egui::pos2(x as f32, y as f32);
+                    if lines.last().is_none_or(|line| p.y > line.bottom() + 1.0) {
+                        lines.push(egui::Rect::NOTHING);
+                    }
+                    lines.last_mut().unwrap().extend_with(p);
+                }
+            }
+            let [first, second] = lines.as_slice() else {
+                panic!("{theme}: expected two text lines in {label}, got {lines:?}");
+            };
+            [first.center() - button.center(), second.center() - button.center()]
+        };
+        let grid = [
+            ["Align Top Left", "Align Top Center", "Align Top Right"],
+            ["Align Center Left", "Align Center", "Align Center Right"],
+            ["Align Bottom Left", "Align Bottom Center", "Align Bottom Right"],
+        ]
+        .map(|row| row.map(line_offsets));
+        for line in [0, 1] {
+            let offsets = grid.map(|row| row.map(|pair| pair[line]));
+            for [left, middle, right] in offsets {
+                assert!(left.x < middle.x && middle.x < right.x, "{theme}: text should move right across each row: {offsets:?}");
+            }
+            for column in [0, 1, 2] {
+                let [top, middle, bottom] = offsets.map(|row| row[column]);
+                assert!(top.y < middle.y && middle.y < bottom.y, "{theme}: text should move down each column: {offsets:?}");
+            }
+        }
+    }
+}
+
 /// With an active, unprotected table the Table Layout buttons are enabled and open their menus
 /// (the controls for the shut-menu checks under protection).
 #[test]

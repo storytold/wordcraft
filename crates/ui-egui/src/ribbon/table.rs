@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use craft::behavior::{Codec, ColumnWidth, EditEvent, EditEvents, IconId, Mixed, NumberCodec};
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
@@ -322,7 +324,8 @@ pub(super) fn table_layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             ] {
                 Row::new().show(ui, |ui, _| {
                     for (v, tip) in line {
-                        IconButton::command(IconId::new("cellAlign"), CommandRef::with_params("table.cellAlign", json!({"value": v})))
+                        let icon = IconId::from(Cow::Owned(format!("cellAlign.{v}")));
+                        IconButton::command(icon, CommandRef::with_params("table.cellAlign", json!({"value": v})))
                             .label(tl!(tip).to_string())
                             .tooltip(tl!(tip).to_string())
                             .show(ui);
