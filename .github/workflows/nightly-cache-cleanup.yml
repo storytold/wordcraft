@@ -1,7 +1,7 @@
 name: Nightly cache cleanup
 
 # The FreeBSD and Windows ARM64 runs save up to 3 GB of build caches that their next run almost never
-# finds, and GitHub keeps 10 GB for the whole repository: they push out caches that pull requests
+# finds, and GitHub keeps 20 GB for the whole repository: they push out caches that pull requests
 # need. This deletes them as soon as such a run ends; the runs themselves stay as they are. FreeBSD's
 # system image (`freebsd-15…`) is found every night and stays. Started by hand, it clears what is there.
 on:

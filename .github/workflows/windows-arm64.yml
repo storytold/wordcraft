@@ -6,7 +6,7 @@ name: Windows ARM64
 
 # On pushes to `release`, so before a release ships, and on PRs that change the Windows packaging
 # itself. Not nightly: release.yml's nightly dry run already builds and packages ARM64 from main, and
-# a scheduled run here saved a 2 GB Cargo cache in the 10 GB that pull requests need.
+# a scheduled run here saved a 2 GB Cargo cache in the space that pull requests need.
 on:
   push:
     branches: [release]
