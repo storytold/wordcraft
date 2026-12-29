@@ -1,6 +1,6 @@
 //! Table Layout › Draw: Draw Table and Eraser. A pen stroke on a page either draws a new one-cell
 //! table (a rectangle outside any table) or splits the cells a straight line crosses; the eraser
-//! removes the border nearest a point by merging the two cells beside it. Coordinates are page
+//! merges cells at a divider or hides an outside border. Coordinates are page
 //! points, like the layout's; the app turns the pen and eraser on as canvas modes and sends each
 //! finished stroke or click here, so every stroke is one undo step.
 
@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"page": n, "x0": pt, "y0": pt, "x1": pt, "y1": pt, "story"?: StoryRef} (a pen stroke in page points, 0-based page: a rectangle at least 12 pt each way outside any table inserts a one-cell table of that size at the paragraph under its start; a straight vertical or horizontal line inside a table splits the cells it crosses there. In the app the button turns the pen on.)"#,
         ),
         CommandSpec::new("table.eraser", "Eraser", "Table Layout › Draw", eraser).params(
-            r#"{"page": n, "x": pt, "y": pt} (removes the border between two cells within 4 pt of the point: cells that make one rectangle merge, including cells merged down the same rows; otherwise the border is hidden along the whole edge. In the app the button turns the eraser on.)"#,
+            r#"{"page": n, "x": pt, "y": pt} (removes a border within 4 pt of the point. A divider takes precedence and merges the cells when they make one rectangle, including cells merged down the same rows. Otherwise it hides the divider or the outside edge of the cell. In the app the button turns the eraser on.)"#,
         ),
     ]
 }
@@ -443,18 +443,22 @@ fn finish(s: &mut Session, story: StoryRef, tp: &Path, r: usize, c: usize) -> Cm
     sel_result(s)
 }
 
-/// What the eraser would remove at a point: the border's two ends (page points) and the merge.
+/// What the eraser would remove at a point: the border's two ends (page points) and the edit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EraseTarget {
     pub from: (f32, f32),
     pub to: (f32, f32),
     story: StoryRef,
     table: Path,
-    /// (row, cell) of the cell left of / above the border.
+    /// The cell to edit, or the first of two that share a divider.
     first: (usize, usize),
-    /// (row, cell) of the cell right of / below it.
-    second: (usize, usize),
-    across: bool,
+    action: Erase,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Erase {
+    Between { second: (usize, usize), across: bool },
+    Outside { vertical: bool, line: usize, range: (usize, usize) },
 }
 
 /// The border between two cells nearest page point (`x`, `y`), within [`ERASER_REACH`].
@@ -484,8 +488,7 @@ pub fn erase_target(l: &DocLayout, page: usize, x: f32, y: f32) -> Option<EraseT
                 story: a.story,
                 table: a.table.clone(),
                 first: (a.row, a.cell),
-                second: (b.row, b.cell),
-                across: true,
+                action: Erase::Between { second: (b.row, b.cell), across: true },
             };
             offer((x - ar).abs(), a.table.0.len(), e);
         }
@@ -502,13 +505,79 @@ pub fn erase_target(l: &DocLayout, page: usize, x: f32, y: f32) -> Option<EraseT
                 story: a.story,
                 table: a.table.clone(),
                 first: (a.row, a.cell),
-                second: (b.row, b.cell),
-                across: false,
+                action: Erase::Between { second: (b.row, b.cell), across: false },
             };
             offer((y - ab).abs(), a.table.0.len(), e);
         }
     }
     best.map(|b| b.2)
+}
+
+/// Preview and command share one hit test. A divider takes precedence at a junction, so
+/// clicking near its end still merges the cells. Only a visible outside edge can be hidden.
+pub fn eraser_hit(l: &DocLayout, doc: &wordcraft_doc::Document, page: usize, x: f32, y: f32) -> Option<EraseTarget> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    if let Some(inner) = erase_target(l, page, x, y) {
+        return Some(inner);
+    }
+    let mut best: Option<(f32, EraseTarget)> = None;
+    for it in &l.pages.get(page)?.items {
+        let Placed::Cell { rect, covered: false, table, row, cell, story, .. } = it else { continue };
+        let (r, c) = (*row, *cell);
+        let (left, right, top, bottom) = (rect.x, rect.right(), rect.y, rect.bottom());
+        let near_v = (top..=bottom).contains(&y) && (x - left).abs().min((x - right).abs()) <= ERASER_REACH;
+        let near_h = (left..=right).contains(&x) && (y - top).abs().min((y - bottom).abs()) <= ERASER_REACH;
+        if !near_v && !near_h {
+            continue;
+        }
+        let Some(t) = doc.table(*story, table) else { continue };
+        let Some(row) = t.rows.get(r) else { continue };
+        let a = logical(t, r, c);
+        let borders = wordcraft_layout::cell_borders(doc, t, r, c);
+        let mut offer = |d: f32, from, to, border: Option<wordcraft_doc::props::Border>, action| {
+            if d <= ERASER_REACH
+                && border.is_some_and(|b| b.is_visible())
+                && best.as_ref().is_none_or(|(bd, e)| d < *bd || (d == *bd && table.0.len() > e.table.0.len()))
+            {
+                best = Some((d, EraseTarget { from, to, story: *story, table: table.clone(), first: (r, c), action }));
+            }
+        };
+        // In a right-to-left table the first cell and its logical left border are on the right.
+        let (start, end) = if t.props.bidi_visual { (right, left) } else { (left, right) };
+        if near_v && c == 0 {
+            offer(
+                (x - start).abs(),
+                (start, top),
+                (start, bottom),
+                borders.left,
+                Erase::Outside { vertical: true, line: a.g0, range: (a.top, a.bot) },
+            );
+        }
+        if near_v && c + 1 == row.cells.len() {
+            offer((x - end).abs(), (end, top), (end, bottom), borders.right, Erase::Outside { vertical: true, line: a.g1, range: (a.top, a.bot) });
+        }
+        if near_h && r == 0 {
+            offer((y - top).abs(), (left, top), (right, top), borders.top, Erase::Outside { vertical: false, line: 0, range: (a.g0, a.g1) });
+        }
+        if near_h && a.bot + 1 == t.rows.len() {
+            // A vertical merge draws its bottom border from its final continuation.
+            let border = if a.bot == r {
+                borders.bottom
+            } else {
+                t.cell_at_grid(a.bot, a.g0).and_then(|i| wordcraft_layout::cell_borders(doc, t, a.bot, i).bottom)
+            };
+            offer(
+                (y - bottom).abs(),
+                (left, bottom),
+                (right, bottom),
+                border,
+                Erase::Outside { vertical: false, line: t.rows.len(), range: (a.g0, a.g1) },
+            );
+        }
+    }
+    best.map(|(_, e)| e)
 }
 
 fn eraser(s: &mut Session, v: &Value) -> CmdResult {
@@ -518,16 +587,23 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
     if l.pages.get(page).is_none() {
         return Err(CmdError::Params(format!("no page {page}")));
     }
-    let e = erase_target(&l, page, x, y).ok_or_else(|| CmdError::Failed("there's no border between two cells there".into()))?;
+    let e = eraser_hit(&l, &s.doc, page, x, y).ok_or_else(|| CmdError::Failed("There is no table border there.".into()))?;
     let (story, tp) = (e.story, e.table.clone());
     let t = s.doc.table_mut(story, &tp)?;
-    let ((r, c), (r2, c2)) = (e.first, e.second);
+    let (r, c) = e.first;
+    let ((r2, c2), across) = match e.action {
+        Erase::Between { second, across } => (second, across),
+        Erase::Outside { vertical, line, range } => {
+            hide_edge(t, vertical, line, range);
+            return finish(s, story, &tp, r, c);
+        }
+    };
     let cell = |t: &Table, r: usize, c: usize| t.rows.get(r).and_then(|row| row.cells.get(c)).map(|x| (x.props.vmerge, x.span()));
     let (Some((_, sa)), Some((vb, sb))) = (cell(t, r, c), cell(t, r2, c2)) else {
         return Err(CmdError::Failed("the cells aren't there any more".into()));
     };
     let (la, lb) = (logical(t, r, c), logical(t, r2, c2));
-    if e.across {
+    if across {
         // Both sides merged down the same rows (or plain single cells): they become one cell.
         if let Some(rows) = aligned_rows(t, &la, &lb) {
             let ci0 = t.cell_at_grid(rows.0, la.g0).unwrap_or(0);
@@ -652,6 +728,60 @@ mod tests {
         let (top, low) = (cell_rect(&mut s, 0, 1), cell_rect(&mut s, 1, 1));
         assert!((top.h - 25.0).abs() < 0.5 && (top.y - a.y).abs() < 0.01, "{top:?}");
         assert!((low.bottom() - a.bottom()).abs() < 0.5, "the pair keeps the row's height: {low:?} vs {a:?}");
+    }
+
+    #[test]
+    fn erasing_an_outside_border_hides_just_that_edge_even_on_a_one_cell_table() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        s.run("text.insert", &json!({"text":"Keep me"})).unwrap();
+        let before = s.doc.clone();
+        let blocks = first_table(&s).rows[0].cells[0].blocks.clone();
+        let r = cell_rect(&mut s, 0, 0);
+        let (x, y) = (r.x + r.w / 2.0, r.y - 0.5);
+        let click = json!({"page":0, "x":x, "y":y});
+        s.run("table.eraser", &click).unwrap();
+        let t = first_table(&s);
+        assert_eq!(t.rows[0].cells[0].blocks, blocks);
+        let borders = wordcraft_layout::cell_borders(&s.doc, &t, 0, 0);
+        assert!(!borders.top.unwrap().is_visible());
+        assert!(borders.bottom.unwrap().is_visible() && borders.left.unwrap().is_visible() && borders.right.unwrap().is_visible());
+        assert!(s.run("table.eraser", &click).is_err(), "the hidden border is no longer a target");
+        assert!(s.undo());
+        assert_eq!(s.doc, before);
+    }
+
+    #[test]
+    fn erasing_an_outside_border_respects_right_to_left_cells_and_neighbouring_rows() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+        s.run("table.rtl", &json!({"value":true})).unwrap();
+        let r = cell_rect(&mut s, 0, 0);
+        s.run("table.eraser", &json!({"page":0,"x":r.right(), "y":r.y + r.h / 2.0})).unwrap();
+        let t = first_table(&s);
+        let borders = wordcraft_layout::CellBorders::new(&s.doc, &t);
+        assert!(!borders.of(0, 0).left.unwrap().is_visible(), "start edge is on the right");
+        assert!(borders.of(0, 0).right.unwrap().is_visible());
+        assert!(borders.of(1, 0).left.unwrap().is_visible());
+    }
+
+    #[test]
+    fn erasing_an_outside_border_below_a_vertical_merge_uses_its_last_row() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+        let r = cell_rect(&mut s, 0, 0);
+        let x = r.x + r.w / 2.0;
+        s.run("table.eraser", &json!({"page":0,"x":x, "y":r.bottom()})).unwrap();
+        let merged = cell_rect(&mut s, 0, 0);
+        let y = merged.bottom();
+        let hit = eraser_hit(&s.layout(), &s.doc, 0, x, y).unwrap();
+        assert_eq!((hit.from, hit.to), ((merged.x, y), (merged.right(), y)));
+        s.run("table.eraser", &json!({"page":0,"x":x,"y":y})).unwrap();
+        let t = first_table(&s);
+        let borders = wordcraft_layout::CellBorders::new(&s.doc, &t);
+        assert!(!borders.of(1, 0).bottom.unwrap().is_visible());
+        assert!(borders.of(1, 1).bottom.unwrap().is_visible());
+        assert_eq!(t.rows[1].cells[0].props.vmerge, VMerge::Continue);
     }
 
     /// Erasing a horizontal border merges the cells into one laid-out cell (#640): the lower
