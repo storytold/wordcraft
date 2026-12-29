@@ -501,7 +501,7 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
             None if from_queue => None,
             None => sheet.and_then(|(w, h)| wordcraft_geom::paper_name(w, h)),
         };
-        if let Some(media) = queue_media.or_else(|| named.as_deref().and_then(cups_media)) {
+        if let Some(media) = queue_media.or_else(|| named.and_then(cups_media)) {
             print_options.push(("media".into(), media));
         }
         if is_landscape {
