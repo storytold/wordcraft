@@ -603,7 +603,7 @@ impl ObjectGesture {
         // Under the pointer, so in view: the selection is not followed like a caret (#5602).
         let _ = app.run_keep_view("select.range", json!({"anchor": pos, "focus": end}));
         // A header/footer picture repeats on every page: select the copy clicked, as `select_at` does.
-        app.session.page_hint = object.page;
+        app.session.set_page_hint(object.page);
         if selected(app).is_none() {
             return Some(Self::inert());
         }
@@ -939,7 +939,7 @@ pub fn select_at(app: &mut WordApp, layout: &DocLayout, body: &PageBody, at: Pos
     }
     // A header/footer picture repeats on every page: its frame belongs on the page clicked, not
     // the one last edited.
-    app.session.page_hint = object.page;
+    app.session.set_page_hint(object.page);
     true
 }
 
