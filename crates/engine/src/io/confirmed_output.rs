@@ -310,6 +310,23 @@ mod native {
         })
     }
 
+    // On a filesystem without hard links, a successor may have removed
+    // the only name after publication. Snapshot through the held descriptor,
+    // never through the successor. Bound the copy even if a writer appends.
+    fn snapshot_displaced(mut file: &File, stage: &Path) -> io::Result<()> {
+        use std::io::{Read, Seek};
+        let length = file.metadata()?.len();
+        file.rewind()?;
+        let mut snapshot = OpenOptions::new().write(true).create_new(true).mode(0o600).open(stage)?;
+        if snapshot.metadata()?.mode() & 0o077 != 0 {
+            return Err(io::Error::other("Cannot keep the recovery copy private"));
+        }
+        if io::copy(&mut file.take(length), &mut snapshot)? != length {
+            return Err(io::Error::other("The provisional file changed during recovery"));
+        }
+        snapshot.sync_all()
+    }
+
     pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<DocumentFile> {
         publish_checked(path, bytes, captured, |_| Ok(()), || Ok(()))
     }
@@ -366,7 +383,7 @@ mod native {
         // New documents inherit the normal creation mode, umask and default ACL.
         // The directory keeps the contents private throughout preparation.
         let mode = if private_output || permissions.is_some() { 0o600 } else { 0o666 };
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary)?;
+        let mut file = OpenOptions::new().read(captured.entry.is_none()).write(true).create_new(true).mode(mode).open(&temporary)?;
         let owned = identity(&file.metadata()?);
         // Once published, the inode can have other writers even after a
         // rollback. Never unlink its last private name on a failed save.
@@ -434,7 +451,16 @@ mod native {
                     move_exclusive(&temporary, &target)?;
                 }
                 if !selected() {
-                    withdraw_new(&target, &temporary, owned)?;
+                    let withdrawal = withdraw_new(&target, &temporary, owned);
+                    if !owns(&temporary, owned) && !owns(&target, owned) {
+                        let snapshot = temporary.with_file_name("provisional");
+                        let location = recovery_path(&snapshot);
+                        snapshot_displaced(&file, &snapshot).map_err(|error| {
+                            io::Error::other(format!("The output changed. Could not finish recovery at {}: {error}", location.display()))
+                        })?;
+                        return Err(io::Error::other(format!("The output changed. A provisional snapshot was kept at {}", location.display())));
+                    }
+                    withdrawal?;
                     return Err(io::Error::other("The selected output changed during publication"));
                 }
             }
@@ -857,6 +883,39 @@ mod native {
             withdraw_new(&target, &stage, owned).unwrap();
             assert!(!target.exists());
             assert_eq!(fs::read(&stage).unwrap(), b"late edit");
+        }
+
+        #[test]
+        fn a_successor_after_exclusive_publication_keeps_a_snapshot_of_late_edits() {
+            let root = Fixture::new();
+            let path = root.path("copy");
+            let captured = capture(&path).unwrap();
+            let stage = std::cell::OnceCell::new();
+            let error = publish_with_hooks(
+                &path,
+                b"ours",
+                &captured,
+                |p| {
+                    stage.set(fs::canonicalize(p)?).unwrap();
+                    Ok(())
+                },
+                || Ok(()),
+                || {
+                    // Model the consumed stage on a hard-link capable mount too.
+                    let temporary = stage.get().unwrap();
+                    if temporary.exists() {
+                        fs::remove_file(temporary).unwrap();
+                    }
+                    fs::write(&path, b"late edit").unwrap();
+                    fs::remove_file(&path).unwrap();
+                    fs::write(&path, b"successor").unwrap();
+                },
+            )
+            .unwrap_err();
+            let snapshot = stage.get().unwrap().with_file_name("provisional");
+            assert!(error.to_string().contains(&snapshot.display().to_string()), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), b"successor");
+            assert_eq!(fs::read(&snapshot).unwrap(), b"late edit");
         }
 
         #[test]

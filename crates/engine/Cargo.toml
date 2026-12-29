@@ -55,6 +55,11 @@ chrono = { workspace = true, features = ["clock"] }
 # Speech Dispatcher's wire framing for Read Aloud (speech/ssip.rs).
 craft-ssip = { workspace = true }
 
+# Linux casefold directories compare canonically equivalent names, not just lowercase letters.
+[target.'cfg(target_os = "linux")'.dependencies]
+caseless = "0.2"
+unicode-normalization = "0.1"
+
 [target.'cfg(unix)'.dependencies]
 # O_NONBLOCK, so a path swapped for a named pipe can't block `open` (#3666).
 libc = { workspace = true }

@@ -1632,18 +1632,28 @@ fn missing_export_alias(output: &std::path::Path, source: &std::path::Path) -> b
     place(output).is_some_and(|wanted| place(source) == Some(wanted))
 }
 
-// Case folding can be enabled per directory on ext4 and F2FS. FAT and
-// exFAT fold names without that flag. Do not create a probe in the folder.
+// Inspect the actual folder without creating a probe file. When we lack
+// permission to inspect it, conservatively compare canonical caseless names.
 #[cfg(target_os = "linux")]
-fn folds_export_names(parent: &std::path::Path) -> bool {
+fn missing_export_name(parent: &std::path::Path, name: &str) -> String {
+    use caseless::Caseless;
     use std::os::unix::fs::OpenOptionsExt;
+    use unicode_normalization::UnicodeNormalization;
     const FS_CASEFOLD_FL: u32 = 0x4000_0000;
     const EXFAT_SUPER_MAGIC: u32 = 0x2011_bab0;
+    let canonical = || name.nfd().default_case_fold().nfd().collect();
     let Ok(dir) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(parent) else {
-        return true;
+        return canonical();
     };
-    rustix::fs::ioctl_getflags(&dir).is_ok_and(|flags| flags.bits() & FS_CASEFOLD_FL != 0)
-        || rustix::fs::fstatfs(&dir).is_ok_and(|stat| matches!(stat.f_type as u32, 0x4d44 | EXFAT_SUPER_MAGIC))
+    // VFAT can report FS_CASEFOLD_FL too, but does not apply ext4's
+    // canonical decomposition or full Unicode folding.
+    if rustix::fs::fstatfs(&dir).is_ok_and(|stat| matches!(stat.f_type as u32, 0x4d44 | EXFAT_SUPER_MAGIC)) {
+        name.to_lowercase()
+    } else if rustix::fs::ioctl_getflags(&dir).is_ok_and(|flags| flags.bits() & FS_CASEFOLD_FL != 0) {
+        canonical()
+    } else {
+        name.to_owned()
+    }
 }
 
 /// Where the missing file `path` leads to would be: its folder's identity and its name, optionally
@@ -1653,9 +1663,11 @@ fn folds_export_names(parent: &std::path::Path) -> bool {
 fn missing_file_place(path: &std::path::Path, fold: bool) -> Option<((u64, u64), String)> {
     let place = |p: &std::path::Path| {
         let folder = crate::file_access::file_identity(p.parent()?).ok()?;
-        #[cfg(target_os = "linux")]
-        let fold = fold || folds_export_names(p.parent()?);
         let name = p.file_name()?.to_string_lossy();
+        #[cfg(target_os = "linux")]
+        if !fold {
+            return Some((folder, missing_export_name(p.parent()?, &name)));
+        }
         Some((folder, if fold { name.to_lowercase() } else { name.into_owned() }))
     };
     let mut at = std::path::absolute(path).ok()?;
