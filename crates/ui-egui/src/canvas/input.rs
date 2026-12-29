@@ -27,6 +27,7 @@ impl MouseDrag {
     fn update(&mut self, pointer: &ToolPointer, hit: &Pos) -> bool {
         // Screen points per second. Separate thresholds avoid flicker near the switch.
         // Edge scrolling under a stationary mouse should keep the last mode.
+        let was_words = self.words;
         let distance = pointer.pos.distance(self.point);
         let dt = pointer.time - self.time;
         if distance > 0.0 && dt > 0.0 {
@@ -35,12 +36,27 @@ impl MouseDrag {
         }
         self.point = pointer.pos;
         self.time = pointer.time;
+        // The pointer can slow down inside the same glyph. Recompute the
+        // selection when switching back to the exact unsnapped endpoint.
         if self.hit == *hit {
-            return false;
+            return was_words != self.words;
         }
         self.hit = hit.clone();
         true
     }
+}
+
+#[test]
+fn mouse_drag_reapplies_the_endpoint_when_speed_changes_over_the_same_glyph() {
+    let anchor = Pos::body(0, 0);
+    let hit = Pos::body(0, 4);
+    let mut drag = MouseDrag { anchor: anchor.clone(), hit: anchor, point: Pos2::ZERO, time: 0.0, words: false };
+    let sample = |x, time| ToolPointer::new(Pos2::new(x, 0.0), craft::behavior::PointerButton::Primary, time);
+    assert!(drag.update(&sample(20.0, 0.01), &hit));
+    assert!(drag.words);
+    assert!(drag.update(&sample(21.0, 0.06), &hit));
+    assert!(!drag.words);
+    assert!(!drag.update(&sample(22.0, 0.11), &hit));
 }
 
 /// See [`CanvasState::unit_drag`].
