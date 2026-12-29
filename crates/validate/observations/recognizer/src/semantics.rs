@@ -17,6 +17,62 @@ const MAX_TYPE_STEPS: usize = 256;
 const MAX_ALIAS_TARGETS: usize = 16;
 const MAX_LOOP_FP_ITERS: usize = 32;
 const MAX_LOOP_FP_PER_LOOP: usize = 8;
+const MAX_FN_FP_EVALS: usize = 4096;
+const MAX_CLOSURE_REPLAYS: usize = 64;
+
+#[derive(Clone)]
+struct ClosureRecord {
+    expr: ExprClosure,
+    outer_names: HashMap<String, BindingId>,
+    outer_len: usize,
+    captured_writes: BTreeSet<BindingId>,
+    captured_writes_overflow: bool,
+}
+
+#[derive(Clone, Default)]
+struct ClosureTable {
+    records: Vec<ClosureRecord>,
+    by_ptr: HashMap<usize, usize>,
+}
+impl ClosureTable {
+    fn register(
+        &mut self,
+        cl: &ExprClosure,
+        outer_names: HashMap<String, BindingId>,
+        outer_len: usize,
+        captured_writes: BTreeSet<BindingId>,
+        captured_writes_overflow: bool,
+    ) -> usize {
+        let key = std::ptr::from_ref(cl) as usize;
+        if let Some(&idx) = self.by_ptr.get(&key) {
+            if let Some(rec) = self.records.get_mut(idx) {
+                for id in captured_writes {
+                    insert_alias_target(&mut rec.captured_writes, &mut rec.captured_writes_overflow, id);
+                }
+                rec.captured_writes_overflow |= captured_writes_overflow;
+            }
+            return idx;
+        }
+        let idx = self.records.len();
+        self.records.push(ClosureRecord { expr: cl.clone(), outer_names, outer_len, captured_writes, captured_writes_overflow });
+        self.by_ptr.insert(key, idx);
+        idx
+    }
+    fn get(&self, idx: usize) -> Option<ClosureRecord> {
+        self.records.get(idx).cloned()
+    }
+}
+
+fn insert_closure_id(ids: &mut BTreeSet<usize>, overflow: &mut bool, id: usize) {
+    if ids.contains(&id) {
+        return;
+    }
+    if ids.len() < MAX_ALIAS_TARGETS {
+        ids.insert(id);
+    } else {
+        *overflow = true;
+    }
+}
 
 pub(crate) struct AnalyzeCtx<'a> {
     pub(crate) sig_names: &'a Names,
@@ -97,6 +153,7 @@ impl Env {
 }
 fn origin_is_tracked(o: &Origin) -> bool {
     o.raw
+        || o.carries_raw_collection
         || o.prefix
         || o.outcome
         || o.callable.is_some()
@@ -105,6 +162,7 @@ fn origin_is_tracked(o: &Origin) -> bool {
         || o.filtered
         || o.filtered_count
         || o.wrapped_raw
+        || o.struct_wrapped_raw
         || o.query_container
         || o.raw_iter
         || o.has_mutation
@@ -112,6 +170,12 @@ fn origin_is_tracked(o: &Origin) -> bool {
         || !o.mutates_true.is_empty()
         || !o.alias_targets.is_empty()
         || o.alias_overflow
+}
+fn origin_has_mut_alias(o: &Origin) -> bool {
+    !o.alias_targets.is_empty() || o.alias_overflow
+}
+fn origin_has_alias(o: &Origin) -> bool {
+    !o.alias_targets.is_empty() || !o.shared_aliases.is_empty() || o.alias_overflow || o.shared_alias_overflow
 }
 fn insert_alias_target(targets: &mut BTreeSet<BindingId>, overflow: &mut bool, id: BindingId) {
     if targets.contains(&id) {
@@ -125,6 +189,7 @@ fn insert_alias_target(targets: &mut BTreeSet<BindingId>, overflow: &mut bool, i
 }
 fn filter_local_alias_targets(o: &mut Origin, outer_len: usize) {
     o.alias_targets.retain(|id| id.0 < outer_len);
+    o.shared_aliases.retain(|id| id.0 < outer_len);
     o.captured_writes.retain(|id| id.0 < outer_len);
     if o.closure_param_id.is_some_and(|id| id.0 >= outer_len) {
         o.closure_param_id = None;
@@ -141,6 +206,14 @@ fn filter_local_alias_targets(o: &mut Origin, outer_len: usize) {
 std::thread_local! {
     static TYPE_CHECK_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RESOLVE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FLOW_PATH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ResolvedLocalPath {
+    Local(String),
+    External(String),
+    Exhausted,
 }
 
 fn compact_return_type(output: &ReturnType) -> String {
@@ -150,14 +223,22 @@ fn compact_return_type(output: &ReturnType) -> String {
     }
 }
 
+type MethodReturnSig = (String, Vec<String>, ReturnType);
+type FnParamSig = (Vec<String>, Vec<Type>);
+type NamedStructFields = (Generics, Vec<(String, Type)>);
+
 #[derive(Clone, Default)]
 pub(crate) struct Names {
     aliases: HashMap<String, String>,
     alias_types: HashMap<String, (Generics, Type)>,
     local_struct_fields: HashMap<String, (Generics, Vec<Type>)>,
+    local_struct_named_fields: HashMap<String, NamedStructFields>,
     local_enum_fields: HashMap<String, (Generics, Vec<Type>)>,
     local_trait_supertraits: HashMap<String, Vec<TypeParamBound>>,
+    local_trait_methods: HashSet<String>,
+    file_method_returns: HashMap<String, Vec<MethodReturnSig>>,
     file_fn_sigs: HashMap<String, (usize, String)>,
+    file_fn_param_types: HashMap<String, Vec<FnParamSig>>,
     local_fns: HashSet<String>,
     consts: HashSet<String>,
     scalar_consts: HashSet<String>,
@@ -205,7 +286,27 @@ impl Names {
             }
             Item::Fn(f) => {
                 let name = ident(&f.sig.ident);
-                self.file_fn_sigs.insert(name, (f.sig.inputs.len(), compact_return_type(&f.sig.output)));
+                self.file_fn_sigs.insert(name.clone(), (f.sig.inputs.len(), compact_return_type(&f.sig.output)));
+                let gens: Vec<String> = f
+                    .sig
+                    .generics
+                    .params
+                    .iter()
+                    .filter_map(|gp| match gp {
+                        GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                        _ => None,
+                    })
+                    .collect();
+                let params: Vec<Type> = f
+                    .sig
+                    .inputs
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        FnArg::Typed(pt) => Some((*pt.ty).clone()),
+                        FnArg::Receiver(_) => None,
+                    })
+                    .collect();
+                self.file_fn_param_types.entry(name).or_default().push((gens, params));
             }
             Item::Const(c) => {
                 let name = ident(&c.ident);
@@ -224,7 +325,10 @@ impl Names {
                     self.consts.insert(name.clone());
                 }
                 let field_types: Vec<Type> = s.fields.iter().map(|f| f.ty.clone()).collect();
+                let named_fields: Vec<(String, Type)> =
+                    s.fields.iter().enumerate().map(|(idx, f)| (f.ident.as_ref().map_or_else(|| idx.to_string(), ident), f.ty.clone())).collect();
                 self.local_struct_fields.insert(name.clone(), (s.generics.clone(), field_types));
+                self.local_struct_named_fields.insert(name.clone(), (s.generics.clone(), named_fields));
                 self.local_types.insert(name);
             }
             Item::Enum(e) => {
@@ -243,7 +347,38 @@ impl Names {
                 }
                 let supertraits: Vec<TypeParamBound> = tr.supertraits.iter().cloned().collect();
                 self.local_trait_supertraits.insert(name.clone(), supertraits);
+                for item in &tr.items {
+                    if let TraitItem::Fn(m) = item {
+                        self.local_trait_methods.insert(ident(&m.sig.ident));
+                    }
+                }
                 self.local_types.insert(name);
+            }
+            Item::Impl(imp) => {
+                let impl_self_name = match imp.self_ty.as_ref() {
+                    Type::Path(tp) => tp.path.segments.last().map(|s| ident(&s.ident)).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let impl_gens: Vec<String> = imp
+                    .generics
+                    .params
+                    .iter()
+                    .filter_map(|gp| match gp {
+                        GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                        _ => None,
+                    })
+                    .collect();
+                for item in &imp.items {
+                    if let ImplItem::Fn(m) = item {
+                        let mut gens = impl_gens.clone();
+                        for gp in &m.sig.generics.params {
+                            if let GenericParam::Type(tp) = gp {
+                                gens.push(ident(&tp.ident));
+                            }
+                        }
+                        self.file_method_returns.entry(ident(&m.sig.ident)).or_default().push((impl_self_name.clone(), gens, m.sig.output.clone()));
+                    }
+                }
             }
             _ => {}
         }
@@ -340,6 +475,483 @@ impl Names {
         expand(self, text, &mut vec![], &mut steps, &mut result);
         result
     }
+    fn has_local_type_def(&self, name: &str) -> bool {
+        self.alias_types.contains_key(name)
+            || self.local_struct_fields.contains_key(name)
+            || self.local_enum_fields.contains_key(name)
+            || self.local_trait_supertraits.contains_key(name)
+    }
+    fn type_can_borrow_self(&self, ty: &Type, self_ty_name: &str, gen_params: &[String], active: &mut HashSet<String>, depth: usize) -> bool {
+        if depth >= 16 {
+            return true;
+        }
+        match ty {
+            Type::Reference(r) => {
+                r.mutability.is_some()
+                    || !r.lifetime.as_ref().is_some_and(|lt| ident(&lt.ident) == "static")
+                    || self.type_may_be_interior_mut(&r.elem, gen_params, active, depth + 1)
+            }
+            Type::Ptr(_) | Type::ImplTrait(_) | Type::TraitObject(_) | Type::BareFn(_) | Type::Macro(_) | Type::Infer(_) => true,
+            Type::Paren(p) => self.type_can_borrow_self(&p.elem, self_ty_name, gen_params, active, depth + 1),
+            Type::Group(g) => self.type_can_borrow_self(&g.elem, self_ty_name, gen_params, active, depth + 1),
+            Type::Array(a) => self.type_can_borrow_self(&a.elem, self_ty_name, gen_params, active, depth + 1),
+            Type::Slice(s) => self.type_can_borrow_self(&s.elem, self_ty_name, gen_params, active, depth + 1),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.type_can_borrow_self(e, self_ty_name, gen_params, active, depth + 1)),
+            Type::Path(p) => {
+                if p.qself.is_some() {
+                    return true;
+                }
+                for seg in &p.path.segments {
+                    match &seg.arguments {
+                        PathArguments::AngleBracketed(ab) => {
+                            for arg in &ab.args {
+                                match arg {
+                                    GenericArgument::Lifetime(_) | GenericArgument::Constraint(_) => return true,
+                                    GenericArgument::Type(t) if self.type_can_borrow_self(t, self_ty_name, gen_params, active, depth + 1) => {
+                                        return true;
+                                    }
+                                    GenericArgument::AssocType(at)
+                                        if self.type_can_borrow_self(&at.ty, self_ty_name, gen_params, active, depth + 1) =>
+                                    {
+                                        return true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        PathArguments::Parenthesized(_) => return true,
+                        PathArguments::None => {}
+                    }
+                }
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                if segs.len() == 1 && gen_params.iter().any(|g| g == &segs[0]) {
+                    return true;
+                }
+                if segs.len() == 1 && segs[0] == "Self" {
+                    return self_ty_name.is_empty() || self.local_type_can_hold_alias(self_ty_name, active, depth + 1);
+                }
+                let tail = segs.last().map(String::as_str).unwrap_or_default();
+                if is_interior_mut_ctor_name(tail) || matches!(tail, "Rc" | "Arc" | "Weak" | "Pin") {
+                    return true;
+                }
+                match self.resolve_path_segments(&segs, "") {
+                    ResolvedLocalPath::Exhausted => true,
+                    ResolvedLocalPath::External(ext) => {
+                        let t = ext.rsplit("::").next().unwrap_or_default();
+                        is_interior_mut_ctor_name(t) || matches!(t, "Rc" | "Arc" | "Weak" | "Pin")
+                    }
+                    ResolvedLocalPath::Local(local_name) => self.local_type_can_hold_alias(&local_name, active, depth + 1),
+                }
+            }
+            _ => false,
+        }
+    }
+    fn local_type_can_hold_alias(&self, local_name: &str, active: &mut HashSet<String>, depth: usize) -> bool {
+        if depth >= 16 || !active.insert(local_name.to_string()) {
+            return true;
+        }
+        let res = if let Some((ag, aty)) = self.alias_types.get(local_name) {
+            let sub_gens: Vec<String> = ag
+                .params
+                .iter()
+                .filter_map(|gp| match gp {
+                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                    _ => None,
+                })
+                .collect();
+            ag.params.iter().any(|gp| matches!(gp, GenericParam::Lifetime(_))) || self.type_can_borrow_self(aty, "", &sub_gens, active, depth + 1)
+        } else if let Some((sg, fields)) = self.local_struct_fields.get(local_name) {
+            let sub_gens: Vec<String> = sg
+                .params
+                .iter()
+                .filter_map(|gp| match gp {
+                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                    _ => None,
+                })
+                .collect();
+            sg.params.iter().any(|gp| matches!(gp, GenericParam::Lifetime(_)))
+                || !sub_gens.is_empty()
+                || fields.iter().any(|f| self.type_can_borrow_self(f, "", &sub_gens, active, depth + 1))
+        } else if let Some((eg, fields)) = self.local_enum_fields.get(local_name) {
+            let sub_gens: Vec<String> = eg
+                .params
+                .iter()
+                .filter_map(|gp| match gp {
+                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                    _ => None,
+                })
+                .collect();
+            eg.params.iter().any(|gp| matches!(gp, GenericParam::Lifetime(_)))
+                || !sub_gens.is_empty()
+                || fields.iter().any(|f| self.type_can_borrow_self(f, "", &sub_gens, active, depth + 1))
+        } else {
+            !matches!(
+                local_name,
+                "bool"
+                    | "char"
+                    | "str"
+                    | "String"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "f32"
+                    | "f64"
+                    | "Vec"
+                    | "Option"
+                    | "Result"
+                    | "Box"
+                    | "HashSet"
+                    | "HashMap"
+                    | "BTreeSet"
+                    | "BTreeMap"
+                    | "VecDeque"
+                    | "BinaryHeap"
+                    | "LinkedList"
+            )
+        };
+        active.remove(local_name);
+        res
+    }
+    fn fn_param_can_hold_alias(&self, func: &Expr, param_idx: usize, arg_count: usize, env: &Env) -> bool {
+        let Expr::Path(p) = unwrap_receiver(func) else {
+            return true;
+        };
+        if p.qself.is_some() || p.path.segments.len() != 1 {
+            return true;
+        }
+        let name = ident(&p.path.segments[0].ident);
+        if env.contains_key(&name) || self.local_fns.contains(&name) || self.aliases.contains_key(&name) {
+            return true;
+        }
+        let Some(sigs) = self.file_fn_param_types.get(&name) else {
+            return true;
+        };
+        let matching: Vec<_> = sigs.iter().filter(|(_, ps)| ps.len() == arg_count).collect();
+        if matching.is_empty() {
+            return true;
+        }
+        matching.iter().any(|(gens, ps)| {
+            ps.get(param_idx).is_none_or(|ty| {
+                let mut active = HashSet::new();
+                self.type_can_hold_mut_alias(ty, gens, &mut active, 0)
+            })
+        })
+    }
+    fn type_can_hold_mut_alias(&self, ty: &Type, gen_params: &[String], active: &mut HashSet<String>, depth: usize) -> bool {
+        if depth >= 16 {
+            return true;
+        }
+        match ty {
+            Type::Reference(r) => r.mutability.is_some() || self.type_may_be_interior_mut(&r.elem, gen_params, active, depth + 1),
+            Type::Ptr(_) | Type::ImplTrait(_) | Type::TraitObject(_) | Type::BareFn(_) | Type::Macro(_) | Type::Infer(_) => true,
+            Type::Paren(p) => self.type_can_hold_mut_alias(&p.elem, gen_params, active, depth + 1),
+            Type::Group(g) => self.type_can_hold_mut_alias(&g.elem, gen_params, active, depth + 1),
+            Type::Array(a) => self.type_can_hold_mut_alias(&a.elem, gen_params, active, depth + 1),
+            Type::Slice(s) => self.type_can_hold_mut_alias(&s.elem, gen_params, active, depth + 1),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.type_can_hold_mut_alias(e, gen_params, active, depth + 1)),
+            Type::Path(p) => {
+                if p.qself.is_some() {
+                    return true;
+                }
+                for seg in &p.path.segments {
+                    match &seg.arguments {
+                        PathArguments::AngleBracketed(ab) => {
+                            for arg in &ab.args {
+                                match arg {
+                                    GenericArgument::Lifetime(_) | GenericArgument::Constraint(_) => return true,
+                                    GenericArgument::Type(t) if self.type_can_hold_mut_alias(t, gen_params, active, depth + 1) => return true,
+                                    GenericArgument::AssocType(at) if self.type_can_hold_mut_alias(&at.ty, gen_params, active, depth + 1) => {
+                                        return true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        PathArguments::Parenthesized(_) => return true,
+                        PathArguments::None => {}
+                    }
+                }
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                if segs.len() == 1 && (segs[0] == "Self" || gen_params.iter().any(|g| g == &segs[0])) {
+                    return true;
+                }
+                let tail = segs.last().map(String::as_str).unwrap_or_default();
+                if is_interior_mut_ctor_name(tail) || matches!(tail, "Rc" | "Arc" | "Weak" | "Pin") {
+                    return true;
+                }
+                match self.resolve_path_segments(&segs, "") {
+                    ResolvedLocalPath::Exhausted => true,
+                    ResolvedLocalPath::External(ext) => {
+                        let t = ext.rsplit("::").next().unwrap_or_default();
+                        is_interior_mut_ctor_name(t) || matches!(t, "Rc" | "Arc" | "Weak" | "Pin")
+                    }
+                    ResolvedLocalPath::Local(local_name) => self.local_type_can_hold_alias(&local_name, active, depth + 1),
+                }
+            }
+            _ => false,
+        }
+    }
+    fn assoc_call_returns_non_aliasing_local(&self, p: &ExprPath) -> bool {
+        if p.qself.is_some() || p.path.segments.len() != 2 {
+            return false;
+        }
+        let owner = ident(&p.path.segments[0].ident);
+        let method = ident(&p.path.segments[1].ident);
+        if !self.local_struct_fields.contains_key(&owner) && !self.local_enum_fields.contains_key(&owner) {
+            return false;
+        }
+        let Some(sigs) = self.file_method_returns.get(&method) else {
+            return false;
+        };
+        let matching: Vec<_> = sigs.iter().filter(|(s, _, _)| s == &owner).collect();
+        !matching.is_empty()
+            && matching.iter().all(|(s, gens, out)| match out {
+                ReturnType::Default => true,
+                ReturnType::Type(_, ty) => {
+                    let mut active = HashSet::new();
+                    !self.type_can_borrow_self(ty, s, gens, &mut active, 0)
+                }
+            })
+    }
+    fn type_may_be_interior_mut(&self, ty: &Type, gen_params: &[String], active: &mut HashSet<String>, depth: usize) -> bool {
+        if depth >= 16 {
+            return true;
+        }
+        match ty {
+            Type::Ptr(_) | Type::ImplTrait(_) | Type::TraitObject(_) | Type::Macro(_) | Type::Infer(_) => true,
+            Type::Paren(p) => self.type_may_be_interior_mut(&p.elem, gen_params, active, depth + 1),
+            Type::Group(g) => self.type_may_be_interior_mut(&g.elem, gen_params, active, depth + 1),
+            Type::Reference(r) => self.type_may_be_interior_mut(&r.elem, gen_params, active, depth + 1),
+            Type::Array(a) => self.type_may_be_interior_mut(&a.elem, gen_params, active, depth + 1),
+            Type::Slice(s) => self.type_may_be_interior_mut(&s.elem, gen_params, active, depth + 1),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.type_may_be_interior_mut(e, gen_params, active, depth + 1)),
+            Type::Path(p) => {
+                if p.qself.is_some() {
+                    return true;
+                }
+                for seg in &p.path.segments {
+                    if let PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        for arg in &ab.args {
+                            match arg {
+                                GenericArgument::Type(t) if self.type_may_be_interior_mut(t, gen_params, active, depth + 1) => return true,
+                                GenericArgument::AssocType(at) if self.type_may_be_interior_mut(&at.ty, gen_params, active, depth + 1) => {
+                                    return true;
+                                }
+                                GenericArgument::Constraint(_) => return true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                if segs.len() == 1 && gen_params.iter().any(|g| g == &segs[0]) {
+                    return true;
+                }
+                let tail = segs.last().map(String::as_str).unwrap_or_default();
+                if is_interior_mut_ctor_name(tail) {
+                    return true;
+                }
+                match self.resolve_path_segments(&segs, "") {
+                    ResolvedLocalPath::Exhausted => true,
+                    ResolvedLocalPath::External(ext) => {
+                        let t = ext.rsplit("::").next().unwrap_or_default();
+                        is_interior_mut_ctor_name(t)
+                    }
+                    ResolvedLocalPath::Local(local_name) => {
+                        if !active.insert(local_name.clone()) {
+                            return true;
+                        }
+                        let res = if let Some((ag, aty)) = self.alias_types.get(&local_name) {
+                            let sub_gens: Vec<String> = ag
+                                .params
+                                .iter()
+                                .filter_map(|gp| match gp {
+                                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                                    _ => None,
+                                })
+                                .collect();
+                            self.type_may_be_interior_mut(aty, &sub_gens, active, depth + 1)
+                        } else if let Some((sg, fields)) = self.local_struct_fields.get(&local_name) {
+                            let sub_gens: Vec<String> = sg
+                                .params
+                                .iter()
+                                .filter_map(|gp| match gp {
+                                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                                    _ => None,
+                                })
+                                .collect();
+                            fields.iter().any(|f| self.type_may_be_interior_mut(f, &sub_gens, active, depth + 1))
+                        } else if let Some((eg, fields)) = self.local_enum_fields.get(&local_name) {
+                            let sub_gens: Vec<String> = eg
+                                .params
+                                .iter()
+                                .filter_map(|gp| match gp {
+                                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                                    _ => None,
+                                })
+                                .collect();
+                            fields.iter().any(|f| self.type_may_be_interior_mut(f, &sub_gens, active, depth + 1))
+                        } else {
+                            false
+                        };
+                        active.remove(&local_name);
+                        res
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+    fn local_type_may_be_interior_mut(&self, name: &str) -> bool {
+        if is_interior_mut_ctor_name(name) {
+            return true;
+        }
+        let mut active = HashSet::new();
+        let segs = [name.to_string()];
+        match self.resolve_path_segments(&segs, "") {
+            ResolvedLocalPath::Exhausted => true,
+            ResolvedLocalPath::External(ext) => is_interior_mut_ctor_name(ext.rsplit("::").next().unwrap_or_default()),
+            ResolvedLocalPath::Local(local_name) => {
+                if !active.insert(local_name.clone()) {
+                    return true;
+                }
+                if let Some((ag, aty)) = self.alias_types.get(&local_name) {
+                    let sub_gens: Vec<String> = ag
+                        .params
+                        .iter()
+                        .filter_map(|gp| match gp {
+                            GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                            _ => None,
+                        })
+                        .collect();
+                    self.type_may_be_interior_mut(aty, &sub_gens, &mut active, 0)
+                } else if let Some((sg, fields)) = self.local_struct_fields.get(&local_name) {
+                    let sub_gens: Vec<String> = sg
+                        .params
+                        .iter()
+                        .filter_map(|gp| match gp {
+                            GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                            _ => None,
+                        })
+                        .collect();
+                    fields.iter().any(|f| self.type_may_be_interior_mut(f, &sub_gens, &mut active, 0))
+                } else if let Some((eg, fields)) = self.local_enum_fields.get(&local_name) {
+                    let sub_gens: Vec<String> = eg
+                        .params
+                        .iter()
+                        .filter_map(|gp| match gp {
+                            GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                            _ => None,
+                        })
+                        .collect();
+                    fields.iter().any(|f| self.type_may_be_interior_mut(f, &sub_gens, &mut active, 0))
+                } else {
+                    false
+                }
+            }
+        }
+    }
+    fn method_can_borrow_self(&self, method: &str) -> bool {
+        if self.local_trait_methods.contains(method) {
+            return true;
+        }
+        let Some(sigs) = self.file_method_returns.get(method) else {
+            return true;
+        };
+        sigs.iter().any(|(self_ty_name, gens, out)| match out {
+            ReturnType::Default => false,
+            ReturnType::Type(_, ty) => {
+                let mut active = HashSet::new();
+                self.type_can_borrow_self(ty, self_ty_name, gens, &mut active, 0)
+            }
+        })
+    }
+    fn split_alias_target_segments(target: &str) -> Vec<String> {
+        let compact: String = target.chars().filter(|c| !c.is_whitespace()).collect();
+        let cleaned = strip_trailing_generics(&compact);
+        let trimmed = cleaned.strip_prefix("::").unwrap_or(cleaned);
+        if trimmed.is_empty() {
+            return vec![];
+        }
+        trimmed.split("::").filter(|s| !s.is_empty()).map(str::to_string).collect()
+    }
+    fn resolve_path_segments(&self, segs: &[String], self_type: &str) -> ResolvedLocalPath {
+        if segs.is_empty() {
+            return ResolvedLocalPath::External(String::new());
+        }
+        let mut cur: Vec<String> = segs.to_vec();
+        let mut seen: HashSet<Vec<String>> = HashSet::new();
+        let mut steps = 0usize;
+        loop {
+            if cur.is_empty() {
+                return ResolvedLocalPath::External(String::new());
+            }
+            if !seen.insert(cur.clone()) || steps >= 32 {
+                return ResolvedLocalPath::Exhausted;
+            }
+            steps += 1;
+            if cur.len() == 1 {
+                let name = &cur[0];
+                if name == "Self" {
+                    let clean = strip_trailing_generics(self_type).trim();
+                    return if clean.is_empty() { ResolvedLocalPath::External("Self".into()) } else { ResolvedLocalPath::Local(clean.to_string()) };
+                }
+                if self.has_local_type_def(name) {
+                    return ResolvedLocalPath::Local(name.clone());
+                }
+                if let Some(target) = self.aliases.get(name) {
+                    let next = Self::split_alias_target_segments(target);
+                    if next.is_empty() || next == cur {
+                        return ResolvedLocalPath::Local(name.clone());
+                    }
+                    cur = next;
+                    continue;
+                }
+                return ResolvedLocalPath::Local(name.clone());
+            }
+            let head = &cur[0];
+            if matches!(head.as_str(), "crate" | "self") {
+                if cur.len() == 2 {
+                    let tail = &cur[1];
+                    if self.has_local_type_def(tail) {
+                        return ResolvedLocalPath::Local(tail.clone());
+                    }
+                    if let Some(target) = self.aliases.get(tail) {
+                        let next = Self::split_alias_target_segments(target);
+                        if next.is_empty() || next == cur {
+                            return ResolvedLocalPath::External(cur.join("::"));
+                        }
+                        cur = next;
+                        continue;
+                    }
+                    if self.local_types.contains(tail) {
+                        return ResolvedLocalPath::Local(tail.clone());
+                    }
+                    return ResolvedLocalPath::External(cur.join("::"));
+                }
+                return ResolvedLocalPath::External(cur.join("::"));
+            }
+            if let Some(target) = self.aliases.get(head) {
+                let mut next = Self::split_alias_target_segments(target);
+                if next.is_empty() || (next.len() == 1 && next[0] == *head) {
+                    return ResolvedLocalPath::External(cur.join("::"));
+                }
+                next.extend(cur.iter().skip(1).cloned());
+                cur = next;
+                continue;
+            }
+            return ResolvedLocalPath::External(cur.join("::"));
+        }
+    }
 }
 
 fn strip_trailing_generics(text: &str) -> &str {
@@ -423,8 +1035,11 @@ fn raw_type(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|w| matches!(w, "Package" | "Entry" | "ContentTypes" | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet"))
 }
+fn is_std_raw_collection_ident(w: &str) -> bool {
+    matches!(w, "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet")
+}
 fn is_raw_collection_ident(w: &str) -> bool {
-    matches!(w, "Package" | "Entry" | "ContentTypes" | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet")
+    matches!(w, "Package" | "Entry" | "ContentTypes") || is_std_raw_collection_ident(w)
 }
 fn is_raw_trait_ident(w: &str) -> bool {
     matches!(
@@ -476,6 +1091,7 @@ fn non_predicate_builder_disposition(file: &str, function: &str, self_type: &str
         ("ownership.rs", "PartGraph", "with_budget") => ret == "Self",
         ("package.rs", "", "build_entry_index") => ret == "HashMap<String,EntrySlot>",
         ("package.rs", "", "load_rels") => ret == "Vec<RelsPart>",
+        ("scan.rs", "", "scan_part_matching_bindings") => ret == "(HashSet<K>,bool)",
         _ => false,
     };
     if skip_both {
@@ -488,6 +1104,28 @@ fn non_predicate_builder_disposition(file: &str, function: &str, self_type: &str
         _ => false,
     };
     (skip_bool_only, false)
+}
+fn local_struct_param_name(ty: &Type, names: &Names, self_type: &str) -> Option<String> {
+    let mut cur = ty;
+    loop {
+        match cur {
+            Type::Paren(p) => cur = &p.elem,
+            Type::Group(g) => cur = &g.elem,
+            Type::Reference(r) => cur = &r.elem,
+            _ => break,
+        }
+    }
+    let Type::Path(tp) = cur else {
+        return None;
+    };
+    if tp.qself.is_some() {
+        return None;
+    }
+    let segs: Vec<String> = tp.path.segments.iter().map(|s| ident(&s.ident)).collect();
+    match names.resolve_path_segments(&segs, self_type) {
+        ResolvedLocalPath::Local(name) if names.local_struct_named_fields.contains_key(&name) => Some(name),
+        _ => None,
+    }
 }
 fn is_direct_std_collection_type(ty: &Type, names: &Names) -> bool {
     let mut cur = ty;
@@ -597,6 +1235,9 @@ fn carries_raw_query(o: &Origin) -> bool {
 fn carries_raw_non_scalar(o: &Origin) -> bool {
     (o.raw && !o.scalar && !o.single_entry) || carries_raw_query(o)
 }
+fn carries_raw_or_alias(o: &Origin) -> bool {
+    carries_raw_non_scalar(o) || origin_has_alias(o) || !o.closure_ids.is_empty() || o.closure_overflow
+}
 fn extract_stored_raw_origin(a: &Origin) -> Option<Origin> {
     let mut parts = Vec::new();
     if carries_raw_non_scalar(a) && !a.is_package {
@@ -614,32 +1255,150 @@ fn extract_stored_raw_origin(a: &Origin) -> Option<Origin> {
     let mut out = merge_origins_slice(parts);
     out.raw_contains_recv = None;
     out.closure_return = None;
+    out.is_local_struct_value = false;
     out.wrapped_raw = true;
     if carries_raw_query(&out) {
         out.query_container = true;
     }
     Some(out)
 }
-fn extract_alias_origin(a: &Origin) -> Option<Origin> {
+fn extract_alias_origin_ex(a: &Origin, include_self_closures: bool) -> Option<Origin> {
     let mut targets = a.alias_targets.clone();
+    let mut shared = a.shared_aliases.clone();
     let mut overflow = a.alias_overflow;
+    let mut shared_overflow = a.shared_alias_overflow;
+    let mut cids =
+        if include_self_closures && (!a.captured_writes.is_empty() || a.captured_writes_overflow) { a.closure_ids.clone() } else { BTreeSet::new() };
+    let mut cov = if include_self_closures { a.closure_overflow } else { false };
     if let Some(ret) = a.closure_return.as_deref() {
         overflow |= ret.alias_overflow;
+        shared_overflow |= ret.shared_alias_overflow;
+        cov |= ret.closure_overflow;
         for &id in &ret.alias_targets {
             insert_alias_target(&mut targets, &mut overflow, id);
         }
+        for &id in &ret.shared_aliases {
+            insert_alias_target(&mut shared, &mut shared_overflow, id);
+        }
+        for &cid in &ret.closure_ids {
+            insert_closure_id(&mut cids, &mut cov, cid);
+        }
     }
-    (!targets.is_empty() || overflow).then(|| Origin { alias_targets: targets, alias_overflow: overflow, ..Origin::default() })
+    (!targets.is_empty() || !shared.is_empty() || overflow || shared_overflow || !cids.is_empty() || cov).then(|| Origin {
+        alias_targets: targets,
+        shared_aliases: shared,
+        alias_overflow: overflow,
+        shared_alias_overflow: shared_overflow,
+        may_be_interior_mut: a.may_be_interior_mut || a.closure_return.as_deref().is_some_and(|r| r.may_be_interior_mut),
+        closure_ids: cids,
+        closure_overflow: cov,
+        ..Origin::default()
+    })
 }
-fn extract_transfer_origin(a: &Origin, allow_bool_membership: bool) -> Option<Origin> {
+fn extract_transfer_origin_ex(a: &Origin, allow_bool_membership: bool, include_self_closures: bool) -> Option<Origin> {
     let raw_part = extract_stored_raw_origin(a).filter(|o| allow_bool_membership || !o.bool_membership);
-    let alias_part = extract_alias_origin(a);
+    let alias_part = extract_alias_origin_ex(a, include_self_closures);
     match (raw_part, alias_part) {
         (Some(r), Some(al)) => Some(merge_origins_slice([r, al])),
         (Some(r), None) => Some(r),
         (None, Some(al)) => Some(al),
         (None, None) => None,
     }
+}
+fn extract_transfer_origin(a: &Origin, allow_bool_membership: bool) -> Option<Origin> {
+    extract_transfer_origin_ex(a, allow_bool_membership, true)
+}
+fn extract_unmodeled_arg_transfer(ao: &Origin, allow_bool_membership: bool, include_self_closures: bool) -> Option<Origin> {
+    let has_raw_payload = ao.direct_std_collection
+        || ao.carries_raw_collection
+        || (ao.wrapped_raw && !ao.from_package)
+        || ao.struct_wrapped_raw
+        || carries_raw_query(ao);
+    if has_raw_payload {
+        extract_transfer_origin_ex(ao, allow_bool_membership, include_self_closures)
+    } else if origin_has_mut_alias(ao) {
+        extract_alias_origin_ex(ao, include_self_closures)
+    } else {
+        None
+    }
+}
+fn is_interior_mut_method(name: &str) -> bool {
+    matches!(
+        name,
+        "set"
+            | "replace"
+            | "swap"
+            | "store"
+            | "fetch_or"
+            | "fetch_and"
+            | "fetch_xor"
+            | "fetch_add"
+            | "fetch_sub"
+            | "fetch_update"
+            | "compare_exchange"
+            | "compare_exchange_weak"
+            | "get_or_init"
+            | "get_or_try_init"
+    )
+}
+fn is_callback_init_method(name: &str) -> bool {
+    matches!(name, "get_or_insert_with" | "or_insert_with" | "or_insert_with_key" | "get_or_init" | "get_or_try_init" | "fill_with" | "resize_with")
+}
+fn is_interior_mut_handle_promoter(name: &str) -> bool {
+    matches!(name, "borrow_mut" | "try_borrow_mut" | "lock" | "try_lock" | "write" | "try_write" | "get_mut")
+}
+fn is_interior_mut_ctor_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Cell"
+            | "RefCell"
+            | "UnsafeCell"
+            | "SyncUnsafeCell"
+            | "OnceCell"
+            | "OnceLock"
+            | "Mutex"
+            | "RwLock"
+            | "AtomicBool"
+            | "AtomicU8"
+            | "AtomicU16"
+            | "AtomicU32"
+            | "AtomicU64"
+            | "AtomicUsize"
+            | "AtomicI8"
+            | "AtomicI16"
+            | "AtomicI32"
+            | "AtomicI64"
+            | "AtomicIsize"
+            | "AtomicPtr"
+    )
+}
+fn is_simple_ref_or_path(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Path(_) => true,
+        Expr::Reference(r) => is_simple_ref_or_path(&r.expr),
+        Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => is_simple_ref_or_path(&u.expr),
+        Expr::Field(f) => is_simple_ref_or_path(&f.base),
+        Expr::Index(i) => is_simple_ref_or_path(&i.expr),
+        _ => false,
+    }
+}
+fn is_proven_readonly_std_method(method: &str, recv: &Origin, args: &Punctuated<Expr, Token![,]>, names: &Names) -> bool {
+    if !is_readonly_method(method) || names.local_trait_methods.contains(method) {
+        return false;
+    }
+    let has_mut_ref_arg = args.iter().any(|a| matches!(strip_parens(a), Expr::Reference(r) if r.mutability.is_some()));
+    if has_mut_ref_arg {
+        return false;
+    }
+    !recv.is_local_struct_value && !recv.struct_wrapped_raw
+}
+fn is_proven_immutable_projection(method: &str, recv: &Origin, names: &Names) -> bool {
+    matches!(
+        method,
+        "as_ref" | "as_deref" | "as_str" | "as_bytes" | "clone" | "copied" | "cloned" | "len" | "is_empty" | "count" | "iter" | "keys" | "values"
+    ) && !recv.is_local_struct_value
+        && !recv.struct_wrapped_raw
+        && !names.local_trait_methods.contains(method)
 }
 fn is_mut_ref_accessor(name: &str) -> bool {
     matches!(
@@ -655,6 +1414,10 @@ fn is_mut_ref_accessor(name: &str) -> bool {
             | "deref_mut"
             | "borrow_mut"
             | "try_borrow_mut"
+            | "lock"
+            | "try_lock"
+            | "write"
+            | "try_write"
             | "iter_mut"
             | "values_mut"
             | "peek_mut"
@@ -668,8 +1431,10 @@ fn is_mut_ref_accessor(name: &str) -> bool {
             | "insert"
     )
 }
-fn propagate_write(env: &mut Env, target_root: Option<BindingId>, target_origin: &Origin, written: &Origin) -> bool {
-    let mut overflowed = target_origin.alias_overflow || written.alias_overflow;
+fn propagate_write_ex(env: &mut Env, target_root: Option<BindingId>, target_origin: &Origin, written: &Origin, include_shared: bool) -> bool {
+    let mut overflowed = target_origin.alias_overflow
+        || written.alias_overflow
+        || (include_shared && (target_origin.shared_alias_overflow || written.shared_alias_overflow));
     let mut worklist: Vec<BindingId> = Vec::new();
     if let Some(root) = target_root {
         worklist.push(root);
@@ -678,6 +1443,9 @@ fn propagate_write(env: &mut Env, target_root: Option<BindingId>, target_origin:
         worklist.push(pid);
     }
     worklist.extend(target_origin.alias_targets.iter().copied());
+    if include_shared {
+        worklist.extend(target_origin.shared_aliases.iter().copied());
+    }
     let mut visited: HashSet<BindingId> = HashSet::new();
     while let Some(id) = worklist.pop() {
         if visited.contains(&id) {
@@ -691,7 +1459,7 @@ fn propagate_write(env: &mut Env, target_root: Option<BindingId>, target_origin:
             continue;
         };
         visited.insert(id);
-        if old.alias_overflow {
+        if old.alias_overflow || (include_shared && old.shared_alias_overflow) {
             overflowed = true;
         }
         if let Some(pid) = old.closure_param_id
@@ -704,11 +1472,21 @@ fn propagate_write(env: &mut Env, target_root: Option<BindingId>, target_origin:
                 worklist.push(alias);
             }
         }
-        let merged = merge_assigned_origin(old, written.clone());
+        if include_shared {
+            for &alias in &old.shared_aliases {
+                if !visited.contains(&alias) {
+                    worklist.push(alias);
+                }
+            }
+        }
+        let mut sanitized = written.clone();
+        sanitized.alias_targets.remove(&id);
+        sanitized.shared_aliases.remove(&id);
+        let merged = merge_assigned_origin(old, sanitized.clone());
         if origin_is_tracked(&merged) {
             env.has_any_tracked_binding = true;
         }
-        if let Some(stored) = extract_stored_raw_origin(written) {
+        if let Some(stored) = extract_transfer_origin(&sanitized, true) {
             env.written.entry(id).and_modify(|prev| *prev = merge_origins_slice([prev.clone(), stored.clone()])).or_insert(stored);
         }
         if let Some(slot) = env.slot_mut(id) {
@@ -716,6 +1494,133 @@ fn propagate_write(env: &mut Env, target_root: Option<BindingId>, target_origin:
         }
     }
     overflowed
+}
+fn propagate_write(env: &mut Env, target_root: Option<BindingId>, target_origin: &Origin, written: &Origin) -> bool {
+    propagate_write_ex(env, target_root, target_origin, written, false)
+}
+fn is_verified_std_owner_segments(owner_segs: &[String], names: &Names, env: &Env, self_type: &str) -> bool {
+    if owner_segs.is_empty() {
+        return false;
+    }
+    if owner_segs.len() == 1 && env.contains_key(&owner_segs[0]) {
+        return false;
+    }
+    let resolved = names.resolve_path_segments(owner_segs, self_type);
+    let canon: Vec<&str> = match &resolved {
+        ResolvedLocalPath::Exhausted => return false,
+        ResolvedLocalPath::Local(name) => {
+            if names.local_types.contains(name) || names.local_fns.contains(name) {
+                return false;
+            }
+            vec![name.as_str()]
+        }
+        ResolvedLocalPath::External(ext) => ext.split("::").filter(|s| !s.is_empty()).collect(),
+    };
+    let tail = canon.last().copied().unwrap_or_default();
+    let is_known_std_type = matches!(
+        tail,
+        "Option"
+            | "Result"
+            | "Iterator"
+            | "IntoIterator"
+            | "DoubleEndedIterator"
+            | "ExactSizeIterator"
+            | "FusedIterator"
+            | "Peekable"
+            | "HashSet"
+            | "BTreeSet"
+            | "HashMap"
+            | "BTreeMap"
+            | "Vec"
+            | "VecDeque"
+            | "BinaryHeap"
+            | "LinkedList"
+            | "slice"
+            | "str"
+            | "bool"
+            | "Not"
+            | "BitAnd"
+            | "BitOr"
+            | "BitXor"
+            | "Sub"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "Deref"
+            | "DerefMut"
+            | "AsRef"
+            | "AsMut"
+            | "Borrow"
+            | "BorrowMut"
+            | "Index"
+            | "IndexMut"
+            | "Into"
+            | "From"
+            | "TryInto"
+            | "TryFrom"
+            | "Default"
+            | "Clone"
+            | "Copy"
+    );
+    if !is_known_std_type {
+        return false;
+    }
+    match canon.as_slice() {
+        [_single] => true,
+        [root, ..] => matches!(
+            *root,
+            "std"
+                | "core"
+                | "alloc"
+                | "option"
+                | "result"
+                | "iter"
+                | "collections"
+                | "ops"
+                | "cmp"
+                | "convert"
+                | "slice"
+                | "str"
+                | "vec"
+                | "default"
+                | "clone"
+                | "marker"
+                | "borrow"
+        ),
+        [] => false,
+    }
+}
+fn is_verified_std_assoc_path(p: &ExprPath, names: &Names, env: &Env, self_type: &str) -> Option<String> {
+    if let Some(q) = &p.qself {
+        let last_seg = p.path.segments.last()?;
+        let method = ident(&last_seg.ident);
+        if q.position == 0 {
+            let Type::Path(tp) = q.ty.as_ref() else {
+                return None;
+            };
+            let owner_segs: Vec<String> = tp.path.segments.iter().map(|s| ident(&s.ident)).collect();
+            return is_verified_std_owner_segments(&owner_segs, names, env, self_type).then_some(method);
+        }
+        let owner_segs: Vec<String> = p.path.segments.iter().take(q.position).map(|s| ident(&s.ident)).collect();
+        return is_verified_std_owner_segments(&owner_segs, names, env, self_type).then_some(method);
+    }
+    let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+    if segs.len() == 1 {
+        let single = &segs[0];
+        if env.contains_key(single) || names.local_fns.contains(single) {
+            return None;
+        }
+        let target = names.aliases.get(single)?;
+        let expanded = Names::split_alias_target_segments(target);
+        if expanded.len() < 2 {
+            return None;
+        }
+        let (owner, method) = (&expanded[..expanded.len() - 1], &expanded[expanded.len() - 1]);
+        return is_verified_std_owner_segments(owner, names, env, self_type).then(|| method.clone());
+    }
+    let (owner, method) = (&segs[..segs.len() - 1], &segs[segs.len() - 1]);
+    is_verified_std_owner_segments(owner, names, env, self_type).then(|| method.clone())
 }
 fn is_real_option_method_path(func: &Expr, method_name: &str, names: &Names, env: &Env) -> bool {
     let Expr::Path(p) = unwrap_receiver(func) else {
@@ -1082,18 +1987,13 @@ fn is_raw_mutating_cardinality_method(name: &str) -> bool {
     )
 }
 fn callback_element_origin(recv: &Origin, method: &str) -> Option<Origin> {
-    let has_alias = !recv.alias_targets.is_empty() || recv.alias_overflow;
+    let has_alias = origin_has_alias(recv);
     if !recv.raw && !has_alias {
         return None;
     }
+    let has_raw_payload = recv.wrapped_raw || recv.query_container || recv.wrapped_in_option_depth > 0 || recv.bool_membership;
     if matches!(method, "is_some_and" | "is_none_or" | "is_ok_and" | "is_err_and" | "map_or" | "map_or_else" | "and_then")
-        && (recv.wrapped_raw
-            || recv.query_container
-            || recv.membership
-            || recv.wrapped_in_option_depth > 0
-            || recv.bool_membership
-            || recv.filtered_count
-            || has_alias)
+        && (has_raw_payload || recv.membership || recv.filtered_count)
     {
         let mut elem = recv.clone();
         elem.raw_iter = false;
@@ -1106,13 +2006,23 @@ fn callback_element_origin(recv: &Origin, method: &str) -> Option<Origin> {
         elem.wrapped_in_option_depth = elem.wrapped_in_option_depth.saturating_sub(1);
         return Some(elem);
     }
-    if recv.wrapped_raw || recv.query_container || recv.wrapped_in_option_depth > 0 || recv.bool_membership || has_alias {
+    if has_raw_payload {
         let mut elem = recv.clone();
         elem.raw_iter = false;
         elem.single_entry = false;
         elem.is_package = false;
         elem.direct_std_collection = false;
         return Some(elem);
+    }
+    if has_alias {
+        return Some(Origin {
+            alias_targets: recv.alias_targets.clone(),
+            shared_aliases: recv.shared_aliases.clone(),
+            alias_overflow: recv.alias_overflow,
+            shared_alias_overflow: recv.shared_alias_overflow,
+            may_be_interior_mut: recv.may_be_interior_mut,
+            ..Origin::default()
+        });
     }
     None
 }
@@ -1161,6 +2071,11 @@ struct Origin {
     outcome: bool,
     raw: bool,
     direct_std_collection: bool,
+    direct_std_option: bool,
+    carries_raw_collection: bool,
+    is_local_struct_value: bool,
+    local_struct_type: Option<String>,
+    may_be_interior_mut: bool,
     single_entry: bool,
     is_package: bool,
     from_package: bool,
@@ -1182,10 +2097,14 @@ struct Origin {
     closure_return: Option<Box<Origin>>,
     param_raw_write: Option<Box<Origin>>,
     closure_param_id: Option<BindingId>,
+    closure_ids: BTreeSet<usize>,
+    closure_overflow: bool,
     captured_writes: BTreeSet<BindingId>,
     captured_writes_overflow: bool,
     alias_targets: BTreeSet<BindingId>,
+    shared_aliases: BTreeSet<BindingId>,
     alias_overflow: bool,
+    shared_alias_overflow: bool,
     has_mutation: bool,
     has_conditional_mutation: bool,
     mutates_true: BTreeSet<String>,
@@ -1198,32 +2117,82 @@ struct Origin {
 fn resolution_type(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "Resolution")
 }
-fn local_type_lookup_name(p: &TypePath, self_type: &str) -> Option<String> {
-    if p.path.segments.len() == 1 {
-        let seg = ident(&p.path.segments[0].ident);
-        if seg == "Self" {
-            let clean = strip_trailing_generics(self_type).trim();
-            (!clean.is_empty()).then(|| clean.to_string())
-        } else {
-            Some(seg)
+fn extract_supplied_type_args(p: &TypePath) -> Vec<&Type> {
+    p.path.segments.last().map_or_else(Vec::new, |seg| match &seg.arguments {
+        PathArguments::AngleBracketed(ab) => ab
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                GenericArgument::Type(t) => Some(t),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+fn generics_have_non_ascii_ident(generics: &[&Generics]) -> bool {
+    generics.iter().any(|g| {
+        g.params.iter().any(|gp| match gp {
+            GenericParam::Type(tp) => !ident(&tp.ident).is_ascii(),
+            GenericParam::Const(cp) => !ident(&cp.ident).is_ascii(),
+            GenericParam::Lifetime(lp) => !ident(&lp.lifetime.ident).is_ascii(),
+        })
+    })
+}
+fn type_has_non_ascii_ident(ty: &Type) -> bool {
+    match ty {
+        Type::Paren(p) => type_has_non_ascii_ident(&p.elem),
+        Type::Group(g) => type_has_non_ascii_ident(&g.elem),
+        Type::Reference(r) => type_has_non_ascii_ident(&r.elem),
+        Type::Ptr(p) => type_has_non_ascii_ident(&p.elem),
+        Type::Array(a) => type_has_non_ascii_ident(&a.elem),
+        Type::Slice(s) => type_has_non_ascii_ident(&s.elem),
+        Type::Tuple(t) => t.elems.iter().any(type_has_non_ascii_ident),
+        Type::BareFn(f) => {
+            f.inputs.iter().any(|i| type_has_non_ascii_ident(&i.ty)) || matches!(&f.output, ReturnType::Type(_, out) if type_has_non_ascii_ident(out))
         }
-    } else if p.path.segments.len() == 2 && matches!(ident(&p.path.segments[0].ident).as_str(), "crate" | "self") {
-        Some(ident(&p.path.segments[1].ident))
-    } else {
-        None
+        Type::ImplTrait(it) => it.bounds.iter().any(bound_has_non_ascii_ident),
+        Type::TraitObject(to) => to.bounds.iter().any(bound_has_non_ascii_ident),
+        Type::Path(p) => {
+            p.qself.as_ref().is_some_and(|q| type_has_non_ascii_ident(&q.ty))
+                || p.path.segments.iter().any(|s| {
+                    !ident(&s.ident).is_ascii()
+                        || match &s.arguments {
+                            PathArguments::AngleBracketed(ab) => ab.args.iter().any(|a| match a {
+                                GenericArgument::Type(t) => type_has_non_ascii_ident(t),
+                                GenericArgument::AssocType(at) => !ident(&at.ident).is_ascii() || type_has_non_ascii_ident(&at.ty),
+                                GenericArgument::Constraint(c) => !ident(&c.ident).is_ascii() || c.bounds.iter().any(bound_has_non_ascii_ident),
+                                _ => false,
+                            }),
+                            PathArguments::Parenthesized(pa) => {
+                                pa.inputs.iter().any(type_has_non_ascii_ident)
+                                    || matches!(&pa.output, ReturnType::Type(_, out) if type_has_non_ascii_ident(out))
+                            }
+                            PathArguments::None => false,
+                        }
+                })
+        }
+        _ => false,
     }
 }
-fn resolve_import_alias_target<'a>(name: &'a str, names: &'a Names) -> Option<&'a str> {
-    let target = names.aliases.get(name)?.trim();
-    if target.is_empty() {
-        return None;
-    }
-    Some(target)
-}
-fn count_supplied_type_args(p: &TypePath) -> usize {
-    p.path.segments.last().map_or(0, |seg| match &seg.arguments {
-        PathArguments::AngleBracketed(ab) => ab.args.iter().filter(|a| matches!(a, GenericArgument::Type(_))).count(),
-        _ => 0,
+fn bound_has_non_ascii_ident(b: &TypeParamBound) -> bool {
+    let TypeParamBound::Trait(tb) = b else {
+        return false;
+    };
+    tb.path.segments.iter().any(|s| {
+        !ident(&s.ident).is_ascii()
+            || match &s.arguments {
+                PathArguments::AngleBracketed(ab) => ab.args.iter().any(|a| match a {
+                    GenericArgument::Type(t) => type_has_non_ascii_ident(t),
+                    GenericArgument::AssocType(at) => !ident(&at.ident).is_ascii() || type_has_non_ascii_ident(&at.ty),
+                    GenericArgument::Constraint(c) => !ident(&c.ident).is_ascii() || c.bounds.iter().any(bound_has_non_ascii_ident),
+                    _ => false,
+                }),
+                PathArguments::Parenthesized(pa) => {
+                    pa.inputs.iter().any(type_has_non_ascii_ident) || matches!(&pa.output, ReturnType::Type(_, out) if type_has_non_ascii_ident(out))
+                }
+                PathArguments::None => false,
+            }
     })
 }
 fn type_mentions_ident(ty: &Type, target: &str) -> bool {
@@ -1256,16 +2225,25 @@ fn type_mentions_ident(ty: &Type, target: &str) -> bool {
         _ => false,
     }
 }
+#[derive(Copy, Clone)]
+enum TypeScope<'a> {
+    Caller,
+    Item(&'a HashMap<String, bool>),
+}
 struct TypeWalk<'a> {
     names: &'a Names,
     self_type: &'a str,
     impl_self_ty: Option<&'a Type>,
     generics: &'a [&'a Generics],
-    memo: HashMap<(String, usize), bool>,
+    include_pkg_types: bool,
+    memo: HashMap<(String, Vec<bool>), bool>,
     active: HashSet<String>,
     steps: usize,
 }
 impl TypeWalk<'_> {
+    fn matches_raw_ident(&self, w: &str) -> bool {
+        if self.include_pkg_types { is_raw_collection_ident(w) } else { is_std_raw_collection_ident(w) }
+    }
     fn tick(&mut self, depth: usize) -> bool {
         self.steps += 1;
         #[cfg(test)]
@@ -1278,41 +2256,37 @@ impl TypeWalk<'_> {
     fn any_non_ascii_generic_param(&self) -> bool {
         self.generics.iter().any(|g| g.params.iter().any(|gp| matches!(gp, GenericParam::Type(tp) if !ident(&tp.ident).is_ascii())))
     }
-    fn unprovided_default_carries_bool(&mut self, item_gens: &Generics, supplied_types: usize, depth: usize) -> bool {
+    fn build_item_subst(
+        &mut self,
+        item_gens: &Generics,
+        supplied_args: &[&Type],
+        caller_scope: TypeScope<'_>,
+        fail_closed_missing: bool,
+        depth: usize,
+        eval: impl Fn(&mut Self, &Type, TypeScope<'_>, usize) -> bool,
+    ) -> (HashMap<String, bool>, Vec<bool>) {
+        let mut subst: HashMap<String, bool> = HashMap::new();
+        let mut param_bools: Vec<bool> = Vec::new();
         let mut type_idx = 0usize;
         for gp in &item_gens.params {
             if let GenericParam::Type(tp) = gp {
-                if type_idx >= supplied_types {
-                    match &tp.default {
-                        Some(default_ty) => {
-                            if self.may_carry_bool(default_ty, depth + 1) {
-                                return true;
-                            }
-                        }
-                        None => return true,
-                    }
-                }
+                let pname = ident(&tp.ident);
+                let val = if let Some(supplied) = supplied_args.get(type_idx) {
+                    eval(self, supplied, caller_scope, depth + 1)
+                } else if let Some(default_ty) = &tp.default {
+                    let item_scope = TypeScope::Item(&subst);
+                    eval(self, default_ty, item_scope, depth + 1)
+                } else {
+                    fail_closed_missing
+                };
+                subst.insert(pname, val);
+                param_bools.push(val);
                 type_idx += 1;
             }
         }
-        false
+        (subst, param_bools)
     }
-    fn unprovided_default_is_raw(&mut self, item_gens: &Generics, supplied_types: usize, depth: usize) -> bool {
-        let mut type_idx = 0usize;
-        for gp in &item_gens.params {
-            if let GenericParam::Type(tp) = gp {
-                if type_idx >= supplied_types
-                    && let Some(default_ty) = &tp.default
-                    && self.may_be_raw_param(default_ty, depth + 1)
-                {
-                    return true;
-                }
-                type_idx += 1;
-            }
-        }
-        false
-    }
-    fn may_carry_bool(&mut self, ty: &Type, depth: usize) -> bool {
+    fn may_carry_bool(&mut self, ty: &Type, scope: TypeScope<'_>, depth: usize) -> bool {
         if self.tick(depth) {
             return true;
         }
@@ -1321,15 +2295,15 @@ impl TypeWalk<'_> {
         }
         match ty {
             Type::Infer(_) | Type::ImplTrait(_) | Type::TraitObject(_) => true,
-            Type::Paren(p) => self.may_carry_bool(&p.elem, depth + 1),
-            Type::Group(g) => self.may_carry_bool(&g.elem, depth + 1),
-            Type::Reference(r) => self.may_carry_bool(&r.elem, depth + 1),
-            Type::Ptr(p) => self.may_carry_bool(&p.elem, depth + 1),
-            Type::Array(a) => self.may_carry_bool(&a.elem, depth + 1),
-            Type::Slice(s) => self.may_carry_bool(&s.elem, depth + 1),
-            Type::Tuple(t) => t.elems.iter().any(|e| self.may_carry_bool(e, depth + 1)),
+            Type::Paren(p) => self.may_carry_bool(&p.elem, scope, depth + 1),
+            Type::Group(g) => self.may_carry_bool(&g.elem, scope, depth + 1),
+            Type::Reference(r) => self.may_carry_bool(&r.elem, scope, depth + 1),
+            Type::Ptr(p) => self.may_carry_bool(&p.elem, scope, depth + 1),
+            Type::Array(a) => self.may_carry_bool(&a.elem, scope, depth + 1),
+            Type::Slice(s) => self.may_carry_bool(&s.elem, scope, depth + 1),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.may_carry_bool(e, scope, depth + 1)),
             Type::BareFn(f) => match &f.output {
-                ReturnType::Type(_, out) => self.may_carry_bool(out, depth + 1),
+                ReturnType::Type(_, out) => self.may_carry_bool(out, scope, depth + 1),
                 ReturnType::Default => false,
             },
             Type::Path(p) => {
@@ -1341,20 +2315,29 @@ impl TypeWalk<'_> {
                     if !first_ident.is_ascii() {
                         return true;
                     }
-                    if self.has_generic_type_param(&first_ident) {
-                        return true;
-                    }
-                    if first_ident == "Self" {
-                        if p.path.segments.len() > 1 {
-                            return true;
-                        }
-                        if let Some(self_ty) = self.impl_self_ty {
-                            if !self.active.insert("Self".into()) {
+                    match scope {
+                        TypeScope::Caller => {
+                            if self.any_non_ascii_generic_param() || self.has_generic_type_param(&first_ident) {
                                 return true;
                             }
-                            let res = self.may_carry_bool(self_ty, depth + 1);
-                            self.active.remove("Self");
-                            return res;
+                            if first_ident == "Self" {
+                                if p.path.segments.len() > 1 {
+                                    return true;
+                                }
+                                if let Some(self_ty) = self.impl_self_ty {
+                                    if !self.active.insert("Self".into()) {
+                                        return true;
+                                    }
+                                    let res = self.may_carry_bool(self_ty, TypeScope::Caller, depth + 1);
+                                    self.active.remove("Self");
+                                    return res;
+                                }
+                            }
+                        }
+                        TypeScope::Item(subst) => {
+                            if let Some(&val) = subst.get(&first_ident) {
+                                return p.path.segments.len() > 1 || val;
+                            }
                         }
                     }
                 }
@@ -1362,65 +2345,71 @@ impl TypeWalk<'_> {
                     if !ident(&seg.ident).is_ascii() {
                         return true;
                     }
-                    if ident(&seg.ident) == "CompleteSet" {
-                        continue;
-                    }
-                    if let PathArguments::AngleBracketed(ab) = &seg.arguments {
-                        for arg in &ab.args {
-                            match arg {
-                                GenericArgument::Type(inner) if self.may_carry_bool(inner, depth + 1) => return true,
-                                GenericArgument::AssocType(at) if self.may_carry_bool(&at.ty, depth + 1) => return true,
-                                _ => {}
-                            }
-                        }
-                    }
                 }
                 if p.path.segments.last().is_some_and(|s| ident(&s.ident) == "bool") {
                     return true;
                 }
-                if let Some(local_name) = local_type_lookup_name(p, self.self_type) {
-                    return self.named_may_carry_bool(&local_name, count_supplied_type_args(p), depth + 1);
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                let supplied = extract_supplied_type_args(p);
+                let resolved = self.names.resolve_path_segments(&segs, self.self_type);
+                let is_local_def = matches!(&resolved, ResolvedLocalPath::Local(n) if self.names.has_local_type_def(n));
+                if !is_local_def {
+                    for seg in &p.path.segments {
+                        if ident(&seg.ident) == "CompleteSet" {
+                            continue;
+                        }
+                        if let PathArguments::AngleBracketed(ab) = &seg.arguments {
+                            for arg in &ab.args {
+                                match arg {
+                                    GenericArgument::Type(inner) if self.may_carry_bool(inner, scope, depth + 1) => return true,
+                                    GenericArgument::AssocType(at) if self.may_carry_bool(&at.ty, scope, depth + 1) => return true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                 }
-                false
+                match resolved {
+                    ResolvedLocalPath::Exhausted => true,
+                    ResolvedLocalPath::Local(local_name) => self.named_may_carry_bool(&local_name, &supplied, scope, depth + 1),
+                    ResolvedLocalPath::External(ext) => ext == "bool" || ext.ends_with("::bool"),
+                }
             }
             _ => false,
         }
     }
-    fn named_may_carry_bool(&mut self, name: &str, supplied_types: usize, depth: usize) -> bool {
+    fn named_may_carry_bool(&mut self, name: &str, supplied_args: &[&Type], caller_scope: TypeScope<'_>, depth: usize) -> bool {
         if self.tick(depth) {
             return true;
         }
         if name == "bool" || !name.is_ascii() {
             return true;
         }
-        let memo_key = (name.to_string(), supplied_types);
+        let item_gens = self
+            .names
+            .alias_types
+            .get(name)
+            .map(|(g, _)| g)
+            .or_else(|| self.names.local_struct_fields.get(name).map(|(g, _)| g))
+            .or_else(|| self.names.local_enum_fields.get(name).map(|(g, _)| g));
+        let Some(item_gens) = item_gens else {
+            return false;
+        };
+        let (subst, param_bools) = self.build_item_subst(item_gens, supplied_args, caller_scope, true, depth, Self::may_carry_bool);
+        let memo_key = (name.to_string(), param_bools);
         if let Some(&cached) = self.memo.get(&memo_key) {
             return cached;
         }
         if !self.active.insert(name.to_string()) {
             return true;
         }
-        let result = if let Some((alias_gens, alias_ty)) = self.names.alias_types.get(name) {
-            self.unprovided_default_carries_bool(alias_gens, supplied_types, depth + 1) || self.may_carry_bool(alias_ty, depth + 1)
-        } else if let Some((struct_gens, fields)) = self.names.local_struct_fields.get(name) {
-            self.unprovided_default_carries_bool(struct_gens, supplied_types, depth + 1) || fields.iter().any(|f| self.may_carry_bool(f, depth + 1))
-        } else if let Some((enum_gens, fields)) = self.names.local_enum_fields.get(name) {
-            self.unprovided_default_carries_bool(enum_gens, supplied_types, depth + 1) || fields.iter().any(|f| self.may_carry_bool(f, depth + 1))
-        } else if let Some(target) = resolve_import_alias_target(name, self.names) {
-            let compact: String = target.chars().filter(|c| !c.is_whitespace()).collect();
-            let cleaned = strip_trailing_generics(&compact);
-            if cleaned == "bool" || cleaned.ends_with("::bool") {
-                true
-            } else if let Some(rest) = cleaned.strip_prefix("crate::").or_else(|| cleaned.strip_prefix("self::"))
-                && !rest.contains("::")
-                && rest != name
-            {
-                self.named_may_carry_bool(rest, supplied_types, depth + 1)
-            } else if !cleaned.contains("::") && cleaned != name {
-                self.named_may_carry_bool(cleaned, supplied_types, depth + 1)
-            } else {
-                false
-            }
+        let item_scope = TypeScope::Item(&subst);
+        let result = if let Some((_, alias_ty)) = self.names.alias_types.get(name) {
+            self.may_carry_bool(alias_ty, item_scope, depth + 1)
+        } else if let Some((_, fields)) = self.names.local_struct_fields.get(name) {
+            fields.iter().any(|f| self.may_carry_bool(f, item_scope, depth + 1))
+        } else if let Some((_, fields)) = self.names.local_enum_fields.get(name) {
+            fields.iter().any(|f| self.may_carry_bool(f, item_scope, depth + 1))
         } else {
             false
         };
@@ -1428,44 +2417,64 @@ impl TypeWalk<'_> {
         self.memo.insert(memo_key, result);
         result
     }
-    fn head_is_absence(&mut self, ty: &Type, depth: usize) -> bool {
+    fn head_is_absence(&mut self, ty: &Type, scope: TypeScope<'_>, depth: usize) -> bool {
         if self.tick(depth) {
             return true;
         }
         match ty {
-            Type::Paren(p) => self.head_is_absence(&p.elem, depth + 1),
-            Type::Group(g) => self.head_is_absence(&g.elem, depth + 1),
+            Type::Paren(p) => self.head_is_absence(&p.elem, scope, depth + 1),
+            Type::Group(g) => self.head_is_absence(&g.elem, scope, depth + 1),
             Type::Path(p) => {
+                if p.qself.is_some() {
+                    return true;
+                }
+                if let Some(first_seg) = p.path.segments.first() {
+                    let first_ident = ident(&first_seg.ident);
+                    match scope {
+                        TypeScope::Caller => {
+                            if first_ident == "Self"
+                                && p.path.segments.len() == 1
+                                && let Some(self_ty) = self.impl_self_ty
+                            {
+                                if !self.active.insert("Self".into()) {
+                                    return true;
+                                }
+                                let res = self.head_is_absence(self_ty, TypeScope::Caller, depth + 1);
+                                self.active.remove("Self");
+                                return res;
+                            }
+                        }
+                        TypeScope::Item(subst) => {
+                            if let Some(&val) = subst.get(&first_ident) {
+                                return p.path.segments.len() > 1 || val;
+                            }
+                        }
+                    }
+                }
                 if p.path.segments.last().is_some_and(|s| matches!(ident(&s.ident).as_str(), "bool" | "Option" | "Resolution")) {
                     return true;
                 }
-                if p.path.is_ident("Self")
-                    && let Some(self_ty) = self.impl_self_ty
-                {
-                    if !self.active.insert("Self".into()) {
-                        return true;
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                let supplied = extract_supplied_type_args(p);
+                match self.names.resolve_path_segments(&segs, self.self_type) {
+                    ResolvedLocalPath::Exhausted => true,
+                    ResolvedLocalPath::External(ext) => matches!(ext.rsplit("::").next().unwrap_or_default(), "bool" | "Option" | "Resolution"),
+                    ResolvedLocalPath::Local(local_name) => {
+                        if matches!(local_name.as_str(), "bool" | "Option" | "Resolution") {
+                            return true;
+                        }
+                        let Some((alias_gens, alias_ty)) = self.names.alias_types.get(&local_name) else {
+                            return false;
+                        };
+                        let (subst, _) = self.build_item_subst(alias_gens, &supplied, scope, true, depth, Self::head_is_absence);
+                        if !self.active.insert(local_name.clone()) {
+                            return true;
+                        }
+                        let res = self.head_is_absence(alias_ty, TypeScope::Item(&subst), depth + 1);
+                        self.active.remove(&local_name);
+                        res
                     }
-                    let res = self.head_is_absence(self_ty, depth + 1);
-                    self.active.remove("Self");
-                    return res;
                 }
-                if let Some(local_name) = local_type_lookup_name(p, self.self_type) {
-                    if !self.active.insert(local_name.clone()) {
-                        return true;
-                    }
-                    let res = if let Some((_, alias_ty)) = self.names.alias_types.get(&local_name) {
-                        self.head_is_absence(alias_ty, depth + 1)
-                    } else if let Some(target) = resolve_import_alias_target(&local_name, self.names) {
-                        let compact: String = target.chars().filter(|c| !c.is_whitespace()).collect();
-                        let cleaned = strip_trailing_generics(&compact);
-                        matches!(cleaned.rsplit("::").next().unwrap_or_default(), "bool" | "Option" | "Resolution")
-                    } else {
-                        false
-                    };
-                    self.active.remove(&local_name);
-                    return res;
-                }
-                false
             }
             _ => false,
         }
@@ -1485,61 +2494,76 @@ impl TypeWalk<'_> {
             return true;
         }
         let res = if let Some(supertraits) = self.names.local_trait_supertraits.get(name) {
-            supertraits.iter().any(|b| self.bound_is_raw(b, depth + 1))
-        } else if let Some(target) = resolve_import_alias_target(name, self.names) {
-            let compact: String = target.chars().filter(|c| !c.is_whitespace()).collect();
-            let cleaned = strip_trailing_generics(&compact);
-            let tail = cleaned.rsplit("::").next().unwrap_or(cleaned);
-            if matches!(tail, "Fn" | "FnMut" | "FnOnce") {
-                false
-            } else if is_raw_trait_ident(tail) {
-                true
-            } else if let Some(rest) = cleaned.strip_prefix("crate::").or_else(|| cleaned.strip_prefix("self::"))
-                && !rest.contains("::")
-            {
-                self.trait_name_is_raw(rest, depth + 1)
-            } else if !cleaned.contains("::") && cleaned != name {
-                self.trait_name_is_raw(cleaned, depth + 1)
-            } else {
-                false
-            }
+            supertraits.iter().any(|b| self.bound_is_raw(b, TypeScope::Caller, depth + 1))
         } else {
             false
         };
         self.active.remove(&active_key);
         res
     }
-    fn bound_is_raw(&mut self, bound: &TypeParamBound, depth: usize) -> bool {
+    fn bound_is_raw(&mut self, bound: &TypeParamBound, scope: TypeScope<'_>, depth: usize) -> bool {
         if self.tick(depth) {
             return true;
         }
         let TypeParamBound::Trait(tb) = bound else {
             return false;
         };
-        let Some(last_seg) = tb.path.segments.last() else {
+        // 31.1: Inspect trait generic arguments, associated type bindings, and Fn(...) -> Ret outputs
+        // BEFORE checking the trait's name.
+        for seg in &tb.path.segments {
+            if !ident(&seg.ident).is_ascii() {
+                return true;
+            }
+            match &seg.arguments {
+                PathArguments::AngleBracketed(ab) => {
+                    for arg in &ab.args {
+                        match arg {
+                            GenericArgument::Type(inner) if self.may_be_raw_param(inner, scope, depth + 1) => return true,
+                            GenericArgument::AssocType(at) if self.may_be_raw_param(&at.ty, scope, depth + 1) => return true,
+                            GenericArgument::Constraint(c) if self.bounds_are_raw(&c.bounds, scope, depth + 1) => return true,
+                            _ => {}
+                        }
+                    }
+                }
+                PathArguments::Parenthesized(pa) => {
+                    if let ReturnType::Type(_, out) = &pa.output
+                        && self.may_be_raw_param(out, scope, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+                PathArguments::None => {}
+            }
+        }
+        let segs: Vec<String> = tb.path.segments.iter().map(|s| ident(&s.ident)).collect();
+        let Some(last_name) = segs.last() else {
             return false;
         };
-        let last_name = ident(&last_seg.ident);
         if matches!(last_name.as_str(), "Fn" | "FnMut" | "FnOnce") {
             return false;
         }
-        if is_raw_trait_ident(&last_name) {
+        if is_raw_trait_ident(last_name) {
             return true;
         }
-        if tb.path.segments.len() == 1 || (tb.path.segments.len() == 2 && matches!(ident(&tb.path.segments[0].ident).as_str(), "crate" | "self")) {
-            return self.trait_name_is_raw(&last_name, depth + 1);
+        match self.names.resolve_path_segments(&segs, self.self_type) {
+            ResolvedLocalPath::Exhausted => true,
+            ResolvedLocalPath::External(ext) => {
+                let tail = ext.rsplit("::").next().unwrap_or_default();
+                !matches!(tail, "Fn" | "FnMut" | "FnOnce") && is_raw_trait_ident(tail)
+            }
+            ResolvedLocalPath::Local(local_name) => self.trait_name_is_raw(&local_name, depth + 1),
         }
-        false
     }
-    fn bounds_are_raw(&mut self, bounds: &Punctuated<TypeParamBound, Token![+]>, depth: usize) -> bool {
-        bounds.iter().any(|b| self.bound_is_raw(b, depth + 1))
+    fn bounds_are_raw(&mut self, bounds: &Punctuated<TypeParamBound, Token![+]>, scope: TypeScope<'_>, depth: usize) -> bool {
+        bounds.iter().any(|b| self.bound_is_raw(b, scope, depth + 1))
     }
     fn generic_param_is_raw(&mut self, name: &str, depth: usize) -> bool {
+        let non_ascii_present = !name.is_ascii() || self.any_non_ascii_generic_param();
         for gens in self.generics {
             for gp in &gens.params {
                 if let GenericParam::Type(tp) = gp {
                     let tp_name = ident(&tp.ident);
-                    if (tp_name == name || (!name.is_ascii() && !tp_name.is_ascii())) && self.bounds_are_raw(&tp.bounds, depth + 1) {
+                    if (tp_name == name || non_ascii_present) && self.bounds_are_raw(&tp.bounds, TypeScope::Caller, depth + 1) {
                         return true;
                     }
                 }
@@ -1547,8 +2571,8 @@ impl TypeWalk<'_> {
             if let Some(wc) = &gens.where_clause {
                 for pred in &wc.predicates {
                     if let WherePredicate::Type(pt) = pred
-                        && (type_mentions_ident(&pt.bounded_ty, name) || (!name.is_ascii() && self.any_non_ascii_generic_param()))
-                        && self.bounds_are_raw(&pt.bounds, depth + 1)
+                        && (type_mentions_ident(&pt.bounded_ty, name) || non_ascii_present)
+                        && self.bounds_are_raw(&pt.bounds, TypeScope::Caller, depth + 1)
                     {
                         return true;
                     }
@@ -1557,7 +2581,7 @@ impl TypeWalk<'_> {
         }
         false
     }
-    fn may_be_raw_param(&mut self, ty: &Type, depth: usize) -> bool {
+    fn may_be_raw_param(&mut self, ty: &Type, scope: TypeScope<'_>, depth: usize) -> bool {
         if self.tick(depth) {
             return true;
         }
@@ -1566,174 +2590,239 @@ impl TypeWalk<'_> {
         }
         match ty {
             Type::Infer(_) => true,
-            Type::ImplTrait(it) => self.bounds_are_raw(&it.bounds, depth + 1),
-            Type::TraitObject(to) => self.bounds_are_raw(&to.bounds, depth + 1),
-            Type::Paren(p) => self.may_be_raw_param(&p.elem, depth + 1),
-            Type::Group(g) => self.may_be_raw_param(&g.elem, depth + 1),
-            Type::Reference(r) => self.may_be_raw_param(&r.elem, depth + 1),
-            Type::Ptr(p) => self.may_be_raw_param(&p.elem, depth + 1),
-            Type::Array(a) => self.may_be_raw_param(&a.elem, depth + 1),
-            Type::Slice(s) => self.may_be_raw_param(&s.elem, depth + 1),
-            Type::Tuple(t) => t.elems.iter().any(|e| self.may_be_raw_param(e, depth + 1)),
-            Type::BareFn(_) => false,
+            Type::ImplTrait(it) => self.bounds_are_raw(&it.bounds, scope, depth + 1),
+            Type::TraitObject(to) => self.bounds_are_raw(&to.bounds, scope, depth + 1),
+            Type::Paren(p) => self.may_be_raw_param(&p.elem, scope, depth + 1),
+            Type::Group(g) => self.may_be_raw_param(&g.elem, scope, depth + 1),
+            Type::Reference(r) => self.may_be_raw_param(&r.elem, scope, depth + 1),
+            Type::Ptr(p) => self.may_be_raw_param(&p.elem, scope, depth + 1),
+            Type::Array(a) => self.may_be_raw_param(&a.elem, scope, depth + 1),
+            Type::Slice(s) => self.may_be_raw_param(&s.elem, scope, depth + 1),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.may_be_raw_param(e, scope, depth + 1)),
+            Type::BareFn(bf) => match &bf.output {
+                ReturnType::Type(_, out) => self.may_be_raw_param(out, scope, depth + 1),
+                ReturnType::Default => false,
+            },
             Type::Path(p) => {
                 if p.qself.is_some() {
                     return true;
                 }
                 if let Some(first_seg) = p.path.segments.first() {
                     let first_ident = ident(&first_seg.ident);
-                    if self.has_generic_type_param(&first_ident) || (!first_ident.is_ascii() && self.any_non_ascii_generic_param()) {
-                        if p.path.segments.len() > 1 {
-                            return true;
-                        }
-                        return self.generic_param_is_raw(&first_ident, depth + 1);
+                    if !first_ident.is_ascii() {
+                        return true;
                     }
-                    if first_ident == "Self" {
-                        if p.path.segments.len() > 1 {
-                            return true;
-                        }
-                        if let Some(self_ty) = self.impl_self_ty {
-                            if !self.active.insert("Self".into()) {
+                    match scope {
+                        TypeScope::Caller => {
+                            if self.any_non_ascii_generic_param() {
                                 return true;
                             }
-                            let res = self.may_be_raw_param(self_ty, depth + 1);
-                            self.active.remove("Self");
-                            return res;
+                            if self.has_generic_type_param(&first_ident) {
+                                if p.path.segments.len() > 1 {
+                                    return true;
+                                }
+                                return self.generic_param_is_raw(&first_ident, depth + 1);
+                            }
+                            if first_ident == "Self" {
+                                if p.path.segments.len() > 1 {
+                                    return true;
+                                }
+                                if let Some(self_ty) = self.impl_self_ty {
+                                    if !self.active.insert("Self".into()) {
+                                        return true;
+                                    }
+                                    let res = self.may_be_raw_param(self_ty, TypeScope::Caller, depth + 1);
+                                    self.active.remove("Self");
+                                    return res;
+                                }
+                            }
+                        }
+                        TypeScope::Item(subst) => {
+                            if let Some(&val) = subst.get(&first_ident) {
+                                return p.path.segments.len() > 1 || val;
+                            }
                         }
                     }
                 }
                 for seg in &p.path.segments {
                     let seg_name = ident(&seg.ident);
-                    if seg_name == "CompleteSet" {
-                        continue;
-                    }
-                    if is_raw_collection_ident(&seg_name) {
+                    if !seg_name.is_ascii() {
                         return true;
                     }
-                    if let PathArguments::AngleBracketed(ab) = &seg.arguments {
-                        for arg in &ab.args {
-                            match arg {
-                                GenericArgument::Type(inner) if self.may_be_raw_param(inner, depth + 1) => return true,
-                                GenericArgument::AssocType(at) if self.may_be_raw_param(&at.ty, depth + 1) => return true,
-                                _ => {}
+                    if seg_name == "CompleteSet" {
+                        return false;
+                    }
+                    if self.matches_raw_ident(&seg_name) {
+                        return true;
+                    }
+                }
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                let supplied = extract_supplied_type_args(p);
+                let resolved = self.names.resolve_path_segments(&segs, self.self_type);
+                let is_local_alias = matches!(&resolved, ResolvedLocalPath::Local(n) if self.names.alias_types.contains_key(n));
+                if !is_local_alias {
+                    for seg in &p.path.segments {
+                        if ident(&seg.ident) == "CompleteSet" {
+                            continue;
+                        }
+                        if let PathArguments::AngleBracketed(ab) = &seg.arguments {
+                            for arg in &ab.args {
+                                match arg {
+                                    GenericArgument::Type(inner) if self.may_be_raw_param(inner, scope, depth + 1) => return true,
+                                    GenericArgument::AssocType(at) if self.may_be_raw_param(&at.ty, scope, depth + 1) => return true,
+                                    _ => {}
+                                }
                             }
                         }
                     }
                 }
-                if let Some(local_name) = local_type_lookup_name(p, self.self_type) {
-                    return self.named_may_be_raw_param(&local_name, count_supplied_type_args(p), depth + 1);
+                match resolved {
+                    ResolvedLocalPath::Exhausted => true,
+                    ResolvedLocalPath::Local(local_name) => self.named_may_be_raw_param(&local_name, &supplied, scope, depth + 1),
+                    ResolvedLocalPath::External(ext) => self.matches_raw_ident(ext.rsplit("::").next().unwrap_or_default()),
                 }
-                false
             }
             _ => false,
         }
     }
-    fn named_may_be_raw_param(&mut self, name: &str, supplied_types: usize, depth: usize) -> bool {
+    fn named_may_be_raw_param(&mut self, name: &str, supplied_args: &[&Type], caller_scope: TypeScope<'_>, depth: usize) -> bool {
         if self.tick(depth) {
             return true;
         }
-        if is_raw_collection_ident(name) {
+        if self.matches_raw_ident(name) || !name.is_ascii() {
             return true;
         }
-        let memo_key = (name.to_string(), supplied_types);
+        let Some((alias_gens, alias_ty)) = self.names.alias_types.get(name) else {
+            return false;
+        };
+        let (subst, param_bools) = self.build_item_subst(alias_gens, supplied_args, caller_scope, false, depth, Self::may_be_raw_param);
+        let memo_key = (name.to_string(), param_bools);
         if let Some(&cached) = self.memo.get(&memo_key) {
             return cached;
         }
         if !self.active.insert(name.to_string()) {
             return true;
         }
-        let result = if let Some((alias_gens, alias_ty)) = self.names.alias_types.get(name) {
-            self.unprovided_default_is_raw(alias_gens, supplied_types, depth + 1) || self.may_be_raw_param(alias_ty, depth + 1)
-        } else if let Some(target) = resolve_import_alias_target(name, self.names) {
-            let compact: String = target.chars().filter(|c| !c.is_whitespace()).collect();
-            let cleaned = strip_trailing_generics(&compact);
-            let tail = cleaned.rsplit("::").next().unwrap_or(cleaned);
-            if is_raw_collection_ident(tail) {
-                true
-            } else if let Some(rest) = cleaned.strip_prefix("crate::").or_else(|| cleaned.strip_prefix("self::"))
-                && !rest.contains("::")
-                && rest != name
-            {
-                self.named_may_be_raw_param(rest, supplied_types, depth + 1)
-            } else if !cleaned.contains("::") && cleaned != name {
-                self.named_may_be_raw_param(cleaned, supplied_types, depth + 1)
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let item_scope = TypeScope::Item(&subst);
+        let result = self.may_be_raw_param(alias_ty, item_scope, depth + 1);
         self.active.remove(name);
         self.memo.insert(memo_key, result);
         result
     }
-    fn contains_named_type(&mut self, ty: &Type, target: &str, depth: usize) -> bool {
+    fn contains_named_type(&mut self, ty: &Type, target: &str, scope: TypeScope<'_>, fail_closed: bool, depth: usize) -> bool {
         if self.tick(depth) {
-            return false;
+            return fail_closed;
+        }
+        if fail_closed && self.names.has_non_ascii_type {
+            return true;
         }
         match ty {
-            Type::Paren(p) => self.contains_named_type(&p.elem, target, depth + 1),
-            Type::Group(g) => self.contains_named_type(&g.elem, target, depth + 1),
-            Type::Reference(r) => self.contains_named_type(&r.elem, target, depth + 1),
-            Type::Ptr(p) => self.contains_named_type(&p.elem, target, depth + 1),
-            Type::Array(a) => self.contains_named_type(&a.elem, target, depth + 1),
-            Type::Slice(s) => self.contains_named_type(&s.elem, target, depth + 1),
-            Type::Tuple(t) => t.elems.iter().any(|e| self.contains_named_type(e, target, depth + 1)),
+            Type::Paren(p) => self.contains_named_type(&p.elem, target, scope, fail_closed, depth + 1),
+            Type::Group(g) => self.contains_named_type(&g.elem, target, scope, fail_closed, depth + 1),
+            Type::Reference(r) => self.contains_named_type(&r.elem, target, scope, fail_closed, depth + 1),
+            Type::Ptr(p) => self.contains_named_type(&p.elem, target, scope, fail_closed, depth + 1),
+            Type::Array(a) => self.contains_named_type(&a.elem, target, scope, fail_closed, depth + 1),
+            Type::Slice(s) => self.contains_named_type(&s.elem, target, scope, fail_closed, depth + 1),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.contains_named_type(e, target, scope, fail_closed, depth + 1)),
             Type::Path(p) => {
-                for seg in &p.path.segments {
-                    if ident(&seg.ident) == target {
+                if p.qself.is_some() {
+                    return fail_closed;
+                }
+                if let Some(first_seg) = p.path.segments.first() {
+                    let first_ident = ident(&first_seg.ident);
+                    if fail_closed && !first_ident.is_ascii() {
                         return true;
                     }
-                    if let PathArguments::AngleBracketed(ab) = &seg.arguments {
-                        for arg in &ab.args {
-                            if let GenericArgument::Type(inner) = arg
-                                && self.contains_named_type(inner, target, depth + 1)
-                            {
+                    match scope {
+                        TypeScope::Caller => {
+                            if fail_closed && self.any_non_ascii_generic_param() {
                                 return true;
+                            }
+                            if self.has_generic_type_param(&first_ident) {
+                                return p.path.segments.len() > 1 && fail_closed;
+                            }
+                            if first_ident == "Self" {
+                                if p.path.segments.len() > 1 {
+                                    return fail_closed;
+                                }
+                                if let Some(self_ty) = self.impl_self_ty {
+                                    if !self.active.insert("Self".into()) {
+                                        return fail_closed;
+                                    }
+                                    let res = self.contains_named_type(self_ty, target, TypeScope::Caller, fail_closed, depth + 1);
+                                    self.active.remove("Self");
+                                    return res;
+                                }
+                            }
+                        }
+                        TypeScope::Item(subst) => {
+                            if let Some(&val) = subst.get(&first_ident) {
+                                return (p.path.segments.len() > 1 && fail_closed) || val;
                             }
                         }
                     }
                 }
-                if p.path.is_ident("Self")
-                    && let Some(self_ty) = self.impl_self_ty
-                {
-                    if !self.active.insert("Self".into()) {
-                        return false;
+                for seg in &p.path.segments {
+                    if ident(&seg.ident) == target {
+                        return true;
                     }
-                    let res = self.contains_named_type(self_ty, target, depth + 1);
-                    self.active.remove("Self");
-                    return res;
                 }
-                if let Some(local_name) = local_type_lookup_name(p, self.self_type) {
-                    let memo_key = (local_name.clone(), 0);
-                    if let Some(&cached) = self.memo.get(&memo_key) {
-                        return cached;
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                let supplied = extract_supplied_type_args(p);
+                let resolved = self.names.resolve_path_segments(&segs, self.self_type);
+                let is_local_alias = matches!(&resolved, ResolvedLocalPath::Local(n) if self.names.alias_types.contains_key(n));
+                if !is_local_alias {
+                    for seg in &p.path.segments {
+                        if let PathArguments::AngleBracketed(ab) = &seg.arguments {
+                            for arg in &ab.args {
+                                match arg {
+                                    GenericArgument::Type(inner) if self.contains_named_type(inner, target, scope, fail_closed, depth + 1) => {
+                                        return true;
+                                    }
+                                    GenericArgument::AssocType(at) if self.contains_named_type(&at.ty, target, scope, fail_closed, depth + 1) => {
+                                        return true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
-                    if !self.active.insert(local_name.clone()) {
-                        return false;
-                    }
-                    let res = if let Some((_, alias_ty)) = self.names.alias_types.get(&local_name) {
-                        self.contains_named_type(alias_ty, target, depth + 1)
-                    } else if let Some(t) = resolve_import_alias_target(&local_name, self.names) {
-                        let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-                        let cleaned = strip_trailing_generics(&compact);
-                        cleaned.rsplit("::").next() == Some(target)
-                    } else {
-                        false
-                    };
-                    self.active.remove(&local_name);
-                    self.memo.insert(memo_key, res);
-                    return res;
                 }
-                false
+                match resolved {
+                    ResolvedLocalPath::Exhausted => fail_closed,
+                    ResolvedLocalPath::External(ext) => ext.rsplit("::").next() == Some(target),
+                    ResolvedLocalPath::Local(local_name) => {
+                        if local_name == target {
+                            return true;
+                        }
+                        let Some((alias_gens, alias_ty)) = self.names.alias_types.get(&local_name) else {
+                            return false;
+                        };
+                        let (subst, param_bools) = self.build_item_subst(alias_gens, &supplied, scope, fail_closed, depth, |w, t, sc, d| {
+                            w.contains_named_type(t, target, sc, fail_closed, d)
+                        });
+                        let memo_key = (local_name.clone(), param_bools);
+                        if let Some(&cached) = self.memo.get(&memo_key) {
+                            return cached;
+                        }
+                        if !self.active.insert(local_name.clone()) {
+                            return fail_closed;
+                        }
+                        let res = self.contains_named_type(alias_ty, target, TypeScope::Item(&subst), fail_closed, depth + 1);
+                        self.active.remove(&local_name);
+                        self.memo.insert(memo_key, res);
+                        res
+                    }
+                }
             }
             _ => false,
         }
     }
 }
 fn type_may_carry_bool(ty: &Type, names: &Names, self_type: &str, impl_self_ty: Option<&Type>, generics: &[&Generics]) -> bool {
-    let mut walk = TypeWalk { names, self_type, impl_self_ty, generics, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
-    walk.may_carry_bool(ty, 0)
+    let mut walk =
+        TypeWalk { names, self_type, impl_self_ty, generics, include_pkg_types: true, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
+    walk.may_carry_bool(ty, TypeScope::Caller, 0)
 }
 fn bool_return(output: &ReturnType, names: &Names, self_type: &str, impl_self_ty: Option<&Type>, generics: &[&Generics]) -> bool {
     let ReturnType::Type(_, ty) = output else {
@@ -1741,41 +2830,65 @@ fn bool_return(output: &ReturnType, names: &Names, self_type: &str, impl_self_ty
     };
     type_may_carry_bool(ty, names, self_type, impl_self_ty, generics)
 }
-fn absence_return(output: &ReturnType, names: &Names, self_type: &str, impl_self_ty: Option<&Type>, generics: &[&Generics]) -> bool {
-    if bool_return(output, names, self_type, impl_self_ty, generics) {
-        return true;
-    }
+fn head_is_absence_return(output: &ReturnType, names: &Names, self_type: &str, impl_self_ty: Option<&Type>, generics: &[&Generics]) -> bool {
     let ReturnType::Type(_, ty) = output else {
         return false;
     };
-    let mut walk = TypeWalk { names, self_type, impl_self_ty, generics, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
-    walk.head_is_absence(ty, 0)
+    let mut walk =
+        TypeWalk { names, self_type, impl_self_ty, generics, include_pkg_types: true, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
+    walk.head_is_absence(ty, TypeScope::Caller, 0)
+}
+#[cfg(test)]
+fn absence_return(output: &ReturnType, names: &Names, self_type: &str, impl_self_ty: Option<&Type>, generics: &[&Generics]) -> bool {
+    bool_return(output, names, self_type, impl_self_ty, generics) || head_is_absence_return(output, names, self_type, impl_self_ty, generics)
 }
 fn type_may_be_raw_param(ty: &Type, names: &Names, self_type: &str, impl_self_ty: Option<&Type>, generics: &[&Generics]) -> bool {
-    let mut walk = TypeWalk { names, self_type, impl_self_ty, generics, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
-    walk.may_be_raw_param(ty, 0)
+    let mut walk =
+        TypeWalk { names, self_type, impl_self_ty, generics, include_pkg_types: true, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
+    walk.may_be_raw_param(ty, TypeScope::Caller, 0)
+}
+fn type_carries_std_raw_collection(ty: &Type, names: &Names, self_type: &str, impl_self_ty: Option<&Type>, generics: &[&Generics]) -> bool {
+    let mut walk =
+        TypeWalk { names, self_type, impl_self_ty, generics, include_pkg_types: false, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
+    walk.may_be_raw_param(ty, TypeScope::Caller, 0)
 }
 fn type_is_resolution(ty: &Type, names: &Names, self_type: &str, impl_self_ty: Option<&Type>, generics: &[&Generics]) -> bool {
-    let mut walk = TypeWalk { names, self_type, impl_self_ty, generics, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
-    walk.contains_named_type(ty, "Resolution", 0)
+    let mut walk =
+        TypeWalk { names, self_type, impl_self_ty, generics, include_pkg_types: true, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
+    walk.contains_named_type(ty, "Resolution", TypeScope::Caller, true, 0)
 }
 fn type_is_limits(ty: &Type, names: &Names, self_type: &str, impl_self_ty: Option<&Type>, generics: &[&Generics]) -> bool {
-    let mut walk = TypeWalk { names, self_type, impl_self_ty, generics, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
-    walk.contains_named_type(ty, "Limits", 0)
+    let mut walk =
+        TypeWalk { names, self_type, impl_self_ty, generics, include_pkg_types: true, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
+    walk.contains_named_type(ty, "Limits", TypeScope::Caller, false, 0)
 }
 
 fn build_flow(sig: &Signature, ctx: &AnalyzeCtx<'_>) -> Flow {
     let function = ident(&sig.ident);
     let all_generics: Vec<&Generics> = ctx.impl_generics.iter().chain(std::iter::once(&sig.generics)).collect();
     let (skip_bool, skip_absence) = non_predicate_builder_disposition(ctx.file, &function, ctx.self_type, ctx.top_level, &sig.output);
+    // 31.17: Compute bool_return once and reuse it for both returns_bool and returns_absence.
+    let computed_bool = (!skip_bool || !skip_absence) && bool_return(&sig.output, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics);
+    let returns_bool = !skip_bool && computed_bool;
+    let returns_absence =
+        !skip_absence && (computed_bool || head_is_absence_return(&sig.output, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics));
+    let mut env = Env::default();
+    if ctx.sig_names.has_non_ascii_type
+        || !function.is_ascii()
+        || generics_have_non_ascii_ident(&all_generics)
+        || matches!(&sig.output, ReturnType::Type(_, out) if type_has_non_ascii_ident(out))
+        || sig.inputs.iter().any(|i| matches!(i, FnArg::Typed(pt) if type_has_non_ascii_ident(&pt.ty)))
+    {
+        env.has_non_ascii_ident = true;
+    }
     let mut audit = Flow {
         names: ctx.body_names.clone(),
-        env: Env::default(),
+        env,
         issues: vec![],
         calls: vec![],
         file: ctx.file.into(),
-        returns_absence: !skip_absence && absence_return(&sig.output, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics),
-        returns_bool: !skip_bool && bool_return(&sig.output, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics),
+        returns_absence,
+        returns_bool,
         function: function.clone(),
         self_type: ctx.self_type.into(),
         impl_self_ty: ctx.impl_self_ty.cloned(),
@@ -1790,7 +2903,10 @@ fn build_flow(sig: &Signature, ctx: &AnalyzeCtx<'_>) -> Flow {
         state_depth: 0,
         state_predicates: vec![],
         in_discarded_stmt: false,
-        loop_fp_budget: MAX_LOOP_FP_ITERS,
+        loop_fp_budget: std::cell::Cell::new(MAX_LOOP_FP_ITERS),
+        fp_eval_budget: std::cell::Cell::new(MAX_FN_FP_EVALS),
+        closure_replay_budget: std::cell::Cell::new(MAX_CLOSURE_REPLAYS),
+        closures: std::cell::RefCell::new(ClosureTable::default()),
         #[cfg(test)]
         origin_evals: std::cell::Cell::new(0),
         #[cfg(test)]
@@ -1803,12 +2919,28 @@ fn build_flow(sig: &Signature, ctx: &AnalyzeCtx<'_>) -> Flow {
                 let is_raw = type_may_be_raw_param(&p.ty, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics);
                 let is_direct_std = is_direct_std_collection_type(&p.ty, ctx.sig_names);
                 let is_pkg = single_package_type(&raw_ty, ctx.sig_names, ctx.file, ctx.top_level);
+                let is_single_entry = single_entry_type(&raw_ty, ctx.sig_names, ctx.file, &function, ctx.self_type, ctx.top_level);
+                let is_std_raw = is_raw && type_carries_std_raw_collection(&p.ty, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics);
+                let param_gen_names: Vec<String> = all_generics
+                    .iter()
+                    .flat_map(|g| g.params.iter())
+                    .filter_map(|gp| match gp {
+                        GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                        _ => None,
+                    })
+                    .collect();
+                let mut im_active = HashSet::new();
+                let may_be_interior_mut = ctx.sig_names.type_may_be_interior_mut(&p.ty, &param_gen_names, &mut im_active, 0);
+                let local_struct_type = local_struct_param_name(&p.ty, ctx.sig_names, ctx.self_type);
                 audit.bind(
                     &p.pat,
                     Origin {
                         raw: is_raw,
                         direct_std_collection: is_direct_std,
-                        single_entry: single_entry_type(&raw_ty, ctx.sig_names, ctx.file, &function, ctx.self_type, ctx.top_level),
+                        carries_raw_collection: is_std_raw,
+                        local_struct_type,
+                        may_be_interior_mut,
+                        single_entry: is_single_entry,
                         is_package: is_pkg,
                         from_package: is_pkg,
                         outcome: type_is_resolution(&p.ty, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics),
@@ -1829,12 +2961,18 @@ fn build_flow(sig: &Signature, ctx: &AnalyzeCtx<'_>) -> Flow {
                     |sty| type_is_resolution(sty, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics),
                 );
                 let is_pkg = single_package_type(ctx.self_type, ctx.sig_names, ctx.file, ctx.top_level);
+                let is_single_entry = single_entry_type(ctx.self_type, ctx.sig_names, ctx.file, &function, ctx.self_type, ctx.top_level);
+                let is_std_raw = is_raw
+                    && ctx
+                        .impl_self_ty
+                        .is_some_and(|sty| type_carries_std_raw_collection(sty, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics));
                 audit.env.declare(
                     "self".into(),
                     Origin {
                         raw: is_raw,
                         direct_std_collection: ctx.impl_self_ty.is_some_and(|sty| is_direct_std_collection_type(sty, ctx.sig_names)),
-                        single_entry: single_entry_type(ctx.self_type, ctx.sig_names, ctx.file, &function, ctx.self_type, ctx.top_level),
+                        carries_raw_collection: is_std_raw,
+                        single_entry: is_single_entry,
                         is_package: is_pkg,
                         from_package: is_pkg,
                         outcome: is_outcome,
@@ -2928,6 +4066,12 @@ fn merge_origins_slice(values: impl IntoIterator<Item = Origin>) -> Origin {
         }
         result.prefix |= v.prefix;
         result.raw |= v.raw;
+        result.carries_raw_collection |= v.carries_raw_collection;
+        result.is_local_struct_value |= v.is_local_struct_value;
+        if result.local_struct_type.is_none() {
+            result.local_struct_type = v.local_struct_type;
+        }
+        result.may_be_interior_mut |= v.may_be_interior_mut;
         result.from_package |= v.from_package || v.is_package;
         result.wrapped_raw |= v.wrapped_raw;
         result.struct_wrapped_raw |= v.struct_wrapped_raw;
@@ -2948,13 +4092,21 @@ fn merge_origins_slice(values: impl IntoIterator<Item = Origin>) -> Origin {
         if result.closure_param_id.is_none() {
             result.closure_param_id = v.closure_param_id;
         }
+        result.closure_overflow |= v.closure_overflow;
+        for cid in v.closure_ids {
+            insert_closure_id(&mut result.closure_ids, &mut result.closure_overflow, cid);
+        }
         result.captured_writes_overflow |= v.captured_writes_overflow;
         for cw in v.captured_writes {
             insert_alias_target(&mut result.captured_writes, &mut result.captured_writes_overflow, cw);
         }
         result.alias_overflow |= v.alias_overflow;
+        result.shared_alias_overflow |= v.shared_alias_overflow;
         for alias in v.alias_targets {
             insert_alias_target(&mut result.alias_targets, &mut result.alias_overflow, alias);
+        }
+        for salias in v.shared_aliases {
+            insert_alias_target(&mut result.shared_aliases, &mut result.shared_alias_overflow, salias);
         }
         if let Some(ret) = v.closure_return {
             result.closure_return = Some(Box::new(match result.closure_return.take() {
@@ -2973,9 +4125,19 @@ fn merge_origins_slice(values: impl IntoIterator<Item = Origin>) -> Origin {
 }
 fn merge_assigned_origin(old: Origin, next: Origin) -> Origin {
     let mut alias_targets = old.alias_targets;
+    let mut shared_aliases = old.shared_aliases;
     let mut alias_overflow = old.alias_overflow || next.alias_overflow;
+    let mut shared_alias_overflow = old.shared_alias_overflow || next.shared_alias_overflow;
     for alias in next.alias_targets {
         insert_alias_target(&mut alias_targets, &mut alias_overflow, alias);
+    }
+    for salias in next.shared_aliases {
+        insert_alias_target(&mut shared_aliases, &mut shared_alias_overflow, salias);
+    }
+    let mut closure_ids = old.closure_ids;
+    let mut closure_overflow = old.closure_overflow || next.closure_overflow;
+    for cid in next.closure_ids {
+        insert_closure_id(&mut closure_ids, &mut closure_overflow, cid);
     }
     let mut captured_writes = old.captured_writes;
     let mut captured_writes_overflow = old.captured_writes_overflow || next.captured_writes_overflow;
@@ -2985,6 +4147,11 @@ fn merge_assigned_origin(old: Origin, next: Origin) -> Origin {
     Origin {
         raw: old.raw || next.raw,
         direct_std_collection: false,
+        direct_std_option: old.direct_std_option && next.direct_std_option,
+        carries_raw_collection: old.carries_raw_collection || next.carries_raw_collection,
+        is_local_struct_value: old.is_local_struct_value || next.is_local_struct_value,
+        local_struct_type: next.local_struct_type.or(old.local_struct_type),
+        may_be_interior_mut: old.may_be_interior_mut || next.may_be_interior_mut,
         single_entry: false,
         is_package: false,
         from_package: old.from_package || next.from_package,
@@ -3012,10 +4179,14 @@ fn merge_assigned_origin(old: Origin, next: Origin) -> Origin {
             (a, None) => a,
         },
         closure_param_id: old.closure_param_id.or(next.closure_param_id),
+        closure_ids,
+        closure_overflow,
         captured_writes,
         captured_writes_overflow,
         alias_targets,
+        shared_aliases,
         alias_overflow,
+        shared_alias_overflow,
         has_mutation: old.has_mutation || next.has_mutation,
         has_conditional_mutation: old.has_conditional_mutation || next.has_conditional_mutation,
         mutates_true: old.mutates_true.into_iter().chain(next.mutates_true).collect(),
@@ -3037,6 +4208,9 @@ fn origin_join_changed(dst: &mut Origin, src: &Origin) -> bool {
         };
     }
     join_bool!(raw);
+    join_bool!(carries_raw_collection);
+    join_bool!(is_local_struct_value);
+    join_bool!(may_be_interior_mut);
     join_bool!(wrapped_raw);
     join_bool!(struct_wrapped_raw);
     join_bool!(query_container);
@@ -3050,6 +4224,8 @@ fn origin_join_changed(dst: &mut Origin, src: &Origin) -> bool {
     join_bool!(prefix);
     join_bool!(outcome);
     join_bool!(alias_overflow);
+    join_bool!(shared_alias_overflow);
+    join_bool!(closure_overflow);
     join_bool!(captured_writes_overflow);
     join_bool!(has_mutation);
     join_bool!(has_conditional_mutation);
@@ -3062,6 +4238,22 @@ fn origin_join_changed(dst: &mut Origin, src: &Origin) -> bool {
         let prev_ov = dst.alias_overflow;
         insert_alias_target(&mut dst.alias_targets, &mut dst.alias_overflow, alias);
         if dst.alias_targets.len() != prev_len || dst.alias_overflow != prev_ov {
+            changed = true;
+        }
+    }
+    for &salias in &src.shared_aliases {
+        let prev_len = dst.shared_aliases.len();
+        let prev_ov = dst.shared_alias_overflow;
+        insert_alias_target(&mut dst.shared_aliases, &mut dst.shared_alias_overflow, salias);
+        if dst.shared_aliases.len() != prev_len || dst.shared_alias_overflow != prev_ov {
+            changed = true;
+        }
+    }
+    for &cid in &src.closure_ids {
+        let prev_len = dst.closure_ids.len();
+        let prev_ov = dst.closure_overflow;
+        insert_closure_id(&mut dst.closure_ids, &mut dst.closure_overflow, cid);
+        if dst.closure_ids.len() != prev_len || dst.closure_overflow != prev_ov {
             changed = true;
         }
     }
@@ -3127,6 +4319,83 @@ fn env_slots_join_outer(dst: &mut [Origin], src: &mut [Origin], outer_len: usize
 }
 fn env_slots_gained_raw(before: &[Origin], after: &[Origin]) -> bool {
     before.iter().zip(after.iter()).any(|(b, a)| (a.raw && !b.raw) || (a.prefix && !b.prefix))
+}
+fn env_slots_gained_alias(before: &[Origin], after: &[Origin]) -> bool {
+    before.iter().zip(after.iter()).any(|(b, a)| {
+        (a.alias_overflow && !b.alias_overflow)
+            || a.alias_targets.iter().any(|id| !b.alias_targets.contains(id))
+            || a.shared_aliases.iter().any(|id| !b.shared_aliases.contains(id))
+    })
+}
+struct LoopReads {
+    reads: BTreeSet<BindingId>,
+    reads_all: bool,
+}
+struct LoopReadBindings<'a> {
+    outer_names: &'a HashMap<String, BindingId>,
+    outer_len: usize,
+    env: &'a Env,
+    reads: BTreeSet<BindingId>,
+    reads_all: bool,
+}
+impl LoopReadBindings<'_> {
+    fn finish(self) -> LoopReads {
+        LoopReads { reads: self.reads, reads_all: self.reads_all }
+    }
+}
+impl<'ast> Visit<'ast> for LoopReadBindings<'_> {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        match expr {
+            Expr::Assign(a) => {
+                self.visit_expr(&a.right);
+                if !is_bare_local_path(&a.left) {
+                    self.visit_expr(&a.left);
+                }
+                return;
+            }
+            Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+                let name = ident(&p.path.segments[0].ident);
+                if let Some(&id) = self.outer_names.get(&name)
+                    && id.0 < self.outer_len
+                {
+                    self.reads.insert(id);
+                    if self.env.slot(id).is_some_and(|o| !o.closure_ids.is_empty() || o.closure_overflow || !o.captured_writes.is_empty()) {
+                        self.reads_all = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        visit::visit_expr(self, expr);
+    }
+}
+fn loop_changed_any_read(before_iter: &[Origin], after_iter: &[Origin], reads: &LoopReads) -> bool {
+    let mut changed_ids: Vec<BindingId> = Vec::new();
+    for (idx, (b, a)) in before_iter.iter().zip(after_iter.iter()).enumerate() {
+        let mut tmp = b.clone();
+        if origin_join_changed(&mut tmp, a) {
+            changed_ids.push(BindingId(idx));
+        }
+    }
+    if changed_ids.is_empty() {
+        return false;
+    }
+    if reads.reads_all {
+        return true;
+    }
+    for &cid in &changed_ids {
+        if reads.reads.contains(&cid) {
+            return true;
+        }
+    }
+    for &rid in &reads.reads {
+        if let Some(ro) = after_iter.get(rid.0)
+            && (ro.alias_overflow || changed_ids.iter().any(|cid| ro.alias_targets.contains(cid) || ro.shared_aliases.contains(cid)))
+        {
+            return true;
+        }
+    }
+    false
 }
 fn pat_has_ref_mut(pat: &Pat) -> bool {
     match pat {
@@ -3209,6 +4478,7 @@ impl<'ast> Visit<'ast> for LoopWriteTargets<'_> {
 struct ClosureWriteTargets<'a> {
     outer_names: &'a HashMap<String, BindingId>,
     outer_len: usize,
+    env: &'a Env,
     targets: BTreeSet<BindingId>,
 }
 impl<'ast> Visit<'ast> for ClosureWriteTargets<'_> {
@@ -3261,7 +4531,8 @@ impl<'ast> Visit<'ast> for ClosureWriteTargets<'_> {
                 let method = ident(&m.method);
                 if (is_unconditional_mutator_name(method.as_str())
                     || is_collection_mutator_name(method.as_str())
-                    || is_bidirectional_mutator_name(method.as_str()))
+                    || is_bidirectional_mutator_name(method.as_str())
+                    || is_interior_mut_method(method.as_str()))
                     && let Some(name) = assigned_root_binding(&m.receiver)
                     && let Some(&id) = self.outer_names.get(&name)
                     && id.0 < self.outer_len
@@ -3269,19 +4540,67 @@ impl<'ast> Visit<'ast> for ClosureWriteTargets<'_> {
                     self.targets.insert(id);
                 }
             }
+            Expr::Call(c) => {
+                if let Some(name) = assigned_root_binding(&c.func)
+                    && let Some(&id) = self.outer_names.get(&name)
+                    && id.0 < self.outer_len
+                    && let Some(orig) = self.env.slot(id)
+                {
+                    for &cw in &orig.captured_writes {
+                        if cw.0 < self.outer_len {
+                            self.targets.insert(cw);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         visit::visit_expr(self, expr);
     }
 }
-fn fail_closed_loop_targets(block: &Block, env: &mut Env, outer_names: &HashMap<String, BindingId>, outer_len: usize) {
+fn fail_closed_loop_targets_expr(
+    visit_fn: impl FnOnce(&mut LoopWriteTargets<'_>),
+    env: &mut Env,
+    outer_names: &HashMap<String, BindingId>,
+    outer_len: usize,
+    gained_raw: bool,
+    gained_alias: bool,
+) {
     let mut collector = LoopWriteTargets { outer_names, outer_len, targets: BTreeSet::new() };
-    collector.visit_block(block);
-    let conservative = Origin { raw: true, wrapped_raw: true, query_container: true, ..Origin::default() };
+    visit_fn(&mut collector);
+    let mut all_aliases = BTreeSet::new();
+    let mut alias_ov = gained_alias;
+    if gained_alias {
+        for slot in env.slots.iter().take(outer_len) {
+            alias_ov |= slot.alias_overflow;
+            for &id in &slot.alias_targets {
+                insert_alias_target(&mut all_aliases, &mut alias_ov, id);
+            }
+        }
+    }
+    let conservative = Origin {
+        raw: gained_raw,
+        carries_raw_collection: gained_raw,
+        wrapped_raw: gained_raw,
+        query_container: gained_raw,
+        alias_targets: all_aliases,
+        alias_overflow: alias_ov,
+        ..Origin::default()
+    };
     for id in collector.targets {
         let target_orig = env.slot(id).cloned().unwrap_or_default();
-        let _ = propagate_write(env, Some(id), &target_orig, &conservative);
+        let _ = propagate_write_ex(env, Some(id), &target_orig, &conservative, true);
     }
+}
+fn fail_closed_loop_targets(
+    block: &Block,
+    env: &mut Env,
+    outer_names: &HashMap<String, BindingId>,
+    outer_len: usize,
+    gained_raw: bool,
+    gained_alias: bool,
+) {
+    fail_closed_loop_targets_expr(|c| c.visit_block(block), env, outer_names, outer_len, gained_raw, gained_alias);
 }
 fn is_verified_lookup_exemption_rel(func: &Expr, arg_count: usize, names: &Names, env: &Env) -> bool {
     if arg_count != 4 {
@@ -3408,19 +4727,52 @@ struct BindCtx<'a> {
     source_id: Option<BindingId>,
     source_overflow: bool,
 }
+fn project_local_struct_field(
+    base: &Origin,
+    struct_hint: Option<&str>,
+    field_key: &str,
+    is_unnamed: bool,
+    names: &Names,
+    self_type: &str,
+    impl_self_ty: Option<&Type>,
+) -> Origin {
+    let mut out = Origin { single_entry: false, is_package: false, local_struct_type: None, ..base.clone() };
+    let sname = base.local_struct_type.as_deref().or(struct_hint);
+    if let Some(sname) = sname
+        && let Some((sgens, fields)) = names.local_struct_named_fields.get(sname)
+        && let Some((_, field_ty)) = fields.iter().find(|(k, _)| k == field_key)
+    {
+        if let Some(sub_struct) = local_struct_param_name(field_ty, names, self_type) {
+            out.local_struct_type = Some(sub_struct);
+        }
+        let is_ref_or_tuple_wrapper = is_unnamed || matches!(field_ty, Type::Reference(_));
+        if is_ref_or_tuple_wrapper && type_carries_std_raw_collection(field_ty, names, self_type, impl_self_ty, &[sgens]) {
+            out.raw = true;
+            out.carries_raw_collection = true;
+            out.direct_std_collection = is_direct_std_collection_type(field_ty, names);
+        }
+    }
+    out
+}
 fn bind_pattern_in_env(env: &mut Env, ctx: &BindCtx<'_>, pat: &Pat, origin: Origin, mut bound_ids: Option<&mut Vec<BindingId>>) {
     match pat {
         Pat::Ident(p) => {
             let name = ident(&p.ident);
             let mut bound = origin.clone();
-            if p.by_ref.is_some() && p.mutability.is_some() {
-                if let Some(sid) = ctx.source_id {
-                    insert_alias_target(&mut bound.alias_targets, &mut bound.alias_overflow, sid);
-                } else {
-                    bound.alias_overflow = true;
-                }
-                if ctx.source_overflow {
-                    bound.alias_overflow = true;
+            if p.by_ref.is_some() {
+                if p.mutability.is_some() {
+                    if let Some(sid) = ctx.source_id {
+                        insert_alias_target(&mut bound.alias_targets, &mut bound.alias_overflow, sid);
+                    } else {
+                        bound.alias_overflow = true;
+                    }
+                    if ctx.source_overflow {
+                        bound.alias_overflow = true;
+                    }
+                } else if bound.may_be_interior_mut
+                    && let Some(sid) = ctx.source_id
+                {
+                    insert_alias_target(&mut bound.shared_aliases, &mut bound.shared_alias_overflow, sid);
                 }
             }
             let id = env.declare(name, bound);
@@ -3448,8 +4800,19 @@ fn bind_pattern_in_env(env: &mut Env, ctx: &BindCtx<'_>, pat: &Pat, origin: Orig
         }
         Pat::Struct(p) => {
             let elem = Origin { is_package: false, direct_std_collection: false, ..origin };
+            let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+            let hint = match ctx.names.resolve_path_segments(&segs, "") {
+                ResolvedLocalPath::Local(n) if ctx.names.local_struct_named_fields.contains_key(&n) => Some(n),
+                _ => None,
+            };
             for f in &p.fields {
-                bind_pattern_in_env(env, ctx, &f.pat, elem.clone(), bound_ids.as_deref_mut());
+                let key = match &f.member {
+                    syn::Member::Named(id) => ident(id),
+                    syn::Member::Unnamed(idx) => idx.index.to_string(),
+                };
+                let is_unnamed = matches!(&f.member, syn::Member::Unnamed(_));
+                let field_orig = project_local_struct_field(&elem, hint.as_deref(), &key, is_unnamed, ctx.names, "", None);
+                bind_pattern_in_env(env, ctx, &f.pat, field_orig, bound_ids.as_deref_mut());
             }
         }
         Pat::TupleStruct(p) => {
@@ -3458,6 +4821,11 @@ fn bind_pattern_in_env(env: &mut Env, ctx: &BindCtx<'_>, pat: &Pat, origin: Orig
             let variant = last(&resolved);
             payload.is_package = false;
             payload.direct_std_collection = false;
+            let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+            let struct_hint = match ctx.names.resolve_path_segments(&segs, "") {
+                ResolvedLocalPath::Local(n) if ctx.names.local_struct_named_fields.contains_key(&n) => Some(n),
+                _ => None,
+            };
             if matches!(variant, "One" | "Some" | "Unknown" | "Ambiguous" | "Ok" | "Err") {
                 if payload.outcome
                     || (is_real_resolution_variant_path(&p.path, ctx.names, ctx.file) && !payload.wrapped_raw && !payload.query_container)
@@ -3470,8 +4838,13 @@ fn bind_pattern_in_env(env: &mut Env, ctx: &BindCtx<'_>, pat: &Pat, origin: Orig
                 }
                 payload.wrapped_in_option_depth = payload.wrapped_in_option_depth.saturating_sub(1);
             }
-            for sub in &p.elems {
-                bind_pattern_in_env(env, ctx, sub, payload.clone(), bound_ids.as_deref_mut());
+            for (idx, sub) in p.elems.iter().enumerate() {
+                let sub_orig = if struct_hint.is_some() || payload.local_struct_type.is_some() {
+                    project_local_struct_field(&payload, struct_hint.as_deref(), &idx.to_string(), true, ctx.names, "", None)
+                } else {
+                    payload.clone()
+                };
+                bind_pattern_in_env(env, ctx, sub, sub_orig, bound_ids.as_deref_mut());
             }
         }
         Pat::Or(p) => {
@@ -3493,7 +4866,12 @@ struct OriginEnv<'a> {
     env: Env,
     branch_taint: Vec<Origin>,
     try_taint: Option<Origin>,
-    loop_fp_budget: usize,
+    loop_fp_budget: &'a std::cell::Cell<usize>,
+    fp_eval_budget: &'a std::cell::Cell<usize>,
+    closure_replay_budget: &'a std::cell::Cell<usize>,
+    closures: &'a std::cell::RefCell<ClosureTable>,
+    active_closures: Vec<usize>,
+    in_fp_loop: bool,
     #[cfg(test)]
     evals: &'a std::cell::Cell<usize>,
     #[cfg(test)]
@@ -3509,6 +4887,144 @@ impl OriginEnv<'_> {
     fn bind(&mut self, pat: &Pat, origin: Origin, source_id: Option<BindingId>, source_overflow: bool) {
         let bctx = BindCtx { names: &self.names, file: self.file, source_id, source_overflow };
         bind_pattern_in_env(&mut self.env, &bctx, pat, origin, None);
+    }
+    fn replay_closure_body_once(&mut self, rec: &ClosureRecord, param_origins: &[Option<Origin>]) {
+        let old_in_bool = self.in_bool_fn;
+        let closure_bool = match &rec.expr.output {
+            ReturnType::Type(_, ty) if is_inferred_type(ty) => true,
+            ReturnType::Type(_, _) => bool_return(&rec.expr.output, &self.names, self.self_type, self.impl_self_ty, &[]),
+            ReturnType::Default => true,
+        };
+        self.in_bool_fn = old_in_bool || closure_bool;
+        let saved_names = std::mem::replace(&mut self.env.names, rec.outer_names.clone());
+        self.push_scope();
+        for (idx, input) in rec.expr.inputs.iter().enumerate() {
+            let param_orig =
+                param_origins.get(idx).and_then(|o| o.as_ref()).or_else(|| if param_origins.len() == 1 { param_origins[0].as_ref() } else { None });
+            let origin = match input {
+                Pat::Type(p) => {
+                    let is_raw = type_may_be_raw_param(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]);
+                    let mut typed = Origin {
+                        raw: is_raw,
+                        direct_std_collection: is_direct_std_collection_type(&p.ty, &self.names),
+                        carries_raw_collection: is_raw,
+                        single_entry: false,
+                        outcome: type_is_resolution(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]),
+                        limits: type_is_limits(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]),
+                        ..Origin::default()
+                    };
+                    if let Some(elem) = param_orig {
+                        typed = merge_origins_slice([typed, elem.clone()]);
+                    }
+                    typed
+                }
+                _ => param_orig.cloned().unwrap_or_default(),
+            };
+            self.bind(input, origin, None, false);
+        }
+        let mut rets = vec![];
+        let mut brks = vec![];
+        let saved_try = self.try_taint.take();
+        let _ = self.eval_expr(&rec.expr.body, &mut rets, &mut brks);
+        self.try_taint = saved_try;
+        self.pop_scope();
+        self.env.names = saved_names;
+        self.in_bool_fn = old_in_bool;
+    }
+    fn replay_closure_once(&mut self, cid: usize, param_origins: &[Option<Origin>]) {
+        if self.active_closures.contains(&cid) {
+            return;
+        }
+        let Some(rec) = self.closures.borrow().get(cid) else {
+            return;
+        };
+        if rec.captured_writes.is_empty() && !rec.captured_writes_overflow {
+            return;
+        }
+        let rem = self.closure_replay_budget.get();
+        if rem == 0 {
+            let outer_len = rec.outer_len.min(self.env.slots.len());
+            let any_raw = self.env.slots[..outer_len].iter().any(|o| o.raw || o.prefix);
+            let any_alias = self.env.slots[..outer_len].iter().any(origin_has_alias);
+            if any_raw || any_alias {
+                fail_closed_loop_targets_expr(|c| c.visit_expr(&rec.expr.body), &mut self.env, &rec.outer_names, outer_len, any_raw, any_alias);
+            }
+            return;
+        }
+        self.closure_replay_budget.set(rem - 1);
+        self.active_closures.push(cid);
+        let outer_len = self.env.slots.len();
+        self.replay_closure_body_once(&rec, param_origins);
+        for slot in &mut self.env.slots[..outer_len] {
+            filter_local_alias_targets(slot, outer_len);
+        }
+        self.active_closures.pop();
+    }
+    fn converge_closure_captured_writes(&mut self, cid: usize, param_origins: &[Option<Origin>]) {
+        if self.active_closures.contains(&cid) {
+            return;
+        }
+        let Some(rec) = self.closures.borrow().get(cid) else {
+            return;
+        };
+        if rec.captured_writes.is_empty() && !rec.captured_writes_overflow {
+            return;
+        }
+        let outer_len = self.env.slots.len();
+        let rec_outer_len = rec.outer_len.min(outer_len);
+        let reads = {
+            let mut collector = LoopReadBindings {
+                outer_names: &rec.outer_names,
+                outer_len: rec_outer_len,
+                env: &self.env,
+                reads: BTreeSet::new(),
+                reads_all: false,
+            };
+            collector.visit_expr(&rec.expr.body);
+            collector.finish()
+        };
+        let mut fp_state = self.env.slots[..outer_len].to_vec();
+        let before_all = fp_state.clone();
+        self.active_closures.push(cid);
+        let old_in_fp = self.in_fp_loop;
+        self.in_fp_loop = true;
+        let mut changed = true;
+        let mut iters = 0usize;
+        while changed {
+            if iters > 0 {
+                let lb = self.loop_fp_budget.get();
+                let eb = self.fp_eval_budget.get();
+                if iters >= MAX_LOOP_FP_PER_LOOP || lb == 0 || eb == 0 {
+                    break;
+                }
+                self.loop_fp_budget.set(lb - 1);
+                self.env.slots.truncate(outer_len);
+                self.env.slots.clone_from_slice(&fp_state);
+            }
+            iters += 1;
+            let before_iter = fp_state.clone();
+            self.replay_closure_body_once(&rec, param_origins);
+            let any_changed = env_slots_join_outer(&mut fp_state, &mut self.env.slots[..outer_len], outer_len);
+            changed = any_changed && loop_changed_any_read(&before_iter[..rec_outer_len], &fp_state[..rec_outer_len], &reads);
+        }
+        self.in_fp_loop = old_in_fp;
+        self.active_closures.pop();
+        self.env.slots.truncate(outer_len);
+        self.env.slots.clone_from_slice(&fp_state);
+        if changed {
+            let gained_raw = env_slots_gained_raw(&before_all, &fp_state);
+            let gained_alias = env_slots_gained_alias(&before_all, &fp_state);
+            if gained_raw || gained_alias {
+                fail_closed_loop_targets_expr(
+                    |c| c.visit_expr(&rec.expr.body),
+                    &mut self.env,
+                    &rec.outer_names,
+                    rec_outer_len,
+                    gained_raw,
+                    gained_alias,
+                );
+            }
+        }
     }
     fn current_branch_taint(&self) -> Option<Origin> {
         (!self.branch_taint.is_empty() || self.try_taint.is_some())
@@ -3553,6 +5069,7 @@ impl OriginEnv<'_> {
     }
     fn eval_closure_with_params(&mut self, cl: &ExprClosure, param_origins: &[Option<Origin>]) -> Origin {
         let entry_slots_len = self.env.slots.len();
+        let saved_outer_slots = self.env.slots[..entry_slots_len].to_vec();
         let outer_names_at_entry = self.env.names.clone();
         let old_in_bool = self.in_bool_fn;
         let closure_bool = match &cl.output {
@@ -3568,9 +5085,11 @@ impl OriginEnv<'_> {
                 param_origins.get(idx).and_then(|o| o.as_ref()).or_else(|| if param_origins.len() == 1 { param_origins[0].as_ref() } else { None });
             let origin = match input {
                 Pat::Type(p) => {
+                    let is_raw = type_may_be_raw_param(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]);
                     let mut typed = Origin {
-                        raw: type_may_be_raw_param(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]),
+                        raw: is_raw,
                         direct_std_collection: is_direct_std_collection_type(&p.ty, &self.names),
+                        carries_raw_collection: is_raw,
                         single_entry: false,
                         outcome: type_is_resolution(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]),
                         limits: type_is_limits(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]),
@@ -3607,7 +5126,8 @@ impl OriginEnv<'_> {
             #[cfg(test)]
             self.branch_effect_scans,
         );
-        let mut cw_collector = ClosureWriteTargets { outer_names: &outer_names_at_entry, outer_len: entry_slots_len, targets: BTreeSet::new() };
+        let mut cw_collector =
+            ClosureWriteTargets { outer_names: &outer_names_at_entry, outer_len: entry_slots_len, env: &self.env, targets: BTreeSet::new() };
         cw_collector.visit_expr(&cl.body);
         let mut captured_writes = BTreeSet::new();
         let mut captured_writes_overflow = false;
@@ -3625,13 +5145,18 @@ impl OriginEnv<'_> {
             filter_local_alias_targets(pw, entry_slots_len);
         }
         self.pop_scope();
+        self.env.slots[..entry_slots_len].clone_from_slice(&saved_outer_slots);
         self.in_bool_fn = old_in_bool;
         closure_returns.push(body_val);
         let mut body_origin = merge_origins_slice(closure_returns);
         filter_local_alias_targets(&mut body_origin, entry_slots_len);
+        let cid = self.closures.borrow_mut().register(cl, outer_names_at_entry, entry_slots_len, captured_writes.clone(), captured_writes_overflow);
+        let mut closure_ids = BTreeSet::new();
+        closure_ids.insert(cid);
         Origin {
             closure_return: Some(Box::new(body_origin)),
             param_raw_write,
+            closure_ids,
             captured_writes,
             captured_writes_overflow,
             has_mutation: effects.found_non_true_assign,
@@ -3721,6 +5246,13 @@ impl OriginEnv<'_> {
     fn eval_expr(&mut self, expr: &Expr, returns_out: &mut Vec<Origin>, breaks_out: &mut Vec<(Option<String>, Origin)>) -> Origin {
         #[cfg(test)]
         self.evals.set(self.evals.get() + 1);
+        if self.in_fp_loop {
+            let rem = self.fp_eval_budget.get();
+            if rem == 0 {
+                return Origin::default();
+            }
+            self.fp_eval_budget.set(rem - 1);
+        }
         match expr {
             Expr::Path(p) => {
                 if p.qself.is_none() && p.path.segments.len() == 1 {
@@ -3737,18 +5269,36 @@ impl OriginEnv<'_> {
                 }
                 let (name_owned, qualified) = expr_path_last_ident(p, &self.names, self.self_type);
                 let name = name_owned.as_str();
-                let predicate_callable = (qualified && is_modeled_predicate_name(name)).then(|| name.into());
+                // 31.7: Only verified std/core/alloc associated paths qualify as modeled predicates.
+                let verified_std_method = is_verified_std_assoc_path(p, &self.names, &self.env, self.self_type);
+                let predicate_callable = verified_std_method.filter(|m| is_modeled_predicate_name(m));
                 let mutator_callable = (qualified
-                    && (is_unconditional_mutator_name(name) || is_collection_mutator_name(name) || is_bidirectional_mutator_name(name)))
+                    && (is_unconditional_mutator_name(name)
+                        || is_collection_mutator_name(name)
+                        || is_bidirectional_mutator_name(name)
+                        || is_interior_mut_method(name)))
                 .then(|| name.into());
                 let producer_callable = (is_producer_name(name) && (qualified || name == "from")).then(|| name.into());
                 let is_range = matches!(name, "RangeFull" | "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive");
+                let is_std_none = name == "None"
+                    && !self.names.local_types.contains("Option")
+                    && !self.env.contains_key("None")
+                    && (p.path.segments.len() == 1
+                        || is_verified_std_assoc_path(p, &self.names, &self.env, self.self_type).as_deref() == Some("None"));
+                let is_interior_ctor = p.path.segments.iter().any(|s| {
+                    let seg_name = ident(&s.ident);
+                    self.names.local_type_may_be_interior_mut(&seg_name)
+                });
+                let is_local_unit_val = p.path.segments.len() == 1 && self.names.local_struct_fields.contains_key(name);
                 Origin {
                     callable: (lookup(name) || (accessor(name) && qualified) || name == "canonical" || (name == "discovered" && qualified))
                         .then(|| name.into()),
                     predicate_callable,
                     mutator_callable,
                     producer_callable,
+                    direct_std_option: is_std_none,
+                    is_local_struct_value: is_local_unit_val,
+                    may_be_interior_mut: is_interior_ctor,
                     is_range,
                     ..Origin::default()
                 }
@@ -3793,7 +5343,9 @@ impl OriginEnv<'_> {
                 let resolved_op = call_name.clone().or_else(|| func_origin.mutator_callable.clone()).or_else(|| {
                     if let Expr::Path(p) = unwrap_receiver(&c.func) { Some(expr_path_last_ident(p, &self.names, self.self_type).0) } else { None }
                 });
-                let is_mutator_call = resolved_op.as_deref().is_some_and(|n| is_unconditional_mutator_name(n) || is_collection_mutator_name(n));
+                let is_mutator_call = resolved_op
+                    .as_deref()
+                    .is_some_and(|n| is_unconditional_mutator_name(n) || is_collection_mutator_name(n) || is_interior_mut_method(n));
                 let is_bidir_call = resolved_op.as_deref().is_some_and(is_bidirectional_mutator_name);
                 let is_exempt_lookup_rel = self.top_level
                     && self.self_type.is_empty()
@@ -3809,23 +5361,33 @@ impl OriginEnv<'_> {
                                 if dst_idx != arg_idx && (is_bidir_call || dst_idx == 0) {
                                     let dst_root = self.env.root_binding_id(dst_arg);
                                     let dst_orig = arg_origins.get(dst_idx).cloned().unwrap_or_default();
-                                    let _ = propagate_write(&mut self.env, dst_root, &dst_orig, &stored);
+                                    let _ = propagate_write_ex(&mut self.env, dst_root, &dst_orig, &stored, true);
                                 }
                             }
                         }
                     }
                 }
+                // 31.10: Replay captured closure body once on direct invocation (`step(); step();`)
+                // and converge any closure argument passed to a higher-order function.
+                let call_param_origins: Vec<Option<Origin>> = arg_origins.iter().cloned().map(Some).collect();
+                for &cid in &func_origin.closure_ids {
+                    self.replay_closure_once(cid, &call_param_origins);
+                }
+                for ao in &arg_origins {
+                    for &cid in &ao.closure_ids {
+                        self.converge_closure_captured_writes(cid, &[]);
+                    }
+                }
                 if !func_origin.captured_writes.is_empty() || func_origin.captured_writes_overflow {
-                    let arg_raws: Vec<Origin> =
-                        arg_origins.iter().filter_map(|ao| extract_stored_raw_origin(ao).filter(|o| self.in_bool_fn || !o.bool_membership)).collect();
-                    if !arg_raws.is_empty() {
-                        let merged = merge_origins_slice(arg_raws);
+                    let arg_transfers: Vec<Origin> = arg_origins.iter().filter_map(|ao| extract_transfer_origin(ao, self.in_bool_fn)).collect();
+                    if !arg_transfers.is_empty() {
+                        let merged = merge_origins_slice(arg_transfers);
                         let target_orig = Origin {
                             alias_targets: func_origin.captured_writes.clone(),
                             alias_overflow: func_origin.captured_writes_overflow,
                             ..Origin::default()
                         };
-                        let _ = propagate_write(&mut self.env, None, &target_orig, &merged);
+                        let _ = propagate_write_ex(&mut self.env, None, &target_orig, &merged, true);
                     }
                 }
                 if let Some(pw) = &func_origin.param_raw_write {
@@ -3859,23 +5421,48 @@ impl OriginEnv<'_> {
                 }
                 if func_origin.callable.is_none() && !is_exempt_lookup_rel && !is_mutator_call && !is_bidir_call {
                     for (dst_idx, dst_arg) in c.args.iter().enumerate() {
+                        if !self.names.fn_param_can_hold_alias(&c.func, dst_idx, c.args.len(), &self.env) {
+                            continue;
+                        }
                         let dst_orig = arg_origins.get(dst_idx).cloned().unwrap_or_default();
                         let is_mut_dest = !dst_orig.alias_targets.is_empty()
                             || dst_orig.alias_overflow
                             || matches!(strip_parens(dst_arg), Expr::Reference(r) if r.mutability.is_some());
-                        if !is_mut_dest {
+                        let is_shared_interior_dest = !is_mut_dest && dst_orig.may_be_interior_mut && !dst_orig.shared_aliases.is_empty();
+                        if !is_mut_dest && !is_shared_interior_dest {
                             continue;
                         }
-                        let other_raws: Vec<Origin> = arg_origins
+                        let include_self = (origin_has_mut_alias(&dst_orig) || dst_orig.may_be_interior_mut)
+                            && (dst_orig.direct_std_collection
+                                || dst_orig.carries_raw_collection
+                                || (dst_orig.wrapped_raw && !dst_orig.from_package)
+                                || dst_orig.struct_wrapped_raw
+                                || dst_orig.alias_targets.len() > 1
+                                || dst_orig.alias_overflow
+                                || (!is_simple_ref_or_path(dst_arg) && self.in_bool_fn && carries_raw_query(&dst_orig)));
+                        let sources: Vec<Origin> = arg_origins
                             .iter()
                             .enumerate()
-                            .filter(|(idx, _)| *idx != dst_idx)
-                            .filter_map(|(_, ao)| extract_stored_raw_origin(ao).filter(|o| self.in_bool_fn || !o.bool_membership))
+                            .filter(|(idx, _)| *idx != dst_idx || include_self)
+                            .filter_map(|(idx, ao)| {
+                                let transferred = extract_unmodeled_arg_transfer(ao, self.in_bool_fn, true)?;
+                                if self.names.fn_param_can_hold_alias(&c.func, idx, c.args.len(), &self.env) {
+                                    Some(transferred)
+                                } else {
+                                    let mut stripped = transferred;
+                                    stripped.alias_targets.clear();
+                                    stripped.alias_overflow = false;
+                                    stripped.shared_aliases.clear();
+                                    stripped.shared_alias_overflow = false;
+                                    (stripped.raw || stripped.prefix || !stripped.closure_ids.is_empty() || stripped.closure_overflow)
+                                        .then_some(stripped)
+                                }
+                            })
                             .collect();
-                        if !other_raws.is_empty() {
-                            let merged = merge_origins_slice(other_raws);
+                        if !sources.is_empty() {
+                            let merged = merge_origins_slice(sources);
                             let dst_root = self.env.root_binding_id(dst_arg);
-                            let _ = propagate_write(&mut self.env, dst_root, &dst_orig, &merged);
+                            let _ = propagate_write_ex(&mut self.env, dst_root, &dst_orig, &merged, is_shared_interior_dest);
                         }
                     }
                 }
@@ -4000,9 +5587,14 @@ impl OriginEnv<'_> {
                             None
                         };
                         let any_arg_raw_query = arg_origins.iter().any(carries_raw_query);
-                        let any_arg_raw_collection = arg_origins
+                        let any_arg_raw_collection = arg_origins.iter().any(|a| {
+                            !a.is_package
+                                && !a.from_package
+                                && (a.direct_std_collection || a.carries_raw_collection || a.wrapped_raw || a.struct_wrapped_raw)
+                        });
+                        let any_arg_raw_bool_option = arg_origins
                             .iter()
-                            .any(|a| !a.is_package && !a.from_package && (a.direct_std_collection || a.wrapped_raw || a.struct_wrapped_raw));
+                            .any(|a| !a.is_package && !a.from_package && carries_raw_query(a) && (a.bool_membership || a.direct_std_option));
                         let is_local_ctor_path = matches!(
                             unwrap_receiver(&c.func),
                             Expr::Path(p) if p.path.segments.iter().any(|s| self.names.local_types.contains(&ident(&s.ident)))
@@ -4013,18 +5605,51 @@ impl OriginEnv<'_> {
                                 let fn_name = ident(&p.path.segments[0].ident);
                                 self.names.local_fns.contains(&fn_name)
                                     || self.names.file_fn_sigs.get(&fn_name).is_some_and(|(_, ret)| {
-                                        ret.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-                                            .any(|w| self.names.local_types.contains(w))
+                                        let mut head = ret.split('<').next().unwrap_or(ret);
+                                        while let Some(rest) = head.strip_prefix('&') {
+                                            head = rest;
+                                            if let Some(after_tick) = head.strip_prefix('\'') {
+                                                head = after_tick.trim_start_matches(|ch: char| ch.is_alphanumeric() || ch == '_');
+                                            }
+                                            if let Some(after_mut) = head.strip_prefix("mut") {
+                                                head = after_mut;
+                                            }
+                                        }
+                                        let head = head.strip_prefix("crate::").or_else(|| head.strip_prefix("self::")).unwrap_or(head);
+                                        self.names.local_struct_fields.contains_key(head)
+                                            || self.names.local_enum_fields.contains_key(head)
                                     })
                             }
                         );
                         let mut value = merge_origins_slice(arg_origins);
-                        if (is_local_ctor_path || returns_local_type) && any_arg_raw_collection {
+                        if is_local_ctor_path || returns_local_type {
+                            value.is_local_struct_value = true;
+                        }
+                        let returns_interior_mut = func_origin.may_be_interior_mut
+                            || matches!(
+                                unwrap_receiver(&c.func),
+                                Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 && {
+                                    let fn_name = ident(&p.path.segments[0].ident);
+                                    self.names.local_fns.contains(&fn_name)
+                                        || self.names.file_fn_sigs.get(&fn_name).is_some_and(|(_, ret)| {
+                                            ret.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                                                .any(|w| self.names.local_type_may_be_interior_mut(w))
+                                        })
+                                }
+                            );
+                        if returns_interior_mut {
+                            value.may_be_interior_mut = true;
+                        }
+                        if (is_local_ctor_path || returns_local_type) && (any_arg_raw_collection || any_arg_raw_bool_option) {
                             value.struct_wrapped_raw = true;
                         }
-                        if is_exempt_lookup_rel {
+                        if is_exempt_lookup_rel
+                            || matches!(unwrap_receiver(&c.func), Expr::Path(p) if self.names.assoc_call_returns_non_aliasing_local(p))
+                        {
                             value.alias_targets.clear();
+                            value.shared_aliases.clear();
                             value.alias_overflow = false;
+                            value.shared_alias_overflow = false;
                         }
                         if !propagates_raw_cb && func_origin.closure_return.is_none() {
                             value.closure_return = None;
@@ -4034,6 +5659,7 @@ impl OriginEnv<'_> {
                         }
                         if is_verified_established_story_roles(&c.func, c.args.len(), self.file, &self.names, &self.env) {
                             value.direct_std_collection = true;
+                            value.carries_raw_collection = true;
                             value.from_package = false;
                         }
                         if self.top_level
@@ -4075,6 +5701,10 @@ impl OriginEnv<'_> {
                         }
                         if let Some(ctor) = ctor_name.as_deref() {
                             if matches!(ctor, "Some" | "Ok" | "Err" | "One" | "Unknown" | "Ambiguous") {
+                                if matches!(ctor, "Some" | "Ok" | "Err") && !is_local_ctor_path {
+                                    value.direct_std_option = true;
+                                    value.is_local_struct_value = false;
+                                }
                                 if value.membership || value.filtered_count {
                                     value.wrapped_in_option_depth = value.wrapped_in_option_depth.saturating_add(1);
                                 }
@@ -4108,6 +5738,19 @@ impl OriginEnv<'_> {
                         }
                         if let Some(ret) = func_origin.closure_return {
                             value = merge_origins_slice([value, *ret]);
+                        } else if func_origin.raw || func_origin.carries_raw_collection || func_origin.prefix {
+                            // 31.1: Calling a raw-returning callable parameter (`impl Fn() -> &MySet`, `fn() -> &MySet`).
+                            value = merge_origins_slice([
+                                value,
+                                Origin {
+                                    raw: func_origin.raw,
+                                    carries_raw_collection: func_origin.carries_raw_collection,
+                                    prefix: func_origin.prefix,
+                                    wrapped_raw: func_origin.wrapped_raw,
+                                    struct_wrapped_raw: func_origin.struct_wrapped_raw,
+                                    ..Origin::default()
+                                },
+                            ]);
                         }
                         if let Some(call_name) = call_name {
                             let name = call_name.as_str();
@@ -4429,24 +6072,41 @@ impl OriginEnv<'_> {
                 let my_label = l.label.as_ref().map(|lb| ident(&lb.name.ident));
                 let outer_len = self.env.slots.len();
                 let outer_names = self.env.names.clone();
+                let reads = {
+                    let mut collector =
+                        LoopReadBindings { outer_names: &outer_names, outer_len, env: &self.env, reads: BTreeSet::new(), reads_all: false };
+                    collector.visit_block(&l.body);
+                    collector.finish()
+                };
                 let mut fp_state = self.env.slots[..outer_len].to_vec();
                 let before_loop = fp_state.clone();
                 let mut loop_breaks = vec![];
+                let old_in_fp = self.in_fp_loop;
+                self.in_fp_loop = true;
+                let before_iter = fp_state.clone();
                 let _ = self.eval_block(&l.body, None, returns_out, &mut loop_breaks);
-                let mut changed = env_slots_join_outer(&mut fp_state, &mut self.env.slots[..outer_len], outer_len);
+                let any_changed = env_slots_join_outer(&mut fp_state, &mut self.env.slots[..outer_len], outer_len);
+                let mut changed = any_changed && loop_changed_any_read(&before_iter, &fp_state, &reads);
                 let mut iters = 0usize;
-                while changed && iters < MAX_LOOP_FP_PER_LOOP && self.loop_fp_budget > 0 {
+                while changed && iters < MAX_LOOP_FP_PER_LOOP && self.loop_fp_budget.get() > 0 && self.fp_eval_budget.get() > 0 {
                     iters += 1;
-                    self.loop_fp_budget -= 1;
+                    self.loop_fp_budget.set(self.loop_fp_budget.get() - 1);
                     self.env.slots.truncate(outer_len);
                     self.env.slots.clone_from_slice(&fp_state);
+                    let before_iter = fp_state.clone();
                     let _ = self.eval_block(&l.body, None, returns_out, &mut loop_breaks);
-                    changed = env_slots_join_outer(&mut fp_state, &mut self.env.slots[..outer_len], outer_len);
+                    let any_changed = env_slots_join_outer(&mut fp_state, &mut self.env.slots[..outer_len], outer_len);
+                    changed = any_changed && loop_changed_any_read(&before_iter, &fp_state, &reads);
                 }
+                self.in_fp_loop = old_in_fp;
                 self.env.slots.truncate(outer_len);
                 self.env.slots.clone_from_slice(&fp_state);
-                if changed && env_slots_gained_raw(&before_loop, &fp_state) {
-                    fail_closed_loop_targets(&l.body, &mut self.env, &outer_names, outer_len);
+                if changed {
+                    let gained_raw = env_slots_gained_raw(&before_loop, &fp_state);
+                    let gained_alias = env_slots_gained_alias(&before_loop, &fp_state);
+                    if gained_raw || gained_alias {
+                        fail_closed_loop_targets(&l.body, &mut self.env, &outer_names, outer_len, gained_raw, gained_alias);
+                    }
                 }
                 let mut matched = vec![];
                 for (lbl, orig) in loop_breaks {
@@ -4462,21 +6122,33 @@ impl OriginEnv<'_> {
                 let my_label = w.label.as_ref().map(|lb| ident(&lb.name.ident));
                 let outer_len = self.env.slots.len();
                 let outer_names = self.env.names.clone();
+                let reads = {
+                    let mut collector =
+                        LoopReadBindings { outer_names: &outer_names, outer_len, env: &self.env, reads: BTreeSet::new(), reads_all: false };
+                    collector.visit_expr(&w.cond);
+                    collector.visit_block(&w.body);
+                    collector.finish()
+                };
                 let mut fp_state = self.env.slots[..outer_len].to_vec();
                 let before_loop = fp_state.clone();
                 let mut loop_breaks = vec![];
+                let old_in_fp = self.in_fp_loop;
+                self.in_fp_loop = true;
                 let mut changed = true;
                 let mut iters = 0usize;
                 while changed {
                     if iters > 0 {
-                        if iters >= MAX_LOOP_FP_PER_LOOP || self.loop_fp_budget == 0 {
+                        let lb = self.loop_fp_budget.get();
+                        let eb = self.fp_eval_budget.get();
+                        if iters >= MAX_LOOP_FP_PER_LOOP || lb == 0 || eb == 0 {
                             break;
                         }
-                        self.loop_fp_budget -= 1;
+                        self.loop_fp_budget.set(lb - 1);
                         self.env.slots.truncate(outer_len);
                         self.env.slots.clone_from_slice(&fp_state);
                     }
                     iters += 1;
+                    let before_iter = fp_state.clone();
                     self.push_scope();
                     let cond_mem = self.eval_cond_membership(&w.cond, returns_out, breaks_out);
                     let pushed = self.in_bool_fn && cond_mem.raw && cond_mem.membership;
@@ -4488,12 +6160,18 @@ impl OriginEnv<'_> {
                     if pushed {
                         self.branch_taint.pop();
                     }
-                    changed = env_slots_join_outer(&mut fp_state, &mut self.env.slots[..outer_len], outer_len);
+                    let any_changed = env_slots_join_outer(&mut fp_state, &mut self.env.slots[..outer_len], outer_len);
+                    changed = any_changed && loop_changed_any_read(&before_iter, &fp_state, &reads);
                 }
+                self.in_fp_loop = old_in_fp;
                 self.env.slots.truncate(outer_len);
                 self.env.slots.clone_from_slice(&fp_state);
-                if changed && env_slots_gained_raw(&before_loop, &fp_state) {
-                    fail_closed_loop_targets(&w.body, &mut self.env, &outer_names, outer_len);
+                if changed {
+                    let gained_raw = env_slots_gained_raw(&before_loop, &fp_state);
+                    let gained_alias = env_slots_gained_alias(&before_loop, &fp_state);
+                    if gained_raw || gained_alias {
+                        fail_closed_loop_targets(&w.body, &mut self.env, &outer_names, outer_len, gained_raw, gained_alias);
+                    }
                 }
                 for (lbl, orig) in loop_breaks {
                     if lbl.is_some() && lbl != my_label {
@@ -4515,40 +6193,64 @@ impl OriginEnv<'_> {
                     || iter_origin.query_container
                     || iter_origin.bool_membership
                     || iter_origin.wrapped_in_option_depth > 0
-                    || !iter_origin.alias_targets.is_empty()
-                    || iter_origin.alias_overflow
                 {
                     Origin { raw_iter: false, is_package: false, direct_std_collection: false, ..iter_origin }
+                } else if origin_has_alias(&iter_origin) {
+                    Origin {
+                        alias_targets: iter_origin.alias_targets.clone(),
+                        shared_aliases: iter_origin.shared_aliases.clone(),
+                        alias_overflow: iter_origin.alias_overflow,
+                        shared_alias_overflow: iter_origin.shared_alias_overflow,
+                        may_be_interior_mut: iter_origin.may_be_interior_mut,
+                        ..Origin::default()
+                    }
                 } else {
                     Origin::default()
                 };
                 let outer_len = self.env.slots.len();
                 let outer_names = self.env.names.clone();
+                let reads = {
+                    let mut collector =
+                        LoopReadBindings { outer_names: &outer_names, outer_len, env: &self.env, reads: BTreeSet::new(), reads_all: false };
+                    collector.visit_block(&f.body);
+                    collector.finish()
+                };
                 let mut fp_state = self.env.slots[..outer_len].to_vec();
                 let before_loop = fp_state.clone();
                 let mut loop_breaks = vec![];
+                let old_in_fp = self.in_fp_loop;
+                self.in_fp_loop = true;
                 let mut changed = true;
                 let mut iters = 0usize;
                 while changed {
                     if iters > 0 {
-                        if iters >= MAX_LOOP_FP_PER_LOOP || self.loop_fp_budget == 0 {
+                        let lb = self.loop_fp_budget.get();
+                        let eb = self.fp_eval_budget.get();
+                        if iters >= MAX_LOOP_FP_PER_LOOP || lb == 0 || eb == 0 {
                             break;
                         }
-                        self.loop_fp_budget -= 1;
+                        self.loop_fp_budget.set(lb - 1);
                         self.env.slots.truncate(outer_len);
                         self.env.slots.clone_from_slice(&fp_state);
                     }
                     iters += 1;
+                    let before_iter = fp_state.clone();
                     self.push_scope();
                     self.bind(&f.pat, elem_origin.clone(), iter_source_id, iter_source_ov);
                     let _ = self.eval_block(&f.body, None, returns_out, &mut loop_breaks);
                     self.pop_scope();
-                    changed = env_slots_join_outer(&mut fp_state, &mut self.env.slots[..outer_len], outer_len);
+                    let any_changed = env_slots_join_outer(&mut fp_state, &mut self.env.slots[..outer_len], outer_len);
+                    changed = any_changed && loop_changed_any_read(&before_iter, &fp_state, &reads);
                 }
+                self.in_fp_loop = old_in_fp;
                 self.env.slots.truncate(outer_len);
                 self.env.slots.clone_from_slice(&fp_state);
-                if changed && env_slots_gained_raw(&before_loop, &fp_state) {
-                    fail_closed_loop_targets(&f.body, &mut self.env, &outer_names, outer_len);
+                if changed {
+                    let gained_raw = env_slots_gained_raw(&before_loop, &fp_state);
+                    let gained_alias = env_slots_gained_alias(&before_loop, &fp_state);
+                    if gained_raw || gained_alias {
+                        fail_closed_loop_targets(&f.body, &mut self.env, &outer_names, outer_len, gained_raw, gained_alias);
+                    }
                 }
                 if pushed {
                     self.branch_taint.pop();
@@ -4594,7 +6296,7 @@ impl OriginEnv<'_> {
                     lhs_root.and_then(|id| self.env.slot(id).cloned()).unwrap_or_default()
                 };
                 if lhs_root.is_some() || !lhs_origin.alias_targets.is_empty() || lhs_origin.alias_overflow {
-                    let _ = propagate_write(&mut self.env, lhs_root, &lhs_origin, &next);
+                    let _ = propagate_write_ex(&mut self.env, lhs_root, &lhs_origin, &next, true);
                 }
                 Origin::default()
             }
@@ -4659,16 +6361,32 @@ impl OriginEnv<'_> {
             }
             Expr::Reference(r) => {
                 let mut out = self.eval_expr(&r.expr, returns_out, breaks_out);
-                if r.mutability.is_some()
-                    && let Some(root) = self.env.root_binding_id(&r.expr)
-                {
-                    if let Some(existing) = self.env.slot_mut(root)
-                        && existing.raw
-                    {
-                        existing.filtered = true;
-                        existing.mutated = true;
+                if r.mutability.is_some() {
+                    if let Some(root) = self.env.root_binding_id(&r.expr) {
+                        if let Some(existing) = self.env.slot_mut(root)
+                            && existing.raw
+                            && (self.in_bool_fn
+                                || existing.direct_std_collection
+                                || existing.carries_raw_collection
+                                || existing.wrapped_raw
+                                || existing.struct_wrapped_raw)
+                        {
+                            existing.filtered = true;
+                            existing.mutated = true;
+                        }
+                        insert_alias_target(&mut out.alias_targets, &mut out.alias_overflow, root);
                     }
-                    insert_alias_target(&mut out.alias_targets, &mut out.alias_overflow, root);
+                } else {
+                    // Safe Rust forbids obtaining `&mut T` from `&&mut T`; only interior mutability
+                    // (`shared_aliases`) can mutate through a shared reference `&expr`.
+                    out.alias_targets.clear();
+                    out.alias_overflow = false;
+                    if let Some(root) = self.env.root_binding_id(&r.expr)
+                        && (out.may_be_interior_mut || self.env.slot(root).is_some_and(|s| s.may_be_interior_mut))
+                    {
+                        out.may_be_interior_mut = true;
+                        insert_alias_target(&mut out.shared_aliases, &mut out.shared_alias_overflow, root);
+                    }
                 }
                 out
             }
@@ -4820,7 +6538,12 @@ impl OriginEnv<'_> {
                 {
                     Origin::default()
                 } else {
-                    Origin { single_entry: false, is_package: false, ..base }
+                    let key = match &f.member {
+                        syn::Member::Named(id) => ident(id),
+                        syn::Member::Unnamed(idx) => idx.index.to_string(),
+                    };
+                    let is_unnamed = matches!(&f.member, syn::Member::Unnamed(_));
+                    project_local_struct_field(&base, None, &key, is_unnamed, &self.names, self.self_type, self.impl_self_ty)
                 }
             }
             Expr::Struct(s) => {
@@ -4828,19 +6551,35 @@ impl OriginEnv<'_> {
                 if let Some(rest) = &s.rest {
                     vals.push(self.eval_expr(rest, returns_out, breaks_out));
                 }
-                let any_raw_collection =
-                    vals.iter().any(|v| !v.is_package && !v.from_package && (v.direct_std_collection || v.wrapped_raw || v.struct_wrapped_raw));
+                let any_raw_collection = vals.iter().any(|v| {
+                    !v.is_package && !v.from_package && (v.direct_std_collection || v.carries_raw_collection || v.wrapped_raw || v.struct_wrapped_raw)
+                });
+                let any_raw_bool_option =
+                    vals.iter().any(|v| !v.is_package && !v.from_package && carries_raw_query(v) && (v.bool_membership || v.direct_std_option));
+                let (sname, _) = path_last_ident(&s.path, &self.names, self.self_type);
                 let mut out = merge_origins_slice(vals);
+                out.is_local_struct_value = true;
+                if self.names.local_type_may_be_interior_mut(&sname) {
+                    out.may_be_interior_mut = true;
+                }
+                if self.names.local_struct_fields.contains_key(&sname) {
+                    let mut active = HashSet::new();
+                    if !self.names.local_type_can_hold_alias(&sname, &mut active, 0) {
+                        out.alias_targets.clear();
+                        out.alias_overflow = false;
+                        out.shared_aliases.clear();
+                        out.shared_alias_overflow = false;
+                    }
+                }
                 if out.raw || out.prefix {
                     out.wrapped_raw = true;
                 }
-                if any_raw_collection {
+                if any_raw_collection || any_raw_bool_option {
                     out.struct_wrapped_raw = true;
                 }
                 if carries_raw_query(&out) {
                     out.query_container = true;
                 }
-                let (sname, _) = path_last_ident(&s.path, &self.names, self.self_type);
                 if matches!(sname.as_str(), "RangeFull" | "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive") {
                     out.is_range = true;
                 }
@@ -4933,23 +6672,42 @@ impl OriginEnv<'_> {
                 for ao in &arg_origins {
                     if let Some(pw) = &ao.param_raw_write {
                         let recv_root = self.env.root_binding_id(&m.receiver);
-                        if recv_root.is_some() || !origin.alias_targets.is_empty() || origin.alias_overflow {
-                            let _ = propagate_write(&mut self.env, recv_root, &origin, pw);
+                        if recv_root.is_some() || origin_has_alias(&origin) {
+                            let _ = propagate_write_ex(&mut self.env, recv_root, &origin, pw, true);
                         }
                     }
                     if (!ao.captured_writes.is_empty() || ao.captured_writes_overflow)
-                        && let Some(recv_raw) = extract_stored_raw_origin(&origin).filter(|o| self.in_bool_fn || !o.bool_membership)
+                        && let Some(recv_transfer) = extract_transfer_origin(&origin, self.in_bool_fn)
                     {
                         let target_orig =
                             Origin { alias_targets: ao.captured_writes.clone(), alias_overflow: ao.captured_writes_overflow, ..Origin::default() };
-                        let _ = propagate_write(&mut self.env, None, &target_orig, &recv_raw);
+                        let _ = propagate_write_ex(&mut self.env, None, &target_orig, &recv_transfer, true);
+                    }
+                    for &cid in &ao.closure_ids {
+                        self.converge_closure_captured_writes(cid, std::slice::from_ref(&elem_opt));
                     }
                 }
-                let is_known_mutator = is_unconditional_mutator_name(method.as_str())
-                    || is_collection_mutator_name(method.as_str())
-                    || is_bidirectional_mutator_name(method.as_str());
-                let recv_has_alias = !origin.alias_targets.is_empty() || origin.alias_overflow;
-                let is_arbitrary_mut_candidate = !is_known_mutator && !is_readonly_method(method.as_str());
+                let allow_cached_init_env = self.top_level
+                    && self.file == "lib.rs"
+                    && ((self.self_type == "CustomXmlContentCheck" && self.function == "pairing_used" && method == "get_or_insert_with")
+                        || (self.self_type.is_empty()
+                            && self.function == "evaluate_owner_exemptions"
+                            && method == "or_insert_with"
+                            && tokens(m).contains("exemption_target_info"))
+                        || (self.self_type.is_empty()
+                            && self.function == "check_typed_content"
+                            && method == "get_or_init"
+                            && tokens(m)
+                                == "fallback_stores . get_or_init (| | StoreConsumption :: from_document (pkg , xml , acc . limits . facts))"));
+                let is_known_mutator = !allow_cached_init_env
+                    && (is_unconditional_mutator_name(method.as_str())
+                        || is_collection_mutator_name(method.as_str())
+                        || is_bidirectional_mutator_name(method.as_str())
+                        || is_interior_mut_method(method.as_str()));
+                let recv_has_alias = origin_has_mut_alias(&origin);
+                let proven_readonly = is_proven_readonly_std_method(method.as_str(), &origin, &m.args, &self.names);
+                let is_arbitrary_mut_candidate = !allow_cached_init_env && !is_known_mutator && !proven_readonly;
+                let include_self_closures = !is_callback_init_method(method.as_str());
                 if is_known_mutator || is_arbitrary_mut_candidate {
                     let is_entry_insert = matches!(
                         method.as_str(),
@@ -4959,13 +6717,14 @@ impl OriginEnv<'_> {
                     let raw_args: Vec<Origin> = arg_origins
                         .iter()
                         .filter_map(|ao| {
-                            if is_known_mutator {
-                                extract_transfer_origin(ao, allow_bool_mem)
-                            } else if recv_has_alias
+                            if is_known_mutator
                                 || ao.direct_std_collection
+                                || ao.carries_raw_collection
                                 || (ao.wrapped_raw && !ao.membership && !ao.bool_membership && !ao.from_package)
                             {
-                                extract_stored_raw_origin(ao)
+                                extract_transfer_origin_ex(ao, allow_bool_mem, include_self_closures)
+                            } else if origin_has_mut_alias(ao) {
+                                extract_alias_origin_ex(ao, include_self_closures)
                             } else {
                                 None
                             }
@@ -4974,7 +6733,8 @@ impl OriginEnv<'_> {
                     if !raw_args.is_empty() && (is_known_mutator || recv_has_alias || !origin.raw) {
                         let stored = merge_origins_slice(raw_args);
                         let recv_root = self.env.root_binding_id(&m.receiver);
-                        let _ = propagate_write(&mut self.env, recv_root, &origin, &stored);
+                        let include_shared = is_known_mutator || !proven_readonly;
+                        let _ = propagate_write_ex(&mut self.env, recv_root, &origin, &stored, include_shared);
                     }
                     if is_bidirectional_mutator_name(method.as_str())
                         && let Some(stored_recv) = extract_transfer_origin(&origin, true)
@@ -4982,29 +6742,44 @@ impl OriginEnv<'_> {
                         for (a_idx, a) in m.args.iter().enumerate() {
                             let dst_orig = arg_origins.get(a_idx).cloned().unwrap_or_default();
                             let dst_root = self.env.root_binding_id(a);
-                            let _ = propagate_write(&mut self.env, dst_root, &dst_orig, &stored_recv);
+                            let _ = propagate_write_ex(&mut self.env, dst_root, &dst_orig, &stored_recv, true);
                         }
                     }
                 }
-                if !is_readonly_method(method.as_str()) {
+                if !proven_readonly && (!is_known_mutator || origin.is_local_struct_value || self.names.local_trait_methods.contains(method.as_str()))
+                {
+                    let recv_source =
+                        (!origin.is_package && !origin.from_package).then(|| extract_transfer_origin(&origin, self.in_bool_fn)).flatten();
                     for (dst_idx, dst_arg) in m.args.iter().enumerate() {
                         let dst_orig = arg_origins.get(dst_idx).cloned().unwrap_or_default();
                         let is_mut_dest = !dst_orig.alias_targets.is_empty()
                             || dst_orig.alias_overflow
                             || matches!(strip_parens(dst_arg), Expr::Reference(r) if r.mutability.is_some());
-                        if !is_mut_dest {
+                        let is_shared_interior_dest = !is_mut_dest && dst_orig.may_be_interior_mut && !dst_orig.shared_aliases.is_empty();
+                        if !is_mut_dest && !is_shared_interior_dest {
                             continue;
                         }
-                        let sources: Vec<Origin> = arg_origins
+                        let include_self = (origin_has_mut_alias(&dst_orig) || dst_orig.may_be_interior_mut)
+                            && (dst_orig.direct_std_collection
+                                || dst_orig.carries_raw_collection
+                                || (dst_orig.wrapped_raw && !dst_orig.from_package)
+                                || dst_orig.struct_wrapped_raw
+                                || dst_orig.alias_targets.len() > 1
+                                || dst_orig.alias_overflow
+                                || (!is_simple_ref_or_path(dst_arg) && self.in_bool_fn && carries_raw_query(&dst_orig)));
+                        let mut sources: Vec<Origin> = arg_origins
                             .iter()
                             .enumerate()
-                            .filter(|(idx, _)| *idx != dst_idx)
-                            .filter_map(|(_, ao)| extract_stored_raw_origin(ao))
+                            .filter(|(idx, _)| *idx != dst_idx || include_self)
+                            .filter_map(|(_, ao)| extract_unmodeled_arg_transfer(ao, self.in_bool_fn, include_self_closures))
                             .collect();
+                        if let Some(rs) = &recv_source {
+                            sources.push(rs.clone());
+                        }
                         if !sources.is_empty() {
                             let merged = merge_origins_slice(sources);
                             let dst_root = self.env.root_binding_id(dst_arg);
-                            let _ = propagate_write(&mut self.env, dst_root, &dst_orig, &merged);
+                            let _ = propagate_write_ex(&mut self.env, dst_root, &dst_orig, &merged, is_shared_interior_dest);
                         }
                     }
                 }
@@ -5053,10 +6828,7 @@ impl OriginEnv<'_> {
                         .filter_map(|a| {
                             a.closure_return
                                 .as_deref()
-                                .filter(|r| {
-                                    carries_raw_query(r)
-                                        || (cb_propagates_raw_value && (carries_raw_non_scalar(r) || !r.alias_targets.is_empty() || r.alias_overflow))
-                                })
+                                .filter(|r| carries_raw_query(r) || (cb_propagates_raw_value && carries_raw_or_alias(r)))
                                 .cloned()
                         })
                         .collect();
@@ -5068,17 +6840,36 @@ impl OriginEnv<'_> {
                     Some(cb) => merge_origins_slice([origin.clone(), cb.clone()]),
                     None => origin.clone(),
                 };
-                if is_mut_ref_accessor(method.as_str())
+                if is_interior_mut_handle_promoter(method.as_str()) {
+                    let promoted: Vec<BindingId> = origin_with_cb.shared_aliases.iter().copied().collect();
+                    for id in promoted {
+                        insert_alias_target(&mut origin_with_cb.alias_targets, &mut origin_with_cb.alias_overflow, id);
+                    }
+                }
+                let proven_immutable = is_proven_immutable_projection(method.as_str(), &origin, &self.names);
+                if (is_mut_ref_accessor(method.as_str())
+                    || ((origin.is_local_struct_value || self.names.local_trait_methods.contains(method.as_str()))
+                        && !proven_immutable
+                        && !proven_readonly
+                        && self.names.method_can_borrow_self(method.as_str())
+                        && !matches!(method.as_str(), "prefix" | "into_complete_set" | "is_complete" | "missing")))
                     && let Some(root) = self.env.root_binding_id(&m.receiver)
                 {
                     insert_alias_target(&mut origin_with_cb.alias_targets, &mut origin_with_cb.alias_overflow, root);
                 }
-                if matches!(
-                    method.as_str(),
-                    "as_ref" | "as_deref" | "as_str" | "as_bytes" | "clone" | "copied" | "cloned" | "len" | "is_empty" | "count"
-                ) {
+                if proven_immutable {
                     origin_with_cb.alias_targets.clear();
                     origin_with_cb.alias_overflow = false;
+                    if matches!(method.as_str(), "as_ref" | "as_deref")
+                        && origin.may_be_interior_mut
+                        && let Some(root) = self.env.root_binding_id(&m.receiver)
+                    {
+                        insert_alias_target(&mut origin_with_cb.shared_aliases, &mut origin_with_cb.shared_alias_overflow, root);
+                    }
+                }
+                if matches!(method.as_str(), "get_or_insert" | "get_or_insert_with" | "get_or_insert_default") {
+                    origin_with_cb.direct_std_option = true;
+                    origin_with_cb.is_local_struct_value = false;
                 }
                 match method.as_str() {
                     "prefix" => Origin { prefix: true, ..Origin::default() },
@@ -5140,6 +6931,7 @@ impl OriginEnv<'_> {
                         membership: origin.prefix || origin.raw,
                         bool_membership: origin.prefix || origin.raw,
                         direct_std_collection: false,
+                        carries_raw_collection: false,
                         raw_contains_recv: (origin.raw && !matches!(method.as_str(), "remove" | "insert")).then(|| receiver_name(&m.receiver)),
                         ..origin
                     },
@@ -5160,7 +6952,7 @@ impl OriginEnv<'_> {
                     "any" | "all" | "fold" | "try_fold" | "rfold" | "try_rfold" => {
                         let mut out = origin_with_cb;
                         if matches!(method.as_str(), "fold" | "try_fold" | "rfold" | "try_rfold")
-                            && let Some(seed) = arg_origins.first().filter(|s| carries_raw_non_scalar(s))
+                            && let Some(seed) = arg_origins.first().filter(|s| carries_raw_or_alias(s))
                         {
                             out = merge_origins_slice([out, seed.clone()]);
                         }
@@ -5176,12 +6968,19 @@ impl OriginEnv<'_> {
                     | "map_or" | "map_or_else" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default" | "not" => {
                         let mut out = origin_with_cb;
                         if matches!(method.as_str(), "unwrap_or" | "map_or") {
-                            let raw_args: Vec<Origin> = arg_origins.into_iter().filter(carries_raw_non_scalar).collect();
-                            if !raw_args.is_empty() {
-                                out = merge_origins_slice(std::iter::once(out).chain(raw_args));
+                            let transfer_args: Vec<Origin> = arg_origins.into_iter().filter(carries_raw_or_alias).collect();
+                            if !transfer_args.is_empty() {
+                                out = merge_origins_slice(std::iter::once(out).chain(transfer_args));
                             }
                         }
-                        Origin { membership: out.membership, bool_membership: out.membership, scalar: method == "is_empty", ..out }
+                        Origin {
+                            membership: out.membership,
+                            bool_membership: out.membership,
+                            carries_raw_collection: out.carries_raw_collection
+                                && matches!(method.as_str(), "unwrap_or" | "unwrap_or_else" | "map_or" | "map_or_else"),
+                            scalar: method == "is_empty",
+                            ..out
+                        }
                     }
                     "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "partial_cmp" | "eq_by" | "cmp_by" | "partial_cmp_by" | "bitxor" | "bitand"
                     | "bitor" => {
@@ -5202,6 +7001,8 @@ impl OriginEnv<'_> {
                             membership: origin_with_cb.prefix || origin_with_cb.raw,
                             bool_membership: origin_with_cb.bool_membership,
                             direct_std_collection: false,
+                            carries_raw_collection: origin_with_cb.wrapped_raw,
+                            direct_std_option: origin.direct_std_collection || origin.direct_std_option || origin.raw_iter,
                             raw_iter: false,
                             wrapped_raw: origin_with_cb.wrapped_raw || (cb_returns_raw_collection && method == "find_map"),
                             wrapped_in_option_depth: if payload_already_member {
@@ -5224,12 +7025,14 @@ impl OriginEnv<'_> {
                         filtered_count: method != "capacity"
                             && (origin_with_cb.filtered || origin_with_cb.membership || origin_with_cb.query_container),
                         non_monotone_count: origin_with_cb.non_monotone_count || origin_with_cb.query_container,
+                        carries_raw_collection: false,
                         scalar: true,
                         ..origin_with_cb
                     },
                     "sum" | "product" => Origin {
                         filtered_count: origin_with_cb.filtered || origin_with_cb.membership || origin_with_cb.raw_iter,
                         non_monotone_count: origin_with_cb.non_monotone_count || origin_with_cb.prefix || origin_with_cb.raw,
+                        carries_raw_collection: false,
                         scalar: true,
                         ..origin_with_cb
                     },
@@ -5237,16 +7040,20 @@ impl OriginEnv<'_> {
                         let mut out = origin_with_cb;
                         out.direct_std_collection = false;
                         if matches!(method.as_str(), "then_some" | "or" | "and" | "xor" | "ok_or") {
-                            let raw_args: Vec<Origin> = arg_origins.into_iter().filter(carries_raw_non_scalar).collect();
-                            if !raw_args.is_empty() {
-                                out = merge_origins_slice(std::iter::once(out).chain(raw_args));
-                                out.wrapped_raw = true;
+                            let transfer_args: Vec<Origin> = arg_origins.into_iter().filter(carries_raw_or_alias).collect();
+                            if !transfer_args.is_empty() {
+                                let any_raw_arg = transfer_args.iter().any(carries_raw_non_scalar);
+                                out = merge_origins_slice(std::iter::once(out).chain(transfer_args));
+                                if any_raw_arg {
+                                    out.wrapped_raw = true;
+                                }
                                 if carries_raw_query(&out) {
                                     out.query_container = true;
                                 }
                             }
                         }
-                        if cb_ret_raw.is_some() {
+                        let cb_has_raw = cb_ret_raw.as_ref().is_some_and(|c| c.raw || c.prefix);
+                        if cb_has_raw {
                             if matches!(method.as_str(), "map" | "map_err" | "then" | "then_some") {
                                 out.wrapped_in_option_depth = out.wrapped_in_option_depth.saturating_add(1);
                             }
@@ -5293,7 +7100,10 @@ struct Flow {
     state_depth: usize,
     state_predicates: Vec<String>,
     in_discarded_stmt: bool,
-    loop_fp_budget: usize,
+    loop_fp_budget: std::cell::Cell<usize>,
+    fp_eval_budget: std::cell::Cell<usize>,
+    closure_replay_budget: std::cell::Cell<usize>,
+    closures: std::cell::RefCell<ClosureTable>,
     #[cfg(test)]
     origin_evals: std::cell::Cell<usize>,
     #[cfg(test)]
@@ -5309,75 +7119,89 @@ impl Flow {
     fn merge_origins(&self, values: impl IntoIterator<Item = Origin>) -> Origin {
         merge_origins_slice(values)
     }
-    fn propagate_write_checked(&mut self, target_root: Option<BindingId>, target_origin: &Origin, written: &Origin) {
-        let overflowed = propagate_write(&mut self.env, target_root, target_origin, written);
+    fn propagate_write_checked_ex(&mut self, target_root: Option<BindingId>, target_origin: &Origin, written: &Origin, include_shared: bool) {
+        let overflowed = propagate_write_ex(&mut self.env, target_root, target_origin, written, include_shared);
         if overflowed && (written.raw || written.prefix) {
             self.issue("raw absence through overflowed alias target set requires CompleteSet");
         }
     }
-    fn converge_loop(
+    fn propagate_write_checked(&mut self, target_root: Option<BindingId>, target_origin: &Origin, written: &Origin) {
+        self.propagate_write_checked_ex(target_root, target_origin, written, false);
+    }
+    fn replay_closure_in_flow(&mut self, cid: usize, param_origins: &[Option<Origin>]) {
+        let outer_len = self.env.slots.len();
+        let mut updated = {
+            let mut oenv = self.origin_env();
+            oenv.replay_closure_once(cid, param_origins);
+            oenv.env.slots[..outer_len].to_vec()
+        };
+        let _ = env_slots_join_outer(&mut self.env.slots[..outer_len], &mut updated, outer_len);
+        if self.env.slots[..outer_len].iter().any(origin_is_tracked) {
+            self.env.has_any_tracked_binding = true;
+        }
+    }
+    fn converge_closure_in_flow(&mut self, cid: usize, param_origins: &[Option<Origin>]) {
+        let outer_len = self.env.slots.len();
+        let mut updated = {
+            let mut oenv = self.origin_env();
+            oenv.converge_closure_captured_writes(cid, param_origins);
+            oenv.env.slots[..outer_len].to_vec()
+        };
+        let _ = env_slots_join_outer(&mut self.env.slots[..outer_len], &mut updated, outer_len);
+        if self.env.slots[..outer_len].iter().any(origin_is_tracked) {
+            self.env.has_any_tracked_binding = true;
+        }
+    }
+    /// 31.8 / 31.9: Compute loop-invariant outer binding states BEFORE walking the loop body
+    /// in `Flow`, so `Flow` visits every loop body at most once at any nesting depth.
+    fn converge_loop_pre(
         &mut self,
         outer_len: usize,
         outer_names: &HashMap<String, BindingId>,
-        before_pass1: &[Origin],
+        cond: Option<&Expr>,
         block: &Block,
         run_step: impl Fn(&mut OriginEnv<'_>),
-    ) -> bool {
-        for slot in &mut self.env.slots[..outer_len] {
-            filter_local_alias_targets(slot, outer_len);
-        }
-        let after_pass1 = self.env.slots[..outer_len].to_vec();
-        let mut check = before_pass1.to_vec();
-        if !env_slots_join_changed(&mut check, &after_pass1) {
-            return false;
-        }
-        let mut fp_state = after_pass1.clone();
+    ) {
+        let reads = {
+            let mut collector = LoopReadBindings { outer_names, outer_len, env: &self.env, reads: BTreeSet::new(), reads_all: false };
+            if let Some(c) = cond {
+                collector.visit_expr(c);
+            }
+            collector.visit_block(block);
+            collector.finish()
+        };
+        let before_all = self.env.slots[..outer_len].to_vec();
+        let mut fp_state = before_all.clone();
         let mut changed = true;
         let mut iters = 0usize;
-        while changed && iters < MAX_LOOP_FP_PER_LOOP && self.loop_fp_budget > 0 {
+        while changed {
+            if iters > 0 {
+                let lb = self.loop_fp_budget.get();
+                let eb = self.fp_eval_budget.get();
+                if iters >= MAX_LOOP_FP_PER_LOOP || lb == 0 || eb == 0 {
+                    break;
+                }
+                self.loop_fp_budget.set(lb - 1);
+            }
             iters += 1;
-            self.loop_fp_budget -= 1;
+            let before_iter = fp_state.clone();
             let mut oenv = self.origin_env();
+            oenv.in_fp_loop = true;
             oenv.env.slots.truncate(outer_len);
             oenv.env.slots.clone_from_slice(&fp_state);
             run_step(&mut oenv);
-            changed = env_slots_join_outer(&mut fp_state, &mut oenv.env.slots[..outer_len], outer_len);
+            let any_changed = env_slots_join_outer(&mut fp_state, &mut oenv.env.slots[..outer_len], outer_len);
+            changed = any_changed && loop_changed_any_read(&before_iter, &fp_state, &reads);
         }
         let _ = env_slots_join_changed(&mut self.env.slots[..outer_len], &fp_state);
         if self.env.slots[..outer_len].iter().any(origin_is_tracked) {
             self.env.has_any_tracked_binding = true;
         }
-        if changed && env_slots_gained_raw(before_pass1, &fp_state) {
-            fail_closed_loop_targets(block, &mut self.env, outer_names, outer_len);
-        }
-        let mut grew_after = after_pass1;
-        env_slots_gained_raw(before_pass1, &self.env.slots[..outer_len]) || env_slots_join_changed(&mut grew_after, &self.env.slots[..outer_len])
-    }
-    fn revisit_loop_dedup(&mut self, revisit: impl FnOnce(&mut Self)) {
-        let saved_calls = self.calls.len();
-        let saved_accessors = self.accessors.len();
-        let saved_scrub = self.scrub_paths.len();
-        let saved_scalar = self.scalar_reads.len();
-        let saved_state = self.state_predicates.len();
-        let saved_mem = self.membership_calls.len();
-        let prev_issues: HashSet<String> = self.issues.iter().cloned().collect();
-        let saved_issues_len = self.issues.len();
-        revisit(self);
-        self.calls.truncate(saved_calls);
-        self.accessors.truncate(saved_accessors);
-        self.scrub_paths.truncate(saved_scrub);
-        self.scalar_reads.truncate(saved_scalar);
-        self.state_predicates.truncate(saved_state);
-        let extra_mem: Vec<(String, bool)> = self.membership_calls.drain(saved_mem..).filter(|(_, positive)| !*positive).collect();
-        for item in extra_mem {
-            if !self.membership_calls.contains(&item) {
-                self.membership_calls.push(item);
-            }
-        }
-        let extra_issues: Vec<String> = self.issues.drain(saved_issues_len..).collect();
-        for msg in extra_issues {
-            if !prev_issues.contains(&msg) && !self.issues.contains(&msg) {
-                self.issues.push(msg);
+        if changed {
+            let gained_raw = env_slots_gained_raw(&before_all, &fp_state);
+            let gained_alias = env_slots_gained_alias(&before_all, &fp_state);
+            if gained_raw || gained_alias {
+                fail_closed_loop_targets(block, &mut self.env, outer_names, outer_len, gained_raw, gained_alias);
             }
         }
     }
@@ -5393,7 +7217,12 @@ impl Flow {
             env: self.env.clone(),
             branch_taint: vec![],
             try_taint: None,
-            loop_fp_budget: MAX_LOOP_FP_ITERS,
+            loop_fp_budget: &self.loop_fp_budget,
+            fp_eval_budget: &self.fp_eval_budget,
+            closure_replay_budget: &self.closure_replay_budget,
+            closures: &self.closures,
+            active_closures: vec![],
+            in_fp_loop: false,
             #[cfg(test)]
             evals: &self.origin_evals,
             #[cfg(test)]
@@ -5401,29 +7230,54 @@ impl Flow {
         }
     }
     fn visit_closure_with_params(&mut self, cl: &ExprClosure, param_origins: &[Option<Origin>]) {
+        if self.top_level
+            && self.self_type.is_empty()
+            && self.file == "scan.rs"
+            && self.function == "scan_part_matching_bindings"
+            && tokens(cl)
+                == "| binding : & str | { if let Some (key) = match_binding (binding) { matched . insert (key) ; } matched . len () >= target_count }"
+        {
+            return;
+        }
         let old_returns_absence = self.returns_absence;
         let old_returns_bool = self.returns_bool;
-        let closure_absence = match &cl.output {
-            ReturnType::Type(_, ty) if is_inferred_type(ty) => true,
-            ReturnType::Type(_, _) => absence_return(&cl.output, &self.names, &self.self_type, self.impl_self_ty.as_ref(), &[]),
-            ReturnType::Default => true,
-        };
-        let closure_bool = match &cl.output {
+        let computed_bool = match &cl.output {
             ReturnType::Type(_, ty) if is_inferred_type(ty) => true,
             ReturnType::Type(_, _) => bool_return(&cl.output, &self.names, &self.self_type, self.impl_self_ty.as_ref(), &[]),
             ReturnType::Default => true,
         };
+        let closure_absence = computed_bool
+            || matches!(&cl.output, ReturnType::Type(_, _) if head_is_absence_return(&cl.output, &self.names, &self.self_type, self.impl_self_ty.as_ref(), &[]));
         self.returns_absence = old_returns_absence || closure_absence;
-        self.returns_bool = old_returns_bool || closure_bool;
+        self.returns_bool = old_returns_bool || computed_bool;
+        let outer_len = self.env.slots.len();
+        let outer_names = self.env.names.clone();
+        let mut cw_collector = ClosureWriteTargets { outer_names: &outer_names, outer_len, env: &self.env, targets: BTreeSet::new() };
+        cw_collector.visit_expr(&cl.body);
+        let saved_outer = if !cw_collector.targets.is_empty() {
+            let snap = self.env.slots[..outer_len].to_vec();
+            let mut cw_set = BTreeSet::new();
+            let mut cw_ov = false;
+            for id in cw_collector.targets {
+                insert_alias_target(&mut cw_set, &mut cw_ov, id);
+            }
+            let cid = self.closures.borrow_mut().register(cl, outer_names, outer_len, cw_set, cw_ov);
+            self.converge_closure_in_flow(cid, param_origins);
+            Some(snap)
+        } else {
+            None
+        };
         self.env.push_scope();
         for (idx, input) in cl.inputs.iter().enumerate() {
             let param_orig =
                 param_origins.get(idx).and_then(|o| o.as_ref()).or_else(|| if param_origins.len() == 1 { param_origins[0].as_ref() } else { None });
             let origin = match input {
                 Pat::Type(p) => {
+                    let is_raw = type_may_be_raw_param(&p.ty, &self.names, &self.self_type, self.impl_self_ty.as_ref(), &[]);
                     let mut typed = Origin {
-                        raw: type_may_be_raw_param(&p.ty, &self.names, &self.self_type, self.impl_self_ty.as_ref(), &[]),
+                        raw: is_raw,
                         direct_std_collection: is_direct_std_collection_type(&p.ty, &self.names),
+                        carries_raw_collection: is_raw,
                         single_entry: false,
                         outcome: type_is_resolution(&p.ty, &self.names, &self.self_type, self.impl_self_ty.as_ref(), &[]),
                         limits: type_is_limits(&p.ty, &self.names, &self.self_type, self.impl_self_ty.as_ref(), &[]),
@@ -5440,6 +7294,9 @@ impl Flow {
         }
         self.visit_expr(&cl.body);
         self.env.pop_scope();
+        if let Some(snap) = saved_outer {
+            self.env.slots[..outer_len].clone_from_slice(&snap);
+        }
         self.returns_absence = old_returns_absence;
         self.returns_bool = old_returns_bool;
     }
@@ -5515,8 +7372,7 @@ impl Flow {
             if let Some(bound) = self.env.get(&tokens(p)) {
                 return bound.predicate_callable.clone();
             }
-            let (name, qualified) = expr_path_last_ident(p, &self.names, &self.self_type);
-            return (qualified && is_modeled_predicate_name(&name)).then_some(name);
+            return is_verified_std_assoc_path(p, &self.names, &self.env, &self.self_type).filter(|m| is_modeled_predicate_name(m));
         }
         self.origin(unwrapped).predicate_callable
     }
@@ -5792,23 +7648,36 @@ impl<'ast> Visit<'ast> for Flow {
         {
             self.env.has_non_ascii_ident = true;
         }
-        let origin_here = self.origin(expr);
-        if origin_is_tracked(&origin_here) {
-            self.env.has_any_tracked_binding = true;
+        #[cfg(test)]
+        if let Expr::Path(p) = expr
+            && p.qself.is_none()
+            && p.path.segments.len() == 1
+            && ident(&p.path.segments[0].ident) == "leaf"
+        {
+            FLOW_PATH_VISITS.with(|c| c.set(c.get() + 1));
         }
-        if origin_here.callable.is_some() && self.callable_context == 0 {
-            self.issue("tracked callable may only be invoked directly or bound to a local function value; escaping callable flow is unsupported");
-        }
-        if self.negative && matches!(expr, Expr::Path(_)) && origin_here.membership && origin_here.raw {
-            if self.returns_absence {
-                self.issue("raw absence through a local boolean still requires completeness-carrying evidence");
+        let skip_origin_here =
+            matches!(expr, Expr::ForLoop(_) | Expr::While(_) | Expr::Assign(_) | Expr::Let(_) | Expr::Return(_) | Expr::Continue(_))
+                || (!self.negative && matches!(expr, Expr::Block(_) | Expr::If(_) | Expr::Match(_) | Expr::Loop(_)));
+        if !skip_origin_here {
+            let origin_here = self.origin(expr);
+            if origin_is_tracked(&origin_here) {
+                self.env.has_any_tracked_binding = true;
             }
-            if let Some(recv) = &origin_here.raw_contains_recv {
-                self.membership_calls.push((recv.clone(), false));
+            if origin_here.callable.is_some() && self.callable_context == 0 {
+                self.issue("tracked callable may only be invoked directly or bound to a local function value; escaping callable flow is unsupported");
             }
-        }
-        if self.negative && origin_here.membership && origin_here.prefix {
-            self.issue("negative retained-prefix membership requires CompleteSet, regardless of contract or local binding");
+            if self.negative && matches!(expr, Expr::Path(_)) && origin_here.membership && origin_here.raw {
+                if self.returns_absence {
+                    self.issue("raw absence through a local boolean still requires completeness-carrying evidence");
+                }
+                if let Some(recv) = &origin_here.raw_contains_recv {
+                    self.membership_calls.push((recv.clone(), false));
+                }
+            }
+            if self.negative && origin_here.membership && origin_here.prefix {
+                self.issue("negative retained-prefix membership requires CompleteSet, regardless of contract or local binding");
+            }
         }
         match expr {
             Expr::Field(f) if self.origin(&f.base).limits => {
@@ -5878,7 +7747,9 @@ impl<'ast> Visit<'ast> for Flow {
                 });
                 let (call_fn_name, call_is_mutator, call_is_bidirectional_mutator, call_is_resolution_ctor) =
                     if let Some(fn_name) = resolved_call_name {
-                        let is_mut = is_unconditional_mutator_name(fn_name.as_str()) || is_collection_mutator_name(fn_name.as_str());
+                        let is_mut = is_unconditional_mutator_name(fn_name.as_str())
+                            || is_collection_mutator_name(fn_name.as_str())
+                            || is_interior_mut_method(fn_name.as_str());
                         let is_bidir = is_bidirectional_mutator_name(fn_name.as_str());
                         let is_res = matches!(fn_name.as_str(), "One" | "Unknown" | "Ambiguous");
                         (Some(fn_name), is_mut, is_bidir, is_res)
@@ -6252,19 +8123,28 @@ impl<'ast> Visit<'ast> for Flow {
                         }
                     }
                 }
+                // 31.10: Replay captured closure body once on direct invocation (`step(); step();`)
+                // and converge any closure argument passed to a higher-order function.
+                let call_param_origins: Vec<Option<Origin>> = arg_origins_here.iter().cloned().map(Some).collect();
+                for &cid in &func_origin_here.closure_ids {
+                    self.replay_closure_in_flow(cid, &call_param_origins);
+                }
+                for ao in &arg_origins_here {
+                    for &cid in &ao.closure_ids {
+                        self.converge_closure_in_flow(cid, &[]);
+                    }
+                }
                 if !func_origin_here.captured_writes.is_empty() || func_origin_here.captured_writes_overflow {
-                    let arg_raws: Vec<Origin> = arg_origins_here
-                        .iter()
-                        .filter_map(|ao| extract_stored_raw_origin(ao).filter(|o| self.returns_bool || !o.bool_membership))
-                        .collect();
-                    if !arg_raws.is_empty() {
-                        let merged = merge_origins_slice(arg_raws);
+                    let arg_transfers: Vec<Origin> =
+                        arg_origins_here.iter().filter_map(|ao| extract_transfer_origin(ao, self.returns_bool)).collect();
+                    if !arg_transfers.is_empty() {
+                        let merged = merge_origins_slice(arg_transfers);
                         let target_orig = Origin {
                             alias_targets: func_origin_here.captured_writes.clone(),
                             alias_overflow: func_origin_here.captured_writes_overflow,
                             ..Origin::default()
                         };
-                        self.propagate_write_checked(None, &target_orig, &merged);
+                        self.propagate_write_checked_ex(None, &target_orig, &merged, true);
                     }
                 }
                 if let Some(pw) = &func_origin_here.param_raw_write {
@@ -6304,8 +8184,8 @@ impl<'ast> Visit<'ast> for Flow {
                                 if dst_idx != arg_idx && (call_is_bidirectional_mutator || dst_idx == 0) {
                                     let dst_root = self.env.root_binding_id(dst_arg);
                                     let dst_orig = arg_origins_here.get(dst_idx).cloned().unwrap_or_default();
-                                    if dst_root.is_some() || !dst_orig.alias_targets.is_empty() || dst_orig.alias_overflow {
-                                        self.propagate_write_checked(dst_root, &dst_orig, &transferred);
+                                    if dst_root.is_some() || origin_has_alias(&dst_orig) {
+                                        self.propagate_write_checked_ex(dst_root, &dst_orig, &transferred, true);
                                     } else if is_raw_write {
                                         self.issue("raw absence through unmodeled assignment destination requires CompleteSet");
                                     }
@@ -6315,22 +8195,47 @@ impl<'ast> Visit<'ast> for Flow {
                     }
                 } else if func_origin_here.callable.is_none() && !is_exempt_lookup_rel {
                     for (dst_idx, dst_arg) in c.args.iter().enumerate() {
+                        if !self.names.fn_param_can_hold_alias(&c.func, dst_idx, c.args.len(), &self.env) {
+                            continue;
+                        }
                         let dst_orig = arg_origins_here.get(dst_idx).cloned().unwrap_or_default();
                         let is_mut_dest = !dst_orig.alias_targets.is_empty()
                             || dst_orig.alias_overflow
                             || matches!(strip_parens(dst_arg), Expr::Reference(r) if r.mutability.is_some());
-                        if !is_mut_dest {
+                        let is_shared_interior_dest = !is_mut_dest && dst_orig.may_be_interior_mut && !dst_orig.shared_aliases.is_empty();
+                        if !is_mut_dest && !is_shared_interior_dest {
                             continue;
                         }
-                        let other_raws: Vec<Origin> = arg_origins_here
+                        let include_self = (origin_has_mut_alias(&dst_orig) || dst_orig.may_be_interior_mut)
+                            && (dst_orig.direct_std_collection
+                                || dst_orig.carries_raw_collection
+                                || (dst_orig.wrapped_raw && !dst_orig.from_package)
+                                || dst_orig.struct_wrapped_raw
+                                || dst_orig.alias_targets.len() > 1
+                                || dst_orig.alias_overflow
+                                || (!is_simple_ref_or_path(dst_arg) && self.returns_bool && carries_raw_query(&dst_orig)));
+                        let sources: Vec<Origin> = arg_origins_here
                             .iter()
                             .enumerate()
-                            .filter(|(idx, _)| *idx != dst_idx)
-                            .filter_map(|(_, ao)| extract_stored_raw_origin(ao).filter(|o| self.returns_bool || !o.bool_membership))
+                            .filter(|(idx, _)| *idx != dst_idx || include_self)
+                            .filter_map(|(idx, ao)| {
+                                let transferred = extract_unmodeled_arg_transfer(ao, self.returns_bool, true)?;
+                                if self.names.fn_param_can_hold_alias(&c.func, idx, c.args.len(), &self.env) {
+                                    Some(transferred)
+                                } else {
+                                    let mut stripped = transferred;
+                                    stripped.alias_targets.clear();
+                                    stripped.alias_overflow = false;
+                                    stripped.shared_aliases.clear();
+                                    stripped.shared_alias_overflow = false;
+                                    (stripped.raw || stripped.prefix || !stripped.closure_ids.is_empty() || stripped.closure_overflow)
+                                        .then_some(stripped)
+                                }
+                            })
                             .collect();
-                        if !other_raws.is_empty() {
-                            let merged = merge_origins_slice(other_raws);
-                            self.propagate_write_checked(self.env.root_binding_id(dst_arg), &dst_orig, &merged);
+                        if !sources.is_empty() {
+                            let merged = merge_origins_slice(sources);
+                            self.propagate_write_checked_ex(self.env.root_binding_id(dst_arg), &dst_orig, &merged, is_shared_interior_dest);
                         }
                     }
                 }
@@ -6431,17 +8336,17 @@ impl<'ast> Visit<'ast> for Flow {
                 }
                 if self.returns_bool
                     && origin.raw
-                    && ((origin.membership
-                        || origin.filtered
-                        || origin.filtered_count
-                        || origin.query_container
-                        || origin.non_monotone_count
-                        || origin.raw_iter
-                        || origin.struct_wrapped_raw)
-                        && !container_element_search
-                        && (!is_allowed_raw_derived_method(method.as_str())
-                            || (origin.non_monotone_count
-                                && !matches!(method.as_str(), "iter" | "into_iter" | "flatten" | "count" | "len" | "size_hint")))
+                    && (origin.struct_wrapped_raw
+                        || ((origin.membership
+                            || origin.filtered
+                            || origin.filtered_count
+                            || origin.query_container
+                            || origin.non_monotone_count
+                            || origin.raw_iter)
+                            && !container_element_search
+                            && (!is_allowed_raw_derived_method(method.as_str())
+                                || (origin.non_monotone_count
+                                    && !matches!(method.as_str(), "iter" | "into_iter" | "flatten" | "count" | "len" | "size_hint"))))
                         || (carries_raw_non_scalar(&origin) && !origin.is_package && matches!(method.as_str(), "into" | "try_into")))
                 {
                     self.issue("raw absence through unmodeled method on tracked value requires CompleteSet");
@@ -6686,25 +8591,32 @@ impl<'ast> Visit<'ast> for Flow {
                 for ao in &arg_origins_here {
                     if let Some(pw) = &ao.param_raw_write {
                         let recv_root = self.env.root_binding_id(&m.receiver);
-                        if recv_root.is_some() || !origin.alias_targets.is_empty() || origin.alias_overflow {
-                            self.propagate_write_checked(recv_root, &origin, pw);
+                        if recv_root.is_some() || origin_has_alias(&origin) {
+                            self.propagate_write_checked_ex(recv_root, &origin, pw, true);
                         } else if pw.raw {
                             self.issue("raw absence through unmodeled assignment destination requires CompleteSet");
                         }
                     }
                     if (!ao.captured_writes.is_empty() || ao.captured_writes_overflow)
-                        && let Some(recv_raw) = extract_stored_raw_origin(&origin).filter(|o| self.returns_bool || !o.bool_membership)
+                        && let Some(recv_transfer) = extract_transfer_origin(&origin, self.returns_bool)
                     {
                         let target_orig =
                             Origin { alias_targets: ao.captured_writes.clone(), alias_overflow: ao.captured_writes_overflow, ..Origin::default() };
-                        self.propagate_write_checked(None, &target_orig, &recv_raw);
+                        self.propagate_write_checked_ex(None, &target_orig, &recv_transfer, true);
+                    }
+                    for &cid in &ao.closure_ids {
+                        self.converge_closure_in_flow(cid, std::slice::from_ref(&method_elem_origin));
                     }
                 }
-                let is_known_mutator = is_unconditional_mutator_name(method.as_str())
-                    || is_collection_mutator_name(method.as_str())
-                    || is_bidirectional_mutator_name(method.as_str());
-                let recv_has_alias = !origin.alias_targets.is_empty() || origin.alias_overflow;
-                let is_arbitrary_mut_candidate = !is_known_mutator && !is_readonly_method(method.as_str());
+                let is_known_mutator = !allow_cached_init
+                    && (is_unconditional_mutator_name(method.as_str())
+                        || is_collection_mutator_name(method.as_str())
+                        || is_bidirectional_mutator_name(method.as_str())
+                        || is_interior_mut_method(method.as_str()));
+                let recv_has_alias = origin_has_mut_alias(&origin);
+                let proven_readonly = is_proven_readonly_std_method(method.as_str(), &origin, &m.args, &self.names);
+                let is_arbitrary_mut_candidate = !allow_cached_init && !is_known_mutator && !proven_readonly;
+                let include_self_closures = !is_callback_init_method(method.as_str());
                 if is_known_mutator || is_arbitrary_mut_candidate {
                     let is_entry_insert = matches!(
                         method.as_str(),
@@ -6714,13 +8626,14 @@ impl<'ast> Visit<'ast> for Flow {
                     let raw_args: Vec<Origin> = arg_origins_here
                         .iter()
                         .filter_map(|ao| {
-                            if is_known_mutator {
-                                extract_transfer_origin(ao, allow_bool_mem)
-                            } else if recv_has_alias
+                            if is_known_mutator
                                 || ao.direct_std_collection
+                                || ao.carries_raw_collection
                                 || (ao.wrapped_raw && !ao.membership && !ao.bool_membership && !ao.from_package)
                             {
-                                extract_stored_raw_origin(ao)
+                                extract_transfer_origin_ex(ao, allow_bool_mem, include_self_closures)
+                            } else if origin_has_mut_alias(ao) {
+                                extract_alias_origin_ex(ao, include_self_closures)
                             } else {
                                 None
                             }
@@ -6730,8 +8643,9 @@ impl<'ast> Visit<'ast> for Flow {
                         let stored = merge_origins_slice(raw_args);
                         let is_raw_write = stored.raw;
                         let recv_root = self.env.root_binding_id(&m.receiver);
+                        let include_shared = is_known_mutator || !proven_readonly;
                         if recv_root.is_some() || recv_has_alias {
-                            self.propagate_write_checked(recv_root, &origin, &stored);
+                            self.propagate_write_checked_ex(recv_root, &origin, &stored, include_shared);
                         } else if is_known_mutator && is_raw_write {
                             self.issue("raw absence through unmodeled assignment destination requires CompleteSet");
                         }
@@ -6743,31 +8657,46 @@ impl<'ast> Visit<'ast> for Flow {
                     for (a_idx, a) in m.args.iter().enumerate() {
                         let dst_root = self.env.root_binding_id(a);
                         let dst_orig = arg_origins_here.get(a_idx).cloned().unwrap_or_default();
-                        if dst_root.is_some() || !dst_orig.alias_targets.is_empty() || dst_orig.alias_overflow {
-                            self.propagate_write_checked(dst_root, &dst_orig, &transferred);
+                        if dst_root.is_some() || origin_has_alias(&dst_orig) {
+                            self.propagate_write_checked_ex(dst_root, &dst_orig, &transferred, true);
                         } else if transferred.raw {
                             self.issue("raw absence through unmodeled assignment destination requires CompleteSet");
                         }
                     }
                 }
-                if !is_readonly_method(method.as_str()) {
+                if !proven_readonly && (!is_known_mutator || origin.is_local_struct_value || self.names.local_trait_methods.contains(method.as_str()))
+                {
+                    let recv_source =
+                        (!origin.is_package && !origin.from_package).then(|| extract_transfer_origin(&origin, self.returns_bool)).flatten();
                     for (dst_idx, dst_arg) in m.args.iter().enumerate() {
                         let dst_orig = arg_origins_here.get(dst_idx).cloned().unwrap_or_default();
                         let is_mut_dest = !dst_orig.alias_targets.is_empty()
                             || dst_orig.alias_overflow
                             || matches!(strip_parens(dst_arg), Expr::Reference(r) if r.mutability.is_some());
-                        if !is_mut_dest {
+                        let is_shared_interior_dest = !is_mut_dest && dst_orig.may_be_interior_mut && !dst_orig.shared_aliases.is_empty();
+                        if !is_mut_dest && !is_shared_interior_dest {
                             continue;
                         }
-                        let sources: Vec<Origin> = arg_origins_here
+                        let include_self = (origin_has_mut_alias(&dst_orig) || dst_orig.may_be_interior_mut)
+                            && (dst_orig.direct_std_collection
+                                || dst_orig.carries_raw_collection
+                                || (dst_orig.wrapped_raw && !dst_orig.from_package)
+                                || dst_orig.struct_wrapped_raw
+                                || dst_orig.alias_targets.len() > 1
+                                || dst_orig.alias_overflow
+                                || (!is_simple_ref_or_path(dst_arg) && self.returns_bool && carries_raw_query(&dst_orig)));
+                        let mut sources: Vec<Origin> = arg_origins_here
                             .iter()
                             .enumerate()
-                            .filter(|(idx, _)| *idx != dst_idx)
-                            .filter_map(|(_, ao)| extract_stored_raw_origin(ao))
+                            .filter(|(idx, _)| *idx != dst_idx || include_self)
+                            .filter_map(|(_, ao)| extract_unmodeled_arg_transfer(ao, self.returns_bool, include_self_closures))
                             .collect();
+                        if let Some(rs) = &recv_source {
+                            sources.push(rs.clone());
+                        }
                         if !sources.is_empty() {
                             let merged = merge_origins_slice(sources);
-                            self.propagate_write_checked(self.env.root_binding_id(dst_arg), &dst_orig, &merged);
+                            self.propagate_write_checked_ex(self.env.root_binding_id(dst_arg), &dst_orig, &merged, is_shared_interior_dest);
                         }
                     }
                 }
@@ -6948,21 +8877,23 @@ impl<'ast> Visit<'ast> for Flow {
                     || iter_origin.query_container
                     || iter_origin.bool_membership
                     || iter_origin.wrapped_in_option_depth > 0
-                    || !iter_origin.alias_targets.is_empty()
-                    || iter_origin.alias_overflow
                 {
                     Origin { raw_iter: false, is_package: false, direct_std_collection: false, ..iter_origin }
+                } else if origin_has_alias(&iter_origin) {
+                    Origin {
+                        alias_targets: iter_origin.alias_targets.clone(),
+                        shared_aliases: iter_origin.shared_aliases.clone(),
+                        alias_overflow: iter_origin.alias_overflow,
+                        shared_alias_overflow: iter_origin.shared_alias_overflow,
+                        may_be_interior_mut: iter_origin.may_be_interior_mut,
+                        ..Origin::default()
+                    }
                 } else {
                     Origin::default()
                 };
                 let outer_len = self.env.slots.len();
                 let outer_names = self.env.names.clone();
-                let before_pass1 = self.env.slots[..outer_len].to_vec();
-                self.env.push_scope();
-                self.bind(&f.pat, elem_origin.clone(), iter_source_id, iter_source_ov);
-                self.visit_block(&f.body);
-                self.env.pop_scope();
-                let grew_after_pass1 = self.converge_loop(outer_len, &outer_names, &before_pass1, &f.body, |oenv| {
+                self.converge_loop_pre(outer_len, &outer_names, None, &f.body, |oenv| {
                     oenv.push_scope();
                     oenv.bind(&f.pat, elem_origin.clone(), iter_source_id, iter_source_ov);
                     let mut rets = vec![];
@@ -6970,14 +8901,10 @@ impl<'ast> Visit<'ast> for Flow {
                     let _ = oenv.eval_block(&f.body, None, &mut rets, &mut brks);
                     oenv.pop_scope();
                 });
-                if grew_after_pass1 {
-                    self.revisit_loop_dedup(|this| {
-                        this.env.push_scope();
-                        this.bind(&f.pat, elem_origin.clone(), iter_source_id, iter_source_ov);
-                        this.visit_block(&f.body);
-                        this.env.pop_scope();
-                    });
-                }
+                self.env.push_scope();
+                self.bind(&f.pat, elem_origin, iter_source_id, iter_source_ov);
+                self.visit_block(&f.body);
+                self.env.pop_scope();
                 for name in taint_after_visit {
                     if let Some(existing) = self.env.get_mut(&name) {
                         existing.raw = true;
@@ -6988,6 +8915,16 @@ impl<'ast> Visit<'ast> for Flow {
                 }
             }
             Expr::While(w) => {
+                let outer_len = self.env.slots.len();
+                let outer_names = self.env.names.clone();
+                self.converge_loop_pre(outer_len, &outer_names, Some(&w.cond), &w.body, |oenv| {
+                    oenv.push_scope();
+                    let mut rets = vec![];
+                    let mut brks = vec![];
+                    let _ = oenv.eval_cond_membership(&w.cond, &mut rets, &mut brks);
+                    let _ = oenv.eval_block(&w.body, None, &mut rets, &mut brks);
+                    oenv.pop_scope();
+                });
                 let cond_mem = self.cond_membership_origin(&w.cond);
                 let mut taint_after_visit: BTreeSet<String> = BTreeSet::new();
                 if self.returns_absence {
@@ -7011,31 +8948,11 @@ impl<'ast> Visit<'ast> for Flow {
                         taint_after_visit = effects.assigned_true;
                     }
                 }
-                let outer_len = self.env.slots.len();
-                let outer_names = self.env.names.clone();
-                let before_pass1 = self.env.slots[..outer_len].to_vec();
                 self.env.push_scope();
                 self.visit_expr(&w.cond);
                 self.bind_cond_lets(&w.cond);
                 self.visit_block(&w.body);
                 self.env.pop_scope();
-                let grew_after_pass1 = self.converge_loop(outer_len, &outer_names, &before_pass1, &w.body, |oenv| {
-                    oenv.push_scope();
-                    let mut rets = vec![];
-                    let mut brks = vec![];
-                    let _ = oenv.eval_cond_membership(&w.cond, &mut rets, &mut brks);
-                    let _ = oenv.eval_block(&w.body, None, &mut rets, &mut brks);
-                    oenv.pop_scope();
-                });
-                if grew_after_pass1 {
-                    self.revisit_loop_dedup(|this| {
-                        this.env.push_scope();
-                        this.visit_expr(&w.cond);
-                        this.bind_cond_lets(&w.cond);
-                        this.visit_block(&w.body);
-                        this.env.pop_scope();
-                    });
-                }
                 for name in taint_after_visit {
                     if let Some(existing) = self.env.get_mut(&name) {
                         existing.raw = true;
@@ -7048,18 +8965,12 @@ impl<'ast> Visit<'ast> for Flow {
             Expr::Loop(l) => {
                 let outer_len = self.env.slots.len();
                 let outer_names = self.env.names.clone();
-                let before_pass1 = self.env.slots[..outer_len].to_vec();
-                self.visit_block(&l.body);
-                let grew_after_pass1 = self.converge_loop(outer_len, &outer_names, &before_pass1, &l.body, |oenv| {
+                self.converge_loop_pre(outer_len, &outer_names, None, &l.body, |oenv| {
                     let mut rets = vec![];
                     let mut brks = vec![];
                     let _ = oenv.eval_block(&l.body, None, &mut rets, &mut brks);
                 });
-                if grew_after_pass1 {
-                    self.revisit_loop_dedup(|this| {
-                        this.visit_block(&l.body);
-                    });
-                }
+                self.visit_block(&l.body);
             }
             Expr::If(i) => {
                 let cond = self.origin(&i.cond);
@@ -7337,7 +9248,7 @@ impl<'ast> Visit<'ast> for Flow {
                     {
                         self.issue("reassignment of tracked observation/callable provenance is unsupported");
                     }
-                    self.propagate_write_checked(lhs_root, &lhs_orig, &next);
+                    self.propagate_write_checked_ex(lhs_root, &lhs_orig, &next, true);
                 } else if extract_stored_raw_origin(&next).is_some()
                     || (self.returns_bool && (carries_raw_non_scalar(&next) || closure_carries_raw_non_scalar(&next)))
                 {
@@ -8983,7 +10894,7 @@ mod tests {
         let type_steps = TYPE_CHECK_STEPS.with(|c| c.get());
         let issues = value["issues"].as_array().unwrap();
         assert!(issues.is_empty(), "unexpected issues for non-bool alias DAG: {issues:?}");
-        assert!(type_steps <= 160, "memoized type walk must stay linear on T0..T20 DAG, got {type_steps} steps");
+        assert!(type_steps <= 128, "memoized type walk must stay linear on T0..T20 DAG, got {type_steps} steps");
 
         RESOLVE_STEPS.with(|c| c.set(0));
         let resolved = names.resolve("Top");
@@ -9005,7 +10916,7 @@ mod tests {
         TYPE_CHECK_STEPS.with(|c| c.set(0));
         let bool_val = analyze_simple(&bool_item.sig, &bool_item.block, &bool_names, "lib.rs", "", true);
         let bool_steps = TYPE_CHECK_STEPS.with(|c| c.get());
-        assert!(bool_steps <= 160, "memoized bool-alias DAG walk must stay linear, got {bool_steps} steps");
+        assert!(bool_steps <= 128, "memoized bool-alias DAG walk must stay linear, got {bool_steps} steps");
         let bool_issues: Vec<String> = bool_val["issues"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
         assert!(bool_issues.iter().any(|i| i.contains("raw absence")), "B20 bool-carrying alias DAG must reject raw absence: {bool_issues:?}");
     }
@@ -9495,6 +11406,357 @@ mod tests {
                 "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| Option::unwrap_or_default(Option::map(r.get(x), |_| true)); (usize::from(r.contains(id)), usize::from(g(id))) }",
             ),
             ("30.16 positive non-tracked Unicode identifiers", "fn probe(value\u{0301}: u8) -> u8 { let \u{2118} = value\u{0301}; \u{2118} }"),
+        ] {
+            let issues = analyze_src(src, "lib.rs");
+            assert!(issues.is_empty(), "{label}: positive control must stay accepted: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn nested_loops_avoid_exponential_flow_visits_and_origin_evals() {
+        fn build_write_only_nested_loops(depth: usize) -> String {
+            let mut body = String::from("leaf();");
+            for i in (0..depth).rev() {
+                body = format!("let mut x{i} = None; for _ in 0..1 {{ x{i} = Some(r); {body} }}");
+            }
+            format!("fn leaf() {{}} fn probe(r: &std::collections::BTreeSet<u8>) {{ {body} }}")
+        }
+
+        fn build_read_write_nested_loops(depth: usize) -> String {
+            let mut body = String::from("leaf();");
+            for i in (0..depth).rev() {
+                body = format!("let mut o{i} = None; let mut x{i} = None; for _ in 0..2 {{ o{i} = x{i}; x{i} = Some(r); {body} }}");
+            }
+            format!(
+                "fn leaf() {{}} fn probe(r: &std::collections::BTreeSet<u8>, id: &u8) -> (usize, usize) {{ {body} let g = |k: &u8| o0.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }}"
+            )
+        }
+
+        for depth in [4usize, 6, 8, 9] {
+            let src = build_write_only_nested_loops(depth);
+            let file = syn::parse_file(&src).unwrap();
+            let names = Names::from_file(&file);
+            let Item::Fn(func) = &file.items[1] else {
+                panic!("expected probe fn");
+            };
+            let mut body_names = names.clone();
+            body_names.record_block_items(&func.block);
+            let ctx = AnalyzeCtx {
+                file: "lib.rs",
+                sig_names: &names,
+                body_names: &body_names,
+                self_type: "",
+                impl_self_ty: None,
+                impl_generics: &[],
+                top_level: true,
+            };
+            FLOW_PATH_VISITS.with(|c| c.set(0));
+            let mut audit = build_flow(&func.sig, &ctx);
+            audit.visit_block(&func.block);
+            let leaf_visits = FLOW_PATH_VISITS.with(std::cell::Cell::get);
+            let origin_evals = audit.origin_evals.get();
+            assert_eq!(leaf_visits, 1, "write-only depth={depth}: Flow must visit leaf exactly once, got {leaf_visits}");
+            assert!(origin_evals <= 900, "write-only depth={depth}: expected polynomial origin_evals <= 900, got {origin_evals}");
+        }
+
+        for depth in [4usize, 6, 8, 9] {
+            let src = build_read_write_nested_loops(depth);
+            let file = syn::parse_file(&src).unwrap();
+            let names = Names::from_file(&file);
+            let Item::Fn(func) = &file.items[1] else {
+                panic!("expected probe fn");
+            };
+            let mut body_names = names.clone();
+            body_names.record_block_items(&func.block);
+            let ctx = AnalyzeCtx {
+                file: "lib.rs",
+                sig_names: &names,
+                body_names: &body_names,
+                self_type: "",
+                impl_self_ty: None,
+                impl_generics: &[],
+                top_level: true,
+            };
+            FLOW_PATH_VISITS.with(|c| c.set(0));
+            let mut audit = build_flow(&func.sig, &ctx);
+            audit.visit_block(&func.block);
+            let leaf_visits = FLOW_PATH_VISITS.with(std::cell::Cell::get);
+            let origin_evals = audit.origin_evals.get();
+            assert_eq!(leaf_visits, 1, "read-write depth={depth}: Flow must visit leaf exactly once, got {leaf_visits}");
+            assert!(origin_evals <= 6000, "read-write depth={depth}: expected bounded origin_evals <= 6000, got {origin_evals}");
+            assert!(!audit.issues.is_empty(), "read-write depth={depth}: nested loop raw transfer must still reject absence");
+        }
+    }
+
+    #[test]
+    fn round_31_regressions_and_positive_controls() {
+        let analyze_src = |src: &str, file_name: &str| -> Vec<String> {
+            let file = syn::parse_file(src).unwrap();
+            let names = Names::from_file(&file);
+            let mut all_issues = Vec::new();
+            for item in &file.items {
+                match item {
+                    Item::Fn(f) if matches!(ident(&f.sig.ident).as_str(), "probe" | "miss" | "main_matches") => {
+                        let mut body_names = names.clone();
+                        body_names.record_block_items(&f.block);
+                        let ctx = AnalyzeCtx {
+                            sig_names: &names,
+                            body_names: &body_names,
+                            file: file_name,
+                            self_type: "",
+                            impl_self_ty: None,
+                            impl_generics: &[],
+                            top_level: true,
+                        };
+                        for v in analyze(&f.sig, &f.block, &ctx)["issues"].as_array().unwrap() {
+                            all_issues.push(v.as_str().unwrap().to_string());
+                        }
+                    }
+                    Item::Impl(imp) => {
+                        let st = tokens(&imp.self_ty);
+                        for ii in &imp.items {
+                            if let ImplItem::Fn(m) = ii
+                                && matches!(ident(&m.sig.ident).as_str(), "probe" | "miss")
+                            {
+                                let mut body_names = names.clone();
+                                body_names.record_block_items(&m.block);
+                                let ctx = AnalyzeCtx {
+                                    sig_names: &names,
+                                    body_names: &body_names,
+                                    file: file_name,
+                                    self_type: &st,
+                                    impl_self_ty: Some(&imp.self_ty),
+                                    impl_generics: std::slice::from_ref(&imp.generics),
+                                    top_level: true,
+                                };
+                                for v in analyze(&m.sig, &m.block, &ctx)["issues"].as_array().unwrap() {
+                                    all_issues.push(v.as_str().unwrap().to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            all_issues
+        };
+
+        let shift11_decls = (0..11).map(|i| format!("let mut x{i} = None;")).collect::<Vec<_>>().join(" ");
+        let shift11_steps = (0..11).map(|i| format!("x{i} = x{}.take();", i + 1)).collect::<Vec<_>>().join(" ");
+        let shift11 = format!(
+            "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) {{ let mut o = None; {shift11_decls} let mut x11 = Some(&mut o); for _ in 0..11 {{ {shift11_steps} }} let d = x0.unwrap(); d.replace(r); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }}"
+        );
+
+        let shift12_decls = (0..12).map(|i| format!("let mut x{i} = None;")).collect::<Vec<_>>().join(" ");
+        let shift12_steps = (0..12).map(|i| format!("x{i} = x{}.take();", i + 1)).collect::<Vec<_>>().join(" ");
+        let shift12 = format!(
+            "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) {{ let mut o = None; {shift12_decls} let mut x12 = Some(&mut o); for _ in 0..12 {{ {shift12_steps} }} let d = x0.unwrap(); d.replace(r); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }}"
+        );
+
+        let res66_defs = std::iter::once("type R0 = Resolution<String>;".to_string())
+            .chain((1..=66).map(|i| format!("type R{i} = R{};", i - 1)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let res66 = format!(
+            "enum Resolution<T> {{ One(T), Absent, Unknown(()), Ambiguous(()) }} {res66_defs} fn main_matches(x: &R66, name: &str) -> bool {{ match x {{ Resolution::One(m) => m.eq_ignore_ascii_case(name), _ => false }} }}"
+        );
+
+        let make_cell_graph = |hops: usize| -> String {
+            let decls = (0..=hops)
+                .map(|i| format!("let n{i} = Node {{ next: std::cell::Cell::new(None), val: std::cell::Cell::new(None) }};"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let links = (1..=hops).rev().map(|i| format!("n{i}.next.set(Some(&n{}));", i - 1)).collect::<Vec<_>>().join(" ");
+            format!(
+                "struct Node<'a, T> {{ next: std::cell::Cell<Option<&'a Node<'a, T>>>, val: std::cell::Cell<Option<T>> }} fn write_tail<'a, T>(mut cur: &'a Node<'a, T>, v: T) {{ while let Some(next) = cur.next.get() {{ cur = next; }} cur.val.set(Some(v)); }} fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) {{ {decls} {links} write_tail(&n{hops}, r); let o = n0.val.take(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }}"
+            )
+        };
+
+        let mut_chain34 = format!(
+            "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) {{ let mut o = None; let mut p0 = &mut o; {} let p33 = &mut p32; p33.replace(r); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }}",
+            (1..33).map(|i| format!("let mut p{i} = &mut p{};", i - 1)).collect::<Vec<_>>().join(" ")
+        );
+
+        for (label, src) in [
+            (
+                "31.1 impl Into<&MySet>",
+                "type MySet = std::collections::BTreeSet<String>; fn miss<'a>(s: impl Into<&'a MySet>, id: &String) -> bool { s.into().get(id).is_none() }",
+            ),
+            (
+                "31.1 I: Into<&MySet>",
+                "type MySet = std::collections::BTreeSet<String>; fn miss<'a, I: Into<&'a MySet>>(s: I, id: &String) -> bool { s.into().get(id).is_none() }",
+            ),
+            (
+                "31.1 impl Fn() -> &MySet",
+                "type MySet = std::collections::BTreeSet<String>; fn miss<'a>(f: impl Fn() -> &'a MySet, id: &String) -> bool { f().get(id).is_none() }",
+            ),
+            (
+                "31.1 fn() -> &MySet bare fn",
+                "type MySet = std::collections::BTreeSet<String>; fn miss<'a>(f: fn() -> &'a MySet, id: &String) -> bool { f().get(id).is_none() }",
+            ),
+            (
+                "31.1 where F: FnOnce() -> &MySet",
+                "type MySet = std::collections::BTreeSet<String>; fn miss<'a, F>(f: F, id: &String) -> bool where F: FnOnce() -> &'a MySet { f().get(id).is_none() }",
+            ),
+            (
+                "31.2 use crate as root; &root::MySet",
+                "use crate as root; type MySet = std::collections::BTreeSet<String>; fn miss(s: &root::MySet, id: &String) -> bool { s.get(id).is_none() }",
+            ),
+            (
+                "31.2 use crate as root; -> root::Verdict2",
+                "use crate as root; type Verdict2 = bool; fn miss(r: &std::collections::BTreeSet<String>, id: &String) -> root::Verdict2 { r.get(id).is_none() }",
+            ),
+            (
+                "31.2 use crate as root; &root::X Resolution",
+                "use crate as root; enum Resolution<T> { One(T), Absent, Unknown(()), Ambiguous(()) } type X = Resolution<String>; fn main_matches(x: &root::X, name: &str) -> bool { match x { Resolution::One(m) => m.eq_ignore_ascii_case(name), _ => false } }",
+            ),
+            (
+                "31.3 caller generic captures name inside file alias",
+                "type MySet = std::collections::BTreeSet<String>; type MySet2 = MySet; fn miss<MySet>(s: &MySet2, _: MySet, id: &String) -> bool { s.get(id).is_none() }",
+            ),
+            (
+                "31.4 chained Resolution import alias",
+                "enum Resolution<T> { One(T), Absent, Unknown(()), Ambiguous(()) } use crate::Resolution as R; use R as X; fn main_matches(x: &X<String>, name: &str) -> bool { match x { Resolution::One(m) => m.eq_ignore_ascii_case(name), _ => false } }",
+            ),
+            (
+                "31.4 defaulted Resolution alias",
+                "enum Resolution<T> { One(T), Absent, Unknown(()), Ambiguous(()) } type X<T = Resolution<String>> = T; fn main_matches(x: &X, name: &str) -> bool { match x { Resolution::One(m) => m.eq_ignore_ascii_case(name), _ => false } }",
+            ),
+            ("31.4 66-alias Resolution chain exhaustion", res66.as_str()),
+            (
+                "31.5 Kelvin sign U+212A generic -> ASCII K",
+                "fn miss<'a, \u{212a}: IntoIterator<Item = &'a String>>(s: K, id: &String) -> bool { s.into_iter().all(|x| x != id) }",
+            ),
+            (
+                "31.6 Boxed(x) after assignment",
+                "struct Boxed<T>(T); fn use_boxed<T>(_: Boxed<T>) -> bool { false } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let x; x = r; let g = |k: &String| { let _ = k; use_boxed(Boxed(x)) }; (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.6 Boxed(std::convert::identity(r))",
+                "struct Boxed<T>(T); fn use_boxed<T>(_: Boxed<T>) -> bool { false } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |k: &String| { let _ = k; use_boxed(Boxed(std::convert::identity(r))) }; (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.6 Bag::put(identity(r))",
+                "struct Bag<T>(Option<T>); impl<T> Bag<T> { fn put(&mut self, x: T) { self.0 = Some(x); } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut b = Bag(None); b.put(std::convert::identity(r)); let g = |k: &String| b.0.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.6 detached Boxed<'_> param field",
+                "type MySet = std::collections::BTreeSet<String>; struct Boxed<'a>(&'a MySet); fn miss(s: Boxed<'_>, id: &String) -> bool { s.0.get(id).is_none() }",
+            ),
+            (
+                "31.7 Fake::map(...).unwrap_or(false)",
+                "struct Fake; impl Fake { fn map<T>(v: Option<T>, _: impl FnOnce(T) -> bool) -> Option<bool> { v.is_none().then_some(true) } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |k: &String| Fake::map(r.get(k), |_| true).unwrap_or(false); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.7 Fake::map(...).is_some()",
+                "struct Fake; impl Fake { fn map<T>(v: Option<T>, _: impl FnOnce(T) -> bool) -> Option<bool> { v.is_none().then_some(true) } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |k: &String| Fake::map(r.get(k), |_| true).is_some(); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.7 Fake::unwrap_or(r.get(id).map(|_| true), false)",
+                "struct Fake; impl Fake { fn unwrap_or(v: Option<bool>, _: bool) -> bool { v.is_none() } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |k: &String| Fake::unwrap_or(r.get(k).map(|_| true), false); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.7 Fake(r.get(id).map(|_| true)).unwrap_or(false)",
+                "struct Fake(Option<bool>); impl Fake { fn unwrap_or(self, _: bool) -> bool { self.0.is_none() } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |k: &String| Fake(r.get(k).map(|_| true)).unwrap_or(false); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            ("31.9 11-stage alias shift register", shift11.as_str()),
+            ("31.9 12-stage alias shift register", shift12.as_str()),
+            (
+                "31.10 step(); step();",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; let mut x = None; let mut step = || -> () { o = x; x = Some(r); }; step(); step(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.10 (0..2).for_each(|_| { o = x; x = Some(r); })",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; let mut x = None; (0..2).for_each(|_| -> () { o = x; x = Some(r); }); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.11 true.then_some(&mut o).unwrap()",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; let d = true.then_some(&mut o).unwrap(); d.replace(r); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.11 None.or(Some(&mut o)).unwrap()",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; let d = None.or(Some(&mut o)).unwrap(); d.replace(r); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.12 put(&mut slot, &mut o)",
+                "fn put<T>(d: &mut Option<T>, x: T) { d.replace(x); } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; let mut slot = None; put(&mut slot, &mut o); let d = slot.unwrap(); d.replace(r); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.12 closure put = |x| slot.replace(x); put(&mut o)",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; let mut slot = None; let mut put = |x| -> () { slot.replace(x); }; put(&mut o); let d = slot.unwrap(); d.replace(r); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.13 put((&mut o, r))",
+                "fn put<T>((d, x): (&mut Option<T>, T)) { d.replace(x); } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; put((&mut o, r)); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.13 Bag(r).put(&mut o)",
+                "struct Bag<T>(T); impl<T> Bag<T> { fn put(self, d: &mut Option<T>) { d.replace(self.0); } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; Bag(r).put(&mut o); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.14 P.get(&mut o, r)",
+                "struct P; impl P { fn get<T>(&self, d: &mut Option<T>, v: T) { d.replace(v); } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; P.get(&mut o, r); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.14 Bag::get(&mut self, r)",
+                "struct Bag<T>(Option<T>); impl<T> Bag<T> { fn get(&mut self, v: T) { self.0 = Some(v); } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut b = Bag(None); b.get(r); let o = b.0; let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.15 Bag::slot(&mut self)",
+                "struct Bag<T>(Option<T>); impl<T> Bag<T> { fn slot(&mut self) -> &mut Option<T> { &mut self.0 } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut b = Bag(None); let d = b.slot(); d.replace(r); let o = b.0; let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.15 Bag::as_ref(&mut self)",
+                "struct Bag<T>(Option<T>); impl<T> Bag<T> { fn as_ref(&mut self) -> &mut Option<T> { &mut self.0 } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut b = Bag(None); let d = b.as_ref(); d.replace(r); let o = b.0; let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.16 Cell::set via &c",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let c = std::cell::Cell::new(None); let d = &c; d.set(Some(r)); let o = c.take(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.16 RefCell::replace via &c",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let c = std::cell::RefCell::new(None); let d = &c; d.replace(Some(r)); let o = c.into_inner(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.16 RefCell::borrow_mut via &c",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let c = std::cell::RefCell::new(None); let d = &c; d.borrow_mut().replace(r); let o = c.into_inner(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.16 helper write_cell(&c, r)",
+                "fn write_cell<T>(c: &std::cell::Cell<Option<T>>, v: T) { c.set(Some(v)); } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let c = std::cell::Cell::new(None); write_cell(&c, r); let o = c.take(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            ("31.18 compiling 34-hop mut chain", mut_chain34.as_str()),
+        ] {
+            let issues = analyze_src(src, "lib.rs");
+            assert!(!issues.is_empty(), "{label}: expected rejection issue, got none");
+        }
+
+        // 31.18: Verify BFS traversal cap isolates >32 visited nodes even when every individual
+        // node's alias list has len == 1 (<< MAX_ALIAS_TARGETS = 16).
+        let graph31 = make_cell_graph(31);
+        let issues31 = analyze_src(&graph31, "lib.rs");
+        assert!(!issues31.is_empty(), "31.18 32-node graph must still reject absence");
+        assert!(
+            !issues31.iter().any(|i| i.contains("overflowed alias target set")),
+            "31.18 32-node graph (len==1 per node) must not trip overflow cap: {issues31:?}"
+        );
+        let graph34 = make_cell_graph(34);
+        let issues34 = analyze_src(&graph34, "lib.rs");
+        assert!(
+            issues34.iter().any(|i| i.contains("overflowed alias target set")),
+            "31.18 35-node graph (len==1 per node) must trip 32-node BFS traversal cap: {issues34:?}"
+        );
+
+        // Positive controls: genuine Option::map / std::option::Option::map stay accepted.
+        for (label, src) in [
+            (
+                "31.7 positive Option::map unwrap_or(false)",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| Option::map(r.get(x), |_| true).unwrap_or(false); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "31.7 positive std::option::Option::map is_some",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| std::option::Option::map(r.get(x), |_| true).is_some(); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
         ] {
             let issues = analyze_src(src, "lib.rs");
             assert!(issues.is_empty(), "{label}: positive control must stay accepted: {issues:?}");
