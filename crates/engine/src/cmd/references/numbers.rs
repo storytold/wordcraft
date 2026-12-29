@@ -122,10 +122,16 @@ pub(in crate::cmd) fn ref_number(
             continue;
         }
         if t.labels.get(k).is_some_and(Option::is_some) {
-            let prefix = ref_part(t.labels.get(k)?.as_deref()?);
+            let label = t.labels.get(k)?.as_deref()?;
+            let prefix = ref_part(label);
             // Without a delimiter, joining separate numeric labels would invent a number.
             if prefix.chars().next_back().is_some_and(char::is_alphanumeric) && out.chars().next().is_some_and(char::is_alphanumeric) {
-                return None;
+                // Keep the period from built-in labels such as 1. and a.
+                // when it is the only separator between levels.
+                if !label.trim_end().ends_with('.') {
+                    return None;
+                }
+                out.insert(0, '.');
             }
             out.insert_str(0, prefix);
             shown.extend(t.shows.get(k).into_iter().flatten().copied());

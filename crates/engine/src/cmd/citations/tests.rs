@@ -1092,3 +1092,19 @@ fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
     s.run("references.updateFields", &json!({"all": true})).unwrap();
     assert_eq!(list_entries(&s), inserted);
 }
+
+#[test]
+fn paragraph_number_keeps_the_separator_between_default_list_levels() {
+    use wordcraft_doc::{Document, ListKind, Path, props::NumRef};
+    let mut doc = Document::from_text("Parent\nSource\nSee ");
+    let num = std::sync::Arc::make_mut(&mut doc.numbering).add_list(ListKind::Numbered);
+    for (i, level) in [(0, 0), (1, 1)] {
+        doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.numbering = Some(NumRef { num, level });
+    }
+    for show in ["paragraphNumber", "paragraphNumberFull"] {
+        let mut s = Session::new(doc.clone());
+        s.run("caret.docEnd", &json!({})).unwrap();
+        let inserted = s.run("insert.crossReference", &json!({"to":"listItem","target":"Source","show":show})).unwrap();
+        assert_eq!(inserted["inserted"], "1.a");
+    }
+}
