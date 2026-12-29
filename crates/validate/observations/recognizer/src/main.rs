@@ -417,6 +417,12 @@ impl<'ast> Visit<'ast> for Audit {
                 visit::visit_item_mod(self, m);
             }
             Item::Macro(m) if tokens(&m.mac.path) == "macro_rules" => {
+                // We don't evaluate cfg. A disabled definition can leave an imported
+                // macro in scope, so its body cannot safely seed the template map.
+                if m.attrs.iter().any(|attr| tokens(attr.path()) == "cfg") {
+                    self.fail(bad("conditional macro definition", m));
+                    return;
+                }
                 let Some(name) = &m.ident else {
                     self.fail(bad("macro definition", m));
                     return;
@@ -915,6 +921,17 @@ mod cache_tests {
         ] {
             assert_eq!(cache.request(request).unwrap_err(), format!("{file}: macro name identity cannot be verified"));
             assert_eq!(cache.request(good.clone()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn disabled_template_cannot_hide_an_imported_macro_expansion() {
+        let mut cache = Cache::default();
+        let emit = "macro_rules! emit { ($f:ident) => { fn $f() {} } }";
+        for (alias, call) in [("local", "local"), ("K", "K")] {
+            let source = format!("{emit} use emit as {alias}; #[cfg(any())] macro_rules! {call} {{ ($f:ident) => {{}} }} {call}!(read_entries);");
+            let result = cache.request(json!({"lib.rs": source}));
+            assert!(result.is_err_and(|e| e.contains("conditional macro definition")), "imported alias {alias}");
         }
     }
 
