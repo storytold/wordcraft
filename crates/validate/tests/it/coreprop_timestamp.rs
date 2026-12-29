@@ -6604,9 +6604,11 @@ fn coreprop_r11_f2_entry_prefix_excludes_part_past_20000() {
 #[test]
 fn coreprop_r11_f3_zip_order_changes_examined_inventory() {
     // Delta round 9 Finding 3 (Major, ZIP order): ZIP-order independence holds only over a fixed
-    // examined inventory with the same entry availability and delivered relationships; archive
-    // order can move a case-variant `_rels/.rels` across the 20,000-entry prefix or the 512 MiB
-    // aggregate byte limit and change profile, competing-root, or PKG-NO-MAIN decisions.
+    // examined inventory with the same entry availability and delivered relationships. In Part A,
+    // archive order still moves a case-variant `_rels/.rels` across the 20,000-entry prefix and
+    // changes profile or competing-root decisions. In Part B, S1 sorted read on colliding archives
+    // visits `_rels/.rels` and `_RELS/.RELS` ahead of `a.bin`/`b.bin`, so swapping `_RELS/.RELS`
+    // and `b.bin` no longer crosses the 512 MiB `total_bytes` limit and produces identical reports.
 
     // Part A: entry-prefix swap (position 20,001 vs 20,000).
     let base_entries = {

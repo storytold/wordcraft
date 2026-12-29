@@ -580,12 +580,12 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 
 /// Whether any `_rels/.rels` (case-insensitive) entry was blanked as an exact duplicate inside a
 /// case-colliding group while reading the archive.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum PackageRelsBlanking {
     None,
-    /// At least one `_rels/.rels` spelling was blanked while another spelling in the case group
-    /// was attempted.
-    Partial,
+    /// At least one `_rels/.rels` exact entry name (sorted, deduplicated) was blanked while
+    /// another spelling in the case group was attempted.
+    Partial(Vec<String>),
     /// Every `_rels/.rels` spelling in the examined entry prefix was blanked.
     All,
 }
@@ -610,16 +610,20 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 }
 
 /// Visit order for the examined entry prefix: archive order when no non-directory names collide by
-/// ASCII case; otherwise folded-name order with colliding names sorted descending by trimmed and
-/// raw spelling (so `word/footnotes.xml` precedes `word/Footnotes.xml` and `word/x` precedes
-/// `/word/x`), while non-colliding repeated names keep their relative archive order.
+/// ASCII case; otherwise the whole examined prefix (`0..limit`) is sorted by ASCII-folded trimmed
+/// name (so folded-name order decides read order and `total_bytes`/finding/note budget skips for
+/// unrelated entries too). Within a colliding group, the canonical manifest spelling
+/// `[Content_Types].xml` ranks first and remaining names sort descending by trimmed and raw
+/// spelling (so `word/footnotes.xml` precedes `word/Footnotes.xml` and `word/x` precedes
+/// `/word/x`), while entries sharing a non-colliding folded key keep their relative archive order
+/// via stable sort.
 fn read_order(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> (Vec<usize>, HashSet<String>) {
     observation_contract! {
         rules: "-";
         collections: "type.HashMap*2,type.HashSet*2,type.Vec*2";
         scope: "examined entry prefix visit order; no absence is concluded";
         loss: "raw entries may be an examined prefix";
-        fallback: "non-colliding names keep archive order; colliding names use a fixed spelling order";
+        fallback: "non-colliding archives keep archive order; colliding archives sort the whole examined prefix by folded name, with [Content_Types].xml first in its group, colliding spellings in fixed order, and non-colliding folded-key ties in relative archive order";
         package_loss: "independent";
     }
 
@@ -641,7 +645,8 @@ fn read_order(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> (Vec<usize>
             let raw = zip.name_for_index(i).unwrap_or("");
             let trimmed = raw.trim_start_matches('/');
             let key = trimmed.to_ascii_lowercase();
-            let spelling = collided.contains(&key).then(|| std::cmp::Reverse((trimmed.to_string(), raw.to_string())));
+            let spelling =
+                collided.contains(&key).then(|| (trimmed != "[Content_Types].xml", std::cmp::Reverse((trimmed.to_string(), raw.to_string()))));
             (key, spelling)
         });
     }
@@ -931,23 +936,9 @@ pub(crate) fn assemble(read: ReadPackage, acc: &mut Acc) -> Package {
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
     let main_ambiguous = package_rels_collapsed
         || competing_targets(rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")), is_office_document_relationship);
-    let main_loss = match (package_rels_collapsed, read.package_rels_blanking, main_ambiguous) {
-        (true, PackageRelsBlanking::All, _) => {
-            Some("the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy was examined")
-        }
-        (true, PackageRelsBlanking::Partial, _) => Some(
-            "the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy of any exact-duplicate spelling was examined",
-        ),
-        (true, PackageRelsBlanking::None, _) => {
-            Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined")
-        }
-        (false, _, true) => Some(
-            "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped",
-        ),
-        (false, _, false) => None,
-    };
+    let main_loss = package_rels_main_loss(package_rels_collapsed, &read.package_rels_blanking, main_ambiguous);
     if let Some(note) = main_loss {
-        acc.note(note.to_string());
+        acc.note(note);
         acc.set_incomplete();
     }
     let main = rels
@@ -1322,19 +1313,52 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
 fn package_rels_blanking(blanked_by_trimmed: &HashMap<String, Vec<String>>, attempted_trimmed: &HashSet<String>) -> PackageRelsBlanking {
     observation_contract! {
         rules: "-";
-        collections: "type.HashMap*1,type.HashSet*1,type.Vec*1";
+        collections: "type.HashMap*1,type.HashSet*1,type.Vec*2";
         scope: "read-loop blanking summary for _rels/.rels coverage-note wording";
         loss: "raw entries may be an examined prefix";
-        fallback: "returns None unless a _rels/.rels spelling was blanked as an exact duplicate in a case-colliding group";
+        fallback: "returns None unless a _rels/.rels spelling was blanked as an exact duplicate in a case-colliding group; Partial carries the sorted blanked exact entry names";
         package_loss: "independent";
     }
 
-    if !blanked_by_trimmed.keys().any(|name| name.eq_ignore_ascii_case("_rels/.rels")) {
+    let mut blanked: Vec<String> =
+        blanked_by_trimmed.iter().filter(|(name, _)| name.eq_ignore_ascii_case("_rels/.rels")).flat_map(|(_, raws)| raws.iter().cloned()).collect();
+    if blanked.is_empty() {
         PackageRelsBlanking::None
     } else if attempted_trimmed.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels")) {
-        PackageRelsBlanking::Partial
+        blanked.sort_unstable();
+        blanked.dedup();
+        PackageRelsBlanking::Partial(blanked)
     } else {
         PackageRelsBlanking::All
+    }
+}
+
+/// Coverage note explaining why package-main selection is unproven or ambiguous.
+fn package_rels_main_loss(package_rels_collapsed: bool, blanking: &PackageRelsBlanking, main_ambiguous: bool) -> Option<String> {
+    match (package_rels_collapsed, blanking, main_ambiguous) {
+        (true, PackageRelsBlanking::All, _) => {
+            Some("the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy was examined".to_string())
+        }
+        (true, PackageRelsBlanking::Partial(spellings), _) => {
+            let skipped = spellings.join(", ");
+            if spellings.len() == 1 {
+                Some(format!(
+                    "the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy with exact entry name {skipped} was examined"
+                ))
+            } else {
+                Some(format!(
+                    "the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy with exact entry names {skipped} was examined"
+                ))
+            }
+        }
+        (true, PackageRelsBlanking::None, _) => {
+            Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined".to_string())
+        }
+        (false, _, true) => Some(
+            "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped"
+                .to_string(),
+        ),
+        (false, _, false) => None,
     }
 }
 
@@ -2304,14 +2328,29 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
 fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashMap*1,type.HashSet*4,type.Vec*2";
+        collections: "field.rels*2,type.HashMap*2,type.HashSet*4,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let by_name: HashMap<String, usize> = rels.iter().enumerate().map(|(i, r)| (r.name.to_ascii_lowercase(), i)).collect();
+    // First-wins across case twins (matching `rels_part`), while keeping last-wins for repeated
+    // records with the exact same trimmed name (slash aliases).
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    for (i, r) in rels.iter().enumerate() {
+        let key = r.name.to_ascii_lowercase();
+        match by_name.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(i);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if rels.get(*slot.get()).is_some_and(|prev| prev.name == r.name) {
+                    slot.insert(i);
+                }
+            }
+        }
+    }
     let mut seen = HashSet::new();
     seen.insert("[content_types].xml".to_string());
     seen.insert("_rels/.rels".to_string());
@@ -4017,28 +4056,10 @@ mod tests {
         }
     }
 
-    /// When a central directory hits `limits.entries` after seeing an exact duplicate `word/A.xml`
-    /// twice while an unblanked slash alias `/word/A.xml` sits past the CD cap (yet inside
-    /// `zip.len() <= limits.entries` and therefore examined), the duplicate coverage note must
-    /// name the blanked exact spelling `word/A.xml` instead of claiming no copy was examined.
-    #[test]
-    fn blanked_duplicate_note_names_exact_spelling_when_unblanked_alias_sits_past_cd_cap() {
-        let ct = concat!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
-            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
-            r#"</Types>"#,
-        );
-        let records: [(&[u8], &[u8]); 5] = [
-            (b"[Content_Types].xml", ct.as_bytes()),
-            (b"word/a.xml", b"<ok/>"),
-            (b"word/A.xml", b"<ok/>"),
-            (b"word/A.xml", b"<ok/>"),
-            (b"/word/A.xml", b"<broken>"),
-        ];
+    fn stored_zip_with_raw_records(records: &[(&[u8], &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut locals = Vec::with_capacity(records.len());
-        for &(name, body) in &records {
+        for &(name, body) in records {
             let offset = u32::try_from(out.len()).unwrap();
             let size = u32::try_from(body.len()).unwrap();
             let crc = name_crc32(body);
@@ -4087,6 +4108,28 @@ mod tests {
             out.extend(value.to_le_bytes());
         }
         out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    /// When a central directory hits `limits.entries` after seeing an exact duplicate `word/A.xml`
+    /// twice while an unblanked slash alias `/word/A.xml` sits past the CD cap (yet inside
+    /// `zip.len() <= limits.entries` and therefore examined), the duplicate coverage note must
+    /// name the blanked exact spelling `word/A.xml` instead of claiming no copy was examined.
+    #[test]
+    fn blanked_duplicate_note_names_exact_spelling_when_unblanked_alias_sits_past_cd_cap() {
+        let ct = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"</Types>"#,
+        );
+        let out = stored_zip_with_raw_records(&[
+            (b"[Content_Types].xml", ct.as_bytes()),
+            (b"word/a.xml", b"<ok/>"),
+            (b"word/A.xml", b"<ok/>"),
+            (b"word/A.xml", b"<ok/>"),
+            (b"/word/A.xml", b"<broken>"),
+        ]);
 
         let report = crate::validate_bytes_limited(&out, crate::Limits { entries: 4, ..crate::Limits::default() });
         assert!(
@@ -4100,6 +4143,118 @@ mod tests {
             }),
             "truncated CD with examined slash alias must name blanked exact entry name: {:?}",
             report.coverage_notes
+        );
+    }
+
+    /// Under a capped central-directory scan (`limits.entries = 4`), `_rels/.rels` is proven
+    /// duplicated in the examined prefix and blanked, while `_RELS/.RELS` is duplicated only past
+    /// the cap so its retained survivor is still opened. The package-main coverage note must name
+    /// only the blanked spelling `_rels/.rels`, not claim that no copy of any exact-duplicate
+    /// spelling was examined.
+    #[test]
+    fn capped_cd_package_rels_partial_note_names_only_blanked_spelling() {
+        let ct = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"</Types>"#,
+        );
+        let rels_ok = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
+        );
+        let out = stored_zip_with_raw_records(&[
+            (b"_rels/.rels", rels_ok.as_bytes()),
+            (b"_rels/.rels", rels_ok.as_bytes()),
+            (b"_RELS/.RELS", rels_ok.as_bytes()),
+            (b"[Content_Types].xml", ct.as_bytes()),
+            (b"_RELS/.RELS", b"<broken>"),
+        ]);
+
+        let report = crate::validate_bytes_limited(&out, crate::Limits { entries: 4, ..crate::Limits::default() });
+        assert!(
+            report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("_RELS/.RELS")),
+            "retained _RELS/.RELS survivor past CD cap must still be examined: {:?}",
+            report
+        );
+        assert!(
+            report.coverage_notes.iter().any(|n| {
+                n == "the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy with exact entry name _rels/.rels was examined"
+            }),
+            "capped-CD partial note must name only blanked _rels/.rels: {:?}",
+            report.coverage_notes
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("any exact-duplicate spelling")),
+            "partial note must not overclaim across unexamined CD suffix: {:?}",
+            report.coverage_notes
+        );
+    }
+
+    /// Once any non-directory pair collides (`A.dat`/`a.dat`), `read_order` sorts the whole
+    /// examined prefix by folded name, so folded-name order (not archive order) decides which
+    /// unrelated parts fit under `limits.total_bytes` and which are skipped as over budget.
+    /// Removing the collision restores archive-order budget consumption.
+    #[test]
+    fn colliding_archive_sorts_whole_prefix_for_total_bytes_budget() {
+        let ct = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<Default Extension="dat" ContentType="application/octet-stream"/>"#,
+            r#"</Types>"#,
+        );
+        let pad_a = vec![b'a'; 128];
+        let pad_z = vec![b'z'; 128];
+        let tight = crate::Limits { total_bytes: ct.len() as u64 + 140, ..crate::Limits::default() };
+
+        // Colliding: regardless of whether word/z.dat or word/a.dat appears first in the archive,
+        // folded-name order reads word/a.dat first and skips word/z.dat as over total_bytes.
+        let z_first = stored_zip_with_raw_records(&[
+            (b"[Content_Types].xml", ct.as_bytes()),
+            (b"A.dat", b"1"),
+            (b"a.dat", b"2"),
+            (b"word/z.dat", &pad_z),
+            (b"word/a.dat", &pad_a),
+        ]);
+        let a_first = stored_zip_with_raw_records(&[
+            (b"[Content_Types].xml", ct.as_bytes()),
+            (b"a.dat", b"2"),
+            (b"A.dat", b"1"),
+            (b"word/a.dat", &pad_a),
+            (b"word/z.dat", &pad_z),
+        ]);
+        let r_z_first = crate::validate_bytes_limited(&z_first, tight);
+        let r_a_first = crate::validate_bytes_limited(&a_first, tight);
+        assert_eq!(r_z_first, r_a_first, "colliding budget skips must follow folded-name order identically");
+        assert!(
+            r_z_first.coverage_notes.iter().any(|n| n.contains("part word/z.dat would take the package past the")),
+            "expected folded-later word/z.dat to be skipped over budget: {:?}",
+            r_z_first.coverage_notes
+        );
+        assert!(
+            !r_z_first.coverage_notes.iter().any(|n| n.contains("part word/a.dat would take the package past the")),
+            "folded-earlier word/a.dat must fit within budget: {:?}",
+            r_z_first.coverage_notes
+        );
+
+        // Non-colliding control: archive order decides which part is skipped.
+        let non_colliding_z_first = stored_zip_with_raw_records(&[
+            (b"[Content_Types].xml", ct.as_bytes()),
+            (b"a.dat", b"2"),
+            (b"word/z.dat", &pad_z),
+            (b"word/a.dat", &pad_a),
+        ]);
+        let r_control = crate::validate_bytes_limited(&non_colliding_z_first, tight);
+        assert!(
+            r_control.coverage_notes.iter().any(|n| n.contains("part word/a.dat would take the package past the")),
+            "non-colliding archive must keep archive order and skip later word/a.dat: {:?}",
+            r_control.coverage_notes
+        );
+        assert!(
+            !r_control.coverage_notes.iter().any(|n| n.contains("part word/z.dat would take the package past the")),
+            "non-colliding archive must read archive-earlier word/z.dat first: {:?}",
+            r_control.coverage_notes
         );
     }
 }

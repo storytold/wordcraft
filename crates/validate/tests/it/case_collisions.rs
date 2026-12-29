@@ -1172,14 +1172,11 @@ fn blanked_exact_duplicate_coverage_notes_cover_slash_variants() {
 /// while non-colliding `_rels/.rels` duplicates keep the exact base wording.
 #[test]
 fn blanked_package_rels_coverage_notes_distinguish_partial_all_and_non_colliding() {
-    let ct = content_types_xml(
-        &[("rels", "application/vnd.openxmlformats-package.relationships+xml"), ("xml", "application/xml")],
-        &[("/word/document.xml", CT_MAIN)],
-    );
+    let ct = content_types_xml(&[], &[]);
     let doc_xml = format!(r#"<w:document {NS}><w:body><w:p/></w:body></w:document>"#);
     let pkg_rels = rels_xml(&rel("rDoc", "officeDocument", "word/document.xml"));
 
-    // 1. Partial blanking: `_rels/.rels` (x2, blanked) + `_RELS/.RELS` (x1, examined).
+    // 1. Partial blanking (single blanked spelling): `_rels/.rels` (x2, blanked) + `_RELS/.RELS` (x1, examined).
     let partial_records = [
         Record::new("[Content_Types].xml", 0, &ct),
         Record::new("word/document.xml", 0, &doc_xml),
@@ -1194,15 +1191,35 @@ fn blanked_package_rels_coverage_notes_distinguish_partial_all_and_non_colliding
     assert_blanked_all_note(&partial_reports[0], "_rels/.rels", "blanked _rels/.rels partial");
     assert!(
         partial_reports[0].coverage_notes.iter().any(|n| {
-            n == "the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy of any exact-duplicate spelling was examined"
+            n == "the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy with exact entry name _rels/.rels was examined"
         }),
-        "expected partial blanked main-unproven note: {:?}",
+        "expected partial blanked main-unproven note naming _rels/.rels: {:?}",
         partial_reports[0].coverage_notes
     );
     assert!(
         !partial_reports[0].coverage_notes.iter().any(|n| n.contains("the other record")),
         "blanked _rels/.rels must not claim only the other record was not examined: {:?}",
         partial_reports[0].coverage_notes
+    );
+
+    // 1b. Partial blanking (multiple blanked spellings): `_rels/.rels` (x2) + `/_rels/.rels` (x2)
+    //     alongside examined `_RELS/.RELS` (x1) names both blanked spellings in sorted order.
+    let multi_partial_records = [
+        Record::new("[Content_Types].xml", 0, &ct),
+        Record::new("word/document.xml", 0, &doc_xml),
+        Record::new("_rels/.rels", 0, &pkg_rels),
+        Record::new("_rels/.rels", 0, &pkg_rels),
+        Record::new("/_rels/.rels", 0, &pkg_rels),
+        Record::new("/_rels/.rels", 0, &pkg_rels),
+        Record::new("_RELS/.RELS", 0, &pkg_rels),
+    ];
+    let multi_partial = validate_bytes(&build_with_cd_order(&multi_partial_records, &[0, 1, 2, 3, 4, 5, 6]));
+    assert!(
+        multi_partial.coverage_notes.iter().any(|n| {
+            n == "the package main is unproven because _rels/.rels is duplicated in a case-colliding group; no copy with exact entry names /_rels/.rels, _rels/.rels was examined"
+        }),
+        "expected plural partial blanked main-unproven note: {:?}",
+        multi_partial.coverage_notes
     );
 
     // 2. All blanked: `_rels/.rels` (x2, blanked) + `_RELS/.RELS` (x2, blanked).
@@ -1256,4 +1273,205 @@ fn blanked_package_rels_coverage_notes_distinguish_partial_all_and_non_colliding
         "non-colliding _rels/.rels must keep base main-unproven note: {:?}",
         non_colliding.coverage_notes
     );
+}
+
+/// S1 (P2): the canonical manifest spelling `[Content_Types].xml` must always beat lowercase or
+/// other case-variant manifest twins (`[content_types].xml`, `[CONTENT_TYPES].XML`), in every
+/// archive order, so a stray twin cannot manufacture false `CT-UNDECLARED`/`CT-MAIN-TYPE` or hide
+/// real `CT-DUP-DEFAULT`/`CT-DUP-OVERRIDE` findings in `[Content_Types].xml`.
+#[test]
+fn canonical_content_types_spelling_beats_case_twins_in_both_orders() {
+    let empty_manifest = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+
+    // 1. Real `[Content_Types].xml` + stray empty `[content_types].xml`: both orders yield only
+    //    `PKG-CASE-COLLISION`, with no false `CT-UNDECLARED` or `CT-MAIN-TYPE`.
+    {
+        let mut base = Doc::minimal();
+        let real_ct = base.entries.iter().find(|(n, _)| n == "[Content_Types].xml").unwrap().1.clone();
+        base.remove("[Content_Types].xml");
+
+        let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", real_ct), ("[content_types].xml", empty_manifest.to_vec())]);
+        assert_eq!(reports.len(), 2);
+        assert_all_permutations_invariant(&reports, "manifest twin real vs empty");
+        assert_collision_only_fail(&reports[0], "manifest twin real vs empty");
+        assert!(
+            !reports[0].findings.iter().any(|f| matches!(f.rule, "CT-UNDECLARED" | "CT-MAIN-TYPE")),
+            "stray [content_types].xml must not cause false CT-UNDECLARED/CT-MAIN-TYPE: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // 2. Real `[Content_Types].xml` with `CT-DUP-DEFAULT` and `CT-DUP-OVERRIDE` + stray empty
+    //    `[content_types].xml`: both orders preserve the real CT-DUP findings from `[Content_Types].xml`.
+    {
+        let mut base = Doc::minimal();
+        base.remove("[Content_Types].xml");
+        // `content_types_xml` already emits the `xml` default and `/word/document.xml` override,
+        // so passing them again intentionally triggers `CT-DUP-DEFAULT` and `CT-DUP-OVERRIDE`.
+        let dup_ct = content_types_xml(&[("xml", "application/xml")], &[("/word/document.xml", CT_MAIN)]);
+
+        let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", dup_ct), ("[content_types].xml", empty_manifest.to_vec())]);
+        assert_eq!(reports.len(), 2);
+        assert_all_permutations_invariant(&reports, "manifest twin preserves CT-DUP");
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "CT-DUP-DEFAULT"),
+            "real CT-DUP-DEFAULT in [Content_Types].xml must survive lowercase twin: {:?}",
+            reports[0].findings
+        );
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"),
+            "real CT-DUP-OVERRIDE in [Content_Types].xml must survive lowercase twin: {:?}",
+            reports[0].findings
+        );
+        assert!(
+            !reports[0].findings.iter().any(|f| matches!(f.rule, "CT-UNDECLARED" | "CT-MAIN-TYPE")),
+            "canonical manifest must prevent false CT-UNDECLARED/CT-MAIN-TYPE: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // 3. Three-way manifest permutation (`[Content_Types].xml`, `/[Content_Types].xml`,
+    //    `[content_types].xml`): bare `[Content_Types].xml` wins across all 6 CD permutations.
+    {
+        let mut base = Doc::minimal();
+        let real_ct = base.entries.iter().find(|(n, _)| n == "[Content_Types].xml").unwrap().1.clone();
+        base.remove("[Content_Types].xml");
+        let reports = validate_cd_permutations(
+            &base,
+            &[("[Content_Types].xml", real_ct), ("/[Content_Types].xml", empty_manifest.to_vec()), ("[content_types].xml", empty_manifest.to_vec())],
+        );
+        assert_eq!(reports.len(), 6);
+        assert_all_permutations_invariant(&reports, "manifest three-way with leading slash");
+        assert!(
+            !reports[0].findings.iter().any(|f| matches!(f.rule, "CT-UNDECLARED" | "CT-MAIN-TYPE")),
+            "bare [Content_Types].xml must beat both /[Content_Types].xml and [content_types].xml: {:?}",
+            reports[0].findings
+        );
+    }
+}
+
+/// S1 (#8184): populated/empty footnotes case twins (`word/footnotes.xml` vs `word/Footnotes.xml`)
+/// produce identical `REF-NOTE` outcomes across both archive orders under sorted read. Because
+/// `xml.parts` (`lib.rs`) stays last-wins in S1 while `read_order` places `word/footnotes.xml`
+/// before `word/Footnotes.xml`, both archive orders deterministically read `word/Footnotes.xml`'s
+/// facts from `xml.parts`.
+#[test]
+fn issue_8184_footnotes_case_twins_ref_note_is_order_independent() {
+    let populated = format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+    let empty = format!(r#"<w:footnotes {NS}/>"#).into_bytes();
+
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+    base.set_document(r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#);
+    base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+
+    // 1. Lowercase `word/footnotes.xml` populated, uppercase `word/Footnotes.xml` empty:
+    //    both archive orders produce identical reports (`xml.parts` retains the second sorted twin
+    //    `word/Footnotes.xml`, so `REF-NOTE` fires deterministically in both orders).
+    let lower_populated = validate_cd_permutations(&base, &[("word/footnotes.xml", populated.clone()), ("word/Footnotes.xml", empty.clone())]);
+    assert_eq!(lower_populated.len(), 2);
+    assert_all_permutations_invariant(&lower_populated, "#8184 footnotes lowercase populated");
+    assert!(lower_populated[0].checks_run.contains(&"REF-NOTE"), "{:?}", lower_populated[0]);
+    assert!(
+        lower_populated[0].findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/document.xml")),
+        "expected deterministic REF-NOTE under S1 last-wins xml.parts in both orders: {:?}",
+        lower_populated[0].findings
+    );
+
+    // 2. Lowercase `word/footnotes.xml` empty, uppercase `word/Footnotes.xml` populated:
+    //    both archive orders produce identical reports (`xml.parts` retains populated
+    //    `word/Footnotes.xml`, so no `REF-NOTE` fires in either order and `REF-NOTE` still ran).
+    let lower_empty = validate_cd_permutations(&base, &[("word/footnotes.xml", empty), ("word/Footnotes.xml", populated)]);
+    assert_eq!(lower_empty.len(), 2);
+    assert_all_permutations_invariant(&lower_empty, "#8184 footnotes lowercase empty");
+    assert!(lower_empty[0].checks_run.contains(&"REF-NOTE"), "{:?}", lower_empty[0]);
+    assert!(
+        !lower_empty[0].findings.iter().any(|f| f.rule == "REF-NOTE"),
+        "populated last-wins word/Footnotes.xml must satisfy footnote ref in both orders: {:?}",
+        lower_empty[0].findings
+    );
+}
+
+/// S1: main document (`word/document.xml` vs `word/Document.xml`) and document `.rels`
+/// (`word/_rels/document.xml.rels` vs `word/_rels/Document.xml.rels`) case twins are order-
+/// independent across both archive orders, and `reachability` agrees first-wins with `rels_part`
+/// on `.rels` case twins.
+#[test]
+fn main_document_and_document_rels_case_twins_are_order_independent() {
+    // 1. Main document twins: `word/document.xml` vs `word/Document.xml`.
+    {
+        let mut base = Doc::minimal();
+        base.remove("word/document.xml");
+        let valid_doc = document_xml(r#"<w:p><w:r><w:t>ok</w:t></w:r></w:p>"#);
+        let dangling_doc = document_xml(r#"<w:p><w:r><w:footnoteReference w:id="9"/></w:r></w:p>"#);
+
+        // Lowercase valid, uppercase dangling: both orders produce identical reports (`xml.parts`
+        // stays last-wins in S1, retaining `word/Document.xml`'s dangling reference in both orders).
+        let lower_valid = validate_cd_permutations(&base, &[("word/document.xml", valid_doc.clone()), ("word/Document.xml", dangling_doc.clone())]);
+        assert_eq!(lower_valid.len(), 2);
+        assert_all_permutations_invariant(&lower_valid, "main document twins lowercase valid");
+        assert!(
+            lower_valid[0].findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/Document.xml")),
+            "expected deterministic REF-NOTE on word/Document.xml in both orders: {:?}",
+            lower_valid[0].findings
+        );
+
+        // Lowercase dangling, uppercase valid: both orders produce identical reports (last-wins
+        // `xml.parts` retains valid `word/Document.xml`, so no `REF-NOTE` fires in either order).
+        let lower_dangling = validate_cd_permutations(&base, &[("word/document.xml", dangling_doc), ("word/Document.xml", valid_doc)]);
+        assert_eq!(lower_dangling.len(), 2);
+        assert_all_permutations_invariant(&lower_dangling, "main document twins lowercase dangling");
+        assert!(
+            !lower_dangling[0].findings.iter().any(|f| f.rule == "REF-NOTE"),
+            "valid last-wins word/Document.xml must suppress REF-NOTE in both orders: {:?}",
+            lower_dangling[0].findings
+        );
+    }
+
+    // 2. Document `.rels` twins: `word/_rels/document.xml.rels` pointing at malformed `word/bad.xml`
+    //    vs empty `word/_rels/Document.xml.rels`. `reachability` must be first-wins for case twins
+    //    (matching `rels_part`), grading `word/bad.xml` as reachable `Error` in both archive orders.
+    {
+        let mut base = Doc::minimal();
+        base.remove("word/_rels/document.xml.rels");
+        base.set("word/bad.xml", "<broken>");
+        let rels_to_bad = rels_xml(&rel("rBad", "header", "bad.xml"));
+        let rels_empty = rels_xml("");
+
+        let lower_points = validate_cd_permutations(
+            &base,
+            &[("word/_rels/document.xml.rels", rels_to_bad.clone()), ("word/_rels/Document.xml.rels", rels_empty.clone())],
+        );
+        assert_eq!(lower_points.len(), 2);
+        assert_all_permutations_invariant(&lower_points, "document.xml.rels twins lowercase points to bad.xml");
+        let mal = lower_points[0]
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/bad.xml"))
+            .expect("expected XML-MALFORMED on word/bad.xml");
+        assert_eq!(
+            mal.severity,
+            Severity::Error,
+            "reachability must follow first-wins lowercase document.xml.rels and grade word/bad.xml as Error: {:?}",
+            lower_points[0].findings
+        );
+
+        // Converse: lowercase empty, uppercase points to bad.xml -> lowercase wins, so `word/bad.xml`
+        // is unreachable (Warning) in both orders.
+        let lower_empty =
+            validate_cd_permutations(&base, &[("word/_rels/document.xml.rels", rels_empty), ("word/_rels/Document.xml.rels", rels_to_bad)]);
+        assert_eq!(lower_empty.len(), 2);
+        assert_all_permutations_invariant(&lower_empty, "document.xml.rels twins lowercase empty");
+        let mal_warn = lower_empty[0]
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/bad.xml"))
+            .expect("expected XML-MALFORMED on word/bad.xml");
+        assert_eq!(
+            mal_warn.severity,
+            Severity::Warning,
+            "when lowercase document.xml.rels is empty, word/bad.xml must be unreachable (Warning): {:?}",
+            lower_empty[0].findings
+        );
+    }
 }
