@@ -1513,6 +1513,44 @@ fn paste_dropdown_item_inserts_into_focused_comment_box() {
     assert!(field.is_focused(), "focus stays in the comment box");
 }
 
+/// The two paragraphs in each spacing sample use the same scale, so a change to the
+/// paragraph gap alone is distinguishable from a change to the line height.
+#[test]
+fn paragraph_spacing_previews_distinguish_line_height_from_space_after() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    let mut h = tab_harness(app, "Design");
+    click_button(&mut h, "Paragraph Spacing");
+    let gaps = |label| {
+        let row = h.query_all(menu_row(label)).next().unwrap().rect();
+        let mut lines: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points: [a, b], .. } if a.y == b.y && row.contains(*a) && row.contains(*b) => Some(a.y),
+                _ => None,
+            })
+            .collect();
+        lines.sort_by(f32::total_cmp);
+        let [a, b, c, _] = lines[..] else { panic!("{label} should preview two two-line paragraphs, found {lines:?}") };
+        (b - a, c - b)
+    };
+    let single = gaps("No Paragraph Space");
+    let compact = gaps("Compact");
+    let double = gaps("Double");
+    assert!((single.0 - compact.0).abs() < 0.01 && single.1 < compact.1);
+    assert!(double.0 > compact.0);
+    let detail = h.query_all(menu_row("Double")).next().unwrap().accesskit_node().description().unwrap().to_string();
+    h.key_press(egui::Key::End);
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.query_all(menu_row("Double")).next().is_none());
+    let para = &h.state().session.doc.styles.default_para;
+    let Some(wordcraft_doc::props::LineSpacing::Multiple(line)) = para.line_spacing else { panic!("expected multiple spacing") };
+    assert!(detail.contains(&format!("{line}×")) && detail.contains(&format!("{} pt", para.space_after.unwrap())), "{detail}");
+}
+
 #[test]
 fn table_styles_gallery_uses_large_landscape_thumbnails() {
     use egui::accesskit::Role;

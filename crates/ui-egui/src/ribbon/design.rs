@@ -58,6 +58,7 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 crate::tl!("Paragraph Spacing"),
                 Some("design.paragraphSpacing"),
                 |ui, _| {
+                    MenuItem::heading(crate::tl!("Built-in Presets")).show(ui);
                     for (l, v) in [
                         ("Default", "default"),
                         ("No Paragraph Space", "none"),
@@ -70,7 +71,7 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         // "Open" here is roomy spacing, not the file verb: only a `spacing` row
                         // translates it, else it stays English.
                         let label = if l == "Open" { crate::i18n::get("spacing", l).unwrap_or(l) } else { crate::tl!(l) };
-                        MenuItem::command(CommandRef::with_params("design.paragraphSpacing", json!({"value": v}))).label(label).show(ui);
+                        spacing_preset(ui, label, v);
                     }
                 },
             );
@@ -121,4 +122,37 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .arrangement(Arrangement::Stacked)
             .show(ui);
     });
+}
+
+fn spacing_preset(ui: &mut egui::Ui, label: &'static str, value: &str) {
+    use craft::ui::list::ThumbAspect;
+    use craft::ui::primitives::FacePaint;
+
+    let (_, after, line) = wordcraft_engine::cmd::design::paragraph_spacing(value);
+    let detail =
+        crate::i18n::fmt(crate::tl!("{line}× line spacing, {after} pt after"), &[("line", &line.to_string()), ("after", &after.to_string())]);
+
+    // Draw two two-line paragraphs on a common scale. At a nominal 10 pt line height,
+    // even Double (three double advances and 8 pt after) fits in eight advances.
+    let key = (u64::from(after.to_bits()) << 32) | u64::from(line.to_bits());
+    let sample = FacePaint::new(key, move |cx, rect| {
+        let single = rect.height() / 8.0;
+        let step = line * single;
+        let gap = after * single / 10.0;
+        let top = rect.center().y - (3.0 * step + gap) / 2.0;
+        let pixel = 1.0 / cx.painter.ctx().pixels_per_point();
+        let stroke = egui::Stroke::new((single * 0.5).max(pixel), cx.ink());
+        for y in [top, top + 2.0 * step + gap] {
+            cx.painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], stroke);
+            let end = rect.left() + rect.width() * 0.65;
+            cx.painter.line_segment([egui::pos2(rect.left(), y + step), egui::pos2(end, y + step)], stroke);
+        }
+    });
+    MenuItem::command(CommandRef::with_params("design.paragraphSpacing", json!({"value": value})))
+        .label(label)
+        .detail(detail.clone())
+        .description(detail.clone())
+        .tooltip(detail)
+        .sample(ThumbAspect::new(2, 1), sample)
+        .show(ui);
 }

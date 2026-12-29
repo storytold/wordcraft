@@ -199,11 +199,10 @@ fn style_set(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
-/// Design › Paragraph Spacing: a named preset sets the space before, space after and line spacing
-/// on the document defaults and built-in paragraph styles, clearing or cancelling any spacing in
-/// lines so the preset's points win.
-fn para_spacing(s: &mut Session, v: &Value) -> CmdResult {
-    let (before, after, line) = match p::req_str(v, "value")? {
+/// Space before and after in points and the line spacing multiplier, shared by
+/// the Design menu previews and the command that applies the preset.
+pub fn paragraph_spacing(value: &str) -> (f32, f32, f32) {
+    match value {
         "none" => (0.0, 0.0, 1.0),
         "compact" => (0.0, 4.0, 1.0),
         "tight" => (0.0, 6.0, 1.15),
@@ -211,7 +210,14 @@ fn para_spacing(s: &mut Session, v: &Value) -> CmdResult {
         "relaxed" => (0.0, 6.0, 1.5),
         "double" => (0.0, 8.0, 2.0),
         _ => (0.0, 8.0, 1.15),
-    };
+    }
+}
+
+/// Design › Paragraph Spacing: a named preset sets the space before, space after and line spacing
+/// on the document defaults and built-in paragraph styles, clearing or cancelling any spacing in
+/// lines so the preset's points win.
+fn para_spacing(s: &mut Session, v: &Value) -> CmdResult {
+    let (before, after, line) = paragraph_spacing(p::req_str(v, "value")?);
     let st = Arc::make_mut(&mut s.doc.styles);
     let apply = |p: &mut wordcraft_doc::props::ParaProps| {
         p.space_before = Some(before);
