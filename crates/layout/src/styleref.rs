@@ -182,14 +182,19 @@ impl StyleIndex {
         let mut char_entries: HashMap<String, Vec<usize>> = HashMap::new();
         for path in doc.para_paths(StoryRef::Body) {
             let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+            let num = p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
+            if num.is_some() && hide.skips_list_item(doc, p) {
+                if p.section.is_some() {
+                    counters.section_break(&doc.numbering);
+                }
+                continue;
+            }
             let style = p.props.style.clone().unwrap_or_else(|| "Normal".to_string());
             let ord = ordinals.entry(style.clone()).or_insert(0);
             *ord = ord.saturating_add(1);
             let ordinal = *ord;
-            let num = p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
             let (mut label, mut levels, mut level) = (None, Vec::new(), 0u8);
             if let Some(n) = num
-                && !hide.skips_list_item(doc, p)
                 && let Some((l, def)) = counters.next_label_indexed(&numbering, n.num, n.level)
                 && def.format != NumFormat::Bullet
             {

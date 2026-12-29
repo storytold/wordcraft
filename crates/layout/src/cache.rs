@@ -86,15 +86,24 @@ impl LayoutCache {
 
     /// The STYLEREF style index for `doc`, keyed by the body and layout environment, including deletion visibility.
     pub(crate) fn style_index(&mut self, doc: &Document, hide: HideDeleted) -> Arc<styleref::StyleIndex> {
+        // A paste outside the body can reclassify a deletion as a move.
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        (self.env, hide).hash(&mut key);
+        if hide.plain != hide.moved_from {
+            for revision in &doc.revisions {
+                revision.move_name.is_some().hash(&mut key);
+            }
+        }
+        let key = key.finish();
         if let Some((body, env, ix)) = &self.styleref
-            && *env == self.env
+            && *env == key
             && body.len() == doc.body.len()
             && body.iter().zip(doc.body.iter()).all(|(a, b)| Arc::ptr_eq(a, b))
         {
             return ix.clone();
         }
         let ix = Arc::new(styleref::StyleIndex::build_for_view(doc, hide));
-        self.styleref = Some((doc.body.to_vec(), self.env, ix.clone()));
+        self.styleref = Some((doc.body.to_vec(), key, ix.clone()));
         ix
     }
 }

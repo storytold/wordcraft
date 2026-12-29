@@ -325,7 +325,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 let (mark_hidden, shows_nothing, taken) = Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame);
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
-                let listed = label.is_some();
+                let listed = label.is_some() || (p.mark.del.is_some() && ctx.list_spacing(p));
                 let mut pl = ctx.para_labelled(p, width, table, &[], 0.0, label.clone());
                 // A text frame (a footer's page number in a frame, say) is placed apart, like a
                 // floating object, and the text after it wraps around it; it takes no room in

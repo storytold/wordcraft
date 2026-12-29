@@ -302,7 +302,7 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         if closes_section
             && below_content
             && let Some(above) = prev.as_mut()
-            && drops_space_after(above, &ctx.doc.styles.resolve_para(&p.props), ctx.has_label(p))
+            && drops_space_after(above, &ctx.doc.styles.resolve_para(&p.props), ctx.list_spacing(p))
         {
             y_left -= above.2;
             above.2 = 0.0;
@@ -316,7 +316,7 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             // keeps a same-style paragraph's space before after it (Word). What the mark left of the
             // space after above it (`y_left`) drops only as it would before the mark itself.
             // (Only a section's visible closing mark: a hidden empty paragraph is no paragraph at all.)
-            let (style, labelled) = (ctx.doc.styles.resolve_para(&p.props).style, ctx.has_label(p));
+            let (style, labelled) = (ctx.doc.styles.resolve_para(&p.props).style, ctx.list_spacing(p));
             // Under a table (no paragraph above) it is the paragraph above all the same, with no
             // space after left above it (#11436).
             let prev = if closes_section {
@@ -445,6 +445,7 @@ struct Flow<'a> {
     body_top: f32,
     width: f32,
     label: Option<(String, Level)>,
+    listed: bool,
     /// Where it was expected to start; floats anchored here are placed again if it starts elsewhere.
     guess: f32,
     /// The space before it that its layout (`pl`) was broken with: the declared space before
@@ -525,6 +526,7 @@ impl<'a> Flow<'a> {
             block,
             body_top,
             width,
+            listed: label.is_some() || (p.mark.del.is_some() && ctx.list_spacing(p)),
             label,
             guess,
             space_applied: space_before,
@@ -654,7 +656,7 @@ impl<'a> Flow<'a> {
             &PrevGap { style, contextual, after, after_auto, listed },
             before,
             &self.pl.rp,
-            self.label.is_some(),
+            self.listed,
             ctx.doc.settings.sum_paragraph_spacing,
         );
         if after_kept == 0.0 && after != 0.0 {
@@ -691,7 +693,7 @@ impl<'a> Flow<'a> {
         let room = pb.next_room(self.body_top);
         let mut need = height
             + if kept_next {
-                let prev = PrevGap::of(rp, self.label.is_some());
+                let prev = PrevGap::of(rp, self.listed);
                 // The whole chain, not just its next eight paragraphs: one that fits on a page
                 // moves over whole rather than leaving its first paragraph at the bottom (#6593
                 // review).
@@ -811,7 +813,7 @@ impl<'a> Flow<'a> {
             // with widow control, one more with it). Without notes the space after may run past
             // the bottom margin as usual.
             let tail = if !free && fit.l1 + 1 == n {
-                *after_on_page.get_or_insert_with(|| space_after_kept(ctx, self.block, &pl.rp, self.label.is_some()))
+                *after_on_page.get_or_insert_with(|| space_after_kept(ctx, self.block, &pl.rp, self.listed))
             } else {
                 0.0
             };
@@ -889,7 +891,7 @@ impl<'a> Flow<'a> {
         }
         let (Some(first), Some(last)) = (self.pl.lines.get(l0), self.pl.lines.last()) else { return fit.l1 };
         let tail = last.top + last.height - first.top + rooms.bottom;
-        let prev = PrevGap::of(rp, self.label.is_some());
+        let prev = PrevGap::of(rp, self.listed);
         let need = tail + next_first_line(ctx, self.block, self.laid_width, prev, pb.next_starts_page, &mut ctx.counters.clone(), column);
         // A need no column can hold is left alone, as `keep_together` leaves it.
         if pb.y + need <= pb.bottom + 0.01 || need > column + 0.01 {
@@ -1194,7 +1196,7 @@ impl<'a> Flow<'a> {
         let rp = &self.pl.rp;
         let (bottom_room, space_after) = if pb.after_break_mark { (0.0, 0.0) } else { (rooms.bottom, rp.space_after) };
         pb.y += bottom_room + space_after;
-        pb.prev = Some((rp.style.clone(), rp.contextual_spacing, space_after, rp.after_auto, self.label.is_some()));
+        pb.prev = Some((rp.style.clone(), rp.contextual_spacing, space_after, rp.after_auto, self.listed));
     }
 }
 
@@ -1521,7 +1523,7 @@ fn space_after_kept(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::Resolv
         if nrp.style == rp.style && rp.contextual_spacing {
             return 0.0;
         }
-        if listed && rp.after_auto && ctx.has_label(next) {
+        if listed && rp.after_auto && ctx.list_spacing(next) {
             return 0.0;
         }
     }
@@ -1666,7 +1668,7 @@ fn chain_room(
                     .or(rp.numbering)
                     .filter(|n| n.num != 0 && !ctx.hide_deleted.skips_list_item(ctx.doc, p))
                     .and_then(|n| counters.next_label_indexed(&ctx.numbering, n.num, n.level));
-                let listed = label.is_some();
+                let listed = label.is_some() || (p.mark.del.is_some() && ctx.list_spacing(p));
                 let pl = para_ahead_or_lay(ctx, p, width, label);
                 let gap = match &prev {
                     Some(prev) => {
@@ -1863,7 +1865,7 @@ mod tests {
     /// The spacing below body paragraph `block`, as `Flow::keep_together` passes it on.
     fn prev_of(ctx: &Ctx, block: usize) -> PrevGap {
         let p = ctx.doc.body[block].as_para().unwrap();
-        PrevGap::of(&ctx.resolve_spaced(&p.props), ctx.has_label(p))
+        PrevGap::of(&ctx.resolve_spaced(&p.props), ctx.list_spacing(p))
     }
 
     /// The room kept for the gap below a paragraph counts the next one's space before in lines

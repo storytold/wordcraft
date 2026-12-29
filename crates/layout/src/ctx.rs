@@ -329,6 +329,14 @@ impl Ctx<'_> {
         self.list_numbering(p).is_some_and(|n| self.numbering.shows_label(n.num, n.level))
     }
 
+    /// A deleted item has no visible number but still joins its list for automatic spacing.
+    pub(crate) fn list_spacing(&self, p: &Paragraph) -> bool {
+        p.props
+            .numbering
+            .or_else(|| self.doc.styles.resolve_para(&p.props).numbering)
+            .is_some_and(|n| n.num != 0 && self.numbering.shows_label(n.num, n.level))
+    }
+
     /// Advance the list counters once per paragraph in document order.
     pub(crate) fn next_label(&mut self, p: &Paragraph) -> Option<(String, Level)> {
         let n = self.list_numbering(p)?;

@@ -3549,6 +3549,33 @@ fn no_markup_skips_wholly_deleted_list_items_when_numbering() {
         }
         assert_eq!(labels(&d, &mut cache, LayoutOptions::default()), ["1.", "2.", "3."]);
         assert_eq!(labels(&d, &mut cache, final_text()), ["1.", "2."], "in_cell={in_cell}");
+        if !in_cell {
+            let hide = HideDeleted { plain: true, moved_from: false };
+            assert!(cache.style_index(&d, hide).index_of(&Path::top(1)).is_none());
+            d.revisions[0].move_name = Some("moved".to_string());
+            assert!(cache.style_index(&d, hide).index_of(&Path::top(1)).is_some());
+            d.revisions[0].move_name = None;
+            let number_positions = |d: &Document| {
+                layout(d, &mut LayoutCache::new(), &final_text())
+                    .pages
+                    .iter()
+                    .flat_map(|page| &page.items)
+                    .filter_map(|item| match item {
+                        Placed::Lines { para, y, .. } if para.label.is_some() => Some(*y),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            d.format_paragraphs(&Pos::body(0, 0), &Pos::body(2, 5), &|p| {
+                p.space_before_auto = Some(true);
+                p.space_after_auto = Some(true);
+            })
+            .unwrap();
+            let positions = number_positions(&d);
+            d.body.remove(1);
+            assert_eq!(positions, number_positions(&d));
+            continue;
+        }
         assert_eq!(labels(&d, &mut cache, LayoutOptions::default()), ["1.", "2.", "3."]);
     }
 }
