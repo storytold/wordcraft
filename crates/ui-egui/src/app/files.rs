@@ -809,14 +809,16 @@ impl WordApp {
             return Some(AutoSaveBlock::Browser);
         }
         let Some(path) = &self.session.path else { return Some(AutoSaveBlock::Unsaved) };
-        if !keeps_everything(&path.to_string_lossy()) {
-            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            return Some(AutoSaveBlock::Format { name });
-        }
+        // A fill the format cannot keep is the more specific reason: even a lossy format like
+        // Markdown should get the JSON recovery advice rather than a generic "format" block.
         let protected = self.session.password.is_some();
         if wordcraft_engine::cmd::file::page_fill_loss(&self.session.doc, &path.to_string_lossy(), protected).is_some() {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             return Some(AutoSaveBlock::PageFills { name, protected });
+        }
+        if !keeps_everything(&path.to_string_lossy()) {
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            return Some(AutoSaveBlock::Format { name });
         }
         let opened_and_enabled = self.autosave_choice == Some(true) && self.read_from.as_ref() == Some(path);
         if !self.saved_here() && !opened_and_enabled {

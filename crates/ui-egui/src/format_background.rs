@@ -324,12 +324,19 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
             // A path gradient has no direction: showing the controls would silently turn it into
             // a linear one on the next Apply.
             if let GradientKind::Linear { scaled, .. } = *kind {
-                let entries: Vec<Entry<u8>> = DIRECTIONS.iter().enumerate().map(|(i, (label, _))| Entry::new(i as u8, tl!(label))).collect();
+                let entries: Vec<Entry<u8>> = DIRECTIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (label, _))| Entry::new(i as u8, tl!(label)))
+                    .chain(std::iter::once(Entry::new(CUSTOM_DIRECTION, tl!("Custom"))))
+                    .collect();
                 let mut picked = None;
                 Field::new(Label::from(tl!("Direction"))).show(ui, |ui, _| {
-                    picked = Select::new(tl!("Direction"), Bind::given(direction_of(*angle) as u8), &entries).show(ui).events.committed().copied();
+                    picked = Select::new(tl!("Direction"), Bind::given(direction_value(*angle)), &entries).show(ui).events.committed().copied();
                 });
-                if let Some(i) = picked {
+                if let Some(i) = picked
+                    && i != CUSTOM_DIRECTION
+                {
                     *angle = DIRECTIONS[usize::from(i)].1;
                 }
                 let mut a = Some(f64::from(*angle));
@@ -437,6 +444,22 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     });
 }
 
+/// A gradient angle without a matching preset shows as Custom, not as Down (90°): the Direction
+/// control must not claim a direction the draft does not have.
+#[cfg(test)]
+mod custom_direction_tests {
+    use super::*;
+
+    #[test]
+    fn a_custom_angle_has_no_direction_preset() {
+        assert_eq!(direction_value(30.0), CUSTOM_DIRECTION);
+        assert_eq!(direction_value(90.0), 0);
+        assert_eq!(direction_value(270.0), 1);
+        assert_eq!(direction_value(0.0), 2);
+        assert_eq!(direction_value(360.0), 2);
+    }
+}
+
 /// The radio the draft's fill is.
 fn lang_kind(f: &DraftFill) -> usize {
     match f {
@@ -461,8 +484,16 @@ const DIRECTIONS: [(&str, f32); 8] = [
     ("Up-left", 225.0),
 ];
 
-fn direction_of(angle: f32) -> usize {
-    DIRECTIONS.iter().position(|(_, a)| (a - angle.rem_euclid(360.0)).abs() < 0.01).unwrap_or(0)
+/// The Direction select's value for `angle`: a matching preset's index, or [`CUSTOM_DIRECTION`]
+/// when the angle has no preset (so the control does not claim a wrong direction).
+const CUSTOM_DIRECTION: u8 = DIRECTIONS.len() as u8;
+
+fn direction_of(angle: f32) -> Option<usize> {
+    DIRECTIONS.iter().position(|(_, a)| (a - angle.rem_euclid(360.0)).abs() < 0.01)
+}
+
+fn direction_value(angle: f32) -> u8 {
+    direction_of(angle).map_or(CUSTOM_DIRECTION, |i| i as u8)
 }
 
 /// One colour field of the pane: where More Colors… puts its answer.

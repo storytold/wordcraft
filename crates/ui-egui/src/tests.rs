@@ -3725,6 +3725,22 @@ fn autosave_is_blocked_for_a_page_fill_the_file_cannot_keep() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file that cannot keep the fill gets the fill advice first: an opened Markdown file with a
+/// gradient says how to keep it (Save as a .json copy), not just that the format loses it.
+#[test]
+fn autosave_prefers_the_page_fill_advice_over_the_format_block() {
+    let dir = scratch("autosave-md-fill");
+    let md = dir.join("notes.md");
+    std::fs::write(&md, "# Notes\n\nSome text\n").unwrap();
+    let mut a = app();
+    a.run("file.open", json!({"path": md.to_string_lossy()})).unwrap();
+    a.run("design.pageFill", json!({"fill": "gradient", "start": "FF0000", "end": "0000FF"})).unwrap();
+    assert_eq!(a.autosave_block(), Some(AutoSaveBlock::PageFills { name: "notes.md".into(), protected: false }));
+    let why = a.autosave_block().map(|b| b.reason()).unwrap_or_default();
+    assert!(why.contains(".json"), "{why}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #196: a saved .md file showed AutoSave on, but AutoSave writes only formats that keep
 /// everything, so edits stayed unsaved. The switch is now off and blocked with a reason, and
 /// scripts turning it on get that reason as an error; a .docx saved here is covered.
