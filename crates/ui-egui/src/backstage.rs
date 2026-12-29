@@ -105,6 +105,9 @@ pub(crate) struct BackstageState {
     /// The file manager can take seconds to respond. Keep at most one outstanding request.
     #[cfg(not(target_arch = "wasm32"))]
     reveal: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// Closing File dismisses the result, but cannot cancel a running host job.
+    #[cfg(not(target_arch = "wasm32"))]
+    dismiss_reveal: bool,
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
     /// status bar, so a failed write (no permission, disk full, a bad path) says why here.
     pub(crate) save_as_error: Option<String>,
@@ -123,7 +126,7 @@ impl BackstageState {
         self.open_error = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.reveal = None;
+            self.dismiss_reveal = self.reveal.is_some();
         }
         self.save_as_error = None;
         self.personal_error = None;

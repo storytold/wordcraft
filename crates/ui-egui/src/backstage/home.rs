@@ -46,6 +46,7 @@ fn reveal_recent(app: &mut WordApp, path: PathBuf) {
     }
     let (send, receive) = std::sync::mpsc::channel();
     app.backstage_state.open_error = None;
+    app.backstage_state.dismiss_reveal = false;
     app.backstage_state.reveal = Some(receive);
     let ctx = app.ctx.clone();
     let viewport = app.active_viewport();
@@ -67,12 +68,16 @@ pub(super) fn poll_reveal(app: &mut WordApp) {
     use std::sync::mpsc::TryRecvError;
     let state = &mut app.backstage_state;
     let Some(reply) = &state.reveal else { return };
-    state.open_error = match reply.try_recv() {
+    let error = match reply.try_recv() {
         Err(TryRecvError::Empty) => return,
         Err(TryRecvError::Disconnected) => Some(tl!(craft::platform::open::REVEAL_FAILED.english).to_owned()),
         Ok(result) => result.err().map(|message| tl!(&message).to_owned()),
     };
     state.reveal = None;
+    if std::mem::take(&mut state.dismiss_reveal) {
+        return;
+    }
+    state.open_error = error;
     if let Some(message) = state.open_error.clone() {
         crate::announce::say(app, message);
     }
@@ -90,7 +95,7 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
             StartAction::OpenRecent(path) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    app.backstage_state.reveal = None;
+                    app.backstage_state.dismiss_reveal = app.backstage_state.reveal.is_some();
                 }
                 let failed = open_recent(app, &path.to_string_lossy()).err();
                 if failed.is_none() {

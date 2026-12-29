@@ -507,6 +507,22 @@ fn an_unusable_saved_folder_falls_back_to_the_apps_own() {
     let _ = std::fs::remove_dir_all(&own);
 }
 
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn closing_file_keeps_the_pending_reveal_and_discards_its_late_error() {
+    let mut app = new_app();
+    let (send, receive) = std::sync::mpsc::channel();
+    app.backstage_state.reveal = Some(receive);
+    app.backstage_state.clear_errors();
+    super::home::poll_reveal(&mut app);
+    assert!(app.backstage_state.reveal.is_some());
+    app.backstage_state.open_error = Some("New error".into());
+    send.send(Err("Previous error".into())).unwrap();
+    super::home::poll_reveal(&mut app);
+    assert!(app.backstage_state.reveal.is_none());
+    assert_eq!(app.backstage_state.open_error.as_deref(), Some("New error"));
+}
+
 /// #10777: a missing file exercises the real reveal service without launching a file manager.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
