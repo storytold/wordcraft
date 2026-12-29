@@ -2178,3 +2178,22 @@ fn protected_toc_rejects_manual_changes_but_can_be_updated_unlocked_and_removed(
     s.run("select.text", &json!({"text":"Fresh"})).unwrap();
     s.run("text.insert", &json!({"text":"Editable"})).unwrap();
 }
+
+#[test]
+fn protected_toc_rejection_keeps_the_spike() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nChapter\nBody"));
+    s.run("select.text", &json!({"text":"Chapter"})).unwrap();
+    s.run("styles.apply", &json!({"style":"Heading 1"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.toc", &json!({"title":"Outline","protected":true})).unwrap();
+    s.run("select.text", &json!({"text":"Intro"})).unwrap();
+    s.run("edit.spike", &json!({})).unwrap();
+    let (_, entry) = toc_range(&s).unwrap();
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path::top(entry), 2));
+    let err = s.run("edit.insertSpike", &json!({})).unwrap_err();
+    assert!(err.to_string().contains("table of contents"), "{err}");
+    assert_eq!(s.building_blocks["Spike"].plain_text(), "Intro\n");
+    s.run("select.text", &json!({"text":"Outline"})).unwrap();
+    assert!(s.run("edit.spike", &json!({})).is_err());
+    assert_eq!(s.building_blocks["Spike"].plain_text(), "Intro\n");
+}
