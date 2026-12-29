@@ -2886,6 +2886,31 @@ fn colliding_package_relationships_keep_within_part_duplicates() {
     assert!(!report.checks_run.contains(&"REF-NOTE"), "owner joins stay skipped: {report:?}");
 }
 
+/// The main document is scanned for its own duplicate ids even though colliding package
+/// relationships select no main: the part every twin declares, and the part only one twin does.
+#[test]
+fn colliding_package_relationships_keep_main_document_duplicates() {
+    let wp = r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing""#;
+    let docpr = format!(r#"<w:r><w:drawing><wp:inline {wp}><wp:docPr id="1" name="x"/></wp:inline></w:drawing></w:r>"#).repeat(2);
+    let bookmarks =
+        r#"<w:bookmarkStart w:id="4" w:name="a"/><w:bookmarkEnd w:id="4"/><w:bookmarkStart w:id="4" w:name="b"/><w:bookmarkEnd w:id="4"/>"#;
+    let revisions = r#"<w:ins w:id="7" w:author="a"><w:r><w:t>x</w:t></w:r></w:ins><w:ins w:id="7" w:author="a"><w:r><w:t>y</w:t></w:r></w:ins>"#;
+    let mut base = Doc::minimal();
+    base.set_document(&format!("<w:p>{docpr}{bookmarks}{revisions}</w:p>"));
+    let declared = rels_xml(&rel("rDoc", "officeDocument", "word/document.xml"));
+    let rules = ["ID-DOCPR-DUP", "ID-BOOKMARK-DUP", "ID-REVISION-DUP"];
+
+    let identical = twin_report(&base, [("_rels/.rels", declared.clone()), ("_rels/.Rels", declared.clone())], "identical root twins");
+    let one_sided = twin_report(&base, [("_rels/.rels", declared), ("_rels/.Rels", rels_xml(""))], "one-sided root twins");
+
+    for rule in rules {
+        for report in [&identical, &one_sided] {
+            assert!(found(report, rule) && report.checks_run.contains(&rule), "{rule}: {report:?}");
+        }
+    }
+    assert!(!identical.checks_run.contains(&"REF-NOTE"), "owner joins stay skipped: {identical:?}");
+}
+
 /// Checks confined to the part that both `.rels` twins name still run; twins that disagree select
 /// nothing.
 #[test]

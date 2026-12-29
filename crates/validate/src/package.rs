@@ -2660,7 +2660,7 @@ fn hex(c: u8) -> Option<u8> {
 }
 
 /// Only the Transitional and Strict officeDocument URIs establish a package entry point.
-fn is_office_document_relationship(kind: &str) -> bool {
+pub(crate) fn is_office_document_relationship(kind: &str) -> bool {
     matches!(
         kind,
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"

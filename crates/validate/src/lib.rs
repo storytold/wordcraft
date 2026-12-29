@@ -1154,6 +1154,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
     let roles = story_roles(pkg);
+    let main_candidates = ownerless_main_candidates(pkg);
     report_unknown_story_reachability(pkg, acc);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {
@@ -1190,6 +1191,9 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         let l = e.name.to_ascii_lowercase();
         let role = roles.get(&l).copied().unwrap_or_default();
+        // Colliding package relationships leave the main document without a role, yet a body that a
+        // twin declares as the main document is still scanned for its own duplicate ids.
+        let scan_role = if main_candidates.contains(&l) { role.merge(scan::PartRole::Story) } else { role };
         if role.is_settings() && e.decode_error.is_some() {
             compat_unknown = true;
             *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
@@ -1214,7 +1218,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             continue;
         }
         let Some(text) = &e.decoded else { continue };
-        let mut scanned = scan::scan_part(&e.name, text, role, acc);
+        let mut scanned = scan::scan_part(&e.name, text, scan_role, acc);
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
@@ -1248,10 +1252,10 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         for prefix in &scanned.unknown_prefixes {
             acc.add(&XML_UNDECLARED_PREFIX, Some(e.name.clone()), format!("the namespace prefix `{prefix}` used in {} is not declared", e.name));
         }
-        if role.is_story() && fact_budget[2].saturating_add(scanned.facts.comment_para_ids.prefix().len()) > acc.limits.facts {
+        if scan_role.is_story() && fact_budget[2].saturating_add(scanned.facts.comment_para_ids.prefix().len()) > acc.limits.facts {
             acc.note(format!("{} lost pooled comment paragraph IDs at the {}-entry fact budget; comment-threading paragraph absence was not checked for its owners", e.name, acc.limits.facts));
         }
-        if role.is_story() && scanned.facts.retain_budget(&mut fact_budget, acc.limits.facts) {
+        if scan_role.is_story() && scanned.facts.retain_budget(&mut fact_budget, acc.limits.facts) {
             pooled_capped = true;
             if facts_pooled_part.is_none() {
                 facts_pooled_part = Some(e.name.clone());
@@ -1411,7 +1415,7 @@ fn report_ownerless_dups(xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "ID-BOOKMARK-DUP,ID-COMMENT-DUP,ID-DOCPR-DUP,ID-REVISION-DUP,NOTE-DUP";
         collections: "field.dups*2,field.parts*1,type.Vec*2";
-        scope: "within-body duplicates of every scanned part while the package roots are unproven";
+        scope: "within-body duplicates of every scanned part, including each body a colliding package relationship twin declares as the main document, while the package roots are unproven";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "report proven duplicates only; no cross-part or owner-dependent conclusion";
         package_loss: "independent";
@@ -2123,6 +2127,33 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
         }
     }
     roles
+}
+
+/// The lowercase names of the parts that any colliding `_rels/.rels` twin declares as the main
+/// document. No twin is selected, so none of them gets the main role, but each body is a story
+/// whose duplicate ids [`report_ownerless_dups`] can prove. Empty when the package relationships
+/// do not collide.
+fn ownerless_main_candidates(pkg: &Package) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,type.HashSet*2";
+        scope: "officeDocument targets declared by case-colliding package relationship twins; no owner is selected";
+        loss: "unreadable or truncated twin declarations leave their targets unlisted";
+        fallback: "list the targets that were read; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if !package::is_case_collided(pkg, "_rels/.rels") {
+        return HashSet::new();
+    }
+    pkg.rels
+        .iter()
+        .filter(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels"))
+        .flat_map(|rp| &rp.rels)
+        .filter(|r| !r.external && package::is_office_document_relationship(&r.kind))
+        .filter_map(|r| r.target_abs.as_deref())
+        .map(|target| target.trim_start_matches('/').to_ascii_lowercase())
+        .collect()
 }
 
 /// Do not silently skip candidate stories when their relationship paths may be unread.
