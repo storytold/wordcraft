@@ -154,6 +154,11 @@ formatting of the text before the cursor. Not yet compared side by side in Word.
 
 ## Track Changes
 
+When Reject or Reject All restores the formatting of an empty paragraph's mark, text typed
+there without moving the caret takes that formatting too. Rejecting tracked Bold over Italic
+leaves the next word italic, not bold. This is command-level coverage, not a fresh comparison
+with a reference application (`rejecting_an_empty_paragraphs_formatting_also_restores_typing`, #12513).
+
 With tracking on, WordCraft records newly inserted hyperlink text and the equation itself as
 insertions. Reject All removes them and restores any text the equation replaced, including after
 a DOCX save and reopen (`new_links_and_equations_are_tracked_through_docx`, #11824).
