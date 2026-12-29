@@ -783,6 +783,7 @@ fn press_member(app: &mut WordApp, layout: &DocLayout, body: &PageBody, at: Pos2
     if app.run_keep_view("select.member", json!({"index": index})).is_err() {
         return Some(ObjectGesture::inert());
     }
+    app.session.set_page_hint(object.page);
     ObjectGesture::start(body, object, at)
 }
 
