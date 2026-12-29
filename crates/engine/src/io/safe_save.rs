@@ -13,7 +13,7 @@
 //! folder), an existing destination is never written in place: it is left exactly as it was and
 //! the error says to use Save As to another folder or to give WordCraft access to this one. Only
 //! a destination that doesn't exist yet, so has no previous version to lose, is created directly;
-//! a failed direct write removes it again.
+//! a failed direct write reports the potentially incomplete file.
 use super::DocumentFile;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
@@ -94,7 +94,7 @@ struct SavePolicy<'a> {
 
 /// Writes `bytes` safely to `path`, replacing an existing destination atomically via a
 /// temporary file. If the destination's folder refuses the temporary file, a new file
-/// is created directly and removed on failure; an existing file is left untouched.
+/// is created directly and may be incomplete on failure. An existing file is left untouched.
 pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_checked(path, bytes, FallbackPolicy::ReplaceOnly, false, None, |_| Ok(())).map(|_| ())
 }
@@ -162,8 +162,8 @@ fn save_new_document(
     // another writer may already have replaced the directory entry.
     file.write_all(bytes)
         .and_then(|()| sync_file(&file))
-        .map_err(|err| attach_cleanup_error(err, &format!("an incomplete file may remain at {}", path.display())))?;
-    checked_bytes_stamp(file, path, bytes, true)
+        .and_then(|()| checked_bytes_stamp(file, path, bytes, true))
+        .map_err(|err| incomplete_output(path, err))
 }
 
 fn write_checked_with_ops(
@@ -371,10 +371,14 @@ fn replace_with_ops(
     temp.commit_with_ops(path, save, check, ops)
 }
 
-/// No temporary file may be created beside `path` (`refused` says why). A file that doesn't exist
-/// yet is created directly (there is no previous version to lose) and removed again if the save
-/// fails. Anything already at `path` is left untouched: overwriting it in place could destroy the
-/// only copy, so the error says how to save safely instead.
+// Neither exclusive creation nor a final identity check makes unlinking a public
+// name safe. A competing rename could replace our file just before removal.
+fn incomplete_output(path: &Path, err: io::Error) -> io::Error {
+    attach_cleanup_error(err, &format!("an incomplete file may remain at {}", path.display()))
+}
+
+/// The folder refused a sibling temporary file. Create only a new destination.
+/// Existing files are left untouched and the error explains how to save safely.
 fn create_directly(path: &Path, refused: io::Error, prepare: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<DocumentFile> {
     // `create_new` never opens an existing file or follows a link, so it can't touch one.
     let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
@@ -388,21 +392,7 @@ fn create_directly(path: &Path, refused: io::Error, prepare: impl FnOnce(&mut Fi
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(guided(e, "WordCraft can't create files in this folder.")),
         Err(e) => return Err(e),
     };
-    #[cfg(any(unix, windows))]
-    let created = super::NativeVersion::snapshot(&file).and_then(|s| s.native.map(|v| v.identity));
-    let failed = match prepare(&mut file).and_then(|()| DocumentFile::written(file, path)) {
-        Ok(saved) => return Ok(saved),
-        Err(failed) => failed,
-    };
-    // A failed adoption can mean another file took the public name.
-    #[cfg(any(unix, windows))]
-    if created.is_none() || crate::file_access::file_identity(path).ok() != created {
-        return Err(attach_cleanup_error(failed, "could not verify the newly created file for cleanup"));
-    }
-    match fs::remove_file(path) {
-        Ok(()) => Err(failed),
-        Err(e) => Err(io::Error::new(failed.kind(), format!("{failed}; removing the incomplete new file also failed ({e})"))),
-    }
+    prepare(&mut file).and_then(|()| DocumentFile::written(file, path)).map_err(|err| incomplete_output(path, err))
 }
 
 /// A save refused for want of folder access, already worded with what to do about it.
@@ -2900,7 +2890,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_direct_save_of_a_new_file_leaves_nothing() {
+    fn a_failed_direct_save_reports_the_incomplete_file() {
         let d = Scratch::new();
         let path = d.target();
         let refused = io::Error::from(io::ErrorKind::PermissionDenied);
@@ -2910,17 +2900,21 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("injected"));
-        assert!(!path.exists());
+        assert!(err.to_string().contains("incomplete file"));
+        assert!(err.to_string().contains(&path.display().to_string()));
+        assert_eq!(fs::read(&path).unwrap(), b"Partial");
     }
 
     #[cfg(unix)]
     #[test]
-    fn direct_save_cleanup_leaves_a_replacement_alone() {
+    fn failed_direct_save_preserves_a_competing_rename() {
         let d = Scratch::new();
         let path = d.target();
-        let err = create_directly(&path, io::ErrorKind::PermissionDenied.into(), |_| {
-            fs::remove_file(&path)?;
-            fs::write(&path, b"another writer")?;
+        let replacement = d.0.join("replacement");
+        fs::write(&replacement, b"another writer").unwrap();
+        let err = create_directly(&path, io::ErrorKind::PermissionDenied.into(), |file| {
+            file.write_all(b"partial")?;
+            fs::rename(&replacement, &path)?;
             Err(io::Error::other("injected"))
         })
         .unwrap_err();

@@ -232,6 +232,7 @@ pub(crate) fn check_export_target(source: Option<ExportSource<'_>>, output: &std
 }
 
 /// Check the export destination under the same access rules as the eventual write.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::Path) -> Result<bool, String> {
     aliases_original(source, output, None)
 }
@@ -1738,7 +1739,14 @@ fn export_copy_uses_the_handle_that_read_or_wrote_the_document() {
         let id = document.source.unwrap();
         assert_eq!(id.id, crate::file_access::file_identity(&alias).unwrap());
         #[cfg(target_os = "linux")]
-        assert!(rustix::fs::fcntl_getfl(&id._handle).unwrap().contains(rustix::fs::OFlags::PATH));
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            let descriptor = format!("/proc/self/fd/{}", id._handle.as_raw_fd());
+            if std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(descriptor).is_ok() {
+                assert!(rustix::fs::fcntl_getfl(&id._handle).unwrap().contains(rustix::fs::OFlags::PATH));
+            }
+        }
         assert!(check_export_target(Some((&path, Some(id.id))), &alias).is_err());
     }
 }
