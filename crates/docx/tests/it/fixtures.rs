@@ -422,14 +422,27 @@ fn hyperlink_locations_survive_a_save() {
     let url = "https://example.org/sample";
     let d = wordcraft_docx::read(&docx(body, &[("rId5", "hyperlink", url)], &[])).unwrap();
     let files = unzip(&wordcraft_docx::write(&d).unwrap());
-    let xml = text(&files, "word/document.xml");
-    assert_eq!(attr_values(&xml, "w:hyperlink", "w:docLocation"), ["intro", "end"]);
-    assert_eq!(attr_values(&xml, "w:hyperlink", "w:anchor"), ["local"]);
-    let ids = attr_values(&xml, "w:hyperlink", "r:id");
-    assert_eq!(ids.len(), 2);
-    for id in ids {
-        assert_eq!(rel(&text(&files, "word/_rels/document.xml.rels"), &id).1, url);
-    }
+    let doc = craft_xml::parse(&files["word/document.xml"]).unwrap();
+    let rels = craft_xml::parse(&files["word/_rels/document.xml.rels"]).unwrap();
+    let target = |id: &str| {
+        let rel = rels.children("Relationship").find(|r| r.attr("Id") == Some(id)).unwrap();
+        rel.attr("Target").unwrap()
+    };
+    let links: Vec<_> = doc
+        .find_all("w:hyperlink")
+        .map(|link| {
+            let label: String = link.find_all("w:t").map(|t| t.text()).collect();
+            (label, link.attr("w:docLocation"), link.attr("w:anchor"), link.attr("r:id").map(target))
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("Intro".to_owned(), Some("intro"), None, Some(url)),
+            ("End".to_owned(), Some("end"), None, Some(url)),
+            ("Here".to_owned(), None, Some("local"), None),
+        ]
+    );
 }
 
 #[test]
