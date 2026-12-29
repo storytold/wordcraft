@@ -21,6 +21,7 @@ impl Session {
         self.file_name = None;
         // The file the old document was read from or saved to is not this one's (file.open stamps its own).
         self.disk_stamp = None;
+        self.source_file = None;
         self.pending_native_source = None;
         self.display_path_only = false;
         // The old document's equation is gone: its editing session cannot carry over.
@@ -98,6 +99,7 @@ impl Session {
             path: _,
             // How the file looked when read or saved: like the file path, not an edit.
             disk_stamp: _,
+            source_file: _,
             pending_native_source: _,
             display_path_only: _,
             file_name: _,

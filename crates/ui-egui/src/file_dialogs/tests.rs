@@ -479,7 +479,7 @@ fn a_failed_autosave_switch_save_as_says_so_and_leaves_autosave_off() {
 #[cfg(target_os = "linux")]
 #[test]
 fn save_as_format_loss_requires_current_consent_and_destination() {
-    for action in ["cancel", "replace", "edit", "password", "continue", "edit-during-check"] {
+    for action in ["cancel", "replace", "edit", "password", "continue", "edit-during-check", "reply-during-check", "comment"] {
         let dir = scratch(&format!("save-as-loss-{action}"));
         let path = dir.join("converted.odt");
         std::fs::write(&path, b"Existing destination").unwrap();
@@ -492,6 +492,12 @@ fn save_as_format_loss_requires_current_consent_and_destination() {
         if action == "edit-during-check" {
             app.run("text.insert", json!({"text": " Changed before the worker result"})).unwrap();
         }
+        if action == "reply-during-check" {
+            let revision = app.session.rev();
+            app.canvas.comments.selected = craft::behavior::Selection::single(craft::review::ThreadId(1));
+            app.canvas.comments.reply = "Unsent reply".into();
+            assert_eq!(app.session.rev(), revision);
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let result = loop {
             if let Some(result) = app.poll_file_dialog() {
@@ -500,7 +506,7 @@ fn save_as_format_loss_requires_current_consent_and_destination() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(2));
         };
-        if action == "edit-during-check" {
+        if action.ends_with("-during-check") {
             assert!(app.dialog_host.open_dialogs().is_empty() && app.session.dirty);
             assert_eq!(std::fs::read(&path).unwrap(), b"Existing destination");
             std::fs::remove_dir_all(dir).unwrap();
@@ -515,6 +521,9 @@ fn save_as_format_loss_requires_current_consent_and_destination() {
         } else {
             if action == "replace" {
                 std::fs::write(&path, b"Changed destination").unwrap();
+            } else if action == "comment" {
+                app.canvas.comment_draft_id = Some(2);
+                app.canvas.comments.editing = Some((craft::review::ThreadId(1), 1, "Unsent comment".into()));
             } else if action == "edit" {
                 app.run("text.insert", json!({"text": " After consent was requested"})).unwrap();
             } else if action == "password" {

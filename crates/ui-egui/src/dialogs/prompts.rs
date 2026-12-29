@@ -434,12 +434,22 @@ pub(crate) struct SaveDraft {
     password: Option<wordcraft_engine::Password>,
     password_revision: u64,
     markdown: Option<String>,
+    comment: Option<(craft::review::ThreadId, usize, String)>,
+    comment_id: Option<u32>,
+    reply: String,
+    reply_to: Option<craft::review::ThreadId>,
+    new_comment: String,
 }
 
 #[cfg(target_os = "linux")]
 impl SaveDraft {
     pub(crate) fn current(app: &WordApp) -> Self {
         Self {
+            comment: app.canvas.comments.editing.clone(),
+            comment_id: app.canvas.comment_draft_id,
+            reply: app.canvas.comments.reply.clone(),
+            reply_to: app.canvas.comments.selected.lead,
+            new_comment: app.canvas.comments.new_comment.clone(),
             document: app.session.document_id(),
             revision: app.session.rev(),
             password: app.session.password.clone(),
@@ -450,6 +460,11 @@ impl SaveDraft {
 
     pub(crate) fn matches(&self, app: &WordApp) -> bool {
         self.document == app.session.document_id()
+            && self.comment == app.canvas.comments.editing
+            && self.comment_id == app.canvas.comment_draft_id
+            && self.reply == app.canvas.comments.reply
+            && (self.reply.is_empty() || self.reply_to == app.canvas.comments.selected.lead)
+            && self.new_comment == app.canvas.comments.new_comment
             && self.revision == app.session.rev()
             && self.password == app.session.password
             && self.password_revision == app.session.password_rev()

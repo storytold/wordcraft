@@ -135,6 +135,45 @@ pub fn is_empty_file(_path: &std::path::Path) -> bool {
     false
 }
 
+/// Hold a metadata handle for the lifetime of the open document. A numeric
+/// file ID alone can be recycled after the last link disappears.
+pub(crate) struct SourceFile {
+    _handle: std::fs::File,
+    pub(crate) id: (u64, u64),
+}
+
+pub(crate) fn pin_source(path: &std::path::Path, stamp: Option<FileStamp>) -> Option<SourceFile> {
+    #[cfg(any(unix, windows))]
+    {
+        crate::file_access::check_native_path(path).ok()?;
+        if !crate::file_access::source_identity_available(&path.to_string_lossy()).ok()? {
+            return None;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_PATH);
+        #[cfg(all(unix, not(target_os = "linux")))]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0);
+        let file = options.open(path).ok()?;
+        let now = NativeVersion::snapshot(&file)?;
+        let id = now.native?.identity;
+        if let Some(saved) = stamp
+            && (saved.len != now.len || saved.modified != now.modified || saved.native.is_some_and(|v| v.identity != id))
+        {
+            return None;
+        }
+        Some(SourceFile { _handle: file, id })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, stamp);
+        None
+    }
+}
+
 pub(crate) type ExportSource<'a> = (&'a std::path::Path, Option<(u64, u64)>);
 
 pub(crate) fn check_export_target(source: Option<ExportSource<'_>>, output: &std::path::Path) -> Result<(), String> {
@@ -173,7 +212,13 @@ fn aliases_original(source: &std::path::Path, output: &std::path::Path, original
     #[cfg(not(any(unix, windows)))]
     let _ = original;
     let path = source.to_string_lossy();
-    if !crate::file_access::source_identity_available(&path)? {
+    // A narrower automation scope may still export to an authorized
+    // destination. Compare the pinned ID without looking up a restricted source.
+    let available = match crate::file_access::source_identity_available(&path) {
+        Err(_) if original.is_some() => return Ok(false),
+        other => other?,
+    };
+    if !available {
         // Each dangling leaf needs its own authority check. Stop at the
         // first missing target, even when several relative links lead to it.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1188,45 +1233,20 @@ struct NativeIdentity {
 /// saved the file with the file's stamp now before AutoSave writes over it (#7069). A writer
 /// that keeps both (same size, and the modified time set back) goes unseen: the check reads no
 /// content, so AutoSave costs no read of the file.
-#[derive(Clone, Copy, Debug, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
-    origin: Option<(u64, u64)>,
     native: Option<NativeIdentity>,
     len: u64,
     modified: Option<std::time::SystemTime>,
 }
 
-// Origin is an export guard, independent of the ordinary AutoSave comparison.
-// Verified native stamps already include identity in their stricter comparison.
-impl PartialEq for FileStamp {
-    fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.modified == other.modified && self.native == other.native
-    }
-}
-
 /// The [`FileStamp`] of the file at `path`, `None` when there is none (or it can't be looked at).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
-    std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|meta| FileStamp::at(path, &meta))
+    std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|meta| FileStamp::of(&meta))
 }
 
 impl FileStamp {
-    pub(crate) fn origin(self) -> Option<(u64, u64)> {
-        #[cfg(any(unix, windows))]
-        if let Some(native) = self.native {
-            return Some(native.identity);
-        }
-        self.origin
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn at(_path: &std::path::Path, meta: &std::fs::Metadata) -> Self {
-        let stamp = Self::of(meta);
-        #[cfg(windows)]
-        let stamp = Self { origin: crate::file_access::file_identity(_path).ok(), ..stamp };
-        stamp
-    }
-
     pub(crate) fn verified_native(self) -> bool {
         self.native.is_some()
     }
@@ -1309,25 +1329,21 @@ impl FileStamp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn of(meta: &std::fs::Metadata) -> FileStamp {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        #[cfg(unix)]
-        let origin = Some((meta.dev(), meta.ino()));
-        #[cfg(not(unix))]
-        let origin = None;
-        FileStamp { origin, native: None, len: meta.len(), modified: meta.modified().ok() }
+        FileStamp { native: None, len: meta.len(), modified: meta.modified().ok() }
     }
 }
 
 /// Why a save that may write only over an unchanged file ([`save_path_checked`]) wrote nothing.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
-struct ChangedOnDisk(String);
+pub(crate) struct ChangedOnDisk(pub(crate) String);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Display for ChangedOnDisk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} was changed or removed by another program after it was opened or saved here", self.0)
+        write!(
+            f,
+            "{} may have been changed or removed by another program or by a failed save. Check the file and any recovery copy before saving again.",
+            self.0
+        )
     }
 }
 
@@ -1369,7 +1385,7 @@ fn write_checked(
         Ok(())
     };
     match safe_save::write_checked(path, bytes, policy, unchanged.is_some(), target.recovery_root, check) {
-        Ok(meta) => Ok(FileStamp::at(path, &meta)),
+        Ok(meta) => Ok(FileStamp::of(&meta)),
         Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) => Err(e.to_string()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
