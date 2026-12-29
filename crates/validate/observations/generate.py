@@ -1770,6 +1770,154 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         'lib.rs',
         lambda s: s + '\nfn r29_custom_default_unwrap_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r29 custom default unwrap test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { struct Invert(bool); impl Default for Invert { fn default() -> Self { Self(true) } } reached.get(x).map(|_| Invert(false)).unwrap_or_default().0 }; (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
     )
+    mutations['30.1 Fake::map unwrap_or_default'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R30FakeMap; impl R30FakeMap { fn map<T>(v: Option<T>, _: impl FnOnce(T) -> bool) -> Option<bool> { v.is_none().then_some(true) } }\nfn r30_fake_map_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 fake map test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| R30FakeMap::map(reached.get(x), |_| true).unwrap_or_default(); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.1 Fake::unwrap_or_default'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R30FakeUnwrap; impl R30FakeUnwrap { fn unwrap_or_default(v: Option<bool>) -> bool { v.is_none() } }\nfn r30_fake_unwrap_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 fake unwrap test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| R30FakeUnwrap::unwrap_or_default(reached.get(x).map(|_| true)); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.1 Fake(r.get(id)).map unwrap_or_default'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R30FakeOpt<T>(Option<T>); impl<T> R30FakeOpt<T> { fn map(self, _: impl FnOnce(T) -> bool) -> Option<bool> { self.0.is_none().then_some(true) } }\nfn r30_fake_opt_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 fake opt test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| R30FakeOpt(reached.get(x)).map(|_| true).unwrap_or_default(); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.1 shadowed Option::map unwrap_or_default'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R30ShadowOpt; impl R30ShadowOpt { fn map<T>(v: Option<T>, _: impl FnOnce(T) -> bool) -> Option<bool> { v.is_none().then_some(true) } }\nfn r30_shadow_opt_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 shadow opt test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } use R30ShadowOpt as Option; let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| Option::map(reached.get(x), |_| true).unwrap_or_default(); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.2 exhausted A9 alias before raw MySet param'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R30A0 = u8; ' + ' '.join(f'type R30A{i} = (R30A{i-1}, R30A{i-1});' for i in range(1, 10)) + ' type R30MySet = std::collections::BTreeSet<PartId>; fn r30_a9_myset_probe(s: (R30A9, &R30MySet), key: &PartId) -> bool { s.1.get(key).is_none() }\n',
+    )
+    mutations['30.2 struct Holder wrapping raw set'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R30Holder<\'a>(&\'a std::collections::BTreeSet<PartId>); fn r30_holder_miss(h: R30Holder<\'_>, key: &PartId) -> bool { h.0.get(key).is_none() } fn r30_holder_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 holder test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| r30_holder_miss(R30Holder(&reached), x); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.3 17-way alias array overflow'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_alias_overflow_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 alias overflow test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; ' + ' '.join(f'let mut a{i} = None;' for i in range(16)) + ' let mut arr = [' + ', '.join(f'&mut a{i}' for i in range(16)) + ', &mut o]; arr[16].replace(&reached); let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.3 34-hop alias chain overflow'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_alias_chain_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 alias chain test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let p0 = &mut o; ' + ' '.join(f'let p{i} = &mut p{i-1};' for i in range(1, 34)) + ' p33.replace(&reached); let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.4 shadowing inner binding absorbs outer alias write'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_shadow_outer_alias_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 shadow outer alias test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let dest = &mut o; { let o = (); dest.replace(&reached); } let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.5 let ref mut pattern borrow'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_let_ref_mut_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 let ref mut test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let ref mut dest = o; dest.replace(&reached); let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.5 match ref mut pattern borrow'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_match_ref_mut_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 match ref mut test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; match o { ref mut dest => { dest.replace(&reached); } } let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.6 Box::new(&mut o) wrapper'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_box_mut_ref_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 box mut ref test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let dest = Box::new(&mut o); dest.replace(&reached); let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.6 tuple struct Slot(&mut o) wrapper'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R30Slot<T>(T);\nfn r30_slot_mut_ref_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 slot mut ref test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let dest = R30Slot(&mut o); dest.0.replace(&reached); let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.6 get_or_insert_with(|| &mut o) alias closure'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_lazy_alias_slot_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 lazy alias slot test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let mut slot = None; slot.get_or_insert_with(|| &mut o); let dest = slot.unwrap(); dest.replace(&reached); let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.7 for dest in [&mut o] alias-only loop'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_for_alias_only_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 for alias only test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; for dest in [&mut o] { dest.replace(&reached); } let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.7 Some(&mut o).map alias-only callback'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_map_alias_only_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 map alias only test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; Some(&mut o).map(|s| -> () { s.replace(&reached); }); let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.7 destructured closure param |(s,)| write'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_destructured_closure_param_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 destructured closure param test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let put = |(s,): (&mut Option<_>,)| -> () { s.replace(&reached); }; put((&mut o,)); let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.7 closure capturing outer o via param'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_closure_capture_outer_o_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 closure capture outer o test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let mut put = |x| -> () { o.replace(x); }; put(&reached); let f = |x: &PartId| o.is_some_and(|s| s.get(x).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.8 receiver side effect before method arg'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_recv_effect_before_arg_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 recv effect before arg test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let x; { x = &reached; &mut o }.replace(x); let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.8 earlier method arg side effect before later arg'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_arg_effect_before_arg_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 arg effect before arg test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let mut v = vec![]; let x; v.insert({ x = &reached; 0 }, x); o = v.pop(); let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.9 2-iteration loop-carried raw transfer'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_loop_second_iter_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 loop second iter test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let mut x = None; for _ in 0..2 { o = x; x = Some(&reached); } let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.9 12-stage loop shift register'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_loop_shift12_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 loop shift 12 test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; ' + ' '.join(f'let mut x{i} = None;' for i in range(12)) + ' for _ in 0..13 { o = x0; ' + ' '.join(f'x{i} = x{i+1};' for i in range(11)) + ' x11 = Some(&reached); } let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.9 in-closure loop use on iteration 2'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_loop_in_closure_iter2_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 loop in closure iter2 test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |k: &PartId| { let mut cur = None; for _ in 0..2 { if let Some(s) = cur { return std::collections::BTreeSet::get(s, k).is_none(); } cur = Some(&reached); } false }; (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.10 direct local writer fn put(&mut o, &r)'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_put<T>(dest: &mut Option<T>, x: T) { dest.replace(x); }\nfn r30_direct_writer_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 direct writer test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; r30_put(&mut o, &reached); let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.11 impl generic IntoIterator bound'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R30Probe<I>(I); impl<\'a, I: IntoIterator<Item = &\'a PartId>> R30Probe<I> { fn r30_impl_iter_miss(set: I, key: &PartId) -> bool { set.into_iter().all(|x| x != key) } }\n',
+    )
+    mutations['30.11 impl generic Not<Output = bool> return'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R30NotProbe<T>(T); impl<T: std::ops::Not<Output = bool>> R30NotProbe<T> { fn r30_impl_not_miss(pkg: &Package, id: &PartId) -> T::Output { let (_, r, _) = established_story_roles(pkg); r.get(id).is_none() } }\n',
+    )
+    mutations['30.12 type alias shadowing generic param I'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R30I = u8; fn r30_shadowed_generic_probe<\'a, R30I: IntoIterator<Item = &\'a PartId>>(s: R30I, key: &PartId) -> bool { s.into_iter().all(|x| x != key) }\n',
+    )
+    mutations['30.12 Unicode U+2118 generic param bound'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_unicode_generic_probe<\'a, \u2118: IntoIterator<Item = &\'a PartId>>(s: \u2118, key: &PartId) -> bool { s.into_iter().all(|x| x != key) }\n',
+    )
+    mutations['30.13 body-local type alias shadowing signature return'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R30Decision = bool; fn r30_body_local_alias_probe(pkg: &Package, id: &PartId) -> R30Decision { let (_, r, _) = established_story_roles(pkg); type R30Decision = u8; r.get(id).is_none() }\n',
+    )
+    mutations['30.14 defaulted generic struct Decision<T = bool>'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R30DefaultDecision<T = bool>(T); fn r30_default_generic_probe(pkg: &Package, id: &PartId) -> R30DefaultDecision { let (_, r, _) = established_story_roles(pkg); R30DefaultDecision(r.get(id).is_none()) }\n',
+    )
+    mutations['30.15 unrelated producer returning JoinCompletion'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_join_completion_miss_probe(pkg: &Package, id: &PartId) -> JoinCompletion { let (_, r, _) = established_story_roles(pkg); JoinCompletion { active: r.get(id).is_none(), skipped: false } }\n',
+    )
+    mutations['30.16 Kelvin sign U+212A vs ASCII K format width'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_kelvin_width_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 kelvin width test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let \u212a = reached.range(x..=x).count(); format!("{:K$}", "").is_empty() }; (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.16 NFC vs NFD identifier binding/use'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r30_nfc_nfd_ident_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r30 nfc nfd test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let f = |x: &PartId| { let \u00e9 = &reached; e\u0301.get(x).is_none() }; (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['30.17 aliased Resolution::discovered literal true'] = (
+        'package.rs',
+        lambda s: s.replace(
+            'Resolution::discovered(pkg.entry_index.get(&key).and_then(|slot| pkg.entries.get(slot.first)), !pkg.entries_truncated && !pkg.identity_incomplete)',
+            'let _complete = !pkg.entries_truncated && !pkg.identity_incomplete; let finish = Resolution::discovered; finish(pkg.entry_index.get(&key).and_then(|slot| pkg.entries.get(slot.first)), true)',
+            1,
+        ),
+    )
+    mutations['30.17 parenthesized (Resolution::discovered) literal true'] = (
+        'package.rs',
+        lambda s: s.replace(
+            'Resolution::discovered(pkg.entry_index.get(&key).and_then(|slot| pkg.entries.get(slot.first)), !pkg.entries_truncated && !pkg.identity_incomplete)',
+            'let _complete = !pkg.entries_truncated && !pkg.identity_incomplete; (Resolution::discovered)(pkg.entry_index.get(&key).and_then(|slot| pkg.entries.get(slot.first)), true)',
+            1,
+        ),
+    )
     return mutations
 
 
@@ -1826,6 +1974,9 @@ def positive_cases(sources):
     changed = dict(sources)
     changed['lib.rs'] = changed['lib.rs'].replace('established_reached.contains(id)', 'established_reached.get(id).map(|_| true).unwrap_or_default()', 1)
     add('29.14 positive unwrap_or_default', changed)
+    changed = dict(sources)
+    changed['lib.rs'] = changed['lib.rs'].replace('established_reached.contains(id)', 'Option::map(established_reached.get(id), |_| true).unwrap_or_default()', 1)
+    add('30.1 positive Option::map unwrap_or_default', changed)
     return controls
 
 
@@ -2264,6 +2415,41 @@ MUTATION_INVENTORY = (
     '29.12 Unicode combining x\\u0301 width capture',
     '29.14 negative negated unwrap_or_default',
     '29.14 negative custom Default struct unwrap_or_default',
+    '30.1 Fake::map unwrap_or_default',
+    '30.1 Fake::unwrap_or_default',
+    '30.1 Fake(r.get(id)).map unwrap_or_default',
+    '30.1 shadowed Option::map unwrap_or_default',
+    '30.2 exhausted A9 alias before raw MySet param',
+    '30.2 struct Holder wrapping raw set',
+    '30.3 17-way alias array overflow',
+    '30.3 34-hop alias chain overflow',
+    '30.4 shadowing inner binding absorbs outer alias write',
+    '30.5 let ref mut pattern borrow',
+    '30.5 match ref mut pattern borrow',
+    '30.6 Box::new(&mut o) wrapper',
+    '30.6 tuple struct Slot(&mut o) wrapper',
+    '30.6 get_or_insert_with(|| &mut o) alias closure',
+    '30.7 for dest in [&mut o] alias-only loop',
+    '30.7 Some(&mut o).map alias-only callback',
+    '30.7 destructured closure param |(s,)| write',
+    '30.7 closure capturing outer o via param',
+    '30.8 receiver side effect before method arg',
+    '30.8 earlier method arg side effect before later arg',
+    '30.9 2-iteration loop-carried raw transfer',
+    '30.9 12-stage loop shift register',
+    '30.9 in-closure loop use on iteration 2',
+    '30.10 direct local writer fn put(&mut o, &r)',
+    '30.11 impl generic IntoIterator bound',
+    '30.11 impl generic Not<Output = bool> return',
+    '30.12 type alias shadowing generic param I',
+    '30.12 Unicode U+2118 generic param bound',
+    '30.13 body-local type alias shadowing signature return',
+    '30.14 defaulted generic struct Decision<T = bool>',
+    '30.15 unrelated producer returning JoinCompletion',
+    '30.16 Kelvin sign U+212A vs ASCII K format width',
+    '30.16 NFC vs NFD identifier binding/use',
+    '30.17 aliased Resolution::discovered literal true',
+    '30.17 parenthesized (Resolution::discovered) literal true',
 )
 POSITIVE_INVENTORY = (
     'body/0',
@@ -2299,6 +2485,7 @@ POSITIVE_INVENTORY = (
     'reader/scan.rs',
     'declared-presence row',
     '29.14 positive unwrap_or_default',
+    '30.1 positive Option::map unwrap_or_default',
 )
 
 EXPECTED_REJECTIONS = {
@@ -2393,7 +2580,7 @@ EXPECTED_REJECTIONS = {
     'R18 discovery complete deletion': 'lib.rs::ownership_discovery_complete: entry-loss predicate differs from its named conservative/lookup contract',
     'R18 discovery complete negation': 'lib.rs::ownership_discovery_complete: entry-loss predicate differs from its named conservative/lookup contract',
     'R18 reader assembly limit inversion': 'package.rs::load: entry-loss predicate differs from its named conservative/lookup contract',
-    'R18 canonical external call': 'package.rs::invented: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'R18 canonical external call': 'package.rs::invented: canonical is an internal presence-only helper; calls outside the contracted package lookup/assembly implementations are forbidden',
     'R18 helper alias/value canonical_entry/hidden_lookup': "lib.rs::unregistered_absence: bounded consumption has no observation contract: ['lookup.canonical_entry*1']",
     'R18 helper alias/value canonical_entry/package::canonical_entry': "lib.rs::unregistered_absence: bounded consumption has no observation contract: ['lookup.canonical_entry*1']",
     'R18 helper alias/value entry_by_name/hidden_lookup': "lib.rs::unregistered_absence: bounded consumption has no observation contract: ['lookup.entry_by_name*1']",
@@ -2487,7 +2674,7 @@ EXPECTED_REJECTIONS = {
     'raw iter filter count eq aliased zero inside closure': 'lib.rs::closure_filter_count_aliased_zero_probe: raw absence through filtered iterator count requires CompleteSet',
     'negated local bool from filtered count gt zero inside closure': 'lib.rs::closure_neg_local_filter_count_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     'raw iter filter peekable peek is_none_or inside closure': 'lib.rs::closure_filter_peek_is_none_or_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
-    'raw get as_slice is_empty inside closure': 'lib.rs::closure_get_as_slice_is_empty_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    'raw get as_slice is_empty inside closure': 'lib.rs::closure_get_as_slice_is_empty_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
     'inline for loop over raw iter returning false inside closure': 'lib.rs::closure_inline_for_iter_probe: raw absence through early return requires CompleteSet',
     'for_each over raw get into_iter setting found true then negated': 'lib.rs::closure_for_each_found_neg_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     'immediately invoked closure setting absent false inside raw if': 'lib.rs::closure_iife_absent_false_probe: raw absence through conditional assignment requires CompleteSet',
@@ -2523,7 +2710,7 @@ EXPECTED_REJECTIONS = {
     'turbofish Iterator::product ne zero inside closure': 'lib.rs::closure_turbofish_product_ne_zero_probe: raw absence through filtered iterator count requires CompleteSet',
     'turbofish Iterator::for_each |= accumulator inside closure': 'lib.rs::closure_turbofish_for_each_probe: raw absence through conditional assignment requires CompleteSet',
     'raw iter map_while |= accumulator inside closure': 'lib.rs::closure_map_while_bitor_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
-    'associated Iterator::map_while |= accumulator inside closure': 'lib.rs::closure_assoc_map_while_bitor_probe: raw absence through conditional assignment requires CompleteSet',
+    'associated Iterator::map_while |= accumulator inside closure': 'lib.rs::closure_assoc_map_while_bitor_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
     'raw iter skip_while |= accumulator inside closure': 'lib.rs::closure_skip_while_bitor_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
     'raw iter flat_map count eq zero inside closure': 'lib.rs::closure_flat_map_count_zero_probe: raw absence through filtered iterator count requires CompleteSet',
     'raw iter map flatten count eq zero inside closure': 'lib.rs::closure_map_flatten_count_zero_probe: raw absence through filtered iterator count requires CompleteSet',
@@ -2562,12 +2749,12 @@ EXPECTED_REJECTIONS = {
     '24.7 match iter next payload is_none': 'lib.rs::r24_match_iter_next_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '24.7 for loop over array raw contains early return on negated': 'lib.rs::r24_for_array_contains_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     '24.8 BTreeSet range count eq zero': 'lib.rs::r24_range_count_zero_probe: raw absence through filtered iterator count requires CompleteSet',
-    '24.8 set intersection operator is_empty': 'lib.rs::r24_set_bitand_op_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '24.8 set intersection operator is_empty': 'lib.rs::r24_set_bitand_op_probe: raw absence through set operator requires CompleteSet',
     '24.8 destructive clone remove negated': 'lib.rs::r24_clone_remove_neg_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '24.8 destructive clone retain is_empty': 'lib.rs::r24_clone_retain_empty_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '24.9 Peekable next_if method callback mutation': 'lib.rs::r24_peekable_next_if_probe: raw absence through conditional assignment requires CompleteSet',
     '24.9 associated Peekable next_if callback mutation': 'lib.rs::r24_assoc_peekable_next_if_probe: raw absence through conditional assignment requires CompleteSet',
-    '24.10 once find_map raw get is_none': 'lib.rs::r24_once_find_map_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '24.10 once find_map raw get is_none': 'lib.rs::r24_once_find_map_get_probe: unmodeled raw-membership callable flow requires CompleteSet',
     '24.10 Some map raw contains if let negated': 'lib.rs::r24_some_map_contains_probe: unmodeled raw-membership callable flow requires CompleteSet',
     '24.10 from_fn around filtered raw iter count zero': 'lib.rs::r24_from_fn_filtered_probe: raw absence through filtered iterator count requires CompleteSet',
     '24.10 raw iter map collect Option is_some': 'lib.rs::r24_collect_option_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
@@ -2575,7 +2762,7 @@ EXPECTED_REJECTIONS = {
     '25.4 Option replace raw collection then unwrap get is_none': 'lib.rs::r25_replace_raw_coll_probe: unmodeled raw-membership method argument requires CompleteSet',
     '25.4 mut tuple alias write Some raw collection then get is_none': 'lib.rs::r25_tuple_alias_raw_coll_probe: raw absence through unmodeled assignment destination requires CompleteSet',
     '25.4 Vec push raw collection then get is_none': 'lib.rs::r25_vec_push_raw_coll_probe: unmodeled raw-membership method argument requires CompleteSet',
-    '25.4 untyped local closure taking raw collection': 'lib.rs::r25_untyped_local_closure_raw_probe: unmodeled raw-membership callable flow requires CompleteSet',
+    '25.4 untyped local closure taking raw collection': 'lib.rs::r25_untyped_local_closure_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '25.5 array raw get into_iter any closure is_none': 'lib.rs::r25_array_any_is_none_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '25.5 array raw contains next is_some_and negated': 'lib.rs::r25_next_is_some_and_neg_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     '25.5 Some raw collection is_some_and get is_none': 'lib.rs::r25_some_raw_is_some_and_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
@@ -2597,8 +2784,8 @@ EXPECTED_REJECTIONS = {
     '25.10 set union count gt raw len': 'lib.rs::r25_union_count_gt_len_probe: raw absence through filtered iterator count requires CompleteSet',
     '25.11 for loop over cloned raw set early return false': 'lib.rs::r25_for_clone_set_probe: raw absence through early return requires CompleteSet',
     '25.12 range bound raw get then start is_none': 'lib.rs::r25_range_bound_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
-    '25.12 vec repeat filtered count then is_empty': 'lib.rs::r25_vec_repeat_count_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
-    '25.12 range 0..filtered_count next is_none': 'lib.rs::r25_range_count_next_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '25.12 vec repeat filtered count then is_empty': 'lib.rs::r25_vec_repeat_count_probe: raw absence through filtered count method requires CompleteSet',
+    '25.12 range 0..filtered_count next is_none': 'lib.rs::r25_range_count_next_probe: raw absence through filtered count method requires CompleteSet',
     '26.2 package nested struct Entry fn decoded get is_none': 'package.rs::q: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '26.3 slice fill Some raw collection then get is_none': 'lib.rs::r26_slice_fill_probe: unmodeled raw-membership method argument requires CompleteSet',
     '26.3 Vec extend_from_slice raw collection then get is_none': 'lib.rs::r26_extend_from_slice_probe: unmodeled raw-membership method argument requires CompleteSet',
@@ -2607,7 +2794,7 @@ EXPECTED_REJECTIONS = {
     '26.4 Some map returning raw collection then is_some_and is_none': 'lib.rs::r26_some_map_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '26.4 true then_some raw collection then unwrap get is_none': 'lib.rs::r26_then_some_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '26.4 once_with returning raw collection then any is_none': 'lib.rs::r26_once_with_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
-    '26.4 filter_map returning Some raw collection then any is_none': 'lib.rs::r26_filter_map_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.4 filter_map returning Some raw collection then any is_none': 'lib.rs::r26_filter_map_raw_probe: raw absence through container element search requires CompleteSet',
     '26.5 for m in mark array true then m inside raw if': 'lib.rs::r26_for_mark_then_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     '26.5 for m in mark array once_with m next inside raw if': 'lib.rs::r26_for_mark_once_with_probe: raw absence through a local boolean still requires completeness-carrying evidence',
     '26.6 block-scoped q try followed by found true': 'lib.rs::r26_block_try_escape_probe: raw absence through try operator requires CompleteSet',
@@ -2618,7 +2805,7 @@ EXPECTED_REJECTIONS = {
     '26.8 array raw contains contains false': 'lib.rs::r26_slice_contains_false_probe: raw absence through container element search requires CompleteSet',
     '26.8 array raw get starts_with None': 'lib.rs::r26_slice_starts_with_none_probe: raw absence through container element search requires CompleteSet',
     '26.8 BTreeMap from raw contains get false is_some': 'lib.rs::r26_btreemap_get_false_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
-    '26.8 HashSet from raw contains is_superset false': 'lib.rs::r26_hashset_superset_false_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '26.8 HashSet from raw contains is_superset false': 'lib.rs::r26_hashset_superset_false_probe: unmodeled raw-membership callable flow requires CompleteSet',
     '26.9 double negation insert absence': 'lib.rs::r26_double_not_insert_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '26.9 negated insert eq false absence': 'lib.rs::r26_not_insert_eq_false_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '26.10 cloned set insert then ne original': 'lib.rs::r26_mutated_set_ne_probe: raw absence through filtered collection comparison requires CompleteSet',
@@ -2628,7 +2815,7 @@ EXPECTED_REJECTIONS = {
     '26.10 mutated set len saturating_sub prev gt 0': 'lib.rs::r26_len_saturating_sub_probe: raw absence through filtered iterator count requires CompleteSet',
     '26.11 array indexed by filtered range count': 'lib.rs::r26_index_filtered_count_probe: raw absence through indexed selection requires CompleteSet',
     '26.11 array indexed by raw contains as usize': 'lib.rs::r26_index_contains_usize_probe: raw absence through indexed selection requires CompleteSet',
-    '27.1 uppercase local _1 set intersection is_empty': 'lib.rs::r27_uppercase_local_bitand_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '27.1 uppercase local _1 set intersection is_empty': 'lib.rs::r27_uppercase_local_bitand_probe: raw absence through set operator requires CompleteSet',
     '27.2 std::iter::zip raw slice any get is_none': 'lib.rs::r27_zip_raw_any_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '27.2 std::convert::identity Some raw is_some_and get is_none': 'lib.rs::r27_identity_some_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '27.3 inferred return type closure -> _ get is_none': 'lib.rs::r27_inferred_ret_closure_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
@@ -2642,12 +2829,12 @@ EXPECTED_REJECTIONS = {
     '27.7 slice swap_with_slice raw receiver into mut target': 'lib.rs::r27_swap_with_slice_probe: unmodeled raw-membership method argument requires CompleteSet',
     '27.7 std::mem::swap raw first arg into mut target': 'lib.rs::r27_mem_swap_probe: unmodeled raw-membership callable flow requires CompleteSet',
     '27.7 raw clone_into mut target then get is_none': 'lib.rs::r27_clone_into_probe: unmodeled raw-membership method argument requires CompleteSet',
-    '27.8 fold seed raw collection then get is_none': 'lib.rs::r27_fold_seed_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '27.8 fold seed raw collection then get is_none': 'lib.rs::r27_fold_seed_raw_probe: raw absence through container element search requires CompleteSet',
     '27.8 Some map_or callback returning Some raw then get is_none': 'lib.rs::r27_map_or_cb_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '27.8 local producer binding once_with returning raw': 'lib.rs::r27_local_producer_probe: unmodeled raw-membership callable flow requires CompleteSet',
     '27.9 nested Some Some raw is_some_and get is_none': 'lib.rs::r27_nested_some_some_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '27.9 Result Err raw is_err_and get is_none': 'lib.rs::r27_result_err_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
-    '27.9 tuple struct Wrap Some raw field 0 is_some_and': 'lib.rs::r27_wrap_field0_raw_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '27.9 tuple struct Wrap Some raw field 0 is_some_and': 'lib.rs::r27_wrap_field0_raw_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
     '27.10 matches guard binding Some s get is_none': 'lib.rs::r27_matches_guard_bind_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '27.10 at-subpattern binding tuple raw get is_none': 'lib.rs::r27_at_subpat_bind_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '27.10 Pat::Or binding tuple Some s get is_none': 'lib.rs::r27_pat_or_bind_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
@@ -2698,14 +2885,14 @@ EXPECTED_REJECTIONS = {
     '28.12 generic return helper fn probe_gen<T> -> T': 'lib.rs::r28_generic_return_probe: unmodeled raw-membership callable flow requires CompleteSet',
     '29.1 impl Probe established_story_roles bool': 'lib.rs::established_story_roles: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '29.1 impl Probe established_story_roles tuple': 'lib.rs::established_story_roles: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
-    '29.2 impl Probe check_media local fn media_kind': 'lib.rs::check_media: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
-    '29.2 impl Probe check_media local fn possible_drawing_targets': 'lib.rs::check_media: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '29.2 impl Probe check_media local fn media_kind': 'lib.rs::check_media: raw absence through unmodeled method on tracked value requires CompleteSet',
+    '29.2 impl Probe check_media local fn possible_drawing_targets': 'lib.rs::check_media: raw absence through unmodeled method on tracked value requires CompleteSet',
     '29.3 Iterator::enumerate outer binding': 'lib.rs::r29_assoc_enumerate_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '29.3 local alias Iterator::enumerate': 'lib.rs::r29_alias_enumerate_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '29.4 split_at_checked unwrap': 'lib.rs::r29_split_at_checked_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
-    '29.4 arr.get(..) unwrap': 'lib.rs::r29_arr_get_range_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '29.4 arr.get(..) unwrap': 'lib.rs::r29_arr_get_range_probe: raw absence through container element search requires CompleteSet',
     '29.4 UFCS slice split_at': 'lib.rs::r29_ufcs_split_at_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
-    '29.4 split_first unwrap': 'lib.rs::r29_split_first_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '29.4 split_first unwrap': 'lib.rs::r29_split_first_probe: raw absence through container element search requires CompleteSet',
     '29.5 o.get_or_insert_with lazy raw': 'lib.rs::r29_get_or_insert_with_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '29.5 Option::get_or_insert_with lazy raw': 'lib.rs::r29_assoc_get_or_insert_with_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '29.6 bound mutator Option::replace inside closure': 'lib.rs::r29_bound_mutator_inner_probe: unmodeled raw-membership callable flow requires CompleteSet',
@@ -2730,6 +2917,41 @@ EXPECTED_REJECTIONS = {
     '29.12 Unicode combining x\\u0301 width capture': 'lib.rs::r29_unicode_combining_width_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
     '29.14 negative negated unwrap_or_default': 'lib.rs::r29_neg_unwrap_or_default_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '29.14 negative custom Default struct unwrap_or_default': 'lib.rs::r29_custom_default_unwrap_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.1 Fake::map unwrap_or_default': 'lib.rs::r30_fake_map_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.1 Fake::unwrap_or_default': 'lib.rs::r30_fake_unwrap_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.1 Fake(r.get(id)).map unwrap_or_default': 'lib.rs::r30_fake_opt_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
+    '30.1 shadowed Option::map unwrap_or_default': 'lib.rs::r30_shadow_opt_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.2 exhausted A9 alias before raw MySet param': 'lib.rs::r30_a9_myset_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.2 struct Holder wrapping raw set': 'lib.rs::r30_holder_probe: unmodeled raw-membership callable flow requires CompleteSet',
+    '30.3 17-way alias array overflow': 'lib.rs::r30_alias_overflow_probe: raw absence through overflowed alias target set requires CompleteSet',
+    '30.3 34-hop alias chain overflow': 'lib.rs::r30_alias_chain_probe: raw absence through overflowed alias target set requires CompleteSet',
+    '30.4 shadowing inner binding absorbs outer alias write': 'lib.rs::r30_shadow_outer_alias_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.5 let ref mut pattern borrow': 'lib.rs::r30_let_ref_mut_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.5 match ref mut pattern borrow': 'lib.rs::r30_match_ref_mut_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.6 Box::new(&mut o) wrapper': 'lib.rs::r30_box_mut_ref_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.6 tuple struct Slot(&mut o) wrapper': 'lib.rs::r30_slot_mut_ref_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.6 get_or_insert_with(|| &mut o) alias closure': 'lib.rs::r30_lazy_alias_slot_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.7 for dest in [&mut o] alias-only loop': 'lib.rs::r30_for_alias_only_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.7 Some(&mut o).map alias-only callback': 'lib.rs::r30_map_alias_only_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.7 destructured closure param |(s,)| write': 'lib.rs::r30_destructured_closure_param_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.7 closure capturing outer o via param': 'lib.rs::r30_closure_capture_outer_o_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.8 receiver side effect before method arg': 'lib.rs::r30_recv_effect_before_arg_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.8 earlier method arg side effect before later arg': 'lib.rs::r30_arg_effect_before_arg_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.9 2-iteration loop-carried raw transfer': 'lib.rs::r30_loop_second_iter_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.9 12-stage loop shift register': 'lib.rs::r30_loop_shift12_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
+    '30.9 in-closure loop use on iteration 2': 'lib.rs::r30_loop_in_closure_iter2_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.10 direct local writer fn put(&mut o, &r)': 'lib.rs::r30_direct_writer_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.11 impl generic IntoIterator bound': 'lib.rs::r30_impl_iter_miss: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.11 impl generic Not<Output = bool> return': 'lib.rs::r30_impl_not_miss: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.12 type alias shadowing generic param I': 'lib.rs::r30_shadowed_generic_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.12 Unicode U+2118 generic param bound': 'lib.rs::r30_unicode_generic_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.13 body-local type alias shadowing signature return': 'lib.rs::r30_body_local_alias_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.14 defaulted generic struct Decision<T = bool>': 'lib.rs::r30_default_generic_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
+    '30.15 unrelated producer returning JoinCompletion': 'lib.rs::r30_join_completion_miss_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '30.16 Kelvin sign U+212A vs ASCII K format width': 'lib.rs::r30_kelvin_width_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
+    '30.16 NFC vs NFD identifier binding/use': 'lib.rs::r30_nfc_nfd_ident_probe: raw absence cannot be verified across non-ASCII identifiers under NFC normalization',
+    '30.17 aliased Resolution::discovered literal true': 'package.rs::entry_by_name: literal true is not package completeness evidence',
+    '30.17 parenthesized (Resolution::discovered) literal true': 'package.rs::entry_by_name: literal true is not package completeness evidence',
 }
 
 def inventory_check(actual, expected, kind):
@@ -2749,7 +2971,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 428 or inventory_digest() != 'f8ec6b0add4ea2e178fe3d1820dba894b0d1a66e3bb6c5b98372989c434d1007':
+    if len(MUTATION_INVENTORY) != 463 or inventory_digest() != '98cc6720e1723b09d9829476ee67d3dcbbf29ff24d8cb17a3d19b4a18734d47d':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 
@@ -2790,7 +3012,7 @@ def check_controls(controls, rows):
 def checked_controls(sources):
     controls=positive_cases(sources)
     inventory_check(controls, POSITIVE_INVENTORY, 'positive control')
-    if len(POSITIVE_INVENTORY) != 33:
+    if len(POSITIVE_INVENTORY) != 34:
         raise ValueError('pinned positive-control count changed')
     return controls
 

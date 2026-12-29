@@ -181,6 +181,8 @@ struct Audit {
     file: String,
     names: semantics::Names,
     self_type: String,
+    impl_self_tys: Vec<Type>,
+    impl_generics: Vec<Generics>,
     error: Option<String>,
     units: Vec<Value>,
     surface: Vec<String>,
@@ -228,11 +230,21 @@ impl Audit {
         self.units.push(json!({"name":name,"header":header,"body":body}));
     }
     fn function(&mut self, sig: &Signature, block: &Block) {
-        let mut fn_names = self.names.clone();
+        let sig_names = self.names.clone();
+        let mut body_names = self.names.clone();
         let mut fn_templates = self.templates.clone();
         let mut active = self.active_macros.clone();
-        precollect_names_from_block(block, &mut fn_templates, &mut fn_names, &mut active, &mut self.macro_expansions, 0);
-        let semantic = semantics::analyze(sig, block, &fn_names, &self.file, &self.self_type, self.in_unit == 0);
+        precollect_names_from_block(block, &mut fn_templates, &mut body_names, &mut active, &mut self.macro_expansions, 0);
+        let ctx = semantics::AnalyzeCtx {
+            sig_names: &sig_names,
+            body_names: &body_names,
+            file: &self.file,
+            self_type: &self.self_type,
+            impl_self_ty: self.impl_self_tys.last(),
+            impl_generics: &self.impl_generics,
+            top_level: self.in_unit == 0,
+        };
+        let semantic = semantics::analyze(sig, block, &ctx);
         self.units.push(json!({"name":ident(&sig.ident),"header":tokens(sig),"body":tokens(block),"semantic":semantic}));
         self.in_unit += 1;
         self.scope.push(format!("<function {}>", ident(&sig.ident)));
@@ -244,7 +256,16 @@ impl Audit {
     fn initializer(&mut self, name: &proc_macro2::Ident, ty: &Type, expr: &Expr) {
         let sig: Signature = syn::parse_quote!(fn initializer());
         let block: Block = syn::parse_quote!({ #expr });
-        let semantic = semantics::analyze(&sig, &block, &self.names, &self.file, &self.self_type, false);
+        let ctx = semantics::AnalyzeCtx {
+            sig_names: &self.names,
+            body_names: &self.names,
+            file: &self.file,
+            self_type: &self.self_type,
+            impl_self_ty: self.impl_self_tys.last(),
+            impl_generics: &self.impl_generics,
+            top_level: false,
+        };
+        let semantic = semantics::analyze(&sig, &block, &ctx);
         self.units.push(json!({"name":format!("<initializer {}>", ident(name)),"header":tokens(ty),"body":tokens(expr),"semantic":semantic}));
         self.in_unit += 1;
         self.visit_type(ty);
@@ -406,7 +427,11 @@ impl<'ast> Visit<'ast> for Audit {
                     self.surface.push(self_type);
                 }
                 let old = std::mem::replace(&mut self.self_type, tokens(&i.self_ty));
+                self.impl_self_tys.push((*i.self_ty).clone());
+                self.impl_generics.push(i.generics.clone());
                 visit::visit_item_impl(self, i);
+                self.impl_generics.pop();
+                self.impl_self_tys.pop();
                 self.self_type = old;
             }
             Item::Struct(s) => {
@@ -803,6 +828,8 @@ fn audit(name: &str, source: &str, templates: HashMap<String, Template>) -> Chec
         file: name.into(),
         names,
         self_type: String::new(),
+        impl_self_tys: vec![],
+        impl_generics: vec![],
         error: None,
         units: vec![],
         surface: vec![],
