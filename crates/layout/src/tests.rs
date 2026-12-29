@@ -1488,6 +1488,35 @@ fn hit_and_caret_agree() {
 }
 
 #[test]
+fn vertical_moves_stop_at_an_indented_line_on_either_side_of_a_wrap() {
+    crate::test_fonts();
+    let before = Pos::body(0, 0);
+    let first = Pos::body(1, 0);
+    for hanging in [false, true] {
+        let mut d = Document::from_text(&format!("Before\n{}\nAfter", "wrapping text ".repeat(20)));
+        let p = para_props(&mut d, 1);
+        p.indent_left = Some(if hanging { 36.0 } else { 0.0 });
+        p.indent_first = Some(if hanging { -36.0 } else { 36.0 });
+        let l = lay(&d);
+        let lines = crate::hit::page_lines(&l.pages[0], StoryRef::Body);
+        let wrapped = lines.iter().filter(|line| *line.path == first.path).nth(1).unwrap();
+        let second = Pos::body(1, wrapped.para.lines[wrapped.li].start);
+        let x = l.caret(&before).unwrap().x;
+        if hanging {
+            assert!(l.caret(&second).unwrap().x > x);
+        } else {
+            assert!(l.caret(&first).unwrap().x > x);
+            assert_eq!(l.vertical(&second, None, -1, 0).unwrap().0, first, "Up stays in the paragraph");
+        }
+        let (entered, goal, page) = l.vertical(&before, None, 1, 0).unwrap();
+        assert_eq!(entered, first, "Down enters at the first line");
+        let (next, goal, _) = l.vertical(&entered, Some(goal), 1, page).unwrap();
+        assert_eq!(next, second, "Down stays in the paragraph");
+        assert_eq!(goal, x, "the indent does not change the horizontal goal");
+    }
+}
+
+#[test]
 fn selection_bar_finds_the_line_beside_the_pointer() {
     crate::test_fonts();
     // #856: the left margin beside a line is Word's selection bar.

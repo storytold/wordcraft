@@ -376,11 +376,15 @@ fn beside(p: &Path, l: &Path) -> bool {
     p.0.iter().zip(&l.0).position(|(x, y)| x != y).is_some_and(|i| i % 3 == 2)
 }
 
-/// Whether paragraph `l` comes between paragraphs `a` and `b` (either way round) in document
-/// order, not in another cell of a table row either of them is in (that stands beside it).
-fn between(a: &Path, b: &Path, l: &Path) -> bool {
+/// An intervening line can belong to either endpoint's paragraph when an indent changes
+/// at a wrap. Compare offsets within each path, still excluding cells beside either end.
+fn between(pos: &Pos, target: &LineHit<'_>, line: &LineHit<'_>) -> bool {
+    let Some(end) = target.para.lines.get(target.li) else { return false };
+    let Some(candidate) = line.para.lines.get(line.li) else { return false };
+    let (a, b) = ((&pos.path, pos.off), (target.path, end.start));
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    lo < l && l < hi && !beside(a, l) && !beside(b, l)
+    let at = (line.path, candidate.start);
+    lo < at && at < hi && !beside(&pos.path, line.path) && !beside(target.path, line.path)
 }
 
 /// The position in turned text (a table cell's text direction) of `story` under page point
@@ -888,16 +892,11 @@ impl DocLayout {
         let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir)).collect();
         let across: Vec<&LineHit> = cands.iter().copied().filter(|l| gx >= l.left - 2.0 && gx <= l.right + 2.0).collect();
         let target = match nearest(&across, dir) {
-            // The nearest line across `gx`, unless lines between the caret's paragraph and that
-            // line's in document order come before it on the way: a table row whose cells' text
-            // `gx` misses (left of the table, or in the gap between two cells) is the next line,
-            // as in Word.
+            // Stop at an earlier line in the flow even if the goal misses it, for example
+            // an indented first line or a table row with the goal in a gap between cells.
             Some(t) => {
-                let skipped: Vec<&LineHit> = cands
-                    .iter()
-                    .copied()
-                    .filter(|l| (if dir < 0 { l.top > t.top } else { l.top < t.top }) && between(&pos.path, t.path, l.path))
-                    .collect();
+                let skipped: Vec<&LineHit> =
+                    cands.iter().copied().filter(|l| (if dir < 0 { l.top > t.top } else { l.top < t.top }) && between(pos, t, l)).collect();
                 if skipped.is_empty() { Some(t) } else { in_row(&skipped, gx, dir) }
             }
             None => in_row(&cands, gx, dir),
