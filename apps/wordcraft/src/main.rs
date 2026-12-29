@@ -674,6 +674,23 @@ fn run_with_visible_root_fallback(
     result
 }
 
+/// Keep a hardware preference when the Windows probe enables GL alongside
+/// software DX12. Otherwise leave selection to the operating system.
+fn windows_power_preference(backends: eframe::wgpu::Backends, requested: Option<eframe::wgpu::PowerPreference>) -> eframe::wgpu::PowerPreference {
+    use eframe::wgpu::{Backends, PowerPreference};
+    let fallback = backends.contains(Backends::DX12 | Backends::GL);
+    requested.unwrap_or(if fallback { PowerPreference::HighPerformance } else { PowerPreference::None })
+}
+
+#[test]
+fn windows_power_preference_keeps_the_gl_fallback_over_software_dx12() {
+    use eframe::wgpu::{Backends, PowerPreference};
+    let both = Backends::DX12 | Backends::GL;
+    assert_eq!(windows_power_preference(Backends::DX12, None), PowerPreference::None);
+    assert_eq!(windows_power_preference(both, None), PowerPreference::HighPerformance);
+    assert_eq!(windows_power_preference(both, Some(PowerPreference::LowPower)), PowerPreference::LowPower);
+}
+
 /// Parses the command line, installs logging and the panic hook, restores preferences and window
 /// geometry, opens requested documents or the Start screen, starts the control server when
 /// asked, and runs the eframe event loop.
@@ -849,7 +866,7 @@ fn main() -> eframe::Result {
         // On hybrid Windows laptops eframe's high-performance default can wake the
         // discrete GPU. Leave the choice to Windows unless the user asked otherwise.
         if cfg!(windows) {
-            setup.power_preference = eframe::wgpu::PowerPreference::from_env().unwrap_or_default();
+            setup.power_preference = windows_power_preference(setup.instance_descriptor.backends, eframe::wgpu::PowerPreference::from_env());
         }
         gpu_limits::keep_within_adapter(setup);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
