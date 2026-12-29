@@ -514,6 +514,27 @@ fn search_for(h: &mut egui_kittest::Harness<'static, WordApp>, text: &str) {
     h.run_steps(3);
 }
 
+#[test]
+fn a_long_personal_template_name_wraps_inside_its_card() {
+    fn caption<'a>(shape: &'a egui::Shape, name: &str) -> Option<&'a egui::epaint::TextShape> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == name => Some(t),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| caption(s, name)),
+            _ => None,
+        }
+    }
+
+    let dir = craft_testkit::TempDir::new("wrapped-name").unwrap();
+    let name = "Quarterly planning notes";
+    write_template(&dir.file(&format!("{name}.dotx")).unwrap(), "Meeting plan");
+    let mut h = new_page_harness(Some(dir.path().to_owned()));
+    search_for(&mut h, "Quarterly");
+    let card = h.get_by_label(name).rect();
+    let text = h.output().shapes.iter().find_map(|s| caption(&s.shape, name)).expect("the template name is drawn");
+    assert!(text.galley.rows.len() > 1 && !text.galley.elided, "the whole name fits across lines");
+    assert!(card.contains_rect(text.visual_bounding_rect()), "the name stays on its card");
+}
+
 /// File › New lists the user templates folder's templates under Personal (#2852), by
 /// category; the search covers them; a click makes an untitled document attached to the
 /// template.

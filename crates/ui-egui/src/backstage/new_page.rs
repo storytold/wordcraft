@@ -35,7 +35,7 @@ fn grid(name: Label, wide: u16, high: u16) -> TileGrid<'static, String> {
     TileGrid::<String>::new(name)
         .select(SelectMode::Single)
         .activate(ActivateOn::Click)
-        .caption(CaptionPlace::Below)
+        .caption(CaptionPlace::BelowWrapped)
         .card()
         .aspect(f32::from(wide) / f32::from(high))
         .sizing(Sizing::FillWidth)
