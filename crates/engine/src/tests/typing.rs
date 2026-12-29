@@ -985,6 +985,19 @@ fn double_hyphens_between_digits_make_an_en_dash() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "12–34 2—x x—3 ");
 }
 
+#[test]
+fn tracked_dash_autoformat_preserves_untracked_hyphens() {
+    for original in ["Текст --", "Текст ---", "10--20"] {
+        let mut s = s();
+        run(&mut s, "review.language", json!({"lang":"ru-RU", "default":true}));
+        typ(&mut s, original);
+        run(&mut s, "review.trackChanges", json!({"value":true}));
+        typ(&mut s, " ");
+        run(&mut s, "review.rejectAll", json!({}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), original);
+    }
+}
+
 /// #12285: a Russian dash is complete on the closing space, before the next word.
 #[test]
 fn russian_spaced_dashes_replace_two_or_three_hyphens_on_space() {

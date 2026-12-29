@@ -6,6 +6,8 @@
 
 > **Table insertion update** · 2026-12-19 · Typing in new table cells uses the font and size explicitly set at the insertion point (#11536).
 
+> **Dash update** · 2026-12-29 · Track Changes keeps typed hyphens intact (#12285).
+
 > **Track Changes update** · 2026-12-26 · New hyperlink text and inserted equations carry insertion revisions (#11824).
 
 What Word does when you type, observed black-box (same keystrokes typed into Word and
@@ -305,7 +307,8 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   Between digits, `12--34` becomes `12–34` (`double_hyphens_between_digits_make_an_en_dash`).
   In Russian text, two or three hyphens surrounded by spaces become an em dash as soon
   as the closing space is typed (`russian_spaced_dashes_replace_two_or_three_hyphens_on_space`).
-  These are WordCraft typing rules from #12285.
+  With Track Changes on, WordCraft leaves hyphens as typed so Reject All can restore
+  the original text (`tracked_dash_autoformat_preserves_untracked_hyphens`, #12285).
 - Web addresses become links; following text isn't linked (`web_addresses_become_links`).
 - A hyperlink covers only its own text: typing at either end of it, or after Enter at its end,
   isn't linked; typing inside it is. Linking a whole paragraph doesn't link its mark, so the
@@ -727,6 +730,7 @@ DOCX and Undo/Redo (Leaf #152). No new Word or native UI comparison was run.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-29 | trivial | Dash AutoFormat leaves tracked edits reversible (#12285). |
 | 2026-12-25 | trivial | Track Changes records inserted inline fields (#11824). |
 | 2026-12-19 | minor | AutoCorrect recognizes a word-finishing delimiter delivered in the same IME commit as the word (#11595). |
 | 2026-12-19 | trivial | Insert Table carries the caret’s direct font and size into the new cell marks, including after DOCX reopen (#11536) |

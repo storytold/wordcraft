@@ -154,6 +154,9 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
         && !listed
         && s.prefs.autocorrect.enabled
         && s.prefs.autocorrect.dashes
+        // Dash replacement edits existing runs directly. Keep the typed text
+        // while tracking so rejecting a space also restores the original hyphens.
+        && !s.doc.settings.track_changes
         && dash_autoformat(s).inspect_err(|_| s.autocap = None)?;
     if text == " " && !listed && was_collapsed && s.prefs.autocorrect.enabled && s.prefs.autocorrect.double_space_period {
         double_space_period(s)?;
