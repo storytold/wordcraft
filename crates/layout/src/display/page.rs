@@ -35,7 +35,7 @@ pub fn page_display(doc: &Document, page: &Page, opts: &DisplayOptions) -> Vec<D
     let authors = Authors::new(doc);
     stories_display(doc, &[&page.header[..], &page.footer[..]], None, opts, &authors, ha, &mut out);
     stories_display(doc, &[&page.items[..]], None, opts, &authors, ba, &mut out);
-    body_change_bars(doc, page, &page.items, opts, ba, &mut out);
+    append_change_bars(doc, page, &page.items, opts, ba, &mut out);
     out
 }
 
@@ -78,11 +78,15 @@ impl<'a> ItemDisplay<'a> {
         ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps, turned }
     }
 
-    /// The body's change bars for the whole page. When drawing items separately, set
-    /// `changed_lines` to [`ChangeBar::None`] for those items so each bar is painted only once.
+    /// Change bars for the header, footer and body. Each story starts a separate pass.
+    /// When drawing the items individually, set `changed_lines` to [`ChangeBar::None`]
+    /// so each bar is painted only once.
     pub fn change_bars(&self, opts: &DisplayOptions) -> Vec<Draw> {
+        let (ha, ba) = dimming(opts);
         let mut bars = Vec::new();
-        body_change_bars(self.doc, self.page, &self.page.items, opts, dimming(opts).1, &mut bars);
+        for (items, alpha) in [(&self.page.header, ha), (&self.page.footer, ha), (&self.page.items, ba)] {
+            append_change_bars(self.doc, self.page, items, opts, alpha, &mut bars);
+        }
         bars
     }
 
@@ -105,7 +109,7 @@ impl<'a> ItemDisplay<'a> {
                 // Not one of the page's own items: drawn on its own, as before.
                 stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
             }
-            body_change_bars(self.doc, self.page, items, opts, ba, &mut out);
+            append_change_bars(self.doc, self.page, items, opts, ba, &mut out);
             return out;
         }
         stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
@@ -115,7 +119,7 @@ impl<'a> ItemDisplay<'a> {
             spun(*spin, *rect, std::mem::take(&mut out), &mut turned);
             out = turned;
         }
-        body_change_bars(self.doc, self.page, items, opts, ba, &mut out);
+        append_change_bars(self.doc, self.page, items, opts, ba, &mut out);
         out
     }
 }
@@ -129,7 +133,7 @@ pub fn page_layers(doc: &Document, page: &Page, opts: &DisplayOptions) -> [(f32,
     let authors = Authors::new(doc);
     stories_display(doc, &[&page.header[..], &page.footer[..]], None, opts, &authors, 1.0, &mut hf);
     stories_display(doc, &[&page.items[..]], None, opts, &authors, 1.0, &mut body);
-    body_change_bars(doc, page, &page.items, opts, 1.0, &mut body);
+    append_change_bars(doc, page, &page.items, opts, 1.0, &mut body);
     [(ha, hf), (ba, body)]
 }
 
@@ -139,7 +143,7 @@ fn dimming(opts: &DisplayOptions) -> (f32, f32) {
     (a(opts.dim_header), a(opts.dim_body))
 }
 
-fn body_change_bars(doc: &Document, page: &Page, items: &[Placed], opts: &DisplayOptions, alpha: f32, out: &mut Vec<Draw>) {
+fn append_change_bars(doc: &Document, page: &Page, items: &[Placed], opts: &DisplayOptions, alpha: f32, out: &mut Vec<Draw>) {
     if opts.markup && (opts.revisions.insertions_deletions || opts.revisions.formatting) && opts.revisions.changed_lines != ChangeBar::None {
         change_bars(doc, page, items, &opts.revisions, alpha, out);
     }

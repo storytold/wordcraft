@@ -350,6 +350,7 @@ impl Exporter<'_> {
         let shown = ItemDisplay::new(self.doc, page);
         // A bar can span several separately tagged paragraphs. Paint it once as page decoration.
         let bars = shown.change_bars(&dopts);
+        dopts.revisions.changed_lines = wordcraft_layout::display::ChangeBar::None;
         let page_bounds = kurbo::Rect::new(0.0, 0.0, f64::from(page.w), f64::from(page.h));
         self.at.1 = 0;
         for it in &page.header {
@@ -371,7 +372,6 @@ impl Exporter<'_> {
                 }
             });
         }
-        dopts.revisions.changed_lines = wordcraft_layout::display::ChangeBar::None;
         for (i, it) in page.items.iter().enumerate() {
             self.at.1 = page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1);
             let draws = shown.draws(it, &dopts);

@@ -465,31 +465,42 @@ fn change_bars_span_neighbouring_revisions_in_the_margin() {
 }
 
 #[test]
-fn pdf_change_bars_preserve_header_and_footer_insertions() {
-    use wordcraft_doc::{PartKind, Revision, RevisionKind};
+fn pdf_change_bars_join_insertions_within_each_header_and_footer() {
+    use wordcraft_doc::{PartKind, Path, Revision, RevisionKind, StoryRef};
 
     let mut d = Document::new();
     d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
-    let inserted = |text| para_block(Paragraph::with_text(text, CharProps { ins: Some(0), ..Default::default() }));
-    let header = d.add_part(PartKind::Header, vec![inserted("Header insertion")]);
-    let footer = d.add_part(PartKind::Footer, vec![inserted("Footer insertion")]);
+    let inserted = |text| {
+        let mut p = Paragraph::with_text(text, CharProps { ins: Some(0), ..Default::default() });
+        p.props.space_after = Some(12.0);
+        para_block(p)
+    };
+    let header = d.add_part(PartKind::Header, vec![inserted("First header insertion"), inserted("Second header insertion")]);
+    let footer = d.add_part(PartKind::Footer, vec![inserted("First footer insertion"), inserted("Second footer insertion")]);
     d.last_section.headers.default = Some(header);
     d.last_section.footers.default = Some(footer);
     d.body = vec![para_block(Paragraph::with_text("Unchanged body", CharProps::default()))];
 
-    let bars = |include_markup| {
-        let bytes = export(&d, &PdfOptions { tagged: true, include_markup, compress: false, ..Default::default() }).unwrap();
+    let bars = |doc: &Document, tagged, include_markup| {
+        let bytes = export(doc, &PdfOptions { tagged, include_markup, compress: false, ..Default::default() }).unwrap();
         stroked_segments(&bytes)
             .into_iter()
             .filter(|(a, b, width)| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() > 1.0 && (width - 0.75).abs() < 0.01)
             .collect::<Vec<_>>()
     };
-    let with_markup = bars(true);
-    let [(first, _, _), (second, _, _)] = with_markup.as_slice() else {
-        panic!("expected a bar in both the header and the footer: {with_markup:?}");
+    let joined = bars(&d, true, true);
+    let [(head_start, head_end, _), (foot_start, foot_end, _)] = joined.as_slice() else {
+        panic!("expected one continuous bar per story: {joined:?}");
     };
-    assert!((first.y - second.y).abs() > 1.0);
-    assert!(bars(false).is_empty());
+    assert!((head_start.y - foot_start.y).abs() > (head_end.y - head_start.y).abs().max((foot_end.y - foot_start.y).abs()));
+    assert_eq!(bars(&d, false, true), joined);
+    assert!(bars(&d, true, false).is_empty());
+
+    let plain = Block::Para(Paragraph::with_text("Unchanged header paragraph", CharProps::default()));
+    d.insert_block(StoryRef::Part(header), &Path::top(1), plain).unwrap();
+    let split = bars(&d, true, true);
+    assert_eq!(split.len(), 3, "unchanged header text splits only the header bar: {split:?}");
+    assert_eq!(split.last(), joined.last(), "the continuous footer bar stays intact");
 }
 
 /// #5232: the Track Changes Options colours (blue insertions, red deletions) reach the PDF instead
