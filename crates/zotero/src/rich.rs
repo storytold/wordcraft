@@ -36,6 +36,7 @@ fn style_props(base: &CharProps, src: &CharProps) -> CharProps {
     }
     if src.link.is_some() {
         p.link = src.link.clone();
+        p.link_location = src.link_location.clone();
     }
     p
 }

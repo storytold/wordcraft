@@ -411,6 +411,27 @@ fn toc_complex_field_spanning_paragraphs() {
     assert_eq!(again.body, d.body);
 }
 
+/// #7123: adjacent links into different places in the same document share a URL, not a destination.
+#[test]
+fn hyperlink_locations_survive_a_save() {
+    let body = r#"<w:p>
+        <w:hyperlink r:id="rId5" w:docLocation="intro"><w:r><w:t>Intro</w:t></w:r></w:hyperlink>
+        <w:hyperlink r:id="rId5" w:docLocation="end"><w:r><w:t>End</w:t></w:r></w:hyperlink>
+        <w:hyperlink w:anchor="local"><w:r><w:t>Here</w:t></w:r></w:hyperlink>
+    </w:p>"#;
+    let url = "https://example.org/sample";
+    let d = wordcraft_docx::read(&docx(body, &[("rId5", "hyperlink", url)], &[])).unwrap();
+    let files = unzip(&wordcraft_docx::write(&d).unwrap());
+    let xml = text(&files, "word/document.xml");
+    assert_eq!(attr_values(&xml, "w:hyperlink", "w:docLocation"), ["intro", "end"]);
+    assert_eq!(attr_values(&xml, "w:hyperlink", "w:anchor"), ["local"]);
+    let ids = attr_values(&xml, "w:hyperlink", "r:id");
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        assert_eq!(rel(&text(&files, "word/_rels/document.xml.rels"), &id).1, url);
+    }
+}
+
 #[test]
 fn hyperlink_runs_and_wrappers() {
     let body = r#"

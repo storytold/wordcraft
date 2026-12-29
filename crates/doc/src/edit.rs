@@ -1590,7 +1590,7 @@ impl Document {
             if to == para.len() && (from == 0 || p != a.path) {
                 let style = para.mark.style.clone();
                 f(&mut para.mark);
-                if para.mark.link.take().is_some() {
+                if para.mark.clear_link() {
                     para.mark.style = style.filter(|s| s != "Hyperlink");
                 }
                 // The mark sets an empty paragraph's height and its ¶'s font, and `format` above

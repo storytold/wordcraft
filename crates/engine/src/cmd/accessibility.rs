@@ -346,7 +346,7 @@ impl Checker<'_> {
     /// A hyperlink can cross character-format runs, but a change of target ends it.
     fn links(&mut self, story: StoryRef, path: &Path, para: &Paragraph) {
         let mut end = 0;
-        for runs in para.runs.chunk_by(|a, b| a.props.link == b.props.link) {
+        for runs in para.runs.chunk_by(|a, b| a.props.same_link(&b.props)) {
             let start = end;
             end += runs.iter().map(|run| run.len).sum::<usize>();
             if runs[0].props.link.is_none() || para.text.get(start..end).is_none_or(|text| !text.trim().eq_ignore_ascii_case("click here")) {

@@ -1832,6 +1832,36 @@ fn plain_text_paste_ends_a_pending_hyperlink_at_a_paragraph_break() {
 }
 
 #[test]
+fn a_link_location_belongs_to_its_original_target() {
+    let mut s = typed("SiteInfo");
+    let at = Pos::body(0, 0);
+    s.doc
+        .format_range(&at, &Pos::body(0, 8), &|c| {
+            c.link = Some("https://example.org/old".into());
+            c.link_location = Some("intro".into());
+        })
+        .unwrap();
+    assert!(s.doc.para_at(&at).unwrap().mark.link_location.is_none());
+    s.doc.format_range(&Pos::body(0, 4), &Pos::body(0, 8), &|c| c.link_location = Some("end".into())).unwrap();
+
+    // Typing between two destinations must not extend either one.
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 4)}));
+    typ(&mut s, " ");
+    let p = s.doc.para_at(&at).unwrap();
+    assert!(p.props_of_char(4).link.is_none());
+    assert!(p.props_of_char(4).link_location.is_none());
+    assert_eq!(p.props_of_char(5).link_location.as_deref(), Some("end"));
+
+    run(&mut s, "select.text", json!({"text": "Site"}));
+    run(&mut s, "format.bold", json!({}));
+    assert_eq!(s.doc.para_at(&at).unwrap().props_of_char(0).link_location.as_deref(), Some("intro"));
+    run(&mut s, "insert.link", json!({"url": "https://example.org/new"}));
+    let props = s.doc.para_at(&at).unwrap().props_of_char(0);
+    assert_eq!(props.link.as_deref(), Some("https://example.org/new"));
+    assert_eq!(props.link_location, None);
+}
+
+#[test]
 fn a_link_on_a_selection_shows_the_text_to_display() {
     // Ctrl+K on selected text with a new Text to display: the selection is retyped with it and
     // linked, keeping its formatting; typing after it stays outside the link (as in Word).

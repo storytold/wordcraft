@@ -356,6 +356,9 @@ pub struct CharProps {
     /// Hyperlink target: a URL, or `#bookmark` for an internal link.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    /// Location within the linked document (`w:hyperlink/@w:docLocation`, ECMA-376 §17.16.22).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_location: Option<String>,
     /// Tracked insertion: index into `Document::revisions`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ins: Option<u32>,
@@ -541,11 +544,22 @@ pub struct NumChange {
 }
 
 impl CharProps {
+    /// Runs with the same URL can point to different places in the document.
+    pub fn same_link(&self, other: &Self) -> bool {
+        self.link == other.link && self.link_location == other.link_location
+    }
+
+    /// Remove the destination without changing the style. Return whether there was a link.
+    pub fn clear_link(&mut self) -> bool {
+        self.link_location = None;
+        self.link.take().is_some()
+    }
+
     /// The same formatting outside a hyperlink: no link target, and no "Hyperlink" character
     /// style that came with it. What a paragraph mark or text typed next to a link gets.
     pub fn unlinked(&self) -> CharProps {
         let mut c = self.clone();
-        if c.link.take().is_some() && c.style.as_deref() == Some("Hyperlink") {
+        if c.clear_link() && c.style.as_deref() == Some("Hyperlink") {
             c.style = None;
         }
         c
@@ -584,7 +598,10 @@ impl CharProps {
     }
 
     fn minus_document_marks(&mut self, base: &CharProps) {
-        drop_same_fields!(self, base; link, ins, del, ligatures);
+        if self.same_link(base) {
+            self.clear_link();
+        }
+        drop_same_fields!(self, base; ins, del, ligatures);
     }
 
     /// Apply every `Some` field of `patch` on top of `self`.
@@ -620,7 +637,12 @@ impl CharProps {
     }
 
     fn overlay_document_marks(&mut self, patch: &CharProps) {
-        overlay_fields!(self, patch; link, ins, del, fmt_change, ligatures);
+        // A new target replaces the whole destination, even if it has no location.
+        if patch.link.is_some() {
+            self.link.clone_from(&patch.link);
+            self.link_location.clone_from(&patch.link_location);
+        }
+        overlay_fields!(self, patch; ins, del, fmt_change, ligatures);
     }
     pub fn overlaid(mut self, patch: &CharProps) -> CharProps {
         self.overlay(patch);
@@ -645,6 +667,7 @@ impl CharProps {
     pub fn cleared(&self) -> CharProps {
         CharProps {
             link: self.link.clone(),
+            link_location: self.link_location.clone(),
             ins: self.ins,
             del: self.del,
             fmt_change: self.fmt_change.clone(),
@@ -655,6 +678,6 @@ impl CharProps {
     }
     /// Just the formatting: without the link, revision marks and tracked formatting change.
     pub fn formatting(&self) -> CharProps {
-        CharProps { link: None, ins: None, del: None, fmt_change: None, ..self.clone() }
+        CharProps { link: None, link_location: None, ins: None, del: None, fmt_change: None, ..self.clone() }
     }
 }
