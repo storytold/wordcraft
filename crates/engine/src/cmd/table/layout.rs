@@ -526,7 +526,7 @@ fn with_merge_runs(t: &Table, mut cells: Vec<(usize, usize)>) -> Vec<(usize, usi
 /// The cells across side `i` (top, left, bottom, right) of cell (`r`, `c`) whose facing edge lies
 /// wholly on that line. Above and below, only cells within grid columns `cols` (the selected
 /// block's), so a wider cell's edge beyond the block keeps its line.
-pub(super) fn beside(t: &Table, r: usize, c: usize, i: usize, (g0, g1): (usize, usize)) -> Vec<(usize, usize)> {
+fn beside(t: &Table, r: usize, c: usize, i: usize, (g0, g1): (usize, usize)) -> Vec<(usize, usize)> {
     let Some(row) = t.rows.get(r) else { return Vec::new() };
     match i {
         1 => c.checked_sub(1).map(|p| vec![(r, p)]).unwrap_or_default(),

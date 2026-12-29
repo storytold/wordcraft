@@ -609,6 +609,76 @@ struct Shown {
     inside: [bool; 2],
 }
 
+/// What was edited on the Borders tab, so that another "Apply to" can take it over.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Edits {
+    /// The lines as the target now chosen took them over, or as a setting left them: later edits are what differs.
+    from: LineForm,
+    /// The setting picked last, unless it is Custom, which changes no line by itself.
+    setting: Option<Setting>,
+    /// The sides turned on or off one by one since then.
+    sides: [Option<bool>; 6],
+    style: Option<BorderStyle>,
+    width: Option<f32>,
+    color: Option<String>,
+}
+
+impl Edits {
+    /// Setting `s` was picked, which made the lines `l`.
+    fn pick(&mut self, s: Setting, l: &LineForm) {
+        if s != Setting::Custom {
+            (self.setting, self.sides) = (Some(s), [None; 6]);
+            (self.from.setting, self.from.sides, self.from.partly) = (l.setting, l.sides, l.partly);
+        }
+    }
+
+    /// Takes note of what was edited in `l`, lines around `around`, since the last target change.
+    fn note(&mut self, l: &LineForm, around: Around) {
+        let now = l.sides.iter().zip(&l.partly);
+        let from = self.from.sides.iter().zip(&self.from.partly);
+        for (side, ((now, from), edit)) in now.zip(from).zip(&mut self.sides).enumerate() {
+            if now != from && around.has(side) {
+                *edit = Some(*now.0);
+            }
+        }
+        if l.style != self.from.style {
+            self.style = Some(l.style);
+        }
+        if l.width != self.from.width {
+            self.width = Some(l.width);
+        }
+        if l.color != self.from.color {
+            self.color = Some(l.color.clone());
+        }
+    }
+
+    /// The edits over the lines `l` around `around`.
+    fn over(&mut self, mut l: LineForm, around: Around) -> LineForm {
+        let cells = matches!(around, Around::Cells { .. });
+        match self.setting {
+            Some(Setting::Shadow | Setting::ThreeD) if cells => l.apply_setting(Setting::Box, around),
+            Some(Setting::All) if !cells => l.apply_setting(Setting::Box, around),
+            Some(s) => l.apply_setting(s, around),
+            None => {}
+        }
+        for (side, edit) in self.sides.iter().enumerate().filter(|(side, _)| around.has(*side)) {
+            let now = (l.sides.get(side).copied(), l.partly.get(side).copied());
+            if let Some(on) = *edit
+                && now != (Some(on), Some(false))
+            {
+                l.set_side(side, on);
+            }
+        }
+        l.style = self.style.unwrap_or(l.style);
+        l.width = self.width.unwrap_or(l.width);
+        if let Some(color) = &self.color {
+            l.color.clone_from(color);
+        }
+        self.from = l.clone();
+        l
+    }
+}
+
 /// What the dialog opened over, which [`BordersForm::commands`] compares with.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Basis {
@@ -650,6 +720,8 @@ pub struct BordersForm {
     /// What `read` found. It is constant while the dialog is open.
     #[serde(skip)]
     basis: Box<Basis>,
+    #[serde(skip)]
+    edits: Box<Edits>,
 }
 
 impl BordersForm {
@@ -682,6 +754,7 @@ impl BordersForm {
             fill: basis.shown(fill_to).fill.clone(),
             fill_to,
             palette: Palette::default(),
+            edits: Box::new(Edits { from: basis.shown(to).lines.clone(), ..Edits::default() }),
             basis: Box::new(basis),
         })
     }
@@ -731,43 +804,18 @@ impl BordersForm {
         }
     }
 
-    /// Applies the lines to `to` instead. It takes over the lines `to` has now, except what was edited: which sides
-    /// have a line, as far as `to` has those sides, and the lines' style, colour and width.
+    /// Applies the lines to `to` instead. It takes over the lines `to` has now, except what was edited under any target
+    /// so far: the sides, as far as `to` has them, and the lines' style, colour and width.
     fn set_to(&mut self, to: ApplyTo) {
-        let was = self.basis.shown(self.to).lines.clone();
         let of_text = |to: ApplyTo| matches!(to, ApplyTo::Paragraph | ApplyTo::Text);
         // Paragraph and Text both show the paragraph's lines.
         let same = self.to == to || (of_text(self.to) && of_text(to));
+        if !same {
+            self.edits.note(&self.para, self.around());
+        }
         self.to = to;
-        if same {
-            return;
-        }
-        let mine = std::mem::replace(&mut self.para, self.basis.shown(to).lines.clone());
-        if mine.style != was.style {
-            self.para.style = mine.style;
-        }
-        if mine.width != was.width {
-            self.para.width = mine.width;
-        }
-        if mine.color != was.color {
-            self.para.color = mine.color;
-        }
-        if (mine.setting, mine.sides, mine.partly) == (was.setting, was.sides, was.partly) {
-            return;
-        }
-        let around = self.around();
-        let cells = matches!(around, Around::Cells { .. });
-        match mine.setting {
-            // Sides ticked one by one: the others stay as `to` has them.
-            Setting::Custom => {
-                let edited = mine.sides.iter().zip(&mine.partly).zip(was.sides.iter().zip(&was.partly)).enumerate();
-                for (side, ((on, _), _)) in edited.filter(|(side, (mine, was))| mine != was && around.has(*side)) {
-                    self.para.set_side(side, *on);
-                }
-            }
-            Setting::Shadow | Setting::ThreeD if cells => self.para.apply_setting(Setting::Box, around),
-            Setting::All if !cells => self.para.apply_setting(Setting::Box, around),
-            setting => self.para.apply_setting(setting, around),
+        if !same {
+            self.para = self.edits.over(self.basis.shown(to).lines.clone(), self.around());
         }
     }
 
@@ -804,8 +852,17 @@ impl BordersForm {
 }
 
 /// Setting, style, colour and width on the left; the sample with its side toggles on the right. `around` is what the
-/// borders go around.
-fn lines(ui: &mut Ui, key: &'static str, l: &mut LineForm, around: Around, fill: Option<Rgb>, palette: &Palette, asks: &mut Vec<Asks>) {
+/// borders go around. Returns the setting when one was picked.
+fn lines(
+    ui: &mut Ui,
+    key: &'static str,
+    l: &mut LineForm,
+    around: Around,
+    fill: Option<Rgb>,
+    palette: &Palette,
+    asks: &mut Vec<Asks>,
+) -> Option<Setting> {
+    let mut picked = None;
     Row::new().show(ui, |ui, _| {
         Stack::new().show(ui, |ui, _| {
             let settings = if matches!(around, Around::Cells { .. }) { &CELL_SETTINGS[..] } else { &SETTINGS[..] };
@@ -813,6 +870,7 @@ fn lines(ui: &mut Ui, key: &'static str, l: &mut LineForm, around: Around, fill:
             let current = settings.iter().position(|(s, _)| *s == l.setting).unwrap_or(0);
             if let Some((setting, _)) = radios(ui, word(tl!("Setting:")), &names, current).and_then(|at| settings.get(at)) {
                 l.apply_setting(*setting, around);
+                picked = Some(*setting);
             }
         });
         Stack::new().show(ui, |ui, _| {
@@ -848,6 +906,7 @@ fn lines(ui: &mut Ui, key: &'static str, l: &mut LineForm, around: Around, fill:
             }
         });
     });
+    picked
 }
 
 impl WordForm for BordersForm {
@@ -871,7 +930,9 @@ impl WordForm for BordersForm {
         match self.tab {
             0 => {
                 let around = self.around();
-                lines(ui, "para", &mut self.para, around, fill, &palette, asks);
+                if let Some(setting) = lines(ui, "para", &mut self.para, around, fill, &palette, asks) {
+                    self.edits.pick(setting, &self.para);
+                }
                 if let Some(to) = self.pick_target(ui, self.to) {
                     self.set_to(to);
                 }
@@ -900,6 +961,7 @@ impl WordForm for BordersForm {
 
     fn keep_on_set(&mut self, before: &Self) {
         self.basis = before.basis.clone();
+        self.edits = before.edits.clone();
         // A new target takes over its own lines and fill, as when it is picked in the dialog.
         let (to, fill_to) = (self.to, self.fill_to);
         (self.to, self.fill_to) = (before.to, before.fill_to);
@@ -1157,6 +1219,35 @@ mod tests {
         for line in [first.top, first.right].map(Option::unwrap_or_default) {
             assert_eq!((line.color, line.style, line.width), (Rgb::parse("C00000"), BorderStyle::Dashed, 3.0));
         }
+    }
+
+    /// #2428: unticking the only line of a cell takes that line off the table too, but no other, unlike None.
+    #[test]
+    fn unticking_a_cells_only_line_keeps_the_tables_other_lines() {
+        use egui::accesskit::Role;
+        for (role, name, inside_and_bottom) in [(Role::CheckBox, "Top", true), (Role::RadioButton, "None", false)] {
+            let mut h = open_in_table("borders", 3, &[json!({"applyTo": "cells", "sides": {"top": {}}})]);
+            press(&mut h, Role::RadioButton, "Cell");
+            press(&mut h, role, name);
+            press(&mut h, Role::RadioButton, "Table");
+            press(&mut h, Role::Button, "OK");
+            let lines = cell_lines(h.state());
+            assert_eq!([lines[0][0], lines[1][0]], [false; 2], "{name}: the table has no top line");
+            assert_eq!([lines[2][2], lines[5][0], lines[5][2], lines[5][3]], [inside_and_bottom; 4], "{name}: {lines:?}");
+        }
+    }
+
+    /// #2428: a picked colour stays picked when a target in between has that colour already.
+    #[test]
+    fn a_picked_colour_passes_through_a_target_that_has_it() {
+        let red = json!({"color": "C00000"});
+        let mut h = open_in_table("borders", 2, &[json!({"applyTo": "cells", "sides": {"top": red, "left": red, "bottom": red, "right": red}})]);
+        let id = h.state().dialog_host.open_dialogs().pop().expect("the dialog is open").id;
+        h.state_mut().dialog_host.get_mut_by_id::<FormHost<BordersForm>>(id).expect("the form is hosted").form_mut().para.color = "C00000".into();
+        press(&mut h, egui::accesskit::Role::RadioButton, "Cell");
+        press(&mut h, egui::accesskit::Role::RadioButton, "Table");
+        let form = h.state_mut().dialog_host.get_mut_by_id::<FormHost<BordersForm>>(id).expect("the form is hosted").form_mut();
+        assert_eq!(form.para.color, "C00000");
     }
 
     /// #2428: an agent that only turns to another tab or target has edited nothing, so OK changes nothing.

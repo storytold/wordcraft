@@ -113,6 +113,19 @@ fn a_line_over_half_of_a_merged_cell_reads_as_partial() {
 }
 
 #[test]
+fn a_wider_cells_line_shows_on_the_cells_below_it() {
+    let mut s = doc(None);
+    set(&mut s, "table", &json!({}));
+    crate::cmd::table::select_range(&mut s, StoryRef::Body, &Path(vec![0]), (0, 0), (0, 1)).unwrap();
+    s.run("table.merge", &json!({})).unwrap();
+    let Some(Block::Table(t)) = s.doc.body.get_mut(0).map(Arc::make_mut) else { panic!("the table") };
+    let line = Border { style: BorderStyle::Single, width: 1.0, color: None, space: 0.0 };
+    t.rows[0].cells[0].props.borders.get_or_insert_default().bottom = Some(line);
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 1, 0, 0]), 0));
+    assert!(block_lines(&s, false).unwrap().lines.top.is_some());
+}
+
+#[test]
 fn a_merged_cell_has_no_line_between_its_rows() {
     let mut s = doc(Some("TableGrid"));
     crate::cmd::table::select_range(&mut s, StoryRef::Body, &Path(vec![0]), (0, 1), (0, 0)).unwrap();

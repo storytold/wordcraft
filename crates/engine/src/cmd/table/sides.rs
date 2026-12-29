@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::cells::{cell, in_one_table};
-use super::layout::{BlockCell, beside, block_cells, set_block_lines, side};
+use super::layout::{BlockCell, block_cells, set_block_lines, side};
 use super::{Border, BorderStyle, Borders, CmdError, CmdResult, Session, Table, Value, grid_cols, sel_result};
 use crate::CellRange;
 use crate::cmd::para::border_side;
@@ -114,6 +114,26 @@ fn merged_below(t: &Table, r: usize, c: usize) -> bool {
     below.is_some_and(|x| x.props.vmerge == wordcraft_doc::props::VMerge::Continue)
 }
 
+/// The cells across side `i` (top, left, bottom, right) of cell (`r`, `c`), also those that reach past it.
+fn facing(t: &Table, r: usize, c: usize, i: usize) -> Vec<(usize, usize)> {
+    let row = match i {
+        0 => r.checked_sub(1),
+        2 => Some(r + 1),
+        _ => Some(r),
+    };
+    let Some((r2, cells)) = row.and_then(|r2| Some((r2, &t.rows.get(r2)?.cells))) else { return Vec::new() };
+    let (a, z) = grid_cols(t, r, c);
+    let meets = |c2: usize| match i {
+        1 => c2 + 1 == c,
+        3 => c2 == c + 1,
+        _ => {
+            let (a2, z2) = grid_cols(t, r2, c2);
+            a2 <= z && z2 >= a
+        }
+    };
+    (0..cells.len()).filter(|&c2| meets(c2)).map(|c2| (r2, c2)).collect()
+}
+
 /// The lines a block of cells shows, for Borders and Shading.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BlockLines {
@@ -136,7 +156,7 @@ pub fn block_lines(s: &Session, whole: bool) -> Option<BlockLines> {
     let line = |r: usize, c: usize, i: usize| side(&resolved.of(r, c), i).filter(Border::is_visible);
     // A side shows the cell's own line, or those the cells across it draw there, which can differ.
     let shown = |r: usize, c: usize, i: usize| {
-        let across = || beside(t, r, c, i, range.cols).into_iter().map(|(r, c)| line(r, c, (i + 2) % 4)).collect::<Vec<_>>();
+        let across = || facing(t, r, c, i).into_iter().map(|(r, c)| line(r, c, (i + 2) % 4)).collect::<Vec<_>>();
         match line(r, c, i) {
             None => Some(across()).filter(|x| !x.is_empty()).unwrap_or_else(|| vec![None]),
             own => vec![own],
