@@ -23,10 +23,10 @@ done
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/../nightly-common.sh"
 . "$HERE/nightly-lib.sh"
-[[ "$(uname -s)" == Darwin && "$(uname -m)" == "$(mac_nightly_cpu "$ARCH")" ]] || {
-  echo 'nightly packaging needs a native macOS runner for --arch aarch64 or x86_64' >&2
-  exit 2
-}
+CPU="$(mac_nightly_cpu "$ARCH")" || mac_nightly_die 'expected --arch aarch64 or x86_64'
+[[ "$(uname -s)" == Darwin && "$(uname -m)" == "$CPU" &&
+   "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1 ]] ||
+  mac_nightly_die 'use a native Mac matching the nightly architecture'
 nightly_refuse_signing_env
 nightly_init macos "$ARCH" "$ARCH-apple-darwin"
 # Keep in sync with LSMinimumSystemVersion in Info.plist.in (as package.sh).

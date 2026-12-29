@@ -501,5 +501,31 @@ class Build(unittest.TestCase):
                 self.assertNotIn("cargo", [call[0] for call in f.calls()])
 
 
+
+class SplitMacArchitecture(unittest.TestCase):
+    def test_each_asset_maps_to_its_exact_cpu(self):
+        lib = Path(__file__).with_name("nightly-lib.sh")
+        for arch, cpu in (("aarch64", "arm64"), ("x86_64", "x86_64")):
+            with self.subTest(arch=arch):
+                asset = f"wordcraft-{VERSION}-macos-{arch}-nightly.zip"
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; mac_nightly_version_from_asset "$2"; mac_nightly_cpu "$3"',
+                     "bash", str(lib), asset, arch], check=True, capture_output=True, text=True,
+                )
+                self.assertEqual(result.stdout.splitlines(), [VERSION, cpu])
+
+    def test_signer_rejects_crossed_archive_and_requested_architecture(self):
+        sign = Path(__file__).with_name("nightly-sign.sh")
+        for requested, actual in (("aarch64", "x86_64"), ("x86_64", "aarch64")):
+            with self.subTest(requested=requested):
+                asset = f"/wordcraft-{VERSION}-macos-{actual}-nightly.zip"
+                result = subprocess.run(
+                    ["bash", str(sign), "--arch", requested, "--input", asset,
+                     "--output", "/tmp" + asset], capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("archive architecture differs from --arch", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
