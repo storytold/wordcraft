@@ -28,6 +28,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui, mut centre: impl FnMut(&mut Ui, &mut
         (env.direction.is_rtl(), env.tokens.size)
     };
     let open = open(app);
+    let window = app.windows.shown();
     let requests = {
         let cell = RefCell::new(&mut *app);
         let mut content = Content { app: &cell, rtl, size };
@@ -36,9 +37,15 @@ pub fn show(app: &mut WordApp, ui: &mut Ui, mut centre: impl FnMut(&mut Ui, &mut
             .show(ui, |ui, cx| centre(ui, cx, &mut cell.borrow_mut()))
             .requests
     };
+    // A body can open another window during the pass; the requests belong to the window that drew the panes.
+    let shown = app.windows.shown();
+    if requests.is_empty() || !app.enter_window(window) {
+        return;
+    }
     for request in requests {
         apply(app, request, rtl);
     }
+    app.enter_window(shown);
 }
 
 /// Run a request from the pane area through the pane's commands and the UI preferences.

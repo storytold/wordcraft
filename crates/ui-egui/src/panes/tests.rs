@@ -223,6 +223,34 @@ fn host_pane_docks_beside_the_document_and_closes() {
     assert!(h.query_by_label("From the host").is_none());
 }
 
+/// A close goes to the window that drew the pane, also when the pane's body opens another window in the same pass.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn host_pane_closes_in_its_own_window() {
+    use egui_kittest::kittest::Queryable;
+    const PANE: super::HostPane = super::HostPane {
+        title: "Reports",
+        body: |app, ui| {
+            if ui.input(|i| i.pointer.any_released()) {
+                app.new_window();
+                app.host_pane = Some(PANE);
+            }
+        },
+    };
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("")), crate::Services::default());
+    app.host_pane = Some(PANE);
+    let mut h = pane_harness(app);
+    let first = h.state().windows.shown();
+    h.get_by_role_and_label(egui::accesskit::Role::Group, "Reports").get_by_label("Close").click();
+    h.run_steps(3);
+    let app = h.state_mut();
+    let second = app.windows.shown();
+    assert_ne!(first, second, "the body opened a window");
+    assert!(app.host_pane.is_some(), "the new window keeps its pane");
+    assert!(app.enter_window(first));
+    assert!(app.host_pane.is_none(), "the pane closed in the window that drew it");
+}
+
 /// Every pane's body fits a pane at its narrowest body width: button rows wrap and fields narrow. Restrict
 /// Editing shows its style list and password fields.
 #[test]
