@@ -706,6 +706,8 @@ fn selection_bar_drag_and_wheel_scroll_does_not_snap_back() {
     a.run("text.insert", json!({"text": "After figure"})).unwrap();
     a.run("view.commentsPane", json!({"value": false})).unwrap();
     a.run("view.zoom", json!({"value": 75})).unwrap();
+    // Start on page 0 so the initial scroll places the page-0/page-1 boundary on screen.
+    a.session.sel = wordcraft_engine::Selection::caret(prev_p0.clone());
     a.ui.animations = crate::theme::Animations::Off;
 
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1000.0, 680.0)).with_step_dt(1.0 / 60.0).build_ui_state(
