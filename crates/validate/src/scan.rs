@@ -1058,10 +1058,8 @@ pub(crate) fn decode_strict_owned(mut bytes: Vec<u8>) -> Result<DecodedXml, (Dec
                     let fallback_err = err.utf8_error();
                     let raw = err.into_bytes();
                     let utf8_err = raw.get(residual_bom_len..).and_then(|s| std::str::from_utf8(s).err()).unwrap_or(fallback_err);
-                    let doctype = raw
-                        .get(..fallback_err.valid_up_to())
-                        .and_then(|prefix| std::str::from_utf8(prefix).ok())
-                        .and_then(doctype_in_prolog);
+                    let doctype =
+                        raw.get(..fallback_err.valid_up_to()).and_then(|prefix| std::str::from_utf8(prefix).ok()).and_then(doctype_in_prolog);
                     Err((DecodeError::Malformed(format!("invalid UTF-8: {utf8_err}")), doctype))
                 }
             }

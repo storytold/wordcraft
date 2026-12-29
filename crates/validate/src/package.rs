@@ -5412,4 +5412,113 @@ mod tests {
         assert!(dir.names.is_empty() && dir.decoded_names.is_empty());
         assert!(central_directory(&mut reader, 0, &selection_at(0, 1_000_001)).unwrap().is_none(), "count above the cap is rejected");
     }
+
+    #[test]
+    fn archive_reader_seek_keeps_buffer_across_entries_and_crosses_windows() {
+        use std::cell::Cell;
+        use std::io::Write;
+        use std::rc::Rc;
+
+        struct CountingReader {
+            data: Rc<std::cell::RefCell<Vec<u8>>>,
+            pos: usize,
+            reads: Rc<Cell<usize>>,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.set(self.reads.get() + 1);
+                let data = self.data.borrow();
+                let avail = data.len().saturating_sub(self.pos);
+                let n = avail.min(buf.len());
+                buf[..n].copy_from_slice(&data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        impl Seek for CountingReader {
+            fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+                let len = self.data.borrow().len() as u64;
+                let target: i128 = match style {
+                    SeekFrom::Start(n) => i128::from(n),
+                    SeekFrom::End(off) => i128::from(len) + i128::from(off),
+                    SeekFrom::Current(off) => i128::from(self.pos as u64) + i128::from(off),
+                };
+                if target < 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "negative seek"));
+                }
+                self.pos = (target as usize).min(len as usize);
+                Ok(self.pos as u64)
+            }
+        }
+
+        let build_zip = |items: &[(String, Vec<u8>)]| {
+            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for (name, bytes) in items {
+                w.start_file(name, opts).unwrap();
+                w.write_all(bytes).unwrap();
+            }
+            w.finish().unwrap().into_inner()
+        };
+
+        // 1. Small archive fitting inside a single 64 KiB buffer: scanning the central directory
+        // and reading every entry must not refill the buffer once per entry or CD record.
+        let entry_count = 20usize;
+        let small_items: Vec<(String, Vec<u8>)> = (0..entry_count).map(|i| (format!("part_{i:02}.bin"), vec![i as u8; 64])).collect();
+        let small_zip = build_zip(&small_items);
+        assert!(small_zip.len() < STREAM_BUF_BYTES);
+        let reads = Rc::new(Cell::new(0));
+        let data = Rc::new(std::cell::RefCell::new(small_zip.clone()));
+        let mut file_reader = ArchiveReader::from_source(ArchiveSource::File(BoundedFile::from_custom(
+            Box::new(CountingReader { data: Rc::clone(&data), pos: 0, reads: Rc::clone(&reads) }),
+            small_zip.len() as u64,
+        )));
+        let mut bytes_zip = zip::ZipArchive::new(ArchiveReader::Bytes(Cursor::new(&small_zip))).unwrap();
+        let mut file_zip = zip::ZipArchive::new(&mut file_reader).unwrap();
+        for i in 0..entry_count {
+            let (mut expected, mut actual) = (Vec::new(), Vec::new());
+            bytes_zip.by_index(i).unwrap().read_to_end(&mut expected).unwrap();
+            file_zip.by_index(i).unwrap().read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, expected, "entry {i} mismatch");
+        }
+        drop(file_zip);
+        let small_reads = reads.get();
+        assert!(
+            small_reads * 4 < entry_count,
+            "expected buffered seeks to avoid per-entry and per-CD-record refills across {entry_count} entries, got {small_reads} reads"
+        );
+
+        // 2. Archive larger than 64 KiB: seeks that cross buffer window boundaries (forward and
+        // backward) must agree byte-for-byte with an in-memory reader.
+        let large_items: Vec<(String, Vec<u8>)> = vec![
+            ("first.bin".to_string(), (0u8..=255).cycle().take(50 * 1024).collect()),
+            ("middle.bin".to_string(), (17u8..=255).cycle().take(55 * 1024).collect()),
+            ("last.bin".to_string(), (99u8..=255).cycle().take(50 * 1024).collect()),
+        ];
+        let large_zip = build_zip(&large_items);
+        assert!(large_zip.len() > STREAM_BUF_BYTES * 2);
+        let large_reads = Rc::new(Cell::new(0));
+        let large_data = Rc::new(std::cell::RefCell::new(large_zip.clone()));
+        let mut large_file_reader = ArchiveReader::from_source(ArchiveSource::File(BoundedFile::from_custom(
+            Box::new(CountingReader { data: Rc::clone(&large_data), pos: 0, reads: Rc::clone(&large_reads) }),
+            large_zip.len() as u64,
+        )));
+        let mut large_bytes_zip = zip::ZipArchive::new(ArchiveReader::Bytes(Cursor::new(&large_zip))).unwrap();
+        let mut large_file_zip = zip::ZipArchive::new(&mut large_file_reader).unwrap();
+        for i in [2usize, 0, 1, 2, 0] {
+            let (mut expected, mut actual) = (Vec::new(), Vec::new());
+            large_bytes_zip.by_index(i).unwrap().read_to_end(&mut expected).unwrap();
+            large_file_zip.by_index(i).unwrap().read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, expected, "large entry {i} mismatch");
+        }
+        drop(large_file_zip);
+        let mut tail_expected = [0u8; 4];
+        let mut tail_actual = [0u8; 4];
+        let tail_off = (large_zip.len() - 22) as u64;
+        assert_eq!(ArchiveReader::Bytes(Cursor::new(&large_zip)).read_exact_at(tail_off, &mut tail_expected).unwrap(), Some(()));
+        assert_eq!(large_file_reader.read_exact_at(tail_off, &mut tail_actual).unwrap(), Some(()));
+        assert_eq!(tail_actual, tail_expected);
+    }
 }

@@ -12591,16 +12591,27 @@ mod budget_tests {
         assert_eq!(r4.verdict, Verdict::Fail, "{r4:?}");
         assert!(r4.findings.iter().any(|f| f.rule == "PKG-NOT-ZIP"), "{r4:?}");
 
-        // 4. Encrypted CFB payload from disk.
+        // 4. Encrypted CFB payload from disk (intact >= 8-byte EncryptedPackage stream -> Incomplete
+        //    with upstream encrypted note; short < 8-byte stream -> Fail / PKG-NOT-ZIP).
+        use std::io::Write as _;
         let mut cursor = std::io::Cursor::new(Vec::new());
         {
             let mut cf = cfb::CompoundFile::create(&mut cursor).unwrap();
-            cf.create_stream("EncryptedPackage").unwrap();
+            cf.create_stream("EncryptedPackage").unwrap().write_all(&[7u8; 64]).unwrap();
         }
         let r5 = assert_path_matches_bytes(&dir, "encrypted-cfb", &cursor.into_inner(), Limits::default());
         assert_eq!(r5.verdict, Verdict::Incomplete, "{r5:?}");
         assert!(r5.findings.is_empty(), "{r5:?}");
-        assert!(r5.coverage_notes.iter().any(|n| n.contains("password-protected")), "{r5:?}");
+        assert!(r5.coverage_notes.iter().any(|n| n == "the file is encrypted (an encrypted package); its contents were not examined"), "{r5:?}");
+
+        let mut short_cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut cf = cfb::CompoundFile::create(&mut short_cursor).unwrap();
+            cf.create_stream("EncryptedPackage").unwrap().write_all(&[7u8; 7]).unwrap();
+        }
+        let r5_short = assert_path_matches_bytes(&dir, "encrypted-cfb-short", &short_cursor.into_inner(), Limits::default());
+        assert_eq!(r5_short.verdict, Verdict::Fail, "{r5_short:?}");
+        assert!(r5_short.findings.iter().any(|f| f.rule == "PKG-NOT-ZIP"), "{r5_short:?}");
 
         // 5. Trailing nested ZIP (exercises disputed-footer competing_footers_unreachable on File).
         let inner = tiny_zip(&[("a.txt", b"hello".to_vec())]);
@@ -12626,7 +12637,154 @@ mod budget_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// M3 regression: multiple referenced mismatched media with non-alphabetical names, a usable
+    /// Deliberate integration parity: verify streaming `validate_path` matches `validate_bytes`
+    /// across upstream encrypted-package completeness/directory-cut shapes (#10723/#12171),
+    /// residual-BOM decoding and UTF-8-declaring-UTF-16 disagreement (#11849/#12180, including H5
+    /// unconventional XML), and core-properties timestamp classification (#11849).
+    #[test]
+    fn streaming_path_matches_bytes_for_upstream_encrypted_bom_and_coreprops_integration() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-integ-{}-{}", std::process::id(), 10776));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Encrypted packages: V3/V4 intact (with & without EncryptionInfo), cut stream,
+        //    cut directory mid-entry, cut directory between entries, and intact unpadded directory.
+        let build_cfb = |version: craft_cfb::Version, streams: &[&str]| -> Vec<u8> {
+            let mut w = craft_cfb::Writer::new(version);
+            for &name in streams {
+                let len = if name == "EncryptedPackage" { 8192 } else { 12 };
+                w.stream(craft_cfb::Writer::ROOT, name, vec![7; len]).unwrap();
+            }
+            w.finish()
+        };
+        let mut v4_dir_last = build_cfb(craft_cfb::Version::V4, &["EncryptedPackage", "EncryptionInfo"]);
+        let ss = 4096usize;
+        let read_u32 = |f: &[u8], at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
+        let put_u32 = |f: &mut [u8], at: usize, v: u32| f[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let fat_off = |f: &[u8], s: u32| (read_u32(f, 76) as usize + 1) * ss + s as usize * 4;
+        let old_dir = read_u32(&v4_dir_last, 48);
+        let new_dir = (v4_dir_last.len() / ss - 1) as u32;
+        let dir_start = v4_dir_last.len();
+        v4_dir_last.extend_from_within((old_dir as usize + 1) * ss..(old_dir as usize + 2) * ss);
+        let next_dir = read_u32(&v4_dir_last, fat_off(&v4_dir_last, old_dir));
+        let old_fat = fat_off(&v4_dir_last, old_dir);
+        let new_fat = fat_off(&v4_dir_last, new_dir);
+        put_u32(&mut v4_dir_last, new_fat, next_dir);
+        put_u32(&mut v4_dir_last, old_fat, craft_cfb::FREESECT);
+        put_u32(&mut v4_dir_last, 48, new_dir);
+
+        let intact_v3 = build_cfb(craft_cfb::Version::V3, &["EncryptedPackage", "EncryptionInfo"]);
+        let intact_rm = build_cfb(craft_cfb::Version::V3, &["EncryptedPackage"]);
+        let intact_unpadded = v4_dir_last[..dir_start + 3 * 128].to_vec();
+        let cut_mid_entry = v4_dir_last[..dir_start + 2 * 128 + 64].to_vec();
+        let cut_between_entries = v4_dir_last[..dir_start + 2 * 128].to_vec();
+        let cut_stream = intact_v3[..intact_v3.len() - 512].to_vec();
+
+        for (label, bytes, expect_incomplete) in [
+            ("cfb-intact-v3", &intact_v3, true),
+            ("cfb-intact-rm", &intact_rm, true),
+            ("cfb-intact-unpadded-v4", &intact_unpadded, true),
+            ("cfb-cut-mid-entry-v4", &cut_mid_entry, false),
+            ("cfb-cut-between-entries-v4", &cut_between_entries, false),
+            ("cfb-cut-stream-v3", &cut_stream, false),
+        ] {
+            let rep = assert_path_matches_bytes(&dir, label, bytes, Limits::default());
+            if expect_incomplete {
+                assert_eq!(rep.verdict, Verdict::Incomplete, "{label}: {rep:?}");
+                assert!(
+                    rep.coverage_notes.iter().any(|n| n == "the file is encrypted (an encrypted package); its contents were not examined"),
+                    "{label}: {rep:?}"
+                );
+            } else {
+                assert_eq!(rep.verdict, Verdict::Fail, "{label}: {rep:?}");
+                assert!(rep.findings.iter().any(|f| f.rule == "PKG-NOT-ZIP"), "{label}: {rep:?}");
+            }
+        }
+
+        // 2. Residual-BOM UTF-8 error index + DOCTYPE recovery and UTF-8 declaring UTF-16
+        //    (both `.xml` and H5 unconventional XML part).
+        let ct_h5 = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/weird.dat" ContentType="application/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let utf16_decl_xml = r#"<?xml version="1.0" encoding="UTF-16"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#;
+        let bom = [0xEFu8, 0xBB, 0xBF];
+        for count in 0..=2 {
+            let mut doc_bytes = bom.repeat(count);
+            doc_bytes.extend_from_slice(utf16_decl_xml.as_bytes());
+            let zip = tiny_zip(&[("[Content_Types].xml", content_types()), ("_rels/.rels", package_rels()), ("word/document.xml", doc_bytes)]);
+            let rep = assert_path_matches_bytes(&dir, &format!("utf8-decl-utf16-bom{count}"), &zip, Limits::default());
+            assert_eq!(rep.verdict, Verdict::Incomplete, "bom={count}: {rep:?}");
+            assert!(
+                rep.coverage_notes
+                    .iter()
+                    .any(|n| n
+                        == "word/document.xml declares UTF-16 but its bytes were decoded as UTF-8; the encoding disagreement could not be graded"),
+                "bom={count}: {rep:?}"
+            );
+        }
+        // H5 unconventional XML part declaring UTF-16 over UTF-8 with double BOM.
+        let mut h5_bytes = bom.repeat(2);
+        h5_bytes.extend_from_slice(br#"<?xml version="1.0" encoding="utf-16le"?><root/>"#);
+        let h5_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct_h5),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/weird.dat", h5_bytes),
+        ]);
+        let h5_rep = assert_path_matches_bytes(&dir, "h5-utf8-decl-utf16", &h5_zip, Limits::default());
+        assert_eq!(h5_rep.verdict, Verdict::Incomplete, "{h5_rep:?}");
+        assert!(
+            h5_rep
+                .coverage_notes
+                .iter()
+                .any(|n| n == "word/weird.dat declares UTF-16 but its bytes were decoded as UTF-8; the encoding disagreement could not be graded"),
+            "{h5_rep:?}"
+        );
+
+        // Double-BOM malformed UTF-8 reports error index against counted prefix and recovers DOCTYPE.
+        let doctype_prefix = b"<!DOCTYPE w:document [<!ENTITY a \"x\">]>";
+        let mut bad_utf8 = bom.repeat(2);
+        bad_utf8.extend_from_slice(doctype_prefix);
+        bad_utf8.push(0xFF);
+        let bad_zip = tiny_zip(&[("[Content_Types].xml", content_types()), ("_rels/.rels", package_rels()), ("word/document.xml", bad_utf8)]);
+        let bad_rep = assert_path_matches_bytes(&dir, "double-bom-bad-utf8-doctype", &bad_zip, Limits::default());
+        assert!(bad_rep.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "{bad_rep:?}");
+        let expected_idx = format!("index {}", doctype_prefix.len());
+        assert!(bad_rep.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.message.contains(&expected_idx)), "{bad_rep:?}");
+
+        // 3. Core-properties timestamp check on unconventional-name target via H5 reload.
+        let core_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{}" Target="docProps/core.bin"/></Relationships>"#,
+            package::CORE_PROPERTIES_REL_TYPE
+        )
+        .into_bytes();
+        let ct_core = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/docProps/core.bin" ContentType="application/octet-stream"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let bad_core = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        )
+        .as_bytes()
+        .to_vec();
+        let core_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct_core),
+            ("_rels/.rels", core_rels),
+            ("word/document.xml", document()),
+            ("docProps/core.bin", bad_core),
+        ]);
+        let core_rep = assert_path_matches_bytes(&dir, "coreprops-h5-refusal", &core_zip, Limits::default());
+        assert_eq!(core_rep.verdict, Verdict::Fail, "{core_rep:?}");
+        assert!(core_rep.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{core_rep:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     /// alternate Warning, and multiple deferred TIFF outcomes (`Limited`, `MalformedOrCyclic` with
     /// and without a branch bound) stream through one open reader, preserving exact finding grades,
     /// deferred continuation priority, and full coverage-note sequence across path and bytes.
