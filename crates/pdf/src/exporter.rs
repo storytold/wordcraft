@@ -146,7 +146,8 @@ impl Exporter<'_> {
         }
         let v = build_vector(bytes).map(Arc::new);
         if v.is_none() {
-            log::warn!("PDF: metafile `{key}` could not be read");
+            // The key comes from the document: quoted and escaped, it stays one log record.
+            log::warn!("PDF: metafile {key:?} could not be read");
         }
         // Kept for the pages that draw it again while the cache has room; past that it is parsed
         // again when it is next drawn, rather than every metafile's geometry piling up.
@@ -170,7 +171,7 @@ impl Exporter<'_> {
         }
         let img = self.doc.media.get(key).and_then(|d| load_image(d, fx));
         if img.is_none() {
-            log::warn!("PDF: picture `{key}` could not be decoded");
+            log::warn!("PDF: picture {key:?} could not be decoded");
         }
         self.images.insert(cache_key, img.clone());
         img

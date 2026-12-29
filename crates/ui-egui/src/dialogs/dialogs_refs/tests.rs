@@ -264,6 +264,43 @@ fn cross_reference_dialog_lists_targets_and_inserts_a_ref_field() {
     assert_eq!(CrossRefForm::read(&a, "table").params(), None);
 }
 
+/// The dialog stays beside the document: editing the heading that is picked keeps that target
+/// picked, and a target that is gone leaves the first one picked.
+#[test]
+fn cross_reference_dialog_keeps_the_picked_heading_when_its_text_is_edited() {
+    let mut a = app("Alpha\nBeta\nGamma\nSee ");
+    for word in ["Alpha", "Beta", "Gamma"] {
+        a.run("select.text", json!({"text": word})).unwrap();
+        a.run("styles.apply", json!({"style": "Heading 1"})).unwrap();
+    }
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("insert.crossReference", json!({})).unwrap();
+    assert_eq!(form::<CrossRefForm>(&a).targets, ["Alpha", "Beta", "Gamma"]);
+    a.dialog_host.get_mut::<FormHost<CrossRefForm>>().expect("the dialog is open").form_mut().selected = Some(1);
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    // Typing in the picked heading changes its text, not which target is picked.
+    h.state_mut().run("select.text", json!({"text": "Beta"})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "Beta two"})).unwrap();
+    h.run_steps(4);
+    let f = form::<CrossRefForm>(h.state());
+    assert_eq!(f.targets, ["Alpha", "Beta two", "Gamma"]);
+    assert_eq!(f.selected, Some(1));
+    assert_eq!(f.params().unwrap()["target"], "Beta two");
+    // Another heading edited: the picked one stays.
+    h.state_mut().run("select.text", json!({"text": "Gamma"})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "Gamma two"})).unwrap();
+    h.run_steps(4);
+    assert_eq!(form::<CrossRefForm>(h.state()).selected, Some(1));
+}
+
 /// #2940: a label made with Insert Caption › New Label is a Reference type of the
 /// Cross-reference dialog, whether the document has a caption with it yet or came with one.
 #[test]
