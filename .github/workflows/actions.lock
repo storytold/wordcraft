@@ -3,7 +3,12 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/ci.yml': []
+    '.github/workflows/cache-prune.yml':
+        - 'step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a'
+        - 'storytold/craft-common-actions@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9'
+    '.github/workflows/ci.yml':
+        - 'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
+        - 'storytold/craft-common-actions@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9'
     '.github/workflows/freebsd.yml': []
     '.github/workflows/house-rules.yml': []
     '.github/workflows/lockfile.yml':
@@ -15,6 +20,8 @@ workflows:
         - 'step-security/dtolnay-rust-toolchain@v1.0.0'
         - 'step-security/harden-runner@v2.22.4'
         - 'storytold/craft-common-actions@main'
+    '.github/workflows/nightly-cache-cleanup.yml':
+        - 'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
     '.github/workflows/nightly-dispatch.yml': []
     '.github/workflows/nightly-sign.yml': []
     '.github/workflows/nightly.yml': []
@@ -48,11 +55,26 @@ dependencies:
         commit: 'sha1-8dd607977d06adf4ed49b190381e74c17a9dd25f'
         owner_id: 88700172
         repo_id: 1249865941
+    'step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a':
+        ref: 'v2.22.4'
+        commit: 'sha1-1d88384fd173af6ecb012dfd0264a306b711241a'
+        owner_id: 88700172
+        repo_id: 422287306
+    'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab':
+        ref: 'v2.24.0'
+        commit: 'sha1-a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
+        owner_id: 88700172
+        repo_id: 422287306
     'step-security/harden-runner@v2.22.4':
         ref: 'v2.22.4'
         commit: 'sha1-1d88384fd173af6ecb012dfd0264a306b711241a'
         owner_id: 88700172
         repo_id: 422287306
+    'storytold/craft-common-actions@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9':
+        ref: 'main'
+        commit: 'sha1-b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9'
+        owner_id: 76897702
+        repo_id: 1414429108
     'storytold/craft-common-actions@main':
         ref: 'main'
         commit: 'sha1-5c71663506ffb2aaf218dc05d647a940d797e06f'
