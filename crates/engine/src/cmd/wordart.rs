@@ -265,7 +265,9 @@ fn text_width(s: &Session, text: &str, size: f32, bold: bool) -> f32 {
 /// Whether `insert.wordArt` with `v` styles the selected text instead of adding a box.
 pub(super) fn styles_selection(s: &Session, v: &Value) -> bool {
     let wants_box = v.get("text").is_some_and(|t| !t.is_null()) || p::str(v, "transform").is_some_and(|t| t != "none");
-    !wants_box && !s.sel.is_collapsed() && super::objects::object_selection(s).is_none()
+    // A selected empty cell's corners are the same place, but it is a selection, not a caret.
+    let selected = !s.sel.is_collapsed() || s.cell_range().is_some();
+    !wants_box && selected && super::objects::object_selection(s).is_none()
 }
 
 /// `insert.wordArt`: a floating text box without fill or line, its text in a WordArt style (and

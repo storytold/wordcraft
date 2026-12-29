@@ -141,8 +141,10 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         return result(s);
     }
     // The proofing language goes on the block's pieces and leaves the block as it is, like character
-    // formatting. A block without text takes it at its corner, like any other edit.
-    let marks_block = id == "review.language" && super::format::column_rows(s).is_some();
+    // formatting. A block without text takes it at its corner, like any other edit. Styling the
+    // selected text with Decorative Text is formatting too.
+    let marks_block = id == "review.language" && super::format::column_rows(s).is_some()
+        || id == "insert.wordArt" && super::wordart::styles_selection(s, v);
     if matches!(id, "caret.set" | "select.collapse") || (mutates && !marks_block && !id.starts_with("format.") && !id.starts_with("para.")) {
         s.column_mode = false;
     }
@@ -212,8 +214,6 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         "format.clear" => per_row(s, |s, _| super::format::clear(s, true), v, &segs),
         "format.changeCase" | "format.resetChar" => per_row(s, run, v, &segs),
         _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" || marks_block => run(s, v),
-        // Styling the selected text is formatting too, so it keeps the block.
-        "insert.wordArt" if super::wordart::styles_selection(s, v) => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
             // A paste that replaces a block of words keeps what is around them, as it does for

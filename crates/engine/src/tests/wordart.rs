@@ -289,6 +289,25 @@ fn decorative_text_on_a_column_selection_styles_each_row() {
 }
 
 #[test]
+fn decorative_text_keeps_column_mode_on() {
+    let mut s = Session::new(Document::from_text("AB\nAB"));
+    run(&mut s, "select.column", json!({"on": true}));
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 1)}));
+    run(&mut s, "insert.wordArt", json!({"style": "gradient"}));
+    assert!(s.column_mode, "the arrow keys still extend the block");
+}
+
+#[test]
+fn decorative_text_on_a_selected_empty_cell_adds_no_box() {
+    let mut s = Session::new(Document::new());
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "table.selectCell", json!({}));
+    run(&mut s, "insert.wordArt", json!({"style": "gradient"}));
+    assert!(s.doc.parts.is_empty(), "no text box is inserted");
+    assert!(s.doc.para_at(&s.sel.focus).unwrap().mark.text_effects.is_some(), "the cell's text takes the style");
+}
+
+#[test]
 fn decorative_text_on_selected_text_is_refused_when_formatting_is_protected() {
     let mut d = Document::new();
     d.body = vec![para_block(Paragraph::with_text("Title here", CharProps::default()))];
