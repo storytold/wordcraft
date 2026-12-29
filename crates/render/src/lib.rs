@@ -21,7 +21,7 @@ mod media;
 #[cfg(test)]
 use media::{CACHE_BYTES, MediaCache, OVERSIZED_GLYPHS_NOTED, cacheable, decode_pixmap_within, note_oversized_glyphs, shrink};
 pub use media::{decode_pixmap, decode_pixmap_fx, image_size, metafile_size};
-use media::{draw_page_picture, draw_vector, lock, pixmap_for, premul_pixmap, vector_for};
+use media::{draw_page_picture, draw_vector, lock, pixmap_for, placed_for, premul_pixmap, vector_for, vectors};
 
 mod color_glyph;
 pub mod icon_lib;
@@ -34,7 +34,9 @@ pub fn default_threads() -> u16 {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::available_parallelism().map(|n| (n.get().saturating_sub(1)).clamp(1, 8) as u16).unwrap_or(2)
+        // Read once: asking the OS on every render costs a few cgroup file reads.
+        static N: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        *N.get_or_init(|| std::thread::available_parallelism().map(|n| (n.get().saturating_sub(1)).clamp(1, 8) as u16).unwrap_or(2))
     }
 }
 
@@ -385,8 +387,10 @@ fn raster_page(doc: &Document, page: &Page, size: (u16, u16), view: Affine, opts
     if let Some(wm) = &doc.settings.watermark {
         draw_watermark(&mut ctx, view, page, wm, opts);
     }
+    let layers = page_layers(doc, page, &opts.display);
+    let _decoded = media::prefetch(doc, &layers, view, &visible);
     // A dimmed layer is drawn whole, then faded once, so its overlaps don't darken.
-    for (alpha, items) in page_layers(doc, page, &opts.display) {
+    for (alpha, items) in layers {
         let faded = alpha < 1.0 && !items.is_empty();
         if faded {
             ctx.push_opacity_layer(alpha);
@@ -573,12 +577,16 @@ fn draw_watermark(ctx: &mut RenderContext, view: Affine, page: &Page, wm: &wordc
 
 /// Does `view` map page points to device pixels without rotation, skew or mirroring, scaling both
 /// axes alike? Only then do hinted outlines (made on the pixel grid) line up with the screen.
-/// "Alike" allows the two axes a fifth of a percent apart: a page raster made to fill a whole
-/// number of pixels each way ([`render_area_to`]) is scaled that little differently across and
-/// down (a pixel in some two thousand), and is as upright as any.
-fn is_upright(view: Affine) -> bool {
+/// A page fitted by [`render_area_to`] can differ from a uniformly scaled page by one pixel on
+/// each axis. Allow those rounding errors in opposite directions, keeping the usual 0.2% tolerance
+/// for large pages and capping it at 2% so a tiny crop cannot hide a real stretch.
+fn is_upright(view: Affine, (w, h): (u16, u16)) -> bool {
     let [a, b, c, d, e, f] = view.as_coeffs();
-    [a, b, c, d, e, f].iter().all(|v| v.is_finite()) && b == 0.0 && c == 0.0 && a > 0.0 && (a - d).abs() <= a * 2e-3
+    if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) || b != 0.0 || c != 0.0 || a <= 0.0 || d <= 0.0 {
+        return false;
+    }
+    let rounding = a / f64::from(w) + d / f64::from(h);
+    (a - d).abs() <= rounding.clamp(a * 2e-3, a * 2e-2)
 }
 
 /// How far, in device pixels, macOS-style font smoothing pushes each side of a glyph outline out
@@ -788,7 +796,7 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
             stroke_segment(ctx, (x0, y0, x1, y1), (-nx, -ny));
         }
         _ => {
-            let (st, off) = match snap_rule(fr.view, (x0, y0, x1, y1), w) {
+            let (st, off) = match snap_rule(fr.view, (ctx.width(), ctx.height()), (x0, y0, x1, y1), w) {
                 // The width is across the rule: in points by the scale that way.
                 Some((w_px, off)) => (kurbo::Stroke { width: w_px / rule_scale(fr.view, y0 == y1), ..st }, off),
                 None => (st, (0.0, 0.0)),
@@ -803,8 +811,8 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
 /// width covers the same number of pixels at any zoom (#5967). Returns the stroke width in device
 /// pixels and the offset, in points, that moves the line onto the snapped spot; `None` for slanted
 /// lines or a view that rotates or skews.
-fn snap_rule(view: Affine, (x0, y0, x1, y1): (f64, f64, f64, f64), width: f64) -> Option<(f64, (f64, f64))> {
-    if !is_upright(view) {
+fn snap_rule(view: Affine, raster: (u16, u16), (x0, y0, x1, y1): (f64, f64, f64, f64), width: f64) -> Option<(f64, (f64, f64))> {
+    if !is_upright(view, raster) {
         return None;
     }
     let [_, _, _, _, tx, ty] = view.as_coeffs();
@@ -876,7 +884,7 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     // Hinted outlines are in device pixels, and a snapped baseline is a row of them: only for an
     // upright, unmirrored, evenly scaled view (not rotated text boxes), where the pixel grid
     // lines up with the glyphs.
-    let upright = is_upright(view);
+    let upright = is_upright(view, (ctx.width(), ctx.height()));
     let hint_ppem = (opts.hinting && !colour && upright).then_some(ppem as f32);
     let snap = opts.baseline_snap && upright;
     // The outline strokes in device pixels, for the hinted outlines.
@@ -1077,11 +1085,13 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     if !r.overlaps(*fr.visible) {
         return;
     }
-    if let Some(v) = vector_for(doc, media) {
-        draw_vector(ctx, &v, &r, crop, *alpha, view);
+    let vector_cache = vectors();
+    if let Some(v) = vector_for(vector_cache, doc, media) {
+        let items = placed_for(vector_cache, doc, media, &v, &r, crop);
+        draw_vector(ctx, &v, &r, &items, *alpha, view);
         return;
     }
-    let pm = match pixmap_for(doc, media, *fx) {
+    let pm = match pixmap_for(doc, media, *fx, media::picture_need(&r, *crop, view)) {
         Ok(pm) => pm,
         Err(refusal) => {
             ctx.set_transform(view);
@@ -1094,7 +1104,8 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
             return;
         }
     };
-    let (pw, ph) = (pm.width().max(1) as f64, pm.height().max(1) as f64);
+    // Samples of the picture's own extent: a partial last sample covers less than a full one.
+    let (pw, ph) = pm.extent();
     let [cl, ct, vis_w, vis_h] = wordcraft_layout::crop_window(*crop);
     let sx = r.width() / (pw * vis_w);
     let sy = r.height() / (ph * vis_h);
@@ -1106,7 +1117,7 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         ctx.push_opacity_layer(alpha);
     }
     ctx.set_paint(vello_cpu::Image {
-        image: vello_cpu::ImageSource::Pixmap(pm),
+        image: vello_cpu::ImageSource::Pixmap(Arc::clone(&pm.pixmap)),
         sampler: peniko::ImageSampler::default().with_quality(peniko::ImageQuality::Medium),
     });
     ctx.set_paint_transform(Affine::translate((r.x0 - cl * pw * sx, r.y0 - ct * ph * sy)) * Affine::scale_non_uniform(sx, sy));
@@ -1531,3 +1542,6 @@ mod cache_tests;
 
 #[cfg(test)]
 mod fill_alpha_tests;
+
+#[cfg(test)]
+mod test_log;

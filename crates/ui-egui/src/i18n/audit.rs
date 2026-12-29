@@ -331,7 +331,7 @@ impl<'a> Exempt<'a> {
             || plain == "CONFIDENTIAL" // the watermark dialog's text: document content, kept as typed
             || plain == "Figure 1" // the caption dialog's sample: the label goes into the document as is
             || clock_text(plain) // the Date and Time preview: formatted from the clock
-            || plain.starts_with("egui PERF WARNING:") // framework diagnostic, not application interface text
+            || crate::dialogs_insert::is_date_time_preset_picture(plain) // exact Word pictures are document input, not labels
             || is_url(plain) // a link is data, not wording
     }
 }
@@ -392,7 +392,9 @@ fn runtime_data_is_exempt_and_wording_is_not() {
     }
     assert!(exempt.allows(&app, "https://github.com/storytold/wordcraft/releases"));
     assert!(!exempt.allows(&app, "Download the newest release"), "an unwrapped sentence is reported");
-    assert!(exempt.allows(&app, "egui PERF WARNING: request_discard has been called 3 frames in a row"));
+    // Only a raw diagnostic is filtered during collection. Removing a translated label can
+    // expose the same prefix in application text that still needs translation.
+    assert!(!exempt.allows(&app, "⟦Details⟧ egui PERF WARNING: Try again"));
     assert!(!exempt.allows(&app, "Performance warnings should be translated"));
     assert!(!exempt.allows(&app, "See https://example.com now"), "a sentence with a link is not a link");
     assert!(!exempt.allows(&app, "11/22/1999 5:28:50 PM"), "a time before the audit began is not the preview");
@@ -414,10 +416,12 @@ fn runtime_data_is_exempt_and_wording_is_not() {
 }
 
 /// Fails on interface text drawn without going through the catalog, listed per UI state, and
-/// prints the missing-translation report (`report_catalog_gaps`). `cargo xtask i18n-report` runs it
-/// with `--nocapture`; `cargo xtask test` and `ci` run it that way instead of in the main test run.
-/// It can also run with the other tests: input is synthetic and timed by `TIME`, Read Aloud never
-/// starts a speech thread, and process-wide names other tests change are gathered every frame.
+/// prints the missing-translation report (`report_catalog_gaps`). `cargo xtask test` and `ci` run it
+/// with the other tests, where nextest's `ci` profile starts it first and shows its report; `cargo
+/// xtask i18n-report` runs it alone. It is safe beside other tests: input is synthetic and timed by
+/// `TIME`, Read Aloud never starts a speech thread, process-wide names other tests change are
+/// gathered every frame, and the tests that set Language packs wait while it checks the page that
+/// lists them.
 #[test]
 fn untranslated_interface_text() {
     let ctx = crate::test_harness::context();
@@ -445,6 +449,11 @@ fn untranslated_interface_text() {
     }
     for pane in wordcraft_engine::cmd::options::PANES {
         let _ = app.run("ui.backstage", json!({"value": true, "page": "options", "pane": pane}));
+        // Options › Language lists the installed Language packs, which belong to the process, by their
+        // own names, and the check leaves out the names of the packs that it finds. The tests that set
+        // packs must not take them away in between (#11881).
+        let _turn =
+            (pane == "language").then(|| crate::language_packs::tests::BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let drawn = frame(&ctx, &mut app);
         record(&app, &format!("File › Options › {pane}"), drawn);
     }
@@ -524,7 +533,7 @@ fn untranslated_interface_text() {
     let _ = app.run("ui.tab", json!({"tab": "Chart Design"}));
     let drawn = frame(&ctx, &mut app);
     record(&app, "tab Chart Design", drawn);
-    for name in ["chartData", "changeChartType", "insertChart"] {
+    for name in ["chartData", "chartTitle", "changeChartType", "insertChart"] {
         let _ = app.run("ui.dialog", json!({"name": name}));
         let drawn = frame(&ctx, &mut app);
         record(&app, &format!("dialog {name}"), drawn);
@@ -577,8 +586,8 @@ fn untranslated_interface_text() {
     assert!(found.is_empty(), "{} interface texts skip translation (wrap them in tl!):\n{report}", found.len());
 }
 
-/// The missing-translation report (craft-i18n's S3; `cargo xtask i18n-report`, part of `cargo xtask
-/// ci`): the embedded catalogs' problems (the crate's `check_all`), and per language the interface
+/// The missing-translation report (craft-i18n's S3; `cargo xtask i18n-report` prints it alone, `cargo
+/// xtask ci` with the other tests): the embedded catalogs' problems (the crate's `check_all`), and per language the interface
 /// strings with no translation (the missing bucket, which translators fill in craft-i18n) and those
 /// whose translation is the English itself (kept English, not counted as translated). A missing
 /// translation falls back to English, so the report never fails; without embedded catalogs

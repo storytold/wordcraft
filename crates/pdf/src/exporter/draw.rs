@@ -1,23 +1,103 @@
 use super::text::GlyphPaint;
 use super::{
-    Draw, Exporter, Fill, FillRule, LineCap, LineJoin, LineStyle, PathBuilder, Rect, Rgb, ShapeKind, Size, Stroke, StrokeDash, Surface, Transform,
-    append_path, fill, grown, krilla, norm, ok, paint_fill, pdf_line_cap, rect_path, rgb, shape_effects, shape_path, vector_picture,
+    ContentTag, Draw, Exporter, Fill, FillRule, LineCap, LineJoin, LineStyle, PathBuilder, Rect, Rgb, Role, ShapeKind, Size, SpanTag, Stroke,
+    StrokeDash, Surface, Transform, append_path, fill, grown, krilla, norm, ok, paint_fill, pdf_line_cap, rect_path, rgb, shape_effects, shape_path,
+    vector_picture,
 };
 use wordcraft_doc::picfx::PicFx;
 
+pub(super) struct TextClip<'a> {
+    rect: kurbo::Rect,
+    transform: kurbo::Affine,
+    parent: Option<&'a TextClip<'a>>,
+}
+
+impl<'a> TextClip<'a> {
+    pub(super) fn new(rect: &Rect, transform: kurbo::Affine, parent: Option<&'a Self>) -> Self {
+        let [x0, y0, x1, y1] = [rect.x, rect.y, rect.right(), rect.bottom()].map(f64::from);
+        Self { rect: kurbo::Rect::new(x0, y0, x1, y1), transform, parent }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TextFrame<'a> {
+    /// The transform from local drawing coordinates to the layout page.
+    transform: kurbo::Affine,
+    paragraph: Option<usize>,
+    turned: bool,
+    clip: Option<&'a TextClip<'a>>,
+}
+
+impl<'a> TextFrame<'a> {
+    fn new(paragraph: Option<usize>, clip: Option<&'a TextClip<'a>>) -> Self {
+        Self { transform: kurbo::Affine::IDENTITY, paragraph, turned: false, clip }
+    }
+
+    fn inside(self, matrix: [f32; 6]) -> Self {
+        Self { transform: self.transform * kurbo::Affine::new(matrix.map(f64::from)), ..self }
+    }
+
+    pub(super) fn project_link(self, mut rect: kurbo::Rect) -> Option<(kurbo::Rect, Option<krilla::geom::Quadrilateral>)> {
+        // In the glyphs' frame a cell's clip follows the same surrounding rotation as its text.
+        // Intersect before taking the page bounding box, so a rotated box cannot restore hidden text.
+        let to_text = self.transform.inverse();
+        let mut clip = self.clip;
+        while let Some(active) = clip {
+            rect = rect.intersect((to_text * active.transform).transform_rect_bbox(active.rect));
+            if rect.is_zero_area() {
+                return None;
+            }
+            clip = active.parent;
+        }
+        let [a, b, c, d, ..] = self.transform.as_coeffs();
+        // A right-angle rotation from the display list can carry f32 trigonometric roundoff.
+        let axis_aligned = b.abs().max(c.abs()) < 1e-6 || a.abs().max(d.abs()) < 1e-6;
+        let quad = (!axis_aligned).then(|| {
+            // Preserve the clipped rectangle's four corners so a neighboring diagonal link
+            // cannot claim the empty area of its bounding box. Krilla maps these to PDF space.
+            let mut corners = [(rect.x0, rect.y1), (rect.x1, rect.y1), (rect.x1, rect.y0), (rect.x0, rect.y0)];
+            if self.transform.determinant() < 0.0 {
+                corners.swap(0, 1);
+                corners.swap(2, 3);
+            }
+            krilla::geom::Quadrilateral(corners.map(|corner| {
+                let p = self.transform * kurbo::Point::from(corner);
+                krilla::geom::Point::from_xy(p.x as f32, p.y as f32)
+            }))
+        });
+        Some((self.transform.transform_rect_bbox(rect), quad))
+    }
+}
+
+fn has_linked_glyphs(draw: &Draw) -> bool {
+    match draw {
+        Draw::Glyphs { link, .. } => link.is_some(),
+        Draw::Clip { items, .. } | Draw::Rotated { items, .. } | Draw::Turned { items, .. } => items.iter().any(has_linked_glyphs),
+        _ => false,
+    }
+}
+
+pub(super) fn has_turned_link(draw: &Draw) -> bool {
+    match draw {
+        Draw::Turned { items, .. } => items.iter().any(has_linked_glyphs),
+        Draw::Clip { items, .. } | Draw::Rotated { items, .. } => items.iter().any(has_turned_link),
+        _ => false,
+    }
+}
+
 impl Exporter<'_> {
-    pub(super) fn draw_glyphs_item(&mut self, s: &mut Surface, d: &Draw, para_tag: Option<usize>) {
+    fn draw_glyphs_item(&mut self, s: &mut Surface, d: &Draw, para_tag: Option<usize>, turn: Option<TextFrame<'_>>) {
         let Draw::Glyphs { face, size, glyphs, color, alpha, synth_bold, synth_italic, text, link, ranges, x_scale, .. } = d else {
             return;
         };
         let paint = GlyphPaint { color: *color, alpha: *alpha, bold: *synth_bold, italic: *synth_italic };
-        match glyphs.first().map(|g| g.1).filter(|_| x_scale.is_finite() && *x_scale > 0.0 && (x_scale - 1.0).abs() > 1e-4) {
+        let scale = if x_scale.is_finite() && *x_scale > 0.0 && (x_scale - 1.0).abs() > 1e-4 { *x_scale } else { 1.0 };
+        match glyphs.first().map(|g| g.1).filter(|_| scale != 1.0) {
             // Scaled letters (`w:w`): drawn stretched across from the run's start, their
             // positions brought back so the stretch puts each where the layout has it.
             Some(x0) => {
-                let k = *x_scale;
-                let moved: Vec<(u32, f32, f32)> = glyphs.iter().map(|&(g, x, y)| (g, x0 + (x - x0) / k, y)).collect();
-                s.push_transform(&Transform::from_row(k, 0.0, 0.0, 1.0, x0 * (1.0 - k), 0.0));
+                let moved: Vec<(u32, f32, f32)> = glyphs.iter().map(|&(g, x, y)| (g, x0 + (x - x0) / scale, y)).collect();
+                s.push_transform(&Transform::from_row(scale, 0.0, 0.0, 1.0, x0 * (1.0 - scale), 0.0));
                 self.glyphs(s, (face, *size), &moved, paint, (text, ranges), para_tag);
                 s.pop();
             }
@@ -26,22 +106,57 @@ impl Exporter<'_> {
         if self.opts.links
             && let Some(l) = link
         {
-            self.link_rect(face, *size, glyphs, l);
+            self.link_rect(face, *size, glyphs, l, turn, scale);
         }
+    }
+
+    pub(super) fn draw_line_glyphs(&mut self, s: &mut Surface, d: &Draw, idx: usize, turn: Option<TextFrame<'_>>) {
+        if self.opts.tagged && self.opts.links && matches!(d, Draw::Glyphs { link: Some(_), .. }) {
+            self.last_link = None;
+            let id = s.start_tagged(ContentTag::Span(SpanTag::empty()));
+            self.draw_glyphs_item(s, d, None, turn);
+            s.end_tagged();
+            self.attach_para_link(idx, id);
+        } else {
+            self.draw_glyphs_item(s, d, Some(idx), turn);
+        }
+    }
+
+    pub(super) fn draw_linked_turn(&mut self, s: &mut Surface, d: &Draw, idx: usize, clip: Option<&TextClip<'_>>) {
+        let paragraph = self.opts.tagged.then_some(idx);
+        self.draw_in_frame(s, d, Some(TextFrame::new(paragraph, clip)));
+    }
+
+    pub(super) fn draw(&mut self, s: &mut Surface, d: &Draw) {
+        self.draw_in_frame(s, d, None);
     }
 
     /// Paint one display item on the PDF surface in its current point-coordinate system.
     /// Nested clips and turns are pushed and popped around their child items. Shape and path
     /// outlines set their own dash and cap state, then clear their fill and stroke; ink retains
     /// round caps independently of the optional shape-outline setting.
-    pub(super) fn draw(&mut self, s: &mut Surface, d: &Draw) {
+    fn draw_in_frame(&mut self, s: &mut Surface, d: &Draw, frame: Option<TextFrame<'_>>) {
+        let paragraph = frame.and_then(|frame| frame.paragraph);
+        if let Some(idx) = paragraph
+            && !matches!(d, Draw::Glyphs { .. } | Draw::Clip { .. } | Draw::Turned { .. } | Draw::Rotated { .. })
+        {
+            self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d));
+            return;
+        }
         match d {
             Draw::Figure { draws, .. } => {
                 for d in draws {
                     self.draw(s, d);
                 }
             }
-            Draw::Glyphs { .. } => self.draw_glyphs_item(s, d, None),
+            Draw::Glyphs { .. } => {
+                let turn = frame.filter(|frame| frame.turned);
+                if let Some(idx) = paragraph {
+                    self.draw_line_glyphs(s, d, idx, turn);
+                } else {
+                    self.draw_glyphs_item(s, d, None, turn);
+                }
+            }
             Draw::Fill { rect, color, alpha, .. } => {
                 if let Some(p) = rect_path(rect) {
                     s.set_stroke(None);
@@ -169,10 +284,13 @@ impl Exporter<'_> {
             }
             Draw::Mark { .. } | Draw::MarkText { .. } => {}
             Draw::Clip { rect, items } => {
-                let Some(clip) = rect_path(rect) else { return };
-                s.push_clip_path(&clip, &FillRule::NonZero);
+                let Some(path) = rect_path(rect) else { return };
+                s.push_clip_path(&path, &FillRule::NonZero);
+                let parent = frame.unwrap_or(TextFrame::new(None, None));
+                let clip = TextClip::new(rect, parent.transform, parent.clip);
+                let frame = self.opts.links.then_some(TextFrame { clip: Some(&clip), ..parent });
                 for it in items {
-                    self.draw(s, it);
+                    self.draw_in_frame(s, it, frame);
                 }
                 s.pop();
             }
@@ -182,8 +300,12 @@ impl Exporter<'_> {
                 }
                 let [a, b, c, d, e, f] = Draw::turn_matrix(*turn, *x, *y);
                 s.push_transform(&Transform::from_row(a, b, c, d, e, f));
+                let frame = self.opts.links.then(|| {
+                    let frame = frame.unwrap_or(TextFrame::new(None, None)).inside([a, b, c, d, e, f]);
+                    TextFrame { turned: true, ..frame }
+                });
                 for it in items {
-                    self.draw(s, it);
+                    self.draw_in_frame(s, it, frame);
                 }
                 s.pop();
             }
@@ -193,8 +315,9 @@ impl Exporter<'_> {
                 }
                 let [a, b, c, d, e, f] = spin.matrix(*cx, *cy);
                 s.push_transform(&Transform::from_row(a, b, c, d, e, f));
+                let frame = self.opts.links.then(|| frame.unwrap_or(TextFrame::new(None, None)).inside([a, b, c, d, e, f]));
                 for it in items {
-                    self.draw(s, it);
+                    self.draw_in_frame(s, it, frame);
                 }
                 s.pop();
             }

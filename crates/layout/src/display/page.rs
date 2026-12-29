@@ -574,10 +574,16 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
                 },
                 &mut items,
             );
-            // Link areas are axis-aligned page rectangles: turned text gets none.
-            for d in &mut items {
-                if let Draw::Glyphs { link, .. } = d {
-                    *link = None;
+            // PDF projects text links from turned table cells into page coordinates.
+            let turned_cell = path
+                .cell()
+                .and_then(|(table, row, cell)| doc.table(*story, &table)?.rows.get(row)?.cells.get(cell))
+                .is_some_and(|cell| cell.props.text_direction.is_turned());
+            if !turned_cell {
+                for d in &mut items {
+                    if let Draw::Glyphs { link, .. } = d {
+                        *link = None;
+                    }
                 }
             }
             if *turn == TextDirection::Down {

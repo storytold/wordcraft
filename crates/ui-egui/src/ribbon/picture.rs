@@ -19,10 +19,6 @@ use super::{WordApp, json};
 use crate::colors::Target;
 use crate::undo_marks::apply_edits;
 
-/// Icons for Picture Format's Adjust and Picture Styles buttons, each distinct so they can be
-/// told apart at a glance (#9232).
-const ADJUST_AND_STYLE_ICONS: [&str; 5] = ["darkMode", "colors", "watermark", "styles", "borders"];
-
 /// Fills the Picture Format tab's Adjust, Picture Styles, Accessibility (Alt Text), Arrange and Size groups.
 pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let primary_picture = super::has_picture_selected(&app.session);
@@ -32,7 +28,7 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         };
         menu_button(
             ui,
-            stacked("Corrections", ADJUST_AND_STYLE_ICONS[0], "Brightness, contrast and sharpness"),
+            stacked("Corrections", "pictureCorrections", "Brightness, contrast and sharpness"),
             tl!("Corrections"),
             Some("picture.corrections"),
             |ui, _| {
@@ -46,7 +42,7 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 MenuItem::command(CommandRef::with_params("picture.corrections", json!({"sharpen": -40.0}))).label(tl!("Soften")).show(ui);
             },
         );
-        menu_button(ui, stacked("Color", ADJUST_AND_STYLE_ICONS[1], "Saturation and recolor"), tl!("Color"), Some("picture.color"), |ui, _| {
+        menu_button(ui, stacked("Color", "pictureColor", "Saturation and recolor"), tl!("Color"), Some("picture.color"), |ui, _| {
             for (l, v) in [("Full Saturation 100%", 100.0), ("Muted 50%", 50.0), ("Gray 0%", 0.0), ("Vivid 200%", 200.0)] {
                 MenuItem::command(CommandRef::with_params("picture.color", json!({"mode": "saturation", "saturation": v}))).label(tl!(l)).show(ui);
             }
@@ -64,7 +60,7 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
         menu_button(
             ui,
-            stacked("Transparency", ADJUST_AND_STYLE_ICONS[2], "Picture transparency"),
+            stacked("Transparency", "pictureTransparency", "Picture transparency"),
             tl!("Transparency"),
             Some("picture.transparency"),
             |ui, _| {
@@ -101,10 +97,8 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
     });
     row.group(RibbonGroup::new("picture.styles", tl!("Picture Styles"), IconId::new("wordcraft.more").into()), |ui| {
-        let styles = Button::new(tl!("Styles"))
-            .icon(IconId::new(ADJUST_AND_STYLE_ICONS[3]))
-            .tooltip(tl!("Frames and effects"))
-            .arrangement(Arrangement::Stacked);
+        let styles =
+            Button::new(tl!("Styles")).icon(IconId::new("pictureStyles")).tooltip(tl!("Frames and effects")).arrangement(Arrangement::Stacked);
         menu_button(ui, styles, tl!("Styles"), Some("picture.style"), |ui, _| {
             for (l, s) in [
                 ("Simple Frame", "simpleFrame"),
@@ -116,8 +110,7 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 MenuItem::command(CommandRef::with_params("picture.style", json!({"style": s}))).label(tl!(l)).show(ui);
             }
         });
-        let border =
-            Button::new(tl!("Border")).icon(IconId::new(ADJUST_AND_STYLE_ICONS[4])).tooltip(tl!("Picture border")).arrangement(Arrangement::Stacked);
+        let border = Button::new(tl!("Border")).icon(IconId::new("borders")).tooltip(tl!("Picture border")).arrangement(Arrangement::Stacked);
         menu_button(ui, border, tl!("Border"), Some("picture.border"), |ui, _| {
             for (l, w) in [("Thin", 2), ("Medium", 4), ("Thick", 8)] {
                 MenuItem::command(CommandRef::with_params("picture.border", json!({"width": w}))).label(tl!(l)).show(ui);
@@ -259,13 +252,18 @@ mod tests {
         let mut shapes = Vec::new();
         collect_shapes(&h.output().shapes, &mut shapes);
 
+        let adjust_rect = h.query_all(By::new().label("Adjust")).next().expect("missing Adjust group").rect();
+
         let mut seen = HashSet::new();
-        for label in ["Corrections", "Color", "Transparency", "Reset", "Styles", "Border"] {
-            let node = h
+        for (label, in_adjust) in
+            [("Corrections", true), ("Color", true), ("Transparency", true), ("Reset", true), ("Styles", false), ("Border", false)]
+        {
+            let matches: Vec<_> = h
                 .query_all(By::new().role(egui::accesskit::Role::Button).label(label))
-                .next()
-                .unwrap_or_else(|| panic!("missing Picture Format button `{label}`"));
-            let sig = button_icon_signature(&shapes, node.rect());
+                .filter(|n| !in_adjust || adjust_rect.contains_rect(n.rect()))
+                .collect();
+            assert_eq!(matches.len(), 1, "expected exactly one Picture Format button `{label}` (in_adjust={in_adjust}), found {}", matches.len());
+            let sig = button_icon_signature(&shapes, matches[0].rect());
             assert!(!sig.is_empty(), "Picture Format button `{label}` did not paint a registered icon");
             assert!(seen.insert(sig), "Picture Format button `{label}` shares a rendered icon with another button");
         }

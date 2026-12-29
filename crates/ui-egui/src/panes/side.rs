@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use craft::behavior::{IconId, Selection, SelectionChange, keyed};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, LeadSource, Props, SelectMode, Show, ShowCollection, ShowContainer, clicked};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Props, SelectMode, Show, ShowCollection, ShowContainer, clicked};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
@@ -111,10 +111,12 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     let source = keyed(&names, |name: &(usize, String)| name.0).with_text(|name: &(usize, String)| Cow::Borrowed(name.1.as_str()));
     let current = list.iter().position(|s| s.0 == cur);
     // The task pane's body scrolls, and a collection owns its own scroll: the list shows this many styles and scrolls
-    // the rest itself.
+    // the rest itself. Only a primary press picks a style: a right-click asks for the row's menu and a middle press
+    // applies nothing.
     let out = List::<usize>::new(tl!("Styles").to_owned())
         .max_rows(18)
         .select(SelectMode::Single)
+        .primary_picks(true)
         .row_menu()
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &source, &mut |key, _| {
@@ -122,16 +124,11 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
             // The marker tells a character style from a paragraph style.
             ListRow::new(name.clone()).trailing(if *is_char { "a" } else { "¶" })
         });
-    let secondary_pointer = ui.input(|i| i.pointer.secondary_pressed() || i.pointer.secondary_down() || i.pointer.secondary_released());
     let mut asked = None;
     let mut picked_style = None;
     for event in &out.events {
         match event {
-            CollectionEvent::Selection { change: SelectionChange::Set(keys), by, .. } => {
-                if !(secondary_pointer && matches!(by, LeadSource::Pointer)) {
-                    picked_style = keys.first().copied();
-                }
-            }
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => picked_style = keys.first().copied(),
             CollectionEvent::ContextMenu(request) => asked = Some(request.key),
             _ => {}
         }

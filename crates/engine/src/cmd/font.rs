@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 use wordcraft_doc::Document;
-use wordcraft_fonts::{FontDb, UserFont};
+use wordcraft_fonts::{FontDb, UserFont, UserFontError};
 use wordcraft_layout::DocLayout;
 
 use crate::cmd::insert::base64_decode;
@@ -118,10 +118,22 @@ fn list(_: &mut Session, v: &Value) -> CmdResult {
 fn remove(s: &mut Session, v: &Value) -> CmdResult {
     let family = p::str(v, "family").filter(|f| !f.trim().is_empty()).ok_or_else(|| CmdError::Params("family is required".into()))?;
     check_font_store(FontDb::global().user_font_dir().as_deref())?;
-    let gone = FontDb::global().remove_user_font(family.trim()).map_err(|e| CmdError::Failed(e.to_string()))?;
+    let family = family.trim();
+    let (gone, warning) = match FontDb::global().remove_user_font(family) {
+        Ok(gone) => (gone, None),
+        Err(UserFontError::RemoveFailed { removed, warning }) if !removed.is_empty() => (removed, Some(warning)),
+        Err(e) => return Err(CmdError::Failed(e.to_string())),
+    };
     s.relayout();
-    s.status = format!("Removed {}", family.trim());
-    Ok(json!({"removed": gone.iter().map(font_json).collect::<Vec<_>>()}))
+    let mut out = json!({"removed": gone.iter().map(font_json).collect::<Vec<_>>()});
+    s.status = match &warning {
+        Some(w) => format!("Removed some fonts for {family} ({w})"),
+        None => format!("Removed {family}"),
+    };
+    if let Some(w) = warning {
+        out["warning"] = json!(w);
+    }
+    Ok(out)
 }
 
 /// A font the document's text asks for that isn't installed.

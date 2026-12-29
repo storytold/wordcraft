@@ -1,35 +1,36 @@
-use super::doc_state::{ColumnBlock, Selection};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::doc_state::{ColumnBlock, MathEdit, Selection, StashedResults, TypedWord};
 use super::ime_state::ImeCaretState;
 use super::snapshot_types::RunSnapshot;
-use super::{CharProps, CmdError, Document, Fragment, ImeEditOutcome, Pos, Session, StoryRef, Value, document_id_mark};
+use super::{CharProps, CmdError, Document, Fragment, ImeEditOutcome, Pos, Session, StoryRef, Value, Widened, document_id_mark};
 use crate::CommandSpec;
+use crate::cmd::defaults::TemplateEdit;
 
 struct SuccessContext<'a> {
     id: &'a str,
     spec: &'a CommandSpec,
     before_doc: &'a Option<RunSnapshot>,
-    pending_before: &'a Option<Option<CharProps>>,
+    pending_before: &'a Option<CharProps>,
+    /// Bold waiting at the math caret before the command (`MathEdit::bold`).
+    math_bold_before: Option<bool>,
     document_id_before: u64,
     replaces_document: bool,
     dirty_before: Option<bool>,
     rev_restore: Option<u64>,
     pushed: bool,
+    step_depth: u64,
     mutates: bool,
     ime_caret_before: ImeCaretState,
     rev_before: u64,
     sel_before: &'a Selection,
+    /// The selection the command recorded after its edit (`Session::edit_after`).
+    edit_after: Option<Selection>,
+    results_selection_before: Option<(Pos, Pos)>,
 }
 
-struct ElsewhereContext {
-    home: u64,
-    mark: u64,
-    before_doc: Option<RunSnapshot>,
-    blocks_before: Option<std::collections::BTreeMap<String, Fragment>>,
-    default_language_before: Option<String>,
-    pending_application_change_before: bool,
-    /// The tracked move the command would have dropped, put back when it fails.
-    move_before: Option<crate::cmd::moves::PendingMove>,
-}
+type MdSnapshot = (Option<crate::cmd::md_source::MdSource>, Option<crate::cmd::md_source::FileText>);
 
 impl Session {
     fn leave_math_for_command(&mut self, id: &str) {
@@ -73,46 +74,49 @@ impl Session {
 
     /// Run a command by id with JSON params (the single entry point for the UI, CLI, MCP and
     /// control channel). Mutating commands are undoable; a failed command leaves the document as
-    /// it was; a panic inside a command becomes an error.
+    /// it was; a panic inside a command, or in the checks and hooks around it, becomes an error.
     pub fn run(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
-        if self.md_source.is_some()
-            && let Some(mutates) = self.registry.get(id).map(|spec| spec.mutates)
-        {
-            crate::cmd::md_source::before_command(self, id, mutates)?;
-        }
-        // Formatting Backspace carried over is for typing where the character was deleted: a
-        // caret the front end moved itself (a click elsewhere) has left it behind (#6518).
-        self.drop_stale_carried();
-        self.drop_stale_pronoun();
-        let carried_before = self.pending_at.clone().map(|at| (self.pending.clone(), at));
-        // The formatting waiting at the caret is not part of the document snapshot a failed
-        // command is rolled back to: put it back here, so a refused edit (a Backspace into a
-        // locked content control) leaves it as it was.
-        let document_before = self.document_id;
-        let waiting_before = (self.pending.clone(), self.pending_at.clone());
-        let sel_before = self.sel.clone();
-        let result = self.run_command(id, params);
-        // A command that moves the selection (a caret or select command, Next Comment, Find…)
-        // ends the change Next / Previous Change selected, unless it is that navigation or the
-        // Accept or Reject that follows it, which set or end it themselves.
-        if self.sel != sel_before
-            && !matches!(
-                id,
-                "review.nextChange" | "review.previousChange" | "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"
-            )
-        {
-            self.review_target = None;
-        }
-        if result.is_ok() {
+        // Panics in the command and the work after it are caught inside, with the document
+        // restored; this catches the rest (the Markdown source, `enabled` and protection
+        // pre-checks) (#3721).
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.md_source.is_some()
+                && let Some(mutates) = self.registry.get(id).map(|spec| spec.mutates)
+            {
+                crate::cmd::md_source::before_command(self, id, mutates)?;
+            }
+            // Formatting Backspace carried over is for typing where the character was deleted: a
+            // caret the front end moved itself (a click elsewhere) has left it behind (#6518).
+            self.drop_stale_carried();
+            self.drop_stale_pronoun();
+            let carried_before = self.pending_at.clone().map(|at| (self.pending.clone(), at));
+            let sel_before = self.sel.clone();
+            let result = self.run_command(id, params);
+            // A command that moves the selection (a caret or select command, Next Comment, Find…)
+            // ends the change Next / Previous Change selected, unless it is that navigation or the
+            // Accept or Reject that follows it, which set or end it themselves.
+            if self.sel != sel_before
+                && !matches!(
+                    id,
+                    "review.nextChange"
+                        | "review.previousChange"
+                        | "review.accept"
+                        | "review.reject"
+                        | "review.acceptAndNext"
+                        | "review.rejectAndNext"
+                )
+            {
+                self.review_target = None;
+            }
             self.settle_carried(carried_before);
-        } else if self.document_id == document_before {
-            (self.pending, self.pending_at) = waiting_before;
-        }
-        result
+            result
+        }))
+        .unwrap_or_else(|p| Err(panicked(id, &*p)))
     }
 
     /// Dispatches `id` through the command registry with transactional rollback on failure,
-    /// tracking history, undo checkpoints, and IME outcomes.
+    /// tracking history, undo checkpoints, and IME outcomes. `run` without its outer panic guard:
+    /// the checks, the guarded dispatch and the hooks after it.
     fn run_command(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
         // The document the command starts in, and the first id a document it opens can have.
         let home = self.document_id;
@@ -120,9 +124,6 @@ impl Session {
         // Every dispatch starts from an unclassified outcome. Early returns (unknown, disabled,
         // protected) leave it at the default.
         self.ime_edit_outcome = ImeEditOutcome::default();
-        // A rolled-back transaction must not leave a successful application-change signal from a
-        // nested command that ran before the failure.
-        let pending_application_change_before = self.pending_ime_application_change;
         let join = std::mem::take(&mut self.join_next);
         // The equation replacement promise is not a generic undo join: only the command that
         // actually types into the equation may consume it. Any other command discards it.
@@ -132,6 +133,7 @@ impl Session {
         let ime_text_join = self.ime_text_join.take();
         let reg = self.registry.clone();
         let Some(spec) = reg.get(id) else { return Err(CmdError::Unknown(id.to_string())) };
+        let review_target_before = self.review_target.clone();
         self.forget_review_target(id, spec.mutates);
         let join = join
             || (equation_join && matches!(id, "equation.type" | "equation.backspace"))
@@ -141,22 +143,23 @@ impl Session {
         }
         // Restrict Editing: refused outright, or allowed as long as it only edits the exceptions.
         let guard = if spec.mutates { crate::cmd::protect::check_before(self, id, params)? } else { false };
-        // Quick Parts aren't part of the document, so a refused edit puts them back itself (the Spike).
-        let blocks_before = guard.then(|| self.building_blocks.clone());
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
         self.doc.settings.track_changes |= forced_tracking;
-        self.note_for_macro_and_repeat(id, spec.mutates, params);
+        // What Repeat and the macro being recorded held before this command noted itself: a
+        // command that fails and is rolled back leaves no trace in either.
+        // Only mutating commands replace Repeat. Caret and selection commands can still add a
+        // macro step, while a macro runner may leave its successful prefix in the document.
+        let last_command = self.last_command.as_ref().filter(|_| spec.mutates).cloned();
+        let noted_before = (last_command, self.note_for_macro_and_repeat(id, spec.mutates, params));
+        // Capture the math state and caret before `leave_math_for_command` runs, so a failed
+        // command that leaves an equation puts both (and `math_left`) back as they were.
+        let math_before = self.math.clone().map(|math| (math, self.sel.clone()));
+        let math_left_before = self.math_left;
         // Typing, caret movement and selection outside the equation commands leave the equation.
         self.leave_math_for_command(id);
         // The undo stacks are snapshotted whole, not as a length: commands run nested commands,
         // whose checkpoints, undos and redos (and evictions at the limit) must be put back too.
-        let ime_epoch_before = spec.mutates.then_some(self.ime_body_epoch);
-        // Commands may leave an equation (a whole-body replacement) even after they fail; put
-        // the editing session back with the document.
-        let math_before = spec.mutates.then(|| self.math.clone());
-        // A header or footer edit can take its saved body selection before the protection check.
-        let hf_return_before = spec.mutates.then(|| self.hf_return.clone()).flatten();
-        let mut before_doc: Option<RunSnapshot> = if spec.mutates {
+        let before_doc: Option<RunSnapshot> = if spec.mutates {
             Some((
                 self.doc.clone(),
                 self.sel.clone(),
@@ -164,14 +167,15 @@ impl Session {
                 self.redo.clone(),
                 self.typing_open,
                 self.undo_evicted,
-                self.column.clone(),
+                (self.column.clone(), self.column_mode),
             ))
         } else {
             None
         };
-        // The formatting waiting at the caret (⌘B with nothing selected): an undo step restores
-        // it, so a command that only changes it is an edit.
-        let pending_before = spec.mutates.then(|| self.pending.clone());
+        // The bold waiting at the math caret, like the formatting waiting at a caret in text (⌘B
+        // with nothing selected): an undo step restores it, so a command that only changes it is
+        // an edit.
+        let math_bold_before = self.math.as_ref().and_then(|m| m.bold);
         // Which document is open. A command that replaces the document (a mail merge) opens a
         // new one, with a new undo history: it is not an edit of this document, whatever the
         // new document holds.
@@ -188,18 +192,22 @@ impl Session {
         // document alone, so it replaces nothing.
         let replaces_document = matches!(id, "review.compare" | "review.combine" | "mailings.envelopes" | "mailings.labels")
             || (id == "mailings.finish" && crate::p::str(params, "path").is_none());
-        let versions_before = replaces_document.then(|| self.versions.clone());
-        let identity_before = replaces_document.then(|| {
-            (
-                self.path.clone(),
-                self.file_name.clone(),
-                self.document_id,
-                self.password.clone(),
-                self.dirty,
-                self.bib_style.clone(),
-                self.merge.preview,
-            )
-        });
+        // Taken before the tweaks below (a caret move closes the typing group) and the dispatch
+        // (`select.member` picks a member).
+        let mut before = Before {
+            mark,
+            mutates: spec.mutates,
+            forced_tracking,
+            review_target: review_target_before,
+            math: math_before,
+            math_left: math_left_before,
+            blocks: (guard || matches!(id, "edit.spike" | "edit.insertSpike" | "insert.quickParts" | "insert.autoText"))
+                .then(|| self.building_blocks.clone()),
+            md: self.md_snapshot(id),
+            noted: noted_before,
+            replaced: replaces_document.then(|| (self.versions.clone(), self.path.clone(), self.file_name.clone(), self.password.clone())),
+            ..Before::of(self, before_doc)
+        };
         let typing = spec.id == "text.insert" || spec.id == "equation.type";
         if spec.mutates && !typing {
             self.typing_open = false;
@@ -219,146 +227,248 @@ impl Session {
         } else if spec.id.starts_with("caret.") {
             self.typing_open = false;
         }
+        before.pushed = pushed;
+        let step_depth = self.undo_steps_so_far();
         // Only the paste right after a tracked cut makes it a move. A command that fails
-        // changed nothing, so the move it would have dropped is put back (below).
-        let move_before = self.pending_move.clone();
-        if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")) && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial")
+        // changed nothing, so the move it would have dropped is put back (`Before`).
+        if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo"))
+            && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteMerge" | "edit.pasteSpecial")
         {
             self.pending_move = None;
         }
-        let sel_before = self.sel.clone();
-        // A rejected command must not persist a new proofing default, including a rejection
-        // by the protected-region check after its handler has succeeded. Undo stays document-only.
-        let default_language_before = self.prefs.default_language.clone();
-        // Set As Default queues its template change; the outermost command writes the queue below,
-        // only if it succeeds. A nested command that succeeds hands its queue up to the command
-        // that ran it, so a macro failing after a Set As Default leaves the template alone.
+        let edit_after_before = self.edit_after.take();
+        let results_selection_before = spec.mutates.then(|| self.find.results_selection.clone()).flatten();
+        // Set As Default queues its template change; the outermost command writes the queue once
+        // its hooks are done, only if it succeeds. A nested command that succeeds hands its queue
+        // up to the command that ran it, so a macro failing after a Set As Default leaves the
+        // template alone.
         let template_before = std::mem::take(&mut self.pending_template);
+        // The requests for the front end this command makes wait in a queue of their own, so one
+        // that fails after its work drops them without a copy of what was queued before: a
+        // Paste Special request holds the clipboard, a picture up to 96 MB. Those before it wait
+        // out of the way and the command's own go behind them once it is done.
+        let queue_before = std::mem::take(&mut self.ui_requests);
         let run = spec.run;
         let mutates = spec.mutates;
         let ime_caret_before = self.current_ime_caret_state();
-        let rev_before = self.rev;
         self.run_depth = self.run_depth.saturating_add(1);
+        let _anchor_command = mutates.then(|| self.suspend_text_box_anchor_reuse_for_command());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::cmd::canvas::member_command(self, id, params) {
             Some(r) => r,
             None => crate::cmd::column::dispatch(self, id, mutates, run, params),
         }));
         self.run_depth = self.run_depth.saturating_sub(1);
-        let mut result = match result {
-            Ok(r) => r,
-            Err(p) => {
-                let msg = p.downcast_ref::<&str>().map(ToString::to_string).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
-                Err(CmdError::Failed(format!("{id} panicked: {msg}")))
+        // Put back what the command that ran this one had, whatever happens next: only a success
+        // passes on this command's own queue and recorded selection.
+        let template = std::mem::replace(&mut self.pending_template, template_before);
+        let edit_after = std::mem::replace(&mut self.edit_after, edit_after_before);
+        let result = result.unwrap_or_else(|p| Err(panicked(id, &*p)));
+        let outcome = 'settled: {
+            if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
+                // No Set As Default switches documents: whatever it queued is dropped.
+                break 'settled self.finish_elsewhere(id, before, result);
             }
+            // The protected-region check and the work after a successful command walk the
+            // document it produced, so they are guarded too: a panic or refusal there takes the
+            // failure path (`take_back`), which restores the document (#3721).
+            if result.is_ok()
+                && let Err(e) = self.finish_success_guarded(
+                    guard,
+                    template,
+                    SuccessContext {
+                        id,
+                        spec,
+                        before_doc: &before.doc,
+                        pending_before: &before.pending.0,
+                        math_bold_before,
+                        document_id_before,
+                        replaces_document,
+                        dirty_before,
+                        rev_restore,
+                        pushed,
+                        step_depth,
+                        mutates,
+                        ime_caret_before,
+                        rev_before: before.rev,
+                        sel_before: &before.sel,
+                        edit_after,
+                        results_selection_before,
+                    },
+                )
+            {
+                self.take_back(before, true, &e);
+                break 'settled Err(e);
+            }
+            if let Err(e) = &result {
+                self.take_back(before, false, e);
+            }
+            result
         };
-        let elsewhere = self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark));
-        // Restrict Editing: outside the exceptions nothing may change.
-        if !elsewhere
-            && result.is_ok()
-            && guard
-            && let Some((before, ..)) = &before_doc
-            && !crate::cmd::protect::outside_unchanged(before, &self.doc, &self.author)
-        {
-            result = Err(CmdError::Disabled(format!("{id}: only the editable regions of this protected document can change")));
+        // What the command asked the front end for goes behind what was waiting before it; a
+        // command that failed in its hooks or while settling has dropped its own (`take_back`).
+        let made = std::mem::replace(&mut self.ui_requests, queue_before);
+        for request in made {
+            self.push_ui_request(request);
         }
-        // The undo baseline includes enforced tracking for a successful command.
-        // When the command fails, restore the document's original tracking setting.
-        if forced_tracking
-            && result.is_err()
-            && let Some((doc, ..)) = &mut before_doc
-        {
-            doc.settings.track_changes = false;
-        }
-        if elsewhere {
-            // No Set As Default switches documents: whatever it queued is dropped.
-            self.pending_template = template_before;
-            return self.finish_elsewhere(
-                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before },
-                result,
-            );
-        }
-        // The Normal template is written only now that the command has succeeded and passed the
-        // post-check; a failed write fails the command, which then rolls the document back. A
-        // nested command's queue goes to the command that ran it. Reading and merging the stored
-        // template is input-driven, so it runs under the same panic guard as the command.
-        if let Err(e) = self.settle_template(id, template_before, result.is_ok()) {
-            result = Err(e);
-        }
-        match &result {
-            Ok(_) => self.finish_success(SuccessContext {
-                id,
-                spec,
-                before_doc: &before_doc,
-                pending_before: &pending_before,
-                document_id_before,
-                replaces_document,
-                dirty_before,
-                rev_restore,
-                pushed,
-                mutates,
-                ime_caret_before,
-                rev_before,
-                sel_before: &sel_before,
-            }),
-            Err(e) => {
-                self.ime_edit_outcome = ImeEditOutcome::default();
-                self.pending_ime_application_change = pending_application_change_before;
-                self.autocap = None;
-                self.prefs.default_language = default_language_before;
-                if let Some(epoch) = ime_epoch_before {
-                    self.ime_body_epoch = epoch;
-                }
-                if let Some(math) = math_before {
-                    self.math = math;
-                }
-                if let Some(versions) = versions_before {
-                    self.versions = versions;
-                }
-                if let Some((path, file_name, document_id, password, dirty, bib_style, merge_preview)) = identity_before {
-                    self.path = path;
-                    self.file_name = file_name;
-                    self.document_id = document_id;
-                    self.password = password;
-                    self.dirty = dirty;
-                    self.bib_style = bib_style;
-                    self.merge.preview = merge_preview;
-                }
-                if let Some((d, s, h, r, t, ev, c)) = before_doc {
-                    self.doc = d;
-                    self.sel = s;
-                    self.hf_return = hf_return_before;
-                    self.history = h;
-                    self.redo = r;
-                    self.typing_open = t;
-                    // The steps the command pushed out are back, so they no longer count as gone.
-                    self.undo_evicted = ev;
-                    self.column = c;
-                    // Its step is gone with them: its undo group has none to merge into.
-                    if pushed {
-                        self.join_anchor = false;
-                    }
-                }
-                // The command failed, so the tracked move it would have dropped is still there:
-                // the paste after it is a move, as it was before the command.
-                self.pending_move = move_before;
-                if let Some(dirty) = dirty_before {
-                    self.dirty = dirty;
-                }
-                if let Some(rev) = rev_restore {
-                    self.restore_rev(rev);
-                }
-                if let Some(b) = blocks_before {
-                    self.building_blocks = b;
-                }
-                self.status = e.to_string();
-            }
-        }
-        result
+        outcome
     }
 
-    /// Macro recording and Repeat: notes the command for both, with no password.
-    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) {
-        // Macro recording and Repeat.
+    /// Takes back a command that failed, in its handler or (`succeeded`) in the work after it: the
+    /// one place that decides whether its changes are rolled back or kept, and that does either.
+    fn take_back(&mut self, before: Before, succeeded: bool, e: &CmdError) {
+        self.status = e.to_string();
+        self.ime_edit_outcome = ImeEditOutcome::default();
+        // A failed command must not persist a new proofing default, whatever becomes of its edits.
+        self.prefs.default_language = before.default_language;
+        self.prefs.detect_language = before.detect_language;
+        // Repeat and the macro being recorded go back to before the command noted itself.
+        self.forget_note(before.mutates, before.noted);
+        // Nor may what it asked the front end for still happen (Close, a dialog): its requests
+        // are in the queue of their own `run_command` made for it, and the ones from before are
+        // not in it.
+        if succeeded {
+            self.ui_requests.clear();
+        }
+        // Quick Parts aren't part of the document (the Spike).
+        if let Some(blocks) = before.blocks {
+            self.building_blocks = blocks;
+        }
+        // The document it started in is gone when a file was opened in place of an untouched blank
+        // one: there is nothing to go back to.
+        if self.switch_to(before.home).is_err() {
+            self.autocap = None;
+            return;
+        }
+        self.autocap = None;
+        // Every edit moves the revision on, so an unmoved one means no position in the document moved.
+        let rolled_back = before.mutates || self.rev == before.rev;
+        if rolled_back || !succeeded {
+            self.close_opened(before.home, before.mark, succeeded);
+        }
+        if !rolled_back {
+            // A command without a snapshot to roll back to (such as Undo, Redo, Repeat, a macro or
+            // a restored version) changed the document: the positions from before may be gone from
+            // it, so what the command did stays whole, with the formatting it left at the caret,
+            // the signal to the input method and the documents it opened.
+            self.also_selected.clear();
+            self.member = None;
+            self.clamp_selection();
+            return;
+        }
+        (self.pending, self.pending_at) = before.pending;
+        self.pending_move = before.pending_move;
+        self.pending_ime_application_change = before.pending_ime_application_change;
+        if let Some((src, file)) = before.md {
+            self.md_source = src;
+            if let Some(file) = file {
+                self.md_file = file;
+            }
+        }
+        self.math_left = before.math_left;
+        // A command that left an equation and failed goes back into it, even one that is no edit.
+        let in_equation = before.math.is_some();
+        if let Some((math, sel)) = before.math {
+            self.math = Some(math);
+            self.sel = sel;
+        }
+        // A macro whose step fails leaves the caret where its steps put it: only a command that is
+        // an edit, or that did its work, takes the rest back.
+        if !before.mutates && !succeeded {
+            return;
+        }
+        if !in_equation {
+            self.math = None;
+            self.sel = before.sel;
+        }
+        self.column = before.column;
+        self.column_mode = before.column_mode;
+        self.widened = before.widened;
+        self.goal_x = before.goal_x;
+        self.page_hint = before.page_hint;
+        self.also_selected = before.also_selected;
+        self.member = before.member;
+        self.view.outline.collapsed = before.collapsed;
+        self.view.draw.lasso = before.lasso;
+        self.typing = before.typing;
+        self.typing_open = before.typing_open;
+        self.edit_marks = before.edit_marks;
+        self.go_back_step = before.go_back_step;
+        self.hf_return = before.hf_return;
+        self.hf_section = before.hf_section;
+        self.new_header_parts = before.new_header_parts;
+        self.review_target = before.review_target;
+        self.painter = before.painter;
+        self.ime_state_seen = before.ime_state.0;
+        self.ime_state_revision = before.ime_state.1;
+        self.ime_body_epoch = before.ime_body_epoch;
+        // The Find results, with the query and options that produced them, scoped or not: the
+        // command can have made a search of its own (`edit.advancedFind` in a selection).
+        self.find.restore_results(before.find);
+        // Layouts made for the edit are not the restored document's.
+        self.restore_rev(before.rev);
+        let Some((doc, _, history, redo, _, undo_evicted, _)) = before.doc else { return };
+        self.doc = doc;
+        // Checked mid-edit, they can carry the revision from before it.
+        self.findings = None;
+        // The undo baseline includes enforced tracking for a successful command only.
+        self.doc.settings.track_changes &= !before.forced_tracking;
+        self.history = history;
+        self.redo = redo;
+        // The steps the command pushed out are back, so they no longer count as gone.
+        self.undo_evicted = undo_evicted;
+        // Its step is gone with them: its undo group has none to merge into.
+        if before.pushed {
+            self.join_anchor = false;
+        }
+        if let Some((versions, path, file_name, password)) = before.replaced {
+            self.versions = versions;
+            self.path = path;
+            self.file_name = file_name;
+            self.password = password;
+        }
+        (self.merge.record, self.merge.preview) = before.merge;
+        self.bib_style = before.bib_style;
+        (self.originals, self.picture_looks) = before.pictures;
+        self.dirty = before.dirty;
+    }
+
+    /// The protected-region check, [`Self::finish_success`] and the Normal template's write, under
+    /// their own panic guard (#3721). The template is written last: no rollback takes a written
+    /// file back, so everything that can still fail the command comes before it. The caller puts
+    /// back what a refusal, a failed write or a panic leaves behind.
+    fn finish_success_guarded(&mut self, guard: bool, template: Vec<TemplateEdit>, context: SuccessContext<'_>) -> Result<(), CmdError> {
+        let id = context.id;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Restrict Editing: outside the exceptions nothing may change.
+            if guard
+                && let Some((before, ..)) = context.before_doc
+                && !crate::cmd::protect::outside_unchanged(before, &self.doc, &self.author)
+            {
+                return Err(CmdError::Disabled(format!("{id}: only the editable regions of this protected document can change")));
+            }
+            self.finish_success(context);
+            #[cfg(test)]
+            injected_panic(&PANIC_AFTER_COMMAND, "after-command");
+            self.settle_template(id, template)
+        }))
+        .unwrap_or_else(|p| Err(panicked(id, &*p)))
+    }
+
+    /// Restore the previous Repeat target and discard macro steps for an edit that rolled back.
+    /// A failed caret or selection command only needs to discard its macro step.
+    fn forget_note(&mut self, mutates: bool, (last_command, steps): Noted) {
+        if mutates {
+            self.last_command = last_command;
+        }
+        if let (Some(len), Some((_, recorded))) = (steps, self.recording.as_mut())
+            && recorded.len() >= len
+        {
+            recorded.truncate(len);
+        }
+    }
+
+    /// Record the command without its password. Return the macro length to restore on failure.
+    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) -> Option<usize> {
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
         let template_command = id.ends_with(".setDefault") || id == "defaults.reset";
@@ -373,20 +483,21 @@ impl Session {
             }
             p
         };
+        let previous_steps = self.recording.as_ref().filter(|_| record || mutates).map(|(_, steps)| steps.len());
         if record && let Some((_, steps)) = self.recording.as_mut() {
             steps.push((id.to_string(), kept()));
         }
         if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
             self.last_command = Some((id.to_string(), kept()));
         }
+        previous_steps
     }
 
-    /// After a command: restores the queue it started with (`before`), then, if it succeeded,
-    /// hands its queued Normal template change up to the command that ran it or, at the outermost
-    /// command, writes it (#4237). A failed command's queue is dropped.
-    fn settle_template(&mut self, id: &str, before: Vec<crate::cmd::defaults::TemplateEdit>, succeeded: bool) -> Result<(), CmdError> {
-        let template = std::mem::replace(&mut self.pending_template, before);
-        if !succeeded || template.is_empty() {
+    /// After a command succeeded: hands its queued Normal template change up to the command that
+    /// ran it or, at the outermost command, writes it (#4237). A failed write fails the command. Reading and merging the stored
+    /// template is input-driven; a panic there gets its own message.
+    fn settle_template(&mut self, id: &str, template: Vec<TemplateEdit>) -> Result<(), CmdError> {
+        if template.is_empty() {
             return Ok(());
         }
         if self.run_depth > 0 {
@@ -417,15 +528,19 @@ impl Session {
             spec,
             before_doc,
             pending_before,
+            math_bold_before,
             document_id_before,
             replaces_document,
             dirty_before,
             rev_restore,
             pushed,
+            step_depth,
             mutates,
             ime_caret_before,
             rev_before,
             sel_before,
+            edit_after,
+            results_selection_before,
         } = context;
         let mut no_op = false;
         if spec.mutates {
@@ -441,9 +556,12 @@ impl Session {
             // document holds: `replaces_document` names the commands that may replace
             // it, and `document_id` catches any other that does (through
             // `set_document`, which starts a new history the old one must not overwrite).
-            let unchanged = |s: &Session| match (before_doc, pending_before) {
-                (Some((doc, sel, _, _, _, _, column)), Some(pending)) => {
-                    !replaces_document && s.document_id == document_id_before && s.unchanged(doc, sel, column, pending)
+            let unchanged = |s: &Session| match before_doc {
+                Some((doc, sel, _, _, _, _, (column, _))) => {
+                    !replaces_document
+                        && s.document_id == document_id_before
+                        && s.unchanged(doc, sel, column, pending_before)
+                        && s.math.as_ref().is_none_or(|m| m.bold == math_bold_before)
                 }
                 _ => false,
             };
@@ -487,6 +605,20 @@ impl Session {
             }
         }
         self.clamp_selection();
+        let edit_after = edit_after.unwrap_or_else(|| self.sel.clone());
+        if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo" | "view.markdownSourceText") && self.undo_steps_so_far() == step_depth {
+            self.record_edit_location(pushed, id == "document.setText", sel_before, &edit_after);
+        }
+        if id == "document.setText" {
+            if self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
+                self.find.clear_results();
+            }
+        } else if spec.mutates
+            && !no_op
+            && let Some((before, ..)) = before_doc
+        {
+            self.adjust_results_selection(before, Some(sel_before), Some(&edit_after), results_selection_before);
+        }
         let mut ime_outcome = self.ime_edit_outcome;
         if ime_outcome.content_changed {
             ime_outcome.state_changed = true;
@@ -574,50 +706,212 @@ impl Session {
     /// Succeeded: the first document loses the undo step made for the command when its text is
     /// as it was (opening a document is no edit to undo there). Failed: the documents the command opened close again and the first document is
     /// active and as it was.
-    fn finish_elsewhere(&mut self, context: ElsewhereContext, result: Result<Value, CmdError>) -> Result<Value, CmdError> {
-        let ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before } =
-            context;
+    fn finish_elsewhere(&mut self, id: &str, before: Before, result: Result<Value, CmdError>) -> Result<Value, CmdError> {
         // Another document is a state change the input method has to see, never an IME edit.
         self.ime_edit_outcome = ImeEditOutcome::default();
-        match &result {
-            Ok(_) => {
-                self.put_back_parked(home, before_doc);
-                self.clamp_selection();
-                self.ime_state_seen = Some(self.current_ime_caret_state());
-                self.reset_ime_state_revision();
-                if !self.ime_origin {
-                    self.pending_ime_application_change = true;
-                }
-            }
-            Err(e) => {
-                self.pending_ime_application_change = pending_application_change_before;
-                self.autocap = None;
-                self.prefs.default_language = default_language_before;
-                if self.is_open(home) {
-                    let _ = self.switch_to(home);
-                    let opened: Vec<u64> = self.order.iter().copied().filter(|d| *d >= mark && *d != home).collect();
-                    for d in opened {
-                        let _ = self.close_document(d);
-                    }
-                    if let Some((d, s, h, r, t, ev, c)) = before_doc {
-                        self.doc = d;
-                        self.sel = s;
-                        self.history = h;
-                        self.redo = r;
-                        self.typing_open = t;
-                        self.undo_evicted = ev;
-                        self.column = c;
-                    }
-                    // The command failed, so the tracked move it would have dropped is still
-                    // there: the paste after it is a move, as it was before the command.
-                    self.pending_move = move_before;
-                }
-                if let Some(b) = blocks_before {
-                    self.building_blocks = b;
-                }
-                self.status = e.to_string();
-            }
+        if let Err(e) = &result {
+            self.take_back(before, false, e);
+            return result;
+        }
+        // Guarded like the work after a command in `run` (#3721): a panic here closes what the
+        // command opened (unless it has unsaved changes) and puts the first document back, as a
+        // failed command does. The snapshot is cloned (its blocks are shared) so the failure path
+        // still has it.
+        let (home, snapshot) = (before.home, before.doc.clone());
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.settle_elsewhere(home, snapshot))) {
+            let e = panicked(id, &*p);
+            self.take_back(before, true, &e);
+            return Err(e);
         }
         result
     }
+
+    /// Leaving Markdown Source applies its text and drops it, and the text command edits it: what
+    /// a failed one puts back. Only the toggle touches the file's own text.
+    fn md_snapshot(&self, id: &str) -> Option<MdSnapshot> {
+        matches!(id, "view.markdownSource" | "view.markdownSourceText")
+            .then(|| (self.md_source.clone(), (id == "view.markdownSource").then(|| self.md_file.clone())))
+    }
+
+    /// Closes the documents a command opened (ids from `mark` on) other than `home`. After a
+    /// command that did its work and failed later, `keep_unsaved` leaves those with unsaved
+    /// changes open: closing one would lose text.
+    fn close_opened(&mut self, home: u64, mark: u64, keep_unsaved: bool) {
+        let opened: Vec<u64> =
+            self.order.iter().copied().filter(|d| *d >= mark && *d != home && !(keep_unsaved && self.document_dirty(*d))).collect();
+        for d in opened {
+            let _ = self.close_document(d);
+        }
+    }
+
+    /// The success path of [`Self::finish_elsewhere`]: the first document gets its snapshot back
+    /// where it is parked, and the input method sees the new document.
+    fn settle_elsewhere(&mut self, home: u64, before_doc: Option<RunSnapshot>) {
+        self.put_back_parked(home, before_doc);
+        self.clamp_selection();
+        self.ime_state_seen = Some(self.current_ime_caret_state());
+        self.reset_ime_state_revision();
+        if !self.ime_origin {
+            self.pending_ime_application_change = true;
+        }
+        #[cfg(test)]
+        injected_panic(&PANIC_SETTLING_ELSEWHERE, "settle-elsewhere");
+    }
 }
+
+/// What [`Session::take_back`] puts back when a command fails: the session as it was before the
+/// command ran. Left out on purpose, because a failed command may keep them: what it wrote outside
+/// the session (a saved file, with the path and stamp it has now), the clipboard and copied
+/// formatting, settings (view, preferences, shortcuts, ribbon) and the mail merge list. Exceptions:
+/// the default proofing language and the auto-detect preference are always put back, and so are
+/// Repeat and the macro being recorded (`noted`); for the commands that can replace the document,
+/// so are the saved versions, the path, the file name and the password to save with (`replaced`).
+/// The Find query and options go back with the results they produced (`find`), and the requests
+/// for the front end are in a queue of their own for the command (see `run_command`).
+struct Before {
+    /// The document the command started in, and the first id a document it opens can have.
+    home: u64,
+    mark: u64,
+    mutates: bool,
+    rev: u64,
+    /// The document, undo and redo stacks and column selection, for a command that mutates.
+    doc: Option<RunSnapshot>,
+    /// Track Changes was off and Restrict Editing turned it on for the command.
+    forced_tracking: bool,
+    /// The command pushed an undo step.
+    pushed: bool,
+    dirty: bool,
+    sel: Selection,
+    column: Option<ColumnBlock>,
+    column_mode: bool,
+    widened: Option<Widened>,
+    /// The open equation and the selection in it, before the command left it, and `math_left`.
+    math: Option<(MathEdit, Selection)>,
+    math_left: bool,
+    goal_x: Option<f32>,
+    page_hint: usize,
+    also_selected: Vec<Pos>,
+    member: Option<crate::cmd::canvas::CanvasMember>,
+    /// The formatting waiting at the caret, and where Backspace carried it over.
+    pending: (Option<CharProps>, Option<Pos>),
+    pending_move: Option<crate::cmd::moves::PendingMove>,
+    painter: Painter,
+    review_target: Option<crate::cmd::review::ReviewTarget>,
+    collapsed: Vec<(usize, u64)>,
+    lasso: Option<crate::cmd::draw::LassoSelection>,
+    typing: Option<TypedWord>,
+    typing_open: bool,
+    edit_marks: Vec<Pos>,
+    go_back_step: usize,
+    hf_return: Option<Selection>,
+    hf_section: Option<usize>,
+    new_header_parts: Vec<u32>,
+    /// `ime_state_seen` and `ime_state_revision`.
+    ime_state: (Option<ImeCaretState>, Option<u64>),
+    ime_body_epoch: u64,
+    pending_ime_application_change: bool,
+    default_language: Option<String>,
+    detect_language: bool,
+    /// What Repeat and the macro being recorded held before the command noted itself.
+    noted: Noted,
+    bib_style: String,
+    /// The record the merge fields show, and whether they do.
+    merge: (usize, bool),
+    /// `originals` and `picture_looks`.
+    pictures: Pictures,
+    /// The results of the last Find and the search that made them: a command that fails after
+    /// its own search leaves neither.
+    find: StashedResults,
+    /// Quick Parts, for the commands that can change them.
+    blocks: Option<std::collections::BTreeMap<String, Fragment>>,
+    md: Option<MdSnapshot>,
+    /// The versions, path, name and password, for the commands that can make the
+    /// document another one.
+    replaced: Option<Replaced>,
+}
+
+type Noted = (Option<(String, Value)>, Option<usize>);
+type Painter = Option<(CharProps, Option<wordcraft_doc::props::ParaProps>, bool)>;
+type Pictures = (Arc<HashMap<String, String>>, Arc<HashMap<String, crate::cmd::objects::PictureLook>>);
+type Replaced = (Vec<(String, String, Document)>, Option<std::path::PathBuf>, Option<String>, Option<crate::io::Password>);
+
+impl Before {
+    /// The session as it is now, with `doc` its document snapshot. What depends on the command
+    /// is left empty.
+    fn of(s: &Session, doc: Option<RunSnapshot>) -> Self {
+        Before {
+            home: s.document_id,
+            mark: 0,
+            mutates: false,
+            rev: s.rev,
+            doc,
+            forced_tracking: false,
+            pushed: false,
+            dirty: s.dirty,
+            sel: s.sel.clone(),
+            column: s.column.clone(),
+            column_mode: s.column_mode,
+            widened: s.widened.clone(),
+            math: None,
+            math_left: false,
+            goal_x: s.goal_x,
+            page_hint: s.page_hint,
+            also_selected: s.also_selected.clone(),
+            member: s.member.clone(),
+            pending: (s.pending.clone(), s.pending_at.clone()),
+            pending_move: s.pending_move.clone(),
+            painter: s.painter.clone(),
+            review_target: None,
+            collapsed: s.view.outline.collapsed.clone(),
+            lasso: s.view.draw.lasso.clone(),
+            typing: s.typing.clone(),
+            typing_open: s.typing_open,
+            edit_marks: s.edit_marks.clone(),
+            go_back_step: s.go_back_step,
+            hf_return: s.hf_return.clone(),
+            hf_section: s.hf_section,
+            new_header_parts: s.new_header_parts.clone(),
+            ime_state: (s.ime_state_seen.clone(), s.ime_state_revision),
+            ime_body_epoch: s.ime_body_epoch,
+            pending_ime_application_change: s.pending_ime_application_change,
+            default_language: s.prefs.default_language.clone(),
+            detect_language: s.prefs.detect_language,
+            noted: (None, None),
+            bib_style: s.bib_style.clone(),
+            merge: (s.merge.record, s.merge.preview),
+            pictures: (s.originals.clone(), s.picture_looks.clone()),
+            find: s.find.saved_results(),
+            blocks: None,
+            md: None,
+            replaced: None,
+        }
+    }
+}
+
+/// The error a caught panic in command `id` becomes.
+fn panicked(id: &str, p: &(dyn std::any::Any + Send)) -> CmdError {
+    #[cfg(test)]
+    PANICS_CAUGHT.with(|n| n.set(n.get() + 1));
+    let msg = p.downcast_ref::<&str>().map(ToString::to_string).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+    CmdError::Failed(format!("{id} panicked: {msg}"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the next successful command panics at the end of its after-command hooks (#3721).
+    pub(crate) static PANIC_AFTER_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: the next command that ends in another document panics while settling there (#3721).
+    pub(crate) static PANIC_SETTLING_ELSEWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: how many panics `Session::run` has caught on this thread.
+    pub(crate) static PANICS_CAUGHT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn injected_panic(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, what: &str) {
+    if flag.with(|f| f.replace(false)) {
+        panic!("injected {what} panic");
+    }
+}
+
+#[cfg(test)]
+mod tests;

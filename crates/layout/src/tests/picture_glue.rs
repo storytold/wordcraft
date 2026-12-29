@@ -151,6 +151,7 @@ fn clusters(pattern: &str) -> Vec<para::Cluster> {
                 break_after: true,
                 obj_h,
                 obj_d: 0.0,
+                run_h: 0.0,
                 dot: false,
                 kern: 0.0,
                 font_notice: 0,

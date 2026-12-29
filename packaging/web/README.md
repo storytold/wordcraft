@@ -67,6 +67,17 @@ Local test: `python3 -m http.server 8765` inside the folder, then open http://lo
 - **Cross-origin embeds** work. Preferences are kept in the iframe's `localStorage`. Browsers
   that partition or block third-party storage may forget them between visits, and the app
   then starts with defaults.
+- **Local font import (optional).** For a cross-origin iframe, append `local-fonts` to the
+  existing `allow` list. The example above becomes
+  `allow="fullscreen; clipboard-read; clipboard-write; local-fonts"`.
+  If the parent page sets a `local-fonts` directive in its `Permissions-Policy` response header,
+  include both `self` and the WordCraft origin in its allowlist, for example
+  `Permissions-Policy: local-fonts=(self "https://example.com")`.
+  The default `self` policy allows same-origin frames.
+  Local font import requires a secure context and a browser that supports `queryLocalFonts()`.
+  The user must choose **Load System Installed Fonts…** and grant browser permission when prompted.
+  [Local Font Access specification](https://wicg.github.io/local-font-access/#permissions-policy) ·
+  [MDN `local-fonts` directive](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Permissions-Policy/local-fonts)
 - **Sandboxed iframes** need at least
   `sandbox="allow-scripts allow-same-origin allow-downloads allow-popups"`. Without
   `allow-same-origin` there's no storage. Without `allow-downloads`, Save and Export (browser
