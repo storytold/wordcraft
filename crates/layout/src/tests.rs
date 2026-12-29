@@ -7331,6 +7331,11 @@ fn a_drag_starts_in_the_footnote_under_the_pointer() {
         // Just above the first note the click allowance still applies. Just
         // above the second, the pointer is inside the first note.
         assert_eq!(layout.story_at(0, left.x, top - 1.0), Some(first));
+        assert_eq!(layout.story_at(0, left.x, top), Some(story));
+        if story != first {
+            let bottom = crate::hit::page_lines(&layout.pages[0], story)[0].bottom;
+            assert_eq!(layout.story_at(0, left.x, bottom + 1.0), Some(story));
+        }
         for (x, from, to) in [(left.x, &start, &end), (right.x, &end, &start)] {
             let hit = layout.story_at(0, x, top + 1.0).unwrap();
             assert_eq!(hit, story, "press at {from:?}");
@@ -7339,6 +7344,37 @@ fn a_drag_starts_in_the_footnote_under_the_pointer() {
             assert_eq!(layout.hit(0, target.x, target.top + target.height / 2.0, hit).as_ref(), Some(to));
         }
     }
+}
+
+#[test]
+fn turned_text_in_a_footnote_respects_adjacent_notes() {
+    crate::test_fonts();
+    let mut d = Document::from_text("First\nMiddle\nLast");
+    let [first, middle, last] = [0, 1, 2].map(|i| {
+        let id = footnote(&mut d, &Pos::body(i, 1), "Citation");
+        let props = &mut d.para_mut(StoryRef::Part(id), &Path::top(0)).unwrap().props;
+        props.space_before = Some(0.0);
+        props.space_after = Some(0.0);
+        id
+    });
+    let mut table = Table::new(1, 1, 468.0);
+    let cell = &mut table.rows[0].cells[0];
+    cell.props.text_direction = TextDirection::Up;
+    cell.props.margins = Some([2.5, 0.0, 0.0, 0.0]);
+    let note = d.parts.get_mut(&middle).unwrap();
+    cell.blocks = std::mem::take(&mut note.blocks);
+    note.blocks = vec![wordcraft_doc::Block::Table(table).into()];
+
+    let layout = lay(&d);
+    let turned = layout.pages[0].items.iter().find_map(Placed::turned_bounds).unwrap();
+    let x = turned.x + turned.w / 2.0;
+    // Both notes reach into the gap above the table. Keep the first nearby match.
+    assert_eq!(layout.story_at(0, x, turned.y - 1.5), Some(StoryRef::Part(first)));
+    assert_eq!(layout.story_at(0, x, turned.y + 1.0), Some(StoryRef::Part(middle)));
+    // Below the table a direct hit takes priority over the turned text's allowance.
+    let (_, _, _, top) = note_pieces(&layout, last)[0];
+    assert!((top - turned.bottom()).abs() < 1.0);
+    assert_eq!(layout.story_at(0, x, top + 1.0), Some(StoryRef::Part(last)));
 }
 
 #[test]

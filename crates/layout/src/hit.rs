@@ -195,24 +195,29 @@ fn text_at(p: &Page, index: usize, x: f32, y: f32) -> Option<StoryRef> {
     // The two-point allowance below a footnote can reach into the next one.
     // Keep the first near miss only if no line spans the press.
     let mut nearby = None;
-    let hit = p.items.iter().find_map(|it| match it {
-        Placed::Lines { story, .. } if boxes.contains(story) || *story == crate::DECOR_STORY => None,
-        Placed::Lines { story, .. } if it.turned_bounds().is_some() => {
-            it.turned_bounds().filter(|r| r.expand(2.0).contains(Point::new(x, y))).map(|_| *story)
+    let hit = p.items.iter().find_map(|it| {
+        let Placed::Lines { story, para, l0, l1, x: lx, y: ly, .. } = it else { return None };
+        if boxes.contains(story) || *story == crate::DECOR_STORY {
+            return None;
         }
-        Placed::Lines { story, para, l0, l1, x: lx, y: ly, .. } => {
+        let (inside, near) = if let Some(r) = it.turned_bounds() {
+            (x >= r.x && x < r.right() && y >= r.y && y < r.bottom(), r.expand(2.0).contains(Point::new(x, y)))
+        } else {
             let first = para.lines.get(*l0)?;
             let last = para.lines.get(l1.checked_sub(1)?)?;
             let bottom = ly + last.top + last.height - first.top;
-            if y >= *ly - 2.0 && y <= bottom + 2.0 && x >= *lx - 40.0 && x <= lx + last.right + 40.0 {
-                if y >= *ly && y < bottom {
-                    return Some(*story);
-                }
-                nearby.get_or_insert(*story);
+            if !(*lx - 40.0..=lx + last.right + 40.0).contains(&x) {
+                return None;
             }
-            None
+            (y >= *ly && y < bottom, y >= *ly - 2.0 && y <= bottom + 2.0)
+        };
+        if inside {
+            return Some(*story);
         }
-        _ => None,
+        if near {
+            nearby.get_or_insert(*story);
+        }
+        None
     });
     hit.or(nearby)
 }
