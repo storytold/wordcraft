@@ -1,4 +1,4 @@
-use crate::doc_state::{ColumnBlock, Selection, Undo};
+use crate::doc_state::{ColumnBlock, FindState, Selection, Undo};
 use std::sync::Arc;
 
 use wordcraft_doc::Document;
@@ -23,6 +23,9 @@ pub struct EditSnapshot {
     /// The oldest undo steps, kept only when the stack is near its limit (the commands that
     /// follow may push them out); at most [`SNAPSHOT_HEAD`].
     pub(super) head: Vec<Arc<Undo>>,
+    /// The newest undo step when the snapshot was taken, so a joined command or `push_undo` that
+    /// updates its mapping metadata in place is undone on [`Session::restore`].
+    pub(super) tail: Option<Arc<Undo>>,
     pub(super) redo: Vec<Arc<Undo>>,
     pub(super) typing_open: bool,
     pub(super) join_next: bool,
@@ -34,6 +37,9 @@ pub struct EditSnapshot {
     /// The body's replacement epoch then: a previewed replacement that is rolled back is not a
     /// replacement after all.
     pub(super) ime_body_epoch: u64,
+    /// Find/Navigation results and scope then, so a rolled-back transaction does not leave
+    /// cleared or shifted results behind.
+    pub(super) find: FindState,
 }
 
 /// Undo steps that the commands run between [`Session::edit_snapshot`] and [`Session::restore`]
@@ -56,9 +62,9 @@ impl EditSnapshot {
 }
 
 /// What `run` keeps to take a failed mutating command back: the document, the selection, the
-/// undo and redo stacks, the open typing group, the undo steps dropped so far and the column
-/// block.
-pub(super) type RunSnapshot = (Document, Selection, Vec<Arc<Undo>>, Vec<Arc<Undo>>, bool, u64, Option<ColumnBlock>);
+/// undo and redo stacks, the open typing group, the undo steps dropped so far, and the column
+/// block with whether the column mode is on.
+pub(super) type RunSnapshot = (Document, Selection, Vec<Arc<Undo>>, Vec<Arc<Undo>>, bool, u64, (Option<ColumnBlock>, bool));
 
 /// A layout made and what it was made for: ((revision, proofing dictionaries' generation), width, read height, view, read line
 /// spacing, layout, proofing, outline, (deletions left out, deletions marked Hidden, body

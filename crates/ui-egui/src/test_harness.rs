@@ -254,46 +254,12 @@ pub(crate) fn assert_names_face(catalog: &craft::font_manager::Catalog, font: &s
     let (face, _) = catalog.resolve(font, "").unwrap_or_else(|| panic!("{font} resolves to a face"));
     assert_eq!((face.family.as_str(), face.style.as_str()), (family, style), "{font} names the picked face");
 }
-
-/// Evaluate whether a test missing an embedded `script` face should skip under
-/// `CRAFT_FONTS_REQUIRED` (`None` / `""` skips, `"1"` fails, any other value fails naming the
-/// variable and accepted values).
-fn should_skip_missing_script(test: &str, script: &str, required: Option<&str>) -> bool {
-    match required {
-        None | Some("") => {
-            eprintln!("SKIPPED ({test}): no embedded {script} face in CRAFT_FONTS (set CRAFT_FONTS_DIR)");
-            true
-        }
-        Some("1") => panic!("{test}: missing embedded {script} face in CRAFT_FONTS (CRAFT_FONTS_REQUIRED=1)"),
-        Some(other) => panic!("{test}: invalid CRAFT_FONTS_REQUIRED={other:?}; accepted values are empty/unset (skip) or \"1\" (require)"),
-    }
-}
-
 /// Skip `test` when no embedded `craft-fonts` face covers `script`, unless `CRAFT_FONTS_REQUIRED`
 /// requires or rejects the value.
 pub(crate) fn skip_without_embedded_script(test: &str, script: &str) -> bool {
     if crate::app::fonts::CRAFT_FONTS.iter().any(|f| f.has_script(script)) {
         return false;
     }
-    let required = std::env::var("CRAFT_FONTS_REQUIRED").ok();
-    should_skip_missing_script(test, script, required.as_deref())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::should_skip_missing_script;
-
-    #[test]
-    fn craft_fonts_required_controls_skip_and_rejects_unknown_values() {
-        assert!(should_skip_missing_script("t", "Arab", None));
-        assert!(should_skip_missing_script("t", "Arab", Some("")));
-
-        let required_err = std::panic::catch_unwind(|| should_skip_missing_script("t", "Arab", Some("1"))).unwrap_err();
-        let required_msg = required_err.downcast_ref::<String>().map(String::as_str).unwrap_or("");
-        assert!(required_msg.contains("CRAFT_FONTS_REQUIRED=1"), "{required_msg}");
-
-        let invalid_err = std::panic::catch_unwind(|| should_skip_missing_script("t", "Arab", Some("yes"))).unwrap_err();
-        let invalid_msg = invalid_err.downcast_ref::<String>().map(String::as_str).unwrap_or("");
-        assert!(invalid_msg.contains("CRAFT_FONTS_REQUIRED") && invalid_msg.contains("\"1\""), "{invalid_msg}");
-    }
+    let reason = format!("{test}: no embedded {script} face in CRAFT_FONTS (set CRAFT_FONTS_DIR)");
+    !craft_testkit::skip::skip(&reason, craft_testkit::skip::FONTS_REQUIRED_VAR)
 }

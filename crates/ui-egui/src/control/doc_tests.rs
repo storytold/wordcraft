@@ -89,6 +89,31 @@ fn methods_address_an_open_document_by_id() {
     assert_eq!(r["result"]["blocks"][0]["text"], "First more", "{r}");
 }
 
+/// A request to a document in the background, also one that only reads, leaves the shape picked in the active document's
+/// drawing canvas picked: Delete takes the shape and not the whole canvas (#11742).
+#[test]
+fn a_request_to_a_background_document_keeps_the_picked_canvas_shape() {
+    let requests = [("engine.execute", json!({"command": "text.insert", "params": {"text": " more"}})), ("document.inspect", json!({}))];
+    for (method, mut request) in requests {
+        let mut a = app();
+        let (first, _) = two_documents(&mut a);
+        for (command, params) in [
+            ("insert.canvas", json!({})),
+            ("insert.shape", json!({"kind": "rectangle"})),
+            ("insert.shape", json!({"kind": "ellipse"})),
+            ("select.member", json!({"index": 0})),
+        ] {
+            assert_eq!(exec(&mut a, command, params)["ok"], true, "{command}");
+        }
+        request["doc"] = json!(first);
+        let r = send(&mut a, method, request);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(exec(&mut a, "text.delete", json!({}))["ok"], true);
+        let left = exec(&mut a, "canvas.member", json!({}));
+        assert_eq!(left["result"]["members"].as_array().map(Vec::len), Some(1), "{method}: {left}");
+    }
+}
+
 /// A control command resolving a parked thread writes that document's comment and reply drafts first (#9335).
 #[test]
 fn resolving_an_addressed_comment_saves_its_parked_drafts() {
@@ -115,6 +140,33 @@ fn resolving_an_addressed_comment_saves_its_parked_drafts() {
     assert_eq!(comments[1]["parent"], id);
     assert!(comments.iter().all(|c| c["resolved"] == true));
     assert!(!a.document_has_comment_drafts(first));
+}
+
+/// Both hosts retire an unchanged edit and a blank reply without adding undo steps (#9400).
+#[test]
+fn resolving_discards_no_op_drafts_in_shown_and_parked_documents() {
+    for parked in [false, true] {
+        let mut a = app();
+        let (first, second) = two_documents(&mut a);
+        let created = exec(&mut a, "review.newComment", json!({"text": "Original"}));
+        let id = created["result"]["id"].as_u64().unwrap();
+        let before = a.session.undo_depth();
+        crate::panes::set_comment_draft(&mut a, id.try_into().unwrap(), "Original".into());
+        a.canvas.comments.selected = Selection::single(ThreadId(id));
+        a.canvas.comments.reply = " \t ".into();
+        if parked {
+            assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": first}))["ok"], true);
+        }
+        assert!(a.document_has_comment_drafts(second));
+        let r = send(&mut a, "engine.execute", json!({"command": "review.resolveComment", "params": {"id": id}, "doc": second}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(!a.document_has_comment_drafts(second));
+        if parked {
+            assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": second}))["ok"], true);
+        }
+        assert_eq!(a.session.doc.comments.len(), 1);
+        assert_eq!(a.session.undo_depth(), before + 1, "only Resolve adds an undo step");
+    }
 }
 
 /// A control command resolving one parked thread leaves that document's drafts in another thread alone (#9390).

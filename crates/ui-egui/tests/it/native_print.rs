@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::control::handle;
 use wordcraft_ui_egui::printing::{Feedback, Printer};
-use wordcraft_ui_egui::{Services, WordApp};
+use wordcraft_ui_egui::{PrintPaper, Services, WordApp};
 
 /// What the status bar says, as `ui.inspect` reports it; empty once the message has expired.
 fn status_text(app: &mut WordApp) -> String {
@@ -342,6 +342,14 @@ fn native_print_passes_orientation_options_to_spooler() {
     assert_eq!(fake.last_options(), vec![letter, ("orientation-requested".to_owned(), "3".to_owned())]);
 }
 
+/// The first physical sheet of a submitted PDF, in whole points.
+fn media_box(bytes: &[u8]) -> (f32, f32) {
+    let raw = String::from_utf8_lossy(bytes);
+    let n: Vec<f32> =
+        raw.split("/MediaBox[").nth(1).and_then(|r| r.split(']').next()).unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
+    (n[2].round(), n[3].round())
+}
+
 /// Scale to paper size (#2108): the job's PDF goes on the chosen paper, the spooler is asked
 /// for that media, and the document keeps its own page size.
 #[test]
@@ -351,12 +359,6 @@ fn native_print_scales_to_the_chosen_paper() {
     app.run("text.insert", json!({"text": "Scale me"})).unwrap();
     choose_queue(&mut app, json!({}));
     let page = (app.session.doc.last_section.page_w, app.session.doc.last_section.page_h);
-    let media_box = |bytes: &[u8]| {
-        let raw = String::from_utf8_lossy(bytes).into_owned();
-        let n: Vec<f32> =
-            raw.split("/MediaBox[").nth(1).and_then(|r| r.split(']').next()).unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
-        (n[2].round(), n[3].round())
-    };
 
     // The Print page's choice reaches the job.
     assert_eq!(page_of(&mut app)["paper"], "none", "No Scaling by default");
@@ -379,6 +381,100 @@ fn native_print_scales_to_the_chosen_paper() {
     assert!(app.run("ui.printSubmit", json!({"paper": "Quarto"})).is_err());
     assert_eq!(fake.jobs(), before);
     assert_eq!((app.session.doc.last_section.page_w, app.session.doc.last_section.page_h), page, "the document is unchanged");
+}
+
+#[test]
+fn queue_form_keeps_its_media_with_the_job_and_clears_on_queue_change() {
+    let fake = Fake::accepting();
+    let mut app = app_over(&fake);
+    app.services.print_papers = Some(|queue| match queue {
+        "Queue" => vec![
+            PrintPaper { name: "Plain stock".into(), size: (421.0, 639.0), media: Some("plain_vendor_421x639".into()) },
+            PrintPaper { name: "Borderless stock".into(), size: (421.0, 639.0), media: Some("borderless_vendor_421x639".into()) },
+        ],
+        "Another queue" => vec![PrintPaper { name: "Special form".into(), size: (425.0, 650.0), media: None }],
+        _ => Vec::new(),
+    });
+    app.run("text.insert", json!({"text": "The document keeps its own paper"})).unwrap();
+    let paper = (app.session.doc.last_section.page_w, app.session.doc.last_section.page_h);
+    choose_queue(&mut app, json!({}));
+    let wait_for_form = |app: &mut WordApp| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let result = page_of(app);
+            if let Some(id) = result["printerPapers"][0]["id"].as_str() {
+                return id.to_owned();
+            }
+            assert!(std::time::Instant::now() < deadline, "the mock queue returned a form");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let first = wait_for_form(&mut app);
+    app.run("ui.printPage", json!({"paper": first})).unwrap();
+    app.run("ui.printSubmit", json!({"paper": first})).unwrap();
+    assert!(String::from_utf8_lossy(&fake.last_pdf()).contains("/MediaBox[0 0 421 639]"));
+    assert!(fake.last_options().contains(&("media".into(), "plain_vendor_421x639".into())));
+    app.printing.poll(&egui::Context::default());
+    app.poll_printing(&egui::Context::default());
+
+    let catalog = page_of(&mut app);
+    assert_eq!(catalog["printerPapers"][1]["name"], "Borderless stock");
+    let borderless = catalog["printerPapers"][1]["id"].as_str().unwrap();
+    assert_ne!(borderless, first);
+    app.run("ui.printSubmit", json!({"paper": borderless})).unwrap();
+    assert!(String::from_utf8_lossy(&fake.last_pdf()).contains("/MediaBox[0 0 421 639]"));
+    assert!(fake.last_options().contains(&("media".into(), "borderless_vendor_421x639".into())));
+    app.printing.poll(&egui::Context::default());
+    app.poll_printing(&egui::Context::default());
+
+    app.printing.printers.push(Printer::new("Another queue"));
+    app.run("ui.printSettings", json!({"printer": "Another queue"})).unwrap();
+    assert_eq!(page_of(&mut app)["paper"], "none");
+    let second = wait_for_form(&mut app);
+    assert_ne!(first, second);
+    assert!(app.run("ui.printSubmit", json!({"paper": first})).is_err());
+    assert_eq!(fake.jobs(), 2, "a form from the previous queue cannot submit");
+    assert!(app.run("ui.printSubmit", json!({"paper": [425.0, 650.0]})).is_err());
+    assert_eq!(fake.jobs(), 2, "a raw size is not a form from the selected printer");
+    app.run("ui.printSubmit", json!({"paper": second})).unwrap();
+    let sent = fake.sent.lock().unwrap();
+    let (bytes, job) = sent.last().unwrap();
+    assert!(String::from_utf8_lossy(bytes).contains("/MediaBox[0 0 425 650]"));
+    assert!(matches!(job.scaling, print::Scaling::Exact));
+    assert!(job.options.iter().all(|(name, _)| name != "media"), "geometry selects the Windows form");
+    assert_eq!((app.session.doc.last_section.page_w, app.session.doc.last_section.page_h), paper);
+}
+
+/// Without markup, the second printed page can belong to a different section (#8443).
+#[test]
+fn native_print_takes_paper_from_the_final_text_page() {
+    use wordcraft_doc::{Document, Path, StoryRef};
+
+    let old = "Old text ".repeat(800);
+    let mut doc = Document::from_text(&format!("{old}\nA5 form"));
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::default());
+    let (_, w, h) = wordcraft_geom::paper_by_name("A5").unwrap();
+    doc.last_section.page_w = w;
+    doc.last_section.page_h = h;
+
+    let fake = Fake::accepting();
+    let mut app = app_with(Session::new(doc), &fake);
+    choose_queue(&mut app, json!({}));
+    app.run("review.trackChanges", json!({"value": true})).unwrap();
+    app.run("select.text", json!({"text": old})).unwrap();
+    app.run("text.insert", json!({"text": "Cover"})).unwrap();
+    // With the deletion visible, page two is still part of the Letter cover.
+    assert_eq!(app.session.print_layout(true).pages[1].section, 0);
+    assert_eq!(app.session.print_layout(false).pages[1].section, 1);
+
+    for count in [1, 4] {
+        app.run("ui.printSubmit", json!({"pages": "2", "markup": false, "pagesPerSheet": count})).unwrap();
+        assert_eq!(media_box(&fake.last_pdf()), (w.round(), h.round()));
+        let options = fake.last_options();
+        assert!(options.contains(&("media".to_owned(), "iso_a5_148x210mm".to_owned())), "{count} per sheet: {options:?}");
+        app.printing.poll(&egui::Context::default());
+        app.poll_printing(&egui::Context::default());
+    }
 }
 
 /// With No Scaling, the spooler is asked for the document's own paper (#6837): an A5 document

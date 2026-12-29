@@ -148,6 +148,19 @@ pub fn paper(v: &Value) -> Result<Option<(&'static str, f32, f32)>, CmdError> {
     }
 }
 
+/// Physical output dimensions from a system queue's form or a standard document paper.
+fn paper_size(v: &Value) -> Result<Option<(f32, f32)>, CmdError> {
+    if let Some(Value::Array(size)) = v.get("paper") {
+        let invalid = || CmdError::Params("paper must be [width, height] in points, both from 1 to 14400".into());
+        let side = |value: &Value| value.as_f64().filter(|n| (1.0..=14_400.0).contains(n)).map(|n| n as f32).ok_or_else(invalid);
+        return match size.as_slice() {
+            [width, height] => Ok(Some((side(width)?, side(height)?))),
+            _ => Err(invalid()),
+        };
+    }
+    Ok(paper(v)?.map(|(_, width, height)| (width, height)))
+}
+
 /// Validate the physical sheet layout without touching document page setup.
 pub fn imposition(v: &Value) -> Result<wordcraft_pdf::imposition::Imposition, CmdError> {
     match v.get("pagesPerSheet") {
@@ -164,7 +177,7 @@ pub fn imposition(v: &Value) -> Result<wordcraft_pdf::imposition::Imposition, Cm
 
 /// Resolve physical paper orientation for imposed jobs; ordinary export keeps its existing policy.
 fn imposed_paper(v: &Value, lay: &DocLayout, pages: &[usize]) -> Result<Option<(f32, f32)>, CmdError> {
-    let paper = paper(v)?.map(|(_, w, h)| (w, h));
+    let paper = paper_size(v)?;
     if imposition(v)? == Imposition::Single {
         return Ok(paper);
     }
@@ -361,11 +374,13 @@ mod tests {
             let (bytes, _) = s.print_pdf(&json!({"range": "current", "paper": name})).unwrap();
             assert_eq!(media(&bytes), vec![want], "{name}");
         }
+        let (custom, _) = s.print_pdf(&json!({"range": "current", "paper": [421.0, 639.0]})).unwrap();
+        assert_eq!(media(&custom), vec![(421.0, 639.0)]);
         for none in [json!(null), json!(""), json!("none"), json!("Document")] {
             let (bytes, _) = s.print_pdf(&json!({"range": "current", "paper": none})).unwrap();
             assert_eq!(media(&bytes), media(&own));
         }
-        for bad in [json!("Quarto"), json!(5), json!({"w": 1}), json!("x".repeat(10_000))] {
+        for bad in [json!("Quarto"), json!(5), json!({"w": 1}), json!("x".repeat(10_000)), json!([421.0]), json!([0, 639]), json!([421, 14401])] {
             assert!(s.print_pdf(&json!({"paper": bad})).is_err(), "{bad}");
         }
         assert_eq!((s.doc.last_section.page_w, s.doc.last_section.page_h, s.rev()), (w, h, rev), "the document is unchanged");

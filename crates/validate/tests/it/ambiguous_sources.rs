@@ -433,3 +433,33 @@ fn malformed_settings_without_notes_fail_independently_of_suppressed_note_joins(
     assert!(findings(&report, &["NOTE-PR-LISTING", "NOTE-PR-DANGLING"]).is_empty(), "{report:?}");
     assert!(report.coverage_notes.iter().any(|n| n.contains("footnotePr")), "{report:?}");
 }
+
+#[test]
+fn owner_selected_conflicted_numbering_governs_styles_references() {
+    // Relationship selection governs even when the selected part's
+    // content-type declaration is conflicted and another part is
+    // established as the type: the owner's numbering is the selected
+    // part, so styles references resolve against its definitions alone.
+    let numbering = |id: u32| {
+        format!(r#"<w:numbering {NS}><w:abstractNum w:abstractNumId="0"/><w:num w:numId="{id}"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#)
+    };
+    for xml_first in [true, false] {
+        for (defined, expect_dangling) in [(1, false), (3, true)] {
+            let mut d = Doc::minimal();
+            // Established numbering defining only ID 2; never selected.
+            d.add_with_override("word/a.xml", CT_NUMBERING, numbering(2));
+            let b = numbering(defined);
+            let (first, second) = if xml_first { ("application/xml", CT_NUMBERING) } else { (CT_NUMBERING, "application/xml") };
+            d.add_with_override("word/b.xml", first, b.clone());
+            d.add_with_override("word/b.xml", second, b);
+            d.add_with_override(
+                "word/styles.xml",
+                CT_STYLES,
+                format!(r#"<w:styles {NS}><w:style w:styleId="A"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style></w:styles>"#),
+            );
+            d.set_doc_rels(&(rel("n", "numbering", "b.xml") + &rel("s", "styles", "styles.xml")));
+            let report = validate_bytes(&d.build());
+            assert_eq!(!findings(&report, &["NUM-DANGLING"]).is_empty(), expect_dangling, "{report:?}");
+        }
+    }
+}

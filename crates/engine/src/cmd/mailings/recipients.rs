@@ -187,6 +187,7 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
         table_from_rows(v.get("fields").and_then(Value::as_array), arr)?
     } else {
         let all = if let Some(c) = p::str(v, "csv") {
+            let c = c.strip_prefix('\u{feff}').unwrap_or(c);
             recipient_csv(c, p::bool(v, "headers").unwrap_or(true))?
         } else {
             let (bytes, ext) = if let Some(d) = p::str(v, "data") {
@@ -255,6 +256,9 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
     s.merge.filter.clear();
     s.merge.sort.clear();
     s.merge.record = 0;
+    if s.merge.rows.is_empty() {
+        s.merge.preview = false;
+    }
     refresh_shown(s);
     let mut r = json!({"fields": s.merge.headers, "records": s.merge.rows.len()});
     if !sheet.is_null() {

@@ -164,11 +164,31 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(n) = p::str(v, "run") {
         let steps = s.macros.get(n).cloned().ok_or_else(|| CmdError::Params(format!("no macro `{n}`")))?;
-        for (id, params) in steps.iter().take(10_000) {
+        let mut completed = 0;
+        let open_at_start = s.documents();
+        let start = open_at_start.iter().find(|d| d.active).map(|d| d.id);
+        let open_before: Vec<u64> = open_at_start.iter().map(|d| d.id).collect();
+        for (index, (id, params)) in steps.iter().take(10_000).enumerate() {
             if id == "tools.macros" {
                 continue;
             }
-            s.run(id, params)?;
+            s.run(id, params).map_err(|error| {
+                // A failed step has already dropped its own queue: what is left is the earlier
+                // steps' Normal template changes, which a failed macro never writes.
+                let unsaved =
+                    if s.pending_template.is_empty() { "" } else { " (the default formatting changes of the completed steps were not saved)" };
+                // The failed macro closes the documents its earlier steps opened, with their
+                // unsaved edits and undo history; the document it started in keeps its edits.
+                // That cleanup runs only while the starting document is still open (a step that
+                // closed or replaced it leaves the new documents open), so say it only then.
+                let closed = if start.is_some_and(|id| s.is_open(id)) && s.documents().iter().any(|d| !open_before.contains(&d.id)) {
+                    " (the documents the completed steps opened are closed again, with their unsaved edits)"
+                } else {
+                    ""
+                };
+                CmdError::Failed(format!("Macro `{n}` stopped at step {} ({completed} completed): {error}{unsaved}{closed}", index + 1))
+            })?;
+            completed += 1;
         }
         return Ok(json!({"ran": n, "steps": steps.len()}));
     }
@@ -187,7 +207,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
         if a == b {
             return Err(CmdError::Params("select the content to save".into()));
         }
-        let frag = s.doc.copy_range(&a, &b);
+        let mut frag = s.doc.copy_range(&a, &b);
         if in_document {
             if name.trim().is_empty() {
                 return Err(CmdError::Params("a building block needs a name".into()));
@@ -204,6 +224,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
                 }),
             }
         } else {
+            frag.record_radio_origin(s.document_id());
             s.building_blocks.insert(name.to_string(), frag);
         }
     }
@@ -215,7 +236,11 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
     }
     if let Some(name) = p::str(v, "insert") {
         let frag = match s.building_blocks.get(name) {
-            Some(f) => f.clone(),
+            Some(f) => {
+                let mut frag = f.clone();
+                s.remap_pasted_radio_forms(&mut frag)?;
+                frag
+            }
             None => {
                 let e = document_entry(&s.doc, name, gallery).and_then(|i| s.doc.glossary.get(i));
                 let e = e.ok_or_else(|| CmdError::Params(format!("no Quick Part `{name}`")))?;

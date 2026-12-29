@@ -1,7 +1,9 @@
+use crate::cmd::table_formula::{FormulaBookmarks, evaluate_field_with_bookmarks};
+
 use super::numbers::{body_bookmark_paths, para_numbers, ref_number};
 use super::properties::{
-    bookmark_ends_in_its_paragraph, bookmark_text, bookmark_text_at, count_text, date_picture, doc_property, doc_property_arg, new_property_value,
-    set_summary_property, summary_property, text_result,
+    bookmark_ends_in_its_paragraph, bookmark_holds_equation, bookmark_text_at, count_text, date_picture, doc_property, doc_property_arg,
+    new_property_value, set_summary_property, summary_property, text_result,
 };
 use super::toc::{heading_style_level, update_toc};
 use super::{
@@ -27,10 +29,10 @@ pub const CHAPTER_SEPARATORS: [&str; 5] = ["-", ".", ":", "\u{2014}", "\u{2013}"
 /// a chapter number (`STYLEREF n \s` and a separator) and a `SEQ label \* format \s n` number
 /// (ECMA-376 §17.16.5.56, §17.16.5.59).
 pub(super) fn caption(s: &mut Session, v: &Value) -> CmdResult {
-    let (story, at) = caption_site(s, v);
+    let placement = caption_placement(s, v);
     let text = p::str(v, "text").unwrap_or("");
     crate::cmd::para::ensure_builtin_style(s, "Caption");
-    s.doc.insert_block(story, &at, Block::Para(caption_paragraph(v, text)?))?;
+    let (story, at) = insert_caption(&mut s.doc, &placement, caption_paragraph(v, text)?)?;
     update_seq(s)?;
     let off = s.doc.para(story, &at).map_or(0, |p| p.len());
     s.sel = Selection::caret(Pos { story, path: at, off });
@@ -39,9 +41,9 @@ pub(super) fn caption(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Number a prospective caption at its insertion site without changing the document or selection.
 pub fn caption_preview(s: &Session, v: &Value) -> Result<String, CmdError> {
-    let (story, at) = caption_site(s, v);
+    let placement = caption_placement(s, v);
     let mut doc = s.doc.clone();
-    doc.insert_block(story, &at, Block::Para(caption_paragraph(v, "")?))?;
+    let (story, at) = insert_caption(&mut doc, &placement, caption_paragraph(v, "")?)?;
     update_seq_in(&mut doc)?;
     Ok(doc.para(story, &at).map_or_else(String::new, Paragraph::plain_text))
 }
@@ -89,6 +91,80 @@ fn caption_site(s: &Session, v: &Value) -> (StoryRef, Path) {
         }
     };
     (f.story, at)
+}
+
+#[derive(Clone)]
+enum CaptionPlacement {
+    Block { story: StoryRef, at: Path },
+    InlinePictureAtStart { story: StoryRef, paragraph: Path, split_after: usize, above: bool },
+}
+
+fn caption_placement(s: &Session, v: &Value) -> CaptionPlacement {
+    let above = p::str(v, "position") == Some("above");
+    // The verified inline case is a selected picture at the start of a body paragraph. Keep the
+    // existing placement for other objects and leave mid-paragraph semantics to a separate check.
+    if let Some((pos, InlineObject::Image { float, .. })) = crate::cmd::objects::object_selection(s)
+        && pos.story == StoryRef::Body
+        && pos.path.depth() == 0
+        && pos.off == 0
+        && float.wrap == wordcraft_doc::para::Wrap::Inline
+    {
+        return CaptionPlacement::InlinePictureAtStart {
+            story: pos.story,
+            paragraph: pos.path,
+            split_after: wordcraft_doc::para::OBJ.len_utf8(),
+            above,
+        };
+    }
+    let (story, at) = caption_site(s, v);
+    CaptionPlacement::Block { story, at }
+}
+
+fn insert_caption(doc: &mut wordcraft_doc::Document, placement: &CaptionPlacement, mut caption: Paragraph) -> Result<(StoryRef, Path), CmdError> {
+    match placement {
+        CaptionPlacement::Block { story, at } => {
+            doc.insert_block(*story, at, Block::Para(caption))?;
+            Ok((*story, at.clone()))
+        }
+        CaptionPlacement::InlinePictureAtStart { story, paragraph, above: true, .. } => {
+            caption.props.keep_next = Some(true);
+            doc.insert_block(*story, paragraph, Block::Para(caption))?;
+            Ok((*story, paragraph.clone()))
+        }
+        CaptionPlacement::InlinePictureAtStart { story, paragraph, split_after, above: false } => {
+            let has_tail = doc.para(*story, paragraph).is_some_and(|p| p.len() > *split_after);
+            // The tail continues this paragraph, so do not repeat its break before the picture.
+            // Resolve first to cover a break inherited from the paragraph's style too.
+            let tail_needs_page_break_override =
+                has_tail && doc.para(*story, paragraph).is_some_and(|p| doc.styles.resolve_para(&p.props).page_break_before);
+            // Likewise the tail is not a new list item: the split copies the numbering, which
+            // would renumber every later item of the list.
+            let tail_needs_numbering_override = has_tail
+                && doc
+                    .para(*story, paragraph)
+                    .is_some_and(|p| p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).is_some_and(|n| n.num != 0));
+            let at = if has_tail {
+                doc.split_paragraph(&Pos { story: *story, path: paragraph.clone(), off: *split_after })?.path
+            } else {
+                paragraph.with_last(paragraph.last().saturating_add(1))
+            };
+            if tail_needs_page_break_override || tail_needs_numbering_override {
+                let tail = doc.para_mut(*story, &at)?;
+                if tail_needs_page_break_override {
+                    tail.props.page_break_before = Some(false);
+                }
+                if tail_needs_numbering_override {
+                    tail.props.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+                }
+                tail.touch();
+            }
+            let picture = doc.para_mut(*story, paragraph)?;
+            picture.props.keep_next = Some(true);
+            picture.touch();
+            doc.insert_block(*story, &at, Block::Para(caption))?;
+            Ok((*story, at))
+        }
+    }
 }
 
 /// Renumber the body's SEQ fields in document order, honouring `\* format`, `\s level` (restart
@@ -217,8 +293,9 @@ pub const REFERENCE_NOT_FOUND: &str = "Error! Reference source not found.";
 /// `\p` ("above" or "below") and the paragraph number switches `\r`, `\n` and `\w` keep the
 /// stored result, and so does a REF to a bookmark that ends in a later paragraph: Word shows such
 /// a bookmark's paragraphs as paragraphs of the result, which a field's one-paragraph result
-/// can't hold (measured in Word for Windows). A bookmark in a header, footer, footnote, endnote,
-/// comment or text box is found too, and a REF to it shows that text as `stored` holds it, its
+/// can't hold (measured in Word for Windows). A REF to a bookmark holding an equation keeps it too:
+/// a plain text result can't show the equation, only its linear source. A bookmark in a header,
+/// footer, footnote, endnote, comment or text box is found too, and a REF to it shows that text as `stored` holds it, its
 /// own fields not yet refreshed, as Word's output does (measured in Word for Windows). The
 /// document's bookmarks are looked up once, and each bookmark's text read once, however many
 /// fields refer to it. `error` is what a REF to a missing bookmark shows ([`REFERENCE_NOT_FOUND`]
@@ -249,7 +326,9 @@ fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, 
             };
             let text = texts.entry(target.to_string()).or_insert_with(|| {
                 let source = if start.story == StoryRef::Body { doc } else { stored };
-                bookmark_ends_in_its_paragraph(source, target, start).then(|| bookmark_text_at(source, target, start)).flatten()
+                (bookmark_ends_in_its_paragraph(source, target, start) && !bookmark_holds_equation(source, target, start))
+                    .then(|| bookmark_text_at(source, target, start))
+                    .flatten()
             });
             if let Some(r) = text.clone() {
                 out.push((StoryRef::Body, path.clone(), k, text_result(instr, r)));
@@ -257,6 +336,21 @@ fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, 
         }
     }
     out
+}
+
+/// What a REF to `target` showing `result` shows after an update: the bookmark's text, else the
+/// value a SET field gave the name (the first of `sets` that has it). `None` keeps `result`: one to
+/// a bookmark holding an equation does, as a plain text result can't hold the equation, only its
+/// linear source.
+fn updated_ref(doc: &wordcraft_doc::Document, target: &str, result: &str, sets: [&std::collections::HashMap<String, String>; 2]) -> Option<String> {
+    let Some((_, start)) = doc.bookmarks().into_iter().find(|(n, _)| n == target) else {
+        let key = target.to_lowercase();
+        return sets.iter().find_map(|set| set.get(&key)).cloned();
+    };
+    if !result.is_empty() && bookmark_holds_equation(doc, target, &start) {
+        return None;
+    }
+    bookmark_text_at(doc, target, &start)
 }
 
 /// The bookmarks outside the body (headers, footers, notes, comments and text boxes), in story
@@ -396,6 +490,9 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     if in_body {
         update_seq(s)?;
     }
+    // The pages below are laid out with what changed so far (the new numbers, the field just
+    // inserted), and as a revision of their own: a refused command must not leave them cached.
+    s.touch();
     let mut pages: std::collections::HashMap<String, (u32, NumFormat)> = Default::default();
     let formats = page_formats(s);
     let marks = s.doc.bookmarks();
@@ -413,6 +510,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     // Build each body lookup once, only when a supported numeric REF needs it.
     let mut numbers = None;
     let mut bookmark_paths = None;
+    let formula_bookmarks = FormulaBookmarks::default();
     let paths: Vec<(StoryRef, Path)> = stories.into_iter().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |p| (st, p))).collect();
     // SET <name> "<text>" (ECMA-376 §17.16.5.58): the values it gives, which REF <name> shows; a
     // REF before the SET shows the last value set, as Word's bookmark does after an update.
@@ -429,10 +527,10 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             // A table formula reads the cells around its own cell again.
             if instr.trim_start().starts_with('=') {
                 if let Some((tp, r, c)) = path.cell()
-                    && let Some(t) = s.doc.table(StoryRef::Body, &tp)
+                    && let Some(t) = s.doc.table(story, &tp)
                 {
                     let default_lang = crate::cmd::default_lang(s);
-                    let text = match crate::cmd::table_formula::evaluate_field_with(t, Some(&s.doc), default_lang.as_deref(), r, c, instr) {
+                    let text = match evaluate_field_with_bookmarks(t, Some(&s.doc), default_lang.as_deref(), r, c, instr, &formula_bookmarks) {
                         Ok(text) => text,
                         Err(e) => format!("!{e}"),
                     };
@@ -477,10 +575,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                             let paths = bookmark_paths.get_or_insert_with(|| body_bookmark_paths(&s.doc));
                             paths.get(target).and_then(|tp| ref_number(numbers, tp, from, sw))
                         } else {
-                            bookmark_text(&s.doc, target).or_else(|| {
-                                let key = target.to_lowercase();
-                                set.get(&key).or_else(|| last_set.get(&key)).cloned()
-                            })
+                            updated_ref(&s.doc, target, result, [&set, &last_set])
                         }
                     } else if !has_switch(instr, 'p') {
                         pages.get(target).map(|(num, page_fmt)| {
@@ -561,6 +656,9 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     if !in_body {
         return Ok(());
     }
+    // The contents table first, so the generated lists read their pages with it at its new
+    // length, and again after them, for the headings that new citations and lists move.
+    update_toc(s)?;
     crate::cmd::citations::update_citations(s)?;
     update_toc(s)
 }
@@ -574,6 +672,17 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
 /// (`fields.updateAll`) and not on open, again as Word does. A field carrying `w:fldLock` keeps
 /// its stored result, which is what the lock is for.
 pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
+    refresh_stored_fields(doc, false);
+}
+
+/// A new document has no creation stamp yet. Show the date that saving it would stamp, as
+/// Update Field does. Read existing summary values without executing fields that set them.
+/// The template reader has already refreshed DATE and TIME.
+pub(crate) fn refresh_template_fields(doc: &mut wordcraft_doc::Document) {
+    refresh_stored_fields(doc, true);
+}
+
+fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool) {
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(doc.parts.keys().copied().map(StoryRef::Part)).collect();
     for story in stories {
         for path in doc.para_paths(story) {
@@ -582,26 +691,50 @@ pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
             for (k, o) in p.objects.iter().enumerate() {
                 let InlineObject::Field { instr, locked: false, .. } = o else { continue };
                 let name = wordcraft_layout::fields::field_name(instr);
-                if !matches!(name.as_str(), "DATE" | "TIME") {
-                    continue;
-                }
-                // Word's default picture when the code carries no `\@` switch.
-                let lang = field_lang(doc, p, k);
-                let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
-                updates.push((k, text_result(instr, crate::cmd::insert::format_date_in(&pic, lang.as_deref()))));
+                let text = match name.as_str() {
+                    "DATE" | "TIME" if !from_template => current_date_text(doc, p, k, instr, &name),
+                    "CREATEDATE" if from_template => current_date_text(doc, p, k, instr, &name),
+                    "DOCPROPERTY" if from_template => {
+                        let Some(property) = doc_property_arg(instr) else { continue };
+                        if !matches!(
+                            property.to_ascii_lowercase().as_str(),
+                            "author" | "creator" | "title" | "subject" | "keywords" | "comments" | "description"
+                        ) {
+                            continue;
+                        }
+                        let Some(value) = doc_property(doc, &doc.core, &property).filter(|v| !v.is_empty()) else { continue };
+                        value
+                    }
+                    "TITLE" | "SUBJECT" | "AUTHOR" | "KEYWORDS" | "COMMENTS" if from_template => {
+                        let value = summary_property(&doc.core, &name);
+                        if value.is_empty() || new_property_value(instr).is_some() {
+                            continue;
+                        }
+                        value.to_owned()
+                    }
+                    _ => continue,
+                };
+                updates.push((k, text_result(instr, text)));
             }
             if updates.is_empty() {
                 continue;
             }
             let Ok(para) = doc.para_mut(story, &path) else { continue };
             for (k, r) in updates {
-                if let Some(InlineObject::Field { result, .. }) = para.objects.get_mut(k) {
+                if let Some(InlineObject::Field { result, dirty, .. }) = para.objects.get_mut(k) {
                     *result = r;
+                    *dirty = false;
                 }
             }
             para.touch();
         }
     }
+}
+
+fn current_date_text(doc: &wordcraft_doc::Document, p: &Paragraph, k: usize, instr: &str, name: &str) -> String {
+    let lang = field_lang(doc, p, k);
+    let pic = date_picture(instr).unwrap_or_else(|| default_picture(name, lang.as_deref()));
+    crate::cmd::insert::format_date_in(&pic, lang.as_deref())
 }
 
 /// Resolve a field object's language through the paragraph and document defaults.
@@ -630,8 +763,14 @@ fn created_at(stamp: &str) -> Option<(u64, i64)> {
 
 /// Word's default date or time picture when a field instruction carries no `\@` picture switch.
 fn default_picture(name: &str, lang: Option<&str>) -> String {
-    if name == "TIME" { crate::cmd::insert::default_time_picture(lang).into() } else { crate::cmd::insert::default_date_picture(lang).into() }
+    let us_english = lang.is_none_or(|tag| matches!(tag.trim().to_ascii_lowercase().as_str(), "" | "en" | "en-us" | "en_us"));
+    match name {
+        "TIME" => crate::cmd::insert::default_time_picture(lang).into(),
+        "CREATEDATE" | "SAVEDATE" if us_english => "M/d/yy h:mm:ss am/pm".into(),
+        _ => crate::cmd::insert::default_date_picture(lang).into(),
+    }
 }
+
 /// Most names SET fields give values.
 const MAX_SET: usize = 10_000;
 
@@ -659,4 +798,21 @@ fn set_values(s: &Session, paths: &[(StoryRef, Path)]) -> std::collections::Hash
         }
     }
     out
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::default_picture;
+
+    #[test]
+    fn us_timestamp_defaults_include_seconds() {
+        for field in ["SAVEDATE", "CREATEDATE"] {
+            let picture = default_picture(field, Some("en-US"));
+            let shown = crate::cmd::insert::format_date_parts(&picture, 2026, 12, 20, (5, 0, 0), 0);
+            assert_eq!(shown, "12/20/26 5:00:00 AM", "{field}");
+        }
+        assert_eq!(default_picture("DATE", Some("en-US")), "M/d/yyyy");
+        assert_eq!(default_picture("TIME", Some("en-US")), "h:mm am/pm");
+        assert_eq!(default_picture("CREATEDATE", Some("de-DE")), "dd.MM.yyyy");
+    }
 }

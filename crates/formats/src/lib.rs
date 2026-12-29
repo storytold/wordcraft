@@ -22,6 +22,8 @@ pub mod rtf;
 pub mod sheet;
 pub mod txt;
 
+use std::sync::Arc;
+
 use wordcraft_doc::Document;
 
 /// Most entries an ODT or spreadsheet package may declare, as many as a Word package
@@ -88,7 +90,14 @@ pub(crate) fn to_shared(doc: &Document) -> Result<craft_wordmodel::Document, Str
     if let Some(err) = take_shared_error() {
         return Err(err);
     }
-    wordcraft_docx::to_shared_model(doc).map_err(|e| e.to_string())
+    let mut shared = wordcraft_docx::to_shared_model(doc).map_err(|e| e.to_string())?;
+    // A document that names no default font resolves to UNNAMED_FONT (Times New Roman) in
+    // WordCraft (#10367); fill it before the shared writers fall back to craft_wordmodel's
+    // BODY_FONT (Aptos) (#10452).
+    if shared.styles.default_chr.font.is_none() {
+        Arc::make_mut(&mut shared.styles).default_chr.font = Some(wordcraft_doc::styles::UNNAMED_FONT.to_string());
+    }
+    Ok(shared)
 }
 
 /// The shared model as the app's document model. A conversion that fails is an error, never
