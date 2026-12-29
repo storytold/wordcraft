@@ -168,7 +168,15 @@ fn simple_entry_leader(s: &Session, block: usize, offset: usize) -> Option<TabLe
         return None;
     }
     let section = s.doc.body.get(block..)?.iter().find_map(|b| b.as_para()?.section.as_deref()).unwrap_or(&s.doc.last_section);
-    if !section.columns.widths.is_empty() {
+    // Rotated sections use the other page dimension. A drawing or floating
+    // table anchored earlier can also narrow the line at this tab.
+    if section.text_direction != wordcraft_doc::props::TextDirection::Horizontal
+        || !section.columns.widths.is_empty()
+        || s.doc.body.iter().any(|b| match b.as_ref() {
+            wordcraft_doc::Block::Para(p) => p.objects.iter().any(InlineObject::is_floating),
+            wordcraft_doc::Block::Table(t) => t.props.float.is_some(),
+        })
+    {
         return None;
     }
     let env = ParaEnv {
@@ -720,6 +728,25 @@ mod tests {
         entry.touch();
         s.touch();
         assert_eq!(index_settings(&mut s).unwrap().1, Some(TabLeader::None));
+    }
+
+    #[test]
+    fn index_leader_lookup_defers_to_layout_for_exclusions_and_rotated_sections() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
+        s.run("references.markEntry", &json!({"entry": "Kilns"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.index", &json!({"rightAlign": true, "headings": false, "tabLeader": "hyphen"})).unwrap();
+        let entry = index_field(&s).unwrap().0 + 1;
+        assert_eq!(simple_entry_leader(&s, entry, 5), Some(TabLeader::Hyphen));
+        for direction in [wordcraft_doc::props::TextDirection::Down, wordcraft_doc::props::TextDirection::Up] {
+            s.doc.section_mut(entry).text_direction = direction;
+            assert_eq!(simple_entry_leader(&s, entry, 5), None);
+        }
+        s.doc.section_mut(entry).text_direction = wordcraft_doc::props::TextDirection::Horizontal;
+        let mut table = wordcraft_doc::Table::new(1, 1, 100.0);
+        table.props.float = Some(Default::default());
+        s.doc.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(table)));
+        assert_eq!(simple_entry_leader(&s, entry + 1, 5), None);
     }
 
     #[test]
