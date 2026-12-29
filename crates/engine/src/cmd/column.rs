@@ -143,8 +143,8 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     // The proofing language goes on the block's pieces and leaves the block as it is, like character
     // formatting. A block without text takes it at its corner, like any other edit. Styling the
     // selected text with Decorative Text is formatting too.
-    let marks_block = id == "review.language" && super::format::column_rows(s).is_some()
-        || id == "insert.wordArt" && super::wordart::styles_selection(s, v);
+    let marks_block =
+        id == "review.language" && super::format::column_rows(s).is_some() || id == "insert.wordArt" && super::wordart::styles_selection(s, v);
     if matches!(id, "caret.set" | "select.collapse") || (mutates && !marks_block && !id.starts_with("format.") && !id.starts_with("para.")) {
         s.column_mode = false;
     }
