@@ -467,6 +467,9 @@ impl WordApp {
         }
         if let Ok(v) = &r {
             self.note_file_on_disk(id, &params, v);
+            if id == "file.importPdfImages" && v.get("pages").is_some() {
+                self.status_long(tl!("PDF opened as pictures. Text and links are part of the images. Check the pages before saving."));
+            }
         }
         // A Markdown file edited in the formatted view was written out again, not kept as it was.
         if let Ok(v) = &r
@@ -733,6 +736,7 @@ impl WordApp {
         if let Some(what) = req.get("open").and_then(Value::as_str) {
             match what {
                 "openFile" => self.open_dialog(),
+                "importPdfImages" => self.pick_pdf_images(),
                 "saveAs" => {
                     self.save_as_dialog();
                 }
@@ -1641,6 +1645,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "file.newFromTemplate"
             | "file.listTemplates"
             | "file.open"
+            | "file.importPdfImages"
             | "file.close"
             | "file.options"
             | "file.setAuthor"
@@ -1701,6 +1706,7 @@ fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
             | "file.saveAs"
             | "file.saveTemplate"
             | "file.open"
+            | "file.importPdfImages"
             | "file.exportPdf"
             | "file.exportPng"
             | "file.print"

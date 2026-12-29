@@ -93,6 +93,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .key("Mod+O / Mod+F12 / Mod+Alt+F2")
             .params(r#"{"path": string, "data"?: base64 (the file's bytes; `path` then only names it), "password"?: string (for a password-protected Word or OpenDocument text file)}"#)
             .pure(),
+        CommandSpec::new("file.importPdfImages", "Open PDF as Pictures…", "File › Open", import_pdf_images)
+            .params(r#"{"path"?: string, "data"?: base64 (PDF bytes instead of a path). Opens a new document with one picture per page. No editable text or interactive links. Up to 32 MiB and 100 pages, subject to rendering limits.}"#)
+            .pure(),
         CommandSpec::new("file.save", "Save", "File", save)
             .key("Mod+S / Shift+F12 / Alt+Shift+F2")
             .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "flattenRadioControls"?: bool (a Word package copy only: a document with radio groups, which Word and RTF files cannot keep editable, is refused unless this and `copy` are both set; the copy then holds locked labels. An .xml or .rtf file is always refused), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
@@ -338,6 +341,29 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bo
         s.apply_normal_to_import(&mut doc);
     }
     Ok((doc, encrypted))
+}
+
+/// The PDF is a source, never the default save destination. Finish rendering before
+/// switching documents, including when a later page fails.
+fn import_pdf_images(s: &mut Session, v: &Value) -> CmdResult {
+    use wordcraft_pdf::MAX_PDF_IMPORT_BYTES as LIMIT;
+    let bytes = if v.get("data").is_some() {
+        let data = p::req_str(v, "data")?;
+        if data.len() > LIMIT.div_ceil(3) * 4 {
+            return Err(CmdError::Params("PDF data exceeds the 32 MiB input limit".into()));
+        }
+        super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64 PDF data".into()))?
+    } else if v.get("path").is_some() {
+        crate::io::read_file_capped(p::req_str(v, "path")?, LIMIT as u64, "PDF").map_err(CmdError::Failed)?
+    } else {
+        s.push_ui_request(json!({"open": "importPdfImages"}));
+        return Ok(json!({"pending": "importPdfImages"}));
+    };
+    let doc = wordcraft_pdf::import_pdf_images(bytes).map_err(CmdError::Failed)?;
+    let pages = doc.body.len();
+    let id = s.add_document(doc);
+    s.dirty = true;
+    Ok(json!({"id": id, "pages": pages, "editableText": false, "interactive": false}))
 }
 
 /// File › New from a template (#2852): a new, untitled document with the template's content,

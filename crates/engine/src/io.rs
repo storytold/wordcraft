@@ -1,6 +1,7 @@
 //! File format dispatch by extension. Format crates plug in here.
 
 use wordcraft_doc::Document;
+pub use wordcraft_pdf::MAX_PDF_IMPORT_BYTES;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod safe_save;

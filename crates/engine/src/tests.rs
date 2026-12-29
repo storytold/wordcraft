@@ -8974,6 +8974,68 @@ fn word_count_includes_text_boxes_by_default() {
     assert_eq!(s.word_count(), 2);
 }
 
+/// #8810: create our own PDF with the exporter, one different line on each page.
+#[test]
+fn import_pdf_images_keeps_a_picture_on_each_page_even_after_saving_as_docx() {
+    let count = 20;
+    let lines = (1..=count).map(|i| format!("Sheet {i}")).collect::<Vec<_>>();
+    let mut source = wordcraft_doc::Document::from_text(&lines.join("\n"));
+    source.last_section.page_w = 288.0;
+    source.last_section.page_h = 360.0;
+    for i in 1..count {
+        source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap().props.page_break_before = Some(true);
+    }
+    let bytes = wordcraft_pdf::export(&source, &Default::default()).unwrap();
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"Keep my edits"}));
+    let original = s.document_id();
+    let data = cmd::insert::base64_encode(&bytes);
+    let result = run(&mut s, "file.importPdfImages", json!({"path":"example.pdf","data":data}));
+    assert_eq!(result["pages"], count);
+    assert_ne!(s.document_id(), original);
+    assert!(s.path.is_none() && s.dirty, "saving asks for a new file");
+    assert_eq!(s.doc.media.len(), count, "different PDF pages give different pictures");
+    let check = |s: &mut Session| {
+        let layout = s.layout();
+        assert_eq!(layout.pages.len(), count);
+        for page in &layout.pages {
+            let pictures = page.items.iter().filter(|it| matches!(it, wordcraft_layout::Placed::Object { .. })).count();
+            assert_eq!(pictures, 1);
+        }
+    };
+    check(&mut s);
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    check(&mut Session::new(back));
+    s.activate(original).unwrap();
+    assert_eq!(text(&s), "Keep my edits");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn import_pdf_images_obeys_the_read_root_and_never_falls_back_to_a_path_for_invalid_data() {
+    use crate::file_access::{AutomationRoots, confine};
+    let mut s = s();
+    let dir = scratch_dir("pdf-import");
+    let path = dir.join("source.pdf");
+    std::fs::write(&path, wordcraft_pdf::export(&s.doc, &Default::default()).unwrap()).unwrap();
+    let roots = AutomationRoots::new(None, Some(&dir)).unwrap();
+    let denied = confine(roots.as_ref(), || s.run("file.importPdfImages", &json!({"path": path}))).unwrap_err();
+    assert!(denied.to_string().contains("read authority"), "{denied}");
+    assert!(s.run("file.importPdfImages", &json!({"path": path, "data": false})).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn import_pdf_images_leaves_the_current_document_alone_on_failure() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"Unfinished"}));
+    let before = (s.document_id(), s.doc.clone(), s.undo_depth());
+    let bad = cmd::insert::base64_encode(b"not a PDF");
+    let err = s.run("file.importPdfImages", &json!({"data":bad})).unwrap_err();
+    assert!(err.to_string().contains("PDF"), "{err}");
+    assert_eq!((s.document_id(), s.doc.clone(), s.undo_depth()), before);
+}
+
 /// File › Info, the status bar and Word Count give one number for one document (#11941).
 #[test]
 fn file_info_counts_the_words_word_count_does() {

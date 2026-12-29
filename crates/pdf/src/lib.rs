@@ -22,7 +22,9 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod import;
 pub mod imposition;
+pub use import::{MAX_PDF_IMPORT_BYTES, import_pdf_images};
 
 use std::collections::{HashMap, HashSet};
 use std::num::{NonZeroU16, NonZeroU32};
