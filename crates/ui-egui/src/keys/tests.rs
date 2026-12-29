@@ -1694,6 +1694,53 @@ fn windows_ctrl_shift_arrows_extend_to_paragraph_boundaries() {
     }
 }
 
+#[test]
+fn ctrl_paragraph_arrows_skip_a_wholly_deleted_paragraph_in_no_markup() {
+    use wordcraft_doc::{Document, Pos};
+
+    let mut h = app_harness(WordApp::new(
+        wordcraft_engine::Session::new(Document::from_text("First paragraph\nDeleted paragraph\nLast paragraph")),
+        Default::default(),
+    ));
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    crate::test_harness::frames(&mut h, 2);
+    run(&mut h, "review.trackChanges", json!({"value": true}));
+    run(&mut h, "select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(2, 0)}));
+    run(&mut h, "text.delete", json!({}));
+    let removed = Pos::body(1, 0);
+    let paragraph = h.state().session.doc.para_at(&removed).unwrap();
+    assert!(paragraph.mark.del.is_some() && paragraph.runs.iter().all(|run| run.props.del.is_some()));
+
+    for (markup, hidden) in [("noMarkup", true), ("allMarkup", false)] {
+        run(&mut h, "review.markup", json!({"value": markup}));
+        run(&mut h, "review.trackingOptions", json!({"balloons": "inline"}));
+        let before = h.state().session.doc.clone();
+        let layout = h.state_mut().session.layout();
+        assert_eq!(layout.caret_on(&removed, 0).is_none(), hidden);
+        for (from, key, across) in [
+            (Pos::body(0, 2), Key::ArrowDown, Pos::body(2, 0)),
+            (Pos::body(2, 0), Key::ArrowUp, Pos::body(0, 0)),
+            (Pos::body(2, 2), Key::ArrowUp, Pos::body(2, 0)),
+        ] {
+            assert!(layout.caret_on(&from, 0).is_some(), "{markup} {from:?}");
+            let target = if hidden || from.off > 0 && key == Key::ArrowUp { across } else { removed.clone() };
+            for (shift, extra) in [(false, Modifiers::NONE), (true, Modifiers::SHIFT)] {
+                run(&mut h, "caret.set", json!({"pos": &from}));
+                let modifiers = Modifiers::CTRL | Modifiers::COMMAND | extra;
+                batch_frame(
+                    &mut h,
+                    vec![egui::Event::ModifiersChanged(modifiers), key_event(key, true, modifiers), key_event(key, false, modifiers)],
+                );
+                let selection = &h.state().session.sel;
+                assert_eq!(selection.focus, target, "{markup} {key:?} shift={shift}");
+                assert_eq!(selection.anchor, if shift { from.clone() } else { target.clone() });
+                batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+            }
+        }
+        assert_eq!(h.state().session.doc, before);
+    }
+}
+
 /// #11908: Find Next, Change Case and Word Count (on macOS Find Previous) run from their keys, not the steps of the
 /// framework's find bar, which has the same default keys and no place in WordCraft.
 #[test]

@@ -524,20 +524,48 @@ fn para_up(s: &mut Session, p: &Pos) -> Pos {
     if p.off > 0 {
         return Pos { off: 0, ..p.clone() };
     }
-    match s.doc.prev_para(p.story, &p.path) {
-        Some(q) => Pos { story: p.story, path: q, off: 0 },
-        None => p.clone(),
-    }
+    para_neighbor(s, p, true)
 }
 
 fn para_down(s: &mut Session, p: &Pos) -> Pos {
-    match s.doc.next_para(p.story, &p.path) {
-        Some(q) => Pos { story: p.story, path: q, off: 0 },
-        None => {
-            let off = s.doc.para_at(p).map(|x| x.len()).unwrap_or(0);
-            Pos { off, ..p.clone() }
+    para_neighbor(s, p, false)
+}
+
+fn para_neighbor(s: &mut Session, p: &Pos, backward: bool) -> Pos {
+    let paths = s.doc.para_paths(p.story);
+    let mut neighbors = match paths.binary_search(&p.path) {
+        Ok(index) if backward => 0..index,
+        Ok(index) => index + 1..paths.len(),
+        Err(_) => 0..0,
+    };
+    let hide = s.layout_hides_deleted(p.story);
+    let mut layout = None;
+    while let Some(index) = if backward { neighbors.next_back() } else { neighbors.next() } {
+        let candidate = Pos { path: paths[index].clone(), off: 0, ..p.clone() };
+        let may_be_hidden = hide.any()
+            && s.doc
+                .para_at(&candidate)
+                .is_some_and(|para| hide.hides(&s.doc, para.mark.del) && para.runs.iter().all(|run| hide.hides(&s.doc, run.props.del)));
+        if !may_be_hidden {
+            return candidate;
+        }
+        if layout.is_none() {
+            let current = s.layout();
+            // If the layout does not represent this caret, retain the logical movement.
+            if current.caret_on(p, s.page_hint).is_none() {
+                return candidate;
+            }
+            layout = Some(current);
+        }
+        if layout.as_ref().is_some_and(|current| current.caret_on(&candidate, s.page_hint).is_some()) {
+            return candidate;
         }
     }
+    if backward {
+        return p.clone();
+    }
+    let end = Pos { off: s.doc.para_at(p).map_or(0, Paragraph::len), ..p.clone() };
+    if layout.is_some_and(|current| current.caret_on(&end, s.page_hint).is_none()) { p.clone() } else { end }
 }
 
 fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
