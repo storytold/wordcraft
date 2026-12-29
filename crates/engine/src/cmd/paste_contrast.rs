@@ -227,17 +227,37 @@ fn blocks_have_target(blocks: &[Arc<Block>], skip_id: Option<u32>, targets: &Box
 struct Backdrop {
     inline: Option<Bg>,
     float: Option<Bg>,
+    /// The backdrop is a table cell's fill. A float there is only known to sit on it when layout
+    /// keeps the float inside the cell (see [`float_stays_in_cell`]).
+    in_cell: bool,
 }
 
 impl Backdrop {
     fn same(bg: Option<Bg>) -> Self {
-        Self { inline: bg, float: bg }
+        Self { inline: bg, float: bg, in_cell: false }
     }
+
+    fn cell(bg: Option<Bg>) -> Self {
+        Self { inline: bg, float: bg, in_cell: true }
+    }
+}
+
+/// Whether layout keeps a floating object inside its table cell. A float marked `outside_cell`,
+/// aligned horizontally or in front of text is not moved back inside, so it can land on the
+/// page or on another story's fill instead of the cell's.
+fn float_stays_in_cell(float: &wordcraft_doc::para::Float) -> bool {
+    !float.outside_cell && float.h_align.is_none() && float.wrap != Wrap::InFrontOfText
 }
 
 fn object_backdrop(obj: &InlineObject, bg: Backdrop) -> Option<Bg> {
     match obj.frame() {
-        Some((_, _, float)) if float.wrap != Wrap::Inline => bg.float,
+        Some((_, _, float)) if float.wrap != Wrap::Inline => {
+            if bg.in_cell && !float_stays_in_cell(float) {
+                None
+            } else {
+                bg.float
+            }
+        }
         _ => bg.inline,
     }
 }
@@ -288,7 +308,7 @@ fn find_text_boxes_in_block(
                 return;
             }
             let para_bg = para_shading(&doc.styles, &p.props, table_para, false).or(bg.inline);
-            let para_backdrop = Backdrop { inline: para_bg, float: bg.float };
+            let para_backdrop = Backdrop { inline: para_bg, float: bg.float, in_cell: bg.in_cell };
             for obj in &p.objects {
                 find_text_boxes_in_object(obj, para_backdrop, skip_id, targets);
             }
@@ -303,7 +323,7 @@ fn find_text_boxes_in_block(
                     let look = look.get_or_insert_with(|| wordcraft_layout::CellLook::new(doc, t));
                     let cell_bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).map(Bg::src).or(bg.inline) };
                     let t_para = look.para();
-                    find_text_boxes_in_blocks(doc, &cell.blocks, Backdrop::same(cell_bg), t_para, skip_id, depth + 1, targets);
+                    find_text_boxes_in_blocks(doc, &cell.blocks, Backdrop::cell(cell_bg), t_para, skip_id, depth + 1, targets);
                 }
             }
         }
@@ -365,7 +385,7 @@ fn resolve_doc_text_box(
                 let (parent_res, cycled) = resolve_doc_text_box(doc, *pid, page, visiting, cache, budget);
                 hit_cycle |= cycled;
                 let parent_bg = parent_res.flatten();
-                Backdrop { inline: parent_bg, float: if parent_bg == page { page } else { None } }
+                Backdrop { inline: parent_bg, float: if parent_bg == page { page } else { None }, in_cell: false }
             }
             PartKind::Comment => Backdrop::same(Some(Bg::dest(Rgb::WHITE))),
             _ => Backdrop::same(page),
@@ -657,7 +677,7 @@ struct FragPartScan<'a> {
 }
 
 fn scan_frag_blocks_for_parts(ctx: &FragPartScan<'_>, targets: &mut BoxTargets) {
-    let first_bg = Backdrop { inline: ctx.first_para_bg, float: ctx.dest_enclosing_bg };
+    let first_bg = Backdrop { inline: ctx.first_para_bg, float: ctx.dest_enclosing_bg, in_cell: false };
     let enclosing = Backdrop::same(ctx.dest_enclosing_bg);
     for (idx, block) in ctx.frag.blocks.iter().enumerate() {
         match block {
@@ -698,7 +718,7 @@ fn resolve_frag_part_bg(
         let (parent_res, cycled) = resolve_frag_part_bg(ctx, *pid, visiting, cache, budget);
         hit_cycle |= cycled;
         let parent_bg = parent_res.flatten();
-        let bg = Backdrop { inline: parent_bg, float: if parent_bg == ctx.dest_enclosing_bg { ctx.dest_enclosing_bg } else { None } };
+        let bg = Backdrop { inline: parent_bg, float: if parent_bg == ctx.dest_enclosing_bg { ctx.dest_enclosing_bg } else { None }, in_cell: false };
         find_text_boxes_in_blocks(ctx.doc, &p.blocks, bg, None, Some(*pid), 0, &mut targets);
     }
     visiting.remove(&id);
@@ -762,7 +782,7 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
             for pid in nested_sources {
                 let (parent_res, _) = resolve_frag_part_bg(&scan_ctx, pid, &mut visiting, &mut cache, &mut budget);
                 let parent_bg = parent_res.flatten();
-                let bg = Backdrop { inline: parent_bg, float: if parent_bg == dest_enclosing_bg { dest_enclosing_bg } else { None } };
+                let bg = Backdrop { inline: parent_bg, float: if parent_bg == dest_enclosing_bg { dest_enclosing_bg } else { None }, in_cell: false };
                 if let Some(part) = frag.parts.get(&pid) {
                     find_text_boxes_in_blocks(doc, &part.blocks, bg, None, Some(pid), 0, &mut targets);
                 }
@@ -936,6 +956,64 @@ mod tests {
         let t = frag.blocks[0].as_table().unwrap();
         let para = t.rows[0].cells[0].blocks[0].as_para().unwrap();
         assert_eq!(para.props_of_char(0).color, Some(TextColor::Rgb(grey)));
+    }
+
+    /// A no-fill text box anchored in a white cell on a black page: an inline box or a float that
+    /// layout keeps in the cell sits on the white fill, so white text pasted into it is cleared.
+    /// A float that can leave the cell (outside the cell, aligned horizontally, in front of text)
+    /// may sit on the black page instead, so its backdrop is unknown and the white text is kept.
+    #[test]
+    fn no_fill_text_box_floating_out_of_its_cell_is_not_judged_on_the_cell_fill() {
+        use wordcraft_doc::para::{Float, FloatAlign};
+        let kept_in_cell = Float { wrap: Wrap::Square, ..Default::default() };
+        let cases = [
+            ("inline", Float::default(), true),
+            ("floating inside the cell", kept_in_cell.clone(), true),
+            ("outside the cell", Float { outside_cell: true, ..kept_in_cell.clone() }, false),
+            ("aligned horizontally", Float { h_align: Some(FloatAlign::Center), ..kept_in_cell.clone() }, false),
+            ("in front of text", Float { wrap: Wrap::InFrontOfText, ..kept_in_cell.clone() }, false),
+        ];
+        for (name, float, cleared) in cases {
+            let mut doc = Document::default();
+            doc.settings.page_color = Some(Rgb::BLACK);
+            let mut cell_p = Paragraph::new();
+            cell_p
+                .insert_object(
+                    0,
+                    InlineObject::Shape {
+                        kind: ShapeKind::TextBox,
+                        w: 120.0,
+                        h: 40.0,
+                        fill: None,
+                        stroke: None,
+                        stroke_width: 0.0,
+                        float,
+                        story: Some(10),
+                        freeform: None,
+                        effects: Default::default(),
+                        extra: Default::default(),
+                    },
+                    &CharProps::default(),
+                )
+                .unwrap();
+            let mut t = Table::new(1, 1, 400.0);
+            t.rows[0].cells[0].props.shading = Some(Rgb::WHITE);
+            t.rows[0].cells[0].blocks = vec![para_block(cell_p)];
+            doc.body = vec![Arc::new(Block::Table(t))];
+            doc.parts.insert(10, Part { kind: PartKind::TextBox, blocks: vec![para_block(Paragraph::new())], body: Default::default() });
+
+            let mut frag = Fragment::default();
+            frag.blocks = vec![Block::Para(Paragraph::with_text("W", CharProps { color: Some(TextColor::Rgb(Rgb::WHITE)), ..Default::default() }))];
+            let at = Pos { story: StoryRef::Part(10), path: Path::top(0), off: 0 };
+            normalize_fragment(&doc, &at, &mut frag);
+
+            let color = frag.blocks[0].as_para().unwrap().props_of_char(0).color;
+            if cleared {
+                assert_eq!(color, None, "{name}: white text on the white cell is cleared");
+            } else {
+                assert_eq!(color, Some(TextColor::Rgb(Rgb::WHITE)), "{name}: unknown backdrop keeps the text colour");
+            }
+        }
     }
 
     #[test]
