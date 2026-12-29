@@ -116,3 +116,47 @@ fn keep_with_next_before_a_continuous_section_still_keeps_with_its_next_line() {
     assert_eq!(page_of(&plain, 9), Some(0));
     assert_eq!(page_of(&kept, 9), Some(1));
 }
+
+/// A kept heading on the last line of a page, then the empty kept paragraph closing the section
+/// (#3934, measured in Word for a next-page break): that paragraph stays at the bottom of a full
+/// page anyway, so the heading has room and stays with it. Two pages, none empty. A closing
+/// paragraph with text, or one that keeps its lines together (which moves it), still takes the
+/// heading over with it.
+#[test]
+fn a_kept_heading_stays_before_an_empty_closing_paragraph() {
+    crate::test_fonts();
+    for start in NEXT_BREAKS {
+        for (empty, lines) in [(true, false), (false, false), (true, true)] {
+            let mut d = build(9, true, start, true, empty);
+            if let Some(Block::Para(last)) = d.body.get_mut(9).map(Arc::make_mut) {
+                last.props.keep_lines = lines.then_some(true);
+            }
+            d.body.insert(9, wordcraft_doc::para_block(exact("Heading", 20.0, true)));
+            let l = lay(&d);
+            let page = if empty && !lines { 0 } else { 1 };
+            assert_eq!(page_of(&l, 9), Some(page), "{start:?}, empty {empty}, keep lines {lines}: the heading");
+            assert_eq!(page_of(&l, 10), Some(page), "{start:?}, empty {empty}, keep lines {lines}: the closing paragraph");
+            if start == SectionStart::NextPage && page == 0 {
+                assert_eq!(l.pages.len(), 2);
+            }
+        }
+    }
+}
+
+/// A double-spaced empty kept closing paragraph after a kept heading: wherever the heading ends,
+/// the closing paragraph is not moved away from it for its leading. Keep with next doesn't move a
+/// paragraph closing a section before a new page, even when its text fits and its leading doesn't
+/// (#3934).
+#[test]
+fn a_kept_heading_is_not_left_behind_by_a_double_spaced_closing_paragraph() {
+    crate::test_fonts();
+    for tenths in 1..=200 {
+        let mut d = build(9, true, SectionStart::NextPage, true, true);
+        if let Some(Block::Para(last)) = d.body.get_mut(9).map(Arc::make_mut) {
+            last.props.line_spacing = Some(LineSpacing::Multiple(2.0));
+        }
+        d.body.insert(9, wordcraft_doc::para_block(exact("Heading", tenths as f32 / 10.0, true)));
+        let l = lay(&d);
+        assert_eq!(page_of(&l, 9), page_of(&l, 10), "a {} pt heading", tenths as f32 / 10.0);
+    }
+}

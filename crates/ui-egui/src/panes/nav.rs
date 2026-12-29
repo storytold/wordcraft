@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
+use craft::keymap::Mods;
 use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
 use craft::ui::display::Text;
 use craft::ui::list::{List, ListRow, RowEvent};
@@ -51,11 +52,7 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     let focus = app.nav_search_focus;
     let picked = focus.then(|| app.session.selected_text()).filter(|t| !t.is_empty() && !t.contains(['\n', '\r']) && t.chars().count() <= 255);
     let shown = picked.clone().unwrap_or_else(|| stored.clone());
-    let mut text_field = TextField::search(tl!("Search document").to_owned(), Bind::given(shown.clone())).id(field);
-    if focus {
-        text_field = text_field.select_on_focus();
-    }
-    let out = text_field.show(ui);
+    let out = TextField::search(tl!("Search document").to_owned(), Bind::given(shown.clone())).id(field).select_all(focus).show(ui);
     if focus && focus::request(ctx, FocusTarget::Id(field)) {
         app.nav_search_focus = false;
     }
@@ -72,12 +69,28 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         app.nav_query = q.clone();
         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
         if !q.is_empty() {
+            let before = app.session.sel.clone();
             let _ = app.session.run("edit.find", &json!({"text": q}));
+            crate::mini_toolbar::put_away_if_moved(app, &before);
             app.nav_results_gen = Some(app.session.find.results_gen);
         } else {
             app.session.find.clear_results();
             app.nav_results_gen = None;
         }
+    }
+    // Enter goes to the next result and Shift+Enter to the previous one, as Find Next and Find Previous do (#5019). With
+    // Ctrl, Cmd or Alt held, Enter is another command's key (Page Break), and the field reports it all the same.
+    let step = match out.submit_mods {
+        Mods::NONE => Some("edit.findNext"),
+        Mods::SHIFT => Some("edit.findPrevious"),
+        _ => None,
+    };
+    if let Some(step) = step
+        && out.submitted
+        && !q.is_empty()
+    {
+        let _ = app.run(step, json!({"text": q}));
+        app.nav_results_gen = Some(app.session.find.results_gen);
     }
 }
 
@@ -165,10 +178,17 @@ fn results(app: &mut WordApp, ui: &mut Ui) {
             None => ListRow::new(String::new()),
         },
     );
-    for at in out.events.iter().filter_map(picked_row) {
-        if let Some((a, b)) = results.get(at) {
-            let _ = app.run("select.range", json!({"anchor": a, "focus": b}));
-        }
+    // A click or Space on the selected row reports Picked without changing the list selection.
+    // The document selection may have moved since the last pick. Follow only the last event if
+    // the same gesture also activated the row.
+    let picked = out.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::Picked { key, .. } => Some(*key),
+        _ => picked_row(event),
+    });
+    if let Some((a, b)) = picked.and_then(|at| results.get(at))
+        && app.run("select.range", json!({"anchor": a, "focus": b})).is_ok()
+    {
+        crate::mini_toolbar::put_away(app);
     }
 }
 

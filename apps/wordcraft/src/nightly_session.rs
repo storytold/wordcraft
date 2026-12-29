@@ -12,10 +12,22 @@ const LEASE: &str = "nightly-session.lock";
 const MAX_METADATA_BYTES: usize = 256;
 
 pub struct Session {
-    _lease: File,
+    _lease: Lease,
     path: PathBuf,
     own_record: Vec<u8>,
     previous_unclean: bool,
+}
+
+/// On Unix a child between fork and exec can hold a duplicate descriptor.
+/// Release the lock when its owner leaves, even if this isn't the last close.
+struct Lease(File);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            log::warn!("couldn't unlock the Nightly session lease: {error}");
+        }
+    }
 }
 
 fn regular_or_missing(path: &Path) -> io::Result<bool> {
@@ -101,11 +113,11 @@ impl Session {
         let lease_path = root.join(LEASE);
         regular_or_missing(&lease_path)?;
         let lease = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lease_path)?;
-        match lease.try_lock() {
-            Ok(()) => {}
+        let lease = match lease.try_lock() {
+            Ok(()) => Lease(lease),
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
+        };
         let path = root.join(RECORD);
         let previous_unclean = regular_or_missing(&path)?;
         let own_record = serde_json::to_vec(&serde_json::json!({
@@ -186,6 +198,28 @@ mod tests {
         assert_eq!(std::fs::read(fixture.0.join(RECORD)).unwrap(), record);
         first.complete().unwrap();
         assert!(!fixture.0.join(RECORD).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_duplicate_descriptor_cannot_extend_the_owners_lease() {
+        for clean in [false, true] {
+            let fixture = Fixture::new();
+            let owner = Session::begin(Some(&fixture.0), "owner", None).unwrap().unwrap();
+            // Model a forked child between fork and exec without depending on its scheduling.
+            let inherited = owner._lease.0.try_clone().unwrap();
+            assert!(Session::begin(Some(&fixture.0), "busy", None).unwrap().is_none());
+            if clean {
+                owner.complete().unwrap();
+            } else {
+                drop(owner);
+            }
+            let next = Session::begin(Some(&fixture.0), "next", None).unwrap().expect("the owner released its lease");
+            assert_eq!(next.previous_unclean(), !clean);
+            drop(inherited);
+            assert!(Session::begin(Some(&fixture.0), "busy", None).unwrap().is_none());
+            next.complete().unwrap();
+        }
     }
 
     #[test]

@@ -131,6 +131,9 @@ pub struct Prefs {
     pub caption_labels: Vec<String>,
     /// The label of the last caption inserted, picked again next time (#3120).
     pub last_caption_label: String,
+    /// The Bullet Library's bullets (#11245); `None` (never changed) is the built-in library.
+    #[serde(deserialize_with = "crate::bullet_library::lenient", skip_serializing_if = "Option::is_none")]
+    pub bullet_library: Option<Vec<crate::dialogs_bullet::DefineBulletForm>>,
     /// Draw › Add Pen: the pens added to the pen gallery; the session owns them while running.
     /// Entries that aren't pens are dropped on reading.
     #[serde(deserialize_with = "wordcraft_engine::cmd::draw::lenient_pens")]
@@ -240,6 +243,7 @@ impl Default for Prefs {
             ribbon: wordcraft_engine::RibbonLayout::default(),
             caption_labels: Vec::new(),
             last_caption_label: String::new(),
+            bullet_library: None,
             ink_pens: Vec::new(),
             initials: String::new(),
             options_pane: "general".into(),
@@ -280,6 +284,12 @@ impl Settings for Prefs {
             ["recentSymbols"] => MergeRule::Recent { cap: dialogs_insert::RECENT_SYMBOLS, key: text_key },
             ["recentColors"] => MergeRule::Recent { cap: crate::colors::RECENT_MAX, key: text_key },
             ["fontPicker", "recent"] => MergeRule::Recent { cap: MAX_RECENT_FONTS, key: font_key },
+            // Most recently defined first: a bullet defined again here stays even if the other process's full
+            // library dropped it. The merge cannot tell a bullet the limit pushed out of this process's list
+            // from one removed on purpose, so in the other order (the process whose full library dropped a
+            // bullet saves after the one that defined it again) the bullet is lost until it is defined again;
+            // only a change in the settings crate could avoid that.
+            ["bulletLibrary"] => MergeRule::Recent { cap: crate::bullet_library::MAX_ENTRIES, key: whole_entry },
             ["editing", "autocorrect", "entries"] => MergeRule::Entries { key: replaced_text },
             ["ribbon", "tabs"] => MergeRule::Entries { key: tab_name },
             ["editing", "autocorrect", "removed" | "exceptions" | "exceptionsRemoved" | "initialCapsExceptions"]

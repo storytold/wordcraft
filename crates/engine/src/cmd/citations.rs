@@ -19,8 +19,8 @@ mod sources;
 mod styles;
 
 use cross_refs::cross_ref;
-pub(crate) use cross_refs::leading_breaks;
 pub use cross_refs::{caption_labels, ref_targets};
+pub(crate) use cross_refs::{leading_breaks, start_marks};
 #[cfg(test)]
 use generated::ENTRY_STYLE;
 pub(crate) use generated::generated_list;
@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("references.tableOfFigures", "Insert Table of Figures", "References › Captions", table_of_figures).params(
             r#"{"label"?: "Figure|Table|Equation" or a caption label of your own, "includeLabel"?: bool, "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none"}"#,
         ),
-        CommandSpec::new("references.updateFigures", "Update Table", "References › Captions", |s, _| {
+        CommandSpec::new("references.updateFigures", "Update Generated Lists", "References › Captions", |s, _| {
             update_generated(s)?;
             sel_result(s)
         }),

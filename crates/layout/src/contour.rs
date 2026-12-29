@@ -71,6 +71,12 @@ impl Contour {
         Contour::with_id(pts, self.pad_x, self.pad_top, self.pad_bottom, self.through)
     }
 
+    /// Where a band in page coordinates first reaches, or finally clears, an outline vertex.
+    /// The two distances match the expanded band used by [`Self::occupied`].
+    pub(crate) fn band_edges(&self, area_top: f32) -> impl Iterator<Item = (f32, f32)> + '_ {
+        self.pts.iter().map(move |&(_, y)| (area_top + (y - self.pad_top), area_top + (y + self.pad_bottom)))
+    }
+
     /// The stretches (x0, x1), left to right, that the object and its distances from text take
     /// of the band `top..bottom` (both relative to the wrap area's top-left). Tight: one
     /// stretch, from the outline's leftmost to its rightmost point in the band. Through: the

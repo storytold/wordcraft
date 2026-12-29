@@ -99,6 +99,41 @@ fn user_name_field_disables_when_protection_starts() {
     assert!(!with_model(&mut a, true, |m| row_enabled(m, "general.userName")));
 }
 
+/// #2080: the settings page saves the opening preference without changing the current view.
+#[test]
+fn default_document_zoom_picker_and_restart() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = app();
+    assert!(!with_model(&mut a, true, |model| row_enabled(model, "advanced.overrideDocumentZoom")));
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "advanced"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 1000.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 4);
+    h.get_by_label("Default document zoom:").click();
+    options_frames(&mut h, 3);
+    h.get_by_label("125%").click();
+    options_frames(&mut h, 3);
+    assert_eq!(h.state().session.prefs.default_zoom, Some(wordcraft_doc::Zoom { percent: 125, fit: None }));
+    assert_eq!(h.state().session.view.zoom, 1.0);
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Override zoom saved in documents").click();
+    options_frames(&mut h, 3);
+    with_model(h.state_mut(), true, |model| model.set("advanced.zoomPercent", PrefValue::Int(137)));
+    let saved = serde_json::to_vec(&h.state().prefs()).unwrap();
+    let mut restored = app();
+    restored.apply_prefs(serde_json::from_slice::<Prefs>(&saved).unwrap());
+    assert!(restored.session.prefs.override_document_zoom);
+    assert_eq!(restored.session.view.zoom, 1.37, "the first document uses the restored preference");
+    restored.run("file.new", json!({})).unwrap();
+    assert_eq!(restored.session.view.zoom, 1.37);
+}
+
 /// The dictionaries folder (#1063) is saved with the settings and searched again after a
 /// restart, before any document is checked.
 #[test]
@@ -154,7 +189,7 @@ fn a_unit_chosen_before_regions_survives_the_rename() {
 #[test]
 fn options_panes_open_and_change_settings() {
     type Read = fn(&WordApp) -> bool;
-    let table: [(&str, Read); 14] = [
+    let table: [(&str, Read); 15] = [
         ("display.spaces", |a| a.session.prefs.marks.spaces),
         ("display.tabs", |a| a.session.prefs.marks.tabs),
         ("display.allMarks", |a| a.session.view.marks),
@@ -165,6 +200,7 @@ fn options_panes_open_and_change_settings() {
         ("general.darkPage", |a| a.session.view.dark_mode),
         ("proofing.ignoreUppercase", |a| a.session.prefs.ignore_uppercase),
         ("advanced.typingReplacesSelection", |a| a.session.prefs.typing_replaces_selection),
+        ("advanced.pasteAdjustsSpacing", |a| a.session.prefs.paste_adjusts_spacing),
         ("advanced.alignmentGuides", |a| a.ui.alignment_guides),
         ("advanced.caretAnimation", |a| a.ui.caret_animation),
         ("accessibility.skipCitations", |a| a.session.read_aloud.skip_citations),
@@ -499,29 +535,65 @@ fn save_options_default_file_location_applies_and_clears() {
     std::fs::remove_dir(&dir).unwrap();
 }
 
+/// Has `a` use the dictionary file at `path` from the start. Binding it then changes the setting, which the tests here
+/// check, and no words. The words belong to the whole process: binding another file takes out every one of them, also
+/// one that a test beside this one has just added.
+fn use_dictionary_file(a: &mut WordApp, path: &str) {
+    a.session.user_dict_path = Some(path.into());
+    a.session.default_user_dict_path = Some(path.into());
+}
+
 /// #5840: File › Options › Proofing sets, clears and validates the custom dictionary path.
 #[test]
 fn proofing_custom_dictionary_interaction() {
+    // Another test can save our temporary word in prefs() and put it back with apply_prefs()
+    // after we remove it. Keep this test's dictionary in its own process.
+    const CHILD: &str = "WORDCRAFT_TEST_CUSTOM_DICTIONARY";
+    const DONE: &str = "WORDCRAFT_TEST_CUSTOM_DICTIONARY_DONE";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "options::tests::proofing_custom_dictionary_interaction", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        // A stale --exact filter runs zero tests and still exits successfully.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == DONE),
+            "dictionary test did not complete ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let dir = std::env::temp_dir().join(format!("wc-ui-dict-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let valid_path = dir.join("ui_custom.dic");
     std::fs::write(&valid_path, "uiword\n").unwrap();
     let valid_path_str = valid_path.to_string_lossy().into_owned();
     let mut a = app();
+    use_dictionary_file(&mut a, &valid_path_str);
 
     // An invalid path is refused and not applied to the preferences.
     with_model(&mut a, true, |m| m.set("proofing.customDictionaryFile", PrefValue::Text("/invalid/path/nonexistent.dic".into())));
     assert_eq!(a.session.prefs.custom_dictionary, None, "invalid path was not applied to prefs");
 
+    wordcraft_engine::proof::add_word("zqxkeptword");
     let path = valid_path_str.clone();
     with_model(&mut a, true, move |m| m.set("proofing.customDictionaryFile", PrefValue::Text(path)));
     assert_eq!(a.session.prefs.custom_dictionary.as_deref(), Some(&valid_path_str[..]));
+    let words = wordcraft_engine::proof::user_dictionary();
+    assert!(!words.contains(&"uiword".to_string()), "a file in use is not loaded again, as `use_dictionary_file` needs");
+    assert!(words.contains(&"zqxkeptword".to_string()), "choosing the file in use leaves the words of the process alone");
+    wordcraft_engine::proof::remove_word("zqxkeptword");
 
     // Empty reverts to the default dictionary.
     with_model(&mut a, true, |m| m.set("proofing.customDictionaryFile", PrefValue::Text(String::new())));
     assert_eq!(a.session.prefs.custom_dictionary, None, "empty reverts custom dictionary to default");
 
     let _ = std::fs::remove_dir_all(&dir);
+    println!("\n{DONE}");
 }
 
 /// #5840: a bound custom dictionary file is the source of truth. The saved word copy must not
@@ -554,6 +626,7 @@ fn typing_the_custom_dictionary_path_binds_it_only_on_enter() {
     let target_str = target.to_string_lossy().into_owned();
 
     let mut a = app();
+    use_dictionary_file(&mut a, &target_str);
     a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "proofing"})).unwrap();
     let mut h = crate::test_harness::builder().build_ui_state(
         |ui, app: &mut WordApp| {
@@ -618,6 +691,7 @@ fn type_into_dictionary_field(h: &mut egui_kittest::Harness<'static, WordApp>, t
 #[test]
 fn an_outside_change_replaces_a_path_being_typed() {
     let (mut h, dir, one, two) = dictionary_harness("outside");
+    use_dictionary_file(h.state_mut(), &two);
     type_into_dictionary_field(&mut h, &one);
     assert_eq!(h.state().session.prefs.custom_dictionary, None, "typing binds nothing");
     h.state_mut().run("file.options", json!({"customDictionary": two})).unwrap();
@@ -634,6 +708,7 @@ fn an_outside_change_replaces_a_path_being_typed() {
 #[test]
 fn leaving_the_pane_drops_an_uncommitted_path() {
     let (mut h, dir, one, two) = dictionary_harness("leave");
+    use_dictionary_file(h.state_mut(), &two);
     h.state_mut().run("file.options", json!({"customDictionary": two})).unwrap();
     options_frames(&mut h, 3);
     type_into_dictionary_field(&mut h, &one);
@@ -651,6 +726,7 @@ fn leaving_the_pane_drops_an_uncommitted_path() {
 fn focus_loss_commits_the_custom_dictionary_path() {
     use egui_kittest::kittest::Queryable;
     let (mut h, dir, one, _two) = dictionary_harness("blur");
+    use_dictionary_file(h.state_mut(), &one);
     type_into_dictionary_field(&mut h, &one);
     assert_eq!(h.state().session.prefs.custom_dictionary, None);
     h.get_by_role_and_label(egui::accesskit::Role::TextInput, "New word").focus();
