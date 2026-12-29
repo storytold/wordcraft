@@ -448,17 +448,16 @@ impl RenderOptions {
             // its line: sample a grid of finished fills too. `fill_at` already includes the
             // pattern, so return before the separate pattern pass below.
             let fill_rect = media::page_fill_rect(page);
+            let mut points: Vec<(f32, f32)> = Vec::new();
             if rects.is_empty() {
                 if let Some(fr) = fill_rect {
                     for gy in 0..=4 {
                         for gx in 0..=4 {
-                            let x = (fr.x0 + fr.width() * f64::from(gx) / 4.0) as f32;
-                            let y = (fr.y0 + fr.height() * f64::from(gy) / 4.0) as f32;
-                            unders.push(self.fill_at(doc, page, x, y));
+                            points.push(((fr.x0 + fr.width() * f64::from(gx) / 4.0) as f32, (fr.y0 + fr.height() * f64::from(gy) / 4.0) as f32));
                         }
                     }
                 } else {
-                    unders.push(self.fill_at(doc, page, 0.0, 0.0));
+                    points.push((0.0, 0.0));
                 }
             } else {
                 for r in rects {
@@ -468,14 +467,42 @@ impl RenderOptions {
                         Some((x0, y0, x1, y1)) if x0 < x1 && y0 < y1 => {
                             for gy in 0..=2 {
                                 for gx in 0..=2 {
-                                    let x = x0 + (x1 - x0) * gx as f32 / 2.0;
-                                    let y = y0 + (y1 - y0) * gy as f32 / 2.0;
-                                    unders.push(self.fill_at(doc, page, x, y));
+                                    points.push((x0 + (x1 - x0) * gx as f32 / 2.0, y0 + (y1 - y0) * gy as f32 / 2.0));
                                 }
                             }
                         }
-                        _ => unders.push(self.fill_at(doc, page, r.x, r.y)),
+                        _ => points.push((r.x, r.y)),
                     }
+                }
+            }
+            // A pattern under the picture has two colours (its ink and its gaps); both can show
+            // through the picture, and ink between the sample points would otherwise be missed.
+            let pattern = doc.settings.page_pattern.as_ref().map(|p| {
+                let alpha = (1.0 - p.transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
+                (alpha, self.ink(p.fore), self.ink(p.back))
+            });
+            let picture = doc.settings.page_picture.as_ref();
+            let gradient_paint = doc.settings.page_gradient.as_ref().and_then(|g| media::page_gradient_paint(page, g, |c| self.ink(c)));
+            for (x, y) in points {
+                unders.push(self.fill_at(doc, page, x, y));
+                if let Some((alpha, fore, back)) = pattern {
+                    // What the pattern and the gradient leave under the picture at this point.
+                    let base = match &gradient_paint {
+                        Some(paint) => {
+                            let (colour, grad_alpha) = paint.at(x, y);
+                            composite(colour, grad_alpha, paper)
+                        }
+                        None => self.paper_of(doc),
+                    };
+                    let over = |pattern_colour: Rgb| {
+                        let under = composite(pattern_colour, alpha, base);
+                        match picture.and_then(|pic| media::page_picture_at(doc, pic, page, x, y)) {
+                            Some((colour, pic_alpha)) => composite(colour, pic_alpha, under),
+                            None => under,
+                        }
+                    };
+                    unders.push(over(fore));
+                    unders.push(over(back));
                 }
             }
             return unders;

@@ -1188,6 +1188,30 @@ fn visible_fills_in_keeps_gradient_stops_under_a_transparent_picture() {
     assert!(fills.iter().any(|c| c.luma() < 8.0), "the black stop is sampled through the transparent picture: {fills:?}");
 }
 
+/// A pattern under a picture has two colours (its ink and its gaps): both are sampled where the
+/// text sits, so ink between the picture's sample points is not missed.
+#[test]
+fn visible_fills_in_samples_the_pattern_under_a_picture() {
+    use wordcraft_doc::pattern::PagePattern;
+    let clear = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 0]))),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let mut d = Document::new();
+    d.media.insert("clear.png".into(), Arc::new(clear));
+    d.settings.page_color = Some(Rgb(255, 255, 255));
+    d.settings.page_pattern = Some(PagePattern { preset: "pct10".into(), fore: Rgb(0, 0, 0), back: Rgb(255, 255, 255), transparency: 0.0 });
+    d.settings.page_picture =
+        Some(wordcraft_doc::PagePicture { media: "clear.png".into(), fill_type: "frame".into(), title: String::new(), transparency: 0.0 });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let rect = Rect::new(page.w * 0.2, page.h * 0.2, page.w * 0.6, page.h * 0.2);
+    let fills = RenderOptions::default().visible_fills_in(&d, page, &[rect]);
+    assert!(fills.iter().any(|c| c.luma() < 8.0), "the pattern's ink is sampled: {fills:?}");
+    assert!(fills.iter().any(|c| c.luma() > 247.0), "the pattern's gaps are sampled too: {fills:?}");
+}
+
 /// Picture samples for a text rectangle read the picture where the rectangle sits, not on the
 /// gradient line through the page centre: a black band low on the page stays black for text there
 /// and the white band above stays white for text at the top.
