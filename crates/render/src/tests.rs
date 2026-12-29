@@ -2173,10 +2173,10 @@ fn a_crop_keeping_a_sliver_fills_the_frame_with_it() {
     }
 }
 
-/// A negative crop side draws as no crop on that side, for vector and bitmap pictures alike: a
-/// left side of -0.5 does not pad the source, so the frame at 55% shows the source at 55% (red).
+/// A negative crop side pads the source, for vector and bitmap pictures alike: with a left side of
+/// -0.5 the frame at 55% shows the source's white left half, and at 75% its red right half.
 #[test]
-fn a_negative_crop_side_draws_uncropped() {
+fn a_negative_crop_side_pads_the_picture() {
     let img = image::RgbaImage::from_fn(100, 100, |x, _| image::Rgba(if x >= 50 { [255, 0, 0, 255] } else { [255; 4] }));
     let png = wordcraft_geom::picture::encode_png(&image::DynamicImage::from(img)).unwrap();
     for (bytes, ext) in [(red_right_half_emf(), "emf"), (png, "png")] {
@@ -2205,8 +2205,9 @@ fn a_negative_crop_side_draws_uncropped() {
             })
             .expect("a picture on the page");
         let img = render_page(&d, &l.pages[0], 1.0, &opts);
-        let px = img.pixel((rect.x + rect.w * 0.55) as u32, (rect.y + rect.h * 0.5) as u32);
-        assert!(is_red(px), "{ext}: {px:?}");
+        let at = |x: f32| img.pixel((rect.x + rect.w * x) as u32, (rect.y + rect.h * 0.5) as u32);
+        assert!(!is_red(at(0.55)), "{ext}: {:?}", at(0.55));
+        assert!(is_red(at(0.75)), "{ext}: {:?}", at(0.75));
     }
 }
 

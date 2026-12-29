@@ -5,16 +5,10 @@
 /// into more draws solid.
 pub const MAX_METAFILE_DASHES: f64 = 100_000.0;
 
-/// The crop sides a picture is drawn with: each side of `crop` (left, top, right, bottom fractions
-/// of the source) at least 0. A negative side draws as no crop, not as padding around the source.
-pub fn crop_sides(crop: [f32; 4]) -> [f32; 4] {
-    crop.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 })
-}
-
 /// The part of a picture's source that `crop` keeps, as fractions of the source: [left, top,
-/// width, height] (`craft_metafile::crop_window` of [`crop_sides`]).
+/// width, height] (`craft_metafile::crop_window`). A negative side pads the source.
 pub fn crop_window(crop: [f32; 4]) -> [f64; 4] {
-    craft_metafile::crop_window(crop_sides(crop))
+    craft_metafile::crop_window(crop)
 }
 
 /// The miter limit a metafile pen is drawn with: its own when it is finite and at least 1,
