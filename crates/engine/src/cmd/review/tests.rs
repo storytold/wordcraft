@@ -2749,3 +2749,55 @@ fn has_resolvable_changes_covers_non_body_stories_and_note_separators() {
     ns.run("review.acceptAll", &json!({})).unwrap();
     assert!(!has_resolvable_changes(&ns), "Accept All clears note separator revision");
 }
+
+/// #10663 review: Accept or Reject on a navigated paragraph change (list numbering, or paragraph
+/// formatting) resolves it alone, not another author's tracked text in the paragraph; the
+/// text is then the next change.
+#[test]
+fn a_navigated_paragraph_change_leaves_its_tracked_text() {
+    use wordcraft_doc::props::{NumChange, PropChange};
+    use wordcraft_doc::{Path, Pos, Revision, RevisionKind, StoryRef};
+    let doc = |numbering: bool, inserted: bool| {
+        let mut d = Document::from_text("before\nList item\nafter");
+        d.revisions.push(Revision::new(RevisionKind::Format, "Ana", ""));
+        d.revisions.push(Revision::new(if inserted { RevisionKind::Insert } else { RevisionKind::Delete }, "Bea", ""));
+        d.format_range(&Pos::body(1, 5), &Pos::body(1, 9), &|c| if inserted { c.ins = Some(1) } else { c.del = Some(1) }).unwrap();
+        let p = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        if numbering {
+            p.props.num_change = Some(Box::new(NumChange { rev: 0, original: "1.".into() }));
+        } else {
+            let old = p.props.formatting();
+            p.props.indent_left = Some(36.0);
+            p.props.fmt_change = PropChange::boxed(0, old);
+        }
+        p.touch();
+        let mut s = Session::new(d);
+        s.sel = crate::Selection::caret(Pos::body(0, 0));
+        s
+    };
+    let kinds = |s: &mut Session| -> Vec<String> {
+        s.run("review.changes", &json!({})).unwrap().as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_string()).collect()
+    };
+    for numbering in [true, false] {
+        // Each command with the tracked text it would remove.
+        for (cmd, inserted, kind) in [("review.reject", true, "insert"), ("review.accept", false, "delete")] {
+            for next in [false, true] {
+                let label = format!("{cmd}, numbering {numbering}, next {next}");
+                let mut s = doc(numbering, inserted);
+                s.run("review.nextChange", &json!({})).unwrap();
+                s.run(cmd, &json!({"next": next})).unwrap();
+                assert_eq!(s.doc.plain_text(StoryRef::Body), "before\nList item\nafter", "{label}");
+                assert_eq!(kinds(&mut s), [kind], "{label}");
+                if next {
+                    assert_eq!(s.sel.ordered(), (Pos::body(1, 5), Pos::body(1, 9)), "{label}");
+                } else {
+                    assert_eq!(s.sel, crate::Selection::caret(Pos::body(1, 0)), "{label}");
+                    s.run("review.nextChange", &json!({})).unwrap();
+                }
+                s.run(cmd, &json!({})).unwrap();
+                assert_eq!(s.doc.plain_text(StoryRef::Body), "before\nList \nafter", "{label}");
+                assert!(kinds(&mut s).is_empty(), "{label}");
+            }
+        }
+    }
+}
