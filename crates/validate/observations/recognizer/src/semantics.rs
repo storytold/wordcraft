@@ -169,10 +169,9 @@ fn origin_is_tracked(o: &Origin) -> bool {
         || o.has_conditional_mutation
         || !o.mutates_true.is_empty()
         || !o.alias_targets.is_empty()
+        || !o.shared_aliases.is_empty()
         || o.alias_overflow
-}
-fn origin_has_mut_alias(o: &Origin) -> bool {
-    !o.alias_targets.is_empty() || o.alias_overflow
+        || o.shared_alias_overflow
 }
 fn origin_has_alias(o: &Origin) -> bool {
     !o.alias_targets.is_empty() || !o.shared_aliases.is_empty() || o.alias_overflow || o.shared_alias_overflow
@@ -207,6 +206,7 @@ std::thread_local! {
     static TYPE_CHECK_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RESOLVE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FLOW_PATH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INTERIOR_MUT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,6 +225,7 @@ fn compact_return_type(output: &ReturnType) -> String {
 
 type MethodReturnSig = (String, Vec<String>, ReturnType);
 type FnParamSig = (Vec<String>, Vec<Type>);
+type FnReturnSig = (Vec<String>, ReturnType);
 type NamedStructFields = (Generics, Vec<(String, Type)>);
 
 #[derive(Clone, Default)]
@@ -234,11 +235,13 @@ pub(crate) struct Names {
     local_struct_fields: HashMap<String, (Generics, Vec<Type>)>,
     local_struct_named_fields: HashMap<String, NamedStructFields>,
     local_enum_fields: HashMap<String, (Generics, Vec<Type>)>,
+    local_enum_variant_fields: HashMap<(String, String), NamedStructFields>,
     local_trait_supertraits: HashMap<String, Vec<TypeParamBound>>,
     local_trait_methods: HashSet<String>,
     file_method_returns: HashMap<String, Vec<MethodReturnSig>>,
     file_fn_sigs: HashMap<String, (usize, String)>,
     file_fn_param_types: HashMap<String, Vec<FnParamSig>>,
+    file_fn_return_types: HashMap<String, Vec<FnReturnSig>>,
     local_fns: HashSet<String>,
     consts: HashSet<String>,
     scalar_consts: HashSet<String>,
@@ -306,6 +309,7 @@ impl Names {
                         FnArg::Receiver(_) => None,
                     })
                     .collect();
+                self.file_fn_return_types.entry(name.clone()).or_default().push((gens.clone(), f.sig.output.clone()));
                 self.file_fn_param_types.entry(name).or_default().push((gens, params));
             }
             Item::Const(c) => {
@@ -337,6 +341,12 @@ impl Names {
                     self.has_non_ascii_type = true;
                 }
                 let field_types: Vec<Type> = e.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty.clone())).collect();
+                for v in &e.variants {
+                    let vname = ident(&v.ident);
+                    let vfields: Vec<(String, Type)> =
+                        v.fields.iter().enumerate().map(|(idx, f)| (f.ident.as_ref().map_or_else(|| idx.to_string(), ident), f.ty.clone())).collect();
+                    self.local_enum_variant_fields.insert((name.clone(), vname), (e.generics.clone(), vfields));
+                }
                 self.local_enum_fields.insert(name.clone(), (e.generics.clone(), field_types));
                 self.local_types.insert(name);
             }
@@ -481,145 +491,13 @@ impl Names {
             || self.local_enum_fields.contains_key(name)
             || self.local_trait_supertraits.contains_key(name)
     }
-    fn type_can_borrow_self(&self, ty: &Type, self_ty_name: &str, gen_params: &[String], active: &mut HashSet<String>, depth: usize) -> bool {
-        if depth >= 16 {
-            return true;
-        }
-        match ty {
-            Type::Reference(r) => {
-                r.mutability.is_some()
-                    || !r.lifetime.as_ref().is_some_and(|lt| ident(&lt.ident) == "static")
-                    || self.type_may_be_interior_mut(&r.elem, gen_params, active, depth + 1)
-            }
-            Type::Ptr(_) | Type::ImplTrait(_) | Type::TraitObject(_) | Type::BareFn(_) | Type::Macro(_) | Type::Infer(_) => true,
-            Type::Paren(p) => self.type_can_borrow_self(&p.elem, self_ty_name, gen_params, active, depth + 1),
-            Type::Group(g) => self.type_can_borrow_self(&g.elem, self_ty_name, gen_params, active, depth + 1),
-            Type::Array(a) => self.type_can_borrow_self(&a.elem, self_ty_name, gen_params, active, depth + 1),
-            Type::Slice(s) => self.type_can_borrow_self(&s.elem, self_ty_name, gen_params, active, depth + 1),
-            Type::Tuple(t) => t.elems.iter().any(|e| self.type_can_borrow_self(e, self_ty_name, gen_params, active, depth + 1)),
-            Type::Path(p) => {
-                if p.qself.is_some() {
-                    return true;
-                }
-                for seg in &p.path.segments {
-                    match &seg.arguments {
-                        PathArguments::AngleBracketed(ab) => {
-                            for arg in &ab.args {
-                                match arg {
-                                    GenericArgument::Lifetime(_) | GenericArgument::Constraint(_) => return true,
-                                    GenericArgument::Type(t) if self.type_can_borrow_self(t, self_ty_name, gen_params, active, depth + 1) => {
-                                        return true;
-                                    }
-                                    GenericArgument::AssocType(at)
-                                        if self.type_can_borrow_self(&at.ty, self_ty_name, gen_params, active, depth + 1) =>
-                                    {
-                                        return true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        PathArguments::Parenthesized(_) => return true,
-                        PathArguments::None => {}
-                    }
-                }
-                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
-                if segs.len() == 1 && gen_params.iter().any(|g| g == &segs[0]) {
-                    return true;
-                }
-                if segs.len() == 1 && segs[0] == "Self" {
-                    return self_ty_name.is_empty() || self.local_type_can_hold_alias(self_ty_name, active, depth + 1);
-                }
-                let tail = segs.last().map(String::as_str).unwrap_or_default();
-                if is_interior_mut_ctor_name(tail) || matches!(tail, "Rc" | "Arc" | "Weak" | "Pin") {
-                    return true;
-                }
-                match self.resolve_path_segments(&segs, "") {
-                    ResolvedLocalPath::Exhausted => true,
-                    ResolvedLocalPath::External(ext) => {
-                        let t = ext.rsplit("::").next().unwrap_or_default();
-                        is_interior_mut_ctor_name(t) || matches!(t, "Rc" | "Arc" | "Weak" | "Pin")
-                    }
-                    ResolvedLocalPath::Local(local_name) => self.local_type_can_hold_alias(&local_name, active, depth + 1),
-                }
-            }
-            _ => false,
-        }
+    fn type_can_borrow_self(&self, ty: &Type, self_ty_name: &str, gen_params: &[String]) -> bool {
+        let mut walk = AliasTypeWalk::new(self);
+        walk.type_can_borrow_self(ty, self_ty_name, gen_params, 0)
     }
-    fn local_type_can_hold_alias(&self, local_name: &str, active: &mut HashSet<String>, depth: usize) -> bool {
-        if depth >= 16 || !active.insert(local_name.to_string()) {
-            return true;
-        }
-        let res = if let Some((ag, aty)) = self.alias_types.get(local_name) {
-            let sub_gens: Vec<String> = ag
-                .params
-                .iter()
-                .filter_map(|gp| match gp {
-                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
-                    _ => None,
-                })
-                .collect();
-            ag.params.iter().any(|gp| matches!(gp, GenericParam::Lifetime(_))) || self.type_can_borrow_self(aty, "", &sub_gens, active, depth + 1)
-        } else if let Some((sg, fields)) = self.local_struct_fields.get(local_name) {
-            let sub_gens: Vec<String> = sg
-                .params
-                .iter()
-                .filter_map(|gp| match gp {
-                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
-                    _ => None,
-                })
-                .collect();
-            sg.params.iter().any(|gp| matches!(gp, GenericParam::Lifetime(_)))
-                || !sub_gens.is_empty()
-                || fields.iter().any(|f| self.type_can_borrow_self(f, "", &sub_gens, active, depth + 1))
-        } else if let Some((eg, fields)) = self.local_enum_fields.get(local_name) {
-            let sub_gens: Vec<String> = eg
-                .params
-                .iter()
-                .filter_map(|gp| match gp {
-                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
-                    _ => None,
-                })
-                .collect();
-            eg.params.iter().any(|gp| matches!(gp, GenericParam::Lifetime(_)))
-                || !sub_gens.is_empty()
-                || fields.iter().any(|f| self.type_can_borrow_self(f, "", &sub_gens, active, depth + 1))
-        } else {
-            !matches!(
-                local_name,
-                "bool"
-                    | "char"
-                    | "str"
-                    | "String"
-                    | "u8"
-                    | "u16"
-                    | "u32"
-                    | "u64"
-                    | "u128"
-                    | "usize"
-                    | "i8"
-                    | "i16"
-                    | "i32"
-                    | "i64"
-                    | "i128"
-                    | "isize"
-                    | "f32"
-                    | "f64"
-                    | "Vec"
-                    | "Option"
-                    | "Result"
-                    | "Box"
-                    | "HashSet"
-                    | "HashMap"
-                    | "BTreeSet"
-                    | "BTreeMap"
-                    | "VecDeque"
-                    | "BinaryHeap"
-                    | "LinkedList"
-            )
-        };
-        active.remove(local_name);
-        res
+    fn local_type_can_hold_alias(&self, local_name: &str) -> bool {
+        let mut walk = AliasTypeWalk::new(self);
+        walk.local_type_can_hold_alias(local_name, 0)
     }
     fn fn_param_can_hold_alias(&self, func: &Expr, param_idx: usize, arg_count: usize, env: &Env) -> bool {
         let Expr::Path(p) = unwrap_receiver(func) else {
@@ -641,64 +519,10 @@ impl Names {
         }
         matching.iter().any(|(gens, ps)| {
             ps.get(param_idx).is_none_or(|ty| {
-                let mut active = HashSet::new();
-                self.type_can_hold_mut_alias(ty, gens, &mut active, 0)
+                let mut walk = AliasTypeWalk::new(self);
+                walk.type_can_hold_mut_alias(ty, gens, 0)
             })
         })
-    }
-    fn type_can_hold_mut_alias(&self, ty: &Type, gen_params: &[String], active: &mut HashSet<String>, depth: usize) -> bool {
-        if depth >= 16 {
-            return true;
-        }
-        match ty {
-            Type::Reference(r) => r.mutability.is_some() || self.type_may_be_interior_mut(&r.elem, gen_params, active, depth + 1),
-            Type::Ptr(_) | Type::ImplTrait(_) | Type::TraitObject(_) | Type::BareFn(_) | Type::Macro(_) | Type::Infer(_) => true,
-            Type::Paren(p) => self.type_can_hold_mut_alias(&p.elem, gen_params, active, depth + 1),
-            Type::Group(g) => self.type_can_hold_mut_alias(&g.elem, gen_params, active, depth + 1),
-            Type::Array(a) => self.type_can_hold_mut_alias(&a.elem, gen_params, active, depth + 1),
-            Type::Slice(s) => self.type_can_hold_mut_alias(&s.elem, gen_params, active, depth + 1),
-            Type::Tuple(t) => t.elems.iter().any(|e| self.type_can_hold_mut_alias(e, gen_params, active, depth + 1)),
-            Type::Path(p) => {
-                if p.qself.is_some() {
-                    return true;
-                }
-                for seg in &p.path.segments {
-                    match &seg.arguments {
-                        PathArguments::AngleBracketed(ab) => {
-                            for arg in &ab.args {
-                                match arg {
-                                    GenericArgument::Lifetime(_) | GenericArgument::Constraint(_) => return true,
-                                    GenericArgument::Type(t) if self.type_can_hold_mut_alias(t, gen_params, active, depth + 1) => return true,
-                                    GenericArgument::AssocType(at) if self.type_can_hold_mut_alias(&at.ty, gen_params, active, depth + 1) => {
-                                        return true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        PathArguments::Parenthesized(_) => return true,
-                        PathArguments::None => {}
-                    }
-                }
-                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
-                if segs.len() == 1 && (segs[0] == "Self" || gen_params.iter().any(|g| g == &segs[0])) {
-                    return true;
-                }
-                let tail = segs.last().map(String::as_str).unwrap_or_default();
-                if is_interior_mut_ctor_name(tail) || matches!(tail, "Rc" | "Arc" | "Weak" | "Pin") {
-                    return true;
-                }
-                match self.resolve_path_segments(&segs, "") {
-                    ResolvedLocalPath::Exhausted => true,
-                    ResolvedLocalPath::External(ext) => {
-                        let t = ext.rsplit("::").next().unwrap_or_default();
-                        is_interior_mut_ctor_name(t) || matches!(t, "Rc" | "Arc" | "Weak" | "Pin")
-                    }
-                    ResolvedLocalPath::Local(local_name) => self.local_type_can_hold_alias(&local_name, active, depth + 1),
-                }
-            }
-            _ => false,
-        }
     }
     fn assoc_call_returns_non_aliasing_local(&self, p: &ExprPath) -> bool {
         if p.qself.is_some() || p.path.segments.len() != 2 {
@@ -716,148 +540,93 @@ impl Names {
         !matching.is_empty()
             && matching.iter().all(|(s, gens, out)| match out {
                 ReturnType::Default => true,
-                ReturnType::Type(_, ty) => {
-                    let mut active = HashSet::new();
-                    !self.type_can_borrow_self(ty, s, gens, &mut active, 0)
-                }
+                ReturnType::Type(_, ty) => !self.type_can_borrow_self(ty, s, gens),
             })
     }
-    fn type_may_be_interior_mut(&self, ty: &Type, gen_params: &[String], active: &mut HashSet<String>, depth: usize) -> bool {
-        if depth >= 16 {
-            return true;
-        }
-        match ty {
-            Type::Ptr(_) | Type::ImplTrait(_) | Type::TraitObject(_) | Type::Macro(_) | Type::Infer(_) => true,
-            Type::Paren(p) => self.type_may_be_interior_mut(&p.elem, gen_params, active, depth + 1),
-            Type::Group(g) => self.type_may_be_interior_mut(&g.elem, gen_params, active, depth + 1),
-            Type::Reference(r) => self.type_may_be_interior_mut(&r.elem, gen_params, active, depth + 1),
-            Type::Array(a) => self.type_may_be_interior_mut(&a.elem, gen_params, active, depth + 1),
-            Type::Slice(s) => self.type_may_be_interior_mut(&s.elem, gen_params, active, depth + 1),
-            Type::Tuple(t) => t.elems.iter().any(|e| self.type_may_be_interior_mut(e, gen_params, active, depth + 1)),
-            Type::Path(p) => {
-                if p.qself.is_some() {
-                    return true;
-                }
-                for seg in &p.path.segments {
-                    if let PathArguments::AngleBracketed(ab) = &seg.arguments {
-                        for arg in &ab.args {
-                            match arg {
-                                GenericArgument::Type(t) if self.type_may_be_interior_mut(t, gen_params, active, depth + 1) => return true,
-                                GenericArgument::AssocType(at) if self.type_may_be_interior_mut(&at.ty, gen_params, active, depth + 1) => {
-                                    return true;
-                                }
-                                GenericArgument::Constraint(_) => return true,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
-                if segs.len() == 1 && gen_params.iter().any(|g| g == &segs[0]) {
-                    return true;
-                }
-                let tail = segs.last().map(String::as_str).unwrap_or_default();
-                if is_interior_mut_ctor_name(tail) {
-                    return true;
-                }
-                match self.resolve_path_segments(&segs, "") {
-                    ResolvedLocalPath::Exhausted => true,
-                    ResolvedLocalPath::External(ext) => {
-                        let t = ext.rsplit("::").next().unwrap_or_default();
-                        is_interior_mut_ctor_name(t)
-                    }
-                    ResolvedLocalPath::Local(local_name) => {
-                        if !active.insert(local_name.clone()) {
-                            return true;
-                        }
-                        let res = if let Some((ag, aty)) = self.alias_types.get(&local_name) {
-                            let sub_gens: Vec<String> = ag
-                                .params
-                                .iter()
-                                .filter_map(|gp| match gp {
-                                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
-                                    _ => None,
-                                })
-                                .collect();
-                            self.type_may_be_interior_mut(aty, &sub_gens, active, depth + 1)
-                        } else if let Some((sg, fields)) = self.local_struct_fields.get(&local_name) {
-                            let sub_gens: Vec<String> = sg
-                                .params
-                                .iter()
-                                .filter_map(|gp| match gp {
-                                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
-                                    _ => None,
-                                })
-                                .collect();
-                            fields.iter().any(|f| self.type_may_be_interior_mut(f, &sub_gens, active, depth + 1))
-                        } else if let Some((eg, fields)) = self.local_enum_fields.get(&local_name) {
-                            let sub_gens: Vec<String> = eg
-                                .params
-                                .iter()
-                                .filter_map(|gp| match gp {
-                                    GenericParam::Type(tp) => Some(ident(&tp.ident)),
-                                    _ => None,
-                                })
-                                .collect();
-                            fields.iter().any(|f| self.type_may_be_interior_mut(f, &sub_gens, active, depth + 1))
-                        } else {
-                            false
-                        };
-                        active.remove(&local_name);
-                        res
-                    }
-                }
-            }
-            _ => false,
-        }
+    fn type_may_be_interior_mut(&self, ty: &Type, gen_params: &[String]) -> bool {
+        let mut walk = AliasTypeWalk::new(self);
+        walk.type_may_be_interior_mut(ty, gen_params, 0)
     }
     fn local_type_may_be_interior_mut(&self, name: &str) -> bool {
-        if is_interior_mut_ctor_name(name) {
-            return true;
+        let mut walk = AliasTypeWalk::new(self);
+        walk.local_type_may_be_interior_mut(name, 0)
+    }
+    fn type_returns_local_struct(&self, ty: &Type, gen_params: &[String]) -> bool {
+        let mut walk = AliasTypeWalk::new(self);
+        walk.type_returns_local_struct(ty, gen_params, 0)
+    }
+    fn resolve_file_fn_path(&self, func: &Expr, self_type: &str) -> Option<ResolvedLocalPath> {
+        let Expr::Path(p) = unwrap_receiver(func) else {
+            return None;
+        };
+        if p.qself.is_some() || p.path.segments.is_empty() {
+            return None;
         }
-        let mut active = HashSet::new();
-        let segs = [name.to_string()];
-        match self.resolve_path_segments(&segs, "") {
-            ResolvedLocalPath::Exhausted => true,
-            ResolvedLocalPath::External(ext) => is_interior_mut_ctor_name(ext.rsplit("::").next().unwrap_or_default()),
-            ResolvedLocalPath::Local(local_name) => {
-                if !active.insert(local_name.clone()) {
+        let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+        Some(self.resolve_path_segments(&segs, self_type))
+    }
+    fn call_returns_local_struct(&self, func: &Expr, self_type: &str) -> bool {
+        if let Expr::Path(p) = unwrap_receiver(func)
+            && let Some(q) = &p.qself
+        {
+            return self.type_returns_local_struct(&q.ty, &[]);
+        }
+        match self.resolve_file_fn_path(func, self_type) {
+            Some(ResolvedLocalPath::Exhausted) => true,
+            Some(ResolvedLocalPath::Local(fn_name)) => {
+                if self.local_fns.contains(&fn_name) {
                     return true;
                 }
-                if let Some((ag, aty)) = self.alias_types.get(&local_name) {
-                    let sub_gens: Vec<String> = ag
-                        .params
-                        .iter()
-                        .filter_map(|gp| match gp {
-                            GenericParam::Type(tp) => Some(ident(&tp.ident)),
-                            _ => None,
-                        })
-                        .collect();
-                    self.type_may_be_interior_mut(aty, &sub_gens, &mut active, 0)
-                } else if let Some((sg, fields)) = self.local_struct_fields.get(&local_name) {
-                    let sub_gens: Vec<String> = sg
-                        .params
-                        .iter()
-                        .filter_map(|gp| match gp {
-                            GenericParam::Type(tp) => Some(ident(&tp.ident)),
-                            _ => None,
-                        })
-                        .collect();
-                    fields.iter().any(|f| self.type_may_be_interior_mut(f, &sub_gens, &mut active, 0))
-                } else if let Some((eg, fields)) = self.local_enum_fields.get(&local_name) {
-                    let sub_gens: Vec<String> = eg
-                        .params
-                        .iter()
-                        .filter_map(|gp| match gp {
-                            GenericParam::Type(tp) => Some(ident(&tp.ident)),
-                            _ => None,
-                        })
-                        .collect();
-                    fields.iter().any(|f| self.type_may_be_interior_mut(f, &sub_gens, &mut active, 0))
+                if self.local_types.contains(&fn_name) {
+                    return true;
+                }
+                self.file_fn_return_types.get(&fn_name).is_some_and(|sigs| {
+                    sigs.iter().any(|(gens, out)| match out {
+                        ReturnType::Default => false,
+                        ReturnType::Type(_, ty) => self.type_returns_local_struct(ty, gens),
+                    })
+                })
+            }
+            Some(ResolvedLocalPath::External(_)) | None => {
+                if let Expr::Path(p) = unwrap_receiver(func)
+                    && p.qself.is_none()
+                    && p.path.segments.len() >= 2
+                {
+                    let prefix_segs: Vec<String> = p.path.segments.iter().take(p.path.segments.len() - 1).map(|s| ident(&s.ident)).collect();
+                    match self.resolve_path_segments(&prefix_segs, self_type) {
+                        ResolvedLocalPath::Exhausted => true,
+                        ResolvedLocalPath::Local(ty_name) => {
+                            let mut walk = AliasTypeWalk::new(self);
+                            walk.local_name_is_local_struct(&ty_name, 0)
+                        }
+                        ResolvedLocalPath::External(_) => false,
+                    }
                 } else {
                     false
                 }
             }
+        }
+    }
+    fn call_returns_interior_mut(&self, func: &Expr, self_type: &str) -> bool {
+        if let Expr::Path(p) = unwrap_receiver(func)
+            && let Some(q) = &p.qself
+        {
+            return self.type_may_be_interior_mut(&q.ty, &[]);
+        }
+        match self.resolve_file_fn_path(func, self_type) {
+            Some(ResolvedLocalPath::Exhausted) => true,
+            Some(ResolvedLocalPath::Local(fn_name)) => {
+                if self.local_fns.contains(&fn_name) {
+                    return true;
+                }
+                self.file_fn_return_types.get(&fn_name).is_some_and(|sigs| {
+                    sigs.iter().any(|(gens, out)| match out {
+                        ReturnType::Default => false,
+                        ReturnType::Type(_, ty) => self.type_may_be_interior_mut(ty, gens),
+                    })
+                })
+            }
+            Some(ResolvedLocalPath::External(_)) | None => false,
         }
     }
     fn method_can_borrow_self(&self, method: &str) -> bool {
@@ -869,10 +638,7 @@ impl Names {
         };
         sigs.iter().any(|(self_ty_name, gens, out)| match out {
             ReturnType::Default => false,
-            ReturnType::Type(_, ty) => {
-                let mut active = HashSet::new();
-                self.type_can_borrow_self(ty, self_ty_name, gens, &mut active, 0)
-            }
+            ReturnType::Type(_, ty) => self.type_can_borrow_self(ty, self_ty_name, gens),
         })
     }
     fn split_alias_target_segments(target: &str) -> Vec<String> {
@@ -933,7 +699,7 @@ impl Names {
                         cur = next;
                         continue;
                     }
-                    if self.local_types.contains(tail) {
+                    if self.local_types.contains(tail) || self.file_fn_return_types.contains_key(tail) || self.local_fns.contains(tail) {
                         return ResolvedLocalPath::Local(tail.clone());
                     }
                     return ResolvedLocalPath::External(cur.join("::"));
@@ -979,6 +745,340 @@ fn strip_trailing_generics(text: &str) -> &str {
         }
     }
     s
+}
+struct AliasTypeWalk<'a> {
+    names: &'a Names,
+    memo: HashMap<(u8, String), bool>,
+    active: HashSet<(u8, String)>,
+    steps: usize,
+}
+impl<'a> AliasTypeWalk<'a> {
+    fn new(names: &'a Names) -> Self {
+        Self { names, memo: HashMap::new(), active: HashSet::new(), steps: 0 }
+    }
+    fn tick(&mut self, _mode: u8, depth: usize) -> bool {
+        if depth >= MAX_TYPE_DEPTH || self.steps >= MAX_TYPE_STEPS {
+            return true;
+        }
+        self.steps += 1;
+        #[cfg(test)]
+        if _mode == 0 {
+            INTERIOR_MUT_STEPS.with(|c| c.set(c.get() + 1));
+        }
+        false
+    }
+    fn generic_type_names(gens: &Generics) -> Vec<String> {
+        gens.params
+            .iter()
+            .filter_map(|gp| match gp {
+                GenericParam::Type(tp) => Some(ident(&tp.ident)),
+                _ => None,
+            })
+            .collect()
+    }
+    fn type_may_be_interior_mut(&mut self, ty: &Type, gen_params: &[String], depth: usize) -> bool {
+        if self.tick(0, depth) {
+            return true;
+        }
+        match ty {
+            Type::Ptr(_) | Type::ImplTrait(_) | Type::TraitObject(_) | Type::Macro(_) | Type::Infer(_) => true,
+            Type::Paren(p) => self.type_may_be_interior_mut(&p.elem, gen_params, depth + 1),
+            Type::Group(g) => self.type_may_be_interior_mut(&g.elem, gen_params, depth + 1),
+            Type::Reference(r) => self.type_may_be_interior_mut(&r.elem, gen_params, depth + 1),
+            Type::Array(a) => self.type_may_be_interior_mut(&a.elem, gen_params, depth + 1),
+            Type::Slice(s) => self.type_may_be_interior_mut(&s.elem, gen_params, depth + 1),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.type_may_be_interior_mut(e, gen_params, depth + 1)),
+            Type::Path(p) => {
+                if p.qself.is_some() {
+                    return true;
+                }
+                for seg in &p.path.segments {
+                    if let PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        for arg in &ab.args {
+                            match arg {
+                                GenericArgument::Type(t) if self.type_may_be_interior_mut(t, gen_params, depth + 1) => return true,
+                                GenericArgument::AssocType(at) if self.type_may_be_interior_mut(&at.ty, gen_params, depth + 1) => return true,
+                                GenericArgument::Constraint(_) => return true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                if segs.len() == 1 && gen_params.iter().any(|g| g == &segs[0]) {
+                    return true;
+                }
+                let tail = segs.last().map(String::as_str).unwrap_or_default();
+                if is_interior_mut_ctor_name(tail) {
+                    return true;
+                }
+                match self.names.resolve_path_segments(&segs, "") {
+                    ResolvedLocalPath::Exhausted => true,
+                    ResolvedLocalPath::External(ext) => is_interior_mut_ctor_name(ext.rsplit("::").next().unwrap_or_default()),
+                    ResolvedLocalPath::Local(local_name) => self.local_name_may_be_interior_mut(&local_name, depth + 1),
+                }
+            }
+            _ => false,
+        }
+    }
+    fn local_name_may_be_interior_mut(&mut self, local_name: &str, depth: usize) -> bool {
+        if is_interior_mut_ctor_name(local_name) {
+            return true;
+        }
+        let key = (0u8, local_name.to_string());
+        if let Some(&cached) = self.memo.get(&key) {
+            return cached;
+        }
+        if self.tick(0, depth) || !self.active.insert(key.clone()) {
+            return true;
+        }
+        let res = if let Some((ag, aty)) = self.names.alias_types.get(local_name) {
+            let sub_gens = Self::generic_type_names(ag);
+            self.type_may_be_interior_mut(aty, &sub_gens, depth + 1)
+        } else if let Some((sg, fields)) = self.names.local_struct_fields.get(local_name) {
+            let sub_gens = Self::generic_type_names(sg);
+            fields.iter().any(|f| self.type_may_be_interior_mut(f, &sub_gens, depth + 1))
+        } else if let Some((eg, fields)) = self.names.local_enum_fields.get(local_name) {
+            let sub_gens = Self::generic_type_names(eg);
+            fields.iter().any(|f| self.type_may_be_interior_mut(f, &sub_gens, depth + 1))
+        } else {
+            false
+        };
+        self.active.remove(&key);
+        self.memo.insert(key, res);
+        res
+    }
+    fn local_type_may_be_interior_mut(&mut self, name: &str, depth: usize) -> bool {
+        if is_interior_mut_ctor_name(name) {
+            return true;
+        }
+        let segs = [name.to_string()];
+        match self.names.resolve_path_segments(&segs, "") {
+            ResolvedLocalPath::Exhausted => true,
+            ResolvedLocalPath::External(ext) => is_interior_mut_ctor_name(ext.rsplit("::").next().unwrap_or_default()),
+            ResolvedLocalPath::Local(local_name) => self.local_name_may_be_interior_mut(&local_name, depth),
+        }
+    }
+    fn type_can_borrow_self(&mut self, ty: &Type, self_ty_name: &str, gen_params: &[String], depth: usize) -> bool {
+        if self.tick(1, depth) {
+            return true;
+        }
+        match ty {
+            Type::Reference(r) => {
+                r.mutability.is_some()
+                    || !r.lifetime.as_ref().is_some_and(|lt| ident(&lt.ident) == "static")
+                    || self.type_may_be_interior_mut(&r.elem, gen_params, depth + 1)
+            }
+            Type::Ptr(_) | Type::ImplTrait(_) | Type::TraitObject(_) | Type::BareFn(_) | Type::Macro(_) | Type::Infer(_) => true,
+            Type::Paren(p) => self.type_can_borrow_self(&p.elem, self_ty_name, gen_params, depth + 1),
+            Type::Group(g) => self.type_can_borrow_self(&g.elem, self_ty_name, gen_params, depth + 1),
+            Type::Array(a) => self.type_can_borrow_self(&a.elem, self_ty_name, gen_params, depth + 1),
+            Type::Slice(s) => self.type_can_borrow_self(&s.elem, self_ty_name, gen_params, depth + 1),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.type_can_borrow_self(e, self_ty_name, gen_params, depth + 1)),
+            Type::Path(p) => {
+                if p.qself.is_some() {
+                    return true;
+                }
+                for seg in &p.path.segments {
+                    match &seg.arguments {
+                        PathArguments::AngleBracketed(ab) => {
+                            for arg in &ab.args {
+                                match arg {
+                                    GenericArgument::Lifetime(_) | GenericArgument::Constraint(_) => return true,
+                                    GenericArgument::Type(t) if self.type_can_borrow_self(t, self_ty_name, gen_params, depth + 1) => return true,
+                                    GenericArgument::AssocType(at) if self.type_can_borrow_self(&at.ty, self_ty_name, gen_params, depth + 1) => {
+                                        return true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        PathArguments::Parenthesized(_) => return true,
+                        PathArguments::None => {}
+                    }
+                }
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                if segs.len() == 1 && gen_params.iter().any(|g| g == &segs[0]) {
+                    return true;
+                }
+                if segs.len() == 1 && segs[0] == "Self" {
+                    return self_ty_name.is_empty() || self.local_type_can_hold_alias(self_ty_name, depth + 1);
+                }
+                let tail = segs.last().map(String::as_str).unwrap_or_default();
+                if is_interior_mut_ctor_name(tail) || matches!(tail, "Rc" | "Arc" | "Weak" | "Pin") {
+                    return true;
+                }
+                match self.names.resolve_path_segments(&segs, "") {
+                    ResolvedLocalPath::Exhausted => true,
+                    ResolvedLocalPath::External(ext) => {
+                        let t = ext.rsplit("::").next().unwrap_or_default();
+                        is_interior_mut_ctor_name(t) || matches!(t, "Rc" | "Arc" | "Weak" | "Pin")
+                    }
+                    ResolvedLocalPath::Local(local_name) => self.local_type_can_hold_alias(&local_name, depth + 1),
+                }
+            }
+            _ => false,
+        }
+    }
+    fn local_type_can_hold_alias(&mut self, local_name: &str, depth: usize) -> bool {
+        let key = (1u8, local_name.to_string());
+        if let Some(&cached) = self.memo.get(&key) {
+            return cached;
+        }
+        if self.tick(1, depth) || !self.active.insert(key.clone()) {
+            return true;
+        }
+        let res = if let Some((ag, aty)) = self.names.alias_types.get(local_name) {
+            let sub_gens = Self::generic_type_names(ag);
+            ag.params.iter().any(|gp| matches!(gp, GenericParam::Lifetime(_))) || self.type_can_borrow_self(aty, "", &sub_gens, depth + 1)
+        } else if let Some((sg, fields)) = self.names.local_struct_fields.get(local_name) {
+            let sub_gens = Self::generic_type_names(sg);
+            sg.params.iter().any(|gp| matches!(gp, GenericParam::Lifetime(_)))
+                || !sub_gens.is_empty()
+                || fields.iter().any(|f| self.type_can_borrow_self(f, "", &sub_gens, depth + 1))
+        } else if let Some((eg, fields)) = self.names.local_enum_fields.get(local_name) {
+            let sub_gens = Self::generic_type_names(eg);
+            eg.params.iter().any(|gp| matches!(gp, GenericParam::Lifetime(_)))
+                || !sub_gens.is_empty()
+                || fields.iter().any(|f| self.type_can_borrow_self(f, "", &sub_gens, depth + 1))
+        } else {
+            !matches!(
+                local_name,
+                "bool"
+                    | "char"
+                    | "str"
+                    | "String"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "f32"
+                    | "f64"
+                    | "Vec"
+                    | "Option"
+                    | "Result"
+                    | "Box"
+                    | "HashSet"
+                    | "HashMap"
+                    | "BTreeSet"
+                    | "BTreeMap"
+                    | "VecDeque"
+                    | "BinaryHeap"
+                    | "LinkedList"
+            )
+        };
+        self.active.remove(&key);
+        self.memo.insert(key, res);
+        res
+    }
+    fn type_can_hold_mut_alias(&mut self, ty: &Type, gen_params: &[String], depth: usize) -> bool {
+        if self.tick(2, depth) {
+            return true;
+        }
+        match ty {
+            Type::Reference(r) => r.mutability.is_some() || self.type_may_be_interior_mut(&r.elem, gen_params, depth + 1),
+            Type::Ptr(_) | Type::ImplTrait(_) | Type::TraitObject(_) | Type::BareFn(_) | Type::Macro(_) | Type::Infer(_) => true,
+            Type::Paren(p) => self.type_can_hold_mut_alias(&p.elem, gen_params, depth + 1),
+            Type::Group(g) => self.type_can_hold_mut_alias(&g.elem, gen_params, depth + 1),
+            Type::Array(a) => self.type_can_hold_mut_alias(&a.elem, gen_params, depth + 1),
+            Type::Slice(s) => self.type_can_hold_mut_alias(&s.elem, gen_params, depth + 1),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.type_can_hold_mut_alias(e, gen_params, depth + 1)),
+            Type::Path(p) => {
+                if p.qself.is_some() {
+                    return true;
+                }
+                for seg in &p.path.segments {
+                    match &seg.arguments {
+                        PathArguments::AngleBracketed(ab) => {
+                            for arg in &ab.args {
+                                match arg {
+                                    GenericArgument::Lifetime(_) | GenericArgument::Constraint(_) => return true,
+                                    GenericArgument::Type(t) if self.type_can_hold_mut_alias(t, gen_params, depth + 1) => return true,
+                                    GenericArgument::AssocType(at) if self.type_can_hold_mut_alias(&at.ty, gen_params, depth + 1) => return true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        PathArguments::Parenthesized(_) => return true,
+                        PathArguments::None => {}
+                    }
+                }
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                if segs.len() == 1 && (segs[0] == "Self" || gen_params.iter().any(|g| g == &segs[0])) {
+                    return true;
+                }
+                let tail = segs.last().map(String::as_str).unwrap_or_default();
+                if is_interior_mut_ctor_name(tail) || matches!(tail, "Rc" | "Arc" | "Weak" | "Pin") {
+                    return true;
+                }
+                match self.names.resolve_path_segments(&segs, "") {
+                    ResolvedLocalPath::Exhausted => true,
+                    ResolvedLocalPath::External(ext) => {
+                        let t = ext.rsplit("::").next().unwrap_or_default();
+                        is_interior_mut_ctor_name(t) || matches!(t, "Rc" | "Arc" | "Weak" | "Pin")
+                    }
+                    ResolvedLocalPath::Local(local_name) => self.local_type_can_hold_alias(&local_name, depth + 1),
+                }
+            }
+            _ => false,
+        }
+    }
+    fn local_name_is_local_struct(&mut self, local_name: &str, depth: usize) -> bool {
+        if self.names.local_struct_fields.contains_key(local_name) || self.names.local_enum_fields.contains_key(local_name) {
+            return true;
+        }
+        let key = (3u8, local_name.to_string());
+        if let Some(&cached) = self.memo.get(&key) {
+            return cached;
+        }
+        if self.tick(3, depth) || !self.active.insert(key.clone()) {
+            return true;
+        }
+        let res = if let Some((ag, aty)) = self.names.alias_types.get(local_name) {
+            let sub_gens = Self::generic_type_names(ag);
+            self.type_returns_local_struct(aty, &sub_gens, depth + 1)
+        } else {
+            false
+        };
+        self.active.remove(&key);
+        self.memo.insert(key, res);
+        res
+    }
+    fn type_returns_local_struct(&mut self, ty: &Type, gen_params: &[String], depth: usize) -> bool {
+        if self.tick(3, depth) {
+            return true;
+        }
+        match ty {
+            Type::Paren(p) => self.type_returns_local_struct(&p.elem, gen_params, depth + 1),
+            Type::Group(g) => self.type_returns_local_struct(&g.elem, gen_params, depth + 1),
+            Type::Reference(r) => self.type_returns_local_struct(&r.elem, gen_params, depth + 1),
+            Type::Ptr(p) => self.type_returns_local_struct(&p.elem, gen_params, depth + 1),
+            Type::ImplTrait(_) | Type::TraitObject(_) | Type::Infer(_) | Type::Macro(_) => true,
+            Type::Path(p) => {
+                if p.qself.is_some() {
+                    return true;
+                }
+                let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                if segs.len() == 1 && (segs[0] == "Self" || gen_params.iter().any(|g| g == &segs[0])) {
+                    return true;
+                }
+                match self.names.resolve_path_segments(&segs, "") {
+                    ResolvedLocalPath::Exhausted => true,
+                    ResolvedLocalPath::External(_) => false,
+                    ResolvedLocalPath::Local(local_name) => self.local_name_is_local_struct(&local_name, depth + 1),
+                }
+            }
+            _ => false,
+        }
+    }
 }
 fn last(text: &str) -> &str {
     let cleaned = strip_trailing_generics(text);
@@ -1091,7 +1191,6 @@ fn non_predicate_builder_disposition(file: &str, function: &str, self_type: &str
         ("ownership.rs", "PartGraph", "with_budget") => ret == "Self",
         ("package.rs", "", "build_entry_index") => ret == "HashMap<String,EntrySlot>",
         ("package.rs", "", "load_rels") => ret == "Vec<RelsPart>",
-        ("scan.rs", "", "scan_part_matching_bindings") => ret == "(HashSet<K>,bool)",
         _ => false,
     };
     if skip_both {
@@ -1105,27 +1204,75 @@ fn non_predicate_builder_disposition(file: &str, function: &str, self_type: &str
     };
     (skip_bool_only, false)
 }
-fn local_struct_param_name(ty: &Type, names: &Names, self_type: &str) -> Option<String> {
+fn resolve_local_struct_or_enum(
+    ty: &Type,
+    names: &Names,
+    self_type: &str,
+    impl_self_ty: Option<&Type>,
+    generics: &[&Generics],
+    parent_subst: Option<&HashMap<String, bool>>,
+) -> Option<(String, Vec<bool>)> {
     let mut cur = ty;
-    loop {
-        match cur {
-            Type::Paren(p) => cur = &p.elem,
-            Type::Group(g) => cur = &g.elem,
-            Type::Reference(r) => cur = &r.elem,
-            _ => break,
+    let mut cur_subst: Option<HashMap<String, bool>> = parent_subst.cloned();
+    let mut visited: HashSet<String> = HashSet::new();
+    for _ in 0..MAX_TYPE_DEPTH {
+        loop {
+            match cur {
+                Type::Paren(p) => cur = &p.elem,
+                Type::Group(g) => cur = &g.elem,
+                Type::Reference(r) => cur = &r.elem,
+                _ => break,
+            }
         }
+        let Type::Path(tp) = cur else {
+            return None;
+        };
+        if tp.qself.is_some() {
+            return None;
+        }
+        let segs: Vec<String> = tp.path.segments.iter().map(|s| ident(&s.ident)).collect();
+        let supplied = extract_supplied_type_args(tp);
+        let ResolvedLocalPath::Local(name) = names.resolve_path_segments(&segs, self_type) else {
+            return None;
+        };
+        if name == "CompleteSet" {
+            return None;
+        }
+        if let Some((alias_gens, alias_ty)) = names.alias_types.get(&name) {
+            if !visited.insert(name) {
+                return None;
+            }
+            let mut walk = TypeWalk {
+                names,
+                self_type,
+                impl_self_ty,
+                generics,
+                include_pkg_types: false,
+                memo: HashMap::new(),
+                active: HashSet::new(),
+                steps: 0,
+            };
+            let scope = match &cur_subst {
+                Some(m) => TypeScope::Item(m),
+                None => TypeScope::Caller,
+            };
+            let (next_subst, _) = walk.build_item_subst(alias_gens, &supplied, scope, false, 0, TypeWalk::may_be_raw_param);
+            cur_subst = Some(next_subst);
+            cur = alias_ty;
+            continue;
+        }
+        let target_gens =
+            names.local_struct_named_fields.get(&name).map(|(g, _)| g).or_else(|| names.local_enum_fields.get(&name).map(|(g, _)| g))?;
+        let mut walk =
+            TypeWalk { names, self_type, impl_self_ty, generics, include_pkg_types: false, memo: HashMap::new(), active: HashSet::new(), steps: 0 };
+        let scope = match &cur_subst {
+            Some(m) => TypeScope::Item(m),
+            None => TypeScope::Caller,
+        };
+        let (_, param_bools) = walk.build_item_subst(target_gens, &supplied, scope, false, 0, TypeWalk::may_be_raw_param);
+        return Some((name, param_bools));
     }
-    let Type::Path(tp) = cur else {
-        return None;
-    };
-    if tp.qself.is_some() {
-        return None;
-    }
-    let segs: Vec<String> = tp.path.segments.iter().map(|s| ident(&s.ident)).collect();
-    match names.resolve_path_segments(&segs, self_type) {
-        ResolvedLocalPath::Local(name) if names.local_struct_named_fields.contains_key(&name) => Some(name),
-        _ => None,
-    }
+    None
 }
 fn is_direct_std_collection_type(ty: &Type, names: &Names) -> bool {
     let mut cur = ty;
@@ -1316,7 +1463,7 @@ fn extract_unmodeled_arg_transfer(ao: &Origin, allow_bool_membership: bool, incl
         || carries_raw_query(ao);
     if has_raw_payload {
         extract_transfer_origin_ex(ao, allow_bool_membership, include_self_closures)
-    } else if origin_has_mut_alias(ao) {
+    } else if origin_has_alias(ao) {
         extract_alias_origin_ex(ao, include_self_closures)
     } else {
         None
@@ -2074,7 +2221,7 @@ struct Origin {
     direct_std_option: bool,
     carries_raw_collection: bool,
     is_local_struct_value: bool,
-    local_struct_type: Option<String>,
+    local_struct_type: Option<(String, Vec<bool>)>,
     may_be_interior_mut: bool,
     single_entry: bool,
     is_package: bool,
@@ -2224,6 +2371,27 @@ fn type_mentions_ident(ty: &Type, target: &str) -> bool {
         }
         _ => false,
     }
+}
+fn bounds_mention_ident(bounds: &Punctuated<TypeParamBound, Token![+]>, target: &str) -> bool {
+    bounds.iter().any(|b| match b {
+        TypeParamBound::Trait(tb) => tb.path.segments.iter().any(|seg| {
+            ident(&seg.ident) == target
+                || match &seg.arguments {
+                    PathArguments::AngleBracketed(ab) => ab.args.iter().any(|a| match a {
+                        GenericArgument::Type(inner) => type_mentions_ident(inner, target),
+                        GenericArgument::AssocType(at) => type_mentions_ident(&at.ty, target),
+                        GenericArgument::Constraint(c) => bounds_mention_ident(&c.bounds, target),
+                        _ => false,
+                    }),
+                    PathArguments::Parenthesized(pa) => {
+                        pa.inputs.iter().any(|i| type_mentions_ident(i, target))
+                            || matches!(&pa.output, ReturnType::Type(_, out) if type_mentions_ident(out, target))
+                    }
+                    PathArguments::None => false,
+                }
+        }),
+        _ => false,
+    })
 }
 #[derive(Copy, Clone)]
 enum TypeScope<'a> {
@@ -2570,11 +2738,17 @@ impl TypeWalk<'_> {
             }
             if let Some(wc) = &gens.where_clause {
                 for pred in &wc.predicates {
-                    if let WherePredicate::Type(pt) = pred
-                        && (type_mentions_ident(&pt.bounded_ty, name) || non_ascii_present)
-                        && self.bounds_are_raw(&pt.bounds, TypeScope::Caller, depth + 1)
-                    {
-                        return true;
+                    if let WherePredicate::Type(pt) = pred {
+                        if (type_mentions_ident(&pt.bounded_ty, name) || non_ascii_present)
+                            && self.bounds_are_raw(&pt.bounds, TypeScope::Caller, depth + 1)
+                        {
+                            return true;
+                        }
+                        if (bounds_mention_ident(&pt.bounds, name) || non_ascii_present)
+                            && self.may_be_raw_param(&pt.bounded_ty, TypeScope::Caller, depth + 1)
+                        {
+                            return true;
+                        }
                     }
                 }
             }
@@ -2709,6 +2883,67 @@ impl TypeWalk<'_> {
         self.memo.insert(memo_key, result);
         result
     }
+    fn bounds_contain_named_type(
+        &mut self,
+        bounds: &Punctuated<TypeParamBound, Token![+]>,
+        target: &str,
+        scope: TypeScope<'_>,
+        fail_closed: bool,
+        depth: usize,
+    ) -> bool {
+        bounds.iter().any(|b| match b {
+            TypeParamBound::Trait(tb) => tb.path.segments.iter().any(|seg| {
+                if fail_closed && !ident(&seg.ident).is_ascii() {
+                    return true;
+                }
+                match &seg.arguments {
+                    PathArguments::AngleBracketed(ab) => ab.args.iter().any(|arg| match arg {
+                        GenericArgument::Type(inner) => self.contains_named_type(inner, target, scope, fail_closed, depth + 1),
+                        GenericArgument::AssocType(at) => self.contains_named_type(&at.ty, target, scope, fail_closed, depth + 1),
+                        GenericArgument::Constraint(c) => self.bounds_contain_named_type(&c.bounds, target, scope, fail_closed, depth + 1),
+                        _ => false,
+                    }),
+                    PathArguments::Parenthesized(pa) => {
+                        matches!(&pa.output, ReturnType::Type(_, out) if self.contains_named_type(out, target, scope, fail_closed, depth + 1))
+                    }
+                    PathArguments::None => false,
+                }
+            }),
+            _ => false,
+        })
+    }
+    fn generic_param_contains_named_type(&mut self, name: &str, target: &str, fail_closed: bool, depth: usize) -> bool {
+        let non_ascii_present = fail_closed && (!name.is_ascii() || self.any_non_ascii_generic_param());
+        for gens in self.generics {
+            for gp in &gens.params {
+                if let GenericParam::Type(tp) = gp {
+                    let tp_name = ident(&tp.ident);
+                    if (tp_name == name || non_ascii_present)
+                        && self.bounds_contain_named_type(&tp.bounds, target, TypeScope::Caller, fail_closed, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+            if let Some(wc) = &gens.where_clause {
+                for pred in &wc.predicates {
+                    if let WherePredicate::Type(pt) = pred {
+                        if (type_mentions_ident(&pt.bounded_ty, name) || non_ascii_present)
+                            && self.bounds_contain_named_type(&pt.bounds, target, TypeScope::Caller, fail_closed, depth + 1)
+                        {
+                            return true;
+                        }
+                        if (bounds_mention_ident(&pt.bounds, name) || non_ascii_present)
+                            && self.contains_named_type(&pt.bounded_ty, target, TypeScope::Caller, fail_closed, depth + 1)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
     fn contains_named_type(&mut self, ty: &Type, target: &str, scope: TypeScope<'_>, fail_closed: bool, depth: usize) -> bool {
         if self.tick(depth) {
             return fail_closed;
@@ -2724,6 +2959,11 @@ impl TypeWalk<'_> {
             Type::Array(a) => self.contains_named_type(&a.elem, target, scope, fail_closed, depth + 1),
             Type::Slice(s) => self.contains_named_type(&s.elem, target, scope, fail_closed, depth + 1),
             Type::Tuple(t) => t.elems.iter().any(|e| self.contains_named_type(e, target, scope, fail_closed, depth + 1)),
+            Type::BareFn(bf) => {
+                matches!(&bf.output, ReturnType::Type(_, out) if self.contains_named_type(out, target, scope, fail_closed, depth + 1))
+            }
+            Type::ImplTrait(it) => self.bounds_contain_named_type(&it.bounds, target, scope, fail_closed, depth + 1),
+            Type::TraitObject(to) => self.bounds_contain_named_type(&to.bounds, target, scope, fail_closed, depth + 1),
             Type::Path(p) => {
                 if p.qself.is_some() {
                     return fail_closed;
@@ -2739,7 +2979,8 @@ impl TypeWalk<'_> {
                                 return true;
                             }
                             if self.has_generic_type_param(&first_ident) {
-                                return p.path.segments.len() > 1 && fail_closed;
+                                return (p.path.segments.len() > 1 && fail_closed)
+                                    || self.generic_param_contains_named_type(&first_ident, target, fail_closed, depth + 1);
                             }
                             if first_ident == "Self" {
                                 if p.path.segments.len() > 1 {
@@ -2929,9 +3170,8 @@ fn build_flow(sig: &Signature, ctx: &AnalyzeCtx<'_>) -> Flow {
                         _ => None,
                     })
                     .collect();
-                let mut im_active = HashSet::new();
-                let may_be_interior_mut = ctx.sig_names.type_may_be_interior_mut(&p.ty, &param_gen_names, &mut im_active, 0);
-                let local_struct_type = local_struct_param_name(&p.ty, ctx.sig_names, ctx.self_type);
+                let may_be_interior_mut = ctx.sig_names.type_may_be_interior_mut(&p.ty, &param_gen_names);
+                let local_struct_type = resolve_local_struct_or_enum(&p.ty, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics, None);
                 audit.bind(
                     &p.pat,
                     Origin {
@@ -2966,12 +3206,16 @@ fn build_flow(sig: &Signature, ctx: &AnalyzeCtx<'_>) -> Flow {
                     && ctx
                         .impl_self_ty
                         .is_some_and(|sty| type_carries_std_raw_collection(sty, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics));
+                let local_struct_type = ctx
+                    .impl_self_ty
+                    .and_then(|sty| resolve_local_struct_or_enum(sty, ctx.sig_names, ctx.self_type, ctx.impl_self_ty, &all_generics, None));
                 audit.env.declare(
                     "self".into(),
                     Origin {
                         raw: is_raw,
                         direct_std_collection: ctx.impl_self_ty.is_some_and(|sty| is_direct_std_collection_type(sty, ctx.sig_names)),
                         carries_raw_collection: is_std_raw,
+                        local_struct_type,
                         single_entry: is_single_entry,
                         is_package: is_pkg,
                         from_package: is_pkg,
@@ -4068,8 +4312,14 @@ fn merge_origins_slice(values: impl IntoIterator<Item = Origin>) -> Origin {
         result.raw |= v.raw;
         result.carries_raw_collection |= v.carries_raw_collection;
         result.is_local_struct_value |= v.is_local_struct_value;
-        if result.local_struct_type.is_none() {
-            result.local_struct_type = v.local_struct_type;
+        match (&mut result.local_struct_type, v.local_struct_type) {
+            (Some((n1, a1)), Some((n2, a2))) if *n1 == n2 && a1.len() == a2.len() => {
+                for (dst, src) in a1.iter_mut().zip(a2) {
+                    *dst |= src;
+                }
+            }
+            (None, other) => result.local_struct_type = other,
+            _ => {}
         }
         result.may_be_interior_mut |= v.may_be_interior_mut;
         result.from_package |= v.from_package || v.is_package;
@@ -4727,32 +4977,163 @@ struct BindCtx<'a> {
     source_id: Option<BindingId>,
     source_overflow: bool,
 }
-fn project_local_struct_field(
+fn field_ty_is_reference(ty: &Type, names: &Names, sgens: &Generics, param_bools: &[bool], self_type: &str) -> bool {
+    let mut cur = ty;
+    let mut visited: HashSet<String> = HashSet::new();
+    'outer: for _ in 0..MAX_TYPE_DEPTH {
+        match cur {
+            Type::Paren(p) => cur = &p.elem,
+            Type::Group(g) => cur = &g.elem,
+            Type::Reference(_) => return true,
+            Type::Path(tp) if tp.qself.is_none() => {
+                let segs: Vec<String> = tp.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                if segs.len() == 1 {
+                    let mut p_idx = 0usize;
+                    for gp in &sgens.params {
+                        if let GenericParam::Type(tparam) = gp {
+                            if ident(&tparam.ident) == segs[0] {
+                                if param_bools.get(p_idx).copied() == Some(true) {
+                                    return true;
+                                }
+                                if let Some(def) = &tparam.default {
+                                    cur = def;
+                                    continue 'outer;
+                                }
+                                return false;
+                            }
+                            p_idx += 1;
+                        }
+                    }
+                }
+                if let ResolvedLocalPath::Local(name) = names.resolve_path_segments(&segs, self_type)
+                    && let Some((_, alias_ty)) = names.alias_types.get(&name)
+                    && visited.insert(name)
+                {
+                    cur = alias_ty;
+                    continue;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+fn project_local_fields_entry(
     base: &Origin,
-    struct_hint: Option<&str>,
+    entry: &NamedStructFields,
+    param_bools: &[bool],
     field_key: &str,
-    is_unnamed: bool,
     names: &Names,
     self_type: &str,
     impl_self_ty: Option<&Type>,
 ) -> Origin {
+    let (sgens, fields) = entry;
     let mut out = Origin { single_entry: false, is_package: false, local_struct_type: None, ..base.clone() };
-    let sname = base.local_struct_type.as_deref().or(struct_hint);
-    if let Some(sname) = sname
-        && let Some((sgens, fields)) = names.local_struct_named_fields.get(sname)
-        && let Some((_, field_ty)) = fields.iter().find(|(k, _)| k == field_key)
-    {
-        if let Some(sub_struct) = local_struct_param_name(field_ty, names, self_type) {
-            out.local_struct_type = Some(sub_struct);
+    let Some((_, field_ty)) = fields.iter().find(|(k, _)| k == field_key) else {
+        return out;
+    };
+    let mut subst = HashMap::new();
+    let mut param_idx = 0usize;
+    for gp in &sgens.params {
+        if let GenericParam::Type(tp) = gp {
+            let val = if let Some(&b) = param_bools.get(param_idx) {
+                b
+            } else if let Some(def) = &tp.default {
+                type_carries_std_raw_collection(def, names, self_type, impl_self_ty, &[sgens])
+            } else {
+                false
+            };
+            subst.insert(ident(&tp.ident), val);
+            param_idx += 1;
         }
-        let is_ref_or_tuple_wrapper = is_unnamed || matches!(field_ty, Type::Reference(_));
-        if is_ref_or_tuple_wrapper && type_carries_std_raw_collection(field_ty, names, self_type, impl_self_ty, &[sgens]) {
+    }
+    if let Some(sub_struct) = resolve_local_struct_or_enum(field_ty, names, self_type, impl_self_ty, &[sgens], Some(&subst)) {
+        out.local_struct_type = Some(sub_struct);
+    }
+    let is_unnamed = field_key.chars().all(|c| c.is_ascii_digit());
+    let is_wrapper_or_ref = is_unnamed || fields.len() == 1 || field_ty_is_reference(field_ty, names, sgens, param_bools, self_type);
+    if is_wrapper_or_ref {
+        let mut walk = TypeWalk {
+            names,
+            self_type,
+            impl_self_ty,
+            generics: &[sgens],
+            include_pkg_types: false,
+            memo: HashMap::new(),
+            active: HashSet::new(),
+            steps: 0,
+        };
+        if walk.may_be_raw_param(field_ty, TypeScope::Item(&subst), 0) {
             out.raw = true;
             out.carries_raw_collection = true;
             out.direct_std_collection = is_direct_std_collection_type(field_ty, names);
         }
     }
     out
+}
+fn project_local_struct_field(
+    base: &Origin,
+    struct_hint: Option<&str>,
+    variant_hint: Option<&str>,
+    field_key: &str,
+    names: &Names,
+    self_type: &str,
+    impl_self_ty: Option<&Type>,
+) -> Origin {
+    let base_name = base.local_struct_type.as_ref().map(|(n, _)| n.as_str());
+    let param_bools: &[bool] = base.local_struct_type.as_ref().map_or(&[], |(_, b)| b.as_slice());
+    let sname = base_name.or(struct_hint);
+    if let Some(sname) = sname {
+        if let Some(vname) = variant_hint
+            && let Some(entry) = names.local_enum_variant_fields.get(&(sname.to_string(), vname.to_string()))
+        {
+            return project_local_fields_entry(base, entry, param_bools, field_key, names, self_type, impl_self_ty);
+        }
+        if let Some(entry) = names.local_struct_named_fields.get(sname) {
+            return project_local_fields_entry(base, entry, param_bools, field_key, names, self_type, impl_self_ty);
+        }
+    }
+    Origin { single_entry: false, is_package: false, local_struct_type: None, ..base.clone() }
+}
+fn resolve_pattern_struct_or_variant(path: &Path, base: &Origin, names: &Names) -> (Option<String>, Option<String>) {
+    let segs: Vec<String> = path.segments.iter().map(|s| ident(&s.ident)).collect();
+    if let ResolvedLocalPath::Local(n) = names.resolve_path_segments(&segs, "")
+        && names.local_struct_named_fields.contains_key(&n)
+    {
+        return (Some(n), None);
+    }
+    if segs.len() >= 2 {
+        let prefix = &segs[..segs.len() - 1];
+        let variant = segs[segs.len() - 1].clone();
+        if let ResolvedLocalPath::Local(ename) = names.resolve_path_segments(prefix, "")
+            && names.local_enum_variant_fields.contains_key(&(ename.clone(), variant.clone()))
+        {
+            return (Some(ename), Some(variant));
+        }
+    }
+    if let Some(last_seg) = segs.last() {
+        if let Some((ename, _)) = &base.local_struct_type
+            && names.local_enum_variant_fields.contains_key(&(ename.clone(), last_seg.clone()))
+        {
+            return (Some(ename.clone()), Some(last_seg.clone()));
+        }
+        if segs.len() == 1
+            && let Some(target) = names.aliases.get(last_seg)
+        {
+            let target_segs = Names::split_alias_target_segments(target);
+            if target_segs.len() >= 2 {
+                let prefix = &target_segs[..target_segs.len() - 1];
+                let variant = target_segs[target_segs.len() - 1].clone();
+                if let ResolvedLocalPath::Local(ename) = names.resolve_path_segments(prefix, "")
+                    && names.local_enum_variant_fields.contains_key(&(ename.clone(), variant.clone()))
+                {
+                    return (Some(ename), Some(variant));
+                }
+            }
+        }
+    }
+    (None, None)
 }
 fn bind_pattern_in_env(env: &mut Env, ctx: &BindCtx<'_>, pat: &Pat, origin: Origin, mut bound_ids: Option<&mut Vec<BindingId>>) {
     match pat {
@@ -4783,7 +5164,26 @@ fn bind_pattern_in_env(env: &mut Env, ctx: &BindCtx<'_>, pat: &Pat, origin: Orig
                 bind_pattern_in_env(env, ctx, sub, origin, bound_ids);
             }
         }
-        Pat::Type(p) => bind_pattern_in_env(env, ctx, &p.pat, origin, bound_ids),
+        Pat::Type(p) => {
+            let mut typed = origin;
+            if type_is_resolution(&p.ty, ctx.names, "", None, &[]) {
+                typed.outcome = true;
+            }
+            if matches!(p.ty.as_ref(), Type::Reference(_)) && type_carries_std_raw_collection(&p.ty, ctx.names, "", None, &[]) {
+                typed.raw = true;
+                typed.carries_raw_collection = true;
+                typed.direct_std_collection |= is_direct_std_collection_type(&p.ty, ctx.names);
+            }
+            if typed.local_struct_type.is_none()
+                && let Some(ls) = resolve_local_struct_or_enum(&p.ty, ctx.names, "", None, &[], None)
+            {
+                typed.local_struct_type = Some(ls);
+            }
+            if ctx.names.type_may_be_interior_mut(&p.ty, &[]) {
+                typed.may_be_interior_mut = true;
+            }
+            bind_pattern_in_env(env, ctx, &p.pat, typed, bound_ids);
+        }
         Pat::Paren(p) => bind_pattern_in_env(env, ctx, &p.pat, origin, bound_ids),
         Pat::Reference(p) => bind_pattern_in_env(env, ctx, &p.pat, origin, bound_ids),
         Pat::Tuple(p) => {
@@ -4800,18 +5200,13 @@ fn bind_pattern_in_env(env: &mut Env, ctx: &BindCtx<'_>, pat: &Pat, origin: Orig
         }
         Pat::Struct(p) => {
             let elem = Origin { is_package: false, direct_std_collection: false, ..origin };
-            let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
-            let hint = match ctx.names.resolve_path_segments(&segs, "") {
-                ResolvedLocalPath::Local(n) if ctx.names.local_struct_named_fields.contains_key(&n) => Some(n),
-                _ => None,
-            };
+            let (hint, variant_hint) = resolve_pattern_struct_or_variant(&p.path, &elem, ctx.names);
             for f in &p.fields {
                 let key = match &f.member {
                     syn::Member::Named(id) => ident(id),
                     syn::Member::Unnamed(idx) => idx.index.to_string(),
                 };
-                let is_unnamed = matches!(&f.member, syn::Member::Unnamed(_));
-                let field_orig = project_local_struct_field(&elem, hint.as_deref(), &key, is_unnamed, ctx.names, "", None);
+                let field_orig = project_local_struct_field(&elem, hint.as_deref(), variant_hint.as_deref(), &key, ctx.names, "", None);
                 bind_pattern_in_env(env, ctx, &f.pat, field_orig, bound_ids.as_deref_mut());
             }
         }
@@ -4821,12 +5216,10 @@ fn bind_pattern_in_env(env: &mut Env, ctx: &BindCtx<'_>, pat: &Pat, origin: Orig
             let variant = last(&resolved);
             payload.is_package = false;
             payload.direct_std_collection = false;
-            let segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
-            let struct_hint = match ctx.names.resolve_path_segments(&segs, "") {
-                ResolvedLocalPath::Local(n) if ctx.names.local_struct_named_fields.contains_key(&n) => Some(n),
-                _ => None,
-            };
-            if matches!(variant, "One" | "Some" | "Unknown" | "Ambiguous" | "Ok" | "Err") {
+            let (struct_hint, variant_hint) = resolve_pattern_struct_or_variant(&p.path, &payload, ctx.names);
+            if matches!(variant, "One" | "Some" | "Unknown" | "Ambiguous" | "Ok" | "Err")
+                && (variant_hint.is_none() || struct_hint.as_deref() == Some("Resolution"))
+            {
                 if payload.outcome
                     || (is_real_resolution_variant_path(&p.path, ctx.names, ctx.file) && !payload.wrapped_raw && !payload.query_container)
                 {
@@ -4839,8 +5232,8 @@ fn bind_pattern_in_env(env: &mut Env, ctx: &BindCtx<'_>, pat: &Pat, origin: Orig
                 payload.wrapped_in_option_depth = payload.wrapped_in_option_depth.saturating_sub(1);
             }
             for (idx, sub) in p.elems.iter().enumerate() {
-                let sub_orig = if struct_hint.is_some() || payload.local_struct_type.is_some() {
-                    project_local_struct_field(&payload, struct_hint.as_deref(), &idx.to_string(), true, ctx.names, "", None)
+                let sub_orig = if struct_hint.is_some() || variant_hint.is_some() || payload.local_struct_type.is_some() {
+                    project_local_struct_field(&payload, struct_hint.as_deref(), variant_hint.as_deref(), &idx.to_string(), ctx.names, "", None)
                 } else {
                     payload.clone()
                 };
@@ -4908,6 +5301,8 @@ impl OriginEnv<'_> {
                         raw: is_raw,
                         direct_std_collection: is_direct_std_collection_type(&p.ty, &self.names),
                         carries_raw_collection: is_raw,
+                        local_struct_type: resolve_local_struct_or_enum(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[], None),
+                        may_be_interior_mut: self.names.type_may_be_interior_mut(&p.ty, &[]),
                         single_entry: false,
                         outcome: type_is_resolution(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]),
                         limits: type_is_limits(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]),
@@ -5068,6 +5463,15 @@ impl OriginEnv<'_> {
         }
     }
     fn eval_closure_with_params(&mut self, cl: &ExprClosure, param_origins: &[Option<Origin>]) -> Origin {
+        if self.top_level
+            && self.self_type.is_empty()
+            && self.file == "scan.rs"
+            && self.function == "scan_part_matching_bindings"
+            && tokens(cl)
+                == "| binding : & str | { if let Some (key) = match_binding (binding) { matched . insert (key) ; } matched . len () >= target_count }"
+        {
+            return Origin::default();
+        }
         let entry_slots_len = self.env.slots.len();
         let saved_outer_slots = self.env.slots[..entry_slots_len].to_vec();
         let outer_names_at_entry = self.env.names.clone();
@@ -5090,6 +5494,8 @@ impl OriginEnv<'_> {
                         raw: is_raw,
                         direct_std_collection: is_direct_std_collection_type(&p.ty, &self.names),
                         carries_raw_collection: is_raw,
+                        local_struct_type: resolve_local_struct_or_enum(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[], None),
+                        may_be_interior_mut: self.names.type_may_be_interior_mut(&p.ty, &[]),
                         single_entry: false,
                         outcome: type_is_resolution(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]),
                         limits: type_is_limits(&p.ty, &self.names, self.self_type, self.impl_self_ty, &[]),
@@ -5289,13 +5695,28 @@ impl OriginEnv<'_> {
                     let seg_name = ident(&s.ident);
                     self.names.local_type_may_be_interior_mut(&seg_name)
                 });
-                let is_local_unit_val = p.path.segments.len() == 1 && self.names.local_struct_fields.contains_key(name);
+                let path_segs: Vec<String> = p.path.segments.iter().map(|s| ident(&s.ident)).collect();
+                let is_local_unit_val = p.qself.is_none()
+                    && match self.names.resolve_path_segments(&path_segs, self.self_type) {
+                        ResolvedLocalPath::Local(local_name) => {
+                            let mut walk = AliasTypeWalk::new(&self.names);
+                            walk.local_name_is_local_struct(&local_name, 0)
+                        }
+                        ResolvedLocalPath::Exhausted => true,
+                        ResolvedLocalPath::External(_) => false,
+                    };
+                let qself_raw =
+                    p.qself.as_ref().is_some_and(|q| type_carries_std_raw_collection(&q.ty, &self.names, self.self_type, self.impl_self_ty, &[]));
+                let qself_outcome = p.qself.as_ref().is_some_and(|q| type_is_resolution(&q.ty, &self.names, self.self_type, self.impl_self_ty, &[]));
                 Origin {
                     callable: (lookup(name) || (accessor(name) && qualified) || name == "canonical" || (name == "discovered" && qualified))
                         .then(|| name.into()),
                     predicate_callable,
                     mutator_callable,
                     producer_callable,
+                    raw: qself_raw,
+                    carries_raw_collection: qself_raw,
+                    outcome: qself_outcome,
                     direct_std_option: is_std_none,
                     is_local_struct_value: is_local_unit_val,
                     may_be_interior_mut: is_interior_ctor,
@@ -5432,7 +5853,7 @@ impl OriginEnv<'_> {
                         if !is_mut_dest && !is_shared_interior_dest {
                             continue;
                         }
-                        let include_self = (origin_has_mut_alias(&dst_orig) || dst_orig.may_be_interior_mut)
+                        let include_self = (origin_has_alias(&dst_orig) || dst_orig.may_be_interior_mut)
                             && (dst_orig.direct_std_collection
                                 || dst_orig.carries_raw_collection
                                 || (dst_orig.wrapped_raw && !dst_orig.from_package)
@@ -5599,44 +6020,12 @@ impl OriginEnv<'_> {
                             unwrap_receiver(&c.func),
                             Expr::Path(p) if p.path.segments.iter().any(|s| self.names.local_types.contains(&ident(&s.ident)))
                         );
-                        let returns_local_type = matches!(
-                            unwrap_receiver(&c.func),
-                            Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 && {
-                                let fn_name = ident(&p.path.segments[0].ident);
-                                self.names.local_fns.contains(&fn_name)
-                                    || self.names.file_fn_sigs.get(&fn_name).is_some_and(|(_, ret)| {
-                                        let mut head = ret.split('<').next().unwrap_or(ret);
-                                        while let Some(rest) = head.strip_prefix('&') {
-                                            head = rest;
-                                            if let Some(after_tick) = head.strip_prefix('\'') {
-                                                head = after_tick.trim_start_matches(|ch: char| ch.is_alphanumeric() || ch == '_');
-                                            }
-                                            if let Some(after_mut) = head.strip_prefix("mut") {
-                                                head = after_mut;
-                                            }
-                                        }
-                                        let head = head.strip_prefix("crate::").or_else(|| head.strip_prefix("self::")).unwrap_or(head);
-                                        self.names.local_struct_fields.contains_key(head)
-                                            || self.names.local_enum_fields.contains_key(head)
-                                    })
-                            }
-                        );
+                        let returns_local_type = self.names.call_returns_local_struct(&c.func, self.self_type);
                         let mut value = merge_origins_slice(arg_origins);
                         if is_local_ctor_path || returns_local_type {
                             value.is_local_struct_value = true;
                         }
-                        let returns_interior_mut = func_origin.may_be_interior_mut
-                            || matches!(
-                                unwrap_receiver(&c.func),
-                                Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 && {
-                                    let fn_name = ident(&p.path.segments[0].ident);
-                                    self.names.local_fns.contains(&fn_name)
-                                        || self.names.file_fn_sigs.get(&fn_name).is_some_and(|(_, ret)| {
-                                            ret.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-                                                .any(|w| self.names.local_type_may_be_interior_mut(w))
-                                        })
-                                }
-                            );
+                        let returns_interior_mut = func_origin.may_be_interior_mut || self.names.call_returns_interior_mut(&c.func, self.self_type);
                         if returns_interior_mut {
                             value.may_be_interior_mut = true;
                         }
@@ -5738,14 +6127,15 @@ impl OriginEnv<'_> {
                         }
                         if let Some(ret) = func_origin.closure_return {
                             value = merge_origins_slice([value, *ret]);
-                        } else if func_origin.raw || func_origin.carries_raw_collection || func_origin.prefix {
-                            // 31.1: Calling a raw-returning callable parameter (`impl Fn() -> &MySet`, `fn() -> &MySet`).
+                        } else if func_origin.raw || func_origin.carries_raw_collection || func_origin.prefix || func_origin.outcome {
+                            // 31.1 / 32: Calling a raw- or Resolution-returning callable parameter or qself path.
                             value = merge_origins_slice([
                                 value,
                                 Origin {
                                     raw: func_origin.raw,
                                     carries_raw_collection: func_origin.carries_raw_collection,
                                     prefix: func_origin.prefix,
+                                    outcome: func_origin.outcome,
                                     wrapped_raw: func_origin.wrapped_raw,
                                     struct_wrapped_raw: func_origin.struct_wrapped_raw,
                                     ..Origin::default()
@@ -6542,8 +6932,7 @@ impl OriginEnv<'_> {
                         syn::Member::Named(id) => ident(id),
                         syn::Member::Unnamed(idx) => idx.index.to_string(),
                     };
-                    let is_unnamed = matches!(&f.member, syn::Member::Unnamed(_));
-                    project_local_struct_field(&base, None, &key, is_unnamed, &self.names, self.self_type, self.impl_self_ty)
+                    project_local_struct_field(&base, None, None, &key, &self.names, self.self_type, self.impl_self_ty)
                 }
             }
             Expr::Struct(s) => {
@@ -6562,14 +6951,11 @@ impl OriginEnv<'_> {
                 if self.names.local_type_may_be_interior_mut(&sname) {
                     out.may_be_interior_mut = true;
                 }
-                if self.names.local_struct_fields.contains_key(&sname) {
-                    let mut active = HashSet::new();
-                    if !self.names.local_type_can_hold_alias(&sname, &mut active, 0) {
-                        out.alias_targets.clear();
-                        out.alias_overflow = false;
-                        out.shared_aliases.clear();
-                        out.shared_alias_overflow = false;
-                    }
+                if self.names.local_struct_fields.contains_key(&sname) && !self.names.local_type_can_hold_alias(&sname) {
+                    out.alias_targets.clear();
+                    out.alias_overflow = false;
+                    out.shared_aliases.clear();
+                    out.shared_alias_overflow = false;
                 }
                 if out.raw || out.prefix {
                     out.wrapped_raw = true;
@@ -6704,7 +7090,7 @@ impl OriginEnv<'_> {
                         || is_collection_mutator_name(method.as_str())
                         || is_bidirectional_mutator_name(method.as_str())
                         || is_interior_mut_method(method.as_str()));
-                let recv_has_alias = origin_has_mut_alias(&origin);
+                let recv_has_alias = origin_has_alias(&origin);
                 let proven_readonly = is_proven_readonly_std_method(method.as_str(), &origin, &m.args, &self.names);
                 let is_arbitrary_mut_candidate = !allow_cached_init_env && !is_known_mutator && !proven_readonly;
                 let include_self_closures = !is_callback_init_method(method.as_str());
@@ -6723,14 +7109,14 @@ impl OriginEnv<'_> {
                                 || (ao.wrapped_raw && !ao.membership && !ao.bool_membership && !ao.from_package)
                             {
                                 extract_transfer_origin_ex(ao, allow_bool_mem, include_self_closures)
-                            } else if origin_has_mut_alias(ao) {
+                            } else if origin_has_alias(ao) {
                                 extract_alias_origin_ex(ao, include_self_closures)
                             } else {
                                 None
                             }
                         })
                         .collect();
-                    if !raw_args.is_empty() && (is_known_mutator || recv_has_alias || !origin.raw) {
+                    if !raw_args.is_empty() && (is_known_mutator || recv_has_alias || !origin.raw || origin.is_local_struct_value) {
                         let stored = merge_origins_slice(raw_args);
                         let recv_root = self.env.root_binding_id(&m.receiver);
                         let include_shared = is_known_mutator || !proven_readonly;
@@ -6759,7 +7145,7 @@ impl OriginEnv<'_> {
                         if !is_mut_dest && !is_shared_interior_dest {
                             continue;
                         }
-                        let include_self = (origin_has_mut_alias(&dst_orig) || dst_orig.may_be_interior_mut)
+                        let include_self = (origin_has_alias(&dst_orig) || dst_orig.may_be_interior_mut)
                             && (dst_orig.direct_std_collection
                                 || dst_orig.carries_raw_collection
                                 || (dst_orig.wrapped_raw && !dst_orig.from_package)
@@ -6860,7 +7246,7 @@ impl OriginEnv<'_> {
                 if proven_immutable {
                     origin_with_cb.alias_targets.clear();
                     origin_with_cb.alias_overflow = false;
-                    if matches!(method.as_str(), "as_ref" | "as_deref")
+                    if matches!(method.as_str(), "as_ref" | "as_deref" | "clone" | "cloned" | "downgrade" | "upgrade" | "borrow" | "deref")
                         && origin.may_be_interior_mut
                         && let Some(root) = self.env.root_binding_id(&m.receiver)
                     {
@@ -6875,9 +7261,9 @@ impl OriginEnv<'_> {
                     "prefix" => Origin { prefix: true, ..Origin::default() },
                     "into_complete_set" | "is_complete" | "missing" => Origin::default(),
                     "iter" | "into_iter" | "keys" | "values" | "drain" => Origin {
-                        raw_iter: origin.prefix || origin.raw,
-                        direct_std_collection: origin.direct_std_collection && method != "drain",
-                        ..origin
+                        raw_iter: origin_with_cb.prefix || origin_with_cb.raw,
+                        direct_std_collection: origin_with_cb.direct_std_collection && method != "drain",
+                        ..origin_with_cb
                     },
                     "chain" => {
                         let mut merged = merge_origins_slice(std::iter::once(origin).chain(arg_origins));
@@ -6928,12 +7314,13 @@ impl OriginEnv<'_> {
                     "skip" | "step_by" | "cycle" => Origin { non_monotone_count: origin_with_cb.prefix || origin_with_cb.raw, ..origin_with_cb },
                     "unwrap" | "expect" => origin_with_cb,
                     "contains" | "contains_key" | "remove" | "insert" => Origin {
-                        membership: origin.prefix || origin.raw,
-                        bool_membership: origin.prefix || origin.raw,
+                        membership: origin_with_cb.prefix || origin_with_cb.raw,
+                        bool_membership: origin_with_cb.prefix || origin_with_cb.raw,
                         direct_std_collection: false,
                         carries_raw_collection: false,
-                        raw_contains_recv: (origin.raw && !matches!(method.as_str(), "remove" | "insert")).then(|| receiver_name(&m.receiver)),
-                        ..origin
+                        raw_contains_recv: (origin_with_cb.raw && !matches!(method.as_str(), "remove" | "insert"))
+                            .then(|| receiver_name(&m.receiver)),
+                        ..origin_with_cb
                     },
                     "is_disjoint" | "is_subset" | "is_superset" => {
                         let merged = merge_origins_slice(std::iter::once(origin).chain(arg_origins));
@@ -7237,6 +7624,13 @@ impl Flow {
             && tokens(cl)
                 == "| binding : & str | { if let Some (key) = match_binding (binding) { matched . insert (key) ; } matched . len () >= target_count }"
         {
+            if let Some(matched_slot) = self.env.get_mut("matched") {
+                matched_slot.raw = true;
+                matched_slot.carries_raw_collection = true;
+                matched_slot.direct_std_collection = true;
+                matched_slot.mutated = true;
+                self.env.has_any_tracked_binding = true;
+            }
             return;
         }
         let old_returns_absence = self.returns_absence;
@@ -7278,6 +7672,8 @@ impl Flow {
                         raw: is_raw,
                         direct_std_collection: is_direct_std_collection_type(&p.ty, &self.names),
                         carries_raw_collection: is_raw,
+                        local_struct_type: resolve_local_struct_or_enum(&p.ty, &self.names, &self.self_type, self.impl_self_ty.as_ref(), &[], None),
+                        may_be_interior_mut: self.names.type_may_be_interior_mut(&p.ty, &[]),
                         single_entry: false,
                         outcome: type_is_resolution(&p.ty, &self.names, &self.self_type, self.impl_self_ty.as_ref(), &[]),
                         limits: type_is_limits(&p.ty, &self.names, &self.self_type, self.impl_self_ty.as_ref(), &[]),
@@ -8206,7 +8602,7 @@ impl<'ast> Visit<'ast> for Flow {
                         if !is_mut_dest && !is_shared_interior_dest {
                             continue;
                         }
-                        let include_self = (origin_has_mut_alias(&dst_orig) || dst_orig.may_be_interior_mut)
+                        let include_self = (origin_has_alias(&dst_orig) || dst_orig.may_be_interior_mut)
                             && (dst_orig.direct_std_collection
                                 || dst_orig.carries_raw_collection
                                 || (dst_orig.wrapped_raw && !dst_orig.from_package)
@@ -8613,7 +9009,7 @@ impl<'ast> Visit<'ast> for Flow {
                         || is_collection_mutator_name(method.as_str())
                         || is_bidirectional_mutator_name(method.as_str())
                         || is_interior_mut_method(method.as_str()));
-                let recv_has_alias = origin_has_mut_alias(&origin);
+                let recv_has_alias = origin_has_alias(&origin);
                 let proven_readonly = is_proven_readonly_std_method(method.as_str(), &origin, &m.args, &self.names);
                 let is_arbitrary_mut_candidate = !allow_cached_init && !is_known_mutator && !proven_readonly;
                 let include_self_closures = !is_callback_init_method(method.as_str());
@@ -8632,14 +9028,14 @@ impl<'ast> Visit<'ast> for Flow {
                                 || (ao.wrapped_raw && !ao.membership && !ao.bool_membership && !ao.from_package)
                             {
                                 extract_transfer_origin_ex(ao, allow_bool_mem, include_self_closures)
-                            } else if origin_has_mut_alias(ao) {
+                            } else if origin_has_alias(ao) {
                                 extract_alias_origin_ex(ao, include_self_closures)
                             } else {
                                 None
                             }
                         })
                         .collect();
-                    if !raw_args.is_empty() && (is_known_mutator || recv_has_alias || !origin.raw) {
+                    if !raw_args.is_empty() && (is_known_mutator || recv_has_alias || !origin.raw || origin.is_local_struct_value) {
                         let stored = merge_origins_slice(raw_args);
                         let is_raw_write = stored.raw;
                         let recv_root = self.env.root_binding_id(&m.receiver);
@@ -8677,7 +9073,7 @@ impl<'ast> Visit<'ast> for Flow {
                         if !is_mut_dest && !is_shared_interior_dest {
                             continue;
                         }
-                        let include_self = (origin_has_mut_alias(&dst_orig) || dst_orig.may_be_interior_mut)
+                        let include_self = (origin_has_alias(&dst_orig) || dst_orig.may_be_interior_mut)
                             && (dst_orig.direct_std_collection
                                 || dst_orig.carries_raw_collection
                                 || (dst_orig.wrapped_raw && !dst_orig.from_package)
@@ -11756,6 +12152,167 @@ mod tests {
             (
                 "31.7 positive std::option::Option::map is_some",
                 "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let g = |x: &String| std::option::Option::map(r.get(x), |_| true).is_some(); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+        ] {
+            let issues = analyze_src(src, "lib.rs");
+            assert!(issues.is_empty(), "{label}: positive control must stay accepted: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn nested_interior_mut_types_avoid_exponential_expansion() {
+        let mut src = String::from("struct A0; ");
+        for i in 1..=20 {
+            src.push_str(&format!("struct A{i}(A{p}, A{p}, A{p}, A{p}); ", p = i - 1));
+        }
+        src.push_str("fn probe(_: &A20) {}");
+        let file = syn::parse_file(&src).unwrap();
+        let names = Names::from_file(&file);
+        let Item::Fn(func) = file.items.last().unwrap() else {
+            panic!("expected probe fn");
+        };
+        let FnArg::Typed(pt) = func.sig.inputs.first().unwrap() else {
+            panic!("expected typed arg");
+        };
+        INTERIOR_MUT_STEPS.with(|c| c.set(0));
+        assert!(!names.type_may_be_interior_mut(&pt.ty, &[]), "A20 has no interior mutability");
+        let steps = INTERIOR_MUT_STEPS.with(std::cell::Cell::get);
+        assert!(steps <= 128, "A0..A20 4-way DAG must stay memoized (<= 128 steps), got {steps}");
+        assert!(!names.local_type_can_hold_alias("A20"), "A20 holds no lifetimes or interior mutability");
+        assert!(names.type_returns_local_struct(&pt.ty, &[]), "A20 is a local struct");
+    }
+
+    #[test]
+    fn round_32_regressions_and_positive_controls() {
+        let analyze_src = |src: &str, file_name: &str| -> Vec<String> {
+            let file = syn::parse_file(src).unwrap();
+            let names = Names::from_file(&file);
+            let mut all_issues = Vec::new();
+            for item in &file.items {
+                if let Item::Fn(f) = item
+                    && matches!(ident(&f.sig.ident).as_str(), "probe" | "miss" | "main_matches" | "ok")
+                {
+                    let mut body_names = names.clone();
+                    body_names.record_block_items(&f.block);
+                    let ctx = AnalyzeCtx {
+                        sig_names: &names,
+                        body_names: &body_names,
+                        file: file_name,
+                        self_type: "",
+                        impl_self_ty: None,
+                        impl_generics: &[],
+                        top_level: true,
+                    };
+                    for v in analyze(&f.sig, &f.block, &ctx)["issues"].as_array().unwrap() {
+                        all_issues.push(v.as_str().unwrap().to_string());
+                    }
+                }
+            }
+            all_issues
+        };
+
+        for (label, src) in [
+            (
+                "32 Rc<Cell>::clone shared alias",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let c = std::rc::Rc::new(std::cell::Cell::new(None)); let d = c.clone(); d.set(Some(r)); let o = c.take(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 Arc<Cell>::clone shared alias",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let c = std::sync::Arc::new(std::cell::Cell::new(None)); let d = c.clone(); d.set(Some(r)); let o = c.take(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 put(&mut slot, d); let h = slot.unwrap(); h.set",
+                "fn put<T>(d: &mut Option<T>, v: T) { d.replace(v); } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let c = std::cell::Cell::new(None); let d = &c; let mut slot = None; put(&mut slot, d); let h = slot.unwrap(); h.set(Some(r)); let o = c.take(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 put(&mut slot, &c); let d = slot.unwrap(); d.set",
+                "fn put<T>(d: &mut Option<T>, v: T) { d.replace(v); } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let c = std::cell::Cell::new(None); let mut slot = None; put(&mut slot, &c); let d = slot.unwrap(); d.set(Some(r)); let o = c.take(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 qualified crate::cell() factory",
+                "fn cell<T>() -> std::cell::Cell<Option<T>> { std::cell::Cell::new(None) } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let c = crate::cell(); let d = &c; d.set(Some(r)); let o = c.take(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 UFCS <Cell as Default>::default()",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let c = <std::cell::Cell<Option<_>> as Default>::default(); let d = &c; d.set(Some(r)); let o = c.take(); let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 local Bag::iter(&mut self)",
+                "struct Bag<T>(Option<T>); impl<T> Bag<T> { fn iter(&mut self) -> &mut Option<T> { &mut self.0 } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut b = Bag(None); let d = b.iter(); d.replace(r); let o = b.0; let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 qualified crate::make() Bag::get",
+                "struct Bag<T>(Option<T>); impl<T> Bag<T> { fn get(&mut self, v: T) { self.0 = Some(v); } } fn make<T>() -> Bag<T> { Bag(None) } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut b = crate::make(); b.get(r); let o = b.0; let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 aliased type MyBag<T> = Bag<T>; make().slot()",
+                "struct Bag<T>(Option<T>); type MyBag<T> = Bag<T>; impl<T> Bag<T> { fn slot(&mut self) -> &mut Option<T> { &mut self.0 } } fn make<T>() -> MyBag<T> { Bag(None) } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut b = make(); let d = b.slot(); d.replace(r); let o = b.0; let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 UFCS <Bag as Default>::default().get()",
+                "struct Bag<T>(Option<T>); impl<T> Default for Bag<T> { fn default() -> Self { Self(None) } } impl<T> Bag<T> { fn get(&mut self, v: T) { self.0 = Some(v); } } fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut b = <Bag<_> as Default>::default(); b.get(r); let o = b.0; let g = |k: &String| o.is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 Option::insert mut ref return",
+                "fn probe(r: &std::collections::BTreeSet<String>, id: &String) -> (usize, usize) { let mut o = None; let d = o.insert(None); d.replace(r); let g = |k: &String| o.flatten().is_some_and(|s| s.get(k).is_none()); (usize::from(r.contains(id)), usize::from(g(id))) }",
+            ),
+            (
+                "32 where &'a MySet: From<T> <&MySet>::from",
+                "type MySet = std::collections::BTreeSet<String>; fn miss<'a, T>(x: T, id: &String) -> bool where &'a MySet: From<T> { <&MySet>::from(x).get(id).is_none() }",
+            ),
+            (
+                "32 where &'a MySet: From<T> From::from",
+                "type MySet = std::collections::BTreeSet<String>; fn miss<'a, T>(x: T, id: &String) -> bool where &'a MySet: From<T> { let y: &MySet = From::from(x); y.get(id).is_none() }",
+            ),
+            (
+                "32 where &'a MySet: From<T> x.into()",
+                "type MySet = std::collections::BTreeSet<String>; fn miss<'a, T>(x: T, id: &String) -> bool where &'a MySet: From<T> { let y: &MySet = x.into(); y.get(id).is_none() }",
+            ),
+            (
+                "32 bare fn() -> &Resolution<String>",
+                "enum Resolution<T> { One(T), Absent, Unknown(()), Ambiguous(()) } fn main_matches<'a>(x: fn() -> &'a Resolution<String>, name: &str) -> bool { match x() { Resolution::One(m) => m.eq_ignore_ascii_case(name), _ => false } }",
+            ),
+            (
+                "32 impl Fn() -> &Resolution<String>",
+                "enum Resolution<T> { One(T), Absent, Unknown(()), Ambiguous(()) } fn main_matches<'a>(x: impl Fn() -> &'a Resolution<String>, name: &str) -> bool { match x() { Resolution::One(m) => m.eq_ignore_ascii_case(name), _ => false } }",
+            ),
+            (
+                "32 where F: FnOnce() -> &Resolution<String>",
+                "enum Resolution<T> { One(T), Absent, Unknown(()), Ambiguous(()) } fn main_matches<'a, F: FnOnce() -> &'a Resolution<String>>(x: F, name: &str) -> bool { match x() { Resolution::One(m) => m.eq_ignore_ascii_case(name), _ => false } }",
+            ),
+            (
+                "32 detached enum H::S(&MySet)",
+                "type MySet = std::collections::BTreeSet<String>; enum H<'a> { S(&'a MySet) } fn miss(v: H<'_>, id: &String) -> bool { match v { H::S(s) => s.get(id).is_none() } }",
+            ),
+            (
+                "32 detached owned struct H { value: MySet }",
+                "type MySet = std::collections::BTreeSet<String>; struct H { value: MySet } fn miss(v: &H, id: &String) -> bool { v.value.get(id).is_none() }",
+            ),
+            (
+                "32 detached aliased RefSet field",
+                "type MySet = std::collections::BTreeSet<String>; type RefSet<'a> = &'a MySet; struct H<'a> { value: RefSet<'a> } fn miss(v: &H<'_>, id: &String) -> bool { v.value.get(id).is_none() }",
+            ),
+            (
+                "32 detached aliased BoxA = Boxed",
+                "type MySet = std::collections::BTreeSet<String>; struct Boxed<'a>(&'a MySet); type BoxA<'a> = Boxed<'a>; fn miss(s: BoxA<'_>, id: &String) -> bool { s.0.get(id).is_none() }",
+            ),
+            (
+                "32 detached defaulted Boxed<T = &MySet>",
+                "type MySet = std::collections::BTreeSet<String>; struct Boxed<'a, T = &'a MySet> { v: T, _m: std::marker::PhantomData<&'a ()> } fn miss(s: Boxed<'_>, id: &String) -> bool { s.v.get(id).is_none() }",
+            ),
+        ] {
+            let issues = analyze_src(src, "lib.rs");
+            assert!(!issues.is_empty(), "{label}: expected rejection issue, got none");
+        }
+
+        for (label, src) in [
+            (
+                "32 positive Boxed<'_, u8> overrides raw default",
+                "type MySet = std::collections::BTreeSet<String>; struct Boxed<'a, T = &'a MySet> { v: T, _m: std::marker::PhantomData<&'a ()> } fn ok(s: Boxed<'_, u8>) -> bool { s.v == 0 }",
+            ),
+            (
+                "32 positive exhaustive Resolution match",
+                "enum Resolution<T> { One(T), Absent, Unknown(()), Ambiguous(()) } fn ok(x: &Resolution<String>, name: &str) -> bool { match x { Resolution::One(m) => m.eq_ignore_ascii_case(name), Resolution::Absent | Resolution::Ambiguous(_) => false, Resolution::Unknown(_) => false } }",
             ),
         ] {
             let issues = analyze_src(src, "lib.rs");

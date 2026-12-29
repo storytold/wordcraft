@@ -2070,6 +2070,110 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         'lib.rs',
         lambda s: s + '\nstruct R31Node<\'a, T> { next: std::cell::Cell<Option<&\'a R31Node<\'a, T>>>, val: std::cell::Cell<Option<T>> } fn r31_write_tail<\'a, T>(mut cur: &\'a R31Node<\'a, T>, v: T) { while let Some(next) = cur.next.get() { cur = next; } cur.val.set(Some(v)); } fn r31_bfs35_overflow_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r31 bfs 35 overflow test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); ' + ' '.join(f'let n{i} = R31Node {{ next: std::cell::Cell::new(None), val: std::cell::Cell::new(None) }};' for i in range(35)) + ' ' + ' '.join(f'n{i}.next.set(Some(&n{i-1}));' for i in range(34, 0, -1)) + ' r31_write_tail(&n34, &reached); let o = n0.val.take(); let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
     )
+    mutations['32 Rc<Cell>::clone shared alias'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r32_rc_clone_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 rc clone test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let c = std::rc::Rc::new(std::cell::Cell::new(None)); let d = c.clone(); d.set(Some(&reached)); let o = c.take(); let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 Arc<Cell>::clone shared alias'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r32_arc_clone_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 arc clone test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let c = std::sync::Arc::new(std::cell::Cell::new(None)); let d = c.clone(); d.set(Some(&reached)); let o = c.take(); let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 put(&mut slot, d); let h = slot.unwrap(); h.set'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r32_put_shared<T>(d: &mut Option<T>, v: T) { d.replace(v); } fn r32_sharedvia2_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 sharedvia2 test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let c = std::cell::Cell::new(None); let d = &c; let mut slot = None; r32_put_shared(&mut slot, d); let h = slot.unwrap(); h.set(Some(&reached)); let o = c.take(); let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 put(&mut slot, &c); let d = slot.unwrap(); d.set'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r32_put_shareslot<T>(d: &mut Option<T>, v: T) { d.replace(v); } fn r32_shareslot_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 shareslot test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let c = std::cell::Cell::new(None); let mut slot = None; r32_put_shareslot(&mut slot, &c); let d = slot.unwrap(); d.set(Some(&reached)); let o = c.take(); let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 qualified crate::cell() factory'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r32_cell<T>() -> std::cell::Cell<Option<T>> { std::cell::Cell::new(None) } fn r32_factory_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 factory test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let c = crate::r32_cell(); let d = &c; d.set(Some(&reached)); let o = c.take(); let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 UFCS <Cell as Default>::default()'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r32_ufcs_cell_default_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 ufcs cell default test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let c = <std::cell::Cell<Option<_>> as Default>::default(); let d = &c; d.set(Some(&reached)); let o = c.take(); let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 local Bag::iter(&mut self)'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R32IterBag<T>(Option<T>); impl<T> R32IterBag<T> { fn iter(&mut self) -> &mut Option<T> { &mut self.0 } } fn r32_bag_iter_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 bag iter test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut b = R32IterBag(None); let d = b.iter(); d.replace(&reached); let o = b.0; let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 qualified crate::make() Bag::get'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R32QBagG<T>(Option<T>); impl<T> R32QBagG<T> { fn get(&mut self, v: T) { self.0 = Some(v); } } fn r32_make_g<T>() -> R32QBagG<T> { R32QBagG(None) } fn r32_qual_get_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 qual get test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut b = crate::r32_make_g(); b.get(&reached); let o = b.0; let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 qualified crate::make() Bag::slot'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R32QBagS<T>(Option<T>); impl<T> R32QBagS<T> { fn slot(&mut self) -> &mut Option<T> { &mut self.0 } } fn r32_make_s<T>() -> R32QBagS<T> { R32QBagS(None) } fn r32_qual_slot_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 qual slot test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut b = crate::r32_make_s(); let d = b.slot(); d.replace(&reached); let o = b.0; let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 qualified crate::make() Bag::iter'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R32QBagI<T>(Option<T>); impl<T> R32QBagI<T> { fn iter(&mut self) -> &mut Option<T> { &mut self.0 } } fn r32_make_i<T>() -> R32QBagI<T> { R32QBagI(None) } fn r32_qual_iter_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 qual iter test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut b = crate::r32_make_i(); let d = b.iter(); d.replace(&reached); let o = b.0; let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 aliased type MyBag<T> = Bag<T>; make().slot()'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R32ABag<T>(Option<T>); type R32MyBag<T> = R32ABag<T>; impl<T> R32ABag<T> { fn slot(&mut self) -> &mut Option<T> { &mut self.0 } } fn r32_make_a<T>() -> R32MyBag<T> { R32ABag(None) } fn r32_alias_bag_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 alias bag test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut b = r32_make_a(); let d = b.slot(); d.replace(&reached); let o = b.0; let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 UFCS <Bag as Default>::default().get()'] = (
+        'lib.rs',
+        lambda s: s + '\nstruct R32DBag<T>(Option<T>); impl<T> Default for R32DBag<T> { fn default() -> Self { Self(None) } } impl<T> R32DBag<T> { fn get(&mut self, v: T) { self.0 = Some(v); } } fn r32_ufcs_bag_get_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 ufcs bag get test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut b = <R32DBag<_> as Default>::default(); b.get(&reached); let o = b.0; let f = |k: &PartId| o.is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 Option::insert mut ref return'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r32_option_insert_mut_probe(pkg: &Package, a: &PartId, b: &PartId) -> (usize, usize) { observation_contract! { rules: "-"; collections: "-"; scope: "r32 option insert mut test"; loss: "none"; fallback: "positive only"; package_loss: "independent"; } let (_, reached, _) = established_story_roles(pkg); let mut o = None; let d = o.insert(None); d.replace(&reached); let f = |k: &PartId| o.flatten().is_some_and(|s| s.get(k).is_none()); (usize::from(reached.contains(a)), usize::from(f(b))) }\n',
+    )
+    mutations['32 where &\'a MySet: From<T> <&MySet>::from'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R32MySetA = std::collections::BTreeSet<PartId>; fn r32_from_qself_miss<\'a, T>(x: T, id: &PartId) -> bool where &\'a R32MySetA: From<T> { <&R32MySetA>::from(x).get(id).is_none() }\n',
+    )
+    mutations['32 where &\'a MySet: From<T> From::from'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R32MySetB = std::collections::BTreeSet<PartId>; fn r32_from_trait_miss<\'a, T>(x: T, id: &PartId) -> bool where &\'a R32MySetB: From<T> { let y: &R32MySetB = From::from(x); y.get(id).is_none() }\n',
+    )
+    mutations['32 where &\'a MySet: From<T> x.into()'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R32MySetC = std::collections::BTreeSet<PartId>; fn r32_from_into_miss<\'a, T>(x: T, id: &PartId) -> bool where &\'a R32MySetC: From<T> { let y: &R32MySetC = x.into(); y.get(id).is_none() }\n',
+    )
+    mutations['32 bare fn() -> &Resolution<String>'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r32_res_bare_miss<\'a>(x: fn() -> &\'a Resolution<String>, name: &str) -> bool { match x() { Resolution::One(m) => m.eq_ignore_ascii_case(name), _ => false } }\n',
+    )
+    mutations['32 impl Fn() -> &Resolution<String>'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r32_res_impl_miss<\'a>(x: impl Fn() -> &\'a Resolution<String>, name: &str) -> bool { match x() { Resolution::One(m) => m.eq_ignore_ascii_case(name), _ => false } }\n',
+    )
+    mutations['32 where F: FnOnce() -> &Resolution<String>'] = (
+        'lib.rs',
+        lambda s: s + '\nfn r32_res_where_miss<\'a, F: FnOnce() -> &\'a Resolution<String>>(x: F, name: &str) -> bool { match x() { Resolution::One(m) => m.eq_ignore_ascii_case(name), _ => false } }\n',
+    )
+    mutations['32 scan_part_matching_bindings matched.is_empty()'] = (
+        'scan.rs',
+        lambda s: s.replace('    (matched, complete)\n}', '    let complete = complete || matched.is_empty();\n    (matched, complete)\n}', 1),
+    )
+    mutations['32 scan_part_matching_bindings match_binding.is_none()'] = (
+        'scan.rs',
+        lambda s: s.replace('    (matched, complete)\n}', '    let complete = complete || match_binding(text).is_none();\n    (matched, complete)\n}', 1),
+    )
+    mutations['32 detached enum H::S(&MySet)'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R32SetE = std::collections::BTreeSet<PartId>; enum R32H<\'a> { S(&\'a R32SetE) } fn r32_detached_enum_miss(v: R32H<\'_>, id: &PartId) -> bool { match v { R32H::S(s) => s.get(id).is_none() } }\n',
+    )
+    mutations['32 detached owned struct H { value: MySet }'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R32SetO = std::collections::BTreeSet<PartId>; struct R32HOwn { value: R32SetO } fn r32_detached_own_miss(v: &R32HOwn, id: &PartId) -> bool { v.value.get(id).is_none() }\n',
+    )
+    mutations['32 detached aliased RefSet field'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R32SetR = std::collections::BTreeSet<PartId>; type R32RefSet<\'a> = &\'a R32SetR; struct R32HRef<\'a> { value: R32RefSet<\'a> } fn r32_detached_refalias_miss(v: &R32HRef<\'_>, id: &PartId) -> bool { v.value.get(id).is_none() }\n',
+    )
+    mutations['32 detached aliased BoxA = Boxed'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R32SetA = std::collections::BTreeSet<PartId>; struct R32BoxedA<\'a>(&\'a R32SetA); type R32BoxAlias<\'a> = R32BoxedA<\'a>; fn r32_detached_aliasbox_miss(s: R32BoxAlias<\'_>, id: &PartId) -> bool { s.0.get(id).is_none() }\n',
+    )
+    mutations['32 detached defaulted Boxed<T = &MySet>'] = (
+        'lib.rs',
+        lambda s: s + '\ntype R32SetD = std::collections::BTreeSet<PartId>; struct R32BoxedD<\'a, T = &\'a R32SetD> { v: T, _m: std::marker::PhantomData<&\'a ()> } fn r32_detached_default_gen_miss(s: R32BoxedD<\'_>, id: &PartId) -> bool { s.v.get(id).is_none() }\n',
+    )
     return mutations
 
 
@@ -2646,6 +2750,32 @@ MUTATION_INVENTORY = (
     '31.16 Cell::set via shared &c',
     '31.16 RefCell::replace via shared &c',
     '31.18 35-node Cell graph BFS traversal overflow',
+    '32 Rc<Cell>::clone shared alias',
+    '32 Arc<Cell>::clone shared alias',
+    '32 put(&mut slot, d); let h = slot.unwrap(); h.set',
+    '32 put(&mut slot, &c); let d = slot.unwrap(); d.set',
+    '32 qualified crate::cell() factory',
+    '32 UFCS <Cell as Default>::default()',
+    '32 local Bag::iter(&mut self)',
+    '32 qualified crate::make() Bag::get',
+    '32 qualified crate::make() Bag::slot',
+    '32 qualified crate::make() Bag::iter',
+    '32 aliased type MyBag<T> = Bag<T>; make().slot()',
+    '32 UFCS <Bag as Default>::default().get()',
+    '32 Option::insert mut ref return',
+    "32 where &'a MySet: From<T> <&MySet>::from",
+    "32 where &'a MySet: From<T> From::from",
+    "32 where &'a MySet: From<T> x.into()",
+    '32 bare fn() -> &Resolution<String>',
+    '32 impl Fn() -> &Resolution<String>',
+    '32 where F: FnOnce() -> &Resolution<String>',
+    '32 scan_part_matching_bindings matched.is_empty()',
+    '32 scan_part_matching_bindings match_binding.is_none()',
+    '32 detached enum H::S(&MySet)',
+    '32 detached owned struct H { value: MySet }',
+    '32 detached aliased RefSet field',
+    '32 detached aliased BoxA = Boxed',
+    '32 detached defaulted Boxed<T = &MySet>',
 )
 POSITIVE_INVENTORY = (
     'body/0',
@@ -3118,7 +3248,7 @@ EXPECTED_REJECTIONS = {
     '30.1 Fake::map unwrap_or_default': 'lib.rs::r30_fake_map_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
     '30.1 Fake::unwrap_or_default': 'lib.rs::r30_fake_unwrap_probe: unmodeled raw-membership callable flow requires CompleteSet',
     '30.1 Fake(r.get(id)).map unwrap_or_default': 'lib.rs::r30_fake_opt_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
-    '30.1 shadowed Option::map unwrap_or_default': 'lib.rs::r30_shadow_opt_probe: unmodeled raw-membership callable flow requires CompleteSet',
+    '30.1 shadowed Option::map unwrap_or_default': 'lib.rs::r30_shadow_opt_probe: raw absence through unmodeled method on tracked value requires CompleteSet',
     '30.2 exhausted A9 alias before raw MySet param': 'lib.rs::r30_a9_myset_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '30.2 struct Holder wrapping raw set': 'lib.rs::r30_holder_miss: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '30.3 17-way alias array overflow': 'lib.rs::r30_alias_overflow_probe: raw absence through overflowed alias target set requires CompleteSet',
@@ -3188,6 +3318,32 @@ EXPECTED_REJECTIONS = {
     '31.16 Cell::set via shared &c': 'lib.rs::r31_cell_shared_set_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '31.16 RefCell::replace via shared &c': 'lib.rs::r31_refcell_shared_replace_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     '31.18 35-node Cell graph BFS traversal overflow': 'lib.rs::r31_bfs35_overflow_probe: raw absence through overflowed alias target set requires CompleteSet',
+    '32 Rc<Cell>::clone shared alias': 'lib.rs::r32_rc_clone_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 Arc<Cell>::clone shared alias': 'lib.rs::r32_arc_clone_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 put(&mut slot, d); let h = slot.unwrap(); h.set': 'lib.rs::r32_sharedvia2_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 put(&mut slot, &c); let d = slot.unwrap(); d.set': 'lib.rs::r32_shareslot_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 qualified crate::cell() factory': 'lib.rs::r32_factory_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 UFCS <Cell as Default>::default()': 'lib.rs::r32_ufcs_cell_default_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 local Bag::iter(&mut self)': 'lib.rs::r32_bag_iter_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 qualified crate::make() Bag::get': 'lib.rs::r32_qual_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 qualified crate::make() Bag::slot': 'lib.rs::r32_qual_slot_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 qualified crate::make() Bag::iter': 'lib.rs::r32_qual_iter_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 aliased type MyBag<T> = Bag<T>; make().slot()': 'lib.rs::r32_alias_bag_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 UFCS <Bag as Default>::default().get()': 'lib.rs::r32_ufcs_bag_get_probe: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 Option::insert mut ref return': 'lib.rs::r32_option_insert_mut_probe: raw absence through container element search requires CompleteSet',
+    "32 where &'a MySet: From<T> <&MySet>::from": 'lib.rs::r32_from_qself_miss: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    "32 where &'a MySet: From<T> From::from": 'lib.rs::r32_from_trait_miss: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    "32 where &'a MySet: From<T> x.into()": 'lib.rs::r32_from_into_miss: raw absence through unmodeled method on tracked value requires CompleteSet',
+    '32 bare fn() -> &Resolution<String>': 'lib.rs::r32_res_bare_miss: package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous',
+    '32 impl Fn() -> &Resolution<String>': 'lib.rs::r32_res_impl_miss: package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous',
+    '32 where F: FnOnce() -> &Resolution<String>': 'lib.rs::r32_res_where_miss: package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous',
+    '32 scan_part_matching_bindings matched.is_empty()': 'scan.rs::scan_part_matching_bindings: raw absence through mutated collection requires CompleteSet',
+    '32 scan_part_matching_bindings match_binding.is_none()': 'scan.rs::scan_part_matching_bindings: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 detached enum H::S(&MySet)': 'lib.rs::r32_detached_enum_miss: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 detached owned struct H { value: MySet }': 'lib.rs::r32_detached_own_miss: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 detached aliased RefSet field': 'lib.rs::r32_detached_refalias_miss: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 detached aliased BoxA = Boxed': 'lib.rs::r32_detached_aliasbox_miss: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
+    '32 detached defaulted Boxed<T = &MySet>': 'lib.rs::r32_detached_default_gen_miss: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
 }
 
 def inventory_check(actual, expected, kind):
@@ -3207,7 +3363,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 501 or inventory_digest() != 'e8a2657046d52d0e14f744bf48daa64725f6747b25c9619066b8b474c5848894':
+    if len(MUTATION_INVENTORY) != 527 or inventory_digest() != '227857708eb8e928852a3b3810b6cccf7d65ec3a7345fa46ce9a265829e1efd8':
         raise ValueError('pinned mutation inventory changed')
     return mutations
 
