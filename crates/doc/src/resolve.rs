@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::props::{
-    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, Underline, VertAlign,
+    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, ThemeFont, Underline, VertAlign,
 };
 use crate::styles::{StyleKind, StyleSheet};
 
@@ -41,6 +41,9 @@ pub struct ResolvedChar {
     /// Kerning: the smallest font size, in points, that is kerned (`w:kern`); 0 = never kerned.
     #[serde(default)]
     pub kern: f32,
+    /// A mark over or under each character (Font › Emphasis mark).
+    #[serde(default)]
+    pub emphasis: crate::props::EmphasisMark,
     /// OpenType ligatures (`w14:ligatures`); `None` = the shaper's default (standard and
     /// contextual).
     #[serde(default)]
@@ -68,16 +71,20 @@ pub struct ResolvedChar {
     /// East Asian font (Chinese, Japanese and Korean text), when one is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_ea: Option<String>,
+    /// Theme font slot for the East Asian font (`w:eastAsiaTheme`), taking precedence over
+    /// `font_ea` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_ea_theme: Option<ThemeFont>,
     pub size_cs: f32,
     pub bold_cs: bool,
     pub italic_cs: bool,
 }
 
-impl ResolvedChar {
-    fn from(c: &CharProps) -> ResolvedChar {
+impl From<&CharProps> for ResolvedChar {
+    fn from(c: &CharProps) -> Self {
         ResolvedChar {
             // A symbol character is shown in its own font (`w:sym`), whatever the run's font.
-            font: c.shown_font().map(str::to_string).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
+            font: c.shown_font().map(str::to_string).unwrap_or_else(|| crate::styles::UNNAMED_FONT.to_string()),
             size: c.size.unwrap_or(crate::props::DEFAULT_FONT_SIZE).clamp(1.0, 1638.0),
             bold: c.bold.unwrap_or(false),
             italic: c.italic.unwrap_or(false),
@@ -97,6 +104,7 @@ impl ResolvedChar {
             scale: c.scale.unwrap_or(100.0).clamp(1.0, 600.0),
             position: c.position.unwrap_or(0.0).clamp(-800.0, 800.0),
             kern: c.kern.filter(|k| k.is_finite()).unwrap_or(0.0).clamp(0.0, 1638.0),
+            emphasis: c.emphasis.unwrap_or_default(),
             ligatures: c.ligatures,
             outline: c.outline.unwrap_or(false),
             shadow: c.shadow.unwrap_or(false),
@@ -111,13 +119,22 @@ impl ResolvedChar {
             lang: c.lang.clone(),
             rtl: c.rtl.unwrap_or(false),
             cs: c.cs.unwrap_or(false),
-            font_cs: c.font_cs.clone().or_else(|| c.font.clone()).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
+            font_cs: c.font_cs.clone().or_else(|| c.font.clone()).unwrap_or_else(|| crate::styles::UNNAMED_FONT.to_string()),
             font_ea: c.font_ea.clone(),
+            font_ea_theme: c.font_ea_theme,
             size_cs: c.size_cs.or(c.size).unwrap_or(crate::props::DEFAULT_FONT_SIZE).clamp(1.0, 1638.0),
-            bold_cs: c.bold_cs.or(c.bold).unwrap_or(false),
-            italic_cs: c.italic_cs.or(c.italic).unwrap_or(false),
+            // A run marked complex script (`w:cs`) is bold and italic only by `w:bCs` and `w:iCs`:
+            // Word draws Thai with `<w:b/><w:cs/>` and no `w:bCs` upright and plain (measured in
+            // Word for Windows). Other runs, including those no DOCX marked, still borrow the
+            // Latin values. The size keeps borrowing `w:sz` until generated styles carry a
+            // `w:szCs` (#4197).
+            bold_cs: c.bold_cs.or(c.bold.filter(|_| c.cs != Some(true))).unwrap_or(false),
+            italic_cs: c.italic_cs.or(c.italic.filter(|_| c.cs != Some(true))).unwrap_or(false),
         }
     }
+}
+
+impl ResolvedChar {
     /// The formatting complex-script text in this run is drawn with: the complex-script font,
     /// size, bold and italic in place of the others (Word formats Arabic, Persian and Hebrew
     /// characters, and every character of an `rtl`/`cs` run, this way).
@@ -133,9 +150,12 @@ impl ResolvedChar {
     pub fn uses_complex(&self, c: char) -> bool {
         self.rtl || self.cs || crate::bidi::is_complex_script(c)
     }
-    /// The size glyphs are drawn at (super/subscript shrink to ~2/3).
+    /// The size glyphs are drawn and measured at. Word sets superscript and subscript text at
+    /// 0.65 of the run's size rounded to the half point, a font size the format can store
+    /// (measured in Word for Mac from digit advances: 8 pt → 5, 9 → 6, 11 → 7, 12 → 8,
+    /// 16 → 10.5, 24 → 15.5, 36 → 23.5).
     pub fn draw_size(&self) -> f32 {
-        if self.vert_align == VertAlign::Baseline { self.size } else { self.size * 0.65 }
+        if self.vert_align == VertAlign::Baseline { self.size } else { (self.size * 0.65 * 2.0).round() / 2.0 }
     }
     /// Baseline shift, points (positive = up).
     pub fn baseline_shift(&self) -> f32 {
@@ -149,6 +169,10 @@ impl ResolvedChar {
 }
 
 /// Concrete paragraph formatting.
+fn default_adjust_right_indent() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedPara {
@@ -169,6 +193,9 @@ pub struct ResolvedPara {
     pub contextual_spacing: bool,
     /// Left/right indents are inside/outside: they swap on even pages.
     pub mirror_indents: bool,
+    /// Automatically adjust the right indent for the document grid when enabled; keep the specified right indent when disabled.
+    #[serde(default = "default_adjust_right_indent")]
+    pub adjust_right_indent: bool,
     pub keep_next: bool,
     pub keep_lines: bool,
     pub page_break_before: bool,
@@ -178,6 +205,10 @@ pub struct ResolvedPara {
     pub tabs: Vec<TabStop>,
     pub shading: Option<Rgb>,
     pub borders: Option<Borders>,
+    /// Padding on the sides without a line (top, left, bottom, right), points. ODF's box model
+    /// (XSL's) keeps it for documents opened from ODF (`Settings::odf`); Word drops it.
+    #[serde(default)]
+    pub padding: [f32; 4],
     pub bidi: bool,
     pub drop_cap: u8,
     /// The drop cap hangs in the margin (see `ParaProps::drop_cap_margin`).
@@ -208,6 +239,10 @@ pub struct ResolvedPara {
     /// point values; see [`ResolvedPara::set_char_unit`].
     #[serde(default)]
     pub indent_chars: [f32; 3],
+    /// Space before and after in lines (0 = in points), which wins over the point values; see
+    /// [`ResolvedPara::set_line_unit`].
+    #[serde(default)]
+    pub space_lines: [f32; 2],
 }
 
 const MAX_INDENT: f32 = 1584.0; // 22"
@@ -231,9 +266,28 @@ impl ResolvedPara {
             }
         }
     }
+
+    /// Turn the space before and after given in lines into points, one line being `line` points:
+    /// 12 pt, or the line pitch of a document grid with lines (as Word measures `w:beforeLines`).
+    /// Automatic (HTML-style) spacing keeps its own size.
+    pub fn set_line_unit(&mut self, line: f32) {
+        let line = if line.is_finite() { line.clamp(1.0, 1584.0) } else { LINE_UNIT };
+        let [b, a] = self.space_lines;
+        for (lines, pts, auto) in [(b, &mut self.space_before, self.before_auto), (a, &mut self.space_after, self.after_auto)] {
+            if lines != 0.0 && !auto {
+                *pts = (lines * line).clamp(0.0, MAX_SPACE);
+            }
+        }
+    }
 }
 
+/// One line of paragraph spacing in lines without a line grid (Word's fixed 12 pt).
+pub const LINE_UNIT: f32 = 12.0;
+const MAX_SPACE: f32 = 1584.0;
+
 impl ResolvedPara {
+    /// The resolved form of the cascaded properties `p` of a paragraph in style `style`: defaults
+    /// filled in and values clamped. Character and line units stay as given until converted.
     fn from(p: &ParaProps, style: &str) -> ResolvedPara {
         let clampi = |v: Option<f32>| v.unwrap_or(0.0).clamp(-MAX_INDENT, MAX_INDENT);
         let mut tabs: Vec<TabStop> =
@@ -256,6 +310,7 @@ impl ResolvedPara {
             },
             contextual_spacing: p.contextual_spacing.unwrap_or(false),
             mirror_indents: p.mirror_indents.unwrap_or(false),
+            adjust_right_indent: p.adjust_right_indent.unwrap_or(true),
             keep_next: p.keep_next.unwrap_or(false),
             keep_lines: p.keep_lines.unwrap_or(false),
             page_break_before: p.page_break_before.unwrap_or(false),
@@ -265,6 +320,10 @@ impl ResolvedPara {
             tabs,
             shading: p.shading,
             borders: p.borders.filter(Borders::any_visible),
+            padding: p.borders.map_or([0.0; 4], |b| {
+                [b.top, b.left, b.bottom, b.right]
+                    .map(|s| s.filter(|l| !l.is_visible() && l.space.is_finite() && l.space > 0.0).map_or(0.0, |l| l.space.min(1584.0)))
+            }),
             bidi: p.bidi.unwrap_or(false),
             drop_cap: p.drop_cap.unwrap_or(0).min(10),
             drop_cap_margin: p.drop_cap_margin.unwrap_or(false),
@@ -287,12 +346,15 @@ impl ResolvedPara {
             snap_to_grid: p.snap_to_grid.unwrap_or(true),
             indent_chars: [p.indent_left_chars, p.indent_right_chars, p.indent_first_chars]
                 .map(|c| c.filter(|c| c.is_finite()).unwrap_or(0.0).clamp(-MAX_CHARS, MAX_CHARS)),
+            space_lines: [p.space_before_lines, p.space_after_lines].map(|l| l.filter(|l| l.is_finite()).unwrap_or(0.0).clamp(0.0, MAX_LINES)),
         }
     }
 }
 
 /// The largest indent in characters (Word allows indents up to 22").
 const MAX_CHARS: f32 = 1584.0;
+/// The most space in lines (Word allows spacing up to 1584 pt, 132 lines of 12 pt).
+const MAX_LINES: f32 = 132.0;
 
 impl StyleSheet {
     /// Paragraph properties after defaults and the style chain (without direct formatting).
@@ -320,7 +382,41 @@ impl StyleSheet {
             }
         }
         pp.style = None;
+        cp.fmt_change = None;
         (pp, cp)
+    }
+
+    /// What a table style's paragraph formatting `table` changes for a paragraph with `p`, once
+    /// the paragraph style chain is applied over it (ECMA-376 §17.7.2): each property it gives
+    /// that the chain doesn't set. Formats without table styles state these directly.
+    pub fn table_para_patch(&self, p: &ParaProps, table: &ParaProps) -> ParaProps {
+        let style = p.style.clone().unwrap_or_else(|| "Normal".into());
+        let mut with = self.default_para.clone();
+        with.overlay(&ParaProps { style: None, ..table.clone() });
+        let (with, _) = self.para_style_props_over(&style, with, CharProps::default());
+        let (without, _) = self.para_style_props_over(&style, self.default_para.clone(), CharProps::default());
+        diff_patch(&with, &without)
+    }
+
+    /// What a table style's run formatting `table` changes for a run of character style
+    /// `run_style` in a paragraph of style `para_style`, once the paragraph and character style
+    /// chains are applied over it (ECMA-376 §17.7.2).
+    pub fn table_char_patch(&self, para_style: Option<&str>, run_style: Option<&str>, table: &CharProps) -> CharProps {
+        let chain = |defaults: CharProps| {
+            let (_, mut cp) = self.para_style_props_over(para_style.unwrap_or("Normal"), ParaProps::default(), defaults);
+            if let Some(cs) = run_style {
+                for s in self.chain(cs) {
+                    if s.kind == StyleKind::Character || s.kind == StyleKind::Paragraph {
+                        cp.overlay(&s.chr);
+                    }
+                }
+            }
+            cp.fmt_change = None;
+            cp
+        };
+        let mut with = self.default_chr.clone();
+        with.overlay(&CharProps { style: None, fmt_change: None, ..table.clone() });
+        diff_patch(&chain(with), &chain(self.default_chr.clone()))
     }
 
     /// Resolve a paragraph's properties.
@@ -353,6 +449,10 @@ impl StyleSheet {
         if rp.indent_chars.iter().any(|c| *c != 0.0) {
             rp.set_char_unit(self.resolve_char(Some(&style), &CharProps::default()).size);
         }
+        // Spacing in lines: 12 pt lines here; layout uses the section's line grid if it has one.
+        if rp.space_lines.iter().any(|l| *l != 0.0) {
+            rp.set_line_unit(LINE_UNIT);
+        }
         rp
     }
 
@@ -368,7 +468,7 @@ impl StyleSheet {
     pub fn resolve_char_in(&self, para_style: Option<&str>, table: Option<&CharProps>, c: &CharProps) -> ResolvedChar {
         let mut defaults = self.default_chr.clone();
         if let Some(t) = table {
-            defaults.overlay(&CharProps { style: None, ..t.clone() });
+            defaults.overlay(&CharProps { style: None, fmt_change: None, ..t.clone() });
         }
         let (_, mut cp) = self.para_style_props_over(para_style.unwrap_or("Normal"), ParaProps::default(), defaults);
         if let Some(cs) = c.style.as_deref() {
@@ -380,6 +480,7 @@ impl StyleSheet {
         }
         // Only a character itself has a symbol font of its own (`w:sym`); a style never gives one.
         cp.sym_font = None;
+        cp.fmt_change = None;
         let mut direct = c.clone();
         direct.style = None;
         cp.overlay(&direct);
@@ -387,9 +488,45 @@ impl StyleSheet {
     }
 }
 
+/// The properties of `with` that differ from `without` (both fully resolved property sets of one
+/// kind), as a set of only those; empty when serialisation fails.
+fn diff_patch<T: Serialize + serde::de::DeserializeOwned + Default>(with: &T, without: &T) -> T {
+    let (Ok(serde_json::Value::Object(w)), Ok(serde_json::Value::Object(o))) = (serde_json::to_value(with), serde_json::to_value(without)) else {
+        return T::default();
+    };
+    let patch: serde_json::Map<String, serde_json::Value> = w.into_iter().filter(|(k, v)| o.get(k) != Some(v)).collect();
+    serde_json::from_value(serde_json::Value::Object(patch)).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Superscript and subscript sizes as Word for Mac sets them (measured from digit advances in
+    /// its PDF export): 0.65 of the size, rounded to the half point.
+    #[test]
+    fn raised_and_lowered_text_is_sized_to_the_half_point() {
+        for (size, want) in [
+            (8.0, 5.0),
+            (9.0, 6.0),
+            (10.0, 6.5),
+            (11.0, 7.0),
+            (12.0, 8.0),
+            (13.0, 8.5),
+            (14.0, 9.0),
+            (16.0, 10.5),
+            (20.0, 13.0),
+            (24.0, 15.5),
+            (36.0, 23.5),
+        ] {
+            for vert_align in [VertAlign::Superscript, VertAlign::Subscript] {
+                let rc = ResolvedChar { size, vert_align, ..StyleSheet::builtin().resolve_char(None, &CharProps::default()) };
+                assert_eq!(rc.draw_size(), want, "{size} pt {vert_align:?}");
+            }
+        }
+        let rc = StyleSheet::builtin().resolve_char(None, &CharProps { size: Some(11.0), ..Default::default() });
+        assert_eq!(rc.draw_size(), 11.0, "baseline text keeps its size");
+    }
 
     /// #2036: only a character itself (direct formatting) has a symbol font of its own; a
     /// style never gives one to its text.
@@ -523,5 +660,41 @@ mod tests {
         });
         assert_eq!(p.tabs.len(), 3);
         assert_eq!(p.tabs[0].pos, 100.0);
+    }
+
+    /// Resolved formatting saved before paragraph padding existed still reads: no padding.
+    #[test]
+    fn resolved_para_without_padding_reads() {
+        let p = StyleSheet::builtin().resolve_para(&ParaProps::default());
+        let mut v = serde_json::to_value(&p).unwrap();
+        v.as_object_mut().unwrap().remove("padding");
+        let back: ResolvedPara = serde_json::from_value(v).unwrap();
+        assert_eq!(back.padding, [0.0; 4]);
+        assert_eq!(back, ResolvedPara { padding: [0.0; 4], ..p });
+    }
+
+    #[test]
+    fn style_formatting_change_does_not_mark_resolved_runs_as_revised() {
+        let mut s = StyleSheet::builtin();
+        if let Some(h) = s.get_mut("Heading1") {
+            h.chr.fmt_change = crate::props::PropChange::boxed(3, CharProps { bold: Some(true), ..Default::default() });
+        }
+        if let Some(st) = s.get_mut("Strong") {
+            st.chr.fmt_change = crate::props::PropChange::boxed(4, CharProps { italic: Some(true), ..Default::default() });
+        }
+
+        // Paragraph style Heading 1 run with no direct change:
+        let run_heading = s.resolve_char(Some("Heading1"), &CharProps::default());
+        assert_eq!(run_heading.fmt, None, "style definition fmt_change must not propagate to run rc.fmt");
+
+        // Character style Strong run with no direct change:
+        let run_strong = s.resolve_char(None, &CharProps { style: Some("Strong".into()), ..Default::default() });
+        assert_eq!(run_strong.fmt, None, "character style definition fmt_change must not propagate to run rc.fmt");
+
+        // Run that has its OWN direct formatting change:
+        let direct =
+            CharProps { style: Some("Strong".into()), fmt_change: crate::props::PropChange::boxed(7, CharProps::default()), ..Default::default() };
+        let run_direct = s.resolve_char(Some("Heading1"), &direct);
+        assert_eq!(run_direct.fmt, Some(7), "direct formatting fmt_change on run must be preserved");
     }
 }
