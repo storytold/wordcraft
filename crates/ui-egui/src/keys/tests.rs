@@ -1741,6 +1741,41 @@ fn ctrl_paragraph_arrows_skip_a_wholly_deleted_paragraph_in_no_markup() {
     }
 }
 
+#[test]
+fn ctrl_paragraph_arrows_skip_a_vertical_merge_continuation() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, StoryRef, Table, para_block};
+
+    let mut table = Table::new(3, 2, 360.0);
+    table.merge(0, 1, 1, 1);
+    for row in [1, 2] {
+        table.rows[row].cells[0].blocks = vec![para_block(Paragraph::with_text("Visible cell", Default::default()))];
+    }
+    let mut doc = Document::new();
+    doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    let mut h = app_harness(WordApp::new(wordcraft_engine::Session::new(doc), Default::default()));
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    crate::test_harness::frames(&mut h, 2);
+
+    let cell = |row, col| Pos { story: StoryRef::Body, path: Path(vec![0, row, col, 0]), off: 0 };
+    let (above, below) = (cell(1, 0), cell(2, 0));
+    let layout = h.state_mut().session.layout();
+    assert!(!layout.paragraph_has_height(&cell(1, 1), 0));
+    assert!(layout.paragraph_has_height(&above, 0) && layout.paragraph_has_height(&below, 0));
+    let before = h.state().session.doc.clone();
+    for (from, key, target) in [(&above, Key::ArrowDown, &below), (&below, Key::ArrowUp, &above)] {
+        for (shift, extra) in [(false, Modifiers::NONE), (true, Modifiers::SHIFT)] {
+            run(&mut h, "caret.set", json!({"pos": from}));
+            let modifiers = Modifiers::CTRL | Modifiers::COMMAND | extra;
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(modifiers), key_event(key, true, modifiers), key_event(key, false, modifiers)]);
+            let selection = &h.state().session.sel;
+            assert_eq!(&selection.focus, target);
+            assert_eq!(&selection.anchor, if shift { from } else { target });
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        }
+    }
+    assert_eq!(h.state().session.doc, before);
+}
+
 /// #11908: Find Next, Change Case and Word Count (on macOS Find Previous) run from their keys, not the steps of the
 /// framework's find bar, which has the same default keys and no place in WordCraft.
 #[test]

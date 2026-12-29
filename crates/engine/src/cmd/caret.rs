@@ -541,6 +541,9 @@ fn para_neighbor(s: &mut Session, p: &Pos, backward: bool) -> Pos {
     let hide = s.layout_hides_deleted(p.story);
     let mut layout = None;
     while let Some(index) = if backward { neighbors.next_back() } else { neighbors.next() } {
+        if super::references::in_merged_cell(&s.doc, p.story, &paths[index]) {
+            continue;
+        }
         let candidate = Pos { path: paths[index].clone(), off: 0, ..p.clone() };
         let may_be_hidden = hide.any()
             && s.doc
