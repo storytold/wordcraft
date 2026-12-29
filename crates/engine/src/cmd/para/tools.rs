@@ -196,6 +196,69 @@ fn live_leading_spaces(para: &wordcraft_doc::Paragraph) -> Vec<usize> {
     live_chars(para).take_while(|(_, c)| *c == ' ').map(|(i, _)| i).collect()
 }
 
+/// Check the extent cheaply for the ribbon. Only the command inspects all the selected text.
+pub(super) fn typed_bullets_disabled(s: &Session) -> Option<&'static str> {
+    let (a, b) = s.sel.ordered();
+    let whole = a.off == 0 && (b.off == 0 || s.doc.para_at(&b).is_some_and(|p| p.len() == b.off));
+    let body = a.story == StoryRef::Body && b.story == StoryRef::Body && a.path.0.len() == 1 && b.path.0.len() == 1;
+    let multiple = b.path.last().saturating_sub(a.path.last()) > usize::from(b.off == 0);
+    (!(whole && body && multiple && s.column.is_none())).then_some("Select two or more whole paragraphs with typed bullets in the main text.")
+}
+
+/// Only remove a visible, literal marker and its separator. Existing lists, including ones
+/// inherited from a style, must never be toggled off by the subsequent Bullets command.
+fn typed_bullet_prefix(s: &Session, path: &Path) -> Option<usize> {
+    let p = s.doc.para(StoryRef::Body, path)?;
+    let rest = p.text.strip_prefix(['-', '*', '•'])?;
+    let item = rest.trim_start_matches([' ', '\t']);
+    if rest.len() == item.len() || item.trim().is_empty() || p.mark.del.is_some() {
+        return None;
+    }
+    let styles = &s.doc.styles;
+    let end = p.len() - item.len();
+    if styles.resolve_para(&p.props).numbering.is_some_and(|n| n.num != 0)
+        || p.run_ranges()
+            .take_while(|(r, _)| r.start < end)
+            .any(|(_, c)| c.del.is_some() || c.ins.is_some() || styles.resolve_char(p.props.style.as_deref(), c).hidden)
+    {
+        return None;
+    }
+    Some(end)
+}
+
+/// Explicit fix for typed bullet lists (#10036). Ordinary Bullets leaves typed text alone.
+pub(super) fn convert_typed_bullets(s: &mut Session, _: &Value) -> CmdResult {
+    let (story, paths) = targets(s)?;
+    let (a, b) = s.sel.ordered();
+    let mut prefixes = Vec::with_capacity(paths.len());
+    for (i, path) in paths.into_iter().enumerate() {
+        if path.0.len() != 1 || path.last() != a.path.last().saturating_add(i) {
+            return Err(CmdError::Failed("Select consecutive paragraphs outside tables.".into()));
+        }
+        let Some(end) = typed_bullet_prefix(s, &path) else {
+            return Err(CmdError::Failed(
+                "Each paragraph must start with an untracked typed bullet (-, * or •), a space or tab and text, without existing list formatting."
+                    .into(),
+            ));
+        };
+        let at = |off| Pos { story, path: path.clone(), off };
+        prefixes.push((at(0), at(end)));
+    }
+    crate::cmd::controls::check_edit(s, &a, &b)?;
+    crate::cmd::controls::check_deletions(s, story, prefixes.iter().map(|(a, b)| (a, b)))?;
+    super::list(s, &Value::Null, super::ListKind::Bullet)?;
+    for (a, b) in prefixes {
+        if s.doc.settings.track_changes {
+            track_delete(s, &a, &b)?;
+        } else {
+            // The prefix contains no object or control markers.
+            s.doc.para_mut(story, &a.path)?.delete(0, b.off)?;
+        }
+    }
+    s.clamp_selection();
+    sel_result(s)
+}
+
 /// `para.trimLeadingSpaces`: delete the spaces at the start of each selected paragraph.
 pub(super) fn trim_leading(s: &mut Session, v: &Value) -> CmdResult {
     scope_all(s, v)?;
