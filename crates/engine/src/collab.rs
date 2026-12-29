@@ -1081,13 +1081,16 @@ fn flush(s: &mut Session, r: &mut Room, join: bool) {
         }
         Err(e) => {
             log::warn!("collab {}: {e}", r.room);
-            let nested = e.to_string().contains("nested");
-            r.message = Some(if nested { format!("this change can't be shared: {e}") } else { e.to_string() });
-            if nested {
-                // The local document is not representable in the room: take it back to the
-                // shared base and report the command as failed (#8297).
-                if let Some(b) = r.replica.base() {
-                    s.doc = b.clone();
+            // A commit that failed before changing the replica (a reserved style id, a nested
+            // table, a panic while writing) left the local model ahead of the shared base: put
+            // the accepted document back and report the command as failed, as for nested
+            // content, so a later remote refresh cannot silently drop the unshared change (#8297).
+            let unchanged = r.replica.base() == accepted.as_ref();
+            let rejected = unchanged || e.to_string().contains("nested") || e.to_string().contains("reserved");
+            r.message = Some(if rejected { format!("this change can't be shared: {e}") } else { e.to_string() });
+            if rejected {
+                if let Some(b) = accepted {
+                    s.doc = b;
                     s.touch();
                     s.clamp_selection();
                 }
@@ -1949,6 +1952,24 @@ mod tests {
         assert!(s.path.is_none(), "the failed join leaves no opened path");
         assert_eq!(s.doc.body.len(), 1, "just the blank document's paragraph");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reserved_style_id_adoption_is_rolled_back_and_reported() {
+        let mut s = Session::new(Document::from_text("Shared"));
+        s.collab_join_in_memory(json!({"room": "reserved", "mode": "share", "title": "Shared"})).unwrap();
+        s.collab_take_outgoing();
+        s.dirty = false;
+        // An adoption adds the reserved style id and also changes the text in the same step.
+        let style = wordcraft_doc::Style { id: "@defaults".into(), name: "Defaults".into(), ..Default::default() };
+        Arc::make_mut(&mut s.doc.styles).styles.push(style);
+        s.doc.insert_text(&wordcraft_doc::Pos::body(0, 0), "Inserted ", &Default::default()).unwrap();
+        s.touch();
+        crate::collab::after_command(&mut s, false);
+        let err = s.collab.flush_error.take().expect("the rejected adoption is reported as a failed command");
+        assert!(err.contains("reserved"), "{err}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Shared", "the unshared change is rolled back to the room's base");
+        assert!(s.doc.styles.styles.iter().all(|st| st.id != "@defaults"), "the reserved style is not kept");
     }
 
     #[test]

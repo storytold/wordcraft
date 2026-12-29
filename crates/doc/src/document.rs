@@ -946,7 +946,9 @@ impl Document {
         self.para_paths(StoryRef::Body).len()
     }
 
-    /// Add a media item; returns its key (deduplicated by content).
+    /// Add a media item; returns its key (deduplicated by content). In a live session (`id_space`
+    /// allocated) the key is derived from the content, so two peers adding different pictures
+    /// at once never pick the same shared key, and equal pictures still reuse one key (#8297).
     pub fn add_media(&mut self, bytes: Vec<u8>, ext: &str) -> String {
         let ix = &mut self.media_index;
         if ix.len != self.media.len() {
@@ -962,8 +964,29 @@ impl Document {
                 return k;
             }
         }
+        if self.id_space.start > 0 {
+            // FNV-1a: stable across processes and platforms (unlike a randomized hasher), so two
+            // peers derive the same key for equal bytes and different keys for different bytes.
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in &bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let key = format!("image{hash:016x}.{ext}");
+            if self.media.get(&key).is_none_or(|existing| **existing == bytes) {
+                let bytes = Arc::new(bytes);
+                self.media.insert(key.clone(), bytes.clone());
+                ix.by_bytes.entry(bytes).or_insert_with(|| key.clone());
+                ix.len = self.media.len();
+                return key;
+            }
+        }
         let n = self.media.len().saturating_add(1);
         let mut i = n.max(ix.next);
+        if self.id_space.start > 0 {
+            // A hash collision with different bytes: stay inside this peer's own id block.
+            i = i.max(self.id_space.start as usize);
+        }
         let mut key = format!("image{i}.{ext}");
         while self.media.contains_key(&key) {
             i = i.saturating_add(1);

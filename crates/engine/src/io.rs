@@ -1107,18 +1107,24 @@ fn write_checked_source(
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
                     Err(e) => return Err(format!("{}: {e}", path.display())),
                 };
-                let written = direct.write_all(bytes).and_then(|()| safe_save::sync_file(&direct)).and_then(|()| direct.metadata());
+                let written = direct.write_all(bytes).and_then(|()| safe_save::sync_file(&direct));
                 match written {
-                    Ok(meta) => {
+                    Ok(()) => {
                         #[cfg(unix)]
                         let same = same_open_file(path, &direct);
                         #[cfg(not(unix))]
-                        let same = std::fs::metadata(path)
-                            .is_ok_and(|on_path| on_path.len() == meta.len() && on_path.modified().ok() == meta.modified().ok());
+                        let same = direct.metadata().ok().is_some_and(|open| {
+                            std::fs::metadata(path)
+                                .is_ok_and(|on_path| on_path.len() == open.len() && on_path.modified().ok() == open.modified().ok())
+                        });
+                        // Close the writing handle before reading the stamp: Windows can settle
+                        // the last-write time on close, and the next AutoSave's unchanged check
+                        // compares against the on-disk stamp (#8297).
                         drop(direct);
                         if !same {
                             return Err(format!("{}: the destination was replaced before completion", path.display()));
                         }
+                        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
                         return Ok(FileStamp::of(&meta));
                     }
                     Err(e) => {

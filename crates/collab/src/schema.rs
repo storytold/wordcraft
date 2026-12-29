@@ -145,13 +145,21 @@ fn tag_of(e: &XmlElementRef) -> Option<&str> {
     e.try_tag().map(|t| t.as_ref())
 }
 
+/// Whether `e` is a table the model cannot read (`read_block` returns `None`): every row is
+/// missing or has no cells left (two peers deleting different rows or columns concurrently).
+fn empty_table<T: ReadTxn>(txn: &T, e: &XmlElementRef) -> bool {
+    tag_of(e) == Some("table")
+        && !children_tagged(txn, e, "tr").iter().any(|(_, tr)| !children_tagged(txn, tr, "tc").is_empty())
+}
+
 /// The block elements of a story or cell (`<p>` and `<table>`) with their raw child indexes;
-/// other children are skipped.
+/// other children are skipped, as is an empty table the model doesn't represent.
 pub(crate) fn block_slots<T: ReadTxn, F: XmlFragment>(txn: &T, f: &F) -> Vec<(u32, XmlElementRef)> {
     f.children(txn)
         .enumerate()
         .filter_map(|(i, c)| match c {
-            XmlOut::Element(e) if matches!(tag_of(&e), Some("p" | "table")) => Some((i as u32, e)),
+            XmlOut::Element(e) if tag_of(&e) == Some("p") => Some((i as u32, e)),
+            XmlOut::Element(e) if tag_of(&e) == Some("table") && !empty_table(txn, &e) => Some((i as u32, e)),
             _ => None,
         })
         .collect()
@@ -668,6 +676,20 @@ fn block_score(a: &Arc<Block>, b: &Arc<Block>) -> u64 {
 
 /// Turns the story or cell `f`, which holds `old`, into `new`.
 pub(crate) fn update_blocks<F: XmlFragment>(txn: &mut TransactionMut, f: &F, old: &Blocks, new: &Blocks, depth: usize) {
+    // A table left with no rows or cells by concurrent deletions is not in the model: remove
+    // its shared element first, so the remaining blocks align in place and keep their identity
+    // instead of the mismatch rewriting the whole story (#8297).
+    let stale: Vec<u32> = f
+        .children(txn)
+        .enumerate()
+        .filter_map(|(i, c)| match c {
+            XmlOut::Element(e) if empty_table(txn, &e) => Some(i as u32),
+            _ => None,
+        })
+        .collect();
+    for raw in stale.into_iter().rev() {
+        f.remove_range(txn, raw, 1);
+    }
     let slots = block_slots(txn, f);
     if slots.len() != old.len() {
         // The shared story isn't what we last synced (it shouldn't happen): write it afresh.

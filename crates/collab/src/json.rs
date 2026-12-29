@@ -5,6 +5,7 @@
 //! (as JavaScript peers write them) and read back as JSON integers, so a value always converts
 //! to the same Yjs value (Yjs compares formatting attributes by value).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -18,41 +19,133 @@ use yrs::types::Attrs;
 /// Largest integer a JavaScript number holds exactly.
 const SAFE: f64 = 9_007_199_254_740_991.0;
 
-/// A JSON value as a Yjs value.
-pub fn to_any(v: &Json) -> Any {
+/// A live-session revision reference translation, active only around a shared-document
+/// transaction: local model revision indexes → stable shared ids when writing, and shared ids →
+/// local indexes when reading (#8297).
+enum RevTranslation {
+    None,
+    ToShared(Vec<u32>),
+    ToLocal(HashMap<u32, u32>),
+}
+
+impl Default for RevTranslation {
+    fn default() -> Self {
+        RevTranslation::None
+    }
+}
+
+thread_local! {
+    static REVISIONS: RefCell<RevTranslation> = const { RefCell::new(RevTranslation::None) };
+}
+
+/// Installs a revision-reference translation for the transaction; cleared on drop.
+pub struct RevisionGuard(());
+
+impl Drop for RevisionGuard {
+    fn drop(&mut self) {
+        REVISIONS.with(|t| *t.borrow_mut() = RevTranslation::None);
+    }
+}
+
+/// Translate local `Document::revisions` indexes to shared stable ids while writing.
+pub fn revisions_to_shared(ids: Vec<u32>) -> RevisionGuard {
+    REVISIONS.with(|t| *t.borrow_mut() = RevTranslation::ToShared(ids));
+    RevisionGuard(())
+}
+
+/// Translate shared stable revision ids to local indexes while reading.
+pub fn revisions_to_local(ids: HashMap<u32, u32>) -> RevisionGuard {
+    REVISIONS.with(|t| *t.borrow_mut() = RevTranslation::ToLocal(ids));
+    RevisionGuard(())
+}
+
+/// The property fields that hold a `Document::revisions` index: tracked insert/delete and the
+/// revision of a tracked formatting, numbering, merge or style change.
+fn is_revision_ref(key: &str) -> bool {
+    matches!(key, "ins" | "del" | "rev")
+}
+
+fn shared_field(v: &Json) -> Option<u32> {
+    let n = v.as_u64()?;
+    let id = u32::try_from(n).ok()?;
+    REVISIONS.with(|t| match &*t.borrow() {
+        RevTranslation::ToShared(ids) => ids.get(id as usize).copied(),
+        _ => None,
+    })
+}
+
+fn local_field(v: &Json) -> Option<u32> {
+    let n = v.as_u64()?;
+    let id = u32::try_from(n).ok()?;
+    REVISIONS.with(|t| match &*t.borrow() {
+        RevTranslation::ToLocal(ids) => ids.get(&id).copied(),
+        _ => None,
+    })
+}
+
+/// A JSON value as a Yjs value, translating the object field `key` when it is a revision
+/// reference.
+fn to_any_field(v: &Json, key: Option<&str>) -> Any {
     match v {
         Json::Null => Any::Null,
         Json::Bool(b) => Any::Bool(*b),
-        Json::Number(n) => match (n.as_i64(), n.as_f64()) {
-            (Some(i), _) if (i as f64).abs() <= SAFE => Any::Number(Number::Int(i)),
-            (_, Some(f)) if f.fract() == 0.0 && f.abs() <= SAFE => Any::Number(Number::Int(f as i64)),
-            (_, Some(f)) if f.is_finite() => Any::Number(Number::Float(f)),
-            _ => Any::Null,
-        },
+        Json::Number(n) => {
+            if key.is_some_and(is_revision_ref)
+                && let Some(id) = shared_field(v)
+            {
+                return Any::Number(Number::Int(i64::from(id)));
+            }
+            match (n.as_i64(), n.as_f64()) {
+                (Some(i), _) if (i as f64).abs() <= SAFE => Any::Number(Number::Int(i)),
+                (_, Some(f)) if f.fract() == 0.0 && f.abs() <= SAFE => Any::Number(Number::Int(f as i64)),
+                (_, Some(f)) if f.is_finite() => Any::Number(Number::Float(f)),
+                _ => Any::Null,
+            }
+        }
         Json::String(s) => Any::String(Arc::from(s.as_str())),
-        Json::Array(a) => Any::Array(a.iter().map(to_any).collect::<Vec<_>>().into()),
-        Json::Object(o) => Any::Map(Arc::new(o.iter().map(|(k, v)| (k.clone(), to_any(v))).collect::<HashMap<_, _>>())),
+        Json::Array(a) => Any::Array(a.iter().map(|v| to_any_field(v, None)).collect::<Vec<_>>().into()),
+        Json::Object(o) => {
+            Any::Map(Arc::new(o.iter().map(|(k, v)| (k.clone(), to_any_field(v, Some(k.as_str())))).collect::<HashMap<_, _>>()))
+        }
+    }
+}
+
+/// A JSON value as a Yjs value.
+pub fn to_any(v: &Json) -> Any {
+    to_any_field(v, None)
+}
+
+/// A Yjs value as JSON, translating a revision reference back to its local index.
+fn to_json_field(a: &Any, key: Option<&str>) -> Json {
+    match a {
+        Any::Null | Any::Undefined => Json::Null,
+        Any::Bool(b) => Json::Bool(*b),
+        Any::Number(n) => {
+            let number = match (n.as_i64(), n.as_f64()) {
+                (Some(i), _) => Json::from(i),
+                (_, Some(f)) => serde_json::Number::from_f64(f).map(Json::Number).unwrap_or(Json::Null),
+                _ => Json::Null,
+            };
+            if key.is_some_and(is_revision_ref)
+                && let Some(id) = local_field(&number)
+            {
+                return Json::from(id);
+            }
+            number
+        }
+        Any::String(s) => Json::String(s.to_string()),
+        Any::Buffer(b) => Json::Array(b.iter().map(|x| Json::from(*x)).collect()),
+        Any::Array(v) => Json::Array(v.iter().map(|v| to_json_field(v, None)).collect()),
+        Any::Map(m) => {
+            let sorted: BTreeMap<&String, Json> = m.iter().map(|(k, v)| (k, to_json_field(v, Some(k.as_str())))).collect();
+            Json::Object(sorted.into_iter().map(|(k, v)| (k.clone(), v)).collect())
+        }
     }
 }
 
 /// A Yjs value as JSON: integral numbers as integers, bytes as an array of numbers.
 pub fn to_json(a: &Any) -> Json {
-    match a {
-        Any::Null | Any::Undefined => Json::Null,
-        Any::Bool(b) => Json::Bool(*b),
-        Any::Number(n) => match (n.as_i64(), n.as_f64()) {
-            (Some(i), _) => Json::from(i),
-            (_, Some(f)) => serde_json::Number::from_f64(f).map(Json::Number).unwrap_or(Json::Null),
-            _ => Json::Null,
-        },
-        Any::String(s) => Json::String(s.to_string()),
-        Any::Buffer(b) => Json::Array(b.iter().map(|x| Json::from(*x)).collect()),
-        Any::Array(v) => Json::Array(v.iter().map(to_json).collect()),
-        Any::Map(m) => {
-            let sorted: BTreeMap<&String, Json> = m.iter().map(|(k, v)| (k, to_json(v))).collect();
-            Json::Object(sorted.into_iter().map(|(k, v)| (k.clone(), v)).collect())
-        }
-    }
+    to_json_field(a, None)
 }
 
 /// A value's JSON object (empty when it isn't one, or can't be written).
@@ -90,7 +183,7 @@ pub fn from_json<T: DeserializeOwned>(v: Json) -> Option<T> {
 /// Character properties as Yjs text attributes, every key in `all` that `props` doesn't set
 /// cleared (`null`): text inserted with them has exactly these attributes, whatever surrounds it.
 pub fn attrs_exact(props: &JsonMap<String, Json>, all: &[String]) -> Attrs {
-    let mut a: Attrs = props.iter().map(|(k, v)| (Arc::from(k.as_str()), to_any(v))).collect();
+    let mut a: Attrs = props.iter().map(|(k, v)| (Arc::from(k.as_str()), to_any_field(v, Some(k.as_str())))).collect();
     for k in all {
         if !props.contains_key(k) {
             a.insert(Arc::from(k.as_str()), Any::Null);
@@ -104,7 +197,7 @@ pub fn attrs_delta(old: &JsonMap<String, Json>, new: &JsonMap<String, Json>) -> 
     let mut a = Attrs::new();
     for (k, v) in new {
         if old.get(k) != Some(v) {
-            a.insert(Arc::from(k.as_str()), to_any(v));
+            a.insert(Arc::from(k.as_str()), to_any_field(v, Some(k.as_str())));
         }
     }
     for k in old.keys() {
@@ -122,7 +215,8 @@ pub fn attrs_object(a: Option<&Attrs>) -> JsonMap<String, Json> {
         let sorted: BTreeMap<&Arc<str>, &Any> = a.iter().collect();
         for (k, v) in sorted {
             if !matches!(v, Any::Null | Any::Undefined) {
-                o.insert(k.to_string(), to_json(v));
+                let key: &str = k;
+                o.insert(k.to_string(), to_json_field(v, Some(key)));
             }
         }
     }

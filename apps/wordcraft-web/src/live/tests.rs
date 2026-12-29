@@ -1226,6 +1226,49 @@ fn a_save_command_queued_before_close_is_dropped_and_does_not_double_settle_an_o
         t.live.requeue(bytes);
     }
     assert_eq!(saved_false(&room.tabs[a].live), 1);
+    assert_eq!(room.tabs[a].live.saves_outstanding, 1);
+}
+
+#[test]
+fn a_late_unsent_save_now_does_not_consume_an_older_save() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    let saved_false =
+        |live: &Live| live.out.iter().filter(|a| matches!(a, Action::Shell(m) if m["type"] == "craft-live:saved" && m["success"] == false)).count();
+    // Older Shell Save A was delegated to an upload that is still in flight.
+    room.tabs[a].live.begin_save_origin(SaveOrigin::Shell);
+    room.tabs[a].live.save_origins.clear();
+    room.tabs[a].live.pending_user_saves.insert(5);
+    room.tabs[a].live.outstanding_save_ids.insert(5);
+    room.tabs[a].live.pending_origins.insert(5, SaveOrigin::Shell);
+    room.tabs[a].live.active_uploads.insert(5);
+    room.tabs[a].live.inflight = 1;
+    // The open connection hands a Save command to the transport.
+    let t = &mut room.tabs[a];
+    t.live.handle_all(&mut t.s, vec![Event::Save], 20_000);
+    let sent_save_now: Vec<Vec<u8>> = room.tabs[a]
+        .live
+        .out
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send(bytes) if matches!(Frame::decode(bytes), Some(Frame::Control(m)) if m["type"] == "saveNow") => Some(bytes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent_save_now.len(), 1, "the Save was handed to the transport");
+    // The connection closes before the transport delivers it, and the transport later returns it
+    // through the Unsent path.
+    let t = &mut room.tabs[a];
+    t.live.handle_all(&mut t.s, vec![Event::Closed { code: 1006, reason: "reset".into() }], 20_000);
+    assert_eq!(saved_false(&room.tabs[a].live), 1, "the close reports the connection's Save failed once");
+    assert_eq!(room.tabs[a].live.saves_outstanding, 1, "the older in-flight Save is still owed its own result");
+    for bytes in sent_save_now {
+        let t = &mut room.tabs[a];
+        t.live.handle_all(&mut t.s, vec![Event::Unsent(bytes)], 20_050);
+    }
+    assert_eq!(saved_false(&room.tabs[a].live), 1, "the late Unsent saveNow is not reported failed a second time");
+    assert_eq!(room.tabs[a].live.saves_outstanding, 1, "nor does it consume the older Save's obligation");
 }
 
 #[test]

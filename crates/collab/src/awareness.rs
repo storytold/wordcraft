@@ -54,7 +54,12 @@ fn read_varuint(data: &[u8], pos: &mut usize) -> Result<u64, CollabError> {
         if shift >= 64 {
             return Err(CollabError::Corrupt("awareness: number too long".into()));
         }
-        v |= u64::from(b & 0x7f).checked_shl(shift).unwrap_or(0);
+        let payload = b & 0x7f;
+        // At bit 63 only bit 0 fits in a u64: higher payload bits would overflow and wrap.
+        if shift == 63 && payload > 1 {
+            return Err(CollabError::Corrupt("awareness: number too large".into()));
+        }
+        v |= u64::from(payload) << shift;
         if b & 0x80 == 0 {
             return Ok(v);
         }
@@ -226,5 +231,10 @@ mod tests {
         assert!(decode(&[1, 1, 1, 9, b'{']).is_err());
         assert!(decode(&[0xff; 20]).is_err());
         assert_eq!(decode(&encode(&[(300, 70000, None)])).expect("decode"), vec![(300, 70000, None)]);
+        // A payload above u64::MAX is corrupt, not wrapped to zero; u64::MAX's ten bytes are valid.
+        let mut pos = 0;
+        assert!(read_varuint(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02], &mut pos).is_err());
+        let mut pos = 0;
+        assert_eq!(read_varuint(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01], &mut pos), Ok(u64::MAX));
     }
 }

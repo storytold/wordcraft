@@ -19,7 +19,7 @@ use yrs::{
     XmlFragmentRef, XmlOut, XmlTextRef,
 };
 
-use crate::json::{from_json, to_any, to_json};
+use crate::json::{from_json, revisions_to_local, revisions_to_shared, to_any, to_json};
 use crate::schema::{
     MAX_DEPTH, STORY_ROOTS, block_slots, byte_of_y, children_tagged, kind_name, kind_of, read_block, read_blocks, story_root, text_of, update_blocks,
     write_blocks, y_of_byte,
@@ -38,19 +38,20 @@ const MAX_HELD: usize = 1_000;
 /// Roots besides `body` and `meta`, each with its own observer.
 const MAP_ROOTS: [&str; 10] = ["headers", "footers", "notes", "textBoxes", "comments", "styles", "numbering", "settings", "media", "files"];
 /// The document-wide values in `settings`.
-const SETTINGS_KEYS: [&str; 11] = [
+const SETTINGS_KEYS: [&str; 10] = [
     "settings",
     "lastSection",
     "core",
     "sources",
     "customProps",
-    "revisions",
     "footnoteSeparators",
     "endnoteSeparators",
     "ribbon",
     "glossary",
     "fitState",
 ];
+/// Prefix of the per-revision entries in the shared `settings` map.
+const REVISION_PREFIX: &str = "revision:";
 /// The key of the style sheet's defaults in `styles`.
 const STYLE_DEFAULTS: &str = "@defaults";
 
@@ -226,7 +227,6 @@ fn settings_values(d: &Document) -> BTreeMap<&'static str, Json> {
         ("core", v(serde_json::to_value(&d.core))),
         ("sources", v(serde_json::to_value(&d.sources))),
         ("customProps", v(serde_json::to_value(&d.custom_props))),
-        ("revisions", v(serde_json::to_value(&d.revisions))),
         ("footnoteSeparators", v(serde_json::to_value(&d.footnote_separators))),
         ("endnoteSeparators", v(serde_json::to_value(&d.endnote_separators))),
         ("ribbon", v(serde_json::to_value(&d.ribbon))),
@@ -260,11 +260,6 @@ fn set_settings_value(d: &mut Document, key: &str, v: Json) {
         "customProps" => {
             if let Some(x) = from_json(v) {
                 d.custom_props = x;
-            }
-        }
-        "revisions" => {
-            if let Some(x) = from_json(v) {
-                d.revisions = x;
             }
         }
         "footnoteSeparators" => {
@@ -331,6 +326,10 @@ pub struct Replica {
     seen_order: std::collections::VecDeque<u64>,
     /// The lowest id of this person's block not made yet (ids an undo gave up aren't made again).
     floor: u32,
+    /// The stable shared id of each `base.revisions` entry, in the same order (#8297).
+    rev_ids: Vec<u32>,
+    /// Next stable shared revision id in this client's block.
+    rev_next: u32,
     /// An upper bound on the encoded room state: every update's bytes, so the room stays within
     /// the 16 MiB a joiner's `sync2` can apply (#8297).
     state_bytes: usize,
@@ -466,6 +465,8 @@ impl Replica {
             seen: HashSet::new(),
             seen_order: std::collections::VecDeque::new(),
             floor: 0,
+            rev_ids: Vec::new(),
+            rev_next: 0,
             state_bytes: 0,
         }
     }
@@ -478,6 +479,39 @@ impl Replica {
     pub fn id_space(&self) -> IdSpace {
         let start = crate::id_space(self.client_id);
         IdSpace { start, floor: self.floor.max(start) }
+    }
+
+    /// A fresh stable shared revision id from this person's id block.
+    fn alloc_revision_id(&mut self) -> Result<u32, CollabError> {
+        let start = crate::id_space(self.client_id);
+        if self.rev_next < start {
+            self.rev_next = start;
+        }
+        let end = start.saturating_add(IdSpace::BLOCK);
+        if self.rev_next >= end {
+            return Err(CollabError::Other("too many revisions in this live session".into()));
+        }
+        let id = self.rev_next;
+        self.rev_next = self.rev_next.saturating_add(1);
+        Ok(id)
+    }
+
+    /// Each revision of `cur` as a stable shared id: a record still in `base` keeps its id, a
+    /// new one gets a fresh id (#8297).
+    fn map_revisions(&mut self, base: &Document, cur: &Document) -> Result<Vec<u32>, CollabError> {
+        let mut ids = Vec::with_capacity(cur.revisions.len());
+        let mut at = 0usize;
+        for rev in &cur.revisions {
+            if let Some(offset) = base.revisions.get(at..).and_then(|rest| rest.iter().position(|b| b == rev)) {
+                let i = at + offset;
+                let id = self.rev_ids.get(i).copied().ok_or_else(|| CollabError::Other("revision mapping is out of step".into()))?;
+                ids.push(id);
+                at = i + 1;
+            } else {
+                ids.push(self.alloc_revision_id()?);
+            }
+        }
+        Ok(ids)
     }
 
     /// Notes the ids of `d` in this person's block, so none is made twice.
@@ -571,7 +605,12 @@ impl Replica {
         if !crate::schema::nesting_ok(doc) {
             return Err(CollabError::Other(format!("tables are nested deeper than the protocol's {}-level limit", crate::schema::MAX_DEPTH)));
         }
+        let mut rev_ids = Vec::with_capacity(doc.revisions.len());
+        for _ in &doc.revisions {
+            rev_ids.push(self.alloc_revision_id()?);
+        }
         let ydoc = self.doc.clone();
+        let guard = revisions_to_shared(rev_ids.clone());
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut txn = ydoc.transact_mut_with(SEED);
             let meta = txn.get_or_insert_map("meta");
@@ -579,8 +618,10 @@ impl Replica {
             meta.insert(&mut txn, "schema", i64::from(SCHEMA));
             meta.insert(&mut txn, "title", title);
             write_doc(&mut txn, None, doc);
+            write_revisions(&mut txn, None, &[], doc, &rev_ids);
             crate::chat::seed(&mut txn, &doc.chat);
         }));
+        drop(guard);
         if r.is_err() {
             return Err(CollabError::Other("the document couldn't be shared".into()));
         }
@@ -588,6 +629,7 @@ impl Replica {
         self.note_ids(&d);
         d.set_id_space(self.id_space());
         self.base = Some(d);
+        self.rev_ids = rev_ids;
         self.index_body();
         *lock(&self.changes) = Changes::default();
         let update = self.take_outbox()?.unwrap_or_default();
@@ -609,14 +651,25 @@ impl Replica {
             return Err(CollabError::Other(format!("tables are nested deeper than the protocol's {}-level limit", crate::schema::MAX_DEPTH)));
         }
         let Some(base) = self.base.take() else { return Err(CollabError::NotReady) };
+        let cur_ids = match self.map_revisions(&base, cur) {
+            Ok(ids) => ids,
+            Err(e) => {
+                self.base = Some(base);
+                return Err(e);
+            }
+        };
+        let base_ids = self.rev_ids.clone();
         if !join {
             self.tick.fetch_add(1, Ordering::SeqCst);
         }
         let ydoc = self.doc.clone();
+        let guard = revisions_to_shared(cur_ids.clone());
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut txn = ydoc.transact_mut_with(LOCAL);
             write_doc(&mut txn, Some(&base), cur);
+            write_revisions(&mut txn, Some(&base), &base_ids, cur, &cur_ids);
         }));
+        drop(guard);
         if r.is_err() {
             // Nothing was written to the shared document: the model still matches `base`, so the
             // next commit sends the same change again instead of treating it as shared.
@@ -627,6 +680,7 @@ impl Replica {
         self.note_ids(&next);
         next.set_id_space(self.id_space());
         self.base = Some(next);
+        self.rev_ids = cur_ids;
         self.index_body();
         let update = self.take_outbox()?;
         if let Some(u) = &update {
@@ -901,13 +955,20 @@ impl Replica {
 
     fn merged_state_size(&self, update: &[u8]) -> Option<usize> {
         let full = self.full_state();
-        let scratch = Doc::new();
-        let base = Update::decode_v1(&full).ok()?;
-        let incoming = Update::decode_v1(update).ok()?;
-        let mut txn = scratch.transact_mut();
-        txn.apply_update(base).ok()?;
-        txn.apply_update(incoming).ok()?;
-        Some(txn.encode_state_as_update_v1(&StateVector::default()).len())
+        // Decoding an update can panic on malformed input (an overlong signed integer in debug
+        // builds): catch it here as `apply_remote` does, so `apply_sync2` falls through to it
+        // and reports `Corrupt` instead of unwinding (#8297).
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let scratch = Doc::new();
+            let base = Update::decode_v1(&full).ok()?;
+            let incoming = Update::decode_v1(update).ok()?;
+            let mut txn = scratch.transact_mut();
+            txn.apply_update(base).ok()?;
+            txn.apply_update(incoming).ok()?;
+            Some(txn.encode_state_as_update_v1(&StateVector::default()).len())
+        }))
+        .ok()
+        .flatten()
     }
 
     /// Whether `u` starts past what we have of one of its clients.
@@ -950,18 +1011,30 @@ impl Replica {
                 return Ok(None);
             }
             *lock(&self.changes) = Changes::default();
-            let doc = {
+            let (doc, rev_ids) = {
                 let txn = self.doc.transact();
+                let shared = shared_revisions(&txn);
+                let mut revisions = Vec::with_capacity(shared.len());
+                let mut ids = Vec::with_capacity(shared.len());
+                let mut to_local = HashMap::with_capacity(shared.len());
+                for (local, (id, rev)) in shared.into_iter().enumerate() {
+                    to_local.insert(id, local as u32);
+                    ids.push(id);
+                    revisions.push(rev);
+                }
+                let _guard = revisions_to_local(to_local);
                 let mut d = cur.clone();
                 d.body = Vec::new();
+                d.revisions = revisions;
                 read_roots(&txn, &mut d, None, &MAP_ROOTS);
                 d.body = read_body(&txn, None, &HashMap::new(), &HashSet::new()).0;
                 // Joining brings the room's chat in.
                 d.chat = Arc::new(crate::chat::read(&txn));
                 d.ensure_nonempty();
-                d
+                (d, ids)
             };
             let mut doc = doc;
+            self.rev_ids = rev_ids;
             self.note_ids(&doc);
             doc.set_id_space(self.id_space());
             self.base = Some(doc.clone());
@@ -979,8 +1052,38 @@ impl Replica {
         let mut doc = base.clone();
         let mut changed = Vec::new();
         let structural = !ch.roots.is_empty();
-        {
+        let (rev_ids, _) = {
             let txn = self.doc.transact();
+            let (rev_ids, to_local) = if ch.roots.contains("settings") {
+                let shared = shared_revisions(&txn);
+                let mut ids = Vec::new();
+                let mut revisions = Vec::new();
+                let mut seen = HashSet::new();
+                // Keep this peer's local revision order (and base blocks' indexes) stable; a
+                // revision this peer had keeps its slot even if another peer dropped its unused
+                // record, and newly seen shared revisions append in id order (#8297).
+                for (i, rev) in base.revisions.iter().enumerate() {
+                    if let Some(id) = self.rev_ids.get(i).copied() {
+                        let current = shared.iter().find(|(sid, _)| *sid == id).map(|(_, r)| r.clone()).unwrap_or_else(|| rev.clone());
+                        ids.push(id);
+                        revisions.push(current);
+                        seen.insert(id);
+                    }
+                }
+                for (id, rev) in shared {
+                    if !seen.contains(&id) {
+                        ids.push(id);
+                        revisions.push(rev);
+                    }
+                }
+                doc.revisions = revisions;
+                let map = ids.iter().enumerate().map(|(i, id)| (*id, i as u32)).collect();
+                (ids, map)
+            } else {
+                let map = self.rev_ids.iter().enumerate().map(|(i, id)| (*id, i as u32)).collect();
+                (self.rev_ids.clone(), map)
+            };
+            let _guard = revisions_to_local(to_local);
             if ch.chat {
                 doc.chat = Arc::new(crate::chat::read(&txn));
             }
@@ -1007,7 +1110,9 @@ impl Replica {
                     }
                 }
             }
-        }
+            (rev_ids, ())
+        };
+        self.rev_ids = rev_ids;
         doc.ensure_nonempty();
         self.note_ids(&doc);
         doc.set_id_space(self.id_space());
@@ -1573,12 +1678,51 @@ fn same_settings(a: &Document, b: &Document) -> bool {
         && a.core == b.core
         && a.sources == b.sources
         && a.custom_props == b.custom_props
-        && a.revisions == b.revisions
         && a.footnote_separators == b.footnote_separators
         && a.endnote_separators == b.endnote_separators
         && a.ribbon == b.ribbon
         && a.glossary == b.glossary
         && a.fit_state == b.fit_state
+}
+
+/// Reads the shared revision records (`settings["revision:<id>"]`) in stable id order.
+fn shared_revisions<T: ReadTxn>(txn: &T) -> Vec<(u32, wordcraft_doc::Revision)> {
+    let Some(settings) = txn.get_map("settings") else { return Vec::new() };
+    let mut out: Vec<(u32, wordcraft_doc::Revision)> = Vec::new();
+    for (key, value) in settings.iter(txn) {
+        let Some(id) = key.strip_prefix(REVISION_PREFIX).and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if let Some(rev) = out_json(Some(value)).and_then(from_json::<wordcraft_doc::Revision>) {
+            out.push((id, rev));
+        }
+    }
+    out.sort_by_key(|(id, _)| *id);
+    out
+}
+
+/// Writes each current revision under its stable shared id and removes ids no longer present.
+fn write_revisions(txn: &mut TransactionMut, base: Option<&Document>, base_ids: &[u32], cur: &Document, cur_ids: &[u32]) {
+    let settings = txn.get_or_insert_map("settings");
+    if settings.contains_key(txn, "revisions") {
+        settings.remove(txn, "revisions");
+    }
+    let before: HashMap<u32, &wordcraft_doc::Revision> = base_ids
+        .iter()
+        .copied()
+        .zip(base.map(|b| b.revisions.iter()).into_iter().flatten())
+        .map(|(id, r)| (id, r))
+        .collect();
+    for (id, rev) in cur_ids.iter().copied().zip(cur.revisions.iter()) {
+        if before.get(&id).is_none_or(|old| *old != rev)
+            && let Ok(v) = serde_json::to_value(rev)
+        {
+            settings.insert(txn, format!("{REVISION_PREFIX}{id}").as_str(), to_any(&v));
+        }
+    }
+    for id in base_ids {
+        if !cur_ids.contains(id) {
+            settings.remove(txn, format!("{REVISION_PREFIX}{id}").as_str());
+        }
+    }
 }
 
 fn write_parts(txn: &mut TransactionMut, base: Option<&Document>, cur: &Document) {

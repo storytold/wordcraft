@@ -250,6 +250,21 @@ impl WordApp {
             return Err(error);
         }
         let forced = params.get("force").and_then(Value::as_bool) == Some(true);
+        // Joining replaces the document (or opens another into the room): the engine sees only
+        // the session's own dirty flag, so the interface's Visual Basic and comment drafts need
+        // this preflight too. A discard the user authorized in the Share dialog allows it.
+        if id == "collab.join"
+            && params.as_object().is_some_and(|o| !o.is_empty())
+            && params.get("mode").and_then(Value::as_str) != Some("share")
+        {
+            let doc = self.session.document_id();
+            let authorized = self.collab.join_discard.is_some_and(|(d, rev)| d == doc && rev == self.session.rev());
+            if !authorized && (self.document_unsaved_by_id(doc) || self.document_has_comment_drafts(doc)) {
+                return Err(
+                    "the open document has unsaved changes (including Visual Basic or comment drafts): save them, or discard them before joining".into(),
+                );
+            }
+        }
         if flushes_comment_drafts(id, &params)
             && let Err(e) = panes::flush_comment_drafts(self)
             && discards_document(id, &params)
@@ -1579,6 +1594,31 @@ mod tests {
         let Some(OfficeDialog::Plugin(d)) = &app.dialog else { panic!("the first deferred dialog shows") };
         assert_eq!(d.dialog.title, "First");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A programmatic Join refuses while the interface holds a dirty Visual Basic draft, keeping
+    /// the document and the editor; an explicit discard consent lets it proceed.
+    #[test]
+    fn a_programmatic_join_is_refused_while_a_vba_draft_is_unsaved() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Keep me")), crate::Services::default());
+        app.session.collab_serve_in_memory("fake");
+        app.session.dirty = false;
+        let doc = app.session.document_id();
+        app.dialog = Some(OfficeDialog::Developer(DevDialog::VisualBasic(Editor {
+            modules: vec![("Module1".into(), "module".into(), "old".into())],
+            current: 0,
+            dirty: true,
+            text: "new".into(),
+            document: Some(doc),
+            ..Default::default()
+        })));
+        let params = json!({"plugin": "fake", "room": "fake:join", "mode": "join"});
+        let err = app.execute("collab.join", params.clone()).expect_err("a dirty VBA draft is unsaved work");
+        assert!(err.contains("unsaved changes"), "{err}");
+        assert_eq!(app.session.document_id(), doc, "the document is preserved");
+        assert!(matches!(&app.dialog, Some(OfficeDialog::Developer(DevDialog::VisualBasic(e))) if e.dirty), "the draft is preserved");
+        app.collab.join_discard = Some((doc, app.session.rev()));
+        assert!(app.execute("collab.join", params).is_ok(), "the authorized discard allows the join");
     }
 
     /// A document the host doesn't own closes through its ordinary Save / Don't Save / Cancel

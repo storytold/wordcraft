@@ -900,9 +900,14 @@ impl Live {
             Some(Frame::Control(msg)) => {
                 match msg.get("type").and_then(Json::as_str) {
                     Some("saveNow") => {
-                        self.retire_origin(SaveOrigin::File);
-                        self.saved(false);
-                        self.out.push(Action::Status(tl!("The Save did not reach Nextcloud: try again when the connection is back").to_string()));
+                        // Only settle a Save still owed a result: if the connection's close
+                        // already reported this Save failed and cleared its origin, the late
+                        // Unsent frame must not consume an older Save's obligation (#8297).
+                        if self.save_origins.iter().rposition(|o| *o == SaveOrigin::File).is_some() {
+                            self.retire_origin(SaveOrigin::File);
+                            self.saved(false);
+                            self.out.push(Action::Status(tl!("The Save did not reach Nextcloud: try again when the connection is back").to_string()));
+                        }
                     }
                     Some("saveResult") => self.queue_save_result(msg),
                     _ => {}

@@ -22,10 +22,10 @@ use crate::theme::Tokens;
 
 /// Shows add-in pages: implemented by the desktop app with its web view.
 pub trait OfficeHost {
-    /// Shows the page for `key` (loading `url` the first time) over `rect`, in points. `allowed`:
-    /// the origins the page may navigate to and send messages from ([`allowed_origins`]); a link
-    /// anywhere else opens in the browser.
-    fn show(&mut self, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32);
+    /// Shows the page for `key` (loading `url` the first time) over `rect`, in points, in the
+    /// native window of `viewport`. `allowed`: the origins the page may navigate to and send
+    /// messages from ([`allowed_origins`]); a link anywhere else opens in the browser.
+    fn show(&mut self, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32, viewport: egui::ViewportId);
     /// Hides the page (it keeps its state).
     fn hide(&mut self, key: &str);
     /// Closes the page.
@@ -99,8 +99,8 @@ pub struct Panes {
     /// The selection last told to the pages.
     /// The last selection each document reported, so windows do not overwrite each other.
     selection: std::collections::HashMap<u64, wordcraft_engine::Selection>,
-    /// The page shown last frame, to hide it when it stops showing.
-    shown: Option<String>,
+    /// The page shown last frame in each native window, to hide it when it stops showing there.
+    shown: std::collections::HashMap<egui::ViewportId, String>,
 }
 
 /// The origin of a web address, `scheme://host[:port]` in lower case (no user, path, query or
@@ -256,9 +256,7 @@ fn close(app: &mut WordApp, i: usize) {
     if let Some(host) = app.services.office.as_mut() {
         host.close(&pane.key);
     }
-    if app.office.shown.as_deref() == Some(pane.key.as_str()) {
-        app.office.shown = None;
-    }
+    app.office.shown.retain(|_, k| k != &pane.key);
     // The same pane stays current when one before it closes.
     if i < app.office.current {
         app.office.current -= 1;
@@ -335,6 +333,7 @@ pub fn pump(app: &mut WordApp, now: f64) {
         if let Some(host) = app.services.office.as_mut() {
             host.close(&p.key);
         }
+        app.office.shown.retain(|_, k| k != &p.key);
         if app.office.current > i {
             app.office.current -= 1;
         } else if app.office.current == i {
@@ -455,6 +454,7 @@ pub fn prune(app: &mut WordApp) {
 
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
     prune(app);
+    let viewport = ui.ctx().viewport_id();
     // The selected pane follows the active document when windows switch.
     let doc = app.session.document_id();
     if app.office.open.get(app.office.current).is_none_or(|p| p.document != doc)
@@ -466,11 +466,11 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     // show through any of them (#8297).
     let covered = app.ui.backstage || app.modal_open();
     let Some(pane) = app.office.open.get(app.office.current).cloned() else {
-        hide_shown(app);
+        hide_shown(app, viewport);
         return;
     };
     if pane.document != app.session.document_id() {
-        hide_shown(app);
+        hide_shown(app, viewport);
         return;
     }
     let t = Tokens::get(ui.ctx());
@@ -515,35 +515,35 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     );
     // The pane may have been closed above.
     let Some(pane) = app.office.open.get(app.office.current).cloned() else {
-        hide_shown(app);
+        hide_shown(app, viewport);
         return;
     };
     if pane.document != app.session.document_id() {
-        hide_shown(app);
+        hide_shown(app, viewport);
         return;
     }
     let ppp = ui.ctx().pixels_per_point();
     match (page_rect, covered) {
         (Some(rect), false) => {
-            if app.office.shown.as_deref() != Some(pane.key.as_str()) {
-                hide_shown(app);
+            if app.office.shown.get(&viewport).map(String::as_str) != Some(pane.key.as_str()) {
+                hide_shown(app, viewport);
             }
             if let Some(host) = app.services.office.as_mut() {
-                host.show(&pane.key, &pane.url, &allowed_origins(&pane.plugin, &pane.url), rect, ppp);
+                host.show(&pane.key, &pane.url, &allowed_origins(&pane.plugin, &pane.url), rect, ppp, viewport);
             }
-            app.office.shown = Some(pane.key);
+            app.office.shown.insert(viewport, pane.key);
         }
-        _ => hide_shown(app),
+        _ => hide_shown(app, viewport),
     }
 }
 
 /// Hides the page while something covers the window (the File tab, a slide show).
-pub fn covered(app: &mut WordApp) {
-    hide_shown(app);
+pub fn covered(app: &mut WordApp, viewport: egui::ViewportId) {
+    hide_shown(app, viewport);
 }
 
-fn hide_shown(app: &mut WordApp) {
-    if let Some(k) = app.office.shown.take()
+fn hide_shown(app: &mut WordApp, viewport: egui::ViewportId) {
+    if let Some(k) = app.office.shown.remove(&viewport)
         && let Some(host) = app.services.office.as_mut()
     {
         host.hide(&k);

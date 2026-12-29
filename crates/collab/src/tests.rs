@@ -142,6 +142,114 @@ fn a_document_nested_past_the_protocol_limit_is_refused() {
 }
 
 #[test]
+fn concurrent_row_deletions_empty_the_table_without_replacing_paragraphs() {
+    let mut d = doc_of(&[]);
+    d.body = vec![Arc::new(Block::Table(Table::new(2, 1, 100.0))), para_block(Paragraph::with_text("After", CharProps::default()))];
+    let (mut ra, mut a, mut rb, mut b) = pair(&d);
+    // Each editor deletes a different row of the two-row table: locally both leave one row.
+    a.table_mut(StoryRef::Body, &Path::top(0)).unwrap().delete_row(0);
+    b.table_mut(StoryRef::Body, &Path::top(0)).unwrap().delete_row(1);
+    let ua = ra.commit(&a, false).unwrap();
+    let ub = rb.commit(&b, false).unwrap();
+    a = deliver(ub, &mut ra, &a);
+    b = deliver(ua, &mut rb, &b);
+    assert_eq!(
+        a.body.len(),
+        1,
+        "the empty shared table is not part of the model: {:?}",
+        a.body.iter().map(|b| match &**b { Block::Para(p) => format!("p({})", p.text), Block::Table(t) => format!("table({} rows)", t.rows.len()) }).collect::<Vec<_>>()
+    );
+    assert!(matches!(&*a.body[0], Block::Para(p) if p.text == "After"));
+    assert_eq!(canonical(&a), canonical(&b));
+    // Both edit the paragraph that followed the table: its shared element stays the one paragraph
+    // and the edits merge instead of replacing it.
+    a.insert_text(&Pos::body(0, 0), "A", &CharProps::default()).unwrap();
+    b.insert_text(&Pos::body(0, 5), "B", &CharProps::default()).unwrap();
+    let ua = ra.commit(&a, false).unwrap();
+    let ub = rb.commit(&b, false).unwrap();
+    a = deliver(ub, &mut ra, &a);
+    b = deliver(ua, &mut rb, &b);
+    assert_eq!(text(&a, 0), "AAfterB");
+    assert_eq!(a.body.len(), 1, "the paragraph was edited in place, not recreated");
+    assert_eq!(canonical(&a), canonical(&b));
+}
+
+#[test]
+fn concurrent_tracked_inserts_keep_their_own_revision_author() {
+    use wordcraft_doc::{Revision, RevisionKind};
+    let d = doc_of(&["Hello"]);
+    let (mut ra, mut a, mut rb, mut b) = pair(&d);
+    a.revisions.push(Revision::new(RevisionKind::Insert, "Ann", "2026-01-01T00:00:00Z"));
+    a.insert_text(&Pos::body(0, 0), "Ann ", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+    b.revisions.push(Revision::new(RevisionKind::Insert, "Bob", "2026-01-01T00:00:00Z"));
+    b.insert_text(&Pos::body(0, 5), " Bob", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+    let ua = ra.commit(&a, false).unwrap();
+    let ub = rb.commit(&b, false).unwrap();
+    a = deliver(ub, &mut ra, &a);
+    b = deliver(ua, &mut rb, &b);
+    let author_at = |d: &Document, off: usize| {
+        d.para(StoryRef::Body, &Path::top(0))
+            .and_then(|p| p.props_of_char(off).ins)
+            .and_then(|i| d.revisions.get(i as usize))
+            .map(|r| r.author.clone())
+    };
+    assert_eq!(text(&a, 0), "Ann Hello Bob");
+    assert_eq!(text(&b, 0), "Ann Hello Bob");
+    assert_eq!(author_at(&a, 0).as_deref(), Some("Ann"));
+    assert_eq!(author_at(&a, 9).as_deref(), Some("Bob"));
+    assert_eq!(author_at(&b, 0).as_deref(), Some("Ann"));
+    assert_eq!(author_at(&b, 9).as_deref(), Some("Bob"));
+    assert_eq!(a.revisions.len(), 2);
+    assert_eq!(b.revisions.len(), 2);
+}
+
+#[test]
+fn concurrent_pictures_get_distinct_room_media_keys() {
+    let d = doc_of(&["Text"]);
+    let (mut ra, _, mut rb, mut b) = pair(&d);
+    let mut a = d.clone();
+    a.set_id_space(ra.id_space());
+    b.set_id_space(rb.id_space());
+    let ka = a.add_media(vec![1, 2, 3], "png");
+    let kb = b.add_media(vec![9, 9, 9], "png");
+    assert_ne!(ka, kb, "two peers' different pictures get different shared keys");
+    let ua = ra.commit(&a, false).unwrap();
+    let ub = rb.commit(&b, false).unwrap();
+    a = deliver(ub, &mut ra, &a);
+    b = deliver(ua, &mut rb, &b);
+    assert_eq!(a.media.get(&ka).map(|v| v.as_slice()), Some(&[1, 2, 3][..]));
+    assert_eq!(a.media.get(&kb).map(|v| v.as_slice()), Some(&[9, 9, 9][..]));
+    assert_eq!(canonical(&a), canonical(&b));
+    // Equal bytes reuse one key on both peers (content deduplication).
+    let kc = a.add_media(vec![7, 7], "png");
+    let kd = b.add_media(vec![7, 7], "png");
+    assert_eq!(kc, kd);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_malformed_signed_integer_in_sync2_is_corrupt_not_a_panic() {
+    use yrs::{Map as _, ReadTxn as _, Transact as _};
+    // A map value whose Any is a string of six U+0080 characters: every byte has its high bit
+    // set. Replacing the string's type tag with the signed-int tag makes the signed decoder walk
+    // past bit 63 and shift-overflow in a debug build.
+    let doc = yrs::Doc::new();
+    let map = doc.get_or_insert_map("m");
+    {
+        let mut txn = doc.transact_mut();
+        map.insert(&mut txn, "x", "\u{80}\u{80}\u{80}\u{80}\u{80}\u{80}");
+    }
+    let mut bad = doc.transact().encode_state_as_update_v1(&yrs::StateVector::default());
+    let needle = [119u8, 12, 0xC2, 0x80, 0xC2, 0x80, 0xC2, 0x80, 0xC2, 0x80, 0xC2, 0x80, 0xC2, 0x80];
+    let at = bad.windows(needle.len()).position(|w| w == needle).expect("the encoded string is in the update");
+    bad[at] = 125;
+    let mut a = Replica::new(1);
+    assert!(matches!(a.apply_sync2(&bad), Err(CollabError::Corrupt(_))), "sync2 reports the malformed update as corrupt");
+    let mut b = Replica::new(2);
+    assert!(matches!(b.apply_update(&bad), Err(CollabError::Corrupt(_))), "both entry points agree");
+}
+
+#[test]
 fn an_emptied_numbering_map_clears_stale_definitions() {
     let d = doc_of(&["A list"]);
     let (mut ra, mut a, mut rb, mut b) = pair(&d);
