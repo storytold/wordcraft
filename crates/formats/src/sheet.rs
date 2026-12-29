@@ -76,10 +76,12 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
         check_complete(bytes, &mut pkg, &wb.sheets[i])?;
         let strings = pkg.shared_strings().map_err(|e| e.to_string())?;
         let mut grid: BTreeMap<(u32, u32), String> = BTreeMap::new();
+        let mut text_missing = false;
         pkg.sheet(&wb.sheets[i], |row| {
             if (row.index as usize) < MAX_ROWS {
                 for cell in &row.cells {
                     if (cell.at.col as usize) < MAX_COLS {
+                        text_missing |= matches!(cell.value, craft_xlsx::CellValue::Shared(n) if n as usize >= strings.len());
                         let s = format_value(&cell.value.resolve(&strings, wb.date_1904));
                         if !s.is_empty() {
                             grid.insert((cell.at.row, cell.at.col), s);
@@ -90,6 +92,9 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
             Ok(())
         })
         .map_err(|e| e.to_string())?;
+        if text_missing {
+            return Err(incomplete(&wb.sheets[i].name, "the text of some cells is missing from the file"));
+        }
         return Ok((names, grid_to_rows(&grid)));
     }
     if let Ok(book) = craft_ods::read(bytes, &craft_ods::Options::default()) {
@@ -117,14 +122,16 @@ fn check_complete(bytes: &[u8], pkg: &mut craft_xlsx::Package<'_>, sheet: &craft
     let mut parts = craft_xlsx::Package::open(bytes, &craft_xlsx::Limits::default()).map_err(|e| e.to_string())?;
     for part in sheet.part.as_deref().into_iter().chain([strings]) {
         let Some(xml) = parts.opc().read(part).map_err(|e| e.to_string())? else { continue };
-        options.parse_streaming(&xml, &["row", "si"], |_| Ok::<(), craft_xlsx::Error>(())).map_err(|e| {
-            format!(
-                "the sheet \"{}\" can't be read in full ({e}), so recipients would be missing; open the workbook in a spreadsheet program, save it and select it again",
-                sheet.name
-            )
-        })?;
+        options.parse_streaming(&xml, &["row", "si"], |_| Ok::<(), craft_xlsx::Error>(())).map_err(|e| incomplete(&sheet.name, &e.to_string()))?;
     }
     Ok(())
+}
+
+/// The error for a sheet some of whose recipients can't be read, and `why`.
+fn incomplete(sheet: &str, why: &str) -> String {
+    format!(
+        "the sheet \"{sheet}\" can't be read in full ({why}), so recipients would be missing; open the workbook in a spreadsheet program, save it and select it again"
+    )
 }
 
 #[cfg(feature = "test-support")]
@@ -440,7 +447,8 @@ mod tests {
         assert_eq!(rows[3], ["2024-03-05 13:45:30", "someday", "25%", "9"]);
     }
 
-    /// An `.xlsx` workbook with one sheet, "Guests", of the parts `sheet` and `strings`.
+    /// An `.xlsx` workbook with one sheet, "Guests", of the parts `sheet` and `strings` (left
+    /// out of the package when empty).
     fn workbook(sheet: &str, strings: &str) -> Vec<u8> {
         const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
         const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
@@ -473,7 +481,7 @@ mod tests {
             ("xl/sharedStrings.xml", format!(r#"<sst xmlns="{MAIN}">{strings}"#)),
         ];
         let mut z = craft_zip::Writer::new();
-        for (name, xml) in &parts {
+        for (name, xml) in parts.iter().filter(|(name, _)| *name != "xl/sharedStrings.xml" || !strings.is_empty()) {
             z.add(name, xml.as_bytes(), craft_zip::Compression::Deflated).unwrap();
         }
         z.finish().unwrap()
@@ -498,6 +506,8 @@ mod tests {
         refused(&format!("{}{sheet_end}", rows.replace("<v>2</v>", "<v>2</c>")), &format!("{strings}{strings_end}"));
         // The shared strings stop inside the last name.
         refused(&format!("{rows}{sheet_end}"), strings.strip_suffix("an</t></si>").unwrap());
+        // The shared strings are not in the file.
+        refused(&format!("{rows}{sheet_end}"), "");
 
         let ods =
             spreadsheet(r#"<table:table table:name="Guests"><table:table-row><table:table-cell office:value-type="string"><text:p>Ada</text:p>"#);
