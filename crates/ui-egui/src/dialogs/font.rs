@@ -5,16 +5,16 @@
 use craft::behavior::ColumnWidth;
 use craft::font_manager::picker::FontPickerSettings;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Pad, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Pad, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, dialog_id};
 use craft::ui::display::{Picture, PictureSize, Text};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::FormCx;
-use craft::ui::runtime::env::{Label, UnitKind};
+use craft::ui::runtime::env::{Label, UnitKind, WheelScope, with_env};
 use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
 use craft::ui::style::SurfaceKind;
-use craft::ui::text::NumberField;
+use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -452,6 +452,32 @@ fn tick(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
     }
 }
 
+/// Typing accepts half points throughout the range. Arrows walk the same list the ribbon offers.
+fn size_field(ui: &mut Ui, size: &mut Option<f64>) {
+    use wordcraft_engine::cmd::format::SIZES;
+
+    let decimal = crate::i18n::catalogs().format().separators().0;
+    let presets = SIZES.map(|pt| Entry::new(NumberPick::Number(f64::from(pt)), wordcraft_geom::Unit::Points.number(pt, decimal)));
+    with_env(
+        ui,
+        |o| o.wheel = Some(WheelScope::Scroll),
+        |ui| {
+            NumberField::new(Label::from(tl!("Size:")), Bind::bound(size))
+                .unit_kind(UnitKind::Points)
+                .range(1.0..=1638.0)
+                .step(0.5)
+                .snap_typed(true)
+                .presets(&presets)
+                .step_from_typed()
+                .stepper(|from, direction, _| {
+                    let mut sizes = SIZES.into_iter().map(f64::from);
+                    if direction > 0 { sizes.find(|&pt| pt > from) } else { sizes.rfind(|&pt| pt < from) }.unwrap_or(from)
+                })
+                .show(ui);
+        },
+    );
+}
+
 impl WordForm for FontForm {
     fn key(&self) -> &'static str {
         "font"
@@ -482,7 +508,7 @@ impl WordForm for FontForm {
                 let latin = if self.asian { tl!("Latin text font:") } else { tl!("Font:") };
                 font_row(ui, Label::from(latin), &mut self.font, &self.catalog, &mut self.settings, self.shown_as.as_deref(), asks);
                 Text::new(Label::from(tl!("Size:"))).show(ui);
-                NumberField::new(Label::from(tl!("Size:")), Bind::bound(&mut self.size)).unit_kind(UnitKind::Points).range(1.0..=1638.0).show(ui);
+                size_field(ui, &mut self.size);
                 Text::new(Label::from(tl!("Font color:"))).show(ui);
                 let face = if dark_paper(self.paper.unwrap_or(Rgb(255, 255, 255))) {
                     craft::theme::Srgba::rgb(1.0, 1.0, 1.0)

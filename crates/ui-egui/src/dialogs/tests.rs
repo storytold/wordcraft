@@ -1242,6 +1242,226 @@ fn changing_font_to_missing_announces_note_in_live_region() {
     assert!(announced.iter().any(|t| t == &note_two), "expected live announcement {note_two:?}, got {announced:?}");
 }
 
+/// #11685: scrolling over Size after clicking it must leave both the value and the page alone.
+#[test]
+fn scrolling_over_font_size_leaves_the_size_and_the_page_alone() {
+    use craft::ui::runtime::overlay::{self, Rank};
+    use egui::accesskit::Role;
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, Vec2};
+
+    let mut app = app_with("Page one");
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("layout.break", json!({"kind": "page"})).unwrap();
+    app.run("text.insert", json!({"text": "Page two"})).unwrap();
+    app.run("caret.docStart", json!({})).unwrap();
+    app.ui.animations = crate::theme::Animations::Off;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(0.1).build_eframe(|_| app);
+    h.run_steps(4);
+    let id = open_named(&mut h, "font", json!({}));
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::SpinButton, "Size:").click();
+    h.run_steps(2);
+    let field = h.get_by_role_and_label(Role::SpinButton, "Size:");
+    let at = field.rect().center();
+    let shown = field.value().filter(|v| !v.is_empty()).expect("Size exposes its value");
+    let size = fields_of(h.state(), "font")["size"].clone();
+    assert!(size.as_f64().is_some_and(|pt| pt > 1.0), "room to step down from {size}");
+    let offset = h.state().canvas.view.offset;
+    let check = |h: &egui_kittest::Harness<'_, WordApp>| {
+        let field = h.get_by_role_and_label(Role::SpinButton, "Size:");
+        assert!(field.is_focused());
+        assert_ne!(overlay::top(&h.ctx).and_then(|id| overlay::entry(&h.ctx, id)).map(|e| e.rank), Some(Rank::Popup));
+        assert_eq!(h.state().canvas.view.offset, offset, "the page behind the dialog moved");
+        assert_eq!(fields_of(h.state(), "font")["size"], size, "scrolling changed the font size");
+        assert_eq!(field.value().as_deref(), Some(shown.as_str()));
+    };
+    let wheel = |unit, delta, phase, source, modifiers| Event::MouseWheel { unit, delta, phase, modifiers, source };
+    let inputs = [
+        (MouseWheelUnit::Line, -1.0, MouseWheelSource::Unknown),
+        (MouseWheelUnit::Point, -60.0, MouseWheelSource::Unknown),
+        (MouseWheelUnit::Line, -1.0, MouseWheelSource::Wheel),
+        (MouseWheelUnit::Point, -60.0, MouseWheelSource::Trackpad),
+    ];
+    h.event(Event::PointerMoved(at));
+    h.run_steps(2);
+    check(&h);
+    for modifiers in [Modifiers::NONE, Modifiers::ALT] {
+        h.event(Event::ModifiersChanged(modifiers));
+        for (unit, dy, source) in inputs {
+            h.event(wheel(unit, Vec2::new(0.0, dy), TouchPhase::Move, source, modifiers));
+            h.run_steps(2);
+            check(&h);
+            if unit == MouseWheelUnit::Point {
+                h.event(wheel(unit, Vec2::ZERO, TouchPhase::End, source, modifiers));
+            }
+            h.run_steps(4); // Let the gesture settle before checking the committed value.
+            check(&h);
+        }
+    }
+
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    // The same wheel and trackpad inputs at the same point must scroll the unobstructed page.
+    cancel(&mut h, id);
+    h.run_steps(4);
+    assert!(!is_open(h.state(), "font"));
+    assert_eq!(h.state().canvas.view.offset, offset);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(2);
+    for (unit, dy, source) in inputs {
+        let before = h.state().canvas.view.offset.1;
+        h.event(wheel(unit, Vec2::new(0.0, dy), TouchPhase::Move, source, Modifiers::NONE));
+        h.run_steps(4);
+        assert!(h.state().canvas.view.offset.1 > before, "{source:?} {unit:?} scrolls the page after Cancel");
+        if unit == MouseWheelUnit::Point {
+            h.event(wheel(unit, Vec2::ZERO, TouchPhase::End, source, Modifiers::NONE));
+            h.run_steps(4);
+        }
+    }
+}
+
+/// #11685: typing accepts half points outside the list. Only arrows select a neighbouring preset.
+#[test]
+fn font_size_applies_typed_points_and_steps_from_the_typed_value() {
+    use egui::{Key, Modifiers, accesskit::Role};
+
+    let mut app = app_with("Example");
+    app.run("select.all", json!({})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(3);
+    let decimal = crate::i18n::catalogs().format().separators().0;
+    let type_size = |h: &mut egui_kittest::Harness<'_, WordApp>, value: &str| {
+        open_named(h, "font", json!({}));
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::SpinButton, "Size:").click();
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.run_steps(1);
+        h.get_by_role_and_label(Role::SpinButton, "Size:").type_text(value);
+        h.run_steps(2);
+    };
+    for (value, steps, expected) in [
+        ("12", &[(Key::ArrowUp, 14.0), (Key::ArrowUp, 16.0)][..], 16.0),
+        ("13", &[(Key::ArrowDown, 12.0)], 12.0),
+        ("13", &[(Key::ArrowUp, 14.0)], 14.0),
+        ("11", &[(Key::ArrowDown, 10.5)], 10.5),
+        ("7", &[(Key::ArrowUp, 8.0)], 8.0),
+        ("100", &[(Key::ArrowDown, 72.0)], 72.0),
+        ("1", &[], 1.0),
+        ("100", &[], 100.0),
+        ("1638", &[], 1638.0),
+        ("11.5", &[], 11.5),
+    ] {
+        type_size(&mut h, &value.replace('.', &decimal.to_string()));
+        for &(key, next) in steps {
+            h.key_press(key);
+            h.run_steps(2);
+            assert_eq!(fields_of(h.state(), "font")["size"].as_f64(), Some(next), "{value} then {key:?}");
+        }
+        if value == "100" {
+            press(&mut h, "OK");
+        } else {
+            h.key_press(Key::Enter);
+        }
+        h.run_steps(3);
+        assert!(!is_open(h.state(), "font"), "accepted {value}");
+        assert_eq!(char_props_at_start(h.state()).size, Some(expected), "{value} then {steps:?}");
+    }
+    for (input, limit) in [("0", Some(1.0)), ("1639", Some(1638.0)), ("abc", None)] {
+        let before = char_props_at_start(h.state()).size;
+        type_size(&mut h, input);
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        if is_open(h.state(), "font") {
+            assert_eq!(char_props_at_start(h.state()).size, before);
+            press(&mut h, "Cancel");
+        } else {
+            let applied = char_props_at_start(h.state()).size;
+            assert!(applied == before || (limit.is_some() && applied == limit), "invalid size {input} applied as {applied:?}");
+        }
+    }
+}
+
+/// #11685: scrolling reveals another size. Only picking that row changes the value.
+#[test]
+fn scrolling_the_font_size_list_does_not_pick_a_size() {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, accesskit::Role};
+
+    let mut app = app_with("Example");
+    app.run("select.all", json!({})).unwrap();
+    app.run("format.size", json!({"size": 8.0})).unwrap();
+    app.ui.animations = crate::theme::Animations::Off;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 760.0)).with_step_dt(0.1).build_eframe(|_| app);
+    h.run_steps(4);
+    open_named(&mut h, "font", json!({}));
+    h.run_steps(2);
+    press(&mut h, "Presets");
+    let list = h.get_by_role_and_label(Role::ListBox, "Size:").rect();
+    // AccessKit can keep a fully clipped row as a zero-height rectangle on the list edge.
+    let visible = |h: &egui_kittest::Harness<'_, WordApp>, label: &str| {
+        h.query_all_by_role_and_label(Role::ListBoxOption, label).any(|row| row.rect().intersect(list).is_positive())
+    };
+    assert!(visible(&h, "8") && !visible(&h, "72"), "the last size starts out of view");
+    let shown = h.get_by_role_and_label(Role::SpinButton, "Size:").value();
+    h.event(Event::PointerMoved(list.center()));
+    h.step();
+    h.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -12.0),
+        phase: TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+        source: MouseWheelSource::Wheel,
+    });
+    h.run_steps(4);
+    assert!(visible(&h, "72") && !visible(&h, "8"), "the list scrolled to its last size");
+    assert_eq!(fields_of(h.state(), "font")["size"].as_f64(), Some(8.0));
+    assert_eq!(h.get_by_role_and_label(Role::SpinButton, "Size:").value(), shown);
+    h.get_by_role_and_label(Role::ListBoxOption, "72").click();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::ListBox, "Size:").is_none());
+    assert_eq!(fields_of(h.state(), "font")["size"].as_f64(), Some(72.0));
+    press(&mut h, "OK");
+    assert_eq!(char_props_at_start(h.state()).size, Some(72.0));
+}
+
+/// #11685: dismissing the size list without choosing a row must leave each run alone.
+#[test]
+fn dismissing_the_size_list_keeps_mixed_font_sizes() {
+    use egui::{Key, Modifiers, accesskit::Role};
+
+    let mut app = app_with("Small Big");
+    for (text, size) in [("Small", 11), ("Big", 18)] {
+        app.run("select.text", json!({"text": text})).unwrap();
+        app.run("format.size", json!({"size": size})).unwrap();
+    }
+    app.run("select.all", json!({})).unwrap();
+    let sizes = |app: &WordApp| {
+        let p = app.session.doc.para_at(&Pos::body(0, 0)).unwrap();
+        (p.props_of_char(0).size, p.props_of_char(6).size)
+    };
+    let before = sizes(&app);
+    assert_eq!(before, (Some(11.0), Some(18.0)));
+    let undo = app.session.undo_depth();
+    let mut h = app_harness(app);
+    h.run_steps(3);
+    open_named(&mut h, "font", json!({}));
+    assert_eq!(fields_of(h.state(), "font").get("size"), Some(&Json::Null));
+    h.get_by_role_and_label(Role::SpinButton, "Size:").click();
+    h.run_steps(2);
+    let list_open = |h: &egui_kittest::Harness<'_, WordApp>| h.query_by_role_and_label(Role::ListBox, "Size:").is_some();
+    assert!(!list_open(&h), "clicking the text field only focuses it");
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowDown);
+    h.run_steps(3);
+    assert!(list_open(&h));
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(!list_open(&h) && is_open(h.state(), "font"), "Escape dismisses just the list");
+    assert_eq!(fields_of(h.state(), "font").get("size"), Some(&Json::Null));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "font"));
+    assert_eq!(sizes(h.state()), before);
+    assert_eq!(h.state().session.undo_depth(), undo, "leaving the sizes untouched adds no undo step");
+}
+
 // ---------------------------------------------------------------- Find and Replace
 
 /// #4177: Replace All in the Find and Replace dialog, with Regular expressions on, expands
