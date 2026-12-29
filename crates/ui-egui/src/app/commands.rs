@@ -258,6 +258,13 @@ impl WordApp {
         }
     }
 
+    fn reset_keyboard_profiles(&mut self, id: &str, params: &Value) {
+        if id == "tools.customizeKeyboard" && params.get("reset") == Some(&Value::Bool(true)) {
+            self.ui.keyboard_initial = Default::default();
+            self.ui.keyboard_other = Default::default();
+        }
+    }
+
     fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
@@ -458,6 +465,7 @@ impl WordApp {
         }
         if let Ok(v) = &r {
             self.note_file_on_disk(id, &params, v);
+            self.reset_keyboard_profiles(id, &params);
         }
         // A Markdown file edited in the formatted view was written out again, not kept as it was.
         if let Ok(v) = &r

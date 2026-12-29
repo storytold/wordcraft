@@ -123,6 +123,11 @@ pub struct Prefs {
     pub caret_animation: bool,
     /// Custom keyboard shortcuts (Customize Keyboard, #368); the session owns them while running.
     pub keyboard: Shortcuts,
+    /// Unversioned shortcut files were written against the English defaults.
+    pub keyboard_spanish: bool,
+    /// Baseline for edits in the current layout and the other layout's saved assignments.
+    pub keyboard_initial: Shortcuts,
+    pub keyboard_other: Shortcuts,
     /// Custom ribbon tabs and groups, hidden tabs and the Quick Access Toolbar (Customize Ribbon,
     /// #379); the session owns them while running.
     pub ribbon: wordcraft_engine::RibbonLayout,
@@ -237,6 +242,9 @@ impl Default for Prefs {
             check_spelling: true,
             caret_animation: true,
             keyboard: Shortcuts::default(),
+            keyboard_spanish: false,
+            keyboard_initial: Shortcuts::default(),
+            keyboard_other: Shortcuts::default(),
             ribbon: wordcraft_engine::RibbonLayout::default(),
             caption_labels: Vec::new(),
             last_caption_label: String::new(),

@@ -200,6 +200,15 @@ fn spanish_shortcuts_follow_the_interface_and_keep_user_bindings() {
     mods_frame(&mut h, held, vec![key_event(key, true, held)]);
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(key, false, Modifiers::NONE)]);
     assert!(is_bold(&mut h), "Ctrl+N formats the insertion point");
+    // Exercise the reserved key through the page, without opening a native file dialog.
+    run(&mut h, "tools.customizeKeyboard", json!({"assign": {"command": "format.bold", "key": "Mod+A"}}));
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    crate::test_harness::frame(&mut h);
+    let (a, ctrl) = craft::keymap::Chord::parse("Mod+A").unwrap().to_egui_input(Os::Windows);
+    mods_frame(&mut h, ctrl, vec![key_event(a, true, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(a, false, Modifiers::NONE)]);
+    assert!(!is_bold(&mut h), "the page routes Ctrl+A to the assigned command exactly once");
     run(&mut h, "tools.customizeKeyboard", json!({"assign": {"command": "format.italic", "key": "Mod+N"}}));
     crate::test_harness::frame(&mut h);
     assert_eq!(holder_of(&h, "Mod+N"), Some(CommandRef::new("format.italic")));

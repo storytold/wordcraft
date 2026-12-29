@@ -38,6 +38,27 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
     if app.keytips_active {
         return;
     }
+    // Ctrl+A is reserved for text editing by the framework. On the Spanish
+    // document canvas route that key to its actual holder. An edit field in
+    // a dialog or elsewhere keeps the platform's own Select All.
+    if app.ui.keyboard_spanish
+        && app.canvas.focused(ctx)
+        && !app.modal_open()
+        && ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key {
+            key: Key::A, pressed: true, repeat: false, modifiers, ..
+        } if modifiers.command && !modifiers.shift && !modifiers.alt)
+            })
+        })
+        && let Ok(chord) = craft::keymap::Chord::parse("Mod+A")
+        && let Some(command) = craft::ui::runtime::commands::holder(ctx, &chord)
+        && crate::app::command_board::command_enabled(app, &command.id)
+        && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A))
+    {
+        let params = if command.params.is_null() { json!({}) } else { command.params };
+        let _ = app.run(&command.id, params);
+    }
     // A body or equation replacement interrupted the composition: the framework drops the old
     // composition's late events until the platform answers.
     if std::mem::take(&mut app.canvas.ime_interrupt_now) {

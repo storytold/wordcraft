@@ -1,7 +1,7 @@
 # Keyboard shortcuts
 
 Open **Help → Customize Keyboard** to see a command's current shortcuts, assign another key or remove one.
-The same dialog is available from **File → Options → Keyboard shortcuts**. Reset All restores the defaults for the current interface.
+The same dialog is available from **File → Options → Advanced → Keyboard shortcuts**. Reset All restores the defaults for the current interface.
 
 ## Spanish interface
 

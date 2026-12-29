@@ -59,49 +59,58 @@ impl Registry {
     }
 }
 
-/// Overrides replace a command's entire list. Carry explicit assignments and removals
-/// across layouts, replacing only the built-in keys that changed with the language.
-pub fn switch_shortcut_defaults(old: &Registry, new: &Registry, overrides: &mut Overrides) {
-    if overrides.is_empty() {
-        return;
-    }
-    let platform = Platform::current();
-    let mut assigned = Vec::new();
-    for (id, keys) in overrides.iter() {
-        let defaults = old.get(id).map(|spec| default_chords(spec, platform)).unwrap_or_default();
-        for key in keys {
-            if let Some((_, chord)) = legacy_chord(key, platform)
-                && !defaults.iter().any(|(_, default)| *default == chord)
-            {
-                assigned.push((id.to_owned(), chord));
-            }
+/// Replay edits since this layout was selected onto the other layout's saved
+/// overrides. A shortcut that becomes a default in one language is still an
+/// explicit assignment (or removal) in the other. Compare full bindings so
+/// scoped keys, double presses and holds survive too.
+pub fn switch_shortcut_defaults(old: &Registry, new: &Registry, current: &Overrides, initial: &Overrides, other: &mut Overrides) {
+    let keys = |reg: &Registry, map: &Overrides, id: &str| -> Vec<String> {
+        map.get(id).map(<[_]>::to_vec).unwrap_or_else(|| reg.get(id).into_iter().flat_map(pieces).map(str::to_owned).collect())
+    };
+    let same = |a: &str, b: &str| {
+        if a == b {
+            return true;
         }
-    }
-    for spec in new.all() {
-        let Some(previous) = old.get(spec.id) else { continue };
-        let before = default_chords(previous, platform);
-        let after = default_chords(spec, platform);
-        if before == after && !after.iter().any(|(_, chord)| assigned.iter().any(|(id, c)| id != spec.id && c == chord)) {
+        let (Ok(a), Ok(b)) = (Binding::parse(a), Binding::parse(b)) else { return false };
+        let platform = Platform::current();
+        a.scope == b.scope && a.trigger.effective(platform) == b.trigger.effective(platform)
+    };
+    let mut changes = BTreeMap::new();
+    for (id, _) in initial.iter().chain(current.iter()) {
+        if initial.get(id) == current.get(id) {
             continue;
         }
-        let saved = overrides.get(spec.id);
-        let active: Vec<_> = saved.into_iter().flatten().filter_map(|key| legacy_chord(key, platform)).collect();
-        let mut keys = Vec::new();
-        for (text, chord) in &after {
-            let removed = saved.is_some() && before.iter().any(|(_, c)| c == chord) && !active.iter().any(|(_, c)| c == chord);
-            if !removed && !assigned.iter().any(|(id, c)| id != spec.id && c == chord) {
-                keys.push(text.clone());
-            }
+        let before = keys(old, initial, id);
+        let after = keys(old, current, id);
+        let mut target = keys(new, other, id);
+        for key in before.iter().filter(|key| !after.iter().any(|k| same(k, key))) {
+            target.retain(|k| !same(k, key));
         }
-        for (text, chord) in active {
-            if !before.iter().chain(&after).any(|(_, c)| *c == chord) {
-                keys.push(text);
+        let mut added = Vec::new();
+        for key in after.iter().filter(|key| !before.iter().any(|k| same(k, key))) {
+            if !target.iter().any(|k| same(k, key)) {
+                target.push(key.clone());
             }
+            added.push(key.clone());
         }
-        if keys.iter().eq(after.iter().map(|(text, _)| text)) {
-            overrides.remove(spec.id);
+        changes.insert(id.to_owned(), (target, added));
+    }
+    if changes.is_empty() {
+        return;
+    }
+    // A user assignment wins even when its new layout has a different default holder.
+    let mut owners: Vec<String> = new.all().iter().map(|spec| spec.id.to_owned()).collect();
+    owners.extend(other.iter().map(|(id, _)| id.to_owned()));
+    owners.extend(changes.keys().cloned());
+    owners.sort_unstable();
+    owners.dedup();
+    for id in owners {
+        let mut list = changes.get(&id).map(|(list, _)| list.clone()).unwrap_or_else(|| keys(new, other, &id));
+        list.retain(|key| !changes.iter().any(|(owner, (_, added))| owner != &id && added.iter().any(|k| same(k, key))));
+        if list.iter().map(String::as_str).eq(new.get(&id).into_iter().flat_map(pieces)) {
+            other.remove(&id);
         } else {
-            overrides.insert(spec.id, keys);
+            other.insert(id, list);
         }
     }
 }
@@ -223,14 +232,36 @@ mod tests {
     fn switching_shortcut_defaults_keeps_assignments_and_releases_old_mnemonics() {
         let en = Arc::new(crate::cmd::registry());
         let es = en.for_desktop_shortcuts("es", false);
-        let mut overrides = overrides_from_legacy(&es, &json!({"assigned": {"Mod+N": "format.italic"}}));
-        switch_shortcut_defaults(&es, &en, &mut overrides);
+        let spanish = overrides_from_legacy(&es, &json!({"assigned": {"Mod+N": "format.italic"}}));
+        let mut overrides = Overrides::new();
+        switch_shortcut_defaults(&es, &en, &spanish, &Overrides::new(), &mut overrides);
         let check = |reg: &Registry, keys: &Overrides, key: &str| registry_keymap(reg, keys).holder(&Chord::parse(key).unwrap()).map(|cmd| cmd.id);
         assert_eq!(check(&en, &overrides, "Mod+K").as_deref(), Some("insert.link"));
         assert_eq!(check(&en, &overrides, "Mod+N").as_deref(), Some("format.italic"));
-        switch_shortcut_defaults(&en, &es, &mut overrides);
-        assert_eq!(check(&es, &overrides, "Mod+N").as_deref(), Some("format.italic"));
-        assert_eq!(check(&es, &overrides, "Mod+K").as_deref(), Some("format.italic"));
+        let mut spanish = spanish;
+        switch_shortcut_defaults(&en, &es, &overrides, &overrides, &mut spanish);
+        assert_eq!(check(&es, &spanish, "Mod+N").as_deref(), Some("format.italic"));
+        assert_eq!(check(&es, &spanish, "Mod+K").as_deref(), Some("format.italic"));
+    }
+
+    #[test]
+    fn switching_shortcut_defaults_preserves_hidden_edits_and_non_single_keys() {
+        let en = Arc::new(crate::cmd::registry());
+        let es = en.for_desktop_shortcuts("es", false);
+        let mut english = overrides_from_legacy(&en, &json!({"assigned": {"Mod+N": "format.bold"}}));
+        english.insert("insert.link", vec![]);
+        english.insert("format.italic", vec!["Mod+I".into(), "F2 F2".into()]);
+        let mut spanish = Overrides::new();
+        switch_shortcut_defaults(&en, &es, &english, &Overrides::new(), &mut spanish);
+        assert!(spanish.get("format.italic").unwrap().iter().any(|key| key == "F2 F2"));
+        let initial = spanish.clone();
+        spanish.insert("file.save", vec!["F6".into()]);
+        switch_shortcut_defaults(&es, &en, &spanish, &initial, &mut english);
+        let map = registry_keymap(&en, &english);
+        assert_eq!(map.holder(&Chord::parse("Mod+N").unwrap()).unwrap().id, "format.bold");
+        assert!(map.holder(&Chord::parse("Mod+K").unwrap()).is_none());
+        assert_eq!(map.holder(&Chord::parse("F6").unwrap()).unwrap().id, "file.save");
+        assert!(english.get("format.italic").unwrap().iter().any(|key| key == "F2 F2"));
     }
 
     /// #368: an assignment takes a built-in key from its command, a removed built-in key runs

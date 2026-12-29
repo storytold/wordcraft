@@ -217,6 +217,25 @@ pub(crate) fn location_path(location: &str) -> Option<Vec<&str>> {
 }
 
 impl WordApp {
+    pub(super) fn select_shortcut_layout(&mut self, lang: &str, platform_defaults: bool) {
+        let old = &self.session.registry;
+        let next = old.for_desktop_shortcuts(lang, platform_defaults);
+        if Arc::ptr_eq(old, &next) {
+            return;
+        }
+        wordcraft_engine::keymap::switch_shortcut_defaults(
+            old,
+            &next,
+            self.session.keymap(),
+            &self.ui.keyboard_initial.0,
+            &mut self.ui.keyboard_other.0,
+        );
+        std::mem::swap(self.session.keymap_mut(), &mut self.ui.keyboard_other.0);
+        self.ui.keyboard_initial.0 = self.session.keymap().clone();
+        self.ui.keyboard_spanish = lang == "es" && !platform_defaults;
+        self.session.registry = next;
+    }
+
     /// The app's commands as the keymap knows them: every engine command with its default
     /// chords, then the interface commands. The interface commands come last because a tie in the
     /// application scope goes to the first command in catalog order, so a chord the user bound to
@@ -232,14 +251,7 @@ impl WordApp {
         // the command search show them, so the catalog is rebuilt when the language changes.
         let lang = crate::i18n::current().code();
         let lang_changed = std::mem::replace(&mut self.command_catalog_lang, lang) != lang;
-        if !cfg!(target_arch = "wasm32") {
-            let previous = self.session.registry.clone();
-            let next = previous.for_desktop_shortcuts(lang, mac);
-            if !Arc::ptr_eq(&previous, &next) {
-                wordcraft_engine::keymap::switch_shortcut_defaults(&previous, &next, self.session.keymap_mut());
-                self.session.registry = next;
-            }
-        }
+        self.select_shortcut_layout(lang, mac || cfg!(target_arch = "wasm32"));
         let registry = self.session.registry.clone();
         if os_changed || lang_changed || !self.command_catalog.as_ref().is_some_and(|(built_from, _)| Arc::ptr_eq(built_from, &registry)) {
             let generation = self.command_catalog.as_ref().map_or(0, |(_, catalog)| catalog.generation().wrapping_add(1));
@@ -334,8 +346,9 @@ impl WordApp {
     /// This frame's command state: the catalog, the overrides and, for each command, whether it
     /// is enabled, whether it is checked and the reason a surface shows.
     pub(crate) fn command_input(&mut self) -> CommandInput {
+        let catalog = self.catalog();
         let mut input = CommandInput::new().overrides(self.overrides());
-        if let Some(catalog) = self.catalog() {
+        if let Some(catalog) = catalog {
             input = input.catalog(catalog);
         }
         let registry = self.session.registry.clone();
