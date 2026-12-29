@@ -37,6 +37,9 @@ pub(crate) struct ModifyStyleForm {
     size: f64,
     bold: bool,
     italic: bool,
+    size_cs: f64,
+    bold_cs: bool,
+    italic_cs: bool,
     /// `RRGGBB`, or "auto".
     color: String,
     before: f64,
@@ -85,6 +88,9 @@ impl ModifyStyleForm {
             size: f64::from(rc.size),
             bold: rc.bold,
             italic: rc.italic,
+            size_cs: f64::from(rc.size_cs),
+            bold_cs: rc.bold_cs,
+            italic_cs: rc.italic_cs,
             color: match rc.color {
                 wordcraft_doc::TextColor::Rgb(c) => c.hex(),
                 wordcraft_doc::TextColor::Auto => "auto".into(),
@@ -121,6 +127,15 @@ impl ModifyStyleForm {
         }
         if w.is_none_or(|w| w.italic != self.italic) {
             chr.insert("italic".into(), json!(self.italic));
+        }
+        if w.is_none_or(|w| (self.size_cs - w.size_cs).abs() > 1e-3) {
+            chr.insert("sizeCs".into(), json!(self.size_cs));
+        }
+        if w.is_none_or(|w| w.bold_cs != self.bold_cs) {
+            chr.insert("boldCs".into(), json!(self.bold_cs));
+        }
+        if w.is_none_or(|w| w.italic_cs != self.italic_cs) {
+            chr.insert("italicCs".into(), json!(self.italic_cs));
         }
         // Automatic too, as the Font dialog sends it; an unparsable colour sends none.
         if w.is_none_or(|w| w.color != self.color)
@@ -315,6 +330,17 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
                 Checkbox::new(Bind::bound(&mut form.bold)).label(label(tl!("Bold"))).id_salt("bold").show(ui);
                 Checkbox::new(Bind::bound(&mut form.italic)).label(label(tl!("Italic"))).id_salt("italic").show(ui);
             });
+            let mut size_cs = Some(form.size_cs);
+            Field::new(label(tl!("Complex script size:"))).show(ui, |ui, _| {
+                NumberField::new(label(tl!("Complex script size:")), Bind::bound(&mut size_cs))
+                    .range(1.0..=1638.0)
+                    .step(0.5)
+                    .id_salt("sizeCs")
+                    .show(ui);
+            });
+            form.size_cs = size_cs.unwrap_or(form.size_cs);
+            Checkbox::new(Bind::bound(&mut form.bold_cs)).label(label(tl!("Bold for complex scripts"))).id_salt("boldCs").show(ui);
+            Checkbox::new(Bind::bound(&mut form.italic_cs)).label(label(tl!("Italic for complex scripts"))).id_salt("italicCs").show(ui);
         }
         1 => {
             Field::new(label(tl!("Alignment:"))).show(ui, |ui, _| {
@@ -410,6 +436,9 @@ impl StackDialog for ModifyStyleDialog {
             "after" => f.after = value.as_f64().ok_or_else(wrong)?,
             "bold" => f.bold = value.as_bool().ok_or_else(wrong)?,
             "italic" => f.italic = value.as_bool().ok_or_else(wrong)?,
+            "sizeCs" => f.size_cs = value.as_f64().filter(|v| (1.0..=1638.0).contains(v)).ok_or_else(wrong)?,
+            "boldCs" => f.bold_cs = value.as_bool().ok_or_else(wrong)?,
+            "italicCs" => f.italic_cs = value.as_bool().ok_or_else(wrong)?,
             "align" => f.align = value.as_str().ok_or_else(wrong)?.to_string(),
             "left" => f.left = value.as_f64().ok_or_else(wrong)?,
             "right" => f.right = value.as_f64().ok_or_else(wrong)?,
@@ -434,6 +463,9 @@ impl StackDialog for ModifyStyleDialog {
             "color": f.color,
             "bold": f.bold,
             "italic": f.italic,
+            "sizeCs": f.size_cs,
+            "boldCs": f.bold_cs,
+            "italicCs": f.italic_cs,
             "before": f.before,
             "after": f.after,
             "align": f.align,
