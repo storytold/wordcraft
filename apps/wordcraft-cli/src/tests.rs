@@ -1018,6 +1018,12 @@ fn headless_region_takes_the_platform_regional_format() {
     // `C` names no locale, so the platform (and its mark) decides; C numerics give a point.
     let r = region_from(vars(&[("LC_ALL", "C")]), || Region { decimal: Some('.'), ..german() });
     assert_eq!((r.territory.as_str(), r.decimal()), ("DE", '.'));
+    // A platform reporting the C/POSIX conventions supplies A4 and metric
+    // measurements, even though a bare engine locale tag falls back to en-US.
+    for (name, value) in [("LC_ALL", "C"), ("LC_ALL", "POSIX"), ("LANG", "C.UTF-8")] {
+        let r = region_from(|n| (n == name).then(|| value.to_owned()), || Region::from_tag(value));
+        assert_eq!((r.paper().0, r.units(), r.decimal()), ("A4", wordcraft_geom::Unit::Centimeters, '.'), "{value}");
+    }
     // A locale variable that only sets paper or measurement preserves the other platform answers.
     let r = region_from(vars(&[("LC_PAPER", "en_US.UTF-8")]), german);
     assert_eq!((r.decimal(), r.uses_letter(), r.units()), (',', true, wordcraft_geom::Unit::Centimeters));
