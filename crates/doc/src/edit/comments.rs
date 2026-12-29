@@ -198,7 +198,15 @@ impl Document {
                 queue.extend(replies.get(&id).into_iter().flatten().copied());
             }
         }
-        for id in made.difference(&kept) {
+        // A kept reply whose comment goes answers nothing: left naming the removed id, it would
+        // answer whichever later comment is given that id.
+        let removed: BTreeSet<u32> = made.difference(&kept).copied().collect();
+        for id in &kept {
+            if let Some(c) = self.comments.get_mut(id).filter(|c| c.parent.is_some_and(|p| removed.contains(&p))) {
+                c.parent = None;
+            }
+        }
+        for id in &removed {
             if let Some(c) = self.comments.remove(id) {
                 self.parts.remove(&c.part);
             }

@@ -502,6 +502,35 @@ fn a_box_left_empty_brings_no_comment() {
     assert_eq!((d.comments.clone(), d.parts.len()), before, "no comment, reply or comment text is left over");
 }
 
+/// A reply with a range of its own in text that did come in stays when its comment, on the text
+/// of a box left empty, doesn't: it then answers no comment, so a later comment given the removed
+/// id can't take it for a reply (#11741).
+#[test]
+fn a_reply_kept_without_its_comment_answers_nothing() {
+    use crate::Comment;
+    let mut d = doc(&["ab", "cd"]);
+    let id = text_box(&mut d, &Pos::body(0, 1), "Inside");
+    let said = d.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("said", CharProps::default()))]);
+    d.comments.insert(0, Comment { part: said, ..Comment::default() });
+    let answer = d.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("answer", CharProps::default()))]);
+    d.comments.insert(1, Comment { part: answer, parent: Some(0), ..Comment::default() });
+    let inside = |off| Pos { story: StoryRef::Part(id), path: Path::top(0), off };
+    d.insert_object(&inside(6), InlineObject::CommentEnd { id: 0 }, &CharProps::default()).unwrap();
+    d.insert_object(&inside(0), InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 5), InlineObject::CommentEnd { id: 1 }, &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), InlineObject::CommentStart { id: 1 }, &CharProps::default()).unwrap();
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(0, 11));
+    let before = d.comments.len();
+
+    let (_, warned) = crate::test_log::warnings(|| {
+        d.insert_fragment_with(&Pos::body(1, 2), &f, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
+    });
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(d.comments.len(), before + 1, "the reply's copy stays, on the text that came in");
+    let dangling: Vec<_> = d.comments.iter().filter(|(_, c)| c.parent.is_some_and(|p| !d.comments.contains_key(&p))).collect();
+    assert!(dangling.is_empty(), "a reply names a comment that is gone: {dangling:?}");
+}
+
 #[test]
 fn pasted_text_box_gets_its_own_story() {
     let mut d = doc(&["ab", "cd"]);
