@@ -98,6 +98,7 @@ pub(super) fn references(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 if !app.session.doc.sources.is_empty() {
                     Divider::horizontal().show(ui);
                 }
+                MenuItem::command(CommandRef::new("references.citationPages")).label(crate::tl!("Edit Citation Pages…")).show(ui);
                 MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "createSource"})))
                     .label(crate::tl!("Add New Source…"))
                     .show(ui);

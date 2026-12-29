@@ -37,6 +37,41 @@ fn instrs(a: &WordApp) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn the_citation_pages_dialog_reopens_with_the_edited_pages_and_rejects_a_moved_target() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut a = app("See ");
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("references.citation", json!({"source":{"tag":"notes", "title":"Field notes", "year":"2020"}})).unwrap();
+    a.run("references.citationPages", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::TextInput, "Pages:").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Pages:").type_text("19");
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert!(h.state().session.doc.plain_text(StoryRef::Body).contains("19"));
+    h.state_mut().run("references.citationPages", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.get_by_role_and_label(Role::TextInput, "Pages:").value().as_deref(), Some("19"));
+    let pending = form::<sources::CitationPages>(h.state());
+    h.state_mut().session.run("caret.docStart", &json!({})).unwrap();
+    assert!(pending.check(h.state()).is_err());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(!is_open::<sources::CitationPages>(h.state()));
+}
+
 /// #402: Insert Caption opens the dialog; a new label is kept with the interface settings,
 /// and Numbering's chapter options become `STYLEREF` and `SEQ … \s` fields.
 #[test]

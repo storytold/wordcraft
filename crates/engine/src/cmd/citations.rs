@@ -28,8 +28,8 @@ use generated::table_of_figures;
 pub use generated::{figures_instr, update_generated};
 pub(super) use generated::{is_list_entry, wrapped_list};
 pub use render::{cite, entry};
-pub use sources::update_citations;
 use sources::{citation, sources};
+pub use sources::{editable_citation, update_citations};
 pub use styles::{Cite, CiteStyle, Name, Names, Order, STYLES, find_style, style};
 
 /// Whether `p` is the title/field paragraph of a generated list (bibliography, index, table of
@@ -43,6 +43,15 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("references.sources", "Manage Sources", "References › Citations & Bibliography", sources)
             .params(r#"{"add"?: Source, "remove"?: tag, "import"?: path (a Word bibliography file, `b:Sources` / `Sources.xml`)} → list"#),
         CommandSpec::new("references.citation", "Insert Citation", "References › Citations & Bibliography", citation).params(r#"{"tag"?: string, "source"?: Source (added, or edited when its tag exists, and cited when no tag is given), "pages"?: string}"#),
+        CommandSpec::new("references.citationPages", "Edit Citation Pages", "References › Citations & Bibliography", sources::citation_pages)
+            .params(r#"{"pages": string (empty clears the cited pages)}  (select one native citation in the main text or put the caret beside it)"#)
+            .when(|s| {
+                if s.doc.settings.track_changes {
+                    Some("editing citation pages with Track Changes is not supported")
+                } else {
+                    editable_citation(s).is_none().then_some("select one unlocked, single-source citation in the main text")
+                }
+            }),
         CommandSpec::new("references.citationStyle", "Style", "References › Citations & Bibliography", |s, v| {
             let st = p::str(v, "style").unwrap_or("APA");
             let st = find_style(st).ok_or_else(|| {

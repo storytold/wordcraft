@@ -150,7 +150,7 @@ pub(super) fn citation(s: &mut Session, v: &Value) -> CmdResult {
     let n = number_of(&s.doc, &bib_order(&s.doc, st, crate::cmd::default_lang(s)), &tag);
     let props = s.typing_props();
     let at = delete_selection(s)?;
-    let instr = if pages.is_empty() { format!("CITATION {tag}") } else { format!("CITATION {tag} \\p {pages}") };
+    let instr = citation_instruction(&tag, &pages);
     let end = s.doc.insert_object(
         &at,
         InlineObject::Field { instr, result: cite(&src, st.name, n, &pages), locked: false, dirty: false, code: false, form: String::new() },
@@ -162,6 +162,65 @@ pub(super) fn citation(s: &mut Session, v: &Value) -> CmdResult {
         refresh_citations(s)?;
     }
     Ok(json!({"tag": tag}))
+}
+
+fn citation_instruction(tag: &str, pages: &str) -> String {
+    if pages.is_empty() { format!("CITATION {tag}") } else { format!("CITATION {tag} \\p {pages}") }
+}
+
+/// The position, source and pages of one native citation. Between two citations the
+/// user must select one. Never reconstruct a field with switches we do not write.
+pub fn editable_citation(s: &Session) -> Option<(wordcraft_doc::Pos, &Source, &str)> {
+    let (mut at, end) = s.sel.ordered();
+    let len = wordcraft_doc::para::OBJ.len_utf8();
+    if at.story != StoryRef::Body || at.story != end.story || at.path != end.path || (at != end && end.off.checked_sub(at.off) != Some(len)) {
+        return None;
+    }
+    let para = s.doc.para_at(&at)?;
+    let field = |off| match para.object_at(off)? {
+        InlineObject::Field { instr, locked, .. } if citation_field(instr).is_some() => Some((off, instr.as_str(), *locked)),
+        _ => None,
+    };
+    let here = field(at.off);
+    let before = if at == end { at.off.checked_sub(len).and_then(field) } else { None };
+    let (off, instr, locked) = match (here, before) {
+        (Some(c), None) | (None, Some(c)) => c,
+        _ => return None,
+    };
+    if locked || para.props_of_char(off).del.is_some() {
+        return None;
+    }
+    let (tag, pages) = citation_field(instr)?;
+    if tag.contains(['"', '\\']) || pages.contains(['"', '\\']) || instr.trim() != citation_instruction(tag, pages) {
+        return None;
+    }
+    let source = s.doc.sources.iter().find(|src| src.tag == tag)?;
+    at.off = off;
+    Some((at, source, pages))
+}
+
+pub(super) fn citation_pages(s: &mut Session, v: &Value) -> CmdResult {
+    let (at, source, current) = editable_citation(s).ok_or_else(|| CmdError::Disabled("select one editable citation".into()))?;
+    let pages = p::req_str(v, "pages")?.trim();
+    if pages.contains(['"', '\\', wordcraft_doc::para::OBJ]) || pages.chars().any(char::is_control) {
+        return Err(CmdError::Params("pages must be plain text without quotes, backslashes or control characters".into()));
+    }
+    let tag = source.tag.clone();
+    if current != pages {
+        let st = style(&s.bib_style);
+        let n = if st.numbered() { number_of(&s.doc, &bib_order(&s.doc, st, crate::cmd::default_lang(s)), &tag) } else { 0 };
+        let text = cite(source, st.name, n, pages);
+        let para = s.doc.para_mut(at.story, &at.path)?;
+        let Some(InlineObject::Field { instr, result, dirty, .. }) = para.object_at_mut(at.off) else {
+            return Err(CmdError::Failed("the citation is no longer present".into()));
+        };
+        *instr = citation_instruction(&tag, pages);
+        *result = text;
+        *dirty = false;
+        para.touch();
+        s.touch();
+    }
+    Ok(json!({"tag": tag, "pages": pages}))
 }
 
 /// The tag and `\p` pages of a CITATION field instruction.

@@ -2,6 +2,59 @@ use super::*;
 use crate::Session;
 
 #[test]
+fn editing_cited_pages_targets_one_occurrence_and_survives_refresh_and_undo() {
+    let mut s = Session::new(Document::new());
+    let source = json!({"tag":"tiles", "title":"Tile patterns", "year":"2020", "pages":"1–70"});
+    s.run("references.citation", &json!({"source": source, "pages":"11"})).unwrap();
+    s.run("text.insert", &json!({"text":" and "})).unwrap();
+    let start = s.sel.focus.clone();
+    s.run("references.citation", &json!({"tag":"tiles", "pages":"15"})).unwrap();
+    let end = s.sel.focus.clone();
+    let before = s.doc.plain_text(StoryRef::Body);
+    s.run("references.citationPages", &json!({"pages":"21–23"})).unwrap();
+    let edited = s.doc.plain_text(StoryRef::Body);
+    assert_eq!(edited, before.replace("15", "21–23"));
+    assert_eq!(s.sel.focus, end);
+    assert_eq!(s.doc.sources[0].pages, "1–70");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before);
+    s.sel = Selection { anchor: end, focus: start.clone() };
+    s.run("references.citationPages", &json!({"pages":"32"})).unwrap();
+    s.run("references.citationStyle", &json!({"style":"MLA"})).unwrap();
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains("11") && text.contains("32"), "{text}");
+    s.sel = Selection::caret(start);
+    s.run("references.citationPages", &json!({"pages":""})).unwrap();
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains("11") && !text.contains("32"), "{text}");
+}
+
+#[test]
+fn editing_cited_pages_refuses_ambiguous_or_locked_fields_and_preserves_switches() {
+    let mut s = Session::new(Document::new());
+    s.run("references.citation", &json!({"source":{"tag":"tiles","title":"Tile patterns"}})).unwrap();
+    let between = s.sel.clone();
+    s.run("references.citation", &json!({"tag":"tiles"})).unwrap();
+    let end = s.sel.clone();
+    let edit = "references.citationPages";
+    assert!(s.why_disabled(edit).is_none());
+    assert!(matches!(s.run(edit, &json!({"pages":r"12 \m other"})), Err(CmdError::Params(_))));
+    s.sel = between;
+    assert!(matches!(s.run(edit, &json!({"pages":"12"})), Err(CmdError::Disabled(_))));
+    s.sel = end;
+    for (extra, lock) in [(r" \m second", false), ("", true)] {
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let InlineObject::Field { instr, locked, .. } = p.objects.last_mut().unwrap() else { panic!() };
+        let code = format!("CITATION tiles{extra}");
+        *instr = code.clone();
+        *locked = lock;
+        assert!(matches!(s.run(edit, &json!({"pages":"12"})), Err(CmdError::Disabled(_))));
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert!(matches!(p.objects.last(), Some(InlineObject::Field { instr, .. }) if *instr == code));
+    }
+}
+
+#[test]
 fn citations_and_bibliography() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     s.run("text.insert", &json!({"text": "Studios matter "})).unwrap();

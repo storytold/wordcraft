@@ -43,7 +43,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
         "crossReference" => Some(cross_ref::open(app, parent, params.get("to").and_then(Value::as_str).unwrap_or("heading"))),
         "index" | "markEntry" => index::open(app, name, params, parent),
         "toc" | "tocOptions" | "tocStyles" | "tableOfFigures" => toc::open(app, name, params, parent),
-        "sourceManager" | "createSource" | "editSource" => sources::open(app, name, params, parent),
+        "citationPages" | "sourceManager" | "createSource" | "editSource" => sources::open(app, name, params, parent),
         _ => None,
     }
 }
