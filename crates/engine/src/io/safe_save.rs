@@ -747,7 +747,7 @@ fn unix_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
 }
 
 #[cfg(unix)]
-fn same_unix_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+pub(super) fn same_unix_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     unix_dev_ino(a) == unix_dev_ino(b)
 }
 
@@ -1782,7 +1782,7 @@ fn capture_protected_stamp(
             dst.unlock()?;
             // A writer ignoring the lock may have edited an already verified
             // block. Never credit its later stamp to our save.
-            Ok(DocumentFile::held(dst, &meta))
+            DocumentFile::after_write(dst, &meta, destination)
         }
         #[cfg(not(unix))]
         DocumentFile::written(dst, destination)

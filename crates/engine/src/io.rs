@@ -154,24 +154,36 @@ impl DocumentFile {
     #[cfg(unix)]
     fn held(file: std::fs::File, meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
-        // A live writer prevents execution on Linux. Downgrade through the
-        // descriptor itself, never through the potentially replaced filename.
+        Self { stamp: FileStamp::of(meta), source: Some(SourceFile { _handle: file, id: (meta.dev(), meta.ino()) }) }
+    }
+
+    #[cfg(unix)]
+    fn after_write(file: std::fs::File, meta: &std::fs::Metadata, _path: &std::path::Path) -> std::io::Result<Self> {
+        // A live writer prevents execution on Linux. Prefer the descriptor
+        // even if the original name has gone away. Without procfs, accept
+        // a metadata handle only while the writer pins the same inode.
         #[cfg(target_os = "linux")]
         let file = {
             use std::os::fd::AsRawFd;
             use std::os::unix::fs::OpenOptionsExt;
-            // Without procfs, retain the original handle rather than lose the
-            // only reference to an unlinked document.
-            std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap_or(file)
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).custom_flags(libc::O_PATH);
+            let reference = options
+                .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                .or_else(|_| options.custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(_path))?;
+            if !safe_save::same_unix_file(meta, &reference.metadata()?) {
+                return Err(std::io::Error::other("The written file changed before adoption"));
+            }
+            reference
         };
-        Self { stamp: FileStamp::of(meta), source: Some(SourceFile { _handle: file, id: (meta.dev(), meta.ino()) }) }
+        Ok(Self::held(file, meta))
     }
 
     fn written(file: std::fs::File, _path: &std::path::Path) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
             let meta = file.metadata()?;
-            Ok(Self::held(file, &meta))
+            Self::after_write(file, &meta, _path)
         }
         #[cfg(windows)]
         {
@@ -1715,6 +1727,24 @@ pub(crate) fn write_export(path: &str, bytes: &[u8], _: Option<ExportSource<'_>>
     write_file(path, bytes)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn export_copy_keeps_saved_scripts_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::tests::ExportTestDir::new("saved-script");
+    let path = dir.0.join("script.txt");
+    std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Some test environments mount the temporary directory noexec.
+    let run = || std::process::Command::new(&path).status();
+    if !run().is_ok_and(|s| s.success()) {
+        return;
+    }
+    let document = save_text_path_checked_for_document(&path, "#!/bin/sh\nexit 7\n", None, DocumentSaveTarget::default()).unwrap();
+    assert_eq!(run().unwrap().code(), Some(7));
+    assert_eq!(document.source.unwrap().id, crate::file_access::file_identity(&path).unwrap());
+}
+
 #[cfg(all(test, unix))]
 #[test]
 fn export_copy_uses_the_handle_that_read_or_wrote_the_document() {
@@ -1739,13 +1769,8 @@ fn export_copy_uses_the_handle_that_read_or_wrote_the_document() {
         let id = document.source.unwrap();
         assert_eq!(id.id, crate::file_access::file_identity(&alias).unwrap());
         #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            use std::os::unix::fs::OpenOptionsExt;
-            let descriptor = format!("/proc/self/fd/{}", id._handle.as_raw_fd());
-            if std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(descriptor).is_ok() {
-                assert!(rustix::fs::fcntl_getfl(&id._handle).unwrap().contains(rustix::fs::OFlags::PATH));
-            }
+        if write {
+            assert!(rustix::fs::fcntl_getfl(&id._handle).unwrap().contains(rustix::fs::OFlags::PATH));
         }
         assert!(check_export_target(Some((&path, Some(id.id))), &alias).is_err());
     }
