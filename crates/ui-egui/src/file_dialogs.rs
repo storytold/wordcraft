@@ -210,6 +210,8 @@ pub(crate) struct BackgroundPick {
     /// does not move a centered picture when only its transparency was being edited.
     fill_type: String,
     transparency: f32,
+    /// The draft's reset counter when the picker opened: a reset since then ends the pick.
+    epoch: u64,
 }
 
 /// How asking for a file went.
@@ -323,6 +325,9 @@ impl WordApp {
                     // The close is counted by the command that closed the pane, so a pick started
                     // before it is stale however the pane's draws fell.
                     || pick.closes != self.session.view.format_background_closes
+                    // A reset of the draft since the pick opened ends it: the answer must not
+                    // write its picture and placement into the reset draft.
+                    || pick.epoch != self.background.epoch
                     || !self.session.view.format_background_pane
             });
             if stale {
@@ -1022,6 +1027,7 @@ impl WordApp {
             closes: self.session.view.format_background_closes,
             fill_type,
             transparency,
+            epoch: self.background.epoch,
         }
     }
 
@@ -1206,6 +1212,21 @@ mod picture_dispatch_tests {
         assert!(app.session.view.format_background_pane, "the pane is open again when the answer arrives");
         assert_eq!(app.background.fill, before, "the pick started before the close did not become the reopened pane's draft");
         assert_eq!(app.background.visit, visit, "reopening has not reinitialized the draft yet");
+    }
+
+    /// A picture pick answered after Reset does not write its picture into the reset draft.
+    #[test]
+    fn a_background_picture_picked_before_a_reset_is_dropped() {
+        let (mut app, files) = held_app();
+        app.session.view.format_background_pane = true;
+        app.pick_background_picture();
+        let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
+        crate::format_background::reset(&mut app);
+        let before = app.background.fill.clone();
+        let result = app.poll_file_dialog().expect("the answer is handled");
+        assert!(result.is_ok(), "a pick from before Reset is finished cleanly: {result:?}");
+        assert_eq!(app.background.fill, before, "the pick from before Reset did not become the draft");
     }
 
     /// A picture accepted after the window went A → B → A keeps A's close count, so A's next pane

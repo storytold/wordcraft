@@ -90,6 +90,9 @@ pub struct Draft {
     /// when the pane was reopened before the next draw.
     pub closes: u32,
     pub fill: DraftFill,
+    /// Bumped when the pane's draft is reset: a picture pick opened before that reset is stale,
+    /// so its answer does not write a picture and its placement into the reset draft.
+    pub epoch: u64,
 }
 
 impl Draft {
@@ -131,7 +134,7 @@ impl Draft {
         } else {
             DraftFill::None
         };
-        Draft { loaded: true, doc: 0, base: fill_fingerprint(doc), visit: 0, closes: 0, fill }
+        Draft { loaded: true, doc: 0, base: fill_fingerprint(doc), visit: 0, closes: 0, fill, epoch: 0 }
     }
 
     /// The command params that make this fill (a picture keeps the data the picker read, else
@@ -250,9 +253,11 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
         // The pane's first frame after opening is another visit; a reload within one open (the
         // document changed under it) stays in the visit it belongs to.
         let visit = if app.background.loaded { app.background.visit } else { app.background.visit.wrapping_add(1) };
+        let epoch = app.background.epoch;
         app.background = Draft::from_doc(&app.session.doc);
         app.background.doc = doc_id;
         app.background.visit = visit;
+        app.background.epoch = epoch;
         app.background.closes = app.session.view.format_background_closes;
     }
     let theme = app.session.doc.settings.theme_colors.clone();
@@ -426,17 +431,15 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
         if Button::new(tl!("Apply").to_string()).show(ui).clicked() {
             let params = app.background.params();
             if app.run("design.pageFill", params).is_ok() {
-                let visit = app.background.visit;
+                let (visit, epoch) = (app.background.visit, app.background.epoch);
                 app.background = Draft::from_doc(&app.session.doc);
                 app.background.doc = app.session.document_id();
                 app.background.visit = visit;
+                app.background.epoch = epoch;
             }
         }
         if Button::new(tl!("Reset").to_string()).show(ui).clicked() {
-            let visit = app.background.visit;
-            app.background = Draft::from_doc(&app.session.doc);
-            app.background.doc = app.session.document_id();
-            app.background.visit = visit;
+            reset(app);
         }
         if Button::new(tl!("Close").to_string()).show(ui).clicked() {
             let _ = app.run("view.formatBackgroundPane", serde_json::json!({"value": false}));
@@ -457,7 +460,20 @@ mod custom_direction_tests {
         assert_eq!(direction_value(270.0), 1);
         assert_eq!(direction_value(0.0), 2);
         assert_eq!(direction_value(360.0), 2);
+        // Either side of 0° is the Right preset, not a jump to Custom.
+        assert_eq!(direction_value(359.999), 2);
+        assert_eq!(direction_value(0.001), 2);
     }
+}
+
+/// The pane's Reset: the document's fill again. A picture pick opened before the reset is stale,
+/// so its answer cannot write the picture and its pre-reset placement into this draft.
+pub(crate) fn reset(app: &mut WordApp) {
+    let (visit, epoch) = (app.background.visit, app.background.epoch);
+    app.background = Draft::from_doc(&app.session.doc);
+    app.background.doc = app.session.document_id();
+    app.background.visit = visit;
+    app.background.epoch = epoch.wrapping_add(1);
 }
 
 /// The radio the draft's fill is.
@@ -489,7 +505,12 @@ const DIRECTIONS: [(&str, f32); 8] = [
 const CUSTOM_DIRECTION: u8 = DIRECTIONS.len() as u8;
 
 fn direction_of(angle: f32) -> Option<usize> {
-    DIRECTIONS.iter().position(|(_, a)| (a - angle.rem_euclid(360.0)).abs() < 0.01)
+    let x = angle.rem_euclid(360.0);
+    DIRECTIONS.iter().position(|(_, a)| {
+        // The angle and the preset can sit on either side of 0°, so the shorter way round counts.
+        let diff = (a - x).abs();
+        diff.min(360.0 - diff) < 0.01
+    })
 }
 
 fn direction_value(angle: f32) -> u8 {
