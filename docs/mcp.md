@@ -241,6 +241,7 @@ config works across the suite) keep the agent to the folders you give it:
   command's `params` with `execute` or `batch`. Write-root checks still apply. The filesystem
   must support installing the new file without replacement through a rename or a hard link.
   Saving in place with `save_document` or `file.save` without a path works as before.
+  Updates to the bound custom dictionary also merge in place within the read and write roots.
   The option is off by default. It guards against mistakes, since an agent can opt in to replacement.
 - Read and write access are separate. Give the same folder twice for both; a root left out grants
   none of its access at the engine level. A headless `wordcraft-cli mcp` needs both flags and

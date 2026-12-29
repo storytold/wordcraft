@@ -22,7 +22,7 @@ impl Session {
         let name = path.to_string_lossy();
         if let Err(e) = crate::file_access::check_read(&name)
             .and_then(|()| crate::file_access::check_write(&name))
-            .and_then(|()| crate::custom_dict::save_custom_dictionary(path, removed))
+            .and_then(|()| crate::file_access::update_dictionary(path, removed))
         {
             log::warn!("custom dictionary: save failed: {e}");
         }

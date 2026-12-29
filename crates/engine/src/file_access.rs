@@ -85,7 +85,7 @@ impl AutomationRoots {
     /// Roots that grant no access at all: what an agent gets when its folders can't be used, so it
     /// is refused rather than left unconfined.
     pub fn none() -> Arc<Self> {
-        Arc::new(Self { read: None, write: None, no_overwrite: true })
+        Arc::new(Self { read: None, write: None, no_overwrite: false })
     }
 
     /// The read root, absolute with its links followed.
@@ -194,13 +194,23 @@ pub(crate) fn for_command<T>(id: &str, params: &serde_json::Value, f: impl FnOnc
     let Some(roots) = current().filter(|r| r.no_overwrite) else {
         return f();
     };
-    let in_place = id == "file.save" && params.get("path").is_none();
+    let in_place = id == "file.save" && params.get("path").and_then(serde_json::Value::as_str).is_none();
     let scope = if in_place || params.get("overwrite").and_then(serde_json::Value::as_bool) == Some(true) {
         Scope::Overwrite(roots)
     } else {
         Scope::Confined(roots)
     };
     with_scope(Some(scope), f)
+}
+
+/// Merge into the bound dictionary in place. Keep both roots in force and
+/// limit the exemption to this one write, never the surrounding command.
+pub(crate) fn update_dictionary(path: &Path, removed: &[String]) -> Result<(), String> {
+    let save = || crate::custom_dict::save_custom_dictionary(path, removed);
+    match current().filter(|roots| roots.no_overwrite) {
+        Some(roots) => with_scope(Some(Scope::Overwrite(roots)), save),
+        None => save(),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -418,6 +428,31 @@ mod tests {
 
     fn s(p: PathBuf) -> String {
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn protected_named_saves_leave_session_and_in_place_writes_intact() {
+        let (base, _) = folders("protected");
+        let dir = base.join("out");
+        let active = dir.join("active.json");
+        let existing = dir.join("other.docx");
+        std::fs::write(&existing, "original").unwrap();
+        let roots = AutomationRoots::with_save_policy(Some(&dir), Some(&dir), true).unwrap().unwrap();
+        confine(Some(&roots), || {
+            use serde_json::json;
+            let mut session = crate::Session::new(wordcraft_doc::Document::new());
+            session.run("file.save", &json!({"path": active})).unwrap();
+            assert!(session.run("file.saveAs", &json!({"path": existing, "password": "other"})).is_err());
+            assert!(session.password.is_none());
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original");
+            session.run("file.save", &json!({"path": null})).unwrap();
+            assert!(session.run("file.save", &json!({"path": active})).is_err());
+        });
+        confine(Some(&AutomationRoots::none()), || {
+            assert!(check_write(&s(active)).is_err());
+            assert!(!new_files_only());
+        });
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

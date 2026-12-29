@@ -451,7 +451,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     if as_copy && v.get("password").is_some_and(|pw| !pw.is_null()) {
         return Err(CmdError::Params("`password` changes the document's own saves, so it can't come with `copy` (use file.encrypt)".into()));
     }
-    if let Some(pw) = v.get("password").filter(|pw| !pw.is_null()) {
+    let new_password = if let Some(pw) = v.get("password").filter(|pw| !pw.is_null()) {
         let Some(pw) = pw.as_str().filter(|pw| !pw.is_empty()) else {
             return Err(CmdError::Params("`password` must be a non-empty string (file.encrypt removes a password)".into()));
         };
@@ -462,8 +462,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         }
         wordcraft_docx::check_password(pw).map_err(|e| CmdError::Params(e.to_string()))?;
         s.clear_recovery_before_password()?;
-        s.password = Some(crate::io::Password::new(pw));
-    }
+        Some(crate::io::Password::new(pw))
+    } else {
+        None
+    };
     if !as_copy {
         check_keeps_password(s, &name()).map_err(CmdError::Params)?;
     }
@@ -483,7 +485,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let before_stamp =
         (s.doc.settings.zoom, s.doc.core.last_modified_by.clone(), s.doc.core.created.clone(), s.doc.core.modified.clone(), s.doc.core.revision);
     s.stamp_save();
-    let password = s.password.as_ref().map(crate::io::Password::as_str);
+    let password = new_password.as_ref().or(s.password.as_ref()).map(crate::io::Password::as_str);
     // A header/footer just made and left empty isn't saved (#960).
     let copy = super::insert::saved_copy(s);
     // A Markdown file's own text goes back as it is while it still says what the document holds;
@@ -557,6 +559,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(result);
     }
     if saves_document {
+        if new_password.is_some() {
+            s.password = new_password;
+        }
         s.path = Some(path.clone());
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
