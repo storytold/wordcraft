@@ -254,6 +254,27 @@ fn tracked_section_breaks_restore_the_previous_section_on_rejection() {
 }
 
 #[test]
+fn removing_a_tracked_section_pasted_into_a_different_section_keeps_the_destination_start() {
+    let mut source = wordcraft_doc::Document::from_text("A\nB\nC");
+    let middle = source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    middle.section = Some(Box::new(SectionProps { start: SectionStart::Continuous, ..Default::default() }));
+    let fragment = source.copy_range(&source.start_of(StoryRef::Body), &source.end_of(StoryRef::Body));
+    for action in ["text.backspace", "review.rejectAll"] {
+        let mut s = doc();
+        s.doc.last_section.start = SectionStart::NextPage;
+        s.sel = Selection::caret(Pos::body(1, 1));
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        crate::cmd::paste::insert_as_is(&mut s, fragment.clone()).unwrap();
+        assert_eq!(s.doc.sections().len(), 2);
+        assert_eq!(s.doc.sections()[0].1.start, SectionStart::Continuous);
+        s.sel = Selection::caret(Pos::body(3, 0));
+        s.run(action, &json!({})).unwrap();
+        assert_eq!(s.doc.sections().len(), 1);
+        assert_eq!(s.doc.last_section.start, SectionStart::NextPage);
+    }
+}
+
+#[test]
 fn cancelling_a_tracked_section_break_restores_the_start_even_before_a_table() {
     for table in [false, true] {
         let mut s = doc();

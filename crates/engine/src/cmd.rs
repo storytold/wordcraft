@@ -383,12 +383,8 @@ pub(crate) fn track_delete_as(s: &mut Session, a: &Pos, b: &Pos, rid: u32) -> Re
             if del.is_none() {
                 let own = ins.and_then(|i| s.doc.revisions.get(i as usize)).is_some_and(|rv| rv.author == author);
                 if own {
-                    // Cancelling our own inserted mark also cancels the section split.
-                    if a.story == StoryRef::Body
-                        && path.depth() == 0
-                        && let Some(start) = s.doc.para(a.story, path).and_then(|p| p.section.as_ref()).map(|sec| sec.start)
-                    {
-                        s.doc.section_mut(path.last() + 1).start = start;
+                    if a.story == StoryRef::Body && path.depth() == 0 && s.doc.para(a.story, path).is_some_and(|p| p.section.is_some()) {
+                        resolve_split_start(s, path, ins, false);
                     }
                     join_next_para(s, a.story, path)?;
                 } else {
@@ -649,6 +645,21 @@ fn split_para_as(s: &mut Session, at: &Pos, enter: bool) -> Result<Pos, CmdError
     }
     track_split(s, at, &new, mark_revs)?;
     Ok(new)
+}
+
+/// Resolve only the start change created by this split, never an unrelated
+/// formatting revision or the source section's start from a tracked paste.
+fn resolve_split_start(s: &mut Session, path: &wordcraft_doc::Path, ins: Option<u32>, accept: bool) {
+    let Some(rev) = ins else { return };
+    let following = s.doc.section_mut(path.last().saturating_add(1));
+    if let Some(change) = &following.fmt_change
+        && change.rev == rev
+    {
+        if !accept {
+            following.start = change.old.start;
+        }
+        following.fmt_change = None;
+    }
 }
 
 /// Record the inserted mark of a paragraph split, including a section break.

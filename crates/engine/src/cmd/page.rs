@@ -828,6 +828,16 @@ fn breaks(s: &mut Session, v: &Value) -> CmdResult {
     // The start type belongs to the section that begins after the break.
     let next_block = new.path.last();
     para.section = Some(Box::new(props.clone()));
+    // A split changes the following section's start. Keep its previous value
+    // with that section, linked to the inserted mark. Pasting a section mark
+    // never changes the destination's start and creates no such revision.
+    if let Some(rev) = para.mark.ins
+        && props.start != start
+        && props.fmt_change.is_none()
+    {
+        let old = SectionProps { headers: Default::default(), footers: Default::default(), ..props.clone() };
+        props.fmt_change = wordcraft_doc::props::PropChange::boxed(rev, old);
+    }
     props.start = start;
     *s.doc.section_mut(next_block) = props;
     // The selection keeps its text, which now starts the new section.
