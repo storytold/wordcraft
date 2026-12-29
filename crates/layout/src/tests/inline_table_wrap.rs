@@ -582,6 +582,50 @@ fn inline_table_kept_rows_try_another_footer_before_relaxing_the_keep() {
 }
 
 #[test]
+fn inline_table_keeps_rows_together_across_column_and_footer_changes() {
+    const CLEARANCE: f32 = 9.0;
+    for column_count in [2, 3] {
+        let two_columns = column_count == 2;
+        let footer = if two_columns { Rect::new(322.0, 112.0, 262.0, 675.0) } else { Rect::new(30.0, 112.0, 355.0, 675.0) };
+        let mut doc = page_positioned_footer(footer, CLEARANCE);
+        doc.last_section.columns.count = column_count;
+        if two_columns {
+            let heading = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            heading.props.line_spacing = Some(LineSpacing::Exactly(672.0));
+            heading.props.space_before = Some(0.0);
+            heading.props.space_after = Some(0.0);
+        } else {
+            let mut wide = page_positioned_footer(Rect::new(29.0, 112.0, 557.0, 675.0), CLEARANCE);
+            let id = wide.last_section.footers.default.unwrap();
+            let wide = doc.add_part(PartKind::Footer, wide.parts.remove(&id).unwrap().blocks);
+            doc.last_section.title_page = true;
+            doc.settings.even_odd_headers = true;
+            doc.last_section.footers.first = Some(wide);
+            doc.last_section.footers.even = Some(wide);
+        }
+
+        let gap = doc.last_section.columns.space;
+        let width = (doc.last_section.text_width() - gap * (column_count - 1) as f32) / column_count as f32;
+        schedule_rows(&mut doc, width, 4, 24.0);
+        for row in 0..2 {
+            doc.para_mut(StoryRef::Body, &Path(vec![1, row, 0, 0])).unwrap().props.keep_next = Some(true);
+        }
+
+        let layout = lay(&doc);
+        let rows: Vec<_> =
+            (0..layout.pages.len()).flat_map(|page| cells(&layout, page).into_iter().map(move |(row, rect)| (page, row, rect))).collect();
+        assert_eq!(rows.iter().map(|&(_, row, _)| row).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        let (page, column) = if two_columns { (1, 0) } else { (2, 2) };
+        let column_x = doc.last_section.margin_left + column as f32 * (width + gap);
+        assert_eq!(layout.pages.len(), page + 1);
+        assert!(
+            rows.iter().take(3).all(|(i, _, rect)| *i == page && (rect.x - column_x).abs() < EPS),
+            "the keep chain must reach the column that fits it: {rows:?}"
+        );
+    }
+}
+
+#[test]
 fn inline_table_resumes_below_a_drawing_without_repeating_its_header() {
     let mut doc = cover(Wrap::BehindText, WrapText::BothSides, false);
     let width = doc.last_section.text_width();

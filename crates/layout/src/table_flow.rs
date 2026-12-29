@@ -451,8 +451,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let advance_fragment = |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
         // A drawing can leave too little room even after a column advance. Allow the remaining
         // columns and a new page before leaving the oversized-row behavior to the row placer.
+        let starting_page_count = pb.pages.len();
         let mut advances_left = pb.cols.len().max(1);
-        let mut checked_footer_variants = false;
+        let mut extended_footer_search = false;
         loop {
             pb.advance(block, body_top);
             let ((first, leading), header_bottom) = first_painted_row(row, headers);
@@ -482,16 +483,21 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 && footer_table_wraps(ctx, pb)
                     .iter()
                     .any(|(r, ..)| r.y == bottom && r.x < x + tl.border_bounds.1 && r.right() > x + tl.border_bounds.0);
-            if footer_limits_keep && pb.at_page_top() {
+            if footer_limits_keep {
                 let first_footer =
                     pb.sect.title_page && pb.pages.last().is_some_and(|page| begins_section(&ctx.hf.sections, pb.pages.iter().rev().nth(1), page));
                 let different_page = first_footer || ctx.doc.settings.even_odd_headers || ctx.mirror;
-                if !different_page && pb.col + 1 == pb.cols.len() {
+                let on_next_page = pb.pages.len() > starting_page_count;
+                if !different_page && on_next_page && pb.at_page_top() && pb.col + 1 == pb.cols.len() {
                     return (x, bottom, true);
                 }
-                if different_page && !checked_footer_variants {
-                    advances_left = advances_left.max(pb.cols.len().saturating_mul(2));
-                    checked_footer_variants = true;
+                if !extended_footer_search {
+                    // Finish this page's columns and check a fresh page. A first or even
+                    // footer can differ from subsequent pages, so allow two complete pages.
+                    let remaining_columns = pb.cols.len().saturating_sub(pb.col + 1);
+                    let next_pages = if different_page { 2 } else { usize::from(!on_next_page) };
+                    advances_left = advances_left.max(remaining_columns.saturating_add(pb.cols.len().saturating_mul(next_pages)));
+                    extended_footer_search = true;
                 }
             }
             if advances_left == 0 {
