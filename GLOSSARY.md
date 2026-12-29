@@ -49,6 +49,19 @@ A folder of Hunspell dictionaries you supply, used before the system's (an insta
 comes after it).
 _Avoid_: Custom dictionaries
 
+## Formatting defaults
+
+**Normal template**
+The saved defaults every new blank document starts from: styles, theme fonts and colours, and page setup. Changed with Set As Default ("all new documents"); cleared with Reset.
+_Avoid_: default template, global defaults, app defaults
+
+**Document defaults**
+One document's own base formatting (the text and paragraph formatting every style in that document builds on). Changing them affects only that document.
+_Avoid_: default font (ambiguous: say which of the two is meant)
+
+**Set As Default**
+The action that applies formatting to the open document; when "all new documents" is chosen, it also copies that formatting into the Normal template.
+
 ## Export
 
 **Strict export**:
@@ -66,3 +79,34 @@ _Avoid_: Tofu, box, notdef character
 A picture the document refers to that the output cannot include: its part is absent, its data
 cannot be decoded, its format is unsupported, or it is linked from outside the file.
 _Avoid_: Broken image, dropped image
+
+## Windows
+
+**Document window**:
+A top-level window showing one open document. A document can be shown in several document windows
+at once (View › New Window); each window shows exactly one.
+_Avoid_: Viewport (that is the framework's surface), root window, tab
+
+**Save prompt**:
+The question "Save changes?" asked when the last document window showing a document with unsaved
+changes is about to close. It belongs to that window and appears there; while it is up, the other
+windows wait.
+_Avoid_: Close guard, save dialog, unsaved-changes dialog
+
+## Fonts
+
+**Bundled font**:
+A font that ships inside WordCraft, so every build and platform has it.
+_Avoid_: Built-in font, embedded font (that is a font saved inside a document)
+
+**Installed font**:
+A font on the user's own machine, which WordCraft reads but does not ship.
+_Avoid_: System font, local font
+
+**Missing font**:
+A font a document names that is neither bundled nor installed, so it is drawn with a substitute and flagged.
+_Avoid_: Unavailable font, unknown font
+
+**Default font**:
+The font new documents created in WordCraft use for body text and headings.
+_Avoid_: Normal font, theme font (a document's theme fonts may differ)
