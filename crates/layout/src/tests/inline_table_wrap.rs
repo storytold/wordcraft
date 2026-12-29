@@ -1,6 +1,6 @@
 //! Synthetic cover-page geometry for #10727. The pictures are layout markers with no image asset.
 use super::lay;
-use crate::{Arc, Block, DocLayout, Document, Path, Placed, Rect, StoryRef};
+use crate::{Arc, Block, DocLayout, Document, HfSlot, Path, Placed, Rect, StoryRef};
 use wordcraft_doc::para::{Anchor, Float, InlineObject, LINE_BREAK, ShapeKind, Wrap, WrapText};
 use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, HeightRule, LineSpacing, Rgb, TableFloat, VMerge};
 use wordcraft_doc::wrap::WrapPolygon;
@@ -541,6 +541,44 @@ fn inline_table_rows_make_progress_when_a_repeated_footer_leaves_no_room() {
     assert!(layout.pages.len() <= 2, "a footer on every page must not stall pagination");
     let rows: Vec<_> = (0..layout.pages.len()).flat_map(|page| cells(&layout, page)).map(|(row, _)| row).collect();
     assert_eq!(rows, [0, 1], "the fallback must preserve both body rows in order");
+}
+
+#[test]
+fn inline_table_kept_rows_try_another_footer_before_relaxing_the_keep() {
+    const CLEARANCE: f32 = 8.0;
+    for slot in [HfSlot::Default, HfSlot::First, HfSlot::Even] {
+        let mut doc = page_positioned_footer(Rect::new(145.0, 111.0, 430.0, 666.0), CLEARANCE);
+        if slot != HfSlot::Default {
+            let mut roomy = page_positioned_footer(Rect::new(145.0, 340.0, 430.0, 437.0), CLEARANCE);
+            let id = roomy.last_section.footers.default.unwrap();
+            let roomy = doc.add_part(PartKind::Footer, roomy.parts.remove(&id).unwrap().blocks);
+            if slot == HfSlot::First {
+                doc.last_section.title_page = true;
+                doc.last_section.footers.first = doc.last_section.footers.default.replace(roomy);
+            } else {
+                doc.settings.even_odd_headers = true;
+                doc.last_section.footers.even = Some(roomy);
+            }
+        }
+
+        let width = doc.last_section.text_width();
+        schedule_rows(&mut doc, width, 4, 24.0);
+        for row in 0..2 {
+            doc.para_mut(StoryRef::Body, &Path(vec![1, row, 0, 0])).unwrap().props.keep_next = Some(true);
+        }
+        let layout = lay(&doc);
+        assert!(layout.pages.len() <= 3, "the keep chain stalled under {slot:?} footer");
+        let rows: Vec<_> = (0..layout.pages.len()).flat_map(|page| cells(&layout, page)).collect();
+        assert_eq!(rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert!(cells(&layout, 0).is_empty(), "give the kept rows a chance to fit on the next page");
+        let next_page = cells(&layout, 1);
+        if slot == HfSlot::Default {
+            let boundary = positioned_footer_cell(&layout).y - CLEARANCE;
+            assert!(!next_page.is_empty() && rows.iter().all(|(_, rect)| rect.bottom() <= boundary + EPS));
+        } else {
+            assert!(next_page.len() >= 3, "preserve the whole keep chain beside the roomier footer");
+        }
+    }
 }
 
 #[test]

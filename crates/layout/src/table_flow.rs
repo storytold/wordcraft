@@ -452,6 +452,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         // A drawing can leave too little room even after a column advance. Allow the remaining
         // columns and a new page before leaving the oversized-row behavior to the row placer.
         let mut advances_left = pb.cols.len().max(1);
+        let mut checked_footer_variants = false;
         loop {
             pb.advance(block, body_top);
             let ((first, leading), header_bottom) = first_painted_row(row, headers);
@@ -462,13 +463,39 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             // A continuous section can leave every column on this page short (#12250).
             // Only a full-height column can take the oversized-row fallback unconditionally.
             let unobstructed_top = bottom >= pb.bottom && pb.at_page_top();
-            let fits_band = || {
-                header_bottom <= headers + room + 0.01
-                    && t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - body_top - headers, true))
-                    && !kept_next_cannot_start(ri, room, pb.bottom - body_top - headers, true)
-            };
-            if advances_left == 0 || unobstructed_top || fits_band() {
-                return (x, bottom);
+            if unobstructed_top {
+                return (x, bottom, false);
+            }
+            let page_height = pb.bottom - body_top - headers;
+            let row_fits =
+                header_bottom <= headers + room + 0.01 && t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, page_height, true));
+            let kept_rows_fit = !kept_next_cannot_start(ri, room, page_height, true);
+            if row_fits && kept_rows_fit {
+                return (x, bottom, false);
+            }
+            // A repeating footer can leave room for the row on every page while its keep
+            // chain fits on none. Try the other columns and footer variants, then keep
+            // the footer boundary and allow this row to start without the rest of its chain.
+            let footer_limits_keep = row_fits
+                && !kept_rows_fit
+                && pb.sect.margin_bottom >= 0.0
+                && footer_table_wraps(ctx, pb)
+                    .iter()
+                    .any(|(r, ..)| r.y == bottom && r.x < x + tl.border_bounds.1 && r.right() > x + tl.border_bounds.0);
+            if footer_limits_keep && pb.at_page_top() {
+                let first_footer =
+                    pb.sect.title_page && pb.pages.last().is_some_and(|page| begins_section(&ctx.hf.sections, pb.pages.iter().rev().nth(1), page));
+                let different_page = first_footer || ctx.doc.settings.even_odd_headers || ctx.mirror;
+                if !different_page && pb.col + 1 == pb.cols.len() {
+                    return (x, bottom, true);
+                }
+                if different_page && !checked_footer_variants {
+                    advances_left = advances_left.max(pb.cols.len().saturating_mul(2));
+                    checked_footer_variants = true;
+                }
+            }
+            if advances_left == 0 {
+                return (x, bottom, footer_limits_keep);
             }
             advances_left -= 1;
         }
@@ -564,6 +591,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // kept with (#6870), the table starts on the next page. Before Word 2013 layout
     // (compatibility mode 15) they do (measured in modes 12 and 14).
     let first = header_rows.len();
+    let mut relax_keep_for_row = None;
     if !header_rows.is_empty()
         && ctx.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT
         && (!pb.at_page_top() || fragment_bottom < pb.bottom)
@@ -592,7 +620,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 pb.y = start.top;
                 fragment_bottom = start.bottom;
             } else {
-                (x, fragment_bottom) = advance_fragment(ctx, pb, (first, row), height, repeated_height);
+                let relax_keep;
+                (x, fragment_bottom, relax_keep) = advance_fragment(ctx, pb, (first, row), height, repeated_height);
+                relax_keep_for_row = relax_keep.then_some(first);
             }
         }
     }
@@ -658,6 +688,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 && !pb.web
                 && (obstructed || (!pb.at_page_top() && !fresh))
                 && rest.is_none()
+                && relax_keep_for_row != Some(ri)
                 && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed);
             // A row another row follows needs room for the border below it too (measured in Word).
             if pb.y + cur.height + cur.edge <= bottom + 0.01 && !(defer_kept || defer_merge) {
@@ -708,7 +739,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             // Size and position the next fragment with its repeated headers, before drawing them.
             let repeat = ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap;
             let headers = if repeat { repeated_height } else { 0.0 };
-            (x, fragment_bottom) = advance_fragment(ctx, pb, (ri, next), height, headers);
+            let relax_keep;
+            (x, fragment_bottom, relax_keep) = advance_fragment(ctx, pb, (ri, next), height, headers);
+            relax_keep_for_row = relax_keep.then_some(ri);
             if repeat {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);
                 for h in header_rows.iter().filter_map(|hr| tl.rows.get(*hr)) {
