@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use craft::host::PickRequest;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Politeness, Props as _, Show as _};
+use craft::ui::contract::{Politeness, Show as _};
 use craft::ui::controls::disclosure::DisclosureGlyph;
 use craft::ui::display::Text;
 use craft::ui::notices::{Notice, NoticeLayout};
