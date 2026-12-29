@@ -342,48 +342,9 @@ impl RenderOptions {
         if self.read_paper.is_some() {
             return vec![self.paper_of(doc)];
         }
-        // The raster paints a page picture last, over the gradient and pattern. Sample the
-        // finished fill over each rectangle (or the whole page when no rectangle is given), so
-        // an opaque picture's colours replace what it covers and a translucent one blends over
-        // the fill at that point instead of leaving the hidden fill sampled alone.
-        if doc.settings.page_picture.as_ref().is_some_and(|p| p.transparency < 100.0) {
-            let fill_rect = media::page_fill_rect(page);
-            let mut out = Vec::new();
-            if rects.is_empty() {
-                if let Some(fr) = fill_rect {
-                    for gy in 0..=4 {
-                        for gx in 0..=4 {
-                            let x = (fr.x0 + fr.width() * f64::from(gx) / 4.0) as f32;
-                            let y = (fr.y0 + fr.height() * f64::from(gy) / 4.0) as f32;
-                            out.push(self.fill_at(doc, page, x, y));
-                        }
-                    }
-                } else {
-                    out.push(self.fill_at(doc, page, 0.0, 0.0));
-                }
-            } else {
-                for r in rects {
-                    let area =
-                        fill_rect.map(|fr| (r.x.max(fr.x0 as f32), r.y.max(fr.y0 as f32), r.right().min(fr.x1 as f32), r.bottom().min(fr.y1 as f32)));
-                    match area {
-                        Some((x0, y0, x1, y1)) if x0 < x1 && y0 < y1 => {
-                            for gy in 0..=2 {
-                                for gx in 0..=2 {
-                                    let x = x0 + (x1 - x0) * gx as f32 / 2.0;
-                                    let y = y0 + (y1 - y0) * gy as f32 / 2.0;
-                                    out.push(self.fill_at(doc, page, x, y));
-                                }
-                            }
-                        }
-                        _ => out.push(self.fill_at(doc, page, r.x, r.y)),
-                    }
-                }
-            }
-            if out.is_empty() {
-                out.push(self.fill_at(doc, page, 0.0, 0.0));
-            }
-            return out;
-        }
+        // A visible picture composites over the gradient and pattern: its samples use the
+        // finished fill, while the gradient's stop and interval positions are retained below.
+        let picture = doc.settings.page_picture.as_ref().is_some_and(|p| p.transparency < 100.0);
         let paper = self.ink(self.paper);
         let composite = |over: Rgb, alpha: f32, under: Rgb| {
             let alpha = alpha.clamp(0.0, 1.0);
@@ -437,10 +398,54 @@ impl RenderOptions {
                     }
                 }
                 for t in ts {
-                    let (colour, alpha) = paint.at(p0.0 + d.0 * t, p0.1 + d.1 * t);
-                    unders.push(composite(colour, alpha, paper));
+                    let (x, y) = (p0.0 + d.0 * t, p0.1 + d.1 * t);
+                    if picture {
+                        // The finished fill at the stop/interval position: an opaque picture
+                        // replaces the gradient here, a transparent one leaves it visible.
+                        unders.push(self.fill_at(doc, page, x, y));
+                    } else {
+                        let (colour, alpha) = paint.at(x, y);
+                        unders.push(composite(colour, alpha, paper));
+                    }
                 }
             }
+        }
+        if picture {
+            // The picture varies across the rectangle even where the gradient only varies along
+            // its line: sample a grid of finished fills too. `fill_at` already includes the
+            // pattern, so return before the separate pattern pass below.
+            let fill_rect = media::page_fill_rect(page);
+            if rects.is_empty() {
+                if let Some(fr) = fill_rect {
+                    for gy in 0..=4 {
+                        for gx in 0..=4 {
+                            let x = (fr.x0 + fr.width() * f64::from(gx) / 4.0) as f32;
+                            let y = (fr.y0 + fr.height() * f64::from(gy) / 4.0) as f32;
+                            unders.push(self.fill_at(doc, page, x, y));
+                        }
+                    }
+                } else {
+                    unders.push(self.fill_at(doc, page, 0.0, 0.0));
+                }
+            } else {
+                for r in rects {
+                    let area =
+                        fill_rect.map(|fr| (r.x.max(fr.x0 as f32), r.y.max(fr.y0 as f32), r.right().min(fr.x1 as f32), r.bottom().min(fr.y1 as f32)));
+                    match area {
+                        Some((x0, y0, x1, y1)) if x0 < x1 && y0 < y1 => {
+                            for gy in 0..=2 {
+                                for gx in 0..=2 {
+                                    let x = x0 + (x1 - x0) * gx as f32 / 2.0;
+                                    let y = y0 + (y1 - y0) * gy as f32 / 2.0;
+                                    unders.push(self.fill_at(doc, page, x, y));
+                                }
+                            }
+                        }
+                        _ => unders.push(self.fill_at(doc, page, r.x, r.y)),
+                    }
+                }
+            }
+            return unders;
         }
         if unders.is_empty() {
             unders.push(self.paper_of(doc));

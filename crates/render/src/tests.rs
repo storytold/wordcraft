@@ -1153,6 +1153,41 @@ fn visible_fills_in_composites_the_page_picture() {
     assert_eq!(read.visible_fills_in(&d, page, &[rect]), vec![Rgb(200, 200, 200)]);
 }
 
+/// A fully transparent picture (transparency below 100, pixels alpha 0) leaves the gradient
+/// unchanged: the stop-aware sampler still includes a narrow dark stop inside the rectangle.
+#[test]
+fn visible_fills_in_keeps_gradient_stops_under_a_transparent_picture() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let clear = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 0]))),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let mut d = Document::new();
+    d.media.insert("clear.png".into(), Arc::new(clear));
+    d.settings.page_gradient = Some(Gradient {
+        stops: vec![
+            GradStop { pos: 0.0, color: Rgb(255, 255, 255), transparency: 0.0 },
+            GradStop { pos: 24.0, color: Rgb(255, 255, 255), transparency: 0.0 },
+            GradStop { pos: 25.0, color: Rgb(0, 0, 0), transparency: 0.0 },
+            GradStop { pos: 26.0, color: Rgb(255, 255, 255), transparency: 0.0 },
+            GradStop { pos: 100.0, color: Rgb(255, 255, 255), transparency: 0.0 },
+        ],
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    d.settings.page_picture =
+        Some(wordcraft_doc::PagePicture { media: "clear.png".into(), fill_type: "frame".into(), title: String::new(), transparency: 0.0 });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let rect = Rect::new(page.w * 0.12, page.h * 0.2, page.w * 0.76, page.h * 0.2);
+    let fills = RenderOptions::default().visible_fills_in(&d, page, &[rect]);
+    assert!(fills.iter().any(|c| c.luma() < 8.0), "the black stop is sampled through the transparent picture: {fills:?}");
+}
+
 /// A page picture is painted after the gradient and pattern; the caret samples the picture where
 /// it covers them, keeping the fill elsewhere and the Read Mode paper override.
 #[test]
