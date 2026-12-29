@@ -1711,18 +1711,18 @@ fn ctrl_paragraph_arrows_skip_a_wholly_deleted_paragraph_in_no_markup() {
     let paragraph = h.state().session.doc.para_at(&removed).unwrap();
     assert!(paragraph.mark.del.is_some() && paragraph.runs.iter().all(|run| run.props.del.is_some()));
 
-    for (markup, hidden) in [("noMarkup", true), ("allMarkup", false)] {
+    for (markup, hidden) in [("noMarkup", true), ("all", false)] {
         run(&mut h, "review.markup", json!({"value": markup}));
         run(&mut h, "review.trackingOptions", json!({"balloons": "inline"}));
         let before = h.state().session.doc.clone();
         let layout = h.state_mut().session.layout();
-        assert_eq!(layout.caret_on(&removed, 0).is_none(), hidden);
+        assert_eq!(layout.paragraph_has_height(&removed, 0), !hidden, "{markup}");
         for (from, key, across) in [
             (Pos::body(0, 2), Key::ArrowDown, Pos::body(2, 0)),
             (Pos::body(2, 0), Key::ArrowUp, Pos::body(0, 0)),
             (Pos::body(2, 2), Key::ArrowUp, Pos::body(2, 0)),
         ] {
-            assert!(layout.caret_on(&from, 0).is_some(), "{markup} {from:?}");
+            assert!(layout.paragraph_has_height(&from, 0) && layout.caret_on(&from, 0).is_some(), "{markup} {from:?}");
             let target = if hidden || from.off > 0 && key == Key::ArrowUp { across } else { removed.clone() };
             for (shift, extra) in [(false, Modifiers::NONE), (true, Modifiers::SHIFT)] {
                 run(&mut h, "caret.set", json!({"pos": &from}));

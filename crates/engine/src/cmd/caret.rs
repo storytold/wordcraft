@@ -557,7 +557,7 @@ fn para_neighbor(s: &mut Session, p: &Pos, backward: bool) -> Pos {
             }
             layout = Some(current);
         }
-        if layout.as_ref().is_some_and(|current| current.caret_on(&candidate, s.page_hint).is_some()) {
+        if layout.as_ref().is_some_and(|current| current.paragraph_has_height(&candidate, s.page_hint)) {
             return candidate;
         }
     }
