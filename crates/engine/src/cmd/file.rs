@@ -638,7 +638,7 @@ pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &
 pub fn export_options(s: &Session, v: &Value) -> crate::io::ExportOptions {
     let markup = p::bool(v, "markup").unwrap_or(s.prefs.print_markup);
     crate::io::ExportOptions {
-        opening_view: Some(s.view.opening_view()),
+        opening_view: s.restore_saved_views.then(|| s.view.opening_view()),
         markup,
         comments: markup && s.prefs.markup.comments,
         word2003: p::str(v, "format") == Some(FORMAT_WORD_2003),

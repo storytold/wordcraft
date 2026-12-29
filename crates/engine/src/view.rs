@@ -180,6 +180,11 @@ impl ViewState {
         use wordcraft_doc::OpeningView;
         let Some(view) = doc.settings.opening_view else { return };
         // As in view.readMode, the reader overlays Print Layout.
+        if view == OpeningView::Read && !self.read_mode {
+            self.read_column_width = None;
+            self.read_zoom = 1.0;
+            self.read_line_spacing = None;
+        }
         self.read_mode = view == OpeningView::Read;
         self.mode = match view {
             OpeningView::Print | OpeningView::Read => ViewMode::Print,

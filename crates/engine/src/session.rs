@@ -48,6 +48,8 @@ pub struct Session {
     pub doc: Document,
     pub sel: Selection,
     pub view: ViewState,
+    /// Window sessions restore the native file's view. Headless output starts in Print Layout.
+    pub(crate) restore_saved_views: bool,
     /// Formatting picked with a collapsed caret, applied to the next typed text.
     pub pending: Option<CharProps>,
     /// Where the caret was when Backspace carried [`Self::pending`] over from the character it

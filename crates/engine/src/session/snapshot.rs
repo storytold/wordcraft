@@ -39,7 +39,9 @@ impl Session {
         self.go_back_step = 0;
         self.view.outline.collapsed.clear();
         self.view.follow_prefs(&self.prefs);
-        self.view.restore_opening_view(&self.doc);
+        if self.restore_saved_views {
+            self.view.restore_opening_view(&self.doc);
+        }
         // A copy the replaced document kept stays in the recovery list.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -119,6 +121,7 @@ impl Session {
             goal_x: _,
             page_hint: _,
             registry: _,
+            restore_saved_views: _,
             author: _,
             initials: _,
             painter: _,

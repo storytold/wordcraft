@@ -96,8 +96,10 @@ pub struct DocState {
 
 impl DocState {
     /// A fresh document state: caret at the start, no history, not dirty, a new id.
-    pub(super) fn new(doc: Document, untitled: u32, mut view: ViewState) -> Self {
-        view.restore_opening_view(&doc);
+    pub(super) fn new(doc: Document, untitled: u32, mut view: ViewState, restore_saved_views: bool) -> Self {
+        if restore_saved_views {
+            view.restore_opening_view(&doc);
+        }
         let start = doc.start_of(StoryRef::Body);
         let bib_style = doc_bib_style(&doc);
         DocState {
@@ -277,6 +279,7 @@ impl Session {
             clipboard_rtf: _,
             clip_history: _,
             registry: _,
+            restore_saved_views: _,
             author: _,
             initials: _,
             painter: _,
@@ -526,7 +529,7 @@ impl Session {
         let mut view = self.view.clone();
         view.outline.collapsed.clear();
         view.follow_prefs(&self.prefs);
-        let mut d = DocState::new(doc, untitled, view);
+        let mut d = DocState::new(doc, untitled, view, self.restore_saved_views);
         let id = d.document_id;
         self.order.push(id);
         self.swap_doc(&mut d);
@@ -556,6 +559,7 @@ impl Session {
             id: self.document_id,
             wants_copy: self.dirty && self.password.is_none(),
             rev: self.rev,
+            opening_view: self.view.opening_view(),
             doc: &self.doc,
             path: self.path.as_deref(),
             slot: &mut self.recovery_slot,
@@ -564,6 +568,7 @@ impl Session {
             id: d.document_id,
             wants_copy: d.dirty && d.password.is_none(),
             rev: d.rev,
+            opening_view: d.view.opening_view(),
             doc: &d.doc,
             path: d.path.as_deref(),
             slot: &mut d.recovery_slot,
@@ -604,7 +609,7 @@ impl Session {
                 self.untitled_count = self.untitled_count.saturating_add(1);
                 let mut view = self.view.clone();
                 view.outline.collapsed.clear();
-                let mut fresh = DocState::new(doc, self.untitled_count, view);
+                let mut fresh = DocState::new(doc, self.untitled_count, view, self.restore_saved_views);
                 self.order = vec![fresh.document_id];
                 self.swap_doc(&mut fresh);
                 if self.prefs.default_zoom.is_some() {

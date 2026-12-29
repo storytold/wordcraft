@@ -34,8 +34,18 @@ impl Session {
         Self::with_registry(doc, Arc::new(crate::cmd::registry()))
     }
 
+    /// A session for command-line and headless MCP output. Opening a document
+    /// leaves the layout mode under the caller's control.
+    pub fn headless(doc: Document) -> Self {
+        Self::start_session(doc, Arc::new(crate::cmd::registry()), false)
+    }
+
     /// Initialise session defaults while sharing the immutable command registry with previews.
     pub(super) fn with_registry(doc: Document, registry: Arc<Registry>) -> Self {
+        Self::start_session(doc, registry, true)
+    }
+
+    fn start_session(doc: Document, registry: Arc<Registry>, restore_saved_views: bool) -> Self {
         let DocState {
             doc,
             sel,
@@ -90,8 +100,9 @@ impl Session {
             widened,
             edit_marks,
             go_back_step,
-        } = DocState::new(doc, 1, ViewState::default());
+        } = DocState::new(doc, 1, ViewState::default(), restore_saved_views);
         Session {
+            restore_saved_views,
             doc,
             sel,
             view,
