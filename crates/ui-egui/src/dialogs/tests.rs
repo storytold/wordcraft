@@ -3806,22 +3806,36 @@ fn modify_style_for_new_documents_and_reset() {
     assert!(store.get().is_none(), "Reset deletes it");
 }
 
+struct ReadOnly;
+impl wordcraft_engine::normal_template::NormalStore for ReadOnly {
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    fn save(&self, _: &[u8]) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    fn reset(&self) -> Result<(), String> {
+        Err("read-only".into())
+    }
+}
+
+#[test]
+fn refused_page_defaults_leave_the_confirmation_open() {
+    let (mut app, _) = app_with_template();
+    app.session.normal_store = Some(std::sync::Arc::new(ReadOnly));
+    app.run("layout.margins", json!({"left": 52})).unwrap();
+    let undo = app.session.undo_labels();
+    let mut h = app_harness(app);
+    open_named(&mut h, "layoutSetDefault", json!({}));
+    press(&mut h, "OK");
+    assert!(is_open(h.state(), "layoutSetDefault"));
+    assert_eq!(h.state().session.undo_labels(), undo);
+    assert_eq!(h.state().session.doc.last_section.margin_left, 52.0);
+}
+
 /// A template that can't be saved changes nothing (style, undo, template) and keeps Modify Style open with the edits.
 #[test]
 fn modify_style_for_new_documents_with_a_read_only_template() {
-    use wordcraft_engine::normal_template::NormalStore;
-    struct ReadOnly;
-    impl NormalStore for ReadOnly {
-        fn load(&self) -> Result<Option<Vec<u8>>, String> {
-            Ok(None)
-        }
-        fn save(&self, _: &[u8]) -> Result<(), String> {
-            Err("read-only".into())
-        }
-        fn reset(&self) -> Result<(), String> {
-            Err("read-only".into())
-        }
-    }
     let (mut app, _) = app_with_template();
     app.session.normal_store = Some(std::sync::Arc::new(ReadOnly));
     let mut h = app_harness(app);

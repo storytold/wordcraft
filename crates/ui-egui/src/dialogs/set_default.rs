@@ -110,7 +110,7 @@ impl WordForm for LayoutDefaultForm {
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
         Text::new(Label::from(
-            tl!("Use this section’s margins and page setup for new blank documents? This also saves paper size, orientation, vertical alignment and header and footer settings.")
+            tl!("Use this section’s page setup for new blank documents and imported text and Markdown files? This saves margins, gutter, paper size, orientation, vertical alignment, header and footer distances, and the settings for mirrored margins, first pages and odd and even pages.")
                 .to_string(),
         ))
         .show(ui);
