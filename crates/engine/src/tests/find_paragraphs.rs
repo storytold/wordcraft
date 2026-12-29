@@ -219,6 +219,42 @@ fn tracked_replace_preserves_paragraph_formatting_on_accept_and_reject() {
 }
 
 #[test]
+fn tracked_replace_at_a_paragraph_edge_respects_block_controls() {
+    use wordcraft_doc::InlineObject;
+    use wordcraft_doc::control::{ContentControl, ControlKind, ControlLock};
+    for whole in [false, true] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "Start\n\none\ntwo\nEnd"}));
+        let mut control = ContentControl::new(ControlKind::RichText);
+        control.block = true;
+        control.lock = ControlLock::ContentLocked;
+        s.doc.insert_object(&Pos::body(2, 0), InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+        s.doc.insert_object(&Pos::body(3, 3), InlineObject::ControlEnd, &Default::default()).unwrap();
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        let pattern = if whole { r"(?s)Start.*\nEnd" } else { r"\n\n" };
+        let with = if whole { r"new\ntext" } else { r"\n" };
+        let result = run(&mut s, "edit.replaceAll", json!({"text":pattern,"with":with,"regex":true}));
+        assert_eq!(result["replaced"], 1);
+        run(&mut s, "review.acceptAll", json!({}));
+        assert_eq!(text(&s), if whole { "new\ntext" } else { "Start\none\ntwo\nEnd" });
+        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), usize::from(!whole));
+    }
+}
+
+#[test]
+fn tracked_replace_does_not_keep_a_replaced_section_break() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "first\nsecond"}));
+    s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::default());
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    let result = run(&mut s, "edit.replaceAll", json!({"text":"^b", "with":"^p"}));
+    assert_eq!(result["replaced"], 1);
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(text(&s), "first\nsecond");
+    assert_eq!(s.doc.sections().len(), 1);
+}
+
+#[test]
 fn tracked_replace_changes_only_the_extra_breaks() {
     for (original, insert_middle, with, expected) in [
         ("one\nmiddle\ntwo", false, r"first\nlast", "first\nlast"),
