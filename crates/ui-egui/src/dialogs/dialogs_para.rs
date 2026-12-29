@@ -736,28 +736,34 @@ impl BordersForm {
     fn set_to(&mut self, to: ApplyTo) {
         let was = self.basis.shown(self.to).lines.clone();
         let of_text = |to: ApplyTo| matches!(to, ApplyTo::Paragraph | ApplyTo::Text);
-        let both_text = of_text(self.to) && of_text(to);
+        // Paragraph and Text both show the paragraph's lines.
+        let same = self.to == to || (of_text(self.to) && of_text(to));
         self.to = to;
-        if both_text {
-            // Both show the paragraph's lines.
+        if same {
             return;
         }
         let mine = std::mem::replace(&mut self.para, self.basis.shown(to).lines.clone());
-        if (mine.style, mine.width, &mine.color) != (was.style, was.width, &was.color) {
-            (self.para.style, self.para.width, self.para.color) = (mine.style, mine.width, mine.color);
+        if mine.style != was.style {
+            self.para.style = mine.style;
+        }
+        if mine.width != was.width {
+            self.para.width = mine.width;
+        }
+        if mine.color != was.color {
+            self.para.color = mine.color;
         }
         if (mine.setting, mine.sides, mine.partly) == (was.setting, was.sides, was.partly) {
             return;
         }
         let around = self.around();
         let cells = matches!(around, Around::Cells { .. });
-        self.para.sides = mine.sides;
-        self.para.partly = [false; 6];
         match mine.setting {
+            // Sides ticked one by one: the others stay as `to` has them.
             Setting::Custom => {
-                self.para.sides[BETWEEN] &= around.has(BETWEEN);
-                self.para.sides[INSIDE_V] &= around.has(INSIDE_V);
-                self.para.setting = if self.para.sides.contains(&true) { Setting::Custom } else { Setting::None };
+                let edited = mine.sides.iter().zip(&mine.partly).zip(was.sides.iter().zip(&was.partly)).enumerate();
+                for (side, ((on, _), _)) in edited.filter(|(side, (mine, was))| mine != was && around.has(*side)) {
+                    self.para.set_side(side, *on);
+                }
             }
             Setting::Shadow | Setting::ThreeD if cells => self.para.apply_setting(Setting::Box, around),
             Setting::All if !cells => self.para.apply_setting(Setting::Box, around),
@@ -890,6 +896,15 @@ impl WordForm for BordersForm {
             }
         }
         true
+    }
+
+    fn keep_on_set(&mut self, before: &Self) {
+        self.basis = before.basis.clone();
+        // A new target takes over its own lines and fill, as when it is picked in the dialog.
+        let (to, fill_to) = (self.to, self.fill_to);
+        (self.to, self.fill_to) = (before.to, before.fill_to);
+        self.set_to(to);
+        self.set_fill_to(fill_to);
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
@@ -1072,10 +1087,14 @@ mod tests {
         assert!(f.commands().is_empty());
     }
 
-    /// Opens the dialog on tab `name` with the caret in the first cell of a 2 x 2 table, and a way to press its controls.
-    fn open_in_table(name: &str) -> egui_kittest::Harness<'static, WordApp> {
+    /// Opens the dialog on tab `name` with the caret in the first cell of a table of `rows` rows and 2 columns whose
+    /// borders the `table.borders` calls `borders` made.
+    fn open_in_table(name: &str, rows: usize, borders: &[Value]) -> egui_kittest::Harness<'static, WordApp> {
         let mut app = app_with("");
-        app.run("insert.table", json!({"rows": 2, "cols": 2})).expect("a table is inserted");
+        app.run("insert.table", json!({"rows": rows, "cols": 2})).expect("a table is inserted");
+        for params in borders {
+            app.run("table.borders", params.clone()).expect("the table gets its borders");
+        }
         let mut h = harness(app);
         h.run_steps(2);
         crate::dialogs::open(h.state_mut(), name, &json!({})).expect("the dialog opens");
@@ -1111,7 +1130,7 @@ mod tests {
             ("Table", "Box", [[true, true, false, false], [true, false, false, true], [false, true, true, false], [false, false, true, true]]),
             ("Table", "None", [[false; 4]; 4]),
         ] {
-            let mut h = open_in_table("borders");
+            let mut h = open_in_table("borders", 2, &[]);
             assert_eq!(cell_lines(h.state()), [[true; 4]; 4], "a new table has every line");
             press(&mut h, Role::RadioButton, target);
             press(&mut h, Role::RadioButton, setting);
@@ -1125,7 +1144,9 @@ mod tests {
     /// #2428: a colour picked before "Apply to" goes with the lines the new target has, and doesn't take them off.
     #[test]
     fn a_new_target_keeps_its_lines_and_takes_the_picked_colour() {
-        let mut h = open_in_table("borders");
+        let line = json!({"style": "dashed", "width": 3.0});
+        let all = json!({"top": line, "bottom": line, "left": line, "right": line, "insideH": line, "insideV": line});
+        let mut h = open_in_table("borders", 2, &[json!({"applyTo": "table", "sides": all})]);
         let id = h.state().dialog_host.open_dialogs().pop().expect("the dialog is open").id;
         h.state_mut().dialog_host.get_mut_by_id::<FormHost<BordersForm>>(id).expect("the form is hosted").form_mut().para.color = "C00000".into();
         press(&mut h, egui::accesskit::Role::RadioButton, "Table");
@@ -1133,7 +1154,25 @@ mod tests {
         assert_eq!(cell_lines(h.state()), [[true; 4]; 4]);
         let app = h.state();
         let first = wordcraft_layout::cell_borders(&app.session.doc, the_table(app), 0, 0);
-        assert_eq!([first.top, first.right].map(|x| x.and_then(|x| x.color)), [Rgb::parse("C00000"); 2]);
+        for line in [first.top, first.right].map(Option::unwrap_or_default) {
+            assert_eq!((line.color, line.style, line.width), (Rgb::parse("C00000"), BorderStyle::Dashed, 3.0));
+        }
+    }
+
+    /// #2428: an agent that only turns to another tab or target has edited nothing, so OK changes nothing.
+    #[test]
+    fn a_tab_and_a_target_set_from_outside_change_no_borders() {
+        let mut h = open_in_table("borders", 2, &[]);
+        let (before, undo) = (h.state().session.doc.body.clone(), h.state().session.undo_labels().len());
+        let id = h.state().dialog_host.open_dialogs().pop().expect("the dialog is open").id;
+        let ctx = h.ctx.clone();
+        for (field, value) in [("to", json!("table")), ("fillTo", json!("table")), ("tab", json!(1))] {
+            h.state_mut().dialog_host.set_json_field(&ctx, id, field, value).expect("it is a field");
+        }
+        confirm(&mut h, id);
+        assert!(h.state().dialog_host.is_empty(), "OK closed the dialog");
+        assert_eq!(h.state().session.doc.body, before);
+        assert_eq!(h.state().session.undo_labels().len(), undo, "no command ran");
     }
 
     /// #2428: a caret in a cell opens Shading on Cell, as Home's button shades it, and Table shades every cell.
@@ -1141,7 +1180,7 @@ mod tests {
     fn shading_applies_to_the_cell_or_the_table() {
         use egui::accesskit::Role;
         for (target, shaded) in [(None, 1), (Some("Table"), 4)] {
-            let mut h = open_in_table("shading");
+            let mut h = open_in_table("shading", 2, &[]);
             if let Some(target) = target {
                 press(&mut h, Role::RadioButton, target);
             }
@@ -1161,23 +1200,21 @@ mod tests {
     fn a_rule_under_one_row_survives_an_edit_of_the_tables_other_sides() {
         use egui::accesskit::{Role, Toggled};
         use egui_kittest::kittest::{NodeT as _, Queryable as _};
-        let mut app = app_with("");
-        app.run("insert.table", json!({"rows": 3, "cols": 2})).expect("a table is inserted");
-        app.run("table.borders", json!({"applyTo": "table", "sides": {}})).expect("its lines go");
-        app.run("table.borders", json!({"applyTo": "cells", "sides": {"bottom": {}}})).expect("the first cell gets a rule");
-        let mut h = harness(app);
-        h.run_steps(2);
-        crate::dialogs::open(h.state_mut(), "borders", &json!({})).expect("the dialog opens");
-        h.run_steps(4);
-        press(&mut h, Role::RadioButton, "Table");
-        let inside =
-            h.get_all_by_role_and_label(Role::CheckBox, "Inside Horizontal Border").any(|n| n.accesskit_node().toggled() == Some(Toggled::Mixed));
-        assert!(inside, "the rule shows as mixed");
-        press(&mut h, Role::CheckBox, "Top");
-        press(&mut h, Role::Button, "OK");
-        let lines = cell_lines(h.state());
-        assert_eq!(lines[0], [true, false, true, false], "the new top line and the old rule");
-        assert_eq!(lines[1], [true, false, false, false], "no rule under the second cell");
+        let rule = [json!({"applyTo": "table", "sides": {}}), json!({"applyTo": "cells", "sides": {"bottom": {}}})];
+        // The top line is ticked for the table, or for the cell before the target changes to the table.
+        for first in ["Table", "Cell"] {
+            let mut h = open_in_table("borders", 3, &rule);
+            press(&mut h, Role::RadioButton, first);
+            press(&mut h, Role::CheckBox, "Top");
+            press(&mut h, Role::RadioButton, "Table");
+            let inside =
+                h.get_all_by_role_and_label(Role::CheckBox, "Inside Horizontal Border").any(|n| n.accesskit_node().toggled() == Some(Toggled::Mixed));
+            assert!(inside, "the rule shows as mixed");
+            press(&mut h, Role::Button, "OK");
+            let lines = cell_lines(h.state());
+            assert_eq!(lines[0], [true, false, true, false], "{first}: the new top line and the old rule");
+            assert_eq!(lines[1], [true, false, false, false], "{first}: no rule under the second cell");
+        }
     }
 
     /// #320: what the Tabs dialog answers reaches `para.tabs`: a stop set, a stop cleared, Clear All, and the default

@@ -307,8 +307,12 @@ pub(super) fn fix_caret(s: &mut Session, tp: &Path, r: usize, c: usize) -> CmdRe
 }
 
 pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
+    let whole = applies_to_table(v)?;
     if let Some(sides) = v.get("sides").filter(|x| !x.is_null()) {
-        return super::sides::set(s, sides, applies_to_table(v)?);
+        return super::sides::set(s, sides, whole.unwrap_or(false));
+    }
+    if whole == Some(false) {
+        return Err(CmdError::Params("applyTo `cells` needs `sides`: `kind` sets the whole table's borders".into()));
     }
     let kind = p::str(v, "kind").unwrap_or("all");
     let w = p::f32(v, "width").unwrap_or(0.5).clamp(0.25, 6.0);
@@ -353,14 +357,14 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     })
 }
 
-/// The `applyTo` parameter of `table.borders` (with `sides`) and `table.shading`: whether the whole table is meant
-/// rather than the selected cells, which is the default.
-pub(super) fn applies_to_table(v: &Value) -> Result<bool, CmdError> {
+/// The `applyTo` parameter of `table.borders` and `table.shading`: whether the whole table is meant rather than the
+/// selected cells; `None` when it isn't given.
+pub(super) fn applies_to_table(v: &Value) -> Result<Option<bool>, CmdError> {
     match v.get("applyTo") {
-        None | Some(Value::Null) => Ok(false),
+        None | Some(Value::Null) => Ok(None),
         Some(x) => match x.as_str() {
-            Some("cells") => Ok(false),
-            Some("table") => Ok(true),
+            Some("cells") => Ok(Some(false)),
+            Some("table") => Ok(Some(true)),
             _ => Err(CmdError::Params(format!("unknown applyTo `{x}` (cells|table)"))),
         },
     }

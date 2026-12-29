@@ -108,6 +108,12 @@ pub(super) fn set(s: &mut Session, sides: &Value, whole: bool) -> CmdResult {
     set_block_lines(s, &range, &cells, |(r, c), i, _| wanted.get(&(r, c, i)).copied())
 }
 
+/// Whether the vertically merged cell that cell `c` of row `r` is part of goes on in the next row.
+fn merged_below(t: &Table, r: usize, c: usize) -> bool {
+    let below = t.cell_at_grid(r + 1, t.grid_col(r, c)).and_then(|c| t.rows.get(r + 1)?.cells.get(c));
+    below.is_some_and(|x| x.props.vmerge == wordcraft_doc::props::VMerge::Continue)
+}
+
 /// The lines a block of cells shows, for Borders and Shading.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BlockLines {
@@ -127,21 +133,28 @@ pub fn block_lines(s: &Session, whole: bool) -> Option<BlockLines> {
     let t = s.doc.table(range.story, &range.table)?;
     let cells = block_cells(t, &range);
     let resolved = wordcraft_layout::CellBorders::new(&s.doc, t);
-    // A side shows the cell's own line, or the one a cell across it draws there.
+    let line = |r: usize, c: usize, i: usize| side(&resolved.of(r, c), i).filter(Border::is_visible);
+    // A side shows the cell's own line, or those the cells across it draw there, which can differ.
     let shown = |r: usize, c: usize, i: usize| {
-        let line = |r: usize, c: usize, i: usize| side(&resolved.of(r, c), i).filter(Border::is_visible);
-        line(r, c, i).or_else(|| beside(t, r, c, i, range.cols).into_iter().find_map(|(r, c)| line(r, c, (i + 2) % 4)))
+        let across = || beside(t, r, c, i, range.cols).into_iter().map(|(r, c)| line(r, c, (i + 2) % 4)).collect::<Vec<_>>();
+        match line(r, c, i) {
+            None => Some(across()).filter(|x| !x.is_empty()).unwrap_or_else(|| vec![None]),
+            own => vec![own],
+        }
     };
-    // The line along the sides `i` that are on the block's edge or not, and whether it is there only partly.
+    // Whether a cell has a side `i` on the block's edge (`on_edge`) or inside it. A vertically merged cell has none
+    // between its own rows.
+    let has = |x: &BlockCell, i: usize, on_edge: bool| x.2[i] == on_edge && (on_edge || i != 2 || !merged_below(t, x.0, x.1));
+    // The line along those sides, and whether it is there only partly.
     let along = |i: usize, on_edge: bool| {
-        let sides: Vec<Option<Border>> = cells.iter().filter(|x| x.2[i] == on_edge).map(|x| shown(x.0, x.1, i)).collect();
+        let sides: Vec<Option<Border>> = cells.iter().filter(|x| has(x, i, on_edge)).flat_map(|x| shown(x.0, x.1, i)).collect();
         let first = sides.first().copied().flatten();
         let same = sides.iter().all(|x| look(*x) == look(first));
         (first.filter(|_| same), !same)
     };
     let [top, left, bottom, right, between, inside_v] =
         [(0, true), (1, true), (2, true), (3, true), (2, false), (3, false)].map(|(i, e)| along(i, e));
-    let inside = |i: usize| cells.iter().any(|x| !x.2[i]);
+    let inside = |i: usize| cells.iter().any(|x| has(x, i, false));
     Some(BlockLines {
         lines: Borders { top: top.0, left: left.0, bottom: bottom.0, right: right.0, between: between.0, inside_v: inside_v.0 },
         partly: [top.1, left.1, bottom.1, right.1, between.1, inside_v.1],

@@ -98,6 +98,31 @@ fn the_lines_read_back_are_the_lines_set() {
 }
 
 #[test]
+fn a_line_over_half_of_a_merged_cell_reads_as_partial() {
+    let mut s = doc(None);
+    set(&mut s, "table", &json!({}));
+    crate::cmd::table::select_range(&mut s, StoryRef::Body, &Path(vec![0]), (1, 1), (0, 1)).unwrap();
+    s.run("table.merge", &json!({})).unwrap();
+    // Only the first of the two cells above the merged one draws a line there.
+    let Some(Block::Table(t)) = s.doc.body.get_mut(0).map(Arc::make_mut) else { panic!("the table") };
+    let line = Border { style: BorderStyle::Single, width: 1.0, color: None, space: 0.0 };
+    t.rows[0].cells[0].props.borders.get_or_insert_default().bottom = Some(line);
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 1, 0, 0]), 0));
+    let read = block_lines(&s, false).unwrap();
+    assert!(read.partly[0] && read.lines.top.is_none(), "{read:?}");
+}
+
+#[test]
+fn a_merged_cell_has_no_line_between_its_rows() {
+    let mut s = doc(Some("TableGrid"));
+    crate::cmd::table::select_range(&mut s, StoryRef::Body, &Path(vec![0]), (0, 1), (0, 0)).unwrap();
+    s.run("table.merge", &json!({})).unwrap();
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0));
+    let read = block_lines(&s, false).unwrap();
+    assert_eq!((read.inside, read.lines.between), ([false; 2], None));
+}
+
+#[test]
 fn table_shading_fills_the_whole_table_when_told_to() {
     let fills = |s: &Session| table(s).rows.iter().flat_map(|r| &r.cells).filter(|c| c.props.shading.is_some()).count();
     let mut s = doc(None);
@@ -114,6 +139,8 @@ fn sides_and_apply_to_it_cannot_read_are_refused() {
     for (id, params) in [
         ("table.borders", json!({"sides": 5})),
         ("table.borders", json!({"sides": {"top": {}}, "applyTo": "row"})),
+        ("table.borders", json!({"kind": "all", "applyTo": "row"})),
+        ("table.borders", json!({"kind": "all", "applyTo": "cells"})),
         ("table.shading", json!({"color": "DDEEFF", "applyTo": 1})),
     ] {
         assert!(matches!(s.run(id, &params), Err(CmdError::Params(_))), "{id} {params}");
