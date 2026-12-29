@@ -222,6 +222,8 @@ pub(super) struct Undo {
     pub(super) label: String,
     pub(super) doc: Document,
     pub(super) sel: Selection,
+    /// Body selection saved when this header or footer was opened, before any section merge.
+    pub(super) hf_return: Option<Selection>,
     /// Formatting waiting at the caret (Bold with nothing selected), so Undo takes it back too.
     pub(super) pending: Option<CharProps>,
     /// Where that formatting applies, if Backspace carried it over (`Session::pending_at`).

@@ -133,6 +133,13 @@ impl Session {
         }
     }
 
+    /// Leave an orphaned header or footer, including its equation editing session.
+    pub(super) fn return_from_removed_header(&mut self) {
+        self.hf_section = None;
+        self.math = None;
+        self.sel = self.hf_return.take().unwrap_or_else(|| Selection::caret(self.doc.start_of(StoryRef::Body)));
+    }
+
     /// Make `v` the active document's view. When the document changed since `v` was taken
     /// (another window edited it, or `v` is of another document), its positions are clamped into
     /// the document, what only made sense for the text it was taken from (a column block, a
@@ -189,15 +196,19 @@ impl Session {
             return;
         }
         self.hf_return = hf_return.map(|s| Selection { anchor: self.doc.clamp(&s.anchor), focus: self.doc.clamp(&s.focus) });
-        self.hf_section =
-            (document_id == self.document_id && self.doc.sections().into_iter().map(|(end, _)| end).eq(section_ends)).then_some(hf_section).flatten();
-        // Another window can close or undo the header while this view is parked. Restore its own
-        // body return before clamping the now-missing story into the body.
-        if document_id == self.document_id && in_header_footer && self.doc.story(self.sel.focus.story).is_none() {
-            self.hf_section = None;
-            if let Some(return_selection) = self.hf_return.take() {
-                self.sel = return_selection;
-            }
+        let sections = self.doc.sections();
+        self.hf_section = (document_id == self.document_id && sections.iter().map(|(end, _)| *end).eq(section_ends.iter().copied()))
+            .then_some(hf_section)
+            .flatten();
+        // A section merge in another window can leave an orphaned part in the document.
+        // An unrendered variant that still has an owner remains editable.
+        if document_id == self.document_id
+            && in_header_footer
+            && let StoryRef::Part(id) = self.sel.focus.story
+            && (self.doc.story(self.sel.focus.story).is_none()
+                || (sections.len() < section_ends.len() && crate::cmd::page::hf_owner(&sections, id).is_none()))
+        {
+            self.return_from_removed_header();
         }
         self.typing_open = false;
         self.join_next = false;

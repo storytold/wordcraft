@@ -18594,6 +18594,49 @@ fn section_shrink_returns_to_the_body_when_the_edited_part_loses_its_owner() {
     }
 }
 
+#[test]
+fn parked_header_follows_its_owner_after_a_section_merge() {
+    for survives in [false, true] {
+        let mut s = sectioned_revision(true);
+        let id = s.doc.add_part(wordcraft_doc::PartKind::Header, wordcraft_doc::Document::from_text("First").body);
+        s.doc.section_mut(0).headers.default = Some(id);
+        if !survives {
+            let last = s.doc.add_part(wordcraft_doc::PartKind::Header, wordcraft_doc::Document::from_text("Last").body);
+            s.doc.last_section.headers.default = Some(last);
+        }
+        run(&mut s, "select.text", json!({"text":"Intro"}));
+        let back = s.sel.clone();
+        run(&mut s, "insert.editHeader", json!({"page":0}));
+        let header = s.sel.clone();
+        let parked = s.take_view();
+        run(&mut s, "review.acceptAll", json!({}));
+        s.put_view(parked);
+        assert_eq!(s.sel, if survives { header } else { back });
+    }
+}
+
+#[test]
+fn undo_section_merge_restores_header_return_before_clamping() {
+    let mut s = sectioned_revision(true);
+    let id = s.doc.add_part(wordcraft_doc::PartKind::Header, wordcraft_doc::Document::from_text("First").body);
+    s.doc.section_mut(0).headers.default = Some(id);
+    let last = s.doc.add_part(wordcraft_doc::PartKind::Header, wordcraft_doc::Document::from_text("Last").body);
+    s.doc.last_section.headers.default = Some(last);
+    run(&mut s, "select.text", json!({"text":"Body"}));
+    let back = s.sel.clone();
+    run(&mut s, "insert.editHeader", json!({"page":0}));
+    run(&mut s, "insert.equation", json!({"linear":"x"}));
+    assert!(s.math.is_some());
+    run(&mut s, "review.acceptAll", json!({}));
+    assert!(s.math.is_none());
+    assert_eq!(s.sel.focus.story, StoryRef::Body);
+    assert_ne!(s.sel, back);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.sel.focus.story, StoryRef::Part(id));
+    run(&mut s, "insert.closeHeader", json!({}));
+    assert_eq!(s.sel, back);
+}
+
 /// A hidden default or even header stays open. Also cover a visible header that is
 /// inherited by the following section when the break is removed.
 #[test]

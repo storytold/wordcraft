@@ -425,7 +425,7 @@ impl Session {
         // Keep the standard selection reply in sync with the editor. Other command
         // payloads, such as a count, are independent of the returned selection.
         let reports_selection = crate::cmd::sel_result(self).is_ok_and(|sel| &sel == reply);
-        self.sel = self.hf_return.take().unwrap_or_else(|| Selection::caret(self.doc.start_of(StoryRef::Body)));
+        self.return_from_removed_header();
         self.clamp_selection();
         if reports_selection {
             *result = crate::cmd::sel_result(self);
@@ -621,7 +621,7 @@ impl Session {
         if !self.ime_origin && !no_op && (ime_outcome.content_changed || ime_outcome.state_changed || (!ime_outcome.classified && mutates)) {
             self.pending_ime_application_change = true;
         }
-        if sel_before.focus.story == StoryRef::Body && self.in_header_footer() {
+        if sel_before.focus.story == StoryRef::Body && self.in_header_footer() && !matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
             self.hf_return = Some(sel_before.clone());
         } else if sel_before.focus.story != StoryRef::Body && !self.in_header_footer() {
             // Back in the body: a header or footer entered next starts its own return position
