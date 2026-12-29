@@ -407,6 +407,8 @@ fn native_print_takes_paper_from_the_final_text_page() {
     assert_eq!(app.session.print_layout(false).pages[1].section, 1);
 
     for count in [1, 4] {
+        // #8509 guards the whole submission on this thread. Reading the paper
+        // size must reuse the PDF layout, including when printing multiple pages per sheet.
         let before = Session::output_layout_count();
         app.run("ui.printSubmit", json!({"pages": "2", "markup": false, "pagesPerSheet": count})).unwrap();
         assert_eq!(Session::output_layout_count() - before, 1, "{count} per sheet");
