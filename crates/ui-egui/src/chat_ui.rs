@@ -158,7 +158,11 @@ pub fn track(app: &mut WordApp) {
             }
         }
     }
-    if last != app.collab.chat.seen.1 {
+    // A concurrent send can merge a message before the last one without changing the last id:
+    // compare the whole id set, not only the tail, so the new message still counts as unread.
+    let ids_changed = app.collab.chat.seen_ids.len() != app.session.doc.chat.messages.len()
+        || app.session.doc.chat.messages.iter().any(|m| !app.collab.chat.seen_ids.contains(&m.id));
+    if last != app.collab.chat.seen.1 || ids_changed {
         if !open {
             let me = app.session.chat_user_id();
             let name = my_name(app);
@@ -682,9 +686,10 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
         && !app.collab.chat.draft.is_empty()
         && app.session.active_room().is_some_and(|r| r.document == app.session.document_id())
     {
-        if app.collab.chat.typed_at == 0.0 {
-            let _ = app.session.run("chat.typing", &json!({"typing": true}));
-        }
+        // Announce typing on every nonempty draft change: a leave and rejoin within five seconds
+        // makes a fresh room with `typing: false` while `typed_at` still runs, and the engine
+        // already suppresses an unchanged `chat.typing` value.
+        let _ = app.session.run("chat.typing", &json!({"typing": true}));
         app.collab.chat.typed_at = monotonic_now;
     }
     let mut send = enter;
@@ -756,6 +761,34 @@ mod tests {
         assert!(mentions("@K", "K"));
         assert_eq!(pieces("@K", &k), vec![Piece::Mention("@K")]);
         assert_eq!(pieces("@Boris", &names), vec![Piece::Text("@Boris")], "a longer word is not a prefix mention");
+    }
+
+    fn message(id: &str, author: &str, name: &str, text: &str) -> Message {
+        Message {
+            id: id.into(),
+            author: wordcraft_engine::doc::chat::Author { id: author.into(), name: name.into(), color: "#000000".into() },
+            at: 1,
+            text: Some(text.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_message_merged_before_the_unchanged_tail_still_counts_as_unread() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.session.author = "Ann".into();
+        app.session.prefs.collab_user_id = "u-ann".into();
+        let a = message("aaaaaaaa", "u-bob", "Bob", "first");
+        app.session.doc.chat.messages = vec![a.clone()];
+        track(&mut app);
+        assert_eq!(app.collab.chat.unread, 0);
+        // A concurrent send merges a new message before the existing last one, leaving the tail id
+        // unchanged: the whole id set still differs, so the new message counts as unread.
+        let b = message("bbbbbbbb", "u-bob", "Bob", "@Ann look");
+        app.session.doc.chat.messages = vec![b, a];
+        track(&mut app);
+        assert_eq!(app.collab.chat.unread, 1);
+        assert!(app.collab.chat.flash_until > crate::now_ms(), "the merged mention flashes the button");
     }
 
     #[test]

@@ -483,3 +483,34 @@ fn quit_commits_the_focused_fields_draft_before_asking() {
     host_close(&mut h);
     assert!(h.state().quit_requested && prompt(h.state()).is_none(), "the answered quit is not asked about again");
 }
+
+/// A background Save would leave a document's Visual Basic drafts out of the file, and a
+/// background Close would drop them; both ask the caller to activate the document, while a
+/// forced Close may still discard them.
+#[test]
+fn background_save_and_close_refuse_dirty_vba_drafts() {
+    use crate::dialogs::dialogs_developer::{DevDialog, Editor};
+    use crate::office_dialog::OfficeDialog;
+    let ctx = crate::test_harness::context();
+    let mut a = app();
+    a.windows.single();
+    let first = a.session.document_id();
+    a.dialog = Some(OfficeDialog::Developer(DevDialog::VisualBasic(Editor { dirty: true, document: Some(first), ..Default::default() })));
+    a.run("file.new", json!({})).unwrap();
+    assert!(a.parked.get(&first).is_some_and(|p| p.vba_editor.is_some()), "the dirty editor parks with its document");
+    let path = std::env::temp_dir().join(format!("wordcraft-bg-vba-{}.docx", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    for command in ["file.save", "file.saveAs"] {
+        let r = call(&mut a, &ctx, "engine.execute", json!({"doc": first, "command": command, "params": {"path": path.to_string_lossy()}}));
+        assert_eq!(r["ok"], false, "{command}: {r}");
+        assert!(r["error"].as_str().unwrap().contains("Visual Basic"), "{command}: {r}");
+    }
+    assert!(!path.exists(), "the refused save wrote nothing");
+    let r = call(&mut a, &ctx, "engine.execute", json!({"doc": first, "command": "file.close", "params": {}}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("Visual Basic"), "{r}");
+    assert!(a.session.is_open(first), "the refused close kept the document open");
+    let r = call(&mut a, &ctx, "engine.execute", json!({"doc": first, "command": "file.close", "params": {"force": true}}));
+    assert_eq!(r["ok"], true, "a forced background close discards the drafts: {r}");
+    assert!(!a.session.is_open(first));
+}

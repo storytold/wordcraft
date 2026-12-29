@@ -1263,13 +1263,25 @@ fn take_plugins(args: Vec<OsString>) -> Result<(Vec<OsString>, Vec<PathBuf>), St
 }
 fn main() -> ExitCode {
     wordcraft_engine::malloc_tuning::apply();
-    let (args, plugin_dirs) = match take_plugins(std::env::args_os().skip(1).collect()) {
+    cli(std::env::args_os().skip(1).collect())
+}
+
+/// Runs the command line for `args` (without the program name): the one place the CLI orders its
+/// startup work, so tests can drive a launch without spawning the binary.
+fn cli(args: Vec<std::ffi::OsString>) -> ExitCode {
+    let (args, plugin_dirs) = match take_plugins(args) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("wordcraft-cli: {e}");
             return ExitCode::FAILURE;
         }
     };
+    // A misrouted desktop Nightly bootstrap is refused before any add-in discovery: discovery can
+    // change the stable installation state, which a rejected invocation must leave alone (#8297).
+    if launcher_profile_flag(&args) {
+        eprintln!("wordcraft-cli: --launch-profile and --profile-root are the desktop app's Nightly bootstrap, not a CLI option");
+        return ExitCode::from(2);
+    }
     // A folder the user named must be scanned: don't silently skip a typo or missing path.
     for dir in &plugin_dirs {
         if !dir.is_dir() {
@@ -1281,10 +1293,6 @@ fn main() -> ExitCode {
         if let Err(e) = r {
             eprintln!("wordcraft-cli: add-in {}: {e}", dir.display());
         }
-    }
-    if launcher_profile_flag(&args) {
-        eprintln!("wordcraft-cli: --launch-profile and --profile-root are the desktop app's Nightly bootstrap, not a CLI option");
-        return ExitCode::from(2);
     }
     // The engine logs this, but the command line installs no logger, and it is where a
     // reproducible build runs.

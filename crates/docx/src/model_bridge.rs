@@ -504,7 +504,20 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
     }
     let manifest = doc.passthrough.get(EMBEDDED_PARTS).cloned();
     let custom_xml = doc.passthrough.get("wordcraft:customXml.roots").cloned();
+    // Objects read from the file keep their own relationship targets in `Embedded.refs`, outside
+    // the package manifests: a kept part they name must stay available for their markup to write.
+    let mut object_refs = std::collections::HashSet::new();
+    doc.embedded_objects(&mut |embedded| {
+        for r in &embedded.refs {
+            if !r.external {
+                object_refs.insert(r.target.clone());
+            }
+        }
+    });
     let referenced_elsewhere = |part: &str, ribbon_rel: bool| {
+        if object_refs.contains(part) {
+            return true;
+        }
         let manifest_hit = manifest.as_deref().is_some_and(|m| {
             String::from_utf8_lossy(m).lines().any(|l| {
                 let f: Vec<&str> = l.split('\t').collect();
@@ -723,6 +736,47 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// An embedded object's own relationship target keeps a ribbon part opaque even when no
+    /// package manifest names it: the object's original markup still needs those bytes.
+    #[test]
+    fn an_embedded_ref_keeps_its_targeted_ribbon_part_opaque() {
+        let ribbon = r#"<?xml version="1.0" encoding="UTF-8"?><customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui"><ribbon><tabs><tab id="t" label="T"><group id="g" label="G"><button id="b" label="B" onAction="Module1.Go"/></group></tab></tabs></ribbon></customUI>"#;
+        let mut doc = wordcraft_doc::Document::new();
+        let roots = format!("P\t{}\tcustomUI/original.xml\n", crate::custom_ui::REL_CUSTOM_UI14);
+        doc.passthrough.insert(crate::custom_ui::UNMODELLED_ROOTS.into(), Arc::new(roots.into_bytes()));
+        doc.passthrough.insert("customUI/original.xml".into(), Arc::new(ribbon.as_bytes().to_vec()));
+        let embedded = wordcraft_doc::graphic::Embedded {
+            xml: "<w:object/>".into(),
+            refs: vec![wordcraft_doc::graphic::EmbeddedRef {
+                id: "rId7".into(),
+                kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package".into(),
+                target: "customUI/original.xml".into(),
+                external: false,
+            }],
+        };
+        let mut p = wordcraft_doc::Paragraph::new();
+        p.insert_object(
+            0,
+            wordcraft_doc::InlineObject::Image {
+                media: "word/media/ole.bin".into(),
+                w: 10.0,
+                h: 10.0,
+                alt: String::new(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: Some(Arc::new(embedded)),
+            },
+            &wordcraft_doc::props::CharProps::default(),
+        )
+        .unwrap();
+        doc.body = vec![wordcraft_doc::para_block(p)];
+        take_modelled_parts(&mut doc);
+        assert!(doc.ribbon.is_none(), "the embedded object still needs the ribbon part");
+        assert!(doc.passthrough.contains_key("customUI/original.xml"));
+        assert!(crate::custom_ui::has_kept_ribbon(&doc));
     }
 
     /// A picture frame shape opens as a frame and keeps its own border width.

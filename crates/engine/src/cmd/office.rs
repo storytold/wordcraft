@@ -244,8 +244,11 @@ fn current_id(id: &str, since: usize) -> Option<String> {
         }
         if let Some((a, b)) = id.strip_prefix("r:").and_then(|r| r.split_once('-')) {
             let (Some(mut a), Some(mut b)) = (parse_pos(a), parse_pos(b)) else { return Some(id.to_string()) };
-            let collapsed = a.path == b.path && a.off == b.off;
             for edit in edits {
+                // A deletion can consume the range, making its endpoints equal: recompute the
+                // collapsed state after every edit so a later insertion treats it as one caret
+                // and can never make it name the newly inserted text (#8297).
+                let collapsed = a.path == b.path && a.off == b.off;
                 if let Edit::Text(path, off, delta) = edit {
                     if collapsed {
                         // A caret is one position: both stored endpoints take the start affinity, so an
@@ -1250,19 +1253,23 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
         // instead of letting a later reference name the wrong paragraph (#8297).
         note(Edit::Reset);
         log::debug!("office.sync: a cross-paragraph insert; earlier ids in this sync name nothing");
-    } else if to.off > at.off {
-        if s.doc.settings.track_changes || !text.is_empty() {
-            // Removed bytes may remain as deletion markup, and a replacement consumes the
-            // ranges that named them: shifting ids would name text that is gone or newly
-            // inserted there (#8297).
-            note(Edit::Reset);
-        } else {
-            note(Edit::Text(at.path.clone(), at.off, -((to.off - at.off) as isize)));
-        }
+    } else if to.off > at.off && (s.doc.settings.track_changes || !text.is_empty()) {
+        // Removed bytes may remain as deletion markup, and a replacement consumes the ranges
+        // that named them: shifting ids would name text that is gone or newly inserted there (#8297).
+        note(Edit::Reset);
     }
     if text.is_empty() {
         if at != to {
+            let before_len = para_len(s, &at.path);
             run(s, "text.delete", json!({}))?;
+            if at.path == to.path && !s.doc.settings.track_changes {
+                // Deleting an editable control's whole content restores its placeholder: record
+                // the committed net change, not only the selected bytes removed (#8297).
+                let delta = para_len(s, &at.path) as isize - before_len as isize;
+                if delta != 0 {
+                    note(Edit::Text(at.path.clone(), at.off, delta));
+                }
+            }
         }
     } else {
         // The paste path skips a field end before inserting: record the edit where the text
@@ -1299,6 +1306,11 @@ fn insert_paragraph(s: &mut Session, path: &Path, text: &str, after: bool) -> R<
     // View-only and joining rooms refuse structural changes even when the text is empty.
     if let Some(why) = crate::collab::read_only(s) {
         return Err(OfficeError("AccessDenied", why));
+    }
+    // The structural split bypasses the command checks; an open Markdown Source view still
+    // refuses every document edit, even when the inserted text is empty (#8297).
+    if let Some(why) = crate::cmd::md_source::refusal(s, "text.newParagraph", true) {
+        return Err(OfficeError("AccessDenied", format!("text.newParagraph: {why}")));
     }
     // The structural split bypasses the command checks, so apply the same protection rules.
     let guard = crate::cmd::protect::check_before(s, "text.newParagraph", &json!({})).map_err(|e| OfficeError("AccessDenied", e.to_string()))?;
@@ -1344,10 +1356,16 @@ fn insert_break(s: &mut Session, at: &Pos, kind: &str) -> R<Value> {
         "sectionodd" => "oddPage",
         other => return Err(invalid(format!("`{other}` isn't a break type (Page, Line, SectionNext, SectionContinuous, SectionEven, SectionOdd)"))),
     };
+    // Typing past a field end moves the caret before inserting: the break starts there, not at
+    // the requested offset, so earlier ids at or after the marker shift by only the break bytes (#8297).
+    let insert_at = s.doc.past_field_ends(at);
     select(s, at, at)?;
     run(s, "layout.break", json!({"kind": kind}))?;
-    if matches!(kind, "page" | "textWrapping") && s.sel.focus.path == at.path {
-        note(Edit::Text(at.path.clone(), at.off, (s.sel.focus.off as isize - at.off as isize).max(0)));
+    if matches!(kind, "page" | "textWrapping") && s.sel.focus.path == insert_at.path {
+        let delta = s.sel.focus.off as isize - insert_at.off as isize;
+        if delta > 0 {
+            note(Edit::Text(insert_at.path.clone(), insert_at.off, delta));
+        }
     } else if kind.starts_with("nextPage") || matches!(kind, "continuous" | "evenPage" | "oddPage") {
         // A section break changes the section topology; earlier ids in this sync name nothing,
         // but saved positions in the split paragraph and later ones still move predictably.
@@ -1379,9 +1397,10 @@ fn delete(s: &mut Session, a: &Pos, b: &Pos) -> R<()> {
                 note_topology(s, paras_before, &a.path);
             }
             if same_path {
-                let removed = before_len.saturating_sub(para_len(s, &a.path));
-                if removed > 0 {
-                    note(Edit::Text(a.path.clone(), a.off, -(removed as isize)));
+                // Deleting a control's content can restore its placeholder: record the net change.
+                let delta = para_len(s, &a.path) as isize - before_len as isize;
+                if delta != 0 {
+                    note(Edit::Text(a.path.clone(), a.off, delta));
                 }
             }
         }
@@ -1432,53 +1451,79 @@ fn search(s: &Session, text: &str, opts: &Value) -> R<Value> {
     }
     let match_case = opts.get("matchCase").and_then(Value::as_bool).unwrap_or(false);
     let whole = opts.get("matchWholeWord").and_then(Value::as_bool).unwrap_or(false);
-    // Fold both sides one character at a time: unlike whole-string lowercasing this is
-    // independent of the surrounding text (final sigma), and its byte length may differ from the
-    // original character (#8297).
-    let fold = |t: &str| {
-        if match_case {
-            t.to_string()
-        } else {
-            // Final sigma and medial sigma are one letter here: normalize both sides the same way.
-            t.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
+    // Fold one character at a time: unlike whole-string lowercasing this is independent of the
+    // surrounding text (final sigma), and its byte length may differ from the original character
+    // (#8297). Final sigma and medial sigma are one letter here.
+    let fold_char = |c: char| c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c });
+    let needle: Vec<char> = if match_case { text.chars().collect() } else { text.chars().flat_map(fold_char).collect() };
+    let m = needle.len();
+    // KMP prefix table: the scan over a folded paragraph stays linear even when a long needle
+    // nearly matches at every candidate (#8297).
+    let mut pi = vec![0usize; m];
+    let mut k = 0;
+    for i in 1..m {
+        while k > 0 && needle[i] != needle[k] {
+            k = pi[k - 1];
         }
-    };
-    let needle = fold(text);
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
     let mut items = Vec::new();
     for path in paths(s) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        // Case folding can change byte lengths: fold character by character and take the end
-        // offset from the original character that completed the match (#8297).
         let hay = &p.text;
-        let mut start = 0;
-        while let Some((found, end)) = hay.get(start..).and_then(|rest| {
-            rest.char_indices().find_map(|(i, _)| {
-                let mut acc = String::new();
-                for (j, c) in rest[i..].char_indices() {
-                    acc.push_str(&fold(&c.to_string()));
-                    let end = i + j + c.len_utf8();
-                    if acc == needle {
-                        return Some((i, end));
-                    }
-                    if acc.len() >= needle.len() || !needle.starts_with(&acc) {
-                        break;
-                    }
-                }
-                None
-            })
-        }) {
-            let from = start + found;
-            let to = start + end;
-            let boundary = |i: usize| hay.get(..i).and_then(|h| h.chars().last()).is_none_or(|c| !c.is_alphanumeric());
-            let after = hay.get(to..).and_then(|h| h.chars().next()).is_none_or(|c| !c.is_alphanumeric());
-            if hay.is_char_boundary(to) && (!whole || (boundary(from) && after)) {
-                let (a, b) = (Pos::new(StoryRef::Body, path.clone(), from), Pos::new(StoryRef::Body, path.clone(), to));
-                items.push(json!({"id": range_id(&a, &b), "text": hay.get(from..to).unwrap_or("")}));
-                if items.len() >= MAX_ITEMS {
-                    return Ok(json!({"items": items}));
+        // Fold the paragraph once, keeping each folded character's source byte span so returned
+        // offsets still address the original text.
+        let mut chars = Vec::new();
+        let mut from: Vec<usize> = Vec::new();
+        let mut to: Vec<usize> = Vec::new();
+        if match_case {
+            for (i, c) in hay.char_indices() {
+                chars.push(c);
+                from.push(i);
+                to.push(i + c.len_utf8());
+            }
+        } else {
+            for (i, c) in hay.char_indices() {
+                let end = i + c.len_utf8();
+                for folded in fold_char(c) {
+                    chars.push(folded);
+                    from.push(i);
+                    to.push(end);
                 }
             }
-            start = from + hay.get(from..).and_then(|r| r.chars().next()).map_or(1, char::len_utf8);
+        }
+        let mut j = 0usize;
+        for (i, c) in chars.iter().copied().enumerate() {
+            while j > 0 && c != needle[j] {
+                j = pi[j - 1];
+            }
+            if c == needle[j] {
+                j += 1;
+            }
+            if j == m {
+                let first = i + 1 - m;
+                let last = i;
+                // A match starts and ends on whole source characters, as folding one character at
+                // a time does: one inside another character's multi-character fold is not a match.
+                let starts_char = first == 0 || from[first] != from[first - 1];
+                let ends_char = last + 1 == chars.len() || from[last + 1] != from[last];
+                if starts_char && ends_char {
+                    let (a, b) = (from[first], to[last]);
+                    let boundary = |i: usize| hay.get(..i).and_then(|h| h.chars().last()).is_none_or(|c| !c.is_alphanumeric());
+                    let after = hay.get(b..).and_then(|h| h.chars().next()).is_none_or(|c| !c.is_alphanumeric());
+                    if hay.is_char_boundary(b) && (!whole || (boundary(a) && after)) {
+                        let (pa, pb) = (Pos::new(StoryRef::Body, path.clone(), a), Pos::new(StoryRef::Body, path.clone(), b));
+                        items.push(json!({"id": range_id(&pa, &pb), "text": hay.get(a..b).unwrap_or("")}));
+                        if items.len() >= MAX_ITEMS {
+                            return Ok(json!({"items": items}));
+                        }
+                    }
+                }
+                j = pi[j - 1];
+            }
         }
     }
     Ok(json!({"items": items}))
@@ -1506,6 +1551,18 @@ fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -
                 Some(v) => v.to_string(),
                 None => String::new(),
             };
+            // An empty write clears a nonempty selection and leaves a collapsed selection alone:
+            // `edit.pasteText` refuses empty text as an empty clipboard (#8297).
+            if text.is_empty() {
+                let (a, b) = s.sel.ordered();
+                if a != b {
+                    on_range(s, &a, &b, "text.delete", json!({}))?;
+                    if a.story == StoryRef::Body && b.story == StoryRef::Body {
+                        note(Edit::Reset);
+                    }
+                }
+                return Ok(Value::Null);
+            }
             let mut before = s.sel.clone();
             if let Some(r) = s.doc.control_at(&before.anchor)
                 && r.control.showing_placeholder
@@ -1524,7 +1581,7 @@ fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -
                     // A replacement (or a new paragraph) can make an earlier range name different
                     // text; reject it rather than shifting only its endpoints (#8297).
                     note(Edit::Reset);
-                } else if !text.is_empty() {
+                } else {
                     let start = if before.anchor == before.focus && s.sel.focus.path == paste_at.path && s.sel.focus.off >= text.len() {
                         Pos { off: s.sel.focus.off - text.len(), ..s.sel.focus.clone() }
                     } else {

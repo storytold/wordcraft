@@ -18,6 +18,24 @@ fn the_launcher_profile_bootstrap_is_refused_in_both_forms() {
     }
 }
 
+/// A misrouted Nightly bootstrap is rejected before `--plugin` folders are scanned, so plugin
+/// discovery never changes installation state on an invocation that isn't the CLI.
+#[test]
+fn the_launcher_bootstrap_is_refused_before_loading_add_ins() {
+    let id = "org.wordcraft.test-nightly-order";
+    let dir = std::env::temp_dir().join(format!("wordcraft-nightly-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = serde_json::json!({"id": id, "name": "Nightly order test", "apps": ["wordcraft"], "run": {"command": "./not-started"}});
+    std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+    let argv: Vec<OsString> = ["--launch-profile", "nightly-v1", "--plugin", dir.to_str().unwrap()].into_iter().map(OsString::from).collect();
+    let _ = cli(argv);
+    let loaded = wordcraft_plugin::get(id).is_some();
+    wordcraft_plugin::unload(id);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!loaded, "the Nightly bootstrap was refused before the add-in folder was discovered and loaded");
+}
+
 fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).into()).collect()
 }

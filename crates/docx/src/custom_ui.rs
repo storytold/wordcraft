@@ -258,11 +258,9 @@ pub fn write(r: &Ribbon) -> String {
                         let _ = write!(x, " {k}=\"{}\"", esc_attr(v));
                     }
                 }
-                let action = if let Some(provider) = &b.provider {
-                    format!("craft:{provider}!{}", b.on_action.rsplit('!').next().unwrap_or(&b.on_action))
-                } else {
-                    b.on_action.clone()
-                };
+                // Keep the stored macro name whole, qualifiers included: a plugin binding adds
+                // only the provider prefix, and reading it back strips that one prefix.
+                let action = if let Some(provider) = &b.provider { format!("craft:{provider}!{}", b.on_action) } else { b.on_action.clone() };
                 let _ = write!(x, " onAction=\"{}\"/>", esc_attr(&action));
             }
             x.push_str("</group>");

@@ -689,6 +689,41 @@ impl Document {
         out
     }
 
+    /// Every embedded object's source record ([`crate::graphic::Embedded`]) in the document: the
+    /// body, every secondary part, note separators, glossary entries, and objects nested in groups.
+    /// Objects in text boxes are found through their part story.
+    pub fn embedded_objects(&self, f: &mut dyn FnMut(&crate::graphic::Embedded)) {
+        let separators = [&self.footnote_separators, &self.endnote_separators]
+            .into_iter()
+            .flat_map(|s| [&s.separator, &s.continuation_separator, &s.continuation_notice])
+            .flatten();
+        let stories = std::iter::once(&self.body)
+            .chain(self.parts.values().map(|p| &p.blocks))
+            .chain(self.glossary.iter().map(|g| &g.blocks))
+            .chain(separators);
+        for blocks in stories {
+            for b in blocks {
+                edit::each_para(b, 0, &mut |p| {
+                    for o in &p.objects {
+                        let mut todo: Vec<&InlineObject> = vec![o];
+                        while let Some(obj) = todo.pop() {
+                            match obj {
+                                InlineObject::Image { ole: Some(e), .. } => f(e),
+                                InlineObject::Graphic { graphic, .. } => {
+                                    if let Some(e) = &graphic.source {
+                                        f(e);
+                                    }
+                                }
+                                InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     /// Every inline object in reading order: the body's, with each text box's objects where the
     /// box is (nested boxes too, within a [`BoxBudget`]).
     pub fn objects_in_reading_order(&self, f: &mut dyn FnMut(&InlineObject)) {

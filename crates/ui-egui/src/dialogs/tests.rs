@@ -83,6 +83,23 @@ fn focused_text(h: &egui_kittest::Harness<'_, WordApp>) -> String {
         .unwrap_or_default()
 }
 
+/// With a dirty Visual Basic editor open, another dialog does not open and `open` answers `None`
+/// rather than reporting a dialog that never opened; the editor is preserved.
+#[test]
+fn a_dirty_vba_editor_blocks_other_dialogs_without_claiming_they_opened() {
+    use crate::dialogs::dialogs_developer::{DevDialog, Editor};
+    use crate::office_dialog::OfficeDialog;
+    let mut app = app_with("Body");
+    let doc = app.session.document_id();
+    app.dialog = Some(OfficeDialog::Developer(DevDialog::VisualBasic(Editor { dirty: true, document: Some(doc), ..Default::default() })));
+    for name in ["addIns", "vbaMacros", "visualBasic", "ribbonButtons", "collabShare"] {
+        assert_eq!(super::open(&mut app, name, &json!({})), None, "{name} did not open");
+        assert!(matches!(&app.dialog, Some(OfficeDialog::Developer(DevDialog::VisualBasic(e))) if e.dirty), "{name}: the dirty editor stays open");
+    }
+    let r = app.run("ui.dialog", json!({"name": "addIns"})).unwrap();
+    assert_eq!(r, json!({"dialog": null}), "the command reports no dialog opened");
+}
+
 /// Opens the named dialog through the name table and lets it show.
 fn open_named(h: &mut egui_kittest::Harness<'_, WordApp>, name: &str, params: Json) -> DialogId {
     let opened = super::open(h.state_mut(), name, &params);

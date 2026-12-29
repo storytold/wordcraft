@@ -522,3 +522,131 @@ fn a_failed_deferred_save_keeps_the_chat_sent_after_the_sync() {
     assert!(s.dirty, "the kept chat message is an unsaved change");
     drop(a);
 }
+
+fn range(id: &Value) -> Value {
+    json!([{"p": "document"}, {"m": "getRangeById", "a": [id]}])
+}
+
+#[test]
+fn a_consumed_range_stays_empty_instead_of_naming_later_inserted_text() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000c1", "ReadWriteDocument");
+    let mut s = session("ABCDE");
+    let r = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "load", "path": range(&json!("r:0:1-0:3")), "props": ["id", "text"]},
+            {"op": "call", "path": range(&json!("r:0:1-0:3")), "method": "insertText", "args": ["", "Replace"]},
+            {"op": "call", "path": range(&json!("r:0:1-0:1")), "method": "insertText", "args": ["X", "Replace"]},
+            {"op": "load", "path": range(&json!({"result": 0})), "props": ["text"]},
+        ]),
+    );
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "AXDE");
+    assert_eq!(r[0]["id"], "r:0:2-0:2", "the consumed range stays an empty range at the edit point");
+    assert_eq!(r[3]["text"], "", "the reply id never names the newly inserted X");
+}
+
+#[test]
+fn deleting_a_controls_content_records_the_restored_placeholder() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000c2", "ReadWriteDocument");
+    let mut s = session("abc");
+    s.run("select.text", &json!({"text": "abc"})).unwrap();
+    s.run("developer.plainText", &json!({"tag": "field", "title": "Field"})).unwrap();
+    s.run("developer.properties", &json!({"control": "field", "placeholder": "Pick a name"})).unwrap();
+    let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let n = p.len();
+    p.insert_text(n, "XYZ", &wordcraft_doc::props::CharProps::default()).unwrap();
+    let r = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "call", "path": body(), "method": "search", "args": ["XYZ"]},
+            {"op": "call", "path": range(&json!("r:0:3-0:6")), "method": "insertText", "args": ["", "Replace"]},
+        ]),
+    );
+    let placeholder = "Pick a name";
+    let expected_from = 3 + placeholder.len() + 3;
+    assert_eq!(
+        r[0]["items"][0]["id"],
+        format!("r:0:{expected_from}-{}", expected_from + 3),
+        "the earlier range after the control shifts by the placeholder's bytes, not just -3"
+    );
+    assert_eq!(r[0]["items"][0]["text"], "XYZ");
+    assert!(s.doc.plain_text(StoryRef::Body).contains(placeholder), "the placeholder came back");
+}
+
+#[test]
+fn office_structural_insertion_is_refused_while_markdown_source_is_open() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000c3", "ReadWriteDocument");
+    let mut s = Session::new(crate::io::open_bytes("a.md", b"# Title\n\nBody\n").unwrap());
+    s.path = Some(std::path::PathBuf::from("/tmp/wordcraft-office-md-source.md"));
+    s.run("view.markdownSource", &json!({})).unwrap();
+    assert!(s.md_source.is_some());
+    let before = s.doc.plain_text(StoryRef::Body);
+    let e = sync(&mut s, &a, json!([{"op": "call", "path": body(), "method": "insertParagraph", "args": ["", "End"]}])).unwrap_err();
+    assert_eq!(e["code"], "AccessDenied", "{e}");
+    assert!(e["message"].as_str().unwrap().contains("leave Markdown Source first"), "{e}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before, "the refused insertion changed nothing");
+    ok(&mut s, &a, json!([{"op": "load", "path": body(), "props": ["text"]}]));
+}
+
+#[test]
+fn a_break_before_a_field_end_records_only_the_inserted_bytes() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000c4", "ReadWriteDocument");
+    let mut d = Document::from_text("ABCD");
+    let c = wordcraft_doc::props::CharProps::default();
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(2, wordcraft_doc::InlineObject::FieldEnd, &c).unwrap();
+    let mut s = Session::new(d);
+    let r = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "call", "path": body(), "method": "search", "args": ["CD"]},
+            {"op": "call", "path": range(&json!("r:0:2-0:2")), "method": "insertBreak", "args": ["Line", "Before"]},
+        ]),
+    );
+    assert_eq!(r[0]["items"][0]["id"], "r:0:6-0:8", "only the break's own byte shifts the id after the field end");
+    assert_eq!(r[0]["items"][0]["text"], "CD");
+}
+
+#[test]
+fn search_folds_unicode_offsets_and_overlapping_matches() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000c5", "ReadWriteDocument");
+    let mut s = session("İx aaa");
+    let r = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "call", "path": body(), "method": "search", "args": ["i\u{307}", {"matchCase": false}]},
+            {"op": "call", "path": body(), "method": "search", "args": ["aa", {"matchCase": true}]},
+        ]),
+    );
+    assert_eq!(r[0]["items"][0]["id"], "r:0:0-0:2", "the folded two-character match covers the original character");
+    assert_eq!(r[0]["items"][0]["text"], "İ");
+    let hits: Vec<&str> = r[1]["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(hits, ["r:0:4-0:6", "r:0:5-0:7"], "overlapping matches keep their original offsets");
+    // A long near miss stays linear and finds nothing.
+    let long = "a".repeat(8192);
+    let mut s = session(&long);
+    let needle = format!("{}b", "a".repeat(254));
+    let r = ok(&mut s, &a, json!([{"op": "call", "path": body(), "method": "search", "args": [needle]}]));
+    assert!(r[0]["items"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn an_empty_selected_text_write_clears_only_a_nonempty_selection() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000c6", "ReadWriteDocument");
+    let mut s = session("Hello");
+    s.run("select.text", &json!({"text": "ell"})).unwrap();
+    let r = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "call", "path": [{"p": "document"}], "method": "setSelectedData", "args": [""]},
+            {"op": "call", "path": [{"p": "document"}], "method": "getSelectedData", "args": ["text"]},
+            {"op": "call", "path": [{"p": "document"}], "method": "setSelectedData", "args": [""]},
+        ]),
+    );
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ho");
+    assert_eq!(r[1], "", "the selection is collapsed at the deletion point and left alone by the second write");
+}

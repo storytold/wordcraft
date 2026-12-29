@@ -114,6 +114,35 @@ fn a_ribbon_of_macro_buttons_is_modelled_and_round_trips() {
     assert_eq!(back.ribbon, doc.ribbon, "the ribbon survives a round trip");
 }
 
+/// A plugin-bound button keeps its stored macro name, including a `!` qualifier, through a save
+/// and reopen: the provider binding is added only around it.
+#[test]
+fn a_provider_button_keeps_the_whole_stored_macro_name() {
+    let mut doc = Document::new();
+    doc.ribbon = Some(Ribbon {
+        tabs: vec![RibbonTab {
+            id: "t".into(),
+            label: "Tools".into(),
+            groups: vec![RibbonGroup {
+                id: "g".into(),
+                label: "Macros".into(),
+                buttons: vec![RibbonButton {
+                    id: "b".into(),
+                    label: "Go".into(),
+                    on_action: "Project!Module.Go".into(),
+                    provider: Some("acme.addin".into()),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        }],
+    });
+    let files = unzip(&wordcraft_docx::write(&doc).unwrap());
+    let xml = text(&files, "customUI/customUI14.xml");
+    assert!(xml.contains("onAction=\"craft:acme.addin!Project!Module.Go\""), "{xml}");
+    assert_eq!(wordcraft_docx::read(&zip_back(&files)).unwrap().ribbon, doc.ribbon);
+}
+
 fn zip_back(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     let entries: Vec<(&str, Vec<u8>)> = files.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     zip(&entries)

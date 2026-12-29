@@ -205,6 +205,24 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
             if id.starts_with("ui.") {
                 return err(format!("`{id}` works on the window: make the document active first (view.switchWindows {{\"id\": {doc}}})"));
             }
+            // A background Save would write the committed module source without this document's
+            // Visual Basic drafts; a background Close would drop them. Neither can commit an
+            // editor belonging to a document that isn't active, so ask the caller to activate it.
+            let vba_doc = if id == "file.closeDocument" { params.get("id").and_then(Value::as_u64).unwrap_or(doc) } else { doc };
+            if app.vba_drafts_remain(vba_doc) {
+                let activate = format!("make it active first (view.switchWindows {{\"id\": {vba_doc}}})");
+                match id {
+                    "file.save" | "file.saveAs" => {
+                        return err(format!("document {vba_doc} has unsaved Visual Basic drafts: {activate} to save them, then save again"));
+                    }
+                    "file.close" | "file.closeDocument" if params.get("force").and_then(Value::as_bool) != Some(true) => {
+                        return err(format!(
+                            "document {vba_doc} has unsaved Visual Basic drafts: {activate} to save them, or pass {{\"force\": true}} to discard them"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
             // Close, with the same guard as the window's: unsaved changes need `force`.
             if id == "file.close" {
                 if let Some(e) = close_refused_for(app, doc, &params) {

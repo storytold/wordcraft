@@ -62,9 +62,13 @@ impl WordApp {
         // draft the document refused is not in it: fall through to the unsaved-work guard.
         // The host saves or closes the document as it stands: its Visual Basic drafts are part of
         // it, so they are written (or refused) before the host is told (#8297).
+        // Only the host-owned document's Close commits drafts before the host hook: another
+        // document uses its ordinary Close, its Save / Don't Save / Cancel prompt and `force`.
+        let host_owned = self.services.host.is_some() && self.services.host_document == Some(self.session.document_id());
+        let host_commit = if id == "file.save" { self.services.host.is_some() } else { host_owned };
         if refused.is_none()
             && matches!(id, "file.save" | "file.close")
-            && self.services.host.is_some()
+            && host_commit
             && let Err(e) = self.commit_vba_drafts()
         {
             self.status(e.clone());
@@ -182,9 +186,12 @@ impl WordApp {
         let password_retry = id == "file.open" && params.get("password").is_some();
         let deferred = if password_retry
             && let Some(path) = open_path.as_deref()
-            && self.plugin_open.iter().filter(|d| d.path == path).count() == 1
-            && let Some(i) = self.plugin_open.iter().position(|d| d.path == path)
-        {
+            && let Some(i) = match params.get("pluginOpenRequest").and_then(Value::as_u64) {
+                Some(request) => self.plugin_open.iter().position(|d| d.request == request && d.path == path),
+                None => (self.plugin_open.iter().filter(|d| d.path == path).count() == 1)
+                    .then(|| self.plugin_open.iter().position(|d| d.path == path))
+                    .flatten(),
+            } {
             Some((i, self.plugin_open.remove(i)))
         } else {
             None
@@ -1535,4 +1542,71 @@ fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
 /// replace only an untouched blank document, which has nothing to lose).
 pub(crate) fn discards_document(id: &str, _params: &Value) -> bool {
     id == "file.close"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialogs::dialogs_developer::{DevDialog, Editor};
+    use crate::office_dialog::OfficeDialog;
+    use wordcraft_engine::Session;
+
+    /// Two deferred opens of one protected file: a retry carrying its request id completes its
+    /// own deferred dialog and removes only that entry.
+    #[test]
+    fn a_password_retry_completes_the_deferred_open_it_names() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-deferred-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("locked.docx");
+        let mut saved = Session::new(wordcraft_doc::Document::from_text("Locked away"));
+        saved.run("file.save", &json!({"path": path.to_string_lossy(), "password": "sesame"})).unwrap();
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Open")), crate::Services::default());
+        let open = |title: &str| {
+            json!({
+                "open": {"path": path.to_string_lossy()},
+                "dialog": {"title": title, "kind": "message", "command": "go"}
+            })
+        };
+        let _ = crate::plugin_ui::after_run(&mut app, "org.wordcraft.deferred-test", &open("First"));
+        let _ = crate::plugin_ui::after_run(&mut app, "org.wordcraft.deferred-test", &open("Second"));
+        assert_eq!(app.plugin_open.len(), 2, "both opens wait on their password");
+        let (first, second) = (app.plugin_open[0].request, app.plugin_open[1].request);
+        let r = app.execute("file.open", json!({"path": path.to_string_lossy(), "password": "sesame", "pluginOpenRequest": first}));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(app.plugin_open.len(), 1, "only the retried request is removed");
+        assert_eq!(app.plugin_open[0].request, second);
+        let Some(OfficeDialog::Plugin(d)) = &app.dialog else { panic!("the first deferred dialog shows") };
+        assert_eq!(d.dialog.title, "First");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A document the host doesn't own closes through its ordinary Save / Don't Save / Cancel
+    /// prompt and forced close; its dirty VBA draft no longer blocks the pre-delegation commit.
+    #[test]
+    fn a_non_host_documents_close_shows_its_prompt_and_can_be_forced() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Host")), crate::Services::default());
+        app.windows.single();
+        app.services.host = Some(Box::new(|_| {}));
+        let host = app.session.document_id();
+        app.services.host_document = Some(host);
+        app.run("file.new", json!({})).unwrap();
+        let other = app.session.document_id();
+        assert_ne!(other, host);
+        app.dialog = Some(OfficeDialog::Developer(DevDialog::VisualBasic(Editor {
+            modules: vec![("Module1".into(), "module".into(), "old".into())],
+            current: 0,
+            dirty: true,
+            text: "new".into(),
+            document: Some(other),
+            ..Default::default()
+        })));
+        let r = app.run("file.close", json!({}));
+        assert!(r.is_ok(), "ordinary Close is not blocked by the non-host document's VBA draft: {r:?}");
+        assert!(app.closing.is_some(), "Close shows its Save / Don't Save / Cancel prompt");
+        let r = app.run("ui.saveChanges", json!({"answer": "dontSave"}));
+        assert!(r.is_ok(), "Don't Save closes the document: {r:?}");
+        assert!(!app.session.is_open(other), "the forced close closed the non-host document");
+        assert!(app.session.is_open(host));
+    }
 }

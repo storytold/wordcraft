@@ -672,7 +672,7 @@ impl WordApp {
     /// `file.close` with `save: true`: save the shown document if it has unsaved work. `Some` is
     /// the reply when the save finishes later (the browser's picker). A document with no file
     /// to write has nowhere to save without asking, so that is an error, not a prompt.
-    fn vba_drafts_remain(&self, doc: u64) -> bool {
+    pub(crate) fn vba_drafts_remain(&self, doc: u64) -> bool {
         let current = matches!(
             &self.dialog,
             Some(crate::office_dialog::OfficeDialog::Developer(crate::dialogs::dialogs_developer::DevDialog::VisualBasic(e)))

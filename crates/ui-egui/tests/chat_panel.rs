@@ -152,3 +152,55 @@ fn chat_button_panel_and_unread_count() {
     assert!(h.query_by_label("Bob is typing…").is_some(), "who's typing");
     assert!(h.query_by_label("Hi there").is_some());
 }
+
+/// Typing after leaving and rejoining a room within five seconds is announced in the new room:
+/// the rejoin creates a room with `typing: false` while the timer from the old one still runs.
+#[test]
+fn typing_is_announced_again_after_leaving_and_rejoining() {
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.session.author = "Ann Lee".into();
+    a.session.run("text.insert", &json!({"text": "Shared words"})).unwrap();
+    a.session.collab_serve_in_memory(TRANSPORT);
+    a.run(
+        "collab.join",
+        json!({"plugin": TRANSPORT, "room": "fake:a", "mode": "share", "user": {"id": "u-ann", "name": "Ann Lee", "color": "#3B7DD8"}}),
+    )
+    .unwrap();
+    let mut h = harness(a);
+    h.app_steps(3);
+    let mut b = Session::new(wordcraft_doc::Document::new());
+    b.collab_serve_in_memory(TRANSPORT);
+    b.run("collab.join", &json!({"plugin": TRANSPORT, "room": "fake:b", "mode": "join", "user": {"id": "u-bob", "name": "Bob", "color": "#D8513B"}}))
+        .unwrap();
+    let mut now = wordcraft_ui_egui::now_ms() as u64;
+    exchange(&mut h, &mut b, &mut now);
+    h.get_by_label("Chat").click();
+    h.app_steps(3);
+    assert!(h.state().session.view.chat_pane);
+
+    h.get_by_label("Write a message").click();
+    h.app_steps(2);
+    h.get_by_label("Write a message").focus();
+    h.app_steps(1);
+    h.get_by_label("Write a message").type_text("a");
+    h.app_steps(1);
+    exchange(&mut h, &mut b, &mut now);
+    assert!(b.chat_typing_names().contains(&"Ann Lee".to_string()), "the first room shows Ann typing");
+
+    h.state_mut().run("collab.leave", json!({})).unwrap();
+    h.state_mut()
+        .run(
+            "collab.join",
+            json!({"plugin": TRANSPORT, "room": "fake:a", "mode": "share", "user": {"id": "u-ann", "name": "Ann Lee", "color": "#3B7DD8"}}),
+        )
+        .unwrap();
+    exchange(&mut h, &mut b, &mut now);
+    assert!(b.chat_typing_names().is_empty(), "the rejoined room starts with nobody typing");
+
+    h.get_by_label("Write a message").focus();
+    h.app_steps(1);
+    h.get_by_label("Write a message").type_text("b");
+    h.app_steps(1);
+    exchange(&mut h, &mut b, &mut now);
+    assert!(b.chat_typing_names().contains(&"Ann Lee".to_string()), "typing in the rejoined room is announced again");
+}

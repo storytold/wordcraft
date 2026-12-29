@@ -522,9 +522,19 @@ fn record_macro(s: &mut Session, v: &Value) -> CmdResult {
     {
         // A previous call committed the project but failed only on the deferred disk save:
         // retry that save before finalizing, without appending the same procedure twice.
-        if let Err(e) = s.run("file.save", &json!({})) {
-            s.status = format!("the macro ran, but its save failed: {e}");
-            return Err(CmdError::Failed(format!("the macro ran, but its save failed: {e}")));
+        match s.run("file.save", &json!({})) {
+            Ok(v) if v.get("saved").and_then(Value::as_bool) == Some(false) => {
+                // A pathless save queues Save As instead of writing; the recording stays active
+                // until that save actually completes so stopping again can retry it (#8297).
+                let msg = "the macro ran, but the document isn't saved yet: finish Save As first";
+                s.status = msg.to_string();
+                return Err(CmdError::Failed(msg.into()));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                s.status = format!("the macro ran, but its save failed: {e}");
+                return Err(CmdError::Failed(format!("the macro ran, but its save failed: {e}")));
+            }
         }
         // Finalized by Session::run only after collaboration validation and any deferred save.
         return Ok(json!({"recording": false, "module": module, "source": source, "steps": steps.len()}));
@@ -582,5 +592,55 @@ mod tests {
         let err = host_call(&mut s, "test", "host/vbaProject/set", &json!({"base64": "AAAA"})).unwrap_err();
         assert!(err.message.contains("protection"), "{err:?}");
         assert!(!s.doc.passthrough.contains_key(wordcraft_docx::VBA_PROJECT_PART));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_save_as_keeps_the_macro_recording() {
+        const PLUGIN: &str = "org.wordcraft.test-record-save-pending";
+        let dir = std::env::temp_dir().join(format!("wordcraft-record-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                wordcraft_plugin::unload(PLUGIN);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let script = dir.join("serve.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([^,}]*\),.*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *macros/record*) printf '{"jsonrpc":"2.0","id":%s,"result":{"source":"Sub Go()\\r\\nEnd Sub"}}\n' "$id" ;;
+    *macros/modules*) printf '{"jsonrpc":"2.0","id":%s,"result":{"modules":[{"name":"Module1","kind":"module","source":"Sub Go()\\r\\nEnd Sub"}]}}\n' "$id" ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest = json!({
+            "id": PLUGIN, "name": "Record save pending test", "apps": ["wordcraft"], "macros": {"language": "VBA"},
+            "run": {"command": script}
+        });
+        std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Body"));
+        s.run("plugins.load", &json!({"path": dir})).unwrap();
+        s.recording = Some((String::new(), vec![("text.insert".into(), json!({"text": "hi"}))]));
+        let err = s
+            .run("developer.recordMacro", &json!({"stop": true, "module": "Module1", "plugin": PLUGIN}))
+            .expect_err("a pathless document queues Save As instead of saving");
+        assert!(err.to_string().contains("Save As") || err.to_string().contains("saved"), "{err}");
+        assert!(s.recording.is_some(), "the recording stays active while Save As is incomplete");
     }
 }

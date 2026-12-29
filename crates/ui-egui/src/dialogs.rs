@@ -103,15 +103,17 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         // The dialogs that keep their own window: the framework's host doesn't carry their titles
         // (an add-in's is the add-in's). [`crate::office_dialog::show`] draws the open one.
         "addIns" => {
+            // A dirty Visual Basic editor stays open and the requested dialog does not open:
+            // `open` answers `None` for "nothing opened", not the preserved editor's id.
             if app.dialog.as_ref().is_some_and(|d| d.dirty_vba()) {
-                return app.dialog.as_ref().map(|d| crate::office_dialog::id(d.name()));
+                return None;
             }
             app.dialog = Some(crate::office_dialog::OfficeDialog::AddIns);
             Some(crate::office_dialog::id(name))
         }
         "vbaMacros" | "visualBasic" | "macroSecurity" | "ribbonButtons" => {
             if app.dialog.as_ref().is_some_and(|d| d.dirty_vba()) {
-                return app.dialog.as_ref().map(|d| crate::office_dialog::id(d.name()));
+                return None;
             }
             dialogs_developer::open(name, app).map(|d| {
                 app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(d));
@@ -120,7 +122,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         }
         "collabShare" => {
             if app.dialog.as_ref().is_some_and(|d| d.dirty_vba()) {
-                return app.dialog.as_ref().map(|d| crate::office_dialog::id(d.name()));
+                return None;
             }
             app.dialog = Some(crate::office_dialog::OfficeDialog::Share(crate::collab_ui::ShareDialog::new(app, false)));
             Some(crate::office_dialog::id(name))

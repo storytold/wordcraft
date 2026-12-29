@@ -455,10 +455,14 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
             let mut rest = std::mem::take(&mut e.parked);
             let mut index = 0;
             let mut failure = None;
+            let mut skipped = Vec::new();
             while index < rest.len() {
                 let (name, source) = rest[index].clone();
                 match module_removed_while_parked(app, &e, &name) {
                     Ok(true) => {
+                        // Keep the parked draft (never recreate a removed module implicitly), but
+                        // the Save did not commit it: report an incomplete commit, not success.
+                        skipped.push(name);
                         index += 1;
                         continue;
                     }
@@ -484,6 +488,12 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
             if let Some(err) = failure {
                 return Err(err);
             }
+            if !skipped.is_empty() {
+                let what = if skipped.len() == 1 { format!("module {}", skipped[0]) } else { format!("modules {}", skipped.join(", ")) };
+                return Err(format!(
+                    "{what} was removed outside this editor: its parked draft was kept and not saved; select the draft and choose Save to recreate the module"
+                ));
+            }
             if committed {
                 e.error = None;
             }
@@ -495,6 +505,75 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
         app.dialog = Some(dialog);
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::office_dialog::OfficeDialog;
+
+    /// A parked draft whose module was removed outside the editor is kept (never recreated
+    /// implicitly), and the Save is reported as an incomplete commit instead of Ok.
+    #[test]
+    fn a_removed_modules_parked_draft_makes_save_an_incomplete_commit() {
+        const PLUGIN: &str = "org.wordcraft.test-vba-save-drafts";
+        let dir = std::env::temp_dir().join(format!("wordcraft-vba-save-drafts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                wordcraft_plugin::unload(PLUGIN);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let script = dir.join("serve.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+mods="$1"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([^,}]*\),.*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *macros/modules*) printf '{"jsonrpc":"2.0","id":%s,"result":{"modules":%s}}\n' "$id" "$(cat "$mods")" ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let modules = dir.join("modules.json");
+        std::fs::write(&modules, r#"[{"name":"Keep","kind":"module","source":"kept old source"}]"#).unwrap();
+        let manifest = json!({
+            "id": PLUGIN, "name": "VBA save drafts test", "apps": ["wordcraft"], "macros": {"language": "VBA"},
+            "run": {"command": script, "args": [modules]}
+        });
+        std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+        wordcraft_plugin::load(&dir).unwrap();
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body")), crate::Services::default());
+        let doc = app.session.document_id();
+        app.dialog = Some(OfficeDialog::Developer(DevDialog::VisualBasic(Editor {
+            modules: vec![("Keep".into(), "module".into(), "kept old source".into()), ("Gone".into(), "module".into(), "gone old source".into())],
+            current: 0,
+            parked: vec![("Keep".into(), "keep new source".into()), ("Gone".into(), "gone new source".into())],
+            parked_baselines: vec![("Keep".into(), Some("kept old source".into())), ("Gone".into(), Some("gone old source".into()))],
+            document: Some(doc),
+            plugin: Some(PLUGIN.into()),
+            error: Some("earlier failure".into()),
+            ..Default::default()
+        })));
+        let err = save_drafts(&mut app).unwrap_err();
+        assert!(err.contains("Gone"), "{err}");
+        let Some(OfficeDialog::Developer(DevDialog::VisualBasic(e))) = &app.dialog else { panic!("the editor stays open") };
+        assert_eq!(e.parked, vec![("Gone".to_string(), "gone new source".to_string())], "Keep committed, Gone kept");
+        assert_eq!(e.error.as_deref(), Some("earlier failure"), "an incomplete commit does not clear the editor's error");
+    }
 }
 
 /// Draws the dialog; true when it closes.
