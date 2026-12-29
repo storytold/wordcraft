@@ -9,10 +9,12 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::SystemTime;
 
 use craft::host::PickRequest;
+use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::Show as _;
+use craft::ui::contract::{Politeness, Props as _, Show as _};
 use craft::ui::controls::disclosure::DisclosureGlyph;
 use craft::ui::display::Text;
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::primitives::IconSpec;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -66,6 +68,7 @@ impl Drop for ScanSlot {
 struct Listing {
     canonical_root: PathBuf,
     entries: Vec<Entry>,
+    warning: Option<io::Error>,
     // Retain the directory position without caching earlier pages or rescanning them.
     next: Option<Box<DirectoryCursor>>,
     later_page: bool,
@@ -160,13 +163,21 @@ impl Root {
             }
             ListingState::Ready(Ok(listing)) => listing,
         };
-        if listing.later_page && Button::new(tl!("Back to first entries")).show(ui).clicked() {
+        if let Some(error) = &listing.warning {
+            Notice::new(Tone::Warn, format!("{} {error}", tl!("Some folder entries could not be read.")))
+                .layout(NoticeLayout::Inline)
+                .announce(Politeness::Polite)
+                .show(ui);
+            if Button::new(tl!("Start folder scan again")).show(ui).clicked() {
+                *action = Some(Action::FirstPage(path.to_path_buf()));
+            }
+        } else if listing.later_page && Button::new(tl!("Back to first entries")).show(ui).clicked() {
             *action = Some(Action::FirstPage(path.to_path_buf()));
         }
         if listing.next.is_some() && Button::new(tl!("Show next folder entries")).show(ui).clicked() {
             *action = Some(Action::NextPage(path.to_path_buf()));
         }
-        if listing.entries.is_empty() {
+        if listing.entries.is_empty() && listing.warning.is_none() {
             let message = if listing.next.is_some() {
                 tl!("No matching entries in this part of the folder.")
             } else if listing.later_page {
@@ -419,13 +430,13 @@ fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>, next: Option<
         Some(_) => return Err(ReadError::Changed),
         None => fs::read_dir(path)?.peekable(),
     };
-    let entries = collect_entries(&mut items, listing_entry)?;
+    let (entries, warning) = collect_entries(&mut items, listing_entry)?;
     let has_next = items.peek().is_some();
     if directory_stamp(root, path, &canonical_root)? != stamp {
         return Err(ReadError::Changed);
     }
     let next = has_next.then(|| Box::new(DirectoryCursor { items, stamp }));
-    Ok(Listing { canonical_root, entries, next, later_page })
+    Ok(Listing { canonical_root, entries, warning, next, later_page })
 }
 
 fn directory_stamp(root: &Path, path: &Path, canonical_root: &Path) -> io::Result<DirectoryStamp> {
@@ -460,19 +471,34 @@ fn entry_from_metadata(path: PathBuf, label: std::ffi::OsString, metadata: io::R
 }
 
 fn collect_entries<T>(
-    items: &mut impl Iterator<Item = io::Result<T>>,
+    items: &mut Peekable<impl Iterator<Item = io::Result<T>>>,
     mut classify: impl FnMut(T) -> io::Result<Option<Entry>>,
-) -> io::Result<Vec<Entry>> {
+) -> io::Result<(Vec<Entry>, Option<io::Error>)> {
     let mut entries = Vec::new();
-    for item in items.take(MAX_SCANNED_PER_FOLDER) {
-        let Some(entry) = classify(item?)? else { continue };
-        entries.push(entry);
+    let mut warning = None;
+    for item in items.by_ref().take(MAX_SCANNED_PER_FOLDER) {
+        // An enumeration failure stops the scan. A child metadata failure leaves
+        // the directory cursor intact, so keep the other entries on this page.
+        match classify(item?) {
+            Ok(Some(entry)) => entries.push(entry),
+            Ok(None) => continue,
+            Err(error) => {
+                warning.get_or_insert(error);
+                continue;
+            }
+        }
         if entries.len() == MAX_ENTRIES_PER_FOLDER {
             break;
         }
     }
+    if entries.is_empty()
+        && items.peek().is_none()
+        && let Some(error) = warning
+    {
+        return Err(error);
+    }
     entries.sort_unstable_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.label.cmp(&b.label)));
-    Ok(entries)
+    Ok((entries, warning))
 }
 
 #[cfg(test)]

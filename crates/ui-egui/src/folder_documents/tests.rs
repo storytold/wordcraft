@@ -187,20 +187,32 @@ fn supported_entries_have_a_separate_limit_from_scanned_entries() {
     assert!(listing.next.is_none());
 
     let classify = |id: usize| Ok(Some(Entry { path: doc.clone(), label: id.to_string(), folder: false }));
-    let mut rows = (0..=MAX_ENTRIES_PER_FOLDER).map(Ok);
-    assert_eq!(collect_entries(&mut rows, classify).unwrap().len(), MAX_ENTRIES_PER_FOLDER);
-    let next = collect_entries(&mut rows, classify).unwrap();
+    let mut rows = (0..=MAX_ENTRIES_PER_FOLDER).map(Ok).peekable();
+    assert_eq!(collect_entries(&mut rows, classify).unwrap().0.len(), MAX_ENTRIES_PER_FOLDER);
+    let (next, _) = collect_entries(&mut rows, classify).unwrap();
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].label, MAX_ENTRIES_PER_FOLDER.to_string());
 
-    let mut scanned = (0..=MAX_SCANNED_PER_FOLDER).map(Ok);
+    let mut scanned = (0..=MAX_SCANNED_PER_FOLDER).map(Ok).peekable();
     let after_unrelated = |id: usize| {
         if id == MAX_SCANNED_PER_FOLDER { classify(id) } else { Ok(None) }
     };
-    assert!(collect_entries(&mut scanned, after_unrelated).unwrap().is_empty());
-    let next = collect_entries(&mut scanned, after_unrelated).unwrap();
+    let (entries, warning) = collect_entries(&mut scanned, after_unrelated).unwrap();
+    assert!(entries.is_empty() && warning.is_none());
+    let (next, _) = collect_entries(&mut scanned, after_unrelated).unwrap();
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].label, MAX_SCANNED_PER_FOLDER.to_string());
+
+    let mut denied = (0..=MAX_SCANNED_PER_FOLDER).map(Ok).peekable();
+    let after_denied = |id: usize| {
+        if id == MAX_SCANNED_PER_FOLDER { classify(id) } else { Err(io::ErrorKind::PermissionDenied.into()) }
+    };
+    let (entries, warning) = collect_entries(&mut denied, after_denied).unwrap();
+    assert!(entries.is_empty());
+    assert_eq!(warning.unwrap().kind(), io::ErrorKind::PermissionDenied);
+    let (next, warning) = collect_entries(&mut denied, after_denied).unwrap();
+    assert_eq!(next[0].label, MAX_SCANNED_PER_FOLDER.to_string());
+    assert!(warning.is_none());
 }
 
 #[test]
@@ -389,16 +401,23 @@ fn metadata_permission_failure_offers_a_retry_without_hiding_a_valid_document() 
     let entries = {
         let mut ordinary = [missing.as_path(), ignored.as_path(), doc.as_path()]
             .into_iter()
-            .map(|path| Ok((path.to_path_buf(), path.file_name().unwrap().to_os_string(), fs::symlink_metadata(path))));
-        collect_entries(&mut ordinary, classify).unwrap()
+            .map(|path| Ok((path.to_path_buf(), path.file_name().unwrap().to_os_string(), fs::symlink_metadata(path))))
+            .peekable();
+        let (entries, warning) = collect_entries(&mut ordinary, classify).unwrap();
+        assert!(warning.is_none(), "vanished and unsupported entries do not generate a warning");
+        entries
     };
     assert_eq!(entries.iter().map(|entry| entry.path.as_path()).collect::<Vec<_>>(), [doc.as_path()]);
 
     // Inject the metadata error after enumeration to avoid OS privileges or global overrides.
     let denied = Err(io::ErrorKind::PermissionDenied.into());
-    let mut inaccessible = std::iter::once(Ok((doc, "Chapter.txt".into(), denied)));
+    let mut inaccessible = std::iter::once(Ok((doc, "Chapter.txt".into(), denied))).peekable();
     let Err(error) = collect_entries(&mut inaccessible, classify) else { panic!("metadata denial reported a successful listing") };
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+    let mut enumeration_failed = std::iter::once(Err(io::ErrorKind::Interrupted.into())).peekable();
+    let Err(iteration_error) = collect_entries(&mut enumeration_failed, classify) else { panic!("enumeration error reported a successful listing") };
+    assert_eq!(iteration_error.kind(), io::ErrorKind::Interrupted);
 
     let files = Arc::new(ScriptedFiles::held());
     let jobs = Arc::new(ManualJobs::new());
@@ -426,4 +445,54 @@ fn metadata_permission_failure_offers_a_retry_without_hiding_a_valid_document() 
     assert!(h.query_by_role_and_label(Role::Button, "Chapter.txt").is_some());
     assert!(h.query_by_role_and_label(Role::Button, "Cover.png").is_none());
     assert!(h.query_by_role_and_label(Role::Button, "Start folder scan again").is_none());
+}
+
+#[test]
+fn partial_folder_scan_keeps_readable_siblings_openable() {
+    let temp = Scratch::new();
+    let first = temp.0.join("Before.txt");
+    let last = temp.0.join("Later.txt");
+    fs::write(&first, "A readable document").unwrap();
+    fs::write(&last, "A second readable document").unwrap();
+    // Inject a single unreadable entry between our two generated readable files.
+    let mut mixed = [
+        Ok((first.clone(), "Before.txt".into(), fs::symlink_metadata(&first))),
+        Ok((temp.0.join("Denied.txt"), "Denied.txt".into(), Err(io::ErrorKind::PermissionDenied.into()))),
+        Ok((last.clone(), "Later.txt".into(), fs::symlink_metadata(&last))),
+    ]
+    .into_iter()
+    .peekable();
+    let (entries, warning) = collect_entries(&mut mixed, |(path, label, metadata)| entry_from_metadata(path, label, metadata)).unwrap();
+    assert_eq!(entries.iter().map(|entry| entry.path.as_path()).collect::<Vec<_>>(), [first.as_path(), last.as_path()]);
+    assert_eq!(warning.as_ref().unwrap().kind(), io::ErrorKind::PermissionDenied);
+
+    let files = Arc::new(ScriptedFiles::held());
+    let jobs = Arc::new(ManualJobs::new());
+    let mut a = app(&files, &jobs);
+    a.set_documents_folder(temp.0.clone()).unwrap();
+    jobs.run_all();
+    let root = a.folder_documents.root.as_mut().unwrap();
+    root.poll();
+    let canonical_root = root.canonical.clone().unwrap();
+    let listing = Listing { canonical_root, entries, warning, next: None, later_page: false };
+    root.folders.insert(temp.0.clone(), ListingState::Ready(Ok(listing)));
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1240.0, 800.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            crate::test_harness::logic(&ctx, app);
+            app.ui(ui);
+        },
+        a,
+    );
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.query_by_role_and_label(Role::Button, "Start folder scan again").is_some());
+    assert!(h.query_by_role_and_label(Role::Button, "Before.txt").is_some());
+    assert!(h.query_by_role_and_label(Role::Button, "Denied.txt").is_none());
+    h.get_by_role_and_label(Role::Button, "Later.txt").click();
+    for _ in 0..4 {
+        jobs.run_all();
+        crate::test_harness::frames(&mut h, 1);
+    }
+    assert_eq!(h.state().session.path.as_deref(), Some(last.as_path()));
 }
