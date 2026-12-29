@@ -158,7 +158,8 @@ Command line:
 ```sh
 wordcraft-cli convert report.docx report.pdf        # docx, pdf, odt, rtf, html, md, tex, txt, png
 wordcraft-cli convert report.docx report.pdf --strict   # exit 1, no file, if a character or picture would be left out
-wordcraft-cli text report.docx                      # plain text
+wordcraft-cli text report.docx                      # body as plain text
+wordcraft-cli text report.docx --include-stories    # also label active headers and footers, their text boxes, and comments
 wordcraft-cli inspect report.docx                   # structure as JSON
 wordcraft-cli run --template sample \
   --cmd 'select.text={"text":"Membership"}' --cmd format.bold --save out.docx
@@ -345,10 +346,12 @@ adapter. The log file records the choice (lines starting with
 
 ### macOS
 
+Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename uses `<arch>`. The `universal` download runs on either Mac.
+
 | Build | File | Notes |
 |---|---|---|
-| App, universal (Apple silicon + Intel) | `wordcraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `wordcraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| App, Apple silicon or Intel | `wordcraft-<ver>-macos-<arch>.dmg` | Signed and notarized |
+| Command-line tool, Apple silicon or Intel | `wordcraft-cli-<ver>-macos-<arch>.zip` | Signed and notarized |
 
 ### Linux
 

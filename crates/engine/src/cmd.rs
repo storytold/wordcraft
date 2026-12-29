@@ -166,10 +166,25 @@ pub(crate) fn anchored_text_boxes_before_delete(s: &Session) -> Option<std::coll
     Some(s.doc.shown_text_boxes())
 }
 
-/// Reconnect surviving anchors across newly removed followers. Existing hidden links
-/// and aliases of still-anchored boxes remain untouched.
+/// Promote surviving followers when a chain's head is removed, and reconnect surviving anchors
+/// across newly removed followers. Existing hidden links and aliases of still-anchored boxes
+/// remain untouched.
 pub(crate) fn repair_deleted_text_boxes(s: &mut Session, before: &std::collections::BTreeSet<u32>) {
     let after = s.doc.shown_text_boxes();
+    for chain in s.doc.text_box_chains() {
+        let Some(&head) = chain.first() else { continue };
+        if !before.contains(&head) || after.contains(&head) {
+            continue;
+        }
+        let Some(&succ) = chain.iter().skip(1).find(|id| after.contains(id)) else { continue };
+        let blocks = s.doc.parts.get_mut(&head).map(|p| std::mem::take(&mut p.blocks)).unwrap_or_default();
+        if let Some(p) = s.doc.parts.get_mut(&head) {
+            p.body.next = None;
+        }
+        if let Some(p) = s.doc.parts.get_mut(&succ) {
+            p.blocks = blocks;
+        }
+    }
     for id in before.intersection(&after) {
         let next = s.doc.parts.get(id).and_then(|p| p.body.next);
         if let Some(next) = next.filter(|n| before.contains(n) && !after.contains(n)) {
@@ -202,6 +217,7 @@ pub(crate) struct SelectionDelete {
 /// Under Track Changes an all-already-deleted range is a real no-op: no revision record is
 /// created and the effect says so.
 pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete, CmdError> {
+    controls::take_whole_check_box(s);
     let (a, b) = s.sel.ordered();
     if a == b {
         return Ok(SelectionDelete { at: a, content_changed: false, state_changed: false });
@@ -227,8 +243,18 @@ pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete
 /// Delete the selection (respecting track changes); returns the collapsed position. With a
 /// Drawing Canvas member picked (#2637) the selection is the whole canvas, which a command that
 /// replaces the selection (Insert › Table, Equation, Symbol, Field…) would take away: refused.
+/// A linked text box it removes leaves its chain (#11477); a cut, whose box may be pasted back
+/// linked, uses [`delete_selection_effect`].
 pub fn delete_selection(s: &mut Session) -> Result<Pos, CmdError> {
-    delete_selection_effect(s).map(|e| e.at)
+    text::delete_text_selection_effect(s).map(|e| e.at)
+}
+
+/// A new inline run takes the surrounding formatting, but never its revision
+/// history. Track the insertion itself, as for typed text (#11824).
+fn mark_inline_insertion(s: &mut Session, props: &mut CharProps) {
+    props.del = None;
+    props.fmt_change = None;
+    props.ins = s.doc.settings.track_changes.then(|| new_revision(s, RevisionKind::Insert));
 }
 
 /// A revision record for the current author.
@@ -508,7 +534,13 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
     let no_breaks = enter && controls::refuses_paragraph(s);
     for part in text.split(['\r', '\u{2029}']) {
         if !first && !no_breaks {
-            at = split_para_as(s, &at, enter)?;
+            let next = split_para_as(s, &at, enter)?;
+            // A pasted paragraph separator ends the link for the new text. Preserve the
+            // destination's other character formatting and the runs split from the old text.
+            if next.path != at.path && props.link.is_some() {
+                props = props.unlinked();
+            }
+            at = next;
             inserted = true;
         }
         first = false;
@@ -542,8 +574,12 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
 /// Is the paragraph at `at` still without letters (empty, or only spaces, digits and
 /// punctuation), with no direction set on it, its style chain or the document defaults?
 fn direction_unset(s: &Session, at: &Pos) -> bool {
-    let Some(p) = s.doc.para_at(at) else { return false };
-    if p.props.bidi.is_some() || p.text.chars().any(char::is_alphabetic) || s.doc.styles.default_para.bidi.is_some() {
+    s.doc.para_at(at).is_some_and(|p| !p.text.chars().any(char::is_alphabetic) && no_direction_set(s, p))
+}
+
+/// Do `p` itself, its style chain and the document defaults all leave its direction open?
+fn no_direction_set(s: &Session, p: &wordcraft_doc::Paragraph) -> bool {
+    if p.props.bidi.is_some() || s.doc.styles.default_para.bidi.is_some() {
         return false;
     }
     let style = p.props.style.as_deref().unwrap_or("Normal");
@@ -600,6 +636,11 @@ fn split_para_as(s: &mut Session, at: &Pos, enter: bool) -> Result<Pos, CmdError
     }
     let mark_revs = s.doc.para_at(at).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
     let new = s.doc.split_paragraph(at)?;
+    // Pending formatting can have been set inside a hyperlink. An actual paragraph break
+    // ends that link for future typing, just as it does for the new paragraph's mark.
+    if let Some(pending) = s.pending.as_mut().filter(|p| p.link.is_some()) {
+        *pending = pending.unlinked();
+    }
     if at_end && let Some(st) = style.as_deref() {
         let next = s.doc.styles.get(st).and_then(|x| x.next.clone());
         if let Some(n) = next

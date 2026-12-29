@@ -1529,7 +1529,7 @@ fn an_agent_can_open_an_embedded_file_only_inside_its_folders() {
     let dir = scratch("agent-open-with");
     let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
     let files = Arc::new(ScriptedFiles::held());
-    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", b"PK\x03\x04 [Content_Types].xml xl/workbook.xml")]));
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", &crate::open_with::tests::package("xlsx", &[]))]));
     select_object(&mut a, 0);
     let refused = confine(roots.as_ref(), || a.run("ui.openEmbeddedWith", json!({})));
     let why = refused.expect_err("the temp folder is outside the agent's folders").to_string();
@@ -1548,7 +1548,7 @@ fn an_agent_answering_open_with_is_refused_in_the_result() {
     let dir = scratch("agent-answer-open-with");
     let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap();
     let files = Arc::new(ScriptedFiles::held());
-    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", b"PK\x03\x04 [Content_Types].xml xl/workbook.xml")]));
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", &crate::open_with::tests::package("xlsx", &[]))]));
     select_object(&mut a, 0);
     let ctx = crate::test_harness::context();
     a.ctx = Some(ctx.clone());
@@ -1694,4 +1694,74 @@ fn in_the_browser_an_embedded_download_never_holds_up_closing_the_document() {
     a.settle_saves();
     assert!(a.closing.is_none(), "the Close ran once the document's save finished");
     assert!(!a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Unsaved words."));
+}
+
+/// #6121: a toolbar command has no path. Only the interactive request should ask for one.
+#[test]
+fn print_to_pdf_asks_for_a_path_and_keeps_the_print_settings() {
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    assert!(a.execute("file.printPdf", json!({})).is_err());
+    assert!(files.requests().is_empty());
+
+    a.run("file.printPdf", json!({})).unwrap();
+    assert_eq!(request(&files, 0).kind, PickKind::Save);
+    answer(&files, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["cancelled"], true);
+
+    let dir = scratch("toolbar-print-pdf");
+    let path = dir.join("sheets.pdf");
+    a.print.settings.copies = 2;
+    a.run("file.printPdf", json!({})).unwrap();
+    a.print.settings.copies = 1;
+    answer(&files, Some(path.to_str().unwrap()));
+    let result = a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(result["copies"], 2);
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF-"));
+    assert!(a.session.dirty && a.session.path.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The Print Markup choice at the time the dialog opened is the one the PDF is written with.
+#[test]
+fn print_to_pdf_keeps_the_print_markup_choice_it_asked_with() {
+    let (mut a, files) = async_app();
+    a.session.doc.core.created = "2026-01-01T00:00:00Z".into();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    typed(&mut a);
+    let settings = a.print.settings.params();
+    let printed = |a: &WordApp, markup: bool| {
+        let mut with = settings.clone();
+        with["markup"] = json!(markup);
+        a.session.print_pdf(&with).unwrap().0
+    };
+    let (clean, marked) = (printed(&a, false), printed(&a, true));
+    assert_ne!(clean, marked, "the tracked change shows only with Print Markup");
+
+    let dir = scratch("toolbar-print-markup");
+    for (before, after, expected) in [(false, true, &clean), (true, false, &marked)] {
+        let path = dir.join(format!("markup-{before}.pdf"));
+        a.run("file.printMarkup", json!({"value": before})).unwrap();
+        a.run("file.printPdf", json!({})).unwrap();
+        a.run("file.printMarkup", json!({"value": after})).unwrap();
+        answer(&files, Some(path.to_str().unwrap()));
+        a.poll_file_dialog().unwrap().unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap(), expected, "Print Markup {before} when asked, {after} when answered");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn print_to_pdf_never_prints_a_different_document_after_a_switch() {
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.run("file.printPdf", json!({})).unwrap();
+    a.session.add_document(wordcraft_doc::Document::from_text("Other document"));
+    let dir = scratch("toolbar-print-switched");
+    let path = dir.join("existing.pdf");
+    std::fs::write(&path, b"keep").unwrap();
+    answer(&files, Some(path.to_str().unwrap()));
+    assert!(a.poll_file_dialog().unwrap().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    let _ = std::fs::remove_dir_all(dir);
 }
