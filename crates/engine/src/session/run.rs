@@ -40,6 +40,7 @@ impl Session {
     fn leave_math_for_command(&mut self, id: &str) {
         self.math_left = false;
         if self.math.is_some()
+            && id != "text.insertUnicode"
             && (id.starts_with("text.")
                 || id.starts_with("caret.")
                 || id.starts_with("select.")

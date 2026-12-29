@@ -2420,7 +2420,7 @@ fn unicode_hex_entry_replaces_the_selection_only_for_a_valid_character() {
     run(&mut s, "text.insert", json!({"text": "a target!"}));
     run(&mut s, "select.text", json!({"text": "target"}));
     let selection = s.sel.clone();
-    for code in ["", "+41", "03xz", "0000041", "D800", "110000", "000a", "fffc"] {
+    for code in ["", "+41", "03xz", "0000041", "D800", "110000", "000a", "2028", "2029", "fffc"] {
         assert!(s.run("text.insertUnicode", &json!({"code": code})).is_err(), "{code:?}");
         assert_eq!(s.sel, selection);
         assert_eq!(texts(&s), ["a target!"]);
@@ -2430,6 +2430,15 @@ fn unicode_hex_entry_replaces_the_selection_only_for_a_valid_character() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(texts(&s), ["a target!"]);
     assert_eq!(s.sel, selection);
+}
+
+#[test]
+fn unicode_hex_entry_stays_in_the_active_equation() {
+    let mut s = s();
+    run(&mut s, "insert.equation", json!({}));
+    run(&mut s, "text.insertUnicode", json!({"code": "03c0"}));
+    assert!(s.math.is_some());
+    assert_eq!(s.run("equation.get", &json!({})).unwrap()["linear"], "π");
 }
 
 #[test]

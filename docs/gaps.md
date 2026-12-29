@@ -1,6 +1,6 @@
 # Where WordCraft falls short of Word
 
-> **Keyboard update** · 2026-12-17 · Linux users can type π with Ctrl+Shift+U, `03c0` and Space (#6982).
+> **Keyboard update** · 2026-12-29 · In the native Linux app, users can type π with Ctrl+Shift+U, `03c0` and Space (#6982).
 
 > **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
 
@@ -245,6 +245,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 ## Revision history
 
+> 2026-12-29 · Hex entry keeps the equation caret and rejects separators (#6982).
+>
 > 2026-12-17 · Gap 24 now distinguishes the Linux Ctrl+Shift+U shortcut from the Word shortcut count (#6982).
 
 > 2026-12-12 · The floating formatting toolbar stays within reach when a size change would open a new sheet beside the selection (#10591).

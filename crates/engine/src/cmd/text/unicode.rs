@@ -49,6 +49,12 @@ pub(super) fn toggle_unicode(s: &mut Session, _: &Value) -> CmdResult {
 /// Insert exactly the character requested, even when it would normally trigger AutoFormat.
 pub(super) fn insert_unicode(s: &mut Session, v: &Value) -> CmdResult {
     let c = hex_char(p::req_str(v, "code")?).ok_or_else(|| CmdError::Failed("Enter a hexadecimal character code such as 03C0.".into()))?;
+    if matches!(c, '\u{2028}' | '\u{2029}') {
+        return Err(CmdError::Failed("A character code cannot insert a line or paragraph break.".into()));
+    }
+    if s.math.is_some() {
+        return crate::cmd::equation::type_text(s, &serde_json::json!({"text":c.to_string()}));
+    }
     ins_char(s, c)
 }
 
