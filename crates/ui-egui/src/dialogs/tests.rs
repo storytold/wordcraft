@@ -3895,3 +3895,40 @@ fn special_characters_uses_the_dialog_width_for_names_and_shortcuts() {
     let right = dialog.right() - table.right();
     assert!(right <= left * 2.0, "table {table:?} leaves unused space in {dialog:?}");
 }
+
+#[test]
+fn equation_dialog_previews_without_editing_and_inserts_native_math() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::{InlineObject, math::MNode};
+
+    let mut h = app_harness(app_with("Context"));
+    open_named(&mut h, "equation", json!({}));
+    assert!(h.get_by_role_and_label(Role::Button, "Insert").accesskit_node().is_disabled());
+    set_field(&mut h, "equation", "latex", json!("x".repeat(5000)));
+    assert!(h.get_by_role_and_label(Role::Button, "Insert").accesskit_node().is_disabled());
+    set_field(&mut h, "equation", "latex", json!("x"));
+    let preview = |h: &egui_kittest::Harness<'_, WordApp>| {
+        h.query_all(egui_kittest::kittest::By::new().role(Role::Image))
+            .filter_map(|n| n.accesskit_node().label())
+            .find(|label| label.starts_with("Preview") && label.contains('x'))
+            .expect("the accessible preview describes the entered formula")
+    };
+    let initial = preview(&h);
+    set_field(&mut h, "equation", "latex", json!(r"\frac{x}{y}"));
+    assert_ne!(initial, preview(&h));
+    assert_eq!(body_of(h.state()), "Context");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(!is_open(h.state(), "equation"));
+    assert_eq!(body_of(h.state()), "Context");
+
+    open_named(&mut h, "equation", json!({}));
+    set_field(&mut h, "equation", "latex", json!(r"\frac{x}{y}"));
+    h.get_by_role_and_label(Role::CheckBox, "Use display style").click();
+    h.run_steps(2);
+    press(&mut h, "Insert");
+    let session = &h.state().session;
+    let para = session.doc.para_at(&session.sel.focus).unwrap();
+    let [InlineObject::Equation { math, display: true, .. }] = para.objects.as_slice() else { panic!("expected a display equation") };
+    assert!(matches!(math.nodes.as_slice(), [MNode::Frac { .. }]));
+}

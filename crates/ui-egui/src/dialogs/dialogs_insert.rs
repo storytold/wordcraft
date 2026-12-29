@@ -20,6 +20,7 @@ use crate::dialogs::host::{Settle, open_form};
 
 mod columns;
 mod date_time;
+mod equation;
 mod field;
 pub(crate) mod symbol;
 
@@ -31,7 +32,7 @@ pub use field::{DATE_FORMATS, FIELD_CATEGORIES, FIELDS, FieldForm, FieldKind, NU
 pub(crate) use symbol::SymbolDialog;
 pub use symbol::{RECENT_SYMBOLS, RecentSymbol, SPECIAL, SUBSETS, SymbolForm, remember_symbol, subset_of};
 
-/// The dialog `ui.dialog` opens by `name`: `dateTime`, `columns`, `symbol`, `specialCharacters`,
+/// The dialog `ui.dialog` opens by `name`: `dateTime`, `equation`, `columns`, `symbol`, `specialCharacters`,
 /// `field`, `dropCap` (where the paragraph can take one), and the chart, diagram and bullet names
 /// whose dialogs live in their own modules. `None` for another name or where a dialog cannot open.
 pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
@@ -41,6 +42,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
             form.restore_saved_format(&app.ui.date_time_format);
             Some(open_form(app, parent, form))
         }
+        "equation" if app.command_enabled("insert.equation") => Some(open_form(app, parent, equation::EquationForm::default())),
         "columns" => columns::open(app, parent),
         "symbol" => Some(SymbolDialog::open(app, 0, parent)),
         "specialCharacters" => Some(SymbolDialog::open(app, 1, parent)),
