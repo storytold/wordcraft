@@ -482,3 +482,43 @@ fn deleting_a_selected_paragraph_moves_the_selection_to_the_deletion_point() {
     ok(&mut s, &a, json!([{"op": "call", "path": [{"p": "document"}], "method": "setSelectedData", "args": ["X"]}]));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "OriginalX");
 }
+
+/// The deferred save's rollback discards the rejected sync edits but keeps a chat message sent
+/// after the sync (the chat is not rolled back), and keeps the document marked unsaved (#8297).
+fn sync_save_then_chat(s: &mut Session, _: &Value) -> crate::CmdResult {
+    s.run(
+        "office.sync",
+        &json!({
+            "addin": "office.0d5c7a1e-0000-4bcd-9eaf-0000000000c1",
+            "actions": [
+                {"op": "call", "path": body(), "method": "insertParagraph", "args": ["Rejected", "End"]},
+                {"op": "call", "path": [{"p": "document"}], "method": "save"},
+            ],
+        }),
+    )?;
+    s.run("chat.send", &json!({"text": "Kept message"}))?;
+    Ok(json!({}))
+}
+
+#[test]
+fn a_failed_deferred_save_keeps_the_chat_sent_after_the_sync() {
+    const ID: &str = "0d5c7a1e-0000-4bcd-9eaf-0000000000c1";
+    let a = Addin::new(ID, "ReadWriteDocument");
+    let mut s = session("Original");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let bogus = std::env::temp_dir().join(format!("wordcraft-office-deferred-chat-{}-{nanos}", std::process::id())).join("missing").join("out.docx");
+    s.path = Some(bogus);
+    s.dirty = false;
+    let mut specs = s.registry.all().to_vec();
+    specs.push(crate::CommandSpec::new("test.syncSaveThenChat", "Sync Save Then Chat", "", sync_save_then_chat));
+    s.registry = std::sync::Arc::new(crate::Registry::new(specs));
+    s.set_office_caller(Some(&a.0));
+    let r = s.run("test.syncSaveThenChat", &json!({}));
+    s.set_office_caller(None);
+    let err = r.expect_err("the deferred file save fails");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Original", "the rejected sync edit is rolled back ({err})");
+    assert_eq!(s.doc.chat.messages.len(), 1, "the chat message sent after the sync is kept ({err})");
+    assert_eq!(s.doc.chat.messages[0].text.as_deref(), Some("Kept message"));
+    assert!(s.dirty, "the kept chat message is an unsaved change");
+    drop(a);
+}

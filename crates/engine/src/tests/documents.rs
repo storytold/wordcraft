@@ -429,3 +429,40 @@ fn failed_grouped_step_does_not_overwrite_active_doc_when_starting_doc_was_close
     assert_eq!(text(&s), "Beta", "the failed step must not install closed A's snapshot into active B");
     assert_eq!(ids(&s), vec![b]);
 }
+
+/// A grouped command that edits an equation and then fails restores the equation editing
+/// session along with the document, active and parked (#8297).
+#[test]
+fn a_failed_grouped_step_restores_equation_editing_state() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Notes"}));
+    let r: Result<(), ()> = s.one_step("grouped", |s| {
+        s.run("insert.equation", &json!({"linear": "x+y"})).unwrap();
+        assert!(s.math.is_some(), "the equation insertion opened editing before the failure");
+        Err(())
+    });
+    assert!(r.is_err());
+    assert_eq!(text(&s), "Notes", "the failed group changed no document content");
+    assert!(s.math.is_none(), "the failed group left no equation editing session behind");
+}
+
+#[test]
+fn a_failed_grouped_step_restores_parked_documents_equation_editing_state() {
+    let mut s = s();
+    let a = s.document_id();
+    run(&mut s, "file.new", json!({}));
+    let b = s.document_id();
+    run(&mut s, "text.insert", json!({"text": "Other"}));
+    s.activate(a).unwrap();
+    let r: Result<(), ()> = s.one_step("grouped", |s| {
+        s.switch_document(b).unwrap();
+        s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+        assert!(s.math.is_some(), "the parked document opened equation editing before the failure");
+        Err(())
+    });
+    assert!(r.is_err());
+    assert_eq!(s.document_id(), a, "the starting document is active again");
+    s.activate(b).unwrap();
+    assert_eq!(text(&s), "Other");
+    assert!(s.math.is_none(), "the parked document's equation editing session was restored too");
+}

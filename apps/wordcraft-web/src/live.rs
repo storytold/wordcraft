@@ -511,6 +511,9 @@ pub struct Live {
     pending_origins: std::collections::HashMap<u64, SaveOrigin>,
     /// Successful user uploads whose provider `saved` echo should not settle another Save.
     upload_echo_pending: usize,
+    /// Save ids whose result a WebSocket `saved` already reported while their upload was in
+    /// flight: the upload completion must not report or settle them a second time (#8297).
+    ws_reported_saves: std::collections::HashSet<u64>,
     /// Socket connection generation, incremented for each new connection; upload echoes are
     /// scoped to the connection that started the upload.
     conn: u64,
@@ -573,6 +576,7 @@ impl Live {
             save_origins: std::collections::VecDeque::new(),
             pending_origins: std::collections::HashMap::new(),
             upload_echo_pending: 0,
+            ws_reported_saves: std::collections::HashSet::new(),
             conn: 0,
             upload_conn: std::collections::HashMap::new(),
             active_uploads: std::collections::HashSet::new(),
@@ -976,6 +980,14 @@ impl Live {
                 self.fail(s, &msg);
             }
             _ => {
+                // A Save command still in the outgoing batch belongs to this connection: drop it
+                // so the transport doesn't return it as Unsent and report the Save failed twice.
+                self.out.retain(|a| match a {
+                    Action::Send(bytes) => {
+                        !matches!(Frame::decode(bytes), Some(Frame::Control(m)) if m.get("type").and_then(Json::as_str) == Some("saveNow"))
+                    }
+                    _ => true,
+                });
                 // A Shell Save accepted before this connection dropped was not delegated yet and
                 // will not be replayed by reconnecting: report it failed rather than let a later
                 // Save inherit its obligation.
@@ -1052,8 +1064,15 @@ impl Live {
                 if self.upload_echo_pending > 0 {
                     self.upload_echo_pending -= 1;
                 } else if self.shell_saves_waiting > 0 {
+                    // A provider `saved` before a delegated upload's HTTP completion reports that
+                    // Save now: remember the id so the upload completion does not report or
+                    // settle it again, and leave any later shell origin in `save_origins`.
+                    if let Some(id) = self.pending_origins.iter().filter(|(_, o)| **o == SaveOrigin::Shell).map(|(id, _)| *id).min() {
+                        self.ws_reported_saves.insert(id);
+                    } else {
+                        self.retire_origin(SaveOrigin::Shell);
+                    }
                     self.settle_shell_obligation();
-                    self.retire_origin(SaveOrigin::Shell);
                     self.saved(true);
                 }
                 self.saved_rev = (!server_modified && !newer && kept && (had_save_req || !s.dirty)).then(|| s.rev());
@@ -1074,6 +1093,7 @@ impl Live {
                             // Snapshot was pumped earlier in this batch, but the executor has not
                             // started the PUT yet: remove the queued upload with the Save.
                             self.out.retain(|a| !matches!(a, Action::Upload { save, .. } if *save == id));
+                            self.upload_conn.remove(&id);
                             self.active_uploads.remove(&id);
                             self.inflight = self.inflight.saturating_sub(1);
                         }
@@ -1333,6 +1353,7 @@ impl Live {
         self.outstanding_save_ids.retain(|id| keep.contains(id));
         self.provider_saves.retain(|id| keep.contains(id));
         self.active_uploads.retain(|id| keep.contains(id));
+        self.ws_reported_saves.retain(|id| keep.contains(id));
         self.upload_echo_pending = 0;
     }
 
@@ -1468,7 +1489,8 @@ impl Live {
     /// true, format}`), then it's uploaded.
     fn save_request(&mut self, s: &mut Session, v: &Json) {
         let Some(id) = v.get("id").and_then(Json::as_u64) else { return };
-        let user_save = self.saves_outstanding > self.pending_user_saves.len() && v.get("autosave").and_then(Json::as_bool) != Some(true);
+        let unreported_user_saves = self.pending_user_saves.iter().filter(|id| !self.ws_reported_saves.contains(*id)).count();
+        let user_save = self.saves_outstanding > unreported_user_saves && v.get("autosave").and_then(Json::as_bool) != Some(true);
         static SAVE_REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let request = format!("craft-live-save-{id}-{}", SAVE_REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         if self.pending.iter().any(|p| p.save == id) || self.active_uploads.contains(&id) || self.pending_user_saves.contains(&id) {
@@ -1586,6 +1608,7 @@ impl Live {
         self.active_uploads.remove(&save);
         self.inflight = self.inflight.saturating_sub(1);
         let user_save = self.pending_user_saves.remove(&save);
+        let ws_reported = self.ws_reported_saves.remove(&save);
         self.outstanding_save_ids.remove(&save);
         self.provider_saves.remove(&save);
         match r {
@@ -1598,14 +1621,20 @@ impl Live {
                     self.copied = false;
                 }
                 if user_save {
-                    self.settle_origin(save);
-                    // Only an echo expected on the still-open connection that started this upload
-                    // counts; a completion after close or reconnect cannot consume a later Save's
-                    // provider acknowledgement.
-                    if self.socket == Socket::Open && self.welcomed && upload_conn.is_none_or(|c| c == self.conn) {
-                        self.upload_echo_pending += 1;
+                    if ws_reported {
+                        // The provider `saved` already reported this Save as soon as it arrived;
+                        // only drop its pending-origin record, without settling the next Save.
+                        self.pending_origins.remove(&save);
+                    } else {
+                        self.settle_origin(save);
+                        // Only an echo expected on the still-open connection that started this upload
+                        // counts; a completion after close or reconnect cannot consume a later Save's
+                        // provider acknowledgement.
+                        if self.socket == Socket::Open && self.welcomed && upload_conn.is_none_or(|c| c == self.conn) {
+                            self.upload_echo_pending += 1;
+                        }
+                        self.saved(true);
                     }
-                    self.saved(true);
                 }
             }
             Ok((status, body)) => {
@@ -1614,20 +1643,28 @@ impl Live {
                 log::warn!("craft-live: upload {save}: {why}");
                 self.save_result(save, &why);
                 if user_save {
-                    self.local_save_failures.insert(save);
-                    self.settle_origin(save);
-                    self.saved(false);
-                    self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
+                    if ws_reported {
+                        self.pending_origins.remove(&save);
+                    } else {
+                        self.local_save_failures.insert(save);
+                        self.settle_origin(save);
+                        self.saved(false);
+                        self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &why)])));
+                    }
                 }
             }
             Err(e) => {
                 log::warn!("craft-live: upload {save}: {e}");
                 self.save_result(save, &e);
                 if user_save {
-                    self.local_save_failures.insert(save);
-                    self.settle_origin(save);
-                    self.saved(false);
-                    self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &e)])));
+                    if ws_reported {
+                        self.pending_origins.remove(&save);
+                    } else {
+                        self.local_save_failures.insert(save);
+                        self.settle_origin(save);
+                        self.saved(false);
+                        self.out.push(Action::Status(i18n::fmt(tl!("Couldn't save to Nextcloud: {error}"), &[("error", &e)])));
+                    }
                 }
             }
         }

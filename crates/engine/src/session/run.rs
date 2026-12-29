@@ -212,12 +212,21 @@ impl Session {
                         && rb.document == doc
                     {
                         let crate::session::DeferredSaveRollback { document, doc: doc_state, sel, pending, pending_at, dirty, undo, settings } = rb;
+                        // The chat isn't rolled back (a nested chat command may have shared its
+                        // message already): keep the current chat over the restored document and
+                        // mark the document dirty when that kept chat changed (#8297).
+                        let active_chat_before = chat_before.clone();
+                        let snapshot_chat = doc_state.chat.clone();
                         let restore = move |s: &mut Session| {
+                            let chat = s.doc.chat.clone();
+                            let prior_chat = if s.document_id() == document { &active_chat_before } else { &snapshot_chat };
+                            let chat_changed = chat.as_ref() != prior_chat.as_ref();
                             s.doc = doc_state;
+                            s.doc.chat = chat;
                             s.sel = sel;
                             s.pending = pending;
                             s.pending_at = pending_at;
-                            s.dirty = dirty;
+                            s.dirty = dirty || chat_changed;
                             s.restore_undo(undo);
                             s.rev = s.rev.wrapping_add(1);
                         };

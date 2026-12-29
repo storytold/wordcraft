@@ -170,6 +170,9 @@ pub struct Room {
     recovery_owned: bool,
     /// The owner token stored in the checkpoint this session may remove.
     recovery_owner: u64,
+    /// The stored checkpoint's current content was successfully incorporated (restored or
+    /// merged and rewritten); leaving may clean it up only while this holds (#8297).
+    recovery_incorporated: bool,
 }
 
 impl Room {
@@ -447,6 +450,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
     let mut joining = mode == "join" && (path.is_none() || view_only);
     let mut recovery_owned = false;
     let mut recovery_owner = 0;
+    let mut recovery_incorporated = false;
     if mode == "share" || (mode == "join" && path.is_some() && !view_only) {
         // The title: as given, else the file's name; an unsaved document has none.
         let title =
@@ -454,27 +458,31 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         if let Err(e) = replica.seed(&s.doc, &title) {
             // A failed join must not leave the previously open document replaced by a blank one.
             if mode == "join" {
-                if s.document_id() != previous_id && path.is_some() {
-                    let _ = s.switch_document(previous_id);
+                // Put the original document back by identity; a join with `path` may have opened
+                // or activated another document, which must not inherit these fields. When the
+                // original id is gone (an untouched blank replaced by `file.open`), restore the
+                // replacement state into the document that took its place.
+                let original_active = if path.is_some() && s.document_id() != previous_id {
+                    s.switch_document(previous_id).is_ok()
+                } else {
+                    s.document_id() == previous_id || path.is_none()
+                };
+                s.doc = previous_doc;
+                s.bib_style = crate::doc_state::doc_bib_style(&s.doc);
+                s.path = previous_path;
+                s.file_name = previous_name;
+                s.dirty = previous_dirty;
+                s.password = previous_password;
+                s.restore_undo(previous_undo);
+                if path.is_none() || !original_active {
+                    s.md_file = previous_md_file;
+                    s.restore_replacement_state(previous_replacement);
+                    s.sel.anchor = s.doc.clamp(&s.sel.anchor);
+                    s.sel.focus = s.doc.clamp(&s.sel.focus);
+                    crate::cmd::office::restore_document_settings(previous_id, previous_settings);
                 }
-                if s.document_id() == previous_id || path.is_none() {
-                    s.doc = previous_doc;
-                    s.bib_style = crate::doc_state::doc_bib_style(&s.doc);
-                    s.path = previous_path;
-                    s.file_name = previous_name;
-                    s.dirty = previous_dirty;
-                    s.password = previous_password;
-                    s.restore_undo(previous_undo);
-                    if path.is_none() {
-                        s.md_file = previous_md_file;
-                        s.restore_replacement_state(previous_replacement);
-                        s.sel.anchor = s.doc.clamp(&s.sel.anchor);
-                        s.sel.focus = s.doc.clamp(&s.sel.focus);
-                        crate::cmd::office::restore_document_settings(previous_id, previous_settings);
-                    }
-                    s.touch();
-                    s.dirty = previous_dirty;
-                }
+                s.touch();
+                s.dirty = previous_dirty;
             }
             return Err(CmdError::Failed(e.to_string()));
         }
@@ -490,6 +498,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         {
             recovery_owned = true;
             recovery_owner = owner;
+            recovery_incorporated = true;
             s.doc = r.doc;
             s.bib_style = crate::doc_state::doc_bib_style(&s.doc);
             s.touch();
@@ -529,6 +538,7 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         merge_checkpoint: mode == "join",
         recovery_owned,
         recovery_owner,
+        recovery_incorporated,
     };
     if let Err(e) = announce(&mut r) {
         if r.recovery_owned
@@ -680,7 +690,7 @@ fn leave_room(s: &mut Session, reason: Option<&str>, tell: bool) {
     }
     s.collab.answers.extend(std::mem::take(&mut *r.outbox.borrow_mut()));
     if r.recovery_owned {
-        remove_recovery(s, &r.plugin, &r.room, r.recovery_owner, r.client_id());
+        remove_recovery(s, &r.plugin, &r.room, r.recovery_owner, r.client_id(), r.recovery_incorporated && r.refused.is_none());
     }
     // The room's document is an ordinary one again: its own undo starts afresh; new ids as
     // usual. Another document that is active now keeps its history; a closed one needs nothing.
@@ -1108,16 +1118,32 @@ pub(crate) fn after_command(s: &mut Session, join: bool) {
 pub(crate) fn rollback_failed_save(s: &mut Session) {
     let Some(mut r) = s.collab.room.take() else { return };
     if s.document_id() == r.document && r.replica.is_ready() && r.last_shared {
+        // The compensation restores the pre-command content, whose dirty flag `Session::run`
+        // already put back: refreshing must not mark that clean document dirty again (#8297).
+        let dirty = s.dirty;
         match r.replica.undo() {
             Ok(Some(update)) => {
                 r.replica.clear_redo();
                 if let Ok(Some(out)) = r.replica.refresh(&s.doc) {
                     apply_refreshed(s, &mut r, out, false);
+                    s.dirty = dirty;
                 }
                 send_update(&r, &update);
                 r.synced_rev = s.rev();
             }
             Ok(None) => {}
+            Err(CollabError::TooLarge(_)) => {
+                // `Replica::pop` applied the undo locally before rejecting its update: peers
+                // still hold the rejected change, so this replica can no longer keep sharing.
+                // Refuse the room and bring the local model to the replica's undone state so the
+                // two agree before the room is reused for anything local (#8297).
+                r.replica.clear_redo();
+                too_large(&mut r);
+                if let Ok(Some(out)) = r.replica.refresh(&s.doc) {
+                    apply_refreshed(s, &mut r, out, false);
+                    s.dirty = dirty;
+                }
+            }
             Err(e) => log::warn!("collab {}: rolling back a failed deferred save failed: {e}", r.room),
         }
         r.last_shared = false;
@@ -1373,7 +1399,11 @@ impl Session {
         // readable copy of the document the user protected (#8297).
         if self.collab.room.as_ref().is_some_and(|r| r.key.is_some() || r.refused.is_some() || r.view_only) {
             // An encrypted room is never written in the clear; a refused room's local-only,
-            // size-rejected state must not seed recovery either (#8297).
+            // size-rejected state must not seed recovery either (#8297). The stored checkpoint
+            // has not been merged into this state, so leaving must keep it.
+            if let Some(r) = self.collab.room.as_mut() {
+                r.recovery_incorporated = false;
+            }
             return;
         }
         let Some((room, plugin, mut state)) = self.collab_recovery() else { return };
@@ -1419,9 +1449,15 @@ impl Session {
         });
         if let Err(e) = result {
             log::warn!("collab: can't keep the room's state for recovery: {e}");
+            // A failed merge or write leaves the stored checkpoint unincorporated: keep it on
+            // departure rather than deleting a later writer's rollback state (#8297).
+            if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
+                r.recovery_incorporated = false;
+            }
         } else if let Some(r) = self.collab.room.as_mut().filter(|r| r.room == room) {
             r.recovery_owned = true;
             r.recovery_owner = owner;
+            r.recovery_incorporated = true;
         }
         if merged {
             // Importing the checkpoint updated the shared replica even if the write failed;
@@ -1509,13 +1545,15 @@ fn read_recovery(s: &Session, plugin: &str, room: &str, lease: u64) -> Option<(V
     parsed
 }
 
-fn remove_recovery(s: &Session, plugin: &str, room: &str, owner: u64, lease: u64) {
+fn remove_recovery(s: &Session, plugin: &str, room: &str, owner: u64, lease: u64, incorporated: bool) {
     let Some(dir) = &s.collab.recovery_dir else { return };
     let name = recovery_name(plugin, room);
     // The lease check, owner check and removal happen under the same checkpoint lock used by
     // restoration, so a restorer cannot renew between the check and the removal (#8297).
-    room_file::drop_lease_and_remove_if(dir, &name, lease, |text, last_lease| {
-        last_lease || serde_json::from_str::<Json>(text).ok().and_then(|v| v.get("owner").and_then(Json::as_u64)) == Some(owner)
+    // Only a checkpoint this session incorporated (same owner token) may be cleaned up, even
+    // on the last lease: a newer checkpoint by another disconnected writer must stay (#8297).
+    room_file::drop_lease_and_remove_if(dir, &name, lease, |text, _last_lease| {
+        incorporated && serde_json::from_str::<Json>(text).ok().and_then(|v| v.get("owner").and_then(Json::as_u64)) == Some(owner)
     });
 }
 
@@ -1871,4 +1909,132 @@ fn snapshot(s: &mut Session, plugin: &str, params: &Json) -> Result<Json, wordcr
     })();
     s.collab.room = Some(r);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value as Json, json};
+    use std::sync::Arc;
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, Document, Paragraph};
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("wordcraft-collab-{tag}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_failed_join_seed_restores_an_untouched_blank_replaced_by_the_file() {
+        let dir = scratch("join-seed");
+        let mut blocks: Vec<Arc<Block>> = vec![Arc::new(Block::Para(Paragraph::with_text("deep", Default::default())))];
+        for _ in 0..17 {
+            let mut t = Table::new(1, 1, 100.0);
+            t.rows[0].cells[0].blocks = blocks;
+            blocks = vec![Arc::new(Block::Table(t))];
+        }
+        let mut deep = Document::new();
+        deep.body = blocks;
+        let path = dir.join("deep.docx");
+        std::fs::write(&path, crate::io::save_bytes("deep.docx", &deep).unwrap()).unwrap();
+        let mut s = Session::new(Document::new());
+        let previous_id = s.document_id();
+        let r = s.collab_join_in_memory(json!({"room": "deep", "mode": "join", "path": path.to_string_lossy()}));
+        assert!(r.is_err(), "the deeply nested document can't be seeded: {r:?}");
+        assert_eq!(s.document_id(), previous_id, "the original blank document is restored by identity");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "", "the opened file did not replace the blank document");
+        assert!(s.path.is_none(), "the failed join leaves no opened path");
+        assert_eq!(s.doc.body.len(), 1, "just the blank document's paragraph");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_deferred_save_rollback_keeps_the_restored_clean_dirty_flag() {
+        let mut s = Session::new(Document::from_text("Clean"));
+        s.collab_join_in_memory(json!({"room": "dirty", "mode": "share", "title": "Clean"})).unwrap();
+        s.collab_take_outgoing();
+        s.dirty = false;
+        s.run("text.insert", &json!({"text": "Edit "})).unwrap();
+        s.collab_take_outgoing();
+        // Session::run restores the pre-command clean flag before the room compensation.
+        s.dirty = false;
+        rollback_failed_save(&mut s);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Clean", "the shared edit is undone");
+        assert!(!s.dirty, "an unchanged, previously clean document stays clean");
+    }
+
+    #[test]
+    fn a_failed_deferred_save_rollback_over_the_room_limit_refuses_the_room() {
+        let len = wordcraft_collab::MAX_UPDATE - (1 << 20);
+        let mut s = Session::new(Document::from_text(&"a".repeat(len)));
+        s.collab_join_in_memory(json!({"room": "limit", "mode": "share", "title": "Big"})).unwrap();
+        s.collab_take_outgoing();
+        s.run("document.setText", &json!({"text": "short"})).unwrap();
+        s.collab_take_outgoing();
+        s.dirty = false;
+        rollback_failed_save(&mut s);
+        let r = s.active_room().expect("still in the room");
+        assert!(r.refused.is_some(), "the room is refused instead of syncing a divergent replica");
+        assert!(!r.last_shared);
+        assert_eq!(s.doc.plain_text(StoryRef::Body).len(), len, "the local model follows the locally applied undo");
+        assert!(s.collab_take_notices().iter().any(|n| n.contains("16 MiB")));
+    }
+
+    #[test]
+    fn leaving_preserves_a_newer_recovery_checkpoint_it_never_incorporated() {
+        let dir = scratch("recovery-newer");
+        let mut s = Session::new(Document::from_text("Shared"));
+        s.collab.recovery_dir = Some(dir.clone());
+        s.collab_join_in_memory(json!({"room": "rec", "mode": "share", "title": "Shared"})).unwrap();
+        s.collab_take_outgoing();
+        s.save_collab_recovery();
+        let path = dir.join(recovery_name(IN_MEMORY, "rec"));
+        assert!(path.exists(), "the room checkpoint was written");
+        // Another disconnected writer wrote a newer checkpoint after this session's last save.
+        let mut v: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["owner"] = json!(999u64);
+        std::fs::write(&path, v.to_string()).unwrap();
+        s.run("collab.leave", &json!({})).unwrap();
+        assert!(path.exists(), "a newer checkpoint this session never incorporated is preserved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaving_preserves_a_recovery_checkpoint_whose_merge_failed() {
+        let dir = scratch("recovery-failed-merge");
+        let mut s = Session::new(Document::from_text("Shared"));
+        s.collab.recovery_dir = Some(dir.clone());
+        s.collab_join_in_memory(json!({"room": "recfail", "mode": "share", "title": "Shared"})).unwrap();
+        s.collab_take_outgoing();
+        s.save_collab_recovery();
+        let path = dir.join(recovery_name(IN_MEMORY, "recfail"));
+        let mut v: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // A corrupt update makes the next merge fail without rewriting the checkpoint; its owner
+        // stays ours, so only the incorporation gate preserves it.
+        v["update"] = json!(wordcraft_collab::b64_encode(b"not yjs"));
+        std::fs::write(&path, v.to_string()).unwrap();
+        s.save_collab_recovery();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), v.to_string(), "the failed merge wrote nothing");
+        s.run("collab.leave", &json!({})).unwrap();
+        assert!(path.exists(), "a checkpoint whose merge failed is preserved on leave");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaving_removes_a_recovery_checkpoint_it_incorporated() {
+        let dir = scratch("recovery-own");
+        let mut s = Session::new(Document::from_text("Shared"));
+        s.collab.recovery_dir = Some(dir.clone());
+        s.collab_join_in_memory(json!({"room": "recown", "mode": "share", "title": "Shared"})).unwrap();
+        s.collab_take_outgoing();
+        s.save_collab_recovery();
+        let path = dir.join(recovery_name(IN_MEMORY, "recown"));
+        assert!(path.exists());
+        s.run("collab.leave", &json!({})).unwrap();
+        assert!(!path.exists(), "the last session leaving removes the checkpoint it wrote");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

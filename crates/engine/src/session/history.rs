@@ -124,8 +124,16 @@ impl Session {
     /// commands inside make are folded into one, recorded only if the document changed. If `f`
     /// fails, the document, the selection and the undo history go back to how they were.
     pub fn one_step<T, E>(&mut self, label: &str, f: impl FnOnce(&mut Session) -> Result<T, E>) -> Result<T, E> {
-        let before =
-            (self.doc.clone(), self.sel.clone(), self.history.clone(), self.redo.clone(), self.typing_open, self.undo_evicted, self.password.clone());
+        let before = (
+            self.doc.clone(),
+            self.sel.clone(),
+            self.history.clone(),
+            self.redo.clone(),
+            self.typing_open,
+            self.undo_evicted,
+            self.password.clone(),
+            self.math.clone(),
+        );
         // A grouped command may switch documents and edit one of them before failing: roll back
         // the parked documents too, not only the document that was active at entry.
         let mut settings_docs = vec![self.document_id];
@@ -152,6 +160,7 @@ impl Session {
                     d.password.clone(),
                     d.md_source.clone(),
                     d.md_file.clone(),
+                    d.math.clone(),
                 )
             })
             .collect();
@@ -168,7 +177,7 @@ impl Session {
         let untouched_before = self.is_untouched_blank();
         self.typing_open = false;
         let r = f(self);
-        let (doc, sel, history, redo, typing, evicted, password_before) = before;
+        let (doc, sel, history, redo, typing, evicted, password_before, math) = before;
         match &r {
             Ok(_) => {
                 // A chat message advances the revision but is not part of the undo stack: an
@@ -218,6 +227,7 @@ impl Session {
                     self.md_source = md_source_before;
                     self.md_file = md_file_before;
                     self.password = password_before;
+                    self.math = math;
                     self.sel = sel;
                     self.pending = pending.clone();
                     self.pending_at = pending_at.clone();
@@ -253,6 +263,7 @@ impl Session {
                     password,
                     md_source,
                     md_file,
+                    math,
                 ) in others_before
                 {
                     if !switched_back && id == active_id {
@@ -265,6 +276,7 @@ impl Session {
                         self.md_source = md_source;
                         self.md_file = md_file;
                         self.password = password;
+                        self.math = math;
                         self.sel = sel;
                         self.pending = pending;
                         self.pending_at = pending_at;
@@ -297,6 +309,7 @@ impl Session {
                         d.column = column;
                         d.column_mode = column_mode;
                         d.password = password;
+                        d.math = math;
                         d.rev = d.rev.saturating_add(1);
                         d.made_rev = d.rev;
                     }

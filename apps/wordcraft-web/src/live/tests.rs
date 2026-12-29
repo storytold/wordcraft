@@ -1189,3 +1189,102 @@ fn closing_the_connection_drops_stale_upload_echoes() {
     room.settle();
     assert_eq!(room.tabs[a].live.shell_saves_waiting, 0, "the shell Save settles on its own provider saved");
 }
+
+#[test]
+fn a_save_command_queued_before_close_is_dropped_and_does_not_double_settle_an_older_save() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    let saved_false =
+        |live: &Live| live.out.iter().filter(|a| matches!(a, Action::Shell(m) if m["type"] == "craft-live:saved" && m["success"] == false)).count();
+    // Older Shell Save A was delegated to an upload that is still in flight.
+    room.tabs[a].live.begin_save_origin(SaveOrigin::Shell);
+    room.tabs[a].live.save_origins.clear();
+    room.tabs[a].live.pending_user_saves.insert(5);
+    room.tabs[a].live.outstanding_save_ids.insert(5);
+    room.tabs[a].live.pending_origins.insert(5, SaveOrigin::Shell);
+    room.tabs[a].live.active_uploads.insert(5);
+    room.tabs[a].live.inflight = 1;
+    // A Save command and the socket Closed arrive in the same batch.
+    let t = &mut room.tabs[a];
+    t.live.handle_all(&mut t.s, vec![Event::Save, Event::Closed { code: 1006, reason: "reset".into() }], 20_000);
+    let queued_save_now: Vec<Vec<u8>> = room.tabs[a]
+        .live
+        .out
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send(bytes) if matches!(Frame::decode(bytes), Some(Frame::Control(m)) if m["type"] == "saveNow") => Some(bytes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(queued_save_now.is_empty(), "the closed connection's saveNow must not stay queued for an Unsent requeue");
+    assert_eq!(saved_false(&room.tabs[a].live), 1, "only the Save the close rejected is reported failed");
+    assert_eq!(room.tabs[a].live.saves_outstanding, 1, "the older in-flight Save is still owed its own result");
+    // A transport returning the dropped frame as Unsent must not consume the older Save.
+    for bytes in queued_save_now {
+        let t = &mut room.tabs[a];
+        t.live.requeue(bytes);
+    }
+    assert_eq!(saved_false(&room.tabs[a].live), 1);
+}
+
+#[test]
+fn provider_failure_cancels_queued_upload_and_its_connection_record() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    room.tabs[a].live.saves_outstanding = 1;
+    room.tabs[a].live.pending_user_saves.insert(11);
+    room.tabs[a].live.outstanding_save_ids.insert(11);
+    room.tabs[a].live.pending_origins.insert(11, SaveOrigin::File);
+    room.tabs[a].live.pending.push(PendingSave { request: "req-11".into(), save: 11, url: "http://live.test/upload".into() });
+    room.tabs[a].live.inflight = 1;
+    let file = wordcraft_collab::b64_encode(b"payload");
+    room.tabs[a].live.snapshot_answer("req-11", &json!({"result": {"file": file, "name": "Plan.docx"}}));
+    assert!(room.tabs[a].live.upload_conn.contains_key(&11), "the queued upload records its connection");
+    let t = &mut room.tabs[a];
+    t.live.control(&mut t.s, &json!({"type": "saveFailed", "id": 11, "message": "provider failed"}));
+    assert!(!room.tabs[a].live.out.iter().any(|a| matches!(a, Action::Upload { save, .. } if *save == 11)), "queued PUT removed");
+    assert!(!room.tabs[a].live.active_uploads.contains(&11));
+    assert!(!room.tabs[a].live.upload_conn.contains_key(&11), "cancelling the queued upload drops its connection record");
+    room.step();
+    assert!(room.uploads.is_empty(), "cancelled PUT never starts");
+}
+
+#[test]
+fn a_provider_saved_before_upload_completion_reports_each_shell_save_once() {
+    let mut room = Room::new("Plan.docx", docx_with("Base", "Plan.docx"));
+    let a = room.open("ada", true);
+    room.settle();
+    let saved_true = |t: &Tab| t.shell.iter().filter(|m| m["type"] == "craft-live:saved" && m["success"] == true).count();
+    // Shell Save A is delegated to an upload still in flight.
+    room.tabs[a].live.begin_save_origin(SaveOrigin::Shell);
+    room.tabs[a].live.save_origins.clear();
+    room.tabs[a].live.pending_user_saves.insert(5);
+    room.tabs[a].live.outstanding_save_ids.insert(5);
+    room.tabs[a].live.pending_origins.insert(5, SaveOrigin::Shell);
+    room.tabs[a].live.active_uploads.insert(5);
+    room.tabs[a].live.inflight = 1;
+    // Shell Save B begins while A's PUT is in flight.
+    room.tabs[a].live.begin_save_origin(SaveOrigin::Shell);
+    // The provider's `saved` for A arrives before A's PUT finishes.
+    room.control_all(json!({"type": "saved", "modified": false}));
+    room.settle();
+    assert_eq!(saved_true(&room.tabs[a]), 1, "A's provider saved reports A");
+    assert_eq!(room.tabs[a].live.shell_saves_waiting, 1, "B is still waiting");
+    assert_eq!(room.tabs[a].live.saves_outstanding, 1, "B is still owed a result");
+    // A's PUT now succeeds: it must not report or settle B a second time.
+    let t = &mut room.tabs[a];
+    t.live.uploaded(5, Ok((200, "{}".into())));
+    room.step();
+    assert_eq!(saved_true(&room.tabs[a]), 1, "A's completion does not report it again");
+    assert_eq!(room.tabs[a].live.shell_saves_waiting, 1);
+    assert_eq!(room.tabs[a].live.saves_outstanding, 1);
+    assert_eq!(room.tabs[a].live.upload_echo_pending, 0, "no stale echo allowance is left for B's saved");
+    // B's own provider saved settles B.
+    room.control_all(json!({"type": "saved", "modified": false}));
+    room.settle();
+    assert_eq!(saved_true(&room.tabs[a]), 2, "exactly one result for A and one for B");
+    assert_eq!(room.tabs[a].live.shell_saves_waiting, 0);
+    assert_eq!(room.tabs[a].live.saves_outstanding, 0);
+}
