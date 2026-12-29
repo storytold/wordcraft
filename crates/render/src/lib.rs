@@ -577,12 +577,16 @@ fn draw_watermark(ctx: &mut RenderContext, view: Affine, page: &Page, wm: &wordc
 
 /// Does `view` map page points to device pixels without rotation, skew or mirroring, scaling both
 /// axes alike? Only then do hinted outlines (made on the pixel grid) line up with the screen.
-/// "Alike" allows the two axes a fifth of a percent apart: a page raster made to fill a whole
-/// number of pixels each way ([`render_area_to`]) is scaled that little differently across and
-/// down (a pixel in some two thousand), and is as upright as any.
-fn is_upright(view: Affine) -> bool {
+/// A page fitted by [`render_area_to`] can differ from a uniformly scaled page by one pixel on
+/// each axis. Allow those rounding errors in opposite directions, keeping the usual 0.2% tolerance
+/// for large pages and capping it at 2% so a tiny crop cannot hide a real stretch.
+fn is_upright(view: Affine, (w, h): (u16, u16)) -> bool {
     let [a, b, c, d, e, f] = view.as_coeffs();
-    [a, b, c, d, e, f].iter().all(|v| v.is_finite()) && b == 0.0 && c == 0.0 && a > 0.0 && (a - d).abs() <= a * 2e-3
+    if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) || b != 0.0 || c != 0.0 || a <= 0.0 || d <= 0.0 {
+        return false;
+    }
+    let rounding = a / f64::from(w) + d / f64::from(h);
+    (a - d).abs() <= rounding.clamp(a * 2e-3, a * 2e-2)
 }
 
 /// How far, in device pixels, macOS-style font smoothing pushes each side of a glyph outline out
@@ -771,7 +775,7 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     let (dx, dy) = (x1 - x0, y1 - y0);
     if let Some(bands) = stroke.bands() {
         let compound = !matches!(stroke, Stroke::Double | Stroke::Triple);
-        if compound && let Some(snapped) = snap_compound_bands(fr.view, *fr.visible, (x0, y0, x1, y1), w, bands) {
+        if compound && let Some(snapped) = snap_compound_bands(fr.view, (ctx.width(), ctx.height()), *fr.visible, (x0, y0, x1, y1), w, bands) {
             for (band_w, off) in snapped {
                 ctx.set_stroke(kurbo::Stroke::new(band_w).with_caps(kurbo::Cap::Butt));
                 stroke_segment(ctx, (x0, y0, x1, y1), off);
@@ -789,7 +793,7 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         ctx.set_stroke(kurbo::Stroke::new(w * 0.8));
         ctx.stroke_path(&wave_path(x0, y0, x1, y1, amp));
     } else {
-        let (st, off) = match snap_rule(fr.view, (x0, y0, x1, y1), w) {
+        let (st, off) = match snap_rule(fr.view, (ctx.width(), ctx.height()), (x0, y0, x1, y1), w) {
             // The width is across the rule: in points by the scale that way.
             Some((w_px, off)) => (kurbo::Stroke { width: w_px / rule_scale(fr.view, y0 == y1), ..st }, off),
             None => (st, (0.0, 0.0)),
@@ -803,27 +807,29 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
 /// vertical rule so thin bands and gaps stay at least one whole pixel wide and identical rules
 /// render the same regardless of sub-pixel position. Returns `(width_pt, (ox_pt, oy_pt))` for
 /// each band; `None` for slanted lines, rotated/skewed views, or when snapping would push a
-/// visible band out of the active clip.
+/// visible band out of the active clip or raster bounds.
 fn snap_compound_bands(
     view: Affine,
+    raster: (u16, u16),
     visible: kurbo::Rect,
     (x0, y0, x1, y1): (f64, f64, f64, f64),
     width: f64,
     bands: &[(f32, f32)],
 ) -> Option<Vec<(f64, (f64, f64))>> {
-    if !is_upright(view) || bands.is_empty() {
+    if !is_upright(view, raster) || bands.is_empty() {
         return None;
     }
     let [_, _, _, _, tx, ty] = view.as_coeffs();
-    let (level, pos, t_axis, clip_min, clip_max, k) = if y0 == y1 && x0 != x1 {
-        (true, y0, ty, visible.y0, visible.y1, rule_scale(view, true))
+    let (level, pos, t_axis, clip_min, clip_max, raster_max, k) = if y0 == y1 && x0 != x1 {
+        (true, y0, ty, visible.y0, visible.y1, f64::from(raster.1), rule_scale(view, true))
     } else if x0 == x1 && y0 != y1 {
-        (false, x0, tx, visible.x0, visible.x1, rule_scale(view, false))
+        (false, x0, tx, visible.x0, visible.x1, f64::from(raster.0), rule_scale(view, false))
     } else {
         return None;
     };
     let centre_px = pos * k + t_axis;
-    let (clip_min_px, clip_max_px) = (clip_min * k + t_axis, clip_max * k + t_axis);
+    let clip_min_px = (clip_min * k + t_axis).max(0.0);
+    let clip_max_px = (clip_max * k + t_axis).min(raster_max);
     let widths_px: Vec<f64> = bands.iter().map(|&(_, thick)| (width * f64::from(thick) * k).round().max(1.0)).collect();
     let gaps_px: Vec<f64> = bands
         .windows(2)
@@ -857,8 +863,8 @@ fn snap_compound_bands(
 /// width covers the same number of pixels at any zoom (#5967). Returns the stroke width in device
 /// pixels and the offset, in points, that moves the line onto the snapped spot; `None` for slanted
 /// lines or a view that rotates or skews.
-fn snap_rule(view: Affine, (x0, y0, x1, y1): (f64, f64, f64, f64), width: f64) -> Option<(f64, (f64, f64))> {
-    if !is_upright(view) {
+fn snap_rule(view: Affine, raster: (u16, u16), (x0, y0, x1, y1): (f64, f64, f64, f64), width: f64) -> Option<(f64, (f64, f64))> {
+    if !is_upright(view, raster) {
         return None;
     }
     let [_, _, _, _, tx, ty] = view.as_coeffs();
@@ -930,7 +936,7 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     // Hinted outlines are in device pixels, and a snapped baseline is a row of them: only for an
     // upright, unmirrored, evenly scaled view (not rotated text boxes), where the pixel grid
     // lines up with the glyphs.
-    let upright = is_upright(view);
+    let upright = is_upright(view, (ctx.width(), ctx.height()));
     let hint_ppem = (opts.hinting && !colour && upright).then_some(ppem as f32);
     let snap = opts.baseline_snap && upright;
     // The outline strokes in device pixels, for the hinted outlines.

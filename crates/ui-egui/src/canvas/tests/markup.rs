@@ -1564,14 +1564,18 @@ fn a_press_on_a_row_gives_no_other_row_the_keyboard() {
 #[test]
 fn a_press_on_a_row_runs_no_other_row_when_rows_go() {
     let mut ran = Vec::new();
-    for row in ["hello", "Add to Dictionary", "Cut"] {
+    for row in [None, Some("Add to Dictionary"), Some("Cut")] {
         for at_once in [false, true] {
             let mut h = text_window("The helo and wrld there.");
             h.state_mut().session.set_selection(wordcraft_engine::Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, 17) });
             h.state_mut().run("edit.copy", json!({})).unwrap();
             let at = caret_point(&mut h, &Pos::body(0, 6));
             right_click(&mut h, at);
-            let at = menu_entry(&h, row).expect("the row");
+            // The dictionary can rank other corrections ahead of "hello". Press a
+            // suggestion the menu actually offers and require that same row to go.
+            let issue = h.state().canvas.context_issue.as_ref().expect("the spelling issue");
+            let suggestion = issue["suggestions"][0].as_str().expect("a correction for helo").to_owned();
+            let at = menu_entry(&h, row.unwrap_or(&suggestion)).expect("the row");
             h.event(egui::Event::PointerMoved(at));
             h.event(button(at, egui::PointerButton::Primary, true));
             steps(&mut h, 2);
@@ -1581,7 +1585,7 @@ fn a_press_on_a_row_runs_no_other_row_when_rows_go() {
             }
             h.event(button(at, egui::PointerButton::Primary, false));
             steps(&mut h, 3);
-            assert_menu(&h, &["hello", "Add to Dictionary"], false);
+            assert_menu(&h, &[&suggestion, "Add to Dictionary"], false);
             if !h.state().canvas.context_menu_open {
                 ran.push((row, at_once));
             }
