@@ -19646,21 +19646,23 @@ fn export_copy_pins_the_source_and_guards_non_adopting_saves() {
 #[cfg(target_os = "linux")]
 #[test]
 fn export_copy_keeps_distinct_missing_names() {
-    let temp = ExportTestDir::new("case");
-    let source = temp.0.join("Report.txt");
-    let copy = temp.0.join("report.txt");
-    std::fs::write(&source, "saved").unwrap();
-    let folded = copy.exists();
-    let mut s = Session::new(wordcraft_doc::Document::new());
-    run(&mut s, "file.open", json!({"path": source}));
-    std::fs::remove_file(&source).unwrap();
-    let result = s.run("file.saveAs", &json!({"path": copy, "copy": true}));
-    if folded {
-        assert!(result.unwrap_err().to_string().contains("working document"));
-        assert!(!copy.exists());
-    } else {
-        result.unwrap();
-        assert!(copy.exists() && !source.exists());
+    for (original, export) in [("Report.txt", "report.txt"), ("café.txt", "cafe\u{301}.txt"), ("σ.txt", "ς.txt"), ("café.txt", "other.txt")] {
+        let temp = ExportTestDir::new("case");
+        let source = temp.0.join(original);
+        let copy = temp.0.join(export);
+        std::fs::write(&source, "saved").unwrap();
+        let folded = copy.exists();
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "file.open", json!({"path": source}));
+        std::fs::remove_file(&source).unwrap();
+        let result = s.run("file.saveAs", &json!({"path": copy, "copy": true}));
+        if folded {
+            assert!(result.unwrap_err().to_string().contains("working document"));
+            assert!(!copy.exists());
+        } else {
+            result.unwrap();
+            assert!(copy.exists() && !source.exists());
+        }
     }
 }
 
