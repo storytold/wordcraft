@@ -135,9 +135,11 @@ pub fn is_empty_file(_path: &std::path::Path) -> bool {
     false
 }
 
-pub(crate) fn check_export_target(source: Option<&std::path::Path>, output: &std::path::Path) -> Result<(), String> {
-    let Some(source) = source else { return crate::file_access::check_write(&output.to_string_lossy()) };
-    if copy_aliases_source(source, output)? {
+pub(crate) type ExportSource<'a> = (&'a std::path::Path, Option<(u64, u64)>);
+
+pub(crate) fn check_export_target(source: Option<ExportSource<'_>>, output: &std::path::Path) -> Result<(), String> {
+    let Some((source, original)) = source else { return crate::file_access::check_write(&output.to_string_lossy()) };
+    if aliases_original(source, output, original)? {
         return Err("An export copy cannot replace the working document".into());
     }
     Ok(())
@@ -145,12 +147,31 @@ pub(crate) fn check_export_target(source: Option<&std::path::Path>, output: &std
 
 /// Check the export destination under the same access rules as the eventual write.
 pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::Path) -> Result<bool, String> {
+    aliases_original(source, output, None)
+}
+
+fn aliases_original(source: &std::path::Path, output: &std::path::Path, original: Option<(u64, u64)>) -> Result<bool, String> {
     crate::file_access::check_write(&output.to_string_lossy())?;
     if source == output {
         return Ok(true);
     }
     // A document saved by automation may live in a write-only output root.
     crate::file_access::check_native_path(source)?;
+    #[cfg(any(unix, windows))]
+    let identity = |path: &std::path::Path| match crate::file_access::file_identity(path) {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    };
+    #[cfg(any(unix, windows))]
+    let destination = identity(output)?;
+    // A surviving hard link may be the only name left for the saved file.
+    #[cfg(any(unix, windows))]
+    if original.is_some() && original == destination {
+        return Ok(true);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = original;
     let path = source.to_string_lossy();
     if !crate::file_access::source_identity_available(&path)? {
         // Each dangling leaf needs its own authority check. Stop at the
@@ -169,7 +190,7 @@ pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::
                 target.push(link);
                 crate::file_access::check_native_path(&target)?;
                 if crate::file_access::source_identity_available(&target.to_string_lossy())? {
-                    return Ok(is_a_missing_open_file(output, &[target]));
+                    return Ok(missing_export_alias(output, &target));
                 }
             }
             return Err("Too many links in the working document path".into());
@@ -180,15 +201,9 @@ pub(crate) fn copy_aliases_source(source: &std::path::Path, output: &std::path::
     // Canonical names alone miss independent hard links on Windows.
     #[cfg(any(unix, windows))]
     {
-        let identity = |path: &std::path::Path| match crate::file_access::file_identity(path) {
-            Ok(id) => Ok(Some(id)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.to_string()),
-        };
-        let destination = identity(output)?;
         match (identity(source)?, destination) {
             (Some(a), Some(b)) => Ok(a == b),
-            (None, None) => Ok(is_a_missing_open_file(output, &[source.to_owned()])),
+            (None, None) => Ok(missing_export_alias(output, source)),
             _ => Ok(false),
         }
     }
@@ -1173,20 +1188,45 @@ struct NativeIdentity {
 /// saved the file with the file's stamp now before AutoSave writes over it (#7069). A writer
 /// that keeps both (same size, and the modified time set back) goes unseen: the check reads no
 /// content, so AutoSave costs no read of the file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct FileStamp {
+    origin: Option<(u64, u64)>,
     native: Option<NativeIdentity>,
     len: u64,
     modified: Option<std::time::SystemTime>,
 }
 
+// Origin is an export guard, independent of the ordinary AutoSave comparison.
+// Verified native stamps already include identity in their stricter comparison.
+impl PartialEq for FileStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.modified == other.modified && self.native == other.native
+    }
+}
+
 /// The [`FileStamp`] of the file at `path`, `None` when there is none (or it can't be looked at).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
-    std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|meta| FileStamp::of(&meta))
+    std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|meta| FileStamp::at(path, &meta))
 }
 
 impl FileStamp {
+    pub(crate) fn origin(self) -> Option<(u64, u64)> {
+        #[cfg(any(unix, windows))]
+        if let Some(native) = self.native {
+            return Some(native.identity);
+        }
+        self.origin
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn at(_path: &std::path::Path, meta: &std::fs::Metadata) -> Self {
+        let stamp = Self::of(meta);
+        #[cfg(windows)]
+        let stamp = Self { origin: crate::file_access::file_identity(_path).ok(), ..stamp };
+        stamp
+    }
+
     pub(crate) fn verified_native(self) -> bool {
         self.native.is_some()
     }
@@ -1269,7 +1309,13 @@ impl FileStamp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn of(meta: &std::fs::Metadata) -> FileStamp {
-        FileStamp { native: None, len: meta.len(), modified: meta.modified().ok() }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(unix)]
+        let origin = Some((meta.dev(), meta.ino()));
+        #[cfg(not(unix))]
+        let origin = None;
+        FileStamp { origin, native: None, len: meta.len(), modified: meta.modified().ok() }
     }
 }
 
@@ -1291,7 +1337,7 @@ impl std::error::Error for ChangedOnDisk {}
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DocumentSaveTarget<'a> {
-    pub(crate) protected_source: Option<&'a std::path::Path>,
+    pub(crate) protected_source: Option<ExportSource<'a>>,
     pub(crate) create_only: bool,
     pub(crate) allow_in_place: bool,
     pub(crate) recovery_root: Option<&'a std::path::Path>,
@@ -1323,7 +1369,7 @@ fn write_checked(
         Ok(())
     };
     match safe_save::write_checked(path, bytes, policy, unchanged.is_some(), target.recovery_root, check) {
-        Ok(meta) => Ok(FileStamp::of(&meta)),
+        Ok(meta) => Ok(FileStamp::at(path, &meta)),
         Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) => Err(e.to_string()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -1467,19 +1513,29 @@ fn is_an_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> Resul
 #[cfg(not(target_arch = "wasm32"))]
 fn is_a_missing_open_file(path: &std::path::Path, open: &[std::path::PathBuf]) -> bool {
     // No folder: nothing can be written there.
-    let Some(wanted) = missing_file_place(path) else { return false };
+    let Some(wanted) = missing_file_place(path, true) else { return false };
     // A file that exists isn't the one missing at `path`.
-    open.iter().any(|p| crate::file_access::file_identity(p).is_err() && missing_file_place(p).as_ref() == Some(&wanted))
+    open.iter().any(|p| crate::file_access::file_identity(p).is_err() && missing_file_place(p, true).as_ref() == Some(&wanted))
 }
 
-/// Where the missing file `path` leads to would be: its folder's identity and its name in lower
-/// case. Links that lead to no file are followed as far as the folder they name exists. `None`
+// No existing bytes are at risk when both names are missing. Keep the
+// conservative case folding for batch writes, but allow distinct Linux
+// export names. Existing entries are always compared by filesystem ID.
+#[cfg(not(target_arch = "wasm32"))]
+fn missing_export_alias(output: &std::path::Path, source: &std::path::Path) -> bool {
+    let place = |path| missing_file_place(path, !cfg!(target_os = "linux"));
+    place(output).is_some_and(|wanted| place(source) == Some(wanted))
+}
+
+/// Where the missing file `path` leads to would be: its folder's identity and its name, optionally
+/// folded to lower case. Links that lead to no file are followed as far as the folder they name exists. `None`
 /// when `path`'s own folder can't be found.
 #[cfg(not(target_arch = "wasm32"))]
-fn missing_file_place(path: &std::path::Path) -> Option<((u64, u64), String)> {
+fn missing_file_place(path: &std::path::Path, fold: bool) -> Option<((u64, u64), String)> {
     let place = |p: &std::path::Path| {
         let folder = crate::file_access::file_identity(p.parent()?).ok()?;
-        Some((folder, p.file_name()?.to_string_lossy().to_lowercase()))
+        let name = p.file_name()?.to_string_lossy();
+        Some((folder, if fold { name.to_lowercase() } else { name.into_owned() }))
     };
     let mut at = std::path::absolute(path).ok()?;
     let mut found = place(&at)?;
@@ -1561,14 +1617,14 @@ pub(crate) fn save_path_checked_for_document(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn write_export(path: &str, bytes: &[u8], protected_source: Option<&std::path::Path>) -> Result<(), String> {
+pub(crate) fn write_export(path: &str, bytes: &[u8], protected_source: Option<ExportSource<'_>>) -> Result<(), String> {
     crate::file_access::check_write(path)?;
     let target = DocumentSaveTarget { protected_source, ..Default::default() };
     write_checked(path.as_ref(), bytes, None, safe_save::FallbackPolicy::ReplaceOnly, target).map(|_| ())
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn write_export(path: &str, bytes: &[u8], _: Option<&std::path::Path>) -> Result<(), String> {
+pub(crate) fn write_export(path: &str, bytes: &[u8], _: Option<ExportSource<'_>>) -> Result<(), String> {
     write_file(path, bytes)
 }
 
@@ -1579,8 +1635,8 @@ fn export_copy_rechecks_aliases_after_rendering() {
     let source = dir.0.join("document.txt");
     let output = dir.0.join("copy.txt");
     std::fs::write(&source, b"original").unwrap();
-    check_export_target(Some(&source), &output).unwrap();
-    let target = DocumentSaveTarget { protected_source: Some(&source), ..Default::default() };
+    check_export_target(Some((&source, None)), &output).unwrap();
+    let target = DocumentSaveTarget { protected_source: Some((&source, None)), ..Default::default() };
     let result = save_generated_path(&output, None, safe_save::FallbackPolicy::ReplaceOnly, target, || {
         std::fs::hard_link(&source, &output).unwrap();
         Ok(b"export".to_vec())

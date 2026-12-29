@@ -413,8 +413,11 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"encrypted": s.password.is_some()}))
 }
 
-fn copy_source(s: &Session) -> Option<&std::path::Path> {
-    s.pending_native_source.as_deref().or_else(|| s.path.as_deref().filter(|_| !s.display_path_only))
+fn copy_source(s: &Session) -> Option<crate::io::ExportSource<'_>> {
+    s.pending_native_source
+        .as_deref()
+        .map(|path| (path, None))
+        .or_else(|| s.path.as_deref().filter(|_| !s.display_path_only).map(|path| (path, s.disk_stamp.and_then(crate::io::FileStamp::origin))))
 }
 
 fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
@@ -553,7 +556,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let allow_in_place = false;
     #[cfg(not(target_arch = "wasm32"))]
     let target = crate::io::DocumentSaveTarget {
-        protected_source: if as_copy { copy_source(s) } else { s.pending_native_source.as_deref() },
+        protected_source: if as_copy || s.pending_native_source.is_some() { copy_source(s) } else { None },
         create_only,
         allow_in_place,
         recovery_root: recovery_root.as_deref(),
