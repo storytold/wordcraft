@@ -277,12 +277,10 @@ impl Fragment {
         }
         self.blocks.append(&mut piece.blocks);
     }
+    /// A paragraph per line of `s`, with vertical tabs as manual line breaks.
     pub fn from_text(s: &str) -> Fragment {
-        let lines: Vec<&str> = s.split('\n').collect();
-        Fragment {
-            blocks: lines.iter().map(|l| Block::Para(Paragraph::with_text(l.trim_end_matches('\r'), CharProps::default()))).collect(),
-            ..Default::default()
-        }
+        let para = |l: &str| Paragraph::with_text(&l.trim_end_matches('\r').replace('\u{B}', "\n"), CharProps::default());
+        Fragment { blocks: s.split('\n').map(|l| Block::Para(para(l))).collect(), ..Default::default() }
     }
 }
 
@@ -910,6 +908,7 @@ impl Relink<'_> {
                         self.shift_change(&mut row.props.fmt_change);
                         for cell in row.cells.iter_mut() {
                             self.shift_cell_changes(&mut cell.props);
+                            remap_cell_picture(&mut cell.props, self.media);
                             todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                         }
                     }
@@ -1133,12 +1132,18 @@ fn find_in_slice<T>(slice: &[T], last: bool, mut f: impl FnMut(usize, &T) -> Opt
     if last { slice.iter().enumerate().rev().find_map(|(i, x)| f(i, x)) } else { slice.iter().enumerate().find_map(|(i, x)| f(i, x)) }
 }
 
+/// Find the first or last paragraph without collecting the entire story's paths.
+pub(crate) fn story_edge(blocks: &Blocks, last: bool) -> Option<Path> {
+    find_in_slice(blocks, last, |i, block| edge_para_in_block(block, &mut vec![i as u32], 0, last))
+}
+
 /// First (`last == false`) or last (`last == true`) paragraph path inside `blk`,
 /// matching [`crate::text_walk::walk`] order and bounded by [`crate::PARA_WALK_DEPTH`].
 fn edge_para_in_block(blk: &Block, prefix: &mut Vec<u32>, depth: usize, last: bool) -> Option<Path> {
     if depth > crate::PARA_WALK_DEPTH {
         return None;
     }
+    crate::work::steps(1);
     match blk {
         Block::Para(_) => Some(Path(prefix.clone())),
         Block::Table(t) => find_in_slice(&t.rows, last, |r, row| {
@@ -1169,6 +1174,26 @@ fn trim_para(para: &Paragraph, from: usize, to: usize, clear_section: bool) -> P
     }
     p
 }
+
+/// Whether `p` holds more than bookmark starts and ends.
+fn has_content(p: &Paragraph) -> bool {
+    let marks = p.objects.iter().filter(|o| matches!(o, InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. })).count();
+    p.len() > marks * crate::para::OBJ.len_utf8()
+}
+
+/// Where whole pasted paragraphs go in `p` for a caret at `off`: at the start when nothing but
+/// bookmark starts come before the caret, so those bookmarks stay with the paragraph's text.
+fn paste_off(p: &Paragraph, off: usize) -> usize {
+    let mut starts = 0;
+    for (at, o) in p.objects_with_offsets() {
+        if at != starts || at >= off || !matches!(o, InlineObject::BookmarkStart { .. }) {
+            break;
+        }
+        starts = at + crate::para::OBJ.len_utf8();
+    }
+    if starts == off { 0 } else { off }
+}
+
 impl Document {
     /// Convert notes between footnotes and endnotes: footnotes (`foot`) become endnotes and
     /// endnotes (`end`) footnotes, both at once to swap them. Each note's kind changes, as do its
@@ -2503,7 +2528,14 @@ impl Document {
             target.section = sect;
             return Ok(Pos { off: pos.off + added, ..pos.clone() });
         }
-        // Multi-block: split, merge first into left part, last into right part.
+        // Multi-block: split, merge first into left part, last into right part. Bookmarks that
+        // start the paragraph stay with its text: the paste goes in front of them. A list item at the
+        // end of the paste takes the words after it into the list, so there the caret's place counts.
+        let item = matches!(blocks.last(), Some(Block::Para(p)) if has_content(p) && self.styles.resolve_para(&p.props).numbering.is_some());
+        let off = if item { pos.off } else { self.para_at(pos).map_or(pos.off, |p| paste_off(p, pos.off)) };
+        let pos = &Pos { off, ..pos.clone() };
+        // Taken before the split, which gives the second half the formatting and revision at the caret.
+        let end_mark = self.para_at(pos).map(|p| p.mark.clone()).unwrap_or_default();
         let after = self.split_paragraph(pos)?;
         let left = pos.path.clone();
         let first = blocks.remove(0);
@@ -2550,8 +2582,21 @@ impl Document {
                 let tail = std::mem::replace(r, p.clone());
                 let off = r.len();
                 let sect = tail.section.clone();
+                // Words after the paste end with the paragraph's own mark and keep its formatting.
+                let own = (has_content(&tail) && !item).then(|| {
+                    let mut props = tail.props.clone();
+                    // A split at zero (also before leading bookmarks) keeps the drop cap.
+                    // Keep it on the tail only when the paste leaves its first letter intact.
+                    if pos.off == 0 && has_content(r) {
+                        clear_drop_cap(&mut props);
+                    }
+                    (props, end_mark)
+                });
                 r.append(tail);
                 r.section = sect;
+                if let Some((props, mark)) = own {
+                    (r.props, r.mark) = (props, mark);
+                }
                 Ok(Pos { story: pos.story, path: right, off })
             }
             Some(t @ Block::Table(_)) => {

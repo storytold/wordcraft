@@ -1105,6 +1105,48 @@ fn dragging_a_selection_past_the_viewport_edge_auto_scrolls() {
     assert!(!a.session.sel.is_collapsed(), "the drag left a selection");
 }
 
+/// #12059: the balloon's checkmark and Resolve act on the same discussion, including its
+/// replies. The document carries that state even when the card is no longer selected.
+#[test]
+fn balloon_checkmark_resolves_and_reopens_a_discussion() {
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Draft proposal"})).unwrap();
+    a.run("select.text", json!({"text": "Draft"})).unwrap();
+    let root = a.run("review.newComment", json!({"text": "Check the title"})).unwrap()["id"].as_u64().unwrap() as u32;
+    let reply = a.run("review.reply", json!({"id": root, "text": "Checked"})).unwrap()["id"].as_u64().unwrap() as u32;
+    a.run("select.text", json!({"text": "proposal"})).unwrap();
+    let other = a.run("review.newComment", json!({"text": "Check the date"})).unwrap()["id"].as_u64().unwrap() as u32;
+    a.session.view.comments_pane = false;
+    canvas::select_balloon(&mut a, root);
+    let mut h = harness(a);
+    h.run_steps(5);
+    h.get_by_label("Mark with checkmark").click();
+    h.run_steps(3);
+    let doc = &h.state().session.doc;
+    assert!(doc.comments[&root].resolved && doc.comments[&reply].resolved, "the checkmark resolves the discussion");
+    assert!(!doc.comments[&other].resolved, "the other discussion stays open");
+    h.get_by_label("Remove checkmark");
+
+    let dir = scratch("balloon-checkmark");
+    let path = json!({"path": dir.join("review.docx")});
+    h.state_mut().run("file.save", path.clone()).unwrap();
+    let mut reopened = app();
+    reopened.session.run("file.open", &path).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let saved = &reopened.session.doc.comments;
+    assert!(saved[&root].resolved && saved[&reply].resolved && !saved[&other].resolved);
+
+    canvas::deselect_balloon(h.state_mut());
+    h.run_steps(3);
+    assert!(h.query_by_label("Remove checkmark").is_none(), "the collapsed card has no active button");
+    canvas::select_balloon(h.state_mut(), root);
+    h.run_steps(3);
+    h.get_by_label("Remove checkmark").click();
+    h.run_steps(3);
+    assert!(h.state().session.doc.comments.values().all(|c| !c.resolved));
+    h.get_by_label("Mark with checkmark");
+}
+
 /// #1013: a press inside the selected comment's balloon (to move the caret in its text) left
 /// the balloon, because the canvas under it also "contained" the pointer.
 #[test]
@@ -2828,6 +2870,44 @@ fn web_downloads_that_drop_content_leave_the_document_unsaved() {
         a.execute("file.saveAs", json!({"path": name})).unwrap();
         assert!(!a.session.dirty, "{name}");
     }
+}
+
+/// #12145: a plain Save or Save As in the browser to a format that doesn't keep everything
+/// (.pdf, .txt…) is a lossy export, so it keeps the document's revision, modified time, last
+/// editor and zoom both before and after settling, and the next real .docx save increments from
+/// the original revision rather than counting the export as a save.
+#[test]
+fn web_lossy_save_without_copy_preserves_save_stamps() {
+    let (mut a, saves) = web_picker_app();
+    a.session.doc.core.modified = "2024-01-02T03:04:05Z".into();
+    a.session.doc.core.revision = 7;
+    a.session.doc.core.last_modified_by = "Previous editor".into();
+    a.run("view.zoom", json!({"value": 125})).unwrap();
+    let before = a.session.doc.core.clone();
+    let zoom = a.session.doc.settings.zoom;
+
+    for (cmd, name) in [("file.saveAs", "export.pdf"), ("file.save", "export.txt")] {
+        a.execute(cmd, json!({"path": name})).unwrap();
+        assert!(a.session.dirty, "{name} leaves the document unsaved");
+        assert_eq!(a.session.doc.core, before, "{name} changed save metadata immediately");
+        assert_eq!(a.session.doc.settings.zoom, zoom, "{name} changed zoom immediately");
+        saves.finish(saves.last(), Ended::Saved);
+        a.settle_saves();
+        assert_eq!(a.session.doc.core, before, "{name} changed save metadata after settling");
+        assert_eq!(a.session.doc.settings.zoom, zoom, "{name} changed zoom after settling");
+    }
+
+    // A failing lossy export after a later real save must not roll back the real save's stamps.
+    a.execute("file.saveAs", json!({"path": "later-fails.pdf"})).unwrap();
+    let lossy = saves.last();
+    a.execute("file.save", json!({"path": "novel.docx"})).unwrap();
+    assert_eq!(a.session.doc.core.revision, before.revision + 1);
+    assert_ne!(a.session.doc.core.modified, before.modified);
+    let real_stamps = a.session.doc.core.clone();
+    saves.finish(saves.last(), Ended::Saved);
+    saves.finish(lossy, Ended::Failed("blocked".into()));
+    a.settle_saves();
+    assert_eq!(a.session.doc.core, real_stamps, "settling a failed lossy save kept the real save's stamps");
 }
 
 /// Web inside a page that keeps the files: the app with `host_save` recording each file it
