@@ -31,7 +31,7 @@ pub(super) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u
     app.session.prefs.markup.hash(&mut h);
     dim_body.hash(&mut h);
     app.session.doc.settings.page_color.map(|c| (c.0, c.1, c.2)).hash(&mut h);
-    let _ = write!(HashFmt(&mut h), "{:?}|{:?}", app.session.doc.settings.page_picture, app.session.doc.settings.watermark);
+    let _ = write!(HashFmt(&mut h), "{:?}|{:?}", app.session.doc.settings.page_picture, page_doc(app).settings.watermark);
     app.session.doc.media.len().hash(&mut h);
     // A page drawn without a dragged object must not pass for the page with it: the drag starts
     // and ends change the key once each, so the page is rendered again then and only then.
@@ -130,13 +130,15 @@ pub(crate) fn page_screen_scale(rect: Rect, page: &Page, fallback: f32) -> f32 {
     if page.w > 0.0 { rect.width() / page.w } else { fallback }
 }
 
-/// The live layout or the preview from Insert › Table or the floating formatting toolbar.
+/// The live layout or the preview from the ribbon or the floating formatting toolbar.
 /// A preview runs on a copy. Clicking the control applies its command to the document.
 pub(super) fn shown_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
     let table = app.canvas.table_preview.take().map(|(rows, cols)| ("insert.table".to_string(), json!({"rows": rows, "cols": cols})));
+    let watermark = app.canvas.watermark_preview.take().map(|text| ("design.watermark".to_string(), json!({"text": text})));
+    let ribbon = table.or(watermark);
     let command = app.canvas.command_preview.take();
-    app.canvas.command_previewed = command.clone().filter(|_| table.is_none());
-    let Some((id, params)) = table.or(command) else {
+    app.canvas.command_previewed = command.clone().filter(|_| ribbon.is_none());
+    let Some((id, params)) = ribbon.or(command) else {
         app.canvas.layout_preview = None;
         return app.session.layout();
     };

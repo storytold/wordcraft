@@ -279,6 +279,8 @@ pub struct CanvasState {
     /// The rows and columns hovered in Insert › Table's grid this frame: the page shows that
     /// table where it would go (#3931). Set by the grid each frame, taken by [`show`].
     pub(crate) table_preview: Option<(usize, usize)>,
+    /// The text preset active in Design › Watermark this frame, by pointer or keyboard.
+    pub(crate) watermark_preview: Option<&'static str>,
     /// A command (id, params) the page shows run on the selection, without running it: the
     /// formatting button the floating mini toolbar is hovered over. Set each frame, taken by [`show`].
     pub(crate) command_preview: Option<(String, serde_json::Value)>,
@@ -291,7 +293,7 @@ pub struct CanvasState {
     /// The scroll offset held while a command preview is shown, so the page does not move as
     /// the previewed text reflows.
     pub(crate) preview_scroll: Option<(f64, f64)>,
-    /// The table grid or formatting toolbar hover evaluated for this document, selection and view.
+    /// The ribbon or formatting toolbar preview evaluated for this document, selection and view.
     /// Keep a deferred preview too, so a stationary pointer only asks for one trial layout.
     layout_preview: Option<LayoutPreview>,
     /// Snapshot of `session.doc` for `(document_id, rev)`, shared via `Arc::clone` across
@@ -551,6 +553,7 @@ impl Default for CanvasState {
             link_from: None,
             tab_kind: Default::default(),
             table_preview: None,
+            watermark_preview: None,
             command_preview: None,
             command_previewed: None,
             list_preview: None,
@@ -621,12 +624,12 @@ fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side
 /// The layout the pass shows, after the viewport sizes are settled.
 fn prepare_layout(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side: f32, ui: &Ui) -> Arc<DocLayout> {
     let reflow_anchor = update_viewport(app, full, metrics, side, ui);
-    let asked = (app.canvas.table_preview, app.canvas.command_preview.clone());
+    let asked = (app.canvas.table_preview, app.canvas.watermark_preview, app.canvas.command_preview.clone());
     let layout = shown_layout(app);
-    // `shown_layout` takes the preview that Insert › Table's grid or the mini toolbar asked for, and neither asks again
+    // `shown_layout` takes the preview that the ribbon or mini toolbar asked for, and neither asks again
     // before the real run. A measuring run puts the request back: without that, the page lost the preview for a frame.
     if ui.is_sizing_pass() {
-        (app.canvas.table_preview, app.canvas.command_preview) = asked;
+        (app.canvas.table_preview, app.canvas.watermark_preview, app.canvas.command_preview) = asked;
     }
     if let Some(anchor) = reflow_anchor
         && let Some(page) = reading_anchor_page(&layout, &anchor)
