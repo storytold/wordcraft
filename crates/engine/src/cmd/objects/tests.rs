@@ -1288,7 +1288,6 @@ fn group_inline_and_floating_shapes_only_promotes_the_mixed_selection() {
     }
 }
 
-/// A group member has no character run to hold its own hyperlink or pending revision.
 #[test]
 fn group_inline_checks_locked_contents_and_tracking_before_removing_members() {
     for locked in [true, false] {
@@ -1306,12 +1305,15 @@ fn group_inline_checks_locked_contents_and_tracking_before_removing_members() {
         select_both(&mut s);
         let before = s.doc.clone();
         let depth = s.undo_depth();
+        let extra = s.also_selected.clone();
         assert!(s.run("arrange.group", &json!({})).is_err());
+        assert_eq!(s.also_selected, extra);
         assert_eq!(s.doc, before);
         assert_eq!(s.undo_depth(), depth);
     }
 }
 
+/// A group member has no character run to hold its own hyperlink or pending revision.
 #[test]
 fn group_inline_does_not_discard_a_pictures_link_or_revision() {
     for linked in [true, false] {

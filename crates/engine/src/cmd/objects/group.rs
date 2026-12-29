@@ -163,7 +163,6 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
     // preceding page. In that case follow its anchor on the remaining page.
     let page = if has_inline { page.min(s.layout().pages.len().saturating_sub(1)) } else { page };
     let pos = move_object(s, at, Some(page as u64), x0, y0, (w, h))?;
-    s.also_selected.clear();
     s.sel = Selection { anchor: pos.clone(), focus: Pos { off: pos.off + len, ..pos.clone() } };
     let o = s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).cloned();
     Ok(json!({"object": serde_json::to_value(o).unwrap_or(Value::Null), "pos": crate::cmd::pos_json(&pos)}))

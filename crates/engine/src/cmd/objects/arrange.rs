@@ -193,6 +193,9 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
             at.off = at.off.saturating_sub(len);
         }
         let at = s.doc.clamp(&at);
+        if s.doc.control_ranges(at.story).iter().any(|r| r.contains(&at) && !r.control.lock.can_edit()) {
+            return Err(CmdError::Disabled("the destination is inside a locked content control".into()));
+        }
         s.doc.insert_object(&at, obj, &wordcraft_doc::CharProps::default())?;
         at
     };
