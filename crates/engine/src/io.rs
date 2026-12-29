@@ -159,21 +159,25 @@ impl DocumentFile {
 
     #[cfg(unix)]
     fn after_write(file: std::fs::File, meta: &std::fs::Metadata, _path: &std::path::Path) -> std::io::Result<Self> {
-        // A live writer prevents execution on Linux. Prefer the descriptor
-        // even if the original name has gone away. Without procfs, accept
-        // a metadata handle only while the writer pins the same inode.
-        #[cfg(target_os = "linux")]
+        // A live writer prevents execution on Linux and FreeBSD. Accept a
+        // metadata handle only while the writer still pins the same inode.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let file = {
-            use std::os::fd::AsRawFd;
             use std::os::unix::fs::OpenOptionsExt;
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true).custom_flags(libc::O_PATH);
-            let reference = options
-                .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
-                .or_else(|_| options.custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(_path))?;
+            let by_name = || std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(_path);
+            #[cfg(target_os = "freebsd")]
+            let reference = by_name()?;
+            #[cfg(target_os = "linux")]
+            let reference = {
+                use std::os::fd::AsRawFd;
+                // Prefer the descriptor even if the original name is gone.
+                let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
+                std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(fd).or_else(|_| by_name())?
+            };
             if !safe_save::same_unix_file(meta, &reference.metadata()?) {
                 return Err(std::io::Error::other("The written file changed before adoption"));
             }
+            drop(file);
             reference
         };
         Ok(Self::held(file, meta))
@@ -1626,6 +1630,20 @@ fn missing_export_alias(output: &std::path::Path, source: &std::path::Path) -> b
     place(output).is_some_and(|wanted| place(source) == Some(wanted))
 }
 
+// Case folding can be enabled per directory on ext4 and F2FS. FAT and
+// exFAT fold names without that flag. Do not create a probe in the folder.
+#[cfg(target_os = "linux")]
+fn folds_export_names(parent: &std::path::Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+    const EXFAT_SUPER_MAGIC: u32 = 0x2011_bab0;
+    let Ok(dir) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(parent) else {
+        return true;
+    };
+    rustix::fs::ioctl_getflags(&dir).is_ok_and(|flags| flags.bits() & FS_CASEFOLD_FL != 0)
+        || rustix::fs::fstatfs(&dir).is_ok_and(|stat| matches!(stat.f_type as u32, 0x4d44 | EXFAT_SUPER_MAGIC))
+}
+
 /// Where the missing file `path` leads to would be: its folder's identity and its name, optionally
 /// folded to lower case. Links that lead to no file are followed as far as the folder they name exists. `None`
 /// when `path`'s own folder can't be found.
@@ -1633,6 +1651,8 @@ fn missing_export_alias(output: &std::path::Path, source: &std::path::Path) -> b
 fn missing_file_place(path: &std::path::Path, fold: bool) -> Option<((u64, u64), String)> {
     let place = |p: &std::path::Path| {
         let folder = crate::file_access::file_identity(p.parent()?).ok()?;
+        #[cfg(target_os = "linux")]
+        let fold = fold || folds_export_names(p.parent()?);
         let name = p.file_name()?.to_string_lossy();
         Some((folder, if fold { name.to_lowercase() } else { name.into_owned() }))
     };
@@ -1727,7 +1747,7 @@ pub(crate) fn write_export(path: &str, bytes: &[u8], _: Option<ExportSource<'_>>
     write_file(path, bytes)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
 #[test]
 fn export_copy_keeps_saved_scripts_executable() {
     use std::os::unix::fs::PermissionsExt;
@@ -1768,7 +1788,7 @@ fn export_copy_uses_the_handle_that_read_or_wrote_the_document() {
         assert_eq!(file_stamp(&path), Some(document.stamp));
         let id = document.source.unwrap();
         assert_eq!(id.id, crate::file_access::file_identity(&alias).unwrap());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if write {
             assert!(rustix::fs::fcntl_getfl(&id._handle).unwrap().contains(rustix::fs::OFlags::PATH));
         }
