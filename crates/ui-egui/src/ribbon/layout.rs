@@ -5,14 +5,16 @@ use craft::ui::buttons::{Arrangement, Button};
 use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Divider, Text};
 use craft::ui::layout_components::{Grid, Row, Stack};
+use craft::ui::list::ThumbAspect;
 use craft::ui::menu::MenuItem;
+use craft::ui::primitives::FacePaint;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::style::TypeRole;
 use craft::ui::text::NumberField;
 
 use super::arrange::{align_menu, group_menu, rotate_menu, wrap_menu};
-use super::common::{menu_button, size_menu};
+use super::common::{menu_button, page_sample, size_menu};
 use super::{Ui, WordApp, json};
 use crate::undo_marks::apply_edits;
 
@@ -35,45 +37,79 @@ fn heading_row(ui: &mut Ui, heading: Text) {
 // Text Direction's is (#1206).
 pub(super) fn margins_items(ui: &mut Ui, app: &mut WordApp) {
     let current = wordcraft_engine::cmd::page::margins_preset_at(&app.session);
-    // The two uniform presets name their margin in the measurement unit (`2,54 cm`, #838).
-    for (l, k, uniform) in [
-        ("Normal  {size} all", "normal", Some(72.0)),
-        ("Narrow  {size} all", "narrow", Some(36.0)),
-        ("Moderate", "moderate", None),
-        ("Wide", "wide", None),
-        ("Mirrored", "mirrored", None),
-        ("Office 2003 Default", "office2003", None),
-    ] {
-        let label = match uniform {
-            Some(pt) => crate::i18n::fmt(tl!(l), &[("size", &app.session.format_length(pt))]),
-            None => l.to_string(),
+    let section = wordcraft_engine::cmd::page::sect(&app.session);
+    let (w, h) = (section.page_w, section.page_h);
+    for (k, margins @ [top, _, left, right]) in wordcraft_engine::cmd::page::MARGIN_PRESETS {
+        let vertical = app.session.format_length(top);
+        let label = match k {
+            "normal" => crate::i18n::fmt(tl!("Normal  {size} all"), &[("size", &vertical)]),
+            "narrow" => crate::i18n::fmt(tl!("Narrow  {size} all"), &[("size", &vertical)]),
+            "moderate" => tl!("Moderate").to_string(),
+            "wide" => tl!("Wide").to_string(),
+            "mirrored" => tl!("Mirrored").to_string(),
+            "office2003" => tl!("Office 2003 Default").to_string(),
+            _ => tl!(k).to_string(),
         };
         // Mirrored margins come from the document as well as from the preset (#1181).
         let on = current == Some(k) || (k == "mirrored" && app.session.doc.settings.mirror_margins);
-        MenuItem::command(CommandRef::with_params("layout.margins", json!({"preset": k})))
-            .label(tl!(label.as_str()).to_string())
+        let mut row = MenuItem::command(CommandRef::with_params("layout.margins", json!({"preset": k})))
+            .label(label)
             .radio_mark(on)
-            .show(ui);
+            .sample(ThumbAspect::new(2, 1), page_sample(w, h, w.max(h), Some(margins)));
+        if !matches!(k, "normal" | "narrow") {
+            let detail = if k == "mirrored" {
+                crate::i18n::fmt(
+                    tl!("Top and bottom {vertical}, inside {inside}, outside {outside}"),
+                    &[("vertical", &vertical), ("inside", &app.session.format_length(left)), ("outside", &app.session.format_length(right))],
+                )
+            } else {
+                crate::i18n::fmt(
+                    tl!("Top and bottom {vertical}, left and right {horizontal}"),
+                    &[("vertical", &vertical), ("horizontal", &app.session.format_length(left))],
+                )
+            };
+            row = row.detail(detail.clone()).description(detail);
+        }
+        row.show(ui);
     }
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "pageSetup"}))).label(tl!("Custom Margins…")).show(ui);
 }
 
 pub(super) fn orientation_items(ui: &mut Ui, app: &mut WordApp) {
-    let land = wordcraft_engine::cmd::page::sect(&app.session).landscape;
-    MenuItem::command(CommandRef::with_params("layout.orientation", json!({"value": "portrait"}))).label(tl!("Portrait")).radio_mark(!land).show(ui);
-    MenuItem::command(CommandRef::with_params("layout.orientation", json!({"value": "landscape"}))).label(tl!("Landscape")).radio_mark(land).show(ui);
+    let section = wordcraft_engine::cmd::page::sect(&app.session);
+    let (w, h) = (section.page_w, section.page_h);
+    for (label, value, landscape) in [("Portrait", "portrait", false), ("Landscape", "landscape", true)] {
+        let on = section.landscape == landscape;
+        let (w, h) = if on { (w, h) } else { (h, w) };
+        MenuItem::command(CommandRef::with_params("layout.orientation", json!({"value": value})))
+            .label(tl!(label))
+            .radio_mark(on)
+            .sample(ThumbAspect::new(2, 1), page_sample(w, h, w.max(h), None))
+            .show(ui);
+    }
 }
 
 pub(super) fn columns_items(ui: &mut Ui, app: &mut WordApp) {
     let current = wordcraft_engine::cmd::page::columns_preset_at(&app.session);
-    for (l, k, params) in [
-        ("One", "one", json!({"count": 1})),
-        ("Two", "two", json!({"count": 2})),
-        ("Three", "three", json!({"count": 3})),
-        ("Left", "left", json!({"preset": "left"})),
-        ("Right", "right", json!({"preset": "right"})),
-    ] {
-        MenuItem::command(CommandRef::with_params("layout.columns", params)).label(tl!(l)).radio_mark(current == Some(k)).show(ui);
+    for (label, k, widths) in
+        [("One", "one", &[1_u8][..]), ("Two", "two", &[1, 1]), ("Three", "three", &[1, 1, 1]), ("Left", "left", &[1, 2]), ("Right", "right", &[2, 1])]
+    {
+        let params = if matches!(k, "left" | "right") { json!({"preset": k}) } else { json!({"count": widths.len()}) };
+        let sample = FacePaint::new(crate::previews::picture_key(&widths), move |cx, slot| {
+            let gap = slot.width() / 10.0;
+            let unit = (slot.width() - gap * (widths.len() - 1) as f32) / f32::from(widths.iter().sum::<u8>());
+            let mut start = slot.min;
+            for &weight in widths {
+                let w = unit * f32::from(weight);
+                cx.painter.rect_filled(egui::Rect::from_min_size(start, egui::vec2(w, slot.height())), 0.0, cx.ink());
+                start.x += w + gap;
+            }
+        });
+        MenuItem::command(CommandRef::with_params("layout.columns", params))
+            .label(tl!(label))
+            .radio_mark(current == Some(k))
+            .sample(ThumbAspect::new(3, 2), sample)
+            .show(ui);
     }
     Divider::horizontal().show(ui);
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "columns"}))).label(tl!("More Columns…")).show(ui);
