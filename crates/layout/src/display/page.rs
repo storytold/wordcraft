@@ -393,7 +393,7 @@ fn box_styles(doc: &Document, items: &[Placed], fills: &mut BoxFills) -> Vec<(u3
     }
     let mut out = Vec::new();
     for it in items {
-        let Placed::Object { rect, spin, story, path, off, text_box, .. } = it else { continue };
+        let Placed::Object { rect, spin, story, path, off, text_box, group_boxes, .. } = it else { continue };
         let Some(o) = needed.get(&(*story, path)).and_then(|m| m.get(off)).copied().flatten() else { continue };
         match o {
             InlineObject::Shape { extra, .. } => {
@@ -405,12 +405,17 @@ fn box_styles(doc: &Document, items: &[Placed], fills: &mut BoxFills) -> Vec<(u3
             // A group's text boxes, each where the group's turn carries it, as their text is laid out.
             InlineObject::Group { .. } => {
                 let centre = wordcraft_geom::Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+                // Float placement records the head story of each visible text
+                // box in member order, including continuation frames.
+                let mut shown = group_boxes.iter();
                 for ([x, y, w, h], c) in o.group_rects(rect.x, rect.y, rect.w, rect.h) {
                     if let InlineObject::Shape { story: Some(id), extra, float, .. } = c
                         && !float.hidden
                     {
                         let frame = crate::floats::carried(Rect::new(x, y, w, h), *spin, centre);
-                        fills.add(*id, frame, c);
+                        let valid = doc.parts.get(id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox);
+                        let story = if valid { shown.next().map_or(*id, |(_, story)| *story) } else { *id };
+                        fills.add(story, frame, c);
                         out.extend(warp(extra).map(|wp| (*id, frame, wp)));
                     }
                 }
