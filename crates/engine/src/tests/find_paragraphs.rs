@@ -219,14 +219,14 @@ fn tracked_replace_preserves_paragraph_formatting_on_accept_and_reject() {
 }
 
 #[test]
-fn tracked_replace_at_a_paragraph_edge_respects_block_controls() {
+fn tracked_replace_at_a_paragraph_edge_respects_locked_controls() {
     use wordcraft_doc::InlineObject;
     use wordcraft_doc::control::{ContentControl, ControlKind, ControlLock};
-    for whole in [false, true] {
+    for (whole, block) in [(false, true), (true, true), (true, false)] {
         let mut s = s();
         run(&mut s, "document.setText", json!({"text": "Start\n\none\ntwo\nEnd"}));
         let mut control = ContentControl::new(ControlKind::RichText);
-        control.block = true;
+        control.block = block;
         control.lock = ControlLock::ContentLocked;
         s.doc.insert_object(&Pos::body(2, 0), InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
         s.doc.insert_object(&Pos::body(3, 3), InlineObject::ControlEnd, &Default::default()).unwrap();
@@ -239,6 +239,19 @@ fn tracked_replace_at_a_paragraph_edge_respects_block_controls() {
         assert_eq!(text(&s), if whole { "new\ntext" } else { "Start\none\ntwo\nEnd" });
         assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), usize::from(!whole));
     }
+}
+
+#[test]
+fn tracked_replace_rejects_an_automatic_paragraph_direction_change() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha\n123"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "edit.replaceAll", json!({"text":r"Alpha\n123", "with":r"New\nשלום", "regex":true}));
+    let bidi = |doc: &Document| doc.para(StoryRef::Body, &Path::top(1)).unwrap().props.bidi;
+    assert_eq!(bidi(&s.doc), Some(true));
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(bidi(&s.doc), None);
+    assert_eq!(text(&s), "Alpha\n123");
 }
 
 #[test]

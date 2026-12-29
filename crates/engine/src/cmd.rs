@@ -556,8 +556,10 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>,
                 && let Ok(p) = s.doc.para_mut(at.story, &at.path)
                 && wordcraft_doc::bidi::first_strong_is_rtl(&p.text)
             {
+                let before = p.props.clone();
                 p.props.bidi = Some(true);
                 p.touch();
+                fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
             }
         }
     }

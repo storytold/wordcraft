@@ -1149,8 +1149,8 @@ fn direct_new_paras(s: &mut Session, start: &Pos) {
 /// the start would give every new paragraph the first one's properties. Restoring marks over
 /// that paste would lose the revisions needed to accept or reject the replacement.
 fn replace_tracked(s: &mut Session, a: &Pos, b: &Pos, with: &str) -> Result<(), CmdError> {
-    // A section break is not a paragraph mark we can reuse. Delete a whole block
-    // control in one operation too, since its contents may be locked independently.
+    // A section break is not a paragraph mark we can reuse. Delete block and
+    // content-locked controls in one operation to avoid editing their contents.
     if a.path != b.path
         && with.contains(['\r', '\u{2029}'])
         && (a.path.last()..b.path.last()).any(|i| {
@@ -1158,7 +1158,8 @@ fn replace_tracked(s: &mut Session, a: &Pos, b: &Pos, with: &str) -> Result<(), 
             s.doc.para(a.story, &path).is_some_and(|p| {
                 p.section.is_some()
                     || p.objects_with_offsets().any(|(off, obj)| {
-                        (path != a.path || off >= a.off) && matches!(obj, wordcraft_doc::InlineObject::ControlStart { control } if control.block)
+                        (path != a.path || off >= a.off)
+                            && matches!(obj, wordcraft_doc::InlineObject::ControlStart { control } if control.block || !control.lock.can_edit())
                     })
             })
         })
