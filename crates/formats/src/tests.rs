@@ -1627,3 +1627,25 @@ fn odt_export_header_style_ptab_clears_stops_before_it() {
     assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == TabAlign::Right), "expected right stop at {width}: {tabs:?}");
     assert!(!tabs.iter().any(|t| t.pos >= 0.0 && t.pos < width - 0.5), "expected no own stop before {width}: {tabs:?}");
 }
+
+/// A `QUOTE` field has no ODF element, so its result is written as text, with its tabs: the
+/// paragraph's own stop those land on stays (#11616).
+#[test]
+fn odt_export_keeps_stops_a_field_results_tab_lands_on() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let mut d = Document::new();
+    let mut p = ptab_para(PTabAlign::Right, PTabBase::Margin, (0.0, 0.0)).as_para().unwrap().clone();
+    p.props.tabs = Some(vec![TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None }]);
+    p.insert_object(
+        0,
+        InlineObject::Field { instr: "QUOTE".into(), result: "A\tB".into(), locked: false, dirty: false, code: false, form: String::new() },
+        &CharProps::default(),
+    )
+    .unwrap();
+    d.body = vec![para_block(p)];
+    let back = import("odt", &export("odt", &d).unwrap().unwrap()).unwrap().unwrap();
+    assert_eq!(back.body[0].as_para().unwrap().plain_text(), "A\tBLeft\tRight");
+    let tabs = first_tabs(&back.body);
+    assert!(tabs.iter().any(|t| (t.pos - 100.0).abs() < 1.0 && t.align == TabAlign::Left), "{tabs:?}");
+}

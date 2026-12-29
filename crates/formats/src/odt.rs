@@ -136,7 +136,7 @@ fn with_ptab_stops(doc: &Document) -> std::borrow::Cow<'_, Document> {
 
 /// Adds to paragraph `b`, in a text column `width` points wide, a stop for each of its positional
 /// tabs, replacing any stop of its own at the same place. When the paragraph has no plain tab
-/// characters, resolved stops before a positional tab's stop are cleared so the exported plain
+/// characters, field results included, resolved stops before a positional tab's stop are cleared so the exported plain
 /// tab cannot stop on them first.
 fn add_ptab_stops(b: &mut Arc<Block>, styles: &StyleSheet, width: f32) {
     let Block::Para(p) = Arc::make_mut(b) else { return };
@@ -152,7 +152,9 @@ fn add_ptab_stops(b: &mut Arc<Block>, styles: &StyleSheet, width: f32) {
         })
         .collect();
     let tabs = p.props.tabs.get_or_insert_with(Vec::new);
-    if !p.text.contains('\t') {
+    // A field with no ODF element is written as its result, whose tabs are plain tabs too.
+    let field_tab = |o: &InlineObject| !matches!(o, InlineObject::PositionalTab { .. }) && o.plain_text().contains('\t');
+    if !p.text.contains('\t') && !p.objects.iter().any(field_tab) {
         let furthest = stops.iter().map(|s| s.pos).fold(f32::NEG_INFINITY, f32::max);
         for t in &rp.tabs {
             // Clear inherited/resolved stops between the paragraph start and the positional tab's
