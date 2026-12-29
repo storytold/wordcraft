@@ -357,11 +357,11 @@ fn the_languages_offered_are_the_embedded_ones_of_the_list() {
 /// read the file; the manifest has to name it itself).
 #[test]
 fn the_flatpak_manifest_pins_the_craft_i18n_rev() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let rev = std::fs::read_to_string(root.join("craft-i18n.rev")).unwrap();
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let rev = std::fs::read_to_string(here.join("../../craft-i18n.rev")).unwrap();
     let rev = rev.trim();
     assert!(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()), "craft-i18n.rev holds one full SHA: {rev:?}");
-    let manifest = std::fs::read_to_string(root.join("packaging/linux/flatpak/ai.storyteller.wordcraft.yml")).unwrap();
+    let manifest = std::fs::read_to_string(here.join("../../packaging/linux/flatpak/ai.storyteller.wordcraft.yml")).unwrap();
     let source = manifest.split("url: https://github.com/storytold/craft-i18n").nth(1).expect("a craft-i18n git source");
     let source = source.split("- type:").next().unwrap_or(source);
     let commit = source.lines().find_map(|l| l.trim().strip_prefix("commit:")).expect("the craft-i18n source pins a commit");
@@ -372,8 +372,8 @@ fn the_flatpak_manifest_pins_the_craft_i18n_rev() {
 /// The macOS bundle declares the registered UI languages for AppKit's system dialogs.
 #[test]
 fn the_macos_bundle_declares_the_registered_languages() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let plist = std::fs::read_to_string(root.join("packaging/macos/Info.plist.in")).unwrap();
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plist = std::fs::read_to_string(here.join("../../packaging/macos/Info.plist.in")).unwrap();
     let (_, localizations) = plist.split_once("<key>CFBundleLocalizations</key>").expect("CFBundleLocalizations key");
     let localizations = localizations.trim_start().strip_prefix("<array>").expect("CFBundleLocalizations array");
     let (localizations, _) = localizations.split_once("</array>").expect("end of CFBundleLocalizations array");
