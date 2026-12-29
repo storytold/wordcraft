@@ -24,7 +24,7 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 for (idx, &(name, heading, body, accents)) in wordcraft_engine::cmd::design::THEMES.iter().enumerate() {
                     let fonts = if heading == body { heading.to_owned() } else { format!("{heading} / {body}") };
                     MenuItem::command(CommandRef::with_params("design.theme", json!({"name": name})))
-                        .label(format!("{}: {fonts}", crate::tl!(name)))
+                        .label(crate::i18n::fmt(crate::tl!("{theme}: {fonts}"), &[("theme", crate::tl!(name)), ("fonts", &fonts)]))
                         .sample(
                             ThumbAspect::new(4, 1),
                             FacePaint::new(idx as u64, move |cx, rect| {
