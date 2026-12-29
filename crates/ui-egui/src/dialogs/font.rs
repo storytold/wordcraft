@@ -1,6 +1,5 @@
-//! The Font dialog (Home › Font): the character formatting of the selection, and the font of Define
-//! New Bullet's bullet. The form is a [`WordForm`]; OK runs one `format.set` with only what the user
-//! changed, or hands the form back to Define New Bullet when it was opened from there.
+//! The Font dialog edits the selection, a list level's markers or Define New Bullet's bullet.
+//! OK applies only changed fields to the target, or returns them to Define New Bullet.
 
 use craft::behavior::ColumnWidth;
 use craft::font_manager::picker::FontPickerSettings;
@@ -62,6 +61,9 @@ pub(crate) struct FontForm {
     pub kern_at: Option<f64>,
     /// Formatting Define New Bullet's bullet: OK hands the form back and formats no text.
     pub for_bullet: bool,
+    /// The document, revision and list level when editing existing markers.
+    #[serde(skip)]
+    marker: Option<(u64, u64, wordcraft_doc::props::NumRef)>,
     /// The fonts as they stood when the dialog opened, to tell a changed font box.
     #[serde(skip)]
     font_was: String,
@@ -231,6 +233,35 @@ impl FontForm {
         form.opened();
         form.sync_notes(app);
         form
+    }
+
+    /// The level overrides the paragraph mark, as it does when laying out the label.
+    fn marker(app: &mut WordApp) -> Option<Self> {
+        let s = &app.session;
+        let (target, level) = wordcraft_engine::cmd::lists::caret_marker(s)?;
+        let para = s.doc.para_at(&s.sel.focus)?;
+        let props = s.doc.styles.resolve_char(para.props.style.as_deref(), &para.mark.clone().overlaid(&level.chr));
+        let marker = Some((s.document_id(), s.rev(), target));
+        let font = app.previews.font_shown(&props.font);
+        let mut form = Self {
+            marker,
+            font_was: font.clone(),
+            font,
+            size: Some(f64::from(props.size)),
+            bold: props.bold,
+            italic: props.italic,
+            color: match props.color {
+                TextColor::Auto => "auto".into(),
+                TextColor::Rgb(c) => c.hex(),
+            },
+            names: Self::read_names(app).1,
+            paper: Some(app.session.doc.settings.page_color.unwrap_or(Rgb(255, 255, 255))),
+            dark: app.session.view.dark_mode,
+            ..Self::default()
+        };
+        form.opened();
+        form.sync_notes(app);
+        Some(form)
     }
 
     /// Takes the fields as the dialog opens on them: OK sends only what the user changes from here.
@@ -454,14 +485,39 @@ fn tick(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
 
 impl WordForm for FontForm {
     fn key(&self) -> &'static str {
-        "font"
+        if self.marker.is_some() { "listMarkerFont" } else { "font" }
     }
 
     fn title(&self) -> Label {
-        Label::from(tl!("Font"))
+        Label::from(if self.marker.is_some() { tl!("Format List Markers") } else { tl!("Font") })
+    }
+
+    fn check(&self, app: &WordApp) -> Result<(), Label> {
+        if let Some((document, revision, target)) = self.marker
+            && (document != app.session.document_id()
+                || revision != app.session.rev()
+                || wordcraft_engine::cmd::lists::caret_marker(&app.session).map(|(n, _)| n) != Some(target))
+        {
+            return Err(Label::from(tl!("The list changed. Cancel and reopen Format List Markers.")));
+        }
+        Ok(())
+    }
+
+    fn keep_on_set(&mut self, before: &Self) {
+        if before.marker.is_some() {
+            self.marker = before.marker;
+            self.start.clone_from(&before.start);
+            self.opened_as.clone_from(&before.opened_as);
+            self.names.clone_from(&before.names);
+            self.paper = before.paper;
+            self.dark = before.dark;
+        }
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, asks: &mut Vec<Asks>) -> bool {
+        if self.marker.is_some() {
+            Text::new(Label::from(tl!("Changes apply to all markers at this level of the current list."))).show(ui);
+        }
         let (was_font, was_ea) = (self.font.clone(), self.font_ea.clone());
         // The old dialog's three framed boxes: an untitled one of label and control rows (labels at the start, controls
         // in the second column), Effects as two columns of check boxes, and Preview.
@@ -494,6 +550,9 @@ impl WordForm for FontForm {
                 if out.more_colors {
                     asks.push(Asks::Color { field: "color", current: Rgb::parse(&self.color), tab: craft::color_ui::ui::ColorPickerTab::Standard });
                 }
+                if self.marker.is_some() {
+                    return;
+                }
                 Text::new(Label::from(tl!("Spacing (pt):"))).show(ui);
                 NumberField::new(Label::from(tl!("Spacing (pt):")), Bind::bound(&mut self.spacing))
                     .unit_kind(UnitKind::Points)
@@ -519,6 +578,9 @@ impl WordForm for FontForm {
             Grid::new(&EFFECT_COLUMNS).fill_width().show(ui, |ui, _| {
                 tick(ui, &mut self.bold, tl!("Bold"));
                 tick(ui, &mut self.italic, tl!("Italic"));
+                if self.marker.is_some() {
+                    return;
+                }
                 tick(ui, &mut self.underline, tl!("Underline"));
                 tick(ui, &mut self.strike, tl!("Strikethrough"));
                 // Superscript and Subscript exclude each other: the one just ticked wins.
@@ -573,6 +635,9 @@ impl WordForm for FontForm {
             return Vec::new();
         }
         let mut changed: serde_json::Map<String, Value> = self.props().into_iter().filter(|(k, v)| self.start.get(k) != Some(v)).collect();
+        if let Some((_, _, target)) = self.marker {
+            return if changed.is_empty() { Vec::new() } else { vec![("format.listMarker".into(), json!({"props": changed, "target": target}))] };
+        }
         // A changed Latin font also sets the complex-script one (Persian and Arabic text).
         if let Some(f) = changed.get("font").cloned() {
             changed.insert("fontCs".into(), f);
@@ -583,7 +648,7 @@ impl WordForm for FontForm {
     /// Set As Default asks this document only or all new ones, then sets every field (#4237); the Font dialog stays
     /// open under the question, and closes once the question is answered. Cancelling the question returns here.
     fn extra_buttons(&self) -> Vec<FooterButton> {
-        if self.for_bullet {
+        if self.for_bullet || self.marker.is_some() {
             return Vec::new();
         }
         vec![FooterButton::new(Label::from(tl!("Set As Default").to_string()), DialogRole::Other).stays_open(true)]
@@ -625,15 +690,31 @@ impl WordForm for FontForm {
     }
 }
 
-/// Opens the Font dialog (name `font`).
-pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
-    let form = FontForm::read(app);
+/// Opens the Font dialog for the selection or the current list's markers.
+pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
+    let form = if name == "listMarkerFont" { FontForm::marker(app)? } else { FontForm::read(app) };
     Some(open_form(app, parent, form))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_font_edits_keep_their_target_when_the_caret_moves() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("First\nNext")), crate::Services::default());
+        app.run("para.numbering", json!({})).unwrap();
+        let original = FontForm::marker(&mut app).unwrap();
+        assert!(original.commands().is_empty());
+        // A control-channel field edit serializes the form and restores its private state.
+        let mut fields = serde_json::to_value(&original).unwrap();
+        fields["size"] = json!(31);
+        let mut edited: FontForm = serde_json::from_value(fields).unwrap();
+        edited.keep_on_set(&original);
+        assert!(edited.check(&app).is_ok());
+        app.run("caret.docEnd", json!({})).unwrap();
+        assert!(edited.check(&app).is_err(), "the marker edit cannot become a text edit");
+    }
 
     #[test]
     fn sync_notes_preserves_initial_localized_name_mapping_when_font_db_changes() {

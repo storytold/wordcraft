@@ -228,6 +228,7 @@ fn bullet_list_items(ui: &mut Ui, menu: &mut BodyCx<'_>, app: &mut WordApp) {
         // The paragraph keeps the caret: the page takes the keyboard back, as after a Bullet Library pick.
         app.canvas.focus_page(ui.ctx());
     }
+    MenuItem::command(CommandRef::new("format.listMarker")).show(ui);
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "defineBullet"}))).label(tl!("Define New Bullet…").to_string()).show(ui);
 }
 
@@ -707,6 +708,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                                 MenuItem::command(CommandRef::with_params("para.numbering", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
                             }
                             Divider::horizontal().show(ui);
+                            MenuItem::command(CommandRef::new("format.listMarker")).show(ui);
                             MenuItem::command(CommandRef::new("para.restartNumbering")).label(tl!("Restart at 1").to_string()).show(ui);
                             MenuItem::command(CommandRef::with_params("para.numbering", json!({"off": true})))
                                 .label(tl!("None").to_string())
