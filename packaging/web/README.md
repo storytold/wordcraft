@@ -170,6 +170,23 @@ The messages and both transports are the shared contract of [`craft-web-host`](h
 - **Files from the host are untrusted input.** An opened file goes through the same reading as one picked with File ▸ Open or dropped on the window, with the same format limits; before it is copied into the app's memory, its size is checked against the host open limit (512 MiB) and a larger file is refused, and a name is cut to 255 characters.
 - **The event and message names are the interface.** `wordcraft:ready`, `wordcraft:open`, `wordcraft:save`, `wordcraft:dirty` and `wordcraft:failed`, and the fields they carry (the same as the `?host=parent` messages), stay stable; changing one is a breaking change.
 
+### Offering fonts from the host
+
+When a server renders your documents, you can offer its font families in the
+Home and mini toolbar font boxes. Put `fonts` on the iframe URL, for example
+`?host=parent&fonts=Orchard%20Serif%7CValley%20Sans`. With `data-host="page"`
+use the page's own URL. Standalone pages ignore the parameter.
+
+Separate names with `|` before URL encoding. The list accepts up to 256 entries
+of up to 128 UTF-8 bytes per trimmed name. The first spelling of a repeated name
+wins. A blank entry, control character or oversized list produces a message and
+leaves the usual list in place.
+
+The dropdown shows the host's families in order. Picking one stores its name in
+the document. This downloads no fonts. The editor may display a substitute if
+the family is unavailable. The list leaves existing formatting, typed names,
+other dialogs and automation commands available.
+
 ### Driving it from the page (`window.wordcraft`)
 
 Every WordCraft web build puts `window.wordcraft` on the page, from [`craft-web-api`](https://github.com/storytold/craft-libs/tree/main/crates/web-api) (storytold/craft-libs#413), the same shape in every Craft app. `wordcraft.request(method, params)` calls any method of the control channel the desktop app serves (`docs/control-protocol.md`), and `execute(command, params)`, `commands()`, `docInspect(params)`, `uiInspect(params)` and `screenshot(params)` are shortcuts for the common ones. Each returns a Promise that resolves with the method's result and rejects with an `Error`; a call the app does not answer within 30 seconds rejects. WordCraft's control requests cannot be withdrawn, so a call that times out in the page still runs when the app reaches it, as it does for a desktop client.

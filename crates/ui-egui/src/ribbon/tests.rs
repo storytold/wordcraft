@@ -3175,6 +3175,42 @@ fn down_in_the_font_size_box_steps_the_size_again_and_keeps_focus() {
     assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
 }
 
+/// #12544: a template editor can offer fonts that only its server has.
+#[test]
+fn hosted_font_box_lists_only_the_hosts_families_and_saves_the_pick() {
+    use egui::accesskit::Role;
+    let mut services = crate::Services::default();
+    services.set_font_box_families(["Orchard Serif".into(), "Valley Sans".into()]);
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), services);
+    app.font_catalog = Some(crate::test_harness::fixed_catalog());
+    app.ui.font_picker.recent = vec!["Inter".into()];
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all(By::new().role(Role::ComboBox).label("Font"))
+        .min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .expect("the ribbon font box")
+        .click();
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowDown);
+    h.run_steps(3);
+    let offered = |h: &Harness, name: &str| h.query_all(By::new().role(Role::TreeItem).label_contains(name)).next().is_some();
+    assert!(offered(&h, "Orchard Serif") && offered(&h, "Valley Sans"));
+    assert!(!offered(&h, "Inter"), "a recent installed family outside the list stays out");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(2);
+    h.event(egui::Event::Text("Valley".into()));
+    h.run_steps(3);
+    assert!(offered(&h, "Valley Sans") && !offered(&h, "Orchard Serif"));
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let bytes = wordcraft_engine::io::save_bytes("template.docx", &h.state().session.doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("template.docx", &bytes).unwrap();
+    let para = reopened.para_at(&wordcraft_doc::Pos::body(0, 0)).unwrap();
+    assert_eq!(para.props_at(0).font.as_deref(), Some("Valley Sans"));
+}
+
 /// #9247: Up and Down in the focused Font box step the font and leave the box focused, so a second press steps again.
 #[test]
 fn down_in_the_font_box_steps_the_font_again_and_keeps_focus() {

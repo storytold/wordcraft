@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft::font_manager::Catalog;
-use craft::font_manager::picker::{FontPicker, FontPickerKind, FontPickerOutput, FontPickerSettings, MissingAdvice};
+use craft::font_manager::picker::{FontPicker, FontPickerKind, FontPickerOutput, FontPickerSettings, HostFontGroup, MissingAdvice};
 use craft::ui::contract::{Bind, Show as _};
 use craft::ui::runtime::env::Label;
 use egui::Ui;
@@ -113,11 +113,32 @@ pub(crate) fn name_picked_face(out: &mut FontPickerOutput, family: &mut String, 
 pub fn font_box(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, family: Bind<'_, String>) -> FontPickerOutput {
     let warning = family.value().and_then(|family| app.font_box_warning(family));
     let rows = actions();
-    let catalog = app.font_catalog();
-    // PLAN: assumed `UiState::font_picker: FontPickerSettings`, replacing `recent_fonts` (app-hub).
-    let mut out = font_picker(label, family, &catalog, Bind::bound(&mut app.ui.font_picker), &rows, warning.as_deref()).show(ui);
-    // The family binding may be a given value, which cannot be written; the pick carries the named face.
-    name_picked_face(&mut out, &mut String::new(), &catalog);
+    let offered = &app.services.font_box_families;
+    let out = if offered.is_empty() {
+        let catalog = app.font_catalog();
+        let mut out = font_picker(label, family, &catalog, Bind::bound(&mut app.ui.font_picker), &rows, warning.as_deref()).show(ui);
+        // The family binding may be a given value, which cannot be written; the pick carries the named face.
+        name_picked_face(&mut out, &mut String::new(), &catalog);
+        out
+    } else {
+        // An empty, ready catalog keeps local families and unrelated recent picks out of the list.
+        // Only this picker uses it. The document still draws with the real fonts and substitutes.
+        static EMPTY: OnceLock<Arc<Catalog>> = OnceLock::new();
+        let catalog = EMPTY.get_or_init(|| {
+            let catalog = Catalog::of_files(Vec::new());
+            catalog.rescan();
+            Arc::new(catalog)
+        });
+        let groups = [HostFontGroup::new(Some(Label::from(tl!("Host fonts").to_string())), offered)];
+        let current = family.value().and_then(|name| offered.iter().find(|row| row.key == *name));
+        let picker = font_picker(label, family, catalog, Bind::bound(&mut app.ui.font_picker), &rows, warning.as_deref()).host(&groups);
+        let picker = if let Some(row) = current { picker.current_host(row.key.clone()) } else { picker };
+        let mut out = picker.show(ui);
+        if let Some(name) = out.host_picked.take() {
+            out.picked = Some(name);
+        }
+        out
+    };
     if let Some(command) = out.action.and_then(action_command) {
         let _ = app.run(command, json!({}));
     }
