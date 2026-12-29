@@ -6,6 +6,8 @@ use wordcraft_doc::{Block, Document, StoryRef};
 use super::{pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
+mod merge_summary;
+
 /// Longest user name kept, in characters; longer names are cut, not refused.
 /// `format` of the save commands for an `.xml` file: Word 2003 XML Document (WordprocessingML 2003).
 pub const FORMAT_WORD_2003: &str = "wordml2003";
@@ -199,6 +201,9 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(r)
         })
         .pure(),
+        CommandSpec::new("document.mergeSummary", "Summarize Documents Before Merging", "Agents", merge_summary::run)
+            .params(r#"{"id": n (another open document from view.switchWindows)} → {"first": summary of this document, "second": summary of id} with print pages and content counts. Neither document is merged or saved."#)
+            .pure(),
         CommandSpec::new("document.layout", "Layout Summary", "Agents", layout_summary).pure(),
         CommandSpec::new("document.setText", "Replace Document Text", "Agents", |s, v| {
             let text = p::req_str(v, "text")?;

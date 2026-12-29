@@ -230,6 +230,27 @@ window); in the browser, the one the window shows. Commands work on it unless to
 that isn't a whole number from 0 up, is an error and nothing runs. Window commands (`ui.*`) work
 on the active window only: with the id of another document they are an error.
 
+### Summarize two documents before merging
+
+Use `view.switchWindows` to find the ids of two open documents. For example, to
+inspect documents 3 and 5 together, send this request after authentication.
+
+```json
+{"id": 3, "method": "engine.execute", "params": {"command": "document.mergeSummary", "doc": 3, "params": {"id": 5}}}
+```
+
+The result contains `first` (the addressed document, by default the active one)
+and `second` (the other open document named by the command's `id`). Each has its
+own `id`, `pages` in print layout without markup, `sections`, `tables`, `images`,
+`equations`, `graphics` (charts and diagrams), `headers`, `footers`, `footnotes`,
+`endnotes` and `textBoxes`. Counts include nested tables and objects in referenced
+parts. A repeated header counts once. Two placements of one picture count twice.
+Comment text and unused parts are excluded.
+
+The summary includes edits to the open documents. It leaves them open and makes
+no merge or save. The two page counts describe the inputs separately. Pagination
+can change when documents are combined.
+
 ### The active window
 
 Input and window methods go to the active window, the one focused last: `ui.click`, `ui.key`,
