@@ -674,11 +674,13 @@ struct FragPartScan<'a> {
     dest_enclosing_bg: Option<Bg>,
     table_para: Option<&'a ParaProps>,
     use_first_para_override: bool,
+    /// `dest_enclosing_bg` is the fill of a table cell around the paste position.
+    dest_in_cell: bool,
 }
 
 fn scan_frag_blocks_for_parts(ctx: &FragPartScan<'_>, targets: &mut BoxTargets) {
-    let first_bg = Backdrop { inline: ctx.first_para_bg, float: ctx.dest_enclosing_bg, in_cell: false };
-    let enclosing = Backdrop::same(ctx.dest_enclosing_bg);
+    let first_bg = Backdrop { inline: ctx.first_para_bg, float: ctx.dest_enclosing_bg, in_cell: ctx.dest_in_cell };
+    let enclosing = if ctx.dest_in_cell { Backdrop::cell(ctx.dest_enclosing_bg) } else { Backdrop::same(ctx.dest_enclosing_bg) };
     for (idx, block) in ctx.frag.blocks.iter().enumerate() {
         match block {
             Block::Para(p) if idx == 0 && ctx.use_first_para_override => {
@@ -770,7 +772,11 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
     }
 
     if !frag.parts.is_empty() {
-        let scan_ctx = FragPartScan { doc, frag, first_para_bg, dest_enclosing_bg, table_para: table_para.as_ref(), use_first_para_override };
+        // The enclosing fill belongs to a cell when the position is in one and the fill is not
+        // just the story background showing through an unfilled cell.
+        let dest_in_cell = at.path.cell().is_some() && dest_enclosing_bg != story_background(doc, at.story);
+        let scan_ctx =
+            FragPartScan { doc, frag, first_para_bg, dest_enclosing_bg, table_para: table_para.as_ref(), use_first_para_override, dest_in_cell };
         let mut targets = BoxTargets::new(frag.parts.iter().map(|(&id, p)| (id, p.body.auto_color)));
         scan_frag_blocks_for_parts(&scan_ctx, &mut targets);
         let nested_sources: Vec<u32> =
@@ -1012,6 +1018,74 @@ mod tests {
                 assert_eq!(color, None, "{name}: white text on the white cell is cleared");
             } else {
                 assert_eq!(color, Some(TextColor::Rgb(Rgb::WHITE)), "{name}: unknown backdrop keeps the text colour");
+            }
+        }
+    }
+
+    /// The same for a text box that comes with the pasted content into a white cell on a black
+    /// page, whether its paragraph is the only one pasted or a later one: an inline box or a
+    /// float kept in the cell is judged on the white fill, a float that can leave the cell is not.
+    #[test]
+    fn pasted_no_fill_text_box_floating_out_of_the_destination_cell_is_not_judged_on_its_fill() {
+        use wordcraft_doc::para::{Float, FloatAlign};
+        let kept_in_cell = Float { wrap: Wrap::Square, ..Default::default() };
+        let cases = [
+            ("inline", Float::default(), true),
+            ("floating inside the cell", kept_in_cell.clone(), true),
+            ("outside the cell", Float { outside_cell: true, ..kept_in_cell.clone() }, false),
+            ("aligned horizontally", Float { h_align: Some(FloatAlign::Center), ..kept_in_cell.clone() }, false),
+            ("in front of text", Float { wrap: Wrap::InFrontOfText, ..kept_in_cell.clone() }, false),
+        ];
+        for (name, float, cleared) in cases {
+            for later_block in [false, true] {
+                let mut doc = Document::default();
+                doc.settings.page_color = Some(Rgb::BLACK);
+                let mut t = Table::new(1, 1, 400.0);
+                t.rows[0].cells[0].props.shading = Some(Rgb::WHITE);
+                t.rows[0].cells[0].blocks = vec![para_block(Paragraph::new())];
+                doc.body = vec![Arc::new(Block::Table(t))];
+                let at = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+
+                let mut p = Paragraph::new();
+                p.insert_object(
+                    0,
+                    InlineObject::Shape {
+                        kind: ShapeKind::TextBox,
+                        w: 120.0,
+                        h: 40.0,
+                        fill: None,
+                        stroke: None,
+                        stroke_width: 0.0,
+                        float: float.clone(),
+                        story: Some(10),
+                        freeform: None,
+                        effects: Default::default(),
+                        extra: Default::default(),
+                    },
+                    &CharProps::default(),
+                )
+                .unwrap();
+                let box_p = Paragraph::with_text("Box", CharProps { color: Some(TextColor::Rgb(Rgb::WHITE)), ..Default::default() });
+                let mut frag = Fragment::default();
+                frag.blocks = if later_block {
+                    vec![Block::Para(Paragraph::with_text("Lead", CharProps::default())), Block::Para(p)]
+                } else {
+                    vec![Block::Para(p)]
+                };
+                frag.parts.insert(10, Part { kind: PartKind::TextBox, blocks: vec![para_block(box_p)], body: Default::default() });
+
+                normalize_fragment(&doc, &at, &mut frag);
+
+                let color = frag.parts.get(&10).unwrap().blocks[0].as_para().unwrap().props_of_char(0).color;
+                if cleared {
+                    assert_eq!(color, None, "{name} (later block: {later_block}): white text on the white cell is cleared");
+                } else {
+                    assert_eq!(
+                        color,
+                        Some(TextColor::Rgb(Rgb::WHITE)),
+                        "{name} (later block: {later_block}): unknown backdrop keeps the text colour"
+                    );
+                }
             }
         }
     }
