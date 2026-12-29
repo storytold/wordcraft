@@ -85,6 +85,18 @@ fn unimplemented_catalog_commands(
     })
 }
 
+/// The web build shares one registry across hosts. Use the window's OS for
+/// Option+Backspace, including the framework's linked Undo command.
+fn host_shortcut<'a>(id: &str, shortcut: &'a str, mac: bool) -> &'a str {
+    match (id, mac) {
+        ("edit.undo", true) => "Mod+Z",
+        ("edit.undo", false) => "Mod+Z / Alt+Backspace",
+        ("text.deleteWordBack", true) => "Mod+Backspace / Alt+Backspace",
+        ("text.deleteWordBack", false) => "Mod+Backspace",
+        _ => shortcut,
+    }
+}
+
 /// The default chords of an engine command: its `shortcut`, one binding per `" / "` piece.
 fn default_bindings(shortcut: &str) -> impl Iterator<Item = Binding> + '_ {
     shortcut.split(" / ").filter(|piece| !piece.is_empty()).filter_map(|piece| Binding::parse(piece).ok())
@@ -244,7 +256,7 @@ impl WordApp {
                 if let Some(path) = location_path(spec.location) {
                     def = def.with_path(path.into_iter().map(str::to_owned).collect());
                 }
-                for binding in default_bindings(spec.shortcut) {
+                for binding in default_bindings(host_shortcut(spec.id, spec.shortcut, mac)) {
                     def = def.with_default(binding);
                 }
                 defs.push(def);
@@ -278,7 +290,10 @@ impl WordApp {
                 Ok(catalog) => {
                     let catalog = catalog.typing_rule(TypingRule::PlainKeysWait);
                     let catalog = LINKED_EDIT.iter().fold(catalog, |catalog, command| {
-                        let chords = registry.get(command.id()).map(|spec| default_bindings(spec.shortcut).collect()).unwrap_or_default();
+                        let chords = registry
+                            .get(command.id())
+                            .map(|spec| default_bindings(host_shortcut(spec.id, spec.shortcut, mac)).collect())
+                            .unwrap_or_default();
                         catalog.replace_defaults(command.id(), chords)
                     });
                     self.command_catalog = Some((registry, with_word_chords(catalog)));
@@ -499,6 +514,17 @@ mod tests {
     use wordcraft_engine::Session;
 
     use super::{WordApp, json};
+
+    #[test]
+    fn alt_backspace_follows_the_host_os_for_both_commands() {
+        let reg = wordcraft_engine::cmd::registry();
+        for mac in [true, false] {
+            for (id, expected) in [("edit.undo", !mac), ("text.deleteWordBack", mac)] {
+                let shortcut = super::host_shortcut(id, reg.get(id).unwrap().shortcut, mac);
+                assert_eq!(shortcut.split(" / ").any(|key| key == "Alt+Backspace"), expected, "{id} on mac={mac}");
+            }
+        }
+    }
 
     #[test]
     fn linked_tabs_follow_the_builtin_registry() {

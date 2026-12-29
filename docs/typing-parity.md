@@ -8,7 +8,7 @@ WordCraft, results read back paragraph by paragraph) and pinned by tests in
 tests together. Line breaking and pagination are in [`layout-parity.md`](layout-parity.md); the
 overall picture is in [`target-app-parity.md`](target-app-parity.md).
 
-> **Undo shortcut** · 2026-12-17 · On Windows and Linux, Alt+Backspace undoes the last edit, including a word deletion (#6750).
+> **Undo shortcut** · 2026-12-29 · On Windows and Linux, Alt+Backspace undoes the last edit, including a word deletion (#6750).
 
 ## Equation nesting (#3618)
 
@@ -699,6 +699,7 @@ DOCX and Undo/Redo (Leaf #152). No new Word or native UI comparison was run.
 | 2026-12-13 | trivial | A page break gets a paragraph of its own and the caret goes on after it; Backspace and Delete by it join paragraphs as usual, as in Word for Mac and Windows (#3403) |
 | 2026-10-27 | trivial | Tracked multi-paragraph replacements keep inserted paragraph breaks on Accept All and original marks on Reject All (#4530) |
 | 2026-10-28 | trivial | Equation editing refuses excessive nesting with atomic command failure; empty slots, native matrix/list arrays and table context count (#3618). |
+| 2026-12-29 | trivial | Option+Backspace deletes the previous word in a Mac browser too (#6750). |
 | 2026-12-17 | trivial | Alt+Backspace now invokes Undo outside macOS (#6750). |
 | 2026-12-04 | trivial | Ctrl+K: a changed Text to display that a selection can't take is reported on the status line and as a `warning` in the `insert.link` result (#8541) |
 | 2026-12-03 | trivial | Ctrl+K on a column selection: the block holds a piece of each line it covers, so Text to display shows `<<Selection in Document>>` and the block keeps its text, even when both its ends are in one paragraph (#8581); the link doesn't reach the block: `insert.link` inserts the link text at the block's top-left corner and leaves the block's own text unlinked (#8602) |
