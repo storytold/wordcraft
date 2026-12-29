@@ -27,6 +27,16 @@ impl Session {
     /// Snapshot for undo before a change. Returns whether it took a step: typing that is
     /// already in an open step is not a new one.
     pub fn checkpoint(&mut self, label: &str) -> bool {
+        let pushed = self.push_checkpoint(label);
+        if pushed {
+            self.limit_undo();
+        }
+        pushed
+    }
+
+    /// The Markdown Source toggle may discard its temporary step. Commit
+    /// the budget only after the command has selected the surviving steps.
+    pub(super) fn push_checkpoint(&mut self, label: &str) -> bool {
         if label == "Typing" && self.typing_open {
             return false;
         }
@@ -44,7 +54,6 @@ impl Session {
             edit_after: None,
             replaces_body: false,
         }));
-        self.limit_undo();
         self.redo.clear();
         // The newest step is what a joined command merges into.
         self.join_anchor = true;

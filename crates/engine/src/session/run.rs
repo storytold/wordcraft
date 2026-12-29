@@ -227,7 +227,7 @@ impl Session {
             // A joined command merges into its group's step; a group whose first command
             // changed nothing has none, so the next command in it starts one (#4001).
             if !join || self.history.is_empty() || !self.join_anchor {
-                pushed = self.checkpoint(label);
+                pushed = if spec.id == "view.markdownSource" { self.push_checkpoint(label) } else { self.checkpoint(label) };
             }
         } else if !spec.id.starts_with("caret.") && !spec.id.starts_with("view.") {
             // Non-mutating commands other than caret movement keep the typing group.
