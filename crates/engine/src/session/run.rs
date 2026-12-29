@@ -242,6 +242,7 @@ impl Session {
         // A rejected command must not persist a new proofing default, including a rejection
         // by the protected-region check after its handler has succeeded. Undo stays document-only.
         let default_language_before = self.prefs.default_language.clone();
+        let last_highlight_before = self.last_highlight;
         // Set As Default queues its template change; the outermost command writes the queue below,
         // only if it succeeds. A nested command that succeeds hands its queue up to the command
         // that ran it, so a macro failing after a Set As Default leaves the template alone.
@@ -283,6 +284,9 @@ impl Session {
             doc.settings.track_changes = false;
         }
         if elsewhere {
+            if result.is_err() {
+                self.last_highlight = last_highlight_before;
+            }
             // No Set As Default switches documents: whatever it queued is dropped.
             self.edit_after = edit_after_before;
             self.pending_template = template_before;
@@ -324,6 +328,7 @@ impl Session {
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;
                 self.prefs.default_language = default_language_before;
+                self.last_highlight = last_highlight_before;
                 if let Some(epoch) = ime_epoch_before {
                     self.ime_body_epoch = epoch;
                 }

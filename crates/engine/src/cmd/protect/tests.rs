@@ -6,6 +6,21 @@ fn select(s: &mut Session, text: &str) {
 }
 
 #[test]
+fn rejected_highlight_keeps_the_last_successful_colour() {
+    let mut s = Session::new(Document::from_text("Locked text.\nEdit here."));
+    select(&mut s, "here");
+    s.run("format.highlight", &json!({"color": "green"})).unwrap();
+    let chosen = s.last_highlight();
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    select(&mut s, "Locked");
+    let before = s.doc.clone();
+    assert!(s.run("format.highlight", &json!({"color": "red"})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.last_highlight(), chosen);
+}
+
+#[test]
 fn read_only_with_an_exception_allows_edits_only_inside_it() {
     let mut s = Session::new(Document::from_text("Locked intro.\nFill in here.\nLocked end."));
     select(&mut s, "Fill in here.");
