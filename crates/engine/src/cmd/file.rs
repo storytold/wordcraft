@@ -119,7 +119,8 @@ pub fn specs() -> Vec<CommandSpec> {
             let path = if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") };
             check_copy_destination(s, std::path::Path::new(&path))?;
             let opts = export_options(s, v);
-            crate::io::save_path_with(std::path::Path::new(&path), &s.doc, None, &opts).map_err(CmdError::Failed)?;
+            let pdf = crate::io::save_bytes_opts(&path, &s.doc, &opts).map_err(CmdError::Failed)?;
+            crate::io::write_export(&path, &pdf, copy_source(s)).map_err(CmdError::Failed)?;
             Ok(json!({"path": path, "markup": opts.markup}))
         })
         .params(r#"{"path": string, "markup"?: bool (Print Markup: tracked changes marked up and each page scaled down beside the comments in balloons; default file.printMarkup), "strict"?: bool (refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport)}"#)
@@ -412,13 +413,12 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"encrypted": s.password.is_some()}))
 }
 
+fn copy_source(s: &Session) -> Option<&std::path::Path> {
+    s.pending_native_source.as_deref().or_else(|| s.path.as_deref().filter(|_| !s.display_path_only))
+}
+
 fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
-    if let Some(source) = s.pending_native_source.as_deref().or_else(|| s.path.as_deref().filter(|_| !s.display_path_only))
-        && crate::io::copy_aliases_source(source, output).map_err(CmdError::Params)?
-    {
-        return Err(CmdError::Params("An export copy cannot replace the working document".into()));
-    }
-    Ok(())
+    crate::io::check_export_target(copy_source(s), output).map_err(CmdError::Params)
 }
 
 /// Executes `file.save`: writes the document or text to disk, preserving exact file text for
@@ -552,7 +552,12 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
     let allow_in_place = false;
     #[cfg(not(target_arch = "wasm32"))]
-    let target = crate::io::DocumentSaveTarget { create_only, allow_in_place, recovery_root: recovery_root.as_deref() };
+    let target = crate::io::DocumentSaveTarget {
+        protected_source: if as_copy { copy_source(s) } else { s.pending_native_source.as_deref() },
+        create_only,
+        allow_in_place,
+        recovery_root: recovery_root.as_deref(),
+    };
     #[cfg(not(target_arch = "wasm32"))]
     let recovery_events_before = crate::io::recovery_record_events();
     // A captured destination has to stay on the descriptor-anchored atomic path.
@@ -560,7 +565,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     let mut write = || match &exact {
         Some(text) => crate::io::save_text_path_checked_for_document(&path, text, unchanged, target),
-        None if pdf_notices => crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
+        None if pdf_notices => crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged, target).map(|(stamp, notices)| {
             metric_font_notices = Some(notices);
             stamp
         }),
@@ -799,7 +804,7 @@ fn export_png(s: &mut Session, v: &Value) -> CmdResult {
     }
     let img = wordcraft_render::render_page(&s.doc, pg, scale, &opts);
     let png = img.to_png();
-    crate::io::write_file(path, &png).map_err(CmdError::Failed)?;
+    crate::io::write_export(path, &png, copy_source(s)).map_err(CmdError::Failed)?;
     Ok(json!({"path": path, "width": img.width, "height": img.height, "bytes": png.len()}))
 }
 

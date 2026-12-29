@@ -151,7 +151,7 @@ fn save_new_document(
     }
     check()?;
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.read(true).write(true).create_new(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -163,12 +163,7 @@ fn save_new_document(
     file.write_all(bytes)
         .and_then(|()| sync_file(&file))
         .map_err(|err| attach_cleanup_error(err, &format!("an incomplete file may remain at {}", path.display())))?;
-    #[cfg(unix)]
-    if !same_unix_file(&file.metadata()?, &fs::symlink_metadata(path)?) {
-        return Err(io::Error::other("another writer replaced the new document during Save As"));
-    }
-    drop(file);
-    fs::metadata(path)
+    checked_bytes_stamp(file, path, bytes, true)
 }
 
 fn write_checked_with_ops(
@@ -1916,6 +1911,10 @@ fn capture_protected_stamp(
     }
 }
 
+fn checked_bytes_stamp(file: File, path: &Path, bytes: &[u8], verify: bool) -> io::Result<fs::Metadata> {
+    capture_protected_stamp(file, path, verify, |guard| file_equals_bytes(guard, bytes).map_err(WriteNewError::into_io))
+}
+
 enum InPlaceBytesError {
     OpenFailed,
     Other(io::Error),
@@ -1995,9 +1994,7 @@ fn overwrite_in_place_from_bytes(
             }));
         }
     }
-    let meta = match capture_protected_stamp(dst, destination, ops.verify_after_close(), |guard| {
-        file_equals_bytes(guard, bytes).map_err(WriteNewError::into_io)
-    }) {
+    let meta = match checked_bytes_stamp(dst, destination, bytes, ops.verify_after_close()) {
         Ok(meta) => meta,
         Err(stamp_err) => {
             let staged = backup.persist_staged_bytes(bytes);
@@ -2761,6 +2758,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_only_save_rejects_same_inode_edits_before_adoption() {
+        let d = Scratch::new();
+        let path = d.target();
+        let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        file.write_all(b"Document").unwrap();
+        sync_file(&file).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let mut writer = OpenOptions::new().write(true).open(&path).unwrap();
+        writer.write_all(b"External").unwrap();
+        writer.set_modified(modified).unwrap();
+        assert!(checked_bytes_stamp(file, &path, b"Document", true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"External");
     }
 
     #[test]

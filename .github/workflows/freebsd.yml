@@ -36,3 +36,5 @@ jobs:
       # A build on Linux can't run FreeBSD doc tests, and it fails while there are any. ci.yml runs
       # them on every pull request.
       cargo-test-extra-args: --lib --bins --tests
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
