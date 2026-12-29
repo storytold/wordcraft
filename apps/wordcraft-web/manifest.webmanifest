@@ -1,0 +1,7 @@
+{
+  "name": "WordCraft",
+  "short_name": "WordCraft",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone"
+}
