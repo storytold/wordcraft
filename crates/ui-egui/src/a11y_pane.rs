@@ -1,15 +1,17 @@
 //! The Accessibility pane (the checker's findings, each a jump and maybe a fix) and the Alt Text
 //! pane (the selected object's or table's alternative text).
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, CollectionEvent, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _};
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{Finding, Findings, FindingsList, FindingsSummary, FindingsWords, Severity};
 use craft::ui::notices::Notice;
+use craft::ui::pickers::Select;
+use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::text::{AltText, AltTextField, TextField};
 use egui::Ui;
 use serde_json::{Value, json};
@@ -49,6 +51,8 @@ pub fn accessibility(app: &mut WordApp, ui: &mut Ui) {
     let findings: Vec<Finding> = issues.iter().enumerate().map(|(i, v)| finding(i, v)).collect();
     let source = Findings::new(&findings);
     let acted: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+    let headings = OnceCell::new();
+    let heading = Rc::new(Cell::new(None));
     let mut activated: Option<usize> = None;
     Stack::new().show(ui, |ui, _| {
         FindingsSummary::new(&findings).show(ui);
@@ -58,6 +62,20 @@ pub fn accessibility(app: &mut WordApp, ui: &mut Ui) {
             let words = icx.words::<FindingsWords>();
             let Some(found) = findings.get(at) else { return craft::ui::list::ListRow::new(String::new()) };
             let row = found.row(&words);
+            if let Some(issue) = issues.get(at).filter(|i| i["rule"] == "visualHeading") {
+                let entries = headings.get_or_init(|| {
+                    // Scrolling past a closed picker must never change the document.
+                    (1..=9u8).map(|n| Entry::new(n, crate::i18n::builtin_style_name(&format!("Heading {n}"))).stepped(false)).collect::<Vec<_>>()
+                });
+                let label = tl!("Apply heading style").to_string();
+                let picker = Select::new(label.clone(), Bind::given(0u8), entries).placeholder(label).id_salt(&issue["pos"]);
+                let heading = Rc::clone(&heading);
+                return row.below(picker, move |out| {
+                    if let Some(&level) = out.events.committed() {
+                        heading.set(Some((at, level)));
+                    }
+                });
+            }
             let label = issues.get(at).and_then(|i| i.get("action")).filter(|a| a.is_object()).and_then(|a| a["label"].as_str());
             match label {
                 Some(label) => {
@@ -78,7 +96,16 @@ pub fn accessibility(app: &mut WordApp, ui: &mut Ui) {
         }
     });
     let ctx = ui.ctx().clone();
-    if let Some(at) = acted.get().filter(|at| issues.get(*at).is_some()) {
+    if let Some((at, level)) = heading.get() {
+        if let Some(pos) = issues.get(at).and_then(|issue| issue.get("pos"))
+            && app.run("caret.set", json!({"pos": pos})).is_ok_and(|sel| sel["anchor"] == *pos && sel["focus"] == *pos)
+            && app.run("outline.level", json!({"level": level})).is_ok()
+        {
+            app.canvas.focus_page(&ctx);
+            let style = crate::i18n::builtin_style_name(&format!("Heading {level}"));
+            announce(&ctx, crate::i18n::fmt(tl!("Applied {style}"), &[("style", &style)]), Politeness::Polite);
+        }
+    } else if let Some(at) = acted.get().filter(|at| issues.get(*at).is_some()) {
         let issue = &issues[at];
         go_to(app, &ctx, issue);
         if let Some(action) = issue.get("action").filter(|a| a.is_object())
@@ -237,6 +264,59 @@ mod tests {
         let table = app.session.doc.table(focus.story, &path).unwrap();
         assert_eq!(table.props.caption.as_deref(), Some("Prices"));
         assert_eq!(table.props.description.as_deref(), Some("Prices by year"));
+    }
+
+    #[test]
+    fn checker_heading_choice_targets_the_reported_paragraph_and_undoes() {
+        use egui::Key::{ArrowDown, ArrowRight, Enter, Escape, Home, Space};
+        use egui_kittest::kittest::NodeT as _;
+        use wordcraft_doc::{Document, Path, StoryRef};
+
+        let body = "Bring a notebook to the meeting and write down any questions you would like to discuss.";
+        let mut doc = Document::from_text(&format!("Overview\n{body}\nReading list\n{body}"));
+        doc.core.title = "Course plan".into();
+        for index in [0, 2] {
+            let p = doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            p.format(0, p.text.len(), &|props| {
+                props.bold = Some(true);
+                props.size = Some(20.0);
+            })
+            .unwrap();
+        }
+        let mut app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+        app.run("file.accessibility", json!({})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(frame, app);
+        h.run_steps(6);
+        let style = |app: &WordApp, at: usize| app.session.doc.body[at].as_para().unwrap().props.style.clone();
+        let before = [0, 2].map(|i| style(h.state(), i));
+        let keys = |h: &mut egui_kittest::Harness<'_, WordApp>, keys: &[egui::Key]| {
+            for &key in keys {
+                h.key_press(key);
+                h.run_steps(2);
+            }
+        };
+        h.get_by_role_and_label(Role::List, "Accessibility findings").focus();
+        h.run_steps(2);
+        keys(&mut h, &[Home, ArrowDown]);
+        let focused_row =
+            |h: &egui_kittest::Harness<'_, WordApp>| h.query_all_by_role(Role::ListItem).find(|n| n.is_focused()).unwrap().accesskit_node().id();
+        let target = focused_row(&h);
+        keys(&mut h, &[ArrowRight]);
+        assert!(h.query_all_by_role_and_label(Role::ComboBox, "Apply heading style").nth(1).unwrap().is_focused());
+        keys(&mut h, &[Space]);
+        assert!(h.query_by_role_and_label(Role::ListBoxOption, "Heading 2").is_some());
+        keys(&mut h, &[Escape]);
+        assert_eq!(focused_row(&h), target);
+        assert_eq!([0, 2].map(|i| style(h.state(), i)), before);
+
+        keys(&mut h, &[ArrowRight]);
+        assert!(h.query_all_by_role_and_label(Role::ComboBox, "Apply heading style").nth(1).unwrap().is_focused());
+        keys(&mut h, &[Space, Home, ArrowDown, Enter]);
+        assert_eq!(style(h.state(), 0), before[0]);
+        assert_eq!(style(h.state(), 2).as_deref(), Some("Heading2"));
+        assert!(h.get_by_role_and_label(Role::Canvas, "Document").is_focused());
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!([0, 2].map(|i| style(h.state(), i)), before);
     }
 
     #[test]
