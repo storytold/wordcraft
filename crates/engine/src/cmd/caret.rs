@@ -297,7 +297,13 @@ fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_left_out: bool)
     // Markup, or hidden while hidden text isn't shown (#8938). A mark that shows still gives even
     // a paragraph without visible text a caret stop.
     let (show_hidden, hides) = (s.view.marks || s.prefs.marks.hidden, s.layout_hides_deleted(story));
-    let gone = |path: &Path| s.doc.para(story, path).is_some_and(|p| wordcraft_layout::left_out_whole(&s.doc, p, None, show_hidden, hides));
+    // A table style may hide or show the text of its cells.
+    let gone = |path: &Path| {
+        s.doc.para(story, path).is_some_and(|p| {
+            let cell = wordcraft_layout::cell_chr(&s.doc, story, path);
+            wordcraft_layout::left_out_whole(&s.doc, p, cell.as_ref(), show_hidden, hides)
+        })
+    };
     if skip_left_out && gone(&path) {
         // Get the story's paths once for the rest of the walk, even across many such paragraphs.
         let paths = s.doc.para_paths(story);

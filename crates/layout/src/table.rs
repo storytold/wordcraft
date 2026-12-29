@@ -2146,6 +2146,19 @@ fn region_text(st: &TableStyleProps, region: Region) -> CellText {
     CellText { para, chr }
 }
 
+/// The character formatting the table style gives the text of the cell the paragraph at `path` is in, as the layout
+/// resolves the paragraph with it (`None` outside a table, or for a table without a style).
+pub fn cell_chr(doc: &wordcraft_doc::Document, story: StoryRef, path: &wordcraft_doc::Path) -> Option<wordcraft_doc::CharProps> {
+    // [.., table, row, cell, block]: the innermost table is the path less its last three steps.
+    let n = path.0.len().checked_sub(3).filter(|&n| n > 0)?;
+    let t = doc.table(story, &wordcraft_doc::Path(path.0.get(..n)?.to_vec()))?;
+    let (ri, ci) = (*path.0.get(n)? as usize, *path.0.get(n + 1)? as usize);
+    let cell = t.rows.get(ri)?.cells.get(ci)?;
+    let st = doc.styles.table_style(t.props.style.as_deref()?)?;
+    let region = region_of(t, Some(&st), ri, t.grid_col(ri, ci), cell.span(), grid_cols(t));
+    Some(region_text(&st, region).chr)
+}
+
 /// Each column's narrowest and widest content, cell margins included: its longest word and its
 /// longest line. A cell spanning columns shares what they lack between them; nested tables count
 /// with their own. `None` when every cell is empty.

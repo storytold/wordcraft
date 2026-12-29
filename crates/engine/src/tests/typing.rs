@@ -2627,6 +2627,36 @@ fn arrow_keys_skip_a_paragraph_left_out_by_deleted_and_hidden_text() {
     assert!(arrows_around_the_middle(&mut s).iter().all(|p| p.path == Pos::body(1, 0).path));
 }
 
+/// A table style hides or shows the text of its cells: the caret stops in a cell exactly when its text shows.
+#[test]
+fn arrow_keys_skip_a_cell_only_when_its_table_style_hides_it() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Table, para_block, props::CharProps};
+    for hides in [true, false] {
+        let shown = || CharProps { hidden: Some(false), ..Default::default() };
+        let line = |text| {
+            let mut p = Paragraph::with_text(text, shown());
+            p.mark = shown();
+            para_block(p)
+        };
+        let mut d = Document::new();
+        let styles = Arc::make_mut(&mut d.styles);
+        // The document's own default is the opposite of what the table style says.
+        styles.default_chr.hidden = Some(!hides);
+        let mut st = styles.get("TableGrid").cloned().expect("Table Grid");
+        (st.id, st.name) = ("Cells".into(), "Cells".into());
+        st.chr.hidden = Some(hides);
+        styles.upsert(st);
+        let mut table = Table::new(1, 1, 400.0);
+        table.props.style = Some("Cells".into());
+        table.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("CD", Default::default()))];
+        d.body = vec![line("AB"), Arc::new(Block::Table(table)), line("EF")];
+        let mut s = Session::new(d);
+        let cell = |off| Pos::new(StoryRef::Body, Path(vec![1, 0, 0, 0]), off);
+        let expected = if hides { [Pos::body(2, 0), Pos::body(0, 2)] } else { [cell(0), cell(2)] };
+        assert_eq!(arrows_around_the_middle(&mut s), expected, "hides: {hides}");
+    }
+}
+
 #[test]
 fn arrow_keys_skip_a_paragraph_whose_mark_and_text_are_hidden() {
     let mut s = typed("AB\nCD\nEF");
