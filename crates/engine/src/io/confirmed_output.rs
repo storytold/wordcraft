@@ -327,6 +327,19 @@ mod native {
         snapshot.sync_all()
     }
 
+    fn report_snapshot(file: &File, stage: &Path, withdrawal: io::Result<()>) -> io::Error {
+        let snapshot = stage.with_file_name("provisional");
+        let location = recovery_path(&snapshot);
+        let reason = match withdrawal {
+            Ok(()) => "The output changed".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        match snapshot_displaced(file, &snapshot) {
+            Ok(()) => io::Error::other(format!("{reason}. A provisional snapshot was kept at {}", location.display())),
+            Err(error) => io::Error::other(format!("{reason}. Could not finish recovery at {}: {error}", location.display())),
+        }
+    }
+
     pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<DocumentFile> {
         publish_checked(path, bytes, captured, |_| Ok(()), || Ok(()))
     }
@@ -453,12 +466,7 @@ mod native {
                 if !selected() {
                     let withdrawal = withdraw_new(&target, &temporary, owned);
                     if !owns(&temporary, owned) && !owns(&target, owned) {
-                        let snapshot = temporary.with_file_name("provisional");
-                        let location = recovery_path(&snapshot);
-                        snapshot_displaced(&file, &snapshot).map_err(|error| {
-                            io::Error::other(format!("The output changed. Could not finish recovery at {}: {error}", location.display()))
-                        })?;
-                        return Err(io::Error::other(format!("The output changed. A provisional snapshot was kept at {}", location.display())));
+                        return Err(report_snapshot(&file, &temporary, withdrawal));
                     }
                     withdrawal?;
                     return Err(io::Error::other("The selected output changed during publication"));
@@ -883,6 +891,27 @@ mod native {
             withdraw_new(&target, &stage, owned).unwrap();
             assert!(!target.exists());
             assert_eq!(fs::read(&stage).unwrap(), b"late edit");
+        }
+
+        #[test]
+        fn snapshot_reports_the_retained_successor_even_if_recovery_fails() {
+            let root = Fixture::new();
+            let stage = root.path("document");
+            let snapshot = root.path("provisional");
+            let original = root.path("original");
+            fs::write(&original, b"late edit").unwrap();
+            let file = File::open(&original).unwrap();
+            fs::write(&stage, b"successor").unwrap();
+            for success in [true, false] {
+                // The second exclusive snapshot encounters the first one.
+                let withdrawal = Err(io::Error::other(format!("Retained at {}", stage.display())));
+                let message = report_snapshot(&file, &stage, withdrawal).to_string();
+                assert!(message.contains(&stage.display().to_string()), "{message}");
+                assert!(message.contains(&snapshot.display().to_string()), "{message}");
+                assert_eq!(message.contains("Could not finish recovery"), !success);
+                assert_eq!(fs::read(&snapshot).unwrap(), b"late edit");
+                assert_eq!(fs::read(&stage).unwrap(), b"successor");
+            }
         }
 
         #[test]
