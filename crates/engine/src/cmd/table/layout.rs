@@ -1,4 +1,4 @@
-use super::cells::{cell, selected_cells, with_cells, with_table};
+use super::cells::{cell, in_one_table, selected_cells, with_table};
 use super::{
     Align, Border, BorderStyle, Borders, CmdError, CmdResult, HeightRule, Path, Pos, Rgb, Selection, Session, Table, TextDirection, VAlign, Value,
     json, p, sel_result,
@@ -267,19 +267,56 @@ pub(super) fn properties(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Table Layout › Text Direction: turn the selected cells' text. Without a value it cycles the
 /// caret cell's direction (horizontal → down → up) and gives every selected cell the result.
+/// The 2 cm minimum on turning follows Microsoft KB Q168062 (56.7 pt) and 211869 (0.79 in).
+/// Both note that longer text may need more room, so this is not an exact height.
 pub(crate) fn text_direction(s: &mut Session, v: &Value) -> CmdResult {
+    use wordcraft_doc::props::VMerge;
     let (tp, r, c) = cell(s)?;
+    // The selected coordinates must belong to the table that with_table will edit.
+    if !in_one_table(s) {
+        return Err(CmdError::Disabled("select cells in a single table".into()));
+    }
+    let t = s.doc.table(s.sel.focus.story, &tp).ok_or_else(|| CmdError::Disabled("the cursor isn't in a table".into()))?;
     let dir = match p::str(v, "value") {
         Some("horizontal" | "lrTb") => TextDirection::Horizontal,
         Some("down" | "tbRl") => TextDirection::Down,
         Some("up" | "btLr") => TextDirection::Up,
         Some(x) => return Err(CmdError::Params(format!("unknown text direction `{x}`"))),
-        None => {
-            let t = s.doc.table(s.sel.focus.story, &tp).ok_or_else(|| CmdError::Disabled("the cursor isn't in a table".into()))?;
-            t.rows.get(r).and_then(|row| row.cells.get(c)).map(|cl| cl.props.text_direction).unwrap_or_default().next()
-        }
+        None => t.rows.get(r).and_then(|row| row.cells.get(c)).map(|cl| cl.props.text_direction).unwrap_or_default().next(),
     };
-    with_cells(s, |cl| cl.props.text_direction = dir)
+    let cells = match (s.cell_range(), s.sel.anchor.path.cell()) {
+        // Between two cells go by grid column, as for whole cells: merged cells shift the indexes.
+        (None, Some((_, ra, ca))) if (ra, ca) != (r, c) => {
+            let ((g0, g1), (h0, h1)) = (super::grid_cols(t, r, c), super::grid_cols(t, ra, ca));
+            let (rows, cols) = ((r.min(ra), r.max(ra)), (g0.min(h0), g1.max(h1)));
+            crate::CellRange { story: s.sel.focus.story, table: tp, rows, cols, stream: false }.cells(t)
+        }
+        _ => selected_cells(s),
+    };
+    with_table(s, |t| {
+        for &(r, c) in &cells {
+            let Some(cl) = t.rows.get(r).and_then(|row| row.cells.get(c)) else { continue };
+            if cl.props.text_direction == dir {
+                continue;
+            }
+            // A vertical merge shares the height of its rows. Deleting the last continuation
+            // can leave a restart that no longer spans more than one row.
+            let single_row = match cl.props.vmerge {
+                VMerge::None => true,
+                VMerge::Continue => false,
+                VMerge::Restart => matches!(t.vertical_extent(r, c), Some((_, 1))),
+            };
+            let row = &mut t.rows[r];
+            row.cells[c].props.text_direction = dir;
+            // Upright cells can leave a turned label only one line of height. An automatic row
+            // has no minimum even if it stores a height (e.g. after Distribute Rows).
+            if dir.is_turned() && single_row && row.props.height_rule == HeightRule::Auto {
+                let stored = row.props.height.filter(|h| h.is_finite()).unwrap_or(0.0);
+                row.props.height = Some(stored.max(2.0 * wordcraft_geom::PT_PER_CM));
+                row.props.height_rule = HeightRule::AtLeast;
+            }
+        }
+    })
 }
 
 /// Bump the revision of every paragraph in a table (table style changes alter their layout).

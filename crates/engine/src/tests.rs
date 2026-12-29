@@ -5158,6 +5158,246 @@ fn table_text_direction_cycles_and_turns_the_text() {
     }
 }
 
+fn reopen_docx(s: &Session) -> wordcraft_doc::Document {
+    wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap()
+}
+
+#[test]
+fn table_text_direction_saves_room_for_a_label_and_wraps_long_text() {
+    use wordcraft_doc::props::{HeightRule, TextDirection};
+    use wordcraft_geom::to_twips;
+
+    for (label, wraps) in [("Depot", false), ("Morning parcel collection", true)] {
+        let mut s = table_from(&format!("{label}\tStock\nSpare\t5"));
+        run(&mut s, "table.textDirection", json!({}));
+        let minimum = s.doc.body[0].as_table().unwrap().rows[0].props.height;
+        assert!(minimum.is_some_and(|h| h > 0.0), "{label}: {minimum:?}");
+        let back = reopen_docx(&s);
+        let t = back.body.iter().find_map(|b| b.as_table()).unwrap();
+        let row = &t.rows[0];
+        assert_eq!(row.cells[0].props.text_direction, TextDirection::Down);
+        assert_eq!(cmd::table::cell_text(&row.cells[0]), label);
+        assert_eq!((row.props.height_rule, row.props.height.map(to_twips)), (HeightRule::AtLeast, minimum.map(to_twips)));
+        assert_eq!((t.rows[1].props.height_rule, t.rows[1].props.height), (HeightRule::Auto, None));
+        let lines = Session::new(back).layout().pages[0].items.iter().find_map(|item| match item {
+            wordcraft_layout::Placed::Lines { turn: TextDirection::Down, para, .. } => Some(para.lines.len()),
+            _ => None,
+        });
+        assert!(lines.is_some_and(|n| if wraps { n > 1 } else { n == 1 }), "{label}: {lines:?}");
+    }
+}
+
+#[test]
+fn table_text_direction_changes_automatic_rows_with_the_selection_in_one_undo() {
+    use wordcraft_doc::props::{HeightRule, TextDirection};
+    let mut s = table_from("A\t1\nB\t2\nC\t3\nD\t4\nE\t5");
+    for (r, height, rule) in [(1, 18, "exact"), (2, 90, "atLeast"), (3, 24, "atLeast")] {
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, r, 0, 0], "off": 0}}));
+        run(&mut s, "table.rowHeight", json!({"height": height, "rule": rule}));
+    }
+    run(&mut s, "table.selectColumn", json!({}));
+    let table = |s: &Session| s.doc.body[0].as_table().unwrap().clone();
+    let before = table(&s);
+    run(&mut s, "table.textDirection", json!({}));
+    let turned = table(&s);
+    for (row, old) in turned.rows.iter().zip(&before.rows) {
+        assert_eq!(row.cells[0].props.text_direction, TextDirection::Down);
+        assert_eq!(row.cells[1].props.text_direction, TextDirection::Horizontal);
+        if old.props.height.is_some() {
+            assert_eq!(row.props, old.props);
+        } else {
+            assert_eq!(row.props.height_rule, HeightRule::AtLeast);
+            assert!(row.props.height.is_some());
+        }
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(table(&s), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(table(&s), turned);
+    run(&mut s, "table.textDirection", json!({}));
+    run(&mut s, "table.textDirection", json!({}));
+    let back = reopen_docx(&s);
+    for (row, old) in back.body[0].as_table().unwrap().rows.iter().zip(&turned.rows) {
+        assert_eq!(row.cells[0].props.text_direction, TextDirection::Horizontal);
+        assert_eq!(row.props.height_rule, old.props.height_rule);
+        assert_eq!(row.props.height.map(wordcraft_geom::to_twips), old.props.height.map(wordcraft_geom::to_twips), "cycling back keeps the height");
+    }
+}
+
+#[test]
+fn table_text_direction_refuses_a_backwards_selection_across_tables() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "A\t1\nB\t2\ngap\nC\t3"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0}, "focus": {"block": 1, "off": 3}}));
+    run(&mut s, "table.fromText", json!({}));
+    run(&mut s, "select.text", json!({"text": "C"}));
+    run(&mut s, "table.fromText", json!({}));
+    let labels = |s: &Session| -> Vec<_> {
+        let rows = s.doc.body.iter().filter_map(|b| b.as_table()).flat_map(|t| &t.rows);
+        rows.map(|row| (row.cells[0].props.text_direction, row.props.height)).collect()
+    };
+    let before = labels(&s);
+    // Select from C back to B. Row zero of the second table must not pick A in the first, and a
+    // block of text must not turn only B, the cell at its first corner.
+    let ends = json!({"anchor": {"story": "body", "path": [2, 0, 0, 0], "off": 1}, "focus": {"story": "body", "path": [0, 1, 0, 0], "off": 0}});
+    for select in ["select.range", "select.column"] {
+        for id in ["table.textDirection", "layout.textDirection"] {
+            run(&mut s, select, ends.clone());
+            let result = s.run(id, &json!({}));
+            assert_eq!(labels(&s), before, "{select}, {id}");
+            assert!(matches!(result, Err(crate::CmdError::Disabled(_))), "{select}, {id}");
+        }
+    }
+}
+
+#[test]
+fn table_text_direction_between_two_cells_keeps_to_their_grid_columns() {
+    use wordcraft_doc::props::HeightRule::{AtLeast, Auto};
+    use wordcraft_doc::props::TextDirection::{Down, Horizontal};
+    let mut s = table3_doc();
+    select_table_cells(&mut s, (1, 1), (0, 1));
+    run(&mut s, "table.merge", json!({}));
+    // C1 is turned already, in a row on automatic height.
+    run(&mut s, "select.text", json!({"text": "C1"}));
+    run(&mut s, "table.textDirection", json!({"value": "down"}));
+    run(&mut s, "table.properties", json!({"rowHeight": null}));
+    // C1 is the third cell of its row; C2, after the merged cell, the second of its own.
+    run(
+        &mut s,
+        "select.range",
+        json!({"anchor": {"story": "body", "path": [1, 0, 2, 0], "off": 0}, "focus": {"story": "body", "path": [1, 1, 1, 0], "off": 2}}),
+    );
+    run(&mut s, "table.textDirection", json!({"value": "down"}));
+    let rows = &s.doc.body[1].as_table().unwrap().rows;
+    let turns: Vec<Vec<_>> = rows.iter().map(|row| row.cells.iter().map(|c| c.props.text_direction).collect()).collect();
+    assert_eq!(turns, [vec![Horizontal, Horizontal, Down], vec![Horizontal, Down], vec![Horizontal; 3]]);
+    assert_eq!(rows.iter().map(|row| row.props.height_rule).collect::<Vec<_>>(), [Auto, AtLeast, Auto]);
+}
+
+#[test]
+fn table_text_direction_gives_saved_automatic_rows_a_minimum_without_shrinking_them() {
+    use wordcraft_doc::props::{HeightRule, TextDirection};
+    let mut s = table_from("Bay\t1\nDock\t2\nPier\t3\nPort\t4\nJetty\t5");
+    let rows = &mut s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap().rows;
+    // Even a positive height can be automatic, as after Distribute Rows.
+    rows[0].props.height = Some(0.0);
+    rows[1].props.height = Some(24.0);
+    rows[2].props.height = Some(90.0);
+    rows[3].props.height = Some(0.0);
+    rows[3].props.height_rule = HeightRule::Exact;
+    rows[4].props.height = Some(0.0);
+    rows[4].props.height_rule = HeightRule::AtLeast;
+    let mut s = Session::new(reopen_docx(&s));
+    run(&mut s, "select.text", json!({"text": "Bay"}));
+    run(&mut s, "table.selectColumn", json!({}));
+    let before = s.doc.body[0].as_table().unwrap().clone();
+    assert!(before.rows[..3].iter().all(|row| row.props.height_rule == HeightRule::Auto));
+    assert_eq!(before.rows[0].props.height, Some(0.0));
+    run(&mut s, "table.textDirection", json!({}));
+    let saved = reopen_docx(&s);
+    let rows = &saved.body[0].as_table().unwrap().rows;
+    assert!(rows.iter().all(|row| row.cells[0].props.text_direction == TextDirection::Down));
+    assert!(rows[..3].iter().all(|row| row.props.height_rule == HeightRule::AtLeast));
+    assert_eq!(rows[0].props.height, rows[1].props.height);
+    assert!(rows[1].props.height.unwrap() > before.rows[1].props.height.unwrap());
+    assert_eq!(rows[2].props.height, before.rows[2].props.height);
+    assert_eq!(rows[3].props, before.rows[3].props);
+    assert_eq!(rows[4].props, before.rows[4].props);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body[0].as_table().unwrap(), &before);
+}
+
+#[test]
+fn table_text_direction_does_not_assign_a_height_to_each_row_of_a_vertical_merge() {
+    use wordcraft_doc::props::{HeightRule, TextDirection};
+    let mut s = table3_doc();
+    select_table_cells(&mut s, (0, 1), (1, 1));
+    run(&mut s, "table.merge", json!({}));
+    run(&mut s, "table.selectColumn", json!({}));
+    run(&mut s, "table.textDirection", json!({}));
+    let rows = &s.doc.body[1].as_table().unwrap().rows;
+    assert_eq!(rows[0].cells[1].props.text_direction, TextDirection::Down);
+    assert!(rows[0].props.height.is_none() && rows[1].props.height.is_none());
+    assert!(rows[2].props.height.is_some());
+
+    // Deleting the lower row from the next column leaves a merge start with no continuation.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.text", json!({"text": "C2"}));
+    run(&mut s, "table.deleteRow", json!({}));
+    run(&mut s, "select.text", json!({"text": "B1"}));
+    run(&mut s, "table.textDirection", json!({}));
+    let row = &s.doc.body[1].as_table().unwrap().rows[0];
+    assert_eq!(row.cells[1].props.text_direction, TextDirection::Down);
+    assert_eq!(row.props.height_rule, HeightRule::AtLeast);
+    assert!(row.props.height.is_some_and(|h| h > 0.0));
+}
+
+#[test]
+fn table_text_direction_leaves_a_reopened_automatic_row_alone_until_a_turn() {
+    use wordcraft_doc::props::{HeightRule, TextDirection};
+    let mut s = table_from("Grove\tStock");
+    run(&mut s, "table.textDirection", json!({"value": "down"}));
+    run(&mut s, "table.properties", json!({"rowHeight": null}));
+    let mut s = Session::new(reopen_docx(&s));
+    run(&mut s, "select.text", json!({"text": "Grove"}));
+    let state = |s: &Session| {
+        let row = &s.doc.body[0].as_table().unwrap().rows[0];
+        (row.cells[0].props.text_direction, row.props.height_rule, row.props.height)
+    };
+    assert_eq!(state(&s), (TextDirection::Down, HeightRule::Auto, None));
+    run(&mut s, "table.textDirection", json!({"value": "down"}));
+    assert_eq!(state(&s), (TextDirection::Down, HeightRule::Auto, None));
+    run(&mut s, "table.textDirection", json!({"value": "horizontal"}));
+    assert_eq!(state(&s), (TextDirection::Horizontal, HeightRule::Auto, None));
+    run(&mut s, "table.textDirection", json!({"value": "up"}));
+    let saved = reopen_docx(&s);
+    let row = &saved.body[0].as_table().unwrap().rows[0];
+    assert_eq!(row.cells[0].props.text_direction, TextDirection::Up);
+    assert_eq!(row.props.height_rule, HeightRule::AtLeast);
+    assert!(row.props.height.is_some_and(|h| h > 0.0));
+}
+
+#[test]
+fn table_text_direction_from_page_layout_turns_the_whole_selected_column() {
+    use wordcraft_doc::props::{HeightRule, TextDirection};
+    let mut s = table_from("Bay\tLeft\nDock\tRight");
+    run(&mut s, "table.selectColumn", json!({}));
+    run(&mut s, "layout.textDirection", json!({"value": "up"}));
+    let rows = &s.doc.body[0].as_table().unwrap().rows;
+    for row in rows {
+        assert_eq!(row.cells[0].props.text_direction, TextDirection::Up);
+        assert_eq!(row.cells[1].props.text_direction, TextDirection::Horizontal);
+    }
+    assert!(rows.iter().all(|row| row.props.height_rule == HeightRule::AtLeast && row.props.height.is_some()));
+}
+
+#[test]
+fn table_text_direction_cannot_turn_an_editable_cell_if_the_row_would_change_outside_the_exception() {
+    let mut s = table_from("Bay\tWest\nDock\tEast");
+    run(
+        &mut s,
+        "select.range",
+        json!({"anchor": {"story": "body", "path": [0, 0, 0, 0], "off": 0}, "focus": {"story": "body", "path": [0, 0, 1, 0], "off": 4}}),
+    );
+    run(&mut s, "review.restrict", json!({"exception": "add"}));
+    run(&mut s, "review.restrict", json!({"mode": "readOnly"}));
+    run(&mut s, "select.text", json!({"text": "Bay"}));
+    let before = s.doc.body.clone();
+    assert!(matches!(s.run("table.textDirection", &json!({})), Err(crate::CmdError::Disabled(_))));
+    assert_eq!(s.doc.body, before);
+}
+
+#[test]
+fn table_text_direction_respects_formatting_protection_even_from_page_layout() {
+    let mut s = table_from("Depot\tStock");
+    run(&mut s, "review.restrict", json!({"formatting": true}));
+    let before = s.doc.body.clone();
+    for id in ["table.textDirection", "layout.textDirection"] {
+        assert!(matches!(s.run(id, &json!({})), Err(crate::CmdError::Disabled(_))), "{id}");
+        assert_eq!(s.doc.body, before);
+    }
+}
+
 /// While the caret is in a table, Word shows its move handle past the top-left corner and its
 /// resize handle past the bottom-right one (#2428); the app paints the ones this gives.
 #[test]

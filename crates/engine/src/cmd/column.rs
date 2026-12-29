@@ -183,7 +183,15 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     match id {
         // Whole cells: table commands take the rectangle between the corners, and Tab moves on
         // from it without clearing it, as in Word.
-        _ if cells && (id.starts_with("table.") || matches!(id, "text.tab" | "text.backTab")) => run(s, v),
+        // Layout › Text Direction delegates to the table command for a cell selection.
+        _ if cells && (id.starts_with("table.") || matches!(id, "layout.textDirection" | "text.tab" | "text.backTab")) => run(s, v),
+        // Text Direction refuses a selection across tables. Collapsed to its first corner, a block
+        // of text would turn the cell there instead.
+        "table.textDirection" | "layout.textDirection"
+            if s.sel.anchor.path.cell().is_some() && s.sel.focus.path.cell().is_some() && !super::table::in_one_table(s) =>
+        {
+            run(s, v)
+        }
         // Copy and Cut of whole cells take a table of them (#1744).
         "edit.copy" | "edit.cut" if cells => run(s, v),
         // Paste can lay a copied table over the selected cells. Let it inspect the selection
