@@ -9,11 +9,13 @@ description = "Structural integrity validation for WordCraft OOXML (.docx) packa
 workspace = true
 
 [dependencies]
+chrono = { workspace = true }
 zip = { workspace = true }
 quick-xml = { workspace = true }
 serde = { workspace = true }
 craft-image-codecs = { workspace = true }
 craft-tiff = { workspace = true }
+craft-cfb = { workspace = true }
 craft-xml = { workspace = true }
 png = "0.18"
 
@@ -21,5 +23,7 @@ png = "0.18"
 rayon = { workspace = true }
 
 [dev-dependencies]
+cfb = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 zip = { workspace = true }

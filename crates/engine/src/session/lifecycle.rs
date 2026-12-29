@@ -5,8 +5,12 @@ use super::{Arc, DocState, Document, ImeEditOutcome, Registry, Session, Value};
 
 impl Session {
     /// Queue a request for the front end. A headless session never drains the queue, so only
-    /// the newest [`MAX_UI_REQUESTS`] are kept.
+    /// the newest [`MAX_UI_REQUESTS`] are kept, and of the Paste Special requests only the newest,
+    /// which holds the clipboard it was asked with.
     pub fn push_ui_request(&mut self, req: Value) {
+        if req["open"] == "pasteSpecial" {
+            self.ui_requests.retain(|r| r["open"] != "pasteSpecial");
+        }
         if self.ui_requests.len() >= MAX_UI_REQUESTS {
             self.ui_requests.remove(0);
         }
@@ -43,6 +47,7 @@ impl Session {
             pending,
             pending_at,
             path,
+            disk_stamp,
             file_name,
             dirty,
             pending_move,
@@ -51,6 +56,7 @@ impl Session {
             page_hint,
             new_header_parts,
             hf_return,
+            hf_section,
             history,
             undo_evicted,
             redo,
@@ -64,6 +70,7 @@ impl Session {
             document_id,
             untitled,
             made_rev,
+            password_rev,
             ime_body_epoch,
             cache,
             layout,
@@ -81,6 +88,7 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             recovery_slot,
             also_selected,
+            member,
             column,
             column_mode,
             widened,
@@ -95,11 +103,16 @@ impl Session {
             pending_at,
             last_highlight: wordcraft_doc::props::Highlight::Yellow,
             path,
+            disk_stamp,
             file_name,
             user_dict_path: None,
+            normal_store: None,
+            pending_template: Vec::new(),
+            run_depth: 0,
             default_user_dict_path: None,
             dirty,
             clipboard: None,
+            clipboard_styles: None,
             pending_move,
             clipboard_text: String::new(),
             clipboard_html: String::new(),
@@ -116,7 +129,8 @@ impl Session {
             status: String::new(),
             new_header_parts,
             hf_return,
-            review_style: None,
+            hf_section,
+            review_target: None,
             history,
             undo_evicted,
             redo,
@@ -130,7 +144,11 @@ impl Session {
             document_id,
             untitled,
             made_rev,
+            password_rev,
             protect_facts: std::sync::Mutex::new(None),
+            format_state: std::sync::Mutex::new(None),
+            text_box_anchor_reads: Arc::default(),
+            text_box_anchor_epoch: Some(0),
             ime_body_epoch,
             ime_state_revision: None,
             ime_state_seen: None,
@@ -156,10 +174,12 @@ impl Session {
             merge,
             ui_requests: Vec::new(),
             math,
+            math_left: false,
             math_latex: false,
             math_normal_text: false,
             also_selected,
-            member: None,
+            member,
+            edit_after: None,
             prefs: Prefs::default(),
             system_region: Default::default(),
             keymap: craft_keymap::Overrides::default(),

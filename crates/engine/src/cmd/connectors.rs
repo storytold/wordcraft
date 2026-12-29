@@ -332,46 +332,67 @@ mod tests {
 
     /// Drawing commands must not search every page again for each glued connector.
     #[test]
-    #[cfg_attr(coverage, ignore = "coverage instrumentation skews the measured time")]
     fn rerouting_many_pages_does_not_rescan_all_objects_per_connector() {
         use wordcraft_doc::{Document, Paragraph, para_block};
-        let mut doc = Document::new();
-        doc.body = (0..8000u32)
-            .map(|i| {
-                let mut p = Paragraph::default();
-                p.props.page_break_before = Some(i > 0);
-                let id = i * 2 + 1;
-                for (kind, x, extra) in [
-                    (ShapeKind::Rectangle, 100.0, ShapeExtra { id, ..Default::default() }),
-                    (ShapeKind::Ellipse, 300.0, ShapeExtra { id: id + 1, ..Default::default() }),
-                    (
-                        ShapeKind::ElbowConnector,
-                        0.0,
-                        ShapeExtra { start: Some(ConnEnd { id, site: 3 }), end: Some(ConnEnd { id: id + 1, site: 2 }), ..Default::default() },
-                    ),
-                ] {
-                    let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y: 200.0, ..Default::default() };
-                    p.insert_object(p.len(), shape(kind, extra, float), &Default::default()).unwrap();
-                }
-                para_block(p)
-            })
-            .collect();
-        let mut s = Session::new(doc);
-        s.view.proofing = false;
-        s.page_hint = 0;
-        assert_eq!(s.layout().pages.len(), 8000);
-        let started = std::time::Instant::now();
-        assert!(reroute(&mut s));
-        let elapsed = started.elapsed();
-        eprintln!("8000-page reroute: {elapsed:?}");
-        assert!(elapsed < std::time::Duration::from_secs(5), "reroute took {elapsed:?}");
-        for path in s.doc.para_paths(StoryRef::Body) {
-            let para = s.doc.para(StoryRef::Body, &path).unwrap();
-            let InlineObject::Shape { w, h, float, .. } = para.object_at(6).unwrap() else { panic!("connector") };
+        fn glued_pages(n: u32) -> Session {
+            let mut doc = Document::new();
+            doc.body = (0..n)
+                .map(|i| {
+                    let mut p = Paragraph::default();
+                    p.props.page_break_before = Some(i > 0);
+                    let id = i * 2 + 1;
+                    for (kind, x, extra) in [
+                        (ShapeKind::Rectangle, 100.0, ShapeExtra { id, ..Default::default() }),
+                        (ShapeKind::Ellipse, 300.0, ShapeExtra { id: id + 1, ..Default::default() }),
+                        (
+                            ShapeKind::ElbowConnector,
+                            0.0,
+                            ShapeExtra { start: Some(ConnEnd { id, site: 3 }), end: Some(ConnEnd { id: id + 1, site: 2 }), ..Default::default() },
+                        ),
+                    ] {
+                        let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y: 200.0, ..Default::default() };
+                        p.insert_object(p.len(), shape(kind, extra, float), &Default::default()).unwrap();
+                    }
+                    para_block(p)
+                })
+                .collect();
+            let mut s = Session::new(doc);
+            s.view.proofing = false;
+            s.page_hint = 0;
+            assert_eq!(s.layout().pages.len(), n as usize);
+            s
+        }
+        const SMALL: u32 = 32;
+        const SCALE: u32 = 8;
+        let mut small = glued_pages(SMALL);
+        let mut big = glued_pages(SMALL * SCALE);
+        let layout = big.layout();
+        let small_steps = wordcraft_doc::work::count(|| assert!(reroute(&mut small)));
+        let big_steps = wordcraft_doc::work::count(|| assert!(reroute(&mut big)));
+        // One layout walk to build the index plus bounded work per connector: roughly 8x the
+        // steps for 8x the pages. Allow room for fixed differences in the first and last pages.
+        let budget = small_steps * 12;
+        assert!(small_steps > 0 && big_steps > small_steps, "reroute steps: {small_steps} -> {big_steps}");
+        assert!(big_steps <= budget, "reroute repeated lookup work: {small_steps} -> {big_steps} steps for {SCALE}x pages");
+
+        // The previous lookup starts at the caret's page for every connector. Run just that
+        // part of the old route to verify it would exceed the same budget on this fixture.
+        let connector_off = 2 * wordcraft_doc::para::OBJ.len_utf8();
+        let scan_steps = wordcraft_doc::work::count(|| {
+            for page in 0..layout.pages.len() {
+                let hit = layout.object(&Pos::body(page, connector_off), 0).unwrap();
+                assert_eq!(hit.page, page);
+            }
+        });
+        assert!(scan_steps > budget, "per-connector scans took only {scan_steps} steps for a budget of {budget}");
+
+        for path in big.doc.para_paths(StoryRef::Body) {
+            let para = big.doc.para(StoryRef::Body, &path).unwrap();
+            let InlineObject::Shape { w, h, float, .. } = para.object_at(connector_off).unwrap() else { panic!("connector") };
             assert_eq!((*w, *h, float.x, float.y), (160.0, 0.0, 140.0, 210.0));
         }
-        s.touch();
-        assert!(!reroute(&mut s), "rerouting must settle after refreshing the layout");
+        big.touch();
+        assert!(!reroute(&mut big), "rerouting must settle after refreshing the layout");
     }
 
     /// The per-case shape/geometry of one scaled-group reroute case.

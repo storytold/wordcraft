@@ -752,6 +752,25 @@ mod tests {
         assert_eq!(b.session.prefs.markup.changed_lines, wordcraft_layout::display::ChangeBar::Right);
     }
 
+    /// Each colour of Track Changes Options shows its "Color:" label, and its picker starts where the drop-down above
+    /// it starts, as the other rows of the form do.
+    #[test]
+    fn track_changes_options_colours_are_labelled_and_line_up_with_their_marks() {
+        let mut h = harness(app());
+        h.state_mut().run("review.trackingOptions", json!({})).unwrap();
+        h.run_steps(2);
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable as _;
+        assert_eq!(h.query_all_by_role_and_label(Role::Label, "Color:").count(), 5, "every colour row draws its label");
+        // The label describes the picker rather than naming it, so the split button still speaks its colour.
+        assert_eq!(h.query_all_by_role_and_label(Role::Button, "Color:").count(), 0, "no colour button is named just \"Color:\"");
+        assert!(h.query_all_by_role_and_label(Role::Button, "Color: Automatic").next().is_some(), "the Changed lines colour speaks its colour");
+        // The first "By author" picker is the Insertions colour row's.
+        let picker = h.query_all_by_role_and_label(Role::Button, "Color: By author").next().expect("the Insertions colour").rect().min.x;
+        let mark = h.get_by_label("Insertions:").rect().min.x;
+        assert!((picker - mark).abs() < 1.0, "the Insertions colour picker starts at {picker}, its drop-down at {mark}");
+    }
+
     /// Gap #5: the Moves rows (Moved from / Moved to: mark and colour) start at green double
     /// strikethrough and double underline, and OK applies them. There is no Track moves
     /// checkbox (as in Word for Mac), so OK leaves the document's setting alone.
@@ -867,6 +886,41 @@ mod tests {
                 })
                 .collect();
             assert!(!black_text_samples.is_empty(), "{theme}: preview text samples must override text color with black");
+        }
+    }
+
+    /// The By author colour choice's swatch shows the first three author colours side by side, as it did before the
+    /// port, not the first author's colour alone.
+    #[test]
+    fn track_changes_options_by_author_swatch_shows_three_author_colours() {
+        use egui_kittest::kittest::Queryable as _;
+        fn fills_in(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| fills_in(shape, area, out)),
+                egui::Shape::Rect(rect) if area.contains_rect(rect.rect) => out.push(rect.fill),
+                _ => {}
+            }
+        }
+        let mut h = harness(app());
+        h.state_mut().run("review.trackingOptions", json!({})).unwrap();
+        h.run_steps(3);
+        // The Insertions row's colour field, at By author.
+        // The first node named "Color: By author" is the field's body, or its arrow once the row's `Field` names the body
+        // "Color:" (#7525); the field is every part of either name in that row.
+        let first = h.query_all_by_label("Color: By author").next().expect("a By author colour field").rect();
+        let field = h
+            .query_all_by_label("Color: By author")
+            .chain(h.query_all_by_label("Color:"))
+            .map(|node| node.rect())
+            .filter(|rect| (rect.center().y - first.center().y).abs() < 1.0)
+            .fold(first, |all, rect| all.union(rect));
+        let mut fills = Vec::new();
+        for clipped in &h.output().shapes {
+            fills_in(&clipped.shape, field, &mut fills);
+        }
+        for k in 0..3 {
+            let c = wordcraft_layout::display::revision_color(k);
+            assert!(fills.contains(&egui::Color32::from_rgb(c.0, c.1, c.2)), "author {k}'s colour is in the swatch: {fills:?}");
         }
     }
 }
