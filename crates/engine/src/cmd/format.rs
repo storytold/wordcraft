@@ -1053,6 +1053,7 @@ fn compute_state(s: &Session) -> Value {
         "font": font,
         "fontShownAs": shown_as,
         "fontEastAsia": font_ea,
+        "fontCs": same(&|r| json!(r.font_cs)),
         "namedEastAsianFont": named_east_asian,
         "size": same(&|r| json!(r.size)),
         // In an equation being edited, the math text's bold at the caret (#10462).

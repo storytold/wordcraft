@@ -7,6 +7,20 @@ use crate::Session;
 use crate::cmd::insert::base64_encode;
 
 #[test]
+fn format_state_resolves_the_complex_script_family_independently_for_a_mixed_selection() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abc"));
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.set", &json!({"props":{"font":"Georgia","fontCs":"Arial"}})).unwrap();
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["fontCs"], "Arial");
+    s.run("select.range", &json!({"anchor":Pos::body(0,0),"focus":Pos::body(0,1)})).unwrap();
+    s.run("format.set", &json!({"props":{"fontCs":"Tahoma"}})).unwrap();
+    s.run("select.all", &json!({})).unwrap();
+    let state = s.run("format.state", &json!({})).unwrap();
+    assert_eq!(state["font"], "Georgia");
+    assert!(state["fontCs"].is_null(), "only the complex-script family is mixed");
+}
+
+#[test]
 fn format_state_reports_the_east_asian_theme_face_and_per_run_fallbacks() {
     use std::sync::Arc;
     use wordcraft_doc::props::ThemeFont;

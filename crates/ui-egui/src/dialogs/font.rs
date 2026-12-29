@@ -40,6 +40,8 @@ pub(crate) struct FontForm {
     pub font: String,
     /// The Asian text font as the box shows it.
     pub font_ea: String,
+    /// None keeps a single font box. An empty visible box leaves a mixed selection alone.
+    pub font_cs: Option<String>,
     /// Whether the Asian text font box is shown.
     pub asian: bool,
     /// The size in points; `None` leaves it as it is.
@@ -68,10 +70,10 @@ pub(crate) struct FontForm {
     /// The properties the fields stood for at opening: OK sends only what the user changed.
     #[serde(skip)]
     start: serde_json::Map<String, Value>,
-    /// Each box's font at opening, as shown and as stored (the Latin box, then the Asian one): a box left as it
+    /// Each box's font at opening, as shown and as stored (Latin, Asian, complex scripts): a box left as it
     /// opened stands for the font it opened with, whatever fonts are added or removed while the dialog is open.
     #[serde(skip)]
-    opened_as: [(String, String); 2],
+    opened_as: [(String, String); 3],
     /// Shown name to stored (English) name, for the fonts whose two differ.
     #[serde(skip)]
     names: Vec<(String, String)>,
@@ -87,14 +89,16 @@ pub(crate) struct FontForm {
     catalog: CatalogRef,
     #[serde(skip)]
     settings: FontPickerSettings,
-    /// The missing-font notes beside the two boxes for the fonts currently in them.
+    /// The missing-font notes beside the boxes for the fonts currently in them.
     #[serde(skip)]
     shown_as: Option<String>,
     #[serde(skip)]
     shown_as_ea: Option<String>,
-    /// The `(font, font_ea, font_gen)` that `shown_as` and `shown_as_ea` were computed for.
     #[serde(skip)]
-    notes_for: Option<(String, String, u64)>,
+    shown_as_cs: Option<String>,
+    /// The three font boxes and font generation the notes were computed for.
+    #[serde(skip)]
+    notes_for: Option<(String, String, Option<String>, u64)>,
     /// Set As Default's question was answered: Font closes, as Word's does (#4237).
     #[serde(skip)]
     default_saved: bool,
@@ -125,6 +129,7 @@ impl FontRequest {
             form.italic = bullet.italic;
             form.color = bullet.color;
             form.for_bullet = true;
+            form.font_cs = None;
             form.opened();
             // Treat bullet-font initialization as initial dialog open so sync_notes does not announce (#9671).
             form.notes_for = None;
@@ -200,12 +205,20 @@ impl FontForm {
             text
         };
         let asian = ["zh", "ja", "ko"].iter().any(|l| lang.starts_with(l)) || named_east_asian || text.chars().any(east_asian_char);
+        // Offer independent families for bilingual text and retain any existing pairing
+        // even if the selection currently has only Latin letters (#4357).
+        let complex = crate::i18n::current().rtl()
+            || st["fontCs"].is_null()
+            || st["fontCs"] != st["font"]
+            || text.chars().any(wordcraft_doc::bidi::is_complex_script);
+        let font_cs = complex.then(|| app.previews.font_shown(&s("fontCs")));
         let kern = st.get("kern").and_then(Value::as_f64);
         let (_, names) = Self::read_names(app);
         let mut form = FontForm {
             font_was: font.clone(),
             font,
             font_ea,
+            font_cs,
             asian,
             size: st.get("size").and_then(Value::as_f64),
             bold: b("bold"),
@@ -235,7 +248,8 @@ impl FontForm {
 
     /// Takes the fields as the dialog opens on them: OK sends only what the user changes from here.
     fn opened(&mut self) {
-        self.opened_as = [self.font.trim(), self.font_ea.trim()].map(|shown| (shown.to_string(), self.stored(shown)));
+        self.opened_as = [self.font.trim(), self.font_ea.trim(), self.font_cs.as_deref().unwrap_or("").trim()]
+            .map(|shown| (shown.to_string(), self.stored(shown)));
         self.start = self.props();
     }
 
@@ -251,13 +265,13 @@ impl FontForm {
         (listed, names)
     }
 
-    /// Recomputes the missing-font notes when either font box or the font database changes.
+    /// Recomputes the missing-font notes when a font box or the font database changes.
     fn sync_notes(&mut self, app: &mut WordApp) {
         let font_gen = wordcraft_fonts::FontDb::global().generation();
-        if self.notes_for.as_ref().is_some_and(|(f, ea, g)| f == &self.font && ea == &self.font_ea && *g == font_gen) {
+        if self.notes_for.as_ref().is_some_and(|(f, ea, cs, g)| f == &self.font && ea == &self.font_ea && cs == &self.font_cs && *g == font_gen) {
             return;
         }
-        if self.notes_for.as_ref().is_some_and(|(_, _, g)| *g != font_gen) {
+        if self.notes_for.as_ref().is_some_and(|(_, _, _, g)| *g != font_gen) {
             let (listed, refreshed) = Self::read_names(app);
             // Drop stale mappings when the shown name is now installed as its own stored name,
             // while keeping mappings for localized fonts that are no longer installed.
@@ -270,19 +284,19 @@ impl FontForm {
                 }
             }
         }
-        let prev_names = self.notes_for.as_ref().map(|(f, ea, _)| (f.trim().to_string(), ea.trim().to_string()));
-        let prev_font = self.shown_as.clone();
-        let prev_ea = self.shown_as_ea.clone();
+        let cs = self.font_cs.as_deref().unwrap_or("").trim();
         let stored_font = self.box_stored(0, self.font.trim());
         let stored_ea = self.box_stored(1, self.font_ea.trim());
         let next_font = app.font_dialog_warning(&stored_font);
         let next_ea = app.east_asian_font_box_warning(&stored_ea, &stored_font);
-        if let Some((prev_name_font, prev_name_ea)) = prev_names {
+        let next_cs = (!cs.is_empty()).then(|| app.font_dialog_warning(&self.box_stored(2, cs))).flatten();
+        if let Some((prev_name_font, prev_name_ea, prev_name_cs, _)) = &self.notes_for {
             let words = app.host.words().set::<craft::font_manager::missing::MissingFontsWords>();
             let mut notes = Vec::new();
             for (family, prev_family, prev, next) in [
-                (self.font_ea.trim(), prev_name_ea.as_str(), &prev_ea, &next_ea),
-                (self.font.trim(), prev_name_font.as_str(), &prev_font, &next_font),
+                (self.font_ea.trim(), prev_name_ea.trim(), &self.shown_as_ea, &next_ea),
+                (self.font.trim(), prev_name_font.trim(), &self.shown_as, &next_font),
+                (cs, prev_name_cs.as_deref().unwrap_or("").trim(), &self.shown_as_cs, &next_cs),
             ] {
                 if (family != prev_family || next != prev)
                     && let Some(face) = next
@@ -297,7 +311,8 @@ impl FontForm {
         }
         self.shown_as = next_font;
         self.shown_as_ea = next_ea;
-        self.notes_for = Some((self.font.clone(), self.font_ea.clone(), font_gen));
+        self.shown_as_cs = next_cs;
+        self.notes_for = Some((self.font.clone(), self.font_ea.clone(), self.font_cs.clone(), font_gen));
     }
 
     #[cfg(test)]
@@ -315,7 +330,7 @@ impl FontForm {
         self.names.iter().find(|(s, _)| s == shown).map_or_else(|| shown.to_string(), |(_, stored)| stored.clone())
     }
 
-    /// The stored name of `shown` in a font box (`slot` 0 the Latin box, 1 the Asian one): the font the box opened
+    /// The stored name of `shown` in a font box (`slot` 0 Latin, 1 Asian, 2 complex scripts): the font the box opened
     /// with while it still shows it, so a font added or removed meanwhile never changes a font the user left alone.
     fn box_stored(&self, slot: usize, shown: &str) -> String {
         match &self.opened_as[slot] {
@@ -374,6 +389,15 @@ impl FontForm {
         if !self.font_ea.trim().is_empty() {
             props.insert("fontEa".into(), json!(self.box_stored(1, self.font_ea.trim())));
         }
+        // The single font box still applies to both scripts. A visible second family is
+        // independent, including when setting the document or template defaults.
+        if let Some(cs) = &self.font_cs {
+            if !cs.trim().is_empty() {
+                props.insert("fontCs".into(), json!(self.box_stored(2, cs.trim())));
+            }
+        } else if let Some(f) = props.get("font").cloned() {
+            props.insert("fontCs".into(), f);
+        }
         if let Some(s) = self.size {
             props.insert("size".into(), json!(s));
         }
@@ -382,18 +406,6 @@ impl FontForm {
         } else if self.color.eq_ignore_ascii_case("auto") {
             // Automatic, from the colour field's drop-down (#606).
             props.insert("color".into(), json!("Auto"));
-        }
-        props
-    }
-}
-
-impl FontForm {
-    /// Set As Default's properties (#4237): every field, as `format.setDefault` takes them, fonts by their stored
-    /// names, the Latin font also for complex scripts.
-    fn default_props(&self) -> serde_json::Map<String, Value> {
-        let mut props = self.props();
-        if let Some(f) = props.get("font").cloned() {
-            props.insert("fontCs".into(), f);
         }
         props
     }
@@ -462,12 +474,12 @@ impl WordForm for FontForm {
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, asks: &mut Vec<Asks>) -> bool {
-        let (was_font, was_ea) = (self.font.clone(), self.font_ea.clone());
+        let (was_font, was_ea, was_cs) = (self.font.clone(), self.font_ea.clone(), self.font_cs.clone());
         // The old dialog's three framed boxes: an untitled one of label and control rows (labels at the start, controls
         // in the second column), Effects as two columns of check boxes, and Preview.
         Stack::new().surface(SurfaceKind::Frame).pad(Pad::Regular).fill_width().show(ui, |ui, _| {
             Grid::new(&FONT_COLUMNS).fill_width().show(ui, |ui, _| {
-                // Word's two font boxes when East Asian text is in use: the Asian text font, then the Latin one.
+                // Keep the Asian text font before the Latin font.
                 if self.asian {
                     font_row(
                         ui,
@@ -479,8 +491,11 @@ impl WordForm for FontForm {
                         asks,
                     );
                 }
-                let latin = if self.asian { tl!("Latin text font:") } else { tl!("Font:") };
+                let latin = if self.asian || self.font_cs.is_some() { tl!("Latin text font:") } else { tl!("Font:") };
                 font_row(ui, Label::from(latin), &mut self.font, &self.catalog, &mut self.settings, self.shown_as.as_deref(), asks);
+                if let Some(cs) = &mut self.font_cs {
+                    font_row(ui, Label::from(tl!("Complex scripts font:")), cs, &self.catalog, &mut self.settings, self.shown_as_cs.as_deref(), asks);
+                }
                 Text::new(Label::from(tl!("Size:"))).show(ui);
                 NumberField::new(Label::from(tl!("Size:")), Bind::bound(&mut self.size)).unit_kind(UnitKind::Points).range(1.0..=1638.0).show(ui);
                 Text::new(Label::from(tl!("Font color:"))).show(ui);
@@ -562,7 +577,7 @@ impl WordForm for FontForm {
                 Text::new(Label::from(tl!("Hidden text is not shown unless you display it."))).show(ui);
             }
         });
-        if self.font != was_font || self.font_ea != was_ea {
+        if self.font != was_font || self.font_ea != was_ea || self.font_cs != was_cs {
             ui.ctx().request_repaint();
         }
         true
@@ -572,11 +587,14 @@ impl WordForm for FontForm {
         if self.for_bullet {
             return Vec::new();
         }
-        let mut changed: serde_json::Map<String, Value> = self.props().into_iter().filter(|(k, v)| self.start.get(k) != Some(v)).collect();
-        // A changed Latin font also sets the complex-script one (Persian and Arabic text).
-        if let Some(f) = changed.get("font").cloned() {
-            changed.insert("fontCs".into(), f);
-        }
+        let mut changed = self.props();
+        // A missing complex-script family falls back to the Latin one. If both boxes
+        // started alike, keep the displayed choice when changing only the Latin family.
+        let split = self.font_cs.is_some()
+            && changed.contains_key("font")
+            && changed.get("font") != self.start.get("font")
+            && self.start.get("fontCs") == self.start.get("font");
+        changed.retain(|k, v| self.start.get(k) != Some(v) || (split && k == "fontCs"));
         if changed.is_empty() { Vec::new() } else { vec![("format.set".into(), json!({"props": changed}))] }
     }
 
@@ -591,7 +609,7 @@ impl WordForm for FontForm {
 
     fn applied(&mut self, app: &mut WordApp, filed: Filed, _outcome: Result<&[Value], &str>) {
         if matches!(filed, Filed::Extra(0)) {
-            let form = SetDefaultForm::new(json!({"props": self.default_props()}));
+            let form = SetDefaultForm::new(json!({"props": self.props()}));
             set_default::ask(app, dialog_id(self.key()), form);
         }
     }
@@ -646,7 +664,8 @@ mod tests {
         form.font = "宋体".into();
         form.names.push(("宋体".into(), "SimSun".into()));
         form.start.insert("font".into(), json!("SimSun"));
-        form.notes_for = Some(("宋体".into(), form.font_ea.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
+        form.notes_for =
+            Some(("宋体".into(), form.font_ea.clone(), form.font_cs.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
 
         form.sync_notes(&mut app);
 
@@ -657,7 +676,8 @@ mod tests {
         // stored name must be removed on font-db refresh.
         let installed = app.previews.families().into_iter().find(|f| app.previews.font_stored(f) == *f).expect("at least one identity-mapped family");
         form.names.push((installed.clone(), "StaleStoredName".into()));
-        form.notes_for = Some((form.font.clone(), form.font_ea.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
+        form.notes_for =
+            Some((form.font.clone(), form.font_ea.clone(), form.font_cs.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
         form.sync_notes(&mut app);
         assert_eq!(form.stored(&installed), installed, "stale mapping for an installed identity family must be removed");
         assert_eq!(form.stored("宋体"), "SimSun", "uninstalled localized mapping must still be retained");
@@ -677,7 +697,8 @@ mod tests {
 
         let mut form = FontForm::read(&mut app);
         form.open_on_localized(&installed, missing_stored);
-        form.notes_for = Some((form.font.clone(), form.font_ea.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
+        form.notes_for =
+            Some((form.font.clone(), form.font_ea.clone(), form.font_cs.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
 
         form.sync_notes(&mut app);
 

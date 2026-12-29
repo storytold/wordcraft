@@ -921,6 +921,73 @@ fn font_dialog_shows_the_east_asian_theme_face_and_only_replaces_it_when_edited(
 }
 
 #[test]
+fn font_dialog_keeps_the_complex_script_family_when_only_latin_changes() {
+    let mut app = app_with("Hello مرحبا");
+    app.run("select.all", json!({})).unwrap();
+    app.run("format.set", json!({"props":{"font":"Georgia","fontCs":"Arial"}})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    apply_font(&mut h, |f| f.font = "Verdana".into());
+    let c = char_props_at_start(h.state());
+    assert_eq!(c.font.as_deref(), Some("Verdana"));
+    assert_eq!(c.font_cs.as_deref(), Some("Arial"));
+}
+
+#[test]
+fn font_dialog_exposes_the_complex_script_family_for_bilingual_text() {
+    let mut app = app_with("Hello مرحبا");
+    app.run("select.all", json!({})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let id = open_named(&mut h, "font", json!({}));
+    h.run_steps(2);
+    let visible = |label| h.query_all_by_label(label).any(|node| !node.accesskit_node().is_hidden());
+    assert!(visible("Complex scripts font:") && visible("Latin text font:"));
+    let undo = h.state().session.undo_depth();
+    confirm(&mut h, id);
+    assert_eq!(h.state().session.undo_depth(), undo, "leaving both families unchanged preserves inheritance");
+}
+
+#[test]
+fn font_dialog_preserves_mixed_families_until_a_complex_script_family_is_chosen() {
+    let mut app = app_with("Hello مرحبا");
+    app.run("select.all", json!({})).unwrap();
+    app.run("format.set", json!({"props":{"font":"Georgia","fontCs":"Arial"}})).unwrap();
+    app.run("select.text", json!({"text":"مرحبا"})).unwrap();
+    app.run("format.set", json!({"props":{"fontCs":"Tahoma"}})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    apply_font(&mut h, |f| {
+        assert_eq!(f.font_cs.as_deref(), Some(""));
+        f.font = "Verdana".into();
+    });
+    let state = h.state_mut().run("format.state", json!({})).unwrap();
+    assert!(state["fontCs"].is_null());
+    apply_font(&mut h, |f| f.font_cs = Some("Arial".into()));
+    let state = h.state_mut().run("format.state", json!({})).unwrap();
+    assert_eq!(state["font"], "Verdana");
+    assert_eq!(state["fontCs"], "Arial");
+}
+
+#[test]
+fn font_dialog_passes_the_complex_script_family_to_set_as_default() {
+    let mut app = app_with("Hello مرحبا");
+    app.run("select.all", json!({})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let id = open_named(&mut h, "font", json!({}));
+    let form = h.state_mut().dialog_host.get_mut_by_id::<FontHost>(id).unwrap().form_mut();
+    form.font = "Georgia".into();
+    form.font_cs = Some("Tahoma".into());
+    h.run_steps(2);
+    press(&mut h, "Set As Default");
+    press(&mut h, "OK");
+    let props = h.state().session.doc.styles.resolve_char(Some("Normal"), &Default::default());
+    assert_eq!((props.font.as_str(), props.font_cs.as_str()), ("Georgia", "Tahoma"));
+}
+
+#[test]
 fn font_dialog_sets_the_asian_and_latin_fonts_separately() {
     // #505: the Asian text font box and the Latin text font box each set their own font, and
     // OK leaves the one not changed as it was.
