@@ -2137,6 +2137,34 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 // `ctx.opts.formatting` is enabled so Reject All restores the original formatting;
                 // a plain-text revised side has no runs to speak of, so the original run's
                 // formatting is kept instead.
+                // An unchanged word may span several runs. Split only its output
+                // at both sides' run boundaries, leaving the diff tokens intact.
+                if let (Some(Tok::Text(old, ra)), Some(Tok::Text(new, rb))) = (ta.get(i), tb.get(j))
+                    && old == new
+                {
+                    let mut at = 0;
+                    while at < new.len() {
+                        let left = ra.start.saturating_add(at);
+                        let right = rb.start.saturating_add(at);
+                        let source = a_props.run_props(left);
+                        let revised = b_props.run_props(right);
+                        let room =
+                            |side: &SideProps<'_>, off: usize| side.ranges.get(side.cursor).map_or(usize::MAX, |(r, _)| r.end.saturating_sub(off));
+                        let end = at.saturating_add(room(&a_props, left).min(room(&b_props, right))).min(new.len());
+                        // Ignore a malformed source boundary rather than truncating the word.
+                        let end = if end > at && new.is_char_boundary(end) { end } else { new.len() };
+                        let Some(piece) = new.get(at..end) else { break };
+                        let mut props = CharProps { ins: None, del: None, fmt_change: None, ..if plain_revised { source } else { revised }.clone() };
+                        if !plain_revised {
+                            props.fmt_change = fmt_prop_change(doc, ctx, source.formatting(), &props.formatting());
+                        }
+                        let _ = p.insert_text(p.len(), piece, &props);
+                        at = end;
+                    }
+                    i += 1;
+                    j += 1;
+                    continue;
+                }
                 let old_props = output_props(&mut a_props, ta.get(i), &fallback);
                 let props = if plain_revised {
                     old_props

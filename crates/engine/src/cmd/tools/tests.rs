@@ -1714,7 +1714,9 @@ fn compare_with_a_revised_file_keeps_its_text_boxes_backed() {
 
 #[test]
 fn compare_tracks_a_text_box_ruby_guides_formatting() {
-    let mut original = Session::new(Document::from_text("Body"));
+    let mut original = Session::new(Document::from_text("abcdef"));
+    original.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().format(3, 6, &|c| c.bold = Some(true)).unwrap();
+    original.run("caret.docEnd", &json!({})).unwrap();
     original.run("insert.textBox", &json!({"text": ""})).unwrap();
     let id = original.doc.body[0].as_para().unwrap().objects[0].text_boxes()[0];
     let guide = InlineObject::Ruby {
@@ -1746,7 +1748,10 @@ fn compare_tracks_a_text_box_ruby_guides_formatting() {
     for (command, bold) in [("review.rejectAll", false), ("review.acceptAll", true)] {
         let mut result = Session::new(original.doc.clone());
         result.run(command, &json!({})).unwrap();
-        let anchors = &result.doc.body[0].as_para().unwrap().objects;
+        let body = result.doc.body[0].as_para().unwrap();
+        assert!(!body.props_of_char(0).bold.unwrap_or(false));
+        assert_eq!(body.props_of_char(3).bold, Some(true), "{command}");
+        let anchors = &body.objects;
         assert_eq!(anchors.len(), 1);
         let story = anchors[0].text_boxes()[0];
         let InlineObject::Ruby { props, .. } = &result.doc.parts[&story].blocks[0].as_para().unwrap().objects[0] else { panic!("missing guide") };
