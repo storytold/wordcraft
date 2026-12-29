@@ -1,7 +1,7 @@
 //! Exclusive descriptor-anchored publication for Linux document providers.
 #[cfg(target_os = "linux")]
 mod native {
-    use super::super::safe_save;
+    use super::super::{DocumentFile, safe_save};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Write};
     use std::os::fd::AsRawFd;
@@ -303,7 +303,7 @@ mod native {
         })
     }
 
-    pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<fs::Metadata> {
+    pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<DocumentFile> {
         publish_checked(path, bytes, captured, |_| Ok(()), || Ok(()))
     }
     #[cfg(test)]
@@ -321,7 +321,7 @@ mod native {
         captured: &Captured,
         before_commit: impl FnOnce(&Path) -> io::Result<()>,
         before_publish: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<fs::Metadata> {
+    ) -> io::Result<DocumentFile> {
         publish_with_hooks(path, bytes, captured, before_commit, before_publish, || {})
     }
 
@@ -332,7 +332,7 @@ mod native {
         before_commit: impl FnOnce(&Path) -> io::Result<()>,
         before_publish: impl FnOnce() -> io::Result<()>,
         after_publish: impl FnOnce(),
-    ) -> io::Result<fs::Metadata> {
+    ) -> io::Result<DocumentFile> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = path.file_name().ok_or_else(|| io::Error::other("A document filename is required"))?;
         // Use the directory pinned at confirmation for every operation.
@@ -424,7 +424,7 @@ mod native {
             }
             // An in-place edit after publication belongs to another writer.
             // AutoSave must compare against the bytes we prepared.
-            Ok(prepared)
+            Ok(DocumentFile::held(file, &prepared))
         })();
         if owns(&temporary, owned) {
             if exposed && let Err(error) = result {
@@ -880,8 +880,8 @@ mod native {
                 },
             )
             .unwrap();
-            assert_eq!(prepared.len(), 4);
-            assert_ne!(super::super::super::file_stamp(&path), Some(super::super::super::FileStamp::of(&prepared)));
+            assert_eq!(prepared.stamp.len, 4);
+            assert_ne!(super::super::super::file_stamp(&path), Some(prepared.stamp));
         }
 
         #[test]
@@ -1229,10 +1229,14 @@ pub fn capture_output(path: &std::path::Path) -> Result<CapturedOutput, String> 
     }
 }
 pub fn write_captured(output: &CapturedOutput, bytes: &[u8]) -> Result<super::FileStamp, String> {
+    write_document(output, bytes).map(|file| file.stamp)
+}
+
+pub(crate) fn write_document(output: &CapturedOutput, bytes: &[u8]) -> Result<super::DocumentFile, String> {
     #[cfg(target_os = "linux")]
     {
         crate::file_access::check_write(&output.path.to_string_lossy())?;
-        native::publish_captured(&output.path, bytes, &output.captured).map(|metadata| super::FileStamp::of(&metadata)).map_err(|error| {
+        native::publish_captured(&output.path, bytes, &output.captured).map_err(|error| {
             // An in-place provider fallback would bypass the confirmed entry checks.
             if error.kind() == std::io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(18 | 95)) {
                 format!("{}: this location does not support a confirmed atomic save. Choose another folder. ({error})", output.path.display())

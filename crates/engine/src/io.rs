@@ -135,11 +135,50 @@ pub fn is_empty_file(_path: &std::path::Path) -> bool {
     false
 }
 
-/// Hold a metadata handle for the lifetime of the open document. A numeric
+/// Hold a file reference for the lifetime of the open document. A numeric
 /// file ID alone can be recycled after the last link disappears.
+#[derive(Debug)]
 pub(crate) struct SourceFile {
     _handle: std::fs::File,
     pub(crate) id: (u64, u64),
+}
+
+/// The save stamp and the live reference must describe the same file.
+/// Only the stamp escapes through the public, document-independent APIs.
+#[derive(Debug)]
+pub(crate) struct DocumentFile {
+    pub(crate) stamp: FileStamp,
+    pub(crate) source: Option<SourceFile>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DocumentFile {
+    #[cfg(unix)]
+    fn held(file: std::fs::File, meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self { stamp: FileStamp::of(meta), source: Some(SourceFile { _handle: file, id: (meta.dev(), meta.ino()) }) }
+    }
+
+    fn written(file: std::fs::File, _path: &std::path::Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let meta = file.metadata()?;
+            Ok(Self::held(file, &meta))
+        }
+        #[cfg(windows)]
+        {
+            // The writer must close to settle mtime. Acquire a metadata-only
+            // handle with matching identity while the writer still pins it.
+            let stamp = NativeVersion::snapshot(&file).ok_or_else(|| std::io::Error::other("Could not identify the written file"))?;
+            let source = pin_source(_path, Some(stamp)).ok_or_else(|| std::io::Error::other("The written file changed before adoption"))?;
+            drop(file);
+            Ok(Self { stamp: FileStamp::of(&source._handle.metadata()?), source: Some(source) })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self { stamp: FileStamp::of(&file.metadata()?), source: None })
+        }
+    }
 }
 
 pub(crate) fn pin_source(path: &std::path::Path, stamp: Option<FileStamp>) -> Option<SourceFile> {
@@ -741,17 +780,27 @@ pub fn open_path_with(path: &std::path::Path, password: Option<&str>) -> Result<
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wordcraft_geom::Region) -> Result<(Document, bool), String> {
     let bytes = read_document(path)?;
+    parse_path_bytes(path, &bytes, password, region)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parse_path_bytes(
+    path: &std::path::Path,
+    bytes: &[u8],
+    password: Option<&str>,
+    region: &wordcraft_geom::Region,
+) -> Result<(Document, bool), String> {
     let name = path.to_string_lossy();
     if matches!(ext_of(&name).as_str(), "html" | "htm" | "xhtml") {
         // Pictures referenced by a relative path load from beside the HTML file.
         let images = LocalImages::new(path.parent().unwrap_or(std::path::Path::new("")));
-        let html = wordcraft_formats::html::decode(&bytes);
+        let html = wordcraft_formats::html::decode(bytes);
         let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region))?;
         fit_pictures(&mut doc);
         opened(&mut doc);
         return Ok((doc, false));
     }
-    open_bytes_in(&name, &bytes, password, region)
+    open_bytes_in(&name, bytes, password, region)
 }
 
 /// Largest document file opened by path.
@@ -763,21 +812,34 @@ const MAX_DOCUMENT: u64 = 2u64 << 30;
 /// opens a file whose name isn't valid Unicode through `file.open`'s `data` (#1440).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_document(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    read_document_source(path).map(|(bytes, _)| bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_document_source(path: &std::path::Path) -> Result<(Vec<u8>, DocumentFile), String> {
     crate::file_access::check_native_path(path)?;
     crate::file_access::check_read(&path.to_string_lossy())?;
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{}: not a file", path.display()));
-    }
+    let (file, meta) = open_regular_file(path)?;
+    let large = || format!("{}: file is larger than 2 GB", path.display());
     if meta.len() > MAX_DOCUMENT {
-        return Err(format!("{}: file is larger than 2 GB", path.display()));
+        return Err(large());
     }
-    // Checked again on the opened file, which may not be the one just looked at.
-    match read_regular_file(path, MAX_DOCUMENT) {
-        Some(bytes) if bytes.len() as u64 <= MAX_DOCUMENT => Ok(bytes),
-        Some(_) => Err(format!("{}: file is larger than 2 GB", path.display())),
-        None => Err(format!("{}: could not be read as a file", path.display())),
+    let before = NativeVersion::snapshot(&file);
+    let bytes = read_bounded(&file, &meta, MAX_DOCUMENT).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_DOCUMENT {
+        return Err(large());
     }
+    if bytes.len() as u64 != meta.len() || before != NativeVersion::snapshot(&file) {
+        return Err(format!("{}: the file changed while it was being read", path.display()));
+    }
+    #[cfg(unix)]
+    let opened = DocumentFile::held(file, &meta);
+    #[cfg(not(unix))]
+    let opened = DocumentFile {
+        stamp: FileStamp::of(&meta),
+        source: before.and_then(|s| s.native.map(|native| SourceFile { _handle: file, id: native.identity })),
+    };
+    Ok((bytes, opened))
 }
 
 /// The pictures an HTML file names by a path relative to its folder.
@@ -961,7 +1023,7 @@ pub fn verify_native_data(path: &std::path::Path, mut data: &str) -> Option<Nati
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_regular_file(path: &std::path::Path, limit: u64) -> Option<Vec<u8>> {
     let (file, meta) = open_regular_file(path).ok()?;
-    read_bounded(file, &meta, limit).ok()
+    read_bounded(&file, &meta, limit).ok()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -979,7 +1041,7 @@ pub fn read_regular_file_within(path: &std::path::Path, limit: u64) -> Option<Ve
     if meta.len() > limit {
         return None;
     }
-    read_bounded(file, &meta, limit).ok().filter(|b| b.len() as u64 <= limit)
+    read_bounded(&file, &meta, limit).ok().filter(|b| b.len() as u64 <= limit)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1022,7 +1084,7 @@ fn open_regular_with(path: &std::path::Path, _verify: bool) -> Result<(std::fs::
 
 /// Up to `limit + 1` bytes of `file` (more than `limit` means too large), however long it says it is.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_bounded(file: std::fs::File, meta: &std::fs::Metadata, limit: u64) -> std::io::Result<Vec<u8>> {
+fn read_bounded(file: &std::fs::File, meta: &std::fs::Metadata, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut out = Vec::with_capacity(usize::try_from(meta.len().min(limit)).unwrap_or(0));
     file.take(limit.saturating_add(1)).read_to_end(&mut out)?;
@@ -1058,7 +1120,7 @@ pub fn read_file_capped(path: &str, max: u64, what: &str) -> Result<Vec<u8>, Str
     if meta.len() > max {
         return Err(too_large());
     }
-    let bytes = read_bounded(file, &meta, max).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = read_bounded(&file, &meta, max).map_err(|e| format!("{path}: {e}"))?;
     if bytes.len() as u64 > max {
         return Err(too_large());
     }
@@ -1369,7 +1431,7 @@ fn write_checked(
     unchanged: Option<FileStamp>,
     policy: safe_save::FallbackPolicy,
     target: DocumentSaveTarget<'_>,
-) -> Result<FileStamp, String> {
+) -> Result<DocumentFile, String> {
     let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
     let check = |held: Option<safe_save::SaveFile<'_>>| {
         // Rendering may take seconds. Recheck the source at the same point
@@ -1385,7 +1447,7 @@ fn write_checked(
         Ok(())
     };
     match safe_save::write_checked(path, bytes, policy, unchanged.is_some(), target.recovery_root, check) {
-        Ok(meta) => Ok(FileStamp::of(&meta)),
+        Ok(saved) => Ok(saved),
         Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) => Err(e.to_string()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -1596,7 +1658,7 @@ pub fn save_path_checked(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
 ) -> Result<FileStamp, String> {
-    save_path_checked_for_document(path, doc, password, opts, unchanged, DocumentSaveTarget::default())
+    save_path_checked_for_document(path, doc, password, opts, unchanged, DocumentSaveTarget::default()).map(|file| file.stamp)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1607,7 +1669,7 @@ pub(crate) fn save_path_checked_for_document(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
     target: DocumentSaveTarget<'_>,
-) -> Result<FileStamp, String> {
+) -> Result<DocumentFile, String> {
     let policy = if target.create_only {
         safe_save::FallbackPolicy::CreateOnly
     } else if password.is_some() && can_encrypt(&path.to_string_lossy()) {
@@ -1646,6 +1708,33 @@ pub(crate) fn write_export(path: &str, bytes: &[u8], _: Option<ExportSource<'_>>
 
 #[cfg(all(test, unix))]
 #[test]
+fn export_copy_uses_the_handle_that_read_or_wrote_the_document() {
+    use std::os::unix::fs::PermissionsExt;
+    for write in [false, true] {
+        let dir = crate::tests::ExportTestDir::new("adoption");
+        let path = dir.0.join("draft.txt");
+        let alias = dir.0.join("last.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let document = if write {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+            save_text_path_checked_for_document(&path, "document", None, DocumentSaveTarget::default()).unwrap()
+        } else {
+            let (bytes, file) = read_document_source(&path).unwrap();
+            assert_eq!(bytes, b"original");
+            file
+        };
+        std::fs::rename(&path, &alias).unwrap();
+        std::fs::write(&path, b"external").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(document.stamp.modified.unwrap()).unwrap();
+        assert_eq!(file_stamp(&path), Some(document.stamp));
+        let id = document.source.unwrap();
+        assert_eq!(id.id, crate::file_access::file_identity(&alias).unwrap());
+        assert!(check_export_target(Some((&path, Some(id.id))), &alias).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn export_copy_rechecks_aliases_after_rendering() {
     let dir = crate::tests::ExportTestDir::new("late-alias");
     let source = dir.0.join("document.txt");
@@ -1662,6 +1751,11 @@ fn export_copy_rechecks_aliases_after_rendering() {
     assert_eq!(std::fs::read(&output).unwrap(), b"original");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type PdfSave = DocumentFile;
+#[cfg(target_arch = "wasm32")]
+type PdfSave = FileStamp;
+
 /// Write a PDF and report the non-metric substitutions used in that output.
 pub(crate) fn save_pdf_with_font_notices(
     path: &std::path::Path,
@@ -1669,7 +1763,7 @@ pub(crate) fn save_pdf_with_font_notices(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
     #[cfg(not(target_arch = "wasm32"))] target: DocumentSaveTarget<'_>,
-) -> Result<(FileStamp, Vec<(&'static str, String)>), String> {
+) -> Result<(PdfSave, Vec<(&'static str, String)>), String> {
     let mut notices = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
     let stamp = save_generated_path(path, unchanged, safe_save::FallbackPolicy::ReplaceOnly, target, || {
@@ -1689,7 +1783,7 @@ fn save_generated_path(
     policy: safe_save::FallbackPolicy,
     target: DocumentSaveTarget<'_>,
     generate: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<FileStamp, String> {
+) -> Result<DocumentFile, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
     let bytes = generate()?;
     write_checked(path, &bytes, unchanged, policy, target)
@@ -1720,7 +1814,7 @@ pub fn save_text_path(path: &std::path::Path, text: &str) -> Result<(), String> 
 /// file that still has that stamp (see [`write_checked`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_text_path_checked(path: &std::path::Path, text: &str, unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
-    save_text_path_checked_for_document(path, text, unchanged, DocumentSaveTarget::default())
+    save_text_path_checked_for_document(path, text, unchanged, DocumentSaveTarget::default()).map(|file| file.stamp)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1729,7 +1823,7 @@ pub(crate) fn save_text_path_checked_for_document(
     text: &str,
     unchanged: Option<FileStamp>,
     target: DocumentSaveTarget<'_>,
-) -> Result<FileStamp, String> {
+) -> Result<DocumentFile, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
     let policy = if target.allow_in_place { safe_save::FallbackPolicy::AllowInPlace } else { safe_save::FallbackPolicy::ReplaceOnly };
     write_checked(path, text.as_bytes(), unchanged, policy, target)

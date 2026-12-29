@@ -14,6 +14,7 @@
 //! the error says to use Save As to another folder or to give WordCraft access to this one. Only
 //! a destination that doesn't exist yet, so has no previous version to lose, is created directly;
 //! a failed direct write removes it again.
+use super::DocumentFile;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -116,7 +117,7 @@ pub(super) fn write_checked(
     conditional: bool,
     recovery_root: Option<&Path>,
     check: impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
-) -> io::Result<fs::Metadata> {
+) -> io::Result<DocumentFile> {
     write_checked_with_ops(path, bytes, SavePolicy { fallback: policy, conditional, recovery_root }, check, &mut RealOps)
 }
 
@@ -127,13 +128,12 @@ fn save_new_document(
     bytes: &[u8],
     mut check: impl FnMut() -> io::Result<()>,
     publish: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<fs::Metadata> {
+) -> io::Result<DocumentFile> {
     match Temporary::create_with_attributes(path, false, 0) {
         Ok(mut temp) => {
             temp.file()?.write_all(bytes)?;
             sync_file(temp.file()?)?;
-            drop(temp.file.take());
-            let meta = fs::metadata(&temp.path)?;
+            let meta = temp.prepared_file()?;
             check()?;
             match publish(&temp.path) {
                 Ok(()) => {
@@ -172,7 +172,7 @@ fn write_checked_with_ops(
     save: SavePolicy<'_>,
     mut check: impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     ops: &mut impl SaveOps,
-) -> io::Result<fs::Metadata> {
+) -> io::Result<DocumentFile> {
     if save.fallback == FallbackPolicy::CreateOnly {
         return save_new_document(path, bytes, || check(None), |from| ops.restore_no_replace(from, path)).map_err(explain);
     }
@@ -340,7 +340,7 @@ fn replace_with(
     fallback: FallbackPolicy,
     check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<fs::Metadata> {
+) -> io::Result<DocumentFile> {
     let save = SavePolicy { fallback, conditional: false, recovery_root: None };
     replace_with_ops(path, private, 0, save, check, prepare, &mut RealOps)
 }
@@ -353,7 +353,7 @@ fn replace_with_ops(
     check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
     ops: &mut impl SaveOps,
-) -> io::Result<fs::Metadata> {
+) -> io::Result<DocumentFile> {
     let mut temp = match Temporary::create_with_attributes(path, private, windows_attrs) {
         Ok(temp) => temp,
         // macOS only lets an app write the file picked in the Save panel inside a protected
@@ -375,7 +375,7 @@ fn replace_with_ops(
 /// yet is created directly (there is no previous version to lose) and removed again if the save
 /// fails. Anything already at `path` is left untouched: overwriting it in place could destroy the
 /// only copy, so the error says how to save safely instead.
-fn create_directly(path: &Path, refused: io::Error, prepare: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<fs::Metadata> {
+fn create_directly(path: &Path, refused: io::Error, prepare: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<DocumentFile> {
     // `create_new` never opens an existing file or follows a link, so it can't touch one.
     let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => file,
@@ -391,8 +391,7 @@ fn create_directly(path: &Path, refused: io::Error, prepare: impl FnOnce(&mut Fi
     // Closed before its metadata is read: Windows settles a file's last-write time only then.
     let failed = match prepare(&mut file) {
         Ok(()) => {
-            drop(file);
-            return fs::metadata(path);
+            return DocumentFile::written(file, path);
         }
         Err(failed) => failed,
     };
@@ -1878,7 +1877,7 @@ fn capture_protected_stamp(
     destination: &Path,
     verify_after_close: bool,
     verify_content: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<fs::Metadata> {
+) -> io::Result<DocumentFile> {
     #[cfg(not(windows))]
     {
         let mut dst = dst;
@@ -1890,8 +1889,9 @@ fn capture_protected_stamp(
         if !same_unix_file(&meta, &path_meta) {
             return Err(io::Error::other("destination was replaced during in-place save"));
         }
-        drop(dst);
-        Ok(meta)
+        #[cfg(unix)]
+        dst.unlock()?;
+        DocumentFile::written(dst, destination)
     }
     #[cfg(windows)]
     {
@@ -1907,11 +1907,11 @@ fn capture_protected_stamp(
         if verify_after_close {
             verify_content(&mut guard)?;
         }
-        guard.metadata()
+        DocumentFile::written(guard, destination)
     }
 }
 
-fn checked_bytes_stamp(file: File, path: &Path, bytes: &[u8], verify: bool) -> io::Result<fs::Metadata> {
+fn checked_bytes_stamp(file: File, path: &Path, bytes: &[u8], verify: bool) -> io::Result<DocumentFile> {
     capture_protected_stamp(file, path, verify, |guard| file_equals_bytes(guard, bytes).map_err(WriteNewError::into_io))
 }
 
@@ -1927,7 +1927,7 @@ fn overwrite_in_place_from_bytes(
     expected: &UndeletableInPlaceRecord,
     check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
     ops: &mut impl SaveOps,
-) -> Result<fs::Metadata, InPlaceBytesError> {
+) -> Result<DocumentFile, InPlaceBytesError> {
     if save.conditional && cfg!(not(windows)) {
         return Err(InPlaceBytesError::OpenFailed);
     }
@@ -2321,11 +2321,13 @@ impl Temporary {
         }
     }
 
-    /// Put the file in place of `destination`; returns its metadata as it went in. It is closed
-    /// first, before replacement and before the metadata is read: Windows settles a file's
-    /// last-write time only once its writing handles close, and a rename keeps it.
+    fn prepared_file(&mut self) -> io::Result<DocumentFile> {
+        let file = self.file.take().ok_or_else(|| io::Error::other("save temporary file is closed"))?;
+        DocumentFile::written(file, &self.path)
+    }
+
     #[cfg(test)]
-    fn commit(self, destination: &Path, check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>) -> io::Result<fs::Metadata> {
+    fn commit(self, destination: &Path, check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>) -> io::Result<DocumentFile> {
         let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: None };
         self.commit_with_ops(destination, save, check, &mut RealOps)
     }
@@ -2336,9 +2338,8 @@ impl Temporary {
         save: SavePolicy<'_>,
         check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
         ops: &mut impl SaveOps,
-    ) -> io::Result<fs::Metadata> {
-        drop(self.file.take());
-        let meta = fs::metadata(&self.path)?;
+    ) -> io::Result<DocumentFile> {
+        let meta = self.prepared_file()?;
         let replacing = fs::symlink_metadata(destination).is_ok();
         let err = match try_rename(&self.path, destination, replacing, check, ops) {
             Ok(()) => {
@@ -2413,7 +2414,7 @@ impl Temporary {
         }
     }
 
-    fn finish_missing_destination(&mut self, destination: &Path, err: io::Error, meta: fs::Metadata, ops: &impl SaveOps) -> io::Result<fs::Metadata> {
+    fn finish_missing_destination(&mut self, destination: &Path, err: io::Error, meta: DocumentFile, ops: &impl SaveOps) -> io::Result<DocumentFile> {
         self.committed = true;
         match ops.restore_no_replace(&self.path, destination) {
             Ok(()) => Ok(meta),
@@ -2618,7 +2619,7 @@ impl Temporary {
         leftover_dir: Option<PathBuf>,
         check: &mut impl FnMut(Option<SaveFile<'_>>) -> io::Result<()>,
         ops: &mut impl SaveOps,
-    ) -> io::Result<fs::Metadata> {
+    ) -> io::Result<DocumentFile> {
         if save.conditional && cfg!(not(windows)) {
             return Err(self.discard_reporting(
                 attach_cleanup_error(original_err, "conditional save cannot exclude concurrent writers for in-place write"),
@@ -3278,9 +3279,8 @@ mod tests {
         let mut temp2 = Temporary::create(&path, true).unwrap();
         temp2.file().unwrap().write_all(b"Recovered copy.").unwrap();
         let staged_path2 = temp2.path.clone();
-        temp2
-            .finish_missing_destination(&path, io::Error::from(io::ErrorKind::PermissionDenied), fs::metadata(&staged_path2).unwrap(), &RealOps)
-            .unwrap();
+        let prepared = temp2.prepared_file().unwrap();
+        temp2.finish_missing_destination(&path, io::Error::from(io::ErrorKind::PermissionDenied), prepared, &RealOps).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"Recovered copy.");
         assert!(!staged_path2.exists());
     }
@@ -3336,7 +3336,7 @@ mod tests {
             &mut ops,
         )
         .unwrap();
-        assert_eq!(meta.len(), b"Moved replacement.".len() as u64);
+        assert_eq!(meta.stamp.len, b"Moved replacement.".len() as u64);
         assert_eq!(fs::read(&path).unwrap(), b"Moved replacement.");
         assert_eq!(fs::read(&alias).unwrap(), b"Original bytes.", "move-aside must preserve hard-link isolation");
         #[cfg(windows)]
@@ -3534,7 +3534,7 @@ mod tests {
         let mut ops = ConcurrentHandleWriteOps { destination: path.clone(), open_handle: Mutex::new(Some(handle)) };
         let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None };
         let meta = prepared(&path, b"New document.").commit_with_ops(&path, save, &mut |_| Ok(()), &mut ops).unwrap();
-        assert_eq!(meta.len(), b"New document.".len() as u64);
+        assert_eq!(meta.stamp.len, b"New document.".len() as u64);
         assert_eq!(fs::read(&path).unwrap(), b"New document.");
         let backup_dir = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be retained");
         assert_eq!(fs::read(backup_dir.join("backup.orig")).unwrap(), b"External edit on old inode.");
@@ -3822,7 +3822,7 @@ mod tests {
         // Successful in-place write cleans up manifest and backup directory.
         let mut ok_ops = NetworkShareInPlaceOps { destination: path.clone(), fail_writes: false, verify_after_close: false };
         let meta = write_checked_with_ops(&path, b"Saved on NAS.", save, |_| Ok(()), &mut ok_ops).unwrap();
-        assert_eq!(meta.len(), b"Saved on NAS.".len() as u64);
+        assert_eq!(meta.stamp.len, b"Saved on NAS.".len() as u64);
         assert_eq!(fs::read(&path).unwrap(), b"Saved on NAS.");
         let ip_root = in_place_dir(&rec);
         assert!(fs::read_dir(&ip_root).unwrap().count() == 0);
@@ -4221,7 +4221,7 @@ mod tests {
         })
         .unwrap();
         assert!(saw_same_stamp);
-        assert_eq!(meta.len(), b"Expected bytes.".len() as u64);
+        assert_eq!(meta.stamp.len, b"Expected bytes.".len() as u64);
 
         let f2 = OpenOptions::new().read(true).write(true).open(&path).unwrap();
         let err = capture_protected_stamp(f2, &path, true, |guard| file_equals_bytes(guard, b"Different bytes.").map_err(WriteNewError::into_io))
@@ -4317,7 +4317,7 @@ mod tests {
         let mut ops = MoveAsideOnlyOps { destination: path.clone() };
         let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: true, recovery_root: None };
         let meta = prepared(&path, b"Replacement.").commit_with_ops(&path, save, &mut |_| Ok(()), &mut ops).unwrap();
-        assert_eq!(meta.len(), b"Replacement.".len() as u64);
+        assert_eq!(meta.stamp.len, b"Replacement.".len() as u64);
         assert_eq!(fs::read(&path).unwrap(), b"Replacement.");
         let backup_dir = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be kept");
         assert_eq!(fs::read(backup_dir.join("backup.orig")).unwrap(), b"Original locked.");
