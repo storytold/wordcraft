@@ -196,25 +196,29 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("para.demote", "Demote", "Home › Paragraph", |s, _| outline_step(s, false))
             .key(if cfg!(target_os = "macos") { "Ctrl+Shift+Right" } else { "Alt+Shift+Right" }),
         CommandSpec::new("para.shading", "Shading", "Home › Paragraph", |s, v| {
-            let c = p::str(v, "color").and_then(Rgb::parse);
+            let (c, none) = super::format::shading_value(v)?;
             // Text selected within one paragraph is shaded itself, as in Word, so No Color takes
             // off a shading a file gave the text (#4685); a caret or paragraphs shade paragraphs.
             // `paragraph` (Borders and Shading › Apply to: Paragraph) shades the paragraphs anyway.
             if p::bool(v, "paragraph") != Some(true) {
                 if shades_text(s) {
-                    return super::format::apply(s, &|x| x.shading = c);
+                    let result = super::format::apply(s, &|x| (x.shading, x.shading_auto) = (c, none));
+                    return super::format::shading_result(result, none);
                 }
                 // In a table the cells are shaded, to their edges, as in Word: a paragraph's shading stops at the
                 // cell's margins (#7873). No Color also takes off what the paragraphs carry.
                 if shades_cells(s) {
+                    if none {
+                        return Err(CmdError::Params("Explicit no shading in a table requires a text selection or paragraph set to true".into()));
+                    }
                     super::table::shade_cells(s, c)?;
-                    return if c.is_none() { fmt(s, &|p| p.shading = None) } else { sel_result(s) };
+                    return if c.is_none() { fmt(s, &|p| (p.shading, p.shading_auto) = (None, false)) } else { sel_result(s) };
                 }
             }
-            fmt(s, &|p| p.shading = c)
+            super::format::shading_result(fmt(s, &|p| (p.shading, p.shading_auto) = (c, none)), none)
         })
         .params(
-            r#"{"color": "RRGGBB" | null, "paragraph"?: bool} (text selected inside one paragraph is shaded itself, as in Word; otherwise in a table the selected cells are shaded; `paragraph: true` shades the paragraphs instead, as Borders and Shading › Apply to: Paragraph)"#,
+            r#"{"color": "RRGGBB" | "none" (override inherited text or paragraph shading) | null (inherit), "paragraph"?: bool} (text selected inside one paragraph is shaded itself, as in Word; otherwise in a table the selected cells are shaded; `paragraph: true` shades the paragraphs instead, as Borders and Shading › Apply to: Paragraph)"#,
         ),
         CommandSpec::new("para.borders", "Borders", "Home › Paragraph", borders).params(
             r#"{"kind": "bottom|top|left|right|none|all|outside|inside|horizontalLine", "width"?: pt, "color"?: "RRGGBB", "style"?: "single|double|dotted|dashed|thick|triple|dotDash|wave", "sides"?: Sides} where Sides = {"top"|"left"|"bottom"|"right"|"between": {"style"?, "width"?: pt, "color"?: "RRGGBB"} | null}: exactly these sides (others off), instead of `kind` (with whole table cells selected, `kind` borders the cells as a block instead of their paragraphs)"#,

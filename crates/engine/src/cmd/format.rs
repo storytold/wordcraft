@@ -162,10 +162,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // ⌘⌥H hides other apps on macOS.
             .key(super::non_mac("Mod+Alt+H")),
         CommandSpec::new("format.shading", "Character Shading", "Home › Font", |s, v| {
-            let c = p::str(v, "color").and_then(Rgb::parse);
-            apply(s, &|x| x.shading = c)
+            let (color, none) = shading_value(v)?;
+            shading_result(apply(s, &|x| (x.shading, x.shading_auto) = (color, none)), none)
         })
-        .params(r#"{"color": "RRGGBB" | null}"#),
+        .params(r#"{"color": "RRGGBB" | "none" (override inherited shading) | null (inherit)}"#),
         CommandSpec::new("format.changeCase", "Change Case", "Home › Font", change_case)
             .key("Shift+F3")
             .params(r#"{"mode"?: "sentence|lower|upper|title|toggle"}"#),
@@ -974,14 +974,56 @@ fn char_style(s: &mut Session, v: &Value) -> CmdResult {
     apply(s, &|c| c.style = Some(id.clone()))
 }
 
+pub(super) fn shading_value(v: &Value) -> Result<(Option<Rgb>, bool), CmdError> {
+    match v.get("color") {
+        None | Some(Value::Null) => Ok((None, false)),
+        Some(Value::String(c)) if c.eq_ignore_ascii_case("none") => Ok((None, true)),
+        Some(c) => c
+            .as_str()
+            .and_then(Rgb::parse)
+            .map(|c| (Some(c), false))
+            .ok_or_else(|| CmdError::Params("Shading color must be RRGGBB, none or null".into())),
+    }
+}
+
+/// Keep "none" local to shading. A border, font or highlight colour has different
+/// semantics. Feed the original property validators the model's no-fill flag.
+pub(super) fn shading_props<'a>(v: &'a Value, sections: &[&str]) -> Result<std::borrow::Cow<'a, Value>, CmdError> {
+    let mut params = std::borrow::Cow::Borrowed(v);
+    for &section in sections {
+        let Some(props) = v.get(section) else { continue };
+        if !p::str(props, "shading").is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+            continue;
+        }
+        if props.get("shadingAuto").is_some() {
+            return Err(CmdError::Params("Specify either shading or shadingAuto".into()));
+        }
+        if let Some(fields) = params.to_mut().get_mut(section).and_then(Value::as_object_mut) {
+            fields.remove("shading");
+            fields.insert("shadingAuto".into(), Value::Bool(true));
+        }
+    }
+    Ok(params)
+}
+
+/// The pinned shared word model cannot yet carry no-fill to the file codecs.
+pub(super) fn shading_result(result: CmdResult, none: bool) -> CmdResult {
+    let mut out = result?;
+    if none && let Some(fields) = out.as_object_mut() {
+        fields.insert("warning".into(), json!("Explicit no shading applies in this document but is not preserved on DOCX or ODT export."));
+    }
+    Ok(out)
+}
+
 fn set(s: &mut Session, v: &Value) -> CmdResult {
-    let mut props: CharProps = p::props(v, "props")?.ok_or_else(|| CmdError::Params("`props` is required".into()))?;
+    let mut props: CharProps =
+        p::props(shading_props(v, &["props"])?.as_ref(), "props")?.ok_or_else(|| CmdError::Params("`props` is required".into()))?;
     // The font dialog and callers supplying one value format both scripts. Explicit
     // complex-script values still take precedence; importing a DOCX never uses this command.
     props.size_cs = props.size_cs.or(props.size);
     props.bold_cs = props.bold_cs.or(props.bold);
     props.italic_cs = props.italic_cs.or(props.italic);
-    apply(s, &|c| c.overlay(&props))
+    shading_result(apply(s, &|c| c.overlay(&props)), props.shading_auto)
 }
 
 /// What the ribbon shows: the formatting at the selection (mixed values are null), cached per

@@ -2522,7 +2522,7 @@ impl Document {
             // become paragraph shading), so an empty unshaded destination takes the source's.
             // A paste without a paragraph mark into an existing paragraph leaves the
             // destination paragraph's formatting unchanged (#6157).
-            if is_dest_empty && destination_shading.is_none() {
+            if is_dest_empty && destination_shading.is_none() && !target.props.shading_auto {
                 target.props.shading = src_shading;
             }
             target.section = sect;
@@ -2559,10 +2559,11 @@ impl Document {
                     // source style's shading does not win over it (#6157).
                     if keep_empty && l.props.style.is_some() {
                         l.props.shading = destination_shading;
+                        l.props.shading_auto = false;
                     } else {
                         l.props.shading = keep_shading;
                     }
-                } else if is_dest_empty && !keep_empty && l.props.shading.is_none() {
+                } else if is_dest_empty && !keep_empty && l.props.shading.is_none() && !l.props.shading_auto {
                     l.props.shading = src_shading;
                 }
             }

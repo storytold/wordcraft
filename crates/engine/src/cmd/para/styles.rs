@@ -445,9 +445,13 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
 
 /// Modify a style's character and paragraph formatting, display name or next-paragraph style.
 pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
+    use crate::cmd::format::{shading_props, shading_result};
+    let params = shading_props(v, &["chr", "para"])?;
+    let v = params.as_ref();
     let id = style_id(s, p::req_str(v, "style")?)?;
     let chr: Option<CharProps> = v.get("chr").map(|c| deserialize_strict("chr", c)).transpose()?;
     let para: Option<ParaProps> = v.get("para").map(|c| deserialize_strict("para", c)).transpose()?;
+    let none = chr.as_ref().is_some_and(|c| c.shading_auto) || para.as_ref().is_some_and(|p| p.shading_auto);
     // Enter looks up the following style by ID. Resolve names before mutating the style,
     // so an invalid target also refuses the other changes in this command.
     let next = match v.get("next") {
@@ -529,7 +533,7 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     }
     // Every paragraph's layout depends on styles: bump all revisions.
     touch_all(s);
-    sel_result(s)
+    shading_result(sel_result(s), none)
 }
 
 /// Update Style to Match Selection: the style takes on how the selection looks — its paragraph

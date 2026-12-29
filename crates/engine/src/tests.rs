@@ -13017,6 +13017,50 @@ fn define_bullet_gives_the_selection_a_bullet_of_its_own() {
     assert_eq!(s.doc, doc);
 }
 
+/// #12233: an explicit no-fill beats a parent style, while clearing a direct
+/// value reveals that parent again. Paragraph and character fills are independent.
+#[test]
+fn no_shading_overrides_an_inherited_fill_until_cleared() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "first second"}));
+    run(&mut s, "styles.create", json!({"name": "Parent", "fromSelection": false}));
+    run(&mut s, "styles.modify", json!({"style": "Parent", "para": {"shading": "FFFF00"}, "chr": {"shading": "00FF00"}}));
+    run(&mut s, "styles.create", json!({"name": "Child", "fromSelection": false, "basedOn": "Parent"}));
+    run(&mut s, "para.style", json!({"style": "Child"}));
+    let fills = |s: &Session, off| {
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        let para = s.doc.styles.resolve_para(&p.props);
+        let text = s.doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(off));
+        (para.shading, text.shading)
+    };
+    let inherited = (wordcraft_doc::Rgb::parse("FFFF00"), wordcraft_doc::Rgb::parse("00FF00"));
+    assert_eq!(fills(&s, 0), inherited);
+    let result = run(&mut s, "styles.modify", json!({"style": "Child", "para": {"shading": "none"}, "chr": {"shading": "none"}}));
+    assert!(result["warning"].as_str().is_some_and(|w| w.contains("DOCX")), "the file codecs cannot keep this override yet");
+    assert_eq!(fills(&s, 0), (None, None));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(fills(&s, 0), inherited);
+
+    run(&mut s, "select.text", json!({"text": "first"}));
+    run(&mut s, "format.set", json!({"props": {"shading": "none"}}));
+    run(&mut s, "para.set", json!({"props": {"shading": "none"}}));
+    assert_eq!(fills(&s, 0), (None, None));
+    assert_eq!(fills(&s, 7), (None, inherited.1));
+    run(&mut s, "format.shading", json!({"color": null}));
+    run(&mut s, "para.shading", json!({"color": null, "paragraph": true}));
+    assert_eq!(fills(&s, 0), inherited);
+
+    run(&mut s, "format.shading", json!({"color": "none"}));
+    run(&mut s, "para.shading", json!({"color": "none", "paragraph": true}));
+    assert_eq!(fills(&s, 0), (None, None));
+    run(&mut s, "format.set", json!({"props": {"shading": "FF0000"}}));
+    run(&mut s, "para.set", json!({"props": {"shading": "FF0000"}}));
+    let red = wordcraft_doc::Rgb::parse("FF0000");
+    assert_eq!(fills(&s, 0), (red, red));
+    run(&mut s, "para.shading", json!({"color": "none"}));
+    assert_eq!(fills(&s, 0), (red, None));
+}
+
 /// #4685: Home › Paragraph › Shading on text selected inside a paragraph shades that text, as in
 /// Word, so No Color takes off a text shading a file gave it (an orange "highlight" from a .docx is
 /// `w:shd`, which Text Highlight Color › No Color leaves, in Word too). A caret or a whole

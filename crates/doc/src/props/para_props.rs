@@ -519,6 +519,9 @@ pub struct ParaProps {
     /// item. Set only directly, never by a style.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list_item: Option<u8>,
+    /// Explicit no fill overrides an inherited shading. A fixed colour takes precedence.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shading_auto: bool,
 }
 
 impl ParaProps {
@@ -531,7 +534,11 @@ impl ParaProps {
     fn overlay_layout(&mut self, patch: &ParaProps) {
         overlay_fields!(self, patch; style, align, indent_left, indent_right, indent_first, indent_left_chars, indent_right_chars, indent_first_chars,
             space_before, space_after, space_before_lines, space_after_lines, space_before_auto, space_after_auto, line_spacing, contextual_spacing, mirror_indents,
-            adjust_right_indent, tabs, shading, borders);
+            adjust_right_indent, tabs, borders);
+        if patch.shading.is_some() || patch.shading_auto {
+            self.shading = patch.shading;
+            self.shading_auto = patch.shading.is_none();
+        }
     }
 
     fn overlay_pagination(&mut self, patch: &ParaProps) {

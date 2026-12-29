@@ -365,6 +365,9 @@ pub struct CharProps {
     /// Tracked formatting change (`w:rPrChange`): the formatting before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fmt_change: Option<Box<PropChange<CharProps>>>,
+    /// Explicit no fill overrides an inherited shading. A fixed colour takes precedence.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shading_auto: bool,
 }
 
 /// East Asian typography settings of a run (ISO/IEC 29500-1 §17.3.2.10, `w:eastAsianLayout`):
@@ -562,6 +565,7 @@ impl CharProps {
     }
 
     fn minus_text_style(&mut self, base: &CharProps) {
+        self.shading_auto &= !base.shading_auto;
         drop_same_fields!(self, base; style, font, sym_font, size, bold, italic, underline, underline_color, strike, double_strike, color, highlight,
             shading, border, vert_align, caps, small_caps, hidden, spacing, scale, position, kern, outline, shadow, emboss, engrave, lang, no_proof, rtl);
     }
@@ -603,7 +607,11 @@ impl CharProps {
 
     fn overlay_text_style(&mut self, patch: &CharProps) {
         overlay_fields!(self, patch; style, font, sym_font, size, bold, italic, underline, underline_color, strike, double_strike, color, highlight,
-            shading, border, vert_align, caps, small_caps, hidden, spacing, scale, position, kern, outline, shadow, emboss, engrave, lang, no_proof, rtl);
+            border, vert_align, caps, small_caps, hidden, spacing, scale, position, kern, outline, shadow, emboss, engrave, lang, no_proof, rtl);
+        if patch.shading.is_some() || patch.shading_auto {
+            self.shading = patch.shading;
+            self.shading_auto = patch.shading.is_none();
+        }
     }
 
     fn overlay_run_visibility(&mut self, patch: &CharProps) {
