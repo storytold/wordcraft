@@ -358,7 +358,7 @@ impl Session {
         true
     }
 
-    pub(super) fn limit_undo(&mut self) {
+    pub(crate) fn limit_undo(&mut self) {
         self.limit_undo_to(budget::MAX_BYTES);
     }
 

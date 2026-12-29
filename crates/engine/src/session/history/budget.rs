@@ -3,7 +3,7 @@
 
 use super::{Arc, Document, Undo};
 use crate::doc_state::MAX_UNDO;
-use wordcraft_doc::{Block, Blocks, PARA_WALK_DEPTH};
+use wordcraft_doc::{Block, Blocks, Table};
 
 /// Up to 1 GiB across the two stacks of a document. Always keep the most recent step of
 /// each, even if a single edit exceeds its share.
@@ -40,10 +40,10 @@ fn storage<T>(v: &Vec<T>) -> usize {
 /// Estimate the large allocations a formatting edit or a replacement can leave behind.
 /// This isn't an allocator census: e.g. individual formatting strings are not measured.
 fn retained(doc: &Document, next: &Document) -> usize {
-    let mut bytes = size_of::<Undo>().saturating_add(storage(&doc.revisions)).saturating_add(blocks(&doc.body, &next.body, 0));
+    let mut bytes = size_of::<Undo>().saturating_add(storage(&doc.revisions)).saturating_add(blocks(&doc.body, &next.body));
     for (id, part) in &doc.parts {
         let other = next.parts.get(id).map_or(&[][..], |p| p.blocks.as_slice());
-        bytes = bytes.saturating_add(size_of_val(part)).saturating_add(blocks(&part.blocks, other, 0));
+        bytes = bytes.saturating_add(size_of_val(part)).saturating_add(blocks(&part.blocks, other));
     }
     for (files, newer) in [(&doc.media, &next.media), (&doc.passthrough, &next.passthrough)] {
         for (name, data) in files {
@@ -55,33 +55,66 @@ fn retained(doc: &Document, next: &Document) -> usize {
     bytes
 }
 
-fn blocks(saved: &Blocks, next: &[Arc<Block>], depth: usize) -> usize {
+/// A row or column inserted before a cell shifts its index but leaves its blocks
+/// shared. Compare from either end as for a paragraph inserted into the body.
+fn adjacent_cell<'a>(table: &Table, next: Option<&'a Table>, r: usize, c: usize, saved: &Blocks) -> &'a [Arc<Block>] {
+    let Some(next) = next else { return &[] };
+    let following = next.rows.get(r).and_then(|row| row.cells.get(c));
+    let shifted = next.rows.len().checked_sub(table.rows.len().saturating_sub(r)).and_then(|i| next.rows.get(i)).and_then(|row| {
+        let cols = table.rows.get(r)?.cells.len();
+        row.cells.get(row.cells.len().checked_sub(cols.saturating_sub(c))?)
+    });
+    if let Some(cell) = shifted
+        && cell.blocks.iter().zip(saved).any(|(a, b)| Arc::ptr_eq(a, b))
+    {
+        return &cell.blocks;
+    }
+    following.map_or(&[], |cell| cell.blocks.as_slice())
+}
+
+fn blocks(saved: &Blocks, next: &[Arc<Block>]) -> usize {
+    // One frame per nesting level, independent of the number of cells. Even a
+    // document deeper than the paragraph walker can handle has a finite cost.
+    enum Frame<'a> {
+        List(&'a Blocks, &'a [Arc<Block>], usize),
+        Cells(&'a Table, Option<&'a Table>, usize, usize),
+    }
+    let mut pending = vec![Frame::List(saved, next, 0)];
     let mut bytes = storage(saved);
-    for (i, block) in saved.iter().enumerate() {
-        // An insertion or deletion shifts a shared suffix. Compare from both ends.
-        let same = |other: &Arc<Block>| Arc::ptr_eq(block, other);
-        if next.get(i).is_some_and(same) || next.len().checked_sub(saved.len() - i).and_then(|j| next.get(j)).is_some_and(same) {
-            continue;
-        }
-        bytes = bytes.saturating_add(size_of::<Block>());
-        match block.as_ref() {
-            Block::Para(p) => {
-                bytes = bytes.saturating_add(p.text.capacity()).saturating_add(storage(&p.runs)).saturating_add(storage(&p.objects));
-            }
-            Block::Table(t) => {
-                if depth >= PARA_WALK_DEPTH {
-                    return usize::MAX;
+    while let Some(frame) = pending.pop() {
+        match frame {
+            Frame::List(saved, next, i) => {
+                let Some(block) = saved.get(i) else { continue };
+                pending.push(Frame::List(saved, next, i + 1));
+                let same = |other: &Arc<Block>| Arc::ptr_eq(block, other);
+                if next.get(i).is_some_and(same) || next.len().checked_sub(saved.len() - i).and_then(|j| next.get(j)).is_some_and(same) {
+                    continue;
                 }
-                let other = next.get(i).and_then(|b| b.as_table());
-                bytes = bytes.saturating_add(storage(&t.rows)).saturating_add(storage(&t.grid));
-                for (r, row) in t.rows.iter().enumerate() {
-                    bytes = bytes.saturating_add(storage(&row.cells));
-                    let newer = other.and_then(|table| table.rows.get(r));
-                    for (c, cell) in row.cells.iter().enumerate() {
-                        let adjacent = newer.and_then(|row| row.cells.get(c)).map_or(&[][..], |cell| cell.blocks.as_slice());
-                        bytes = bytes.saturating_add(blocks(&cell.blocks, adjacent, depth + 1));
+                bytes = bytes.saturating_add(size_of::<Block>());
+                match block.as_ref() {
+                    Block::Para(p) => {
+                        bytes = bytes.saturating_add(p.text.capacity()).saturating_add(storage(&p.runs)).saturating_add(storage(&p.objects));
+                    }
+                    Block::Table(t) => {
+                        let other = next.get(i).and_then(|b| b.as_table());
+                        bytes = bytes.saturating_add(storage(&t.rows)).saturating_add(storage(&t.grid));
+                        pending.push(Frame::Cells(t, other, 0, 0));
                     }
                 }
+            }
+            Frame::Cells(table, other, r, c) => {
+                let Some(row) = table.rows.get(r) else { continue };
+                if c == 0 {
+                    bytes = bytes.saturating_add(storage(&row.cells));
+                }
+                let Some(cell) = row.cells.get(c) else {
+                    pending.push(Frame::Cells(table, other, r + 1, 0));
+                    continue;
+                };
+                bytes = bytes.saturating_add(storage(&cell.blocks));
+                let adjacent = adjacent_cell(table, other, r, c, &cell.blocks);
+                pending.push(Frame::Cells(table, other, r, c + 1));
+                pending.push(Frame::List(&cell.blocks, adjacent, 0));
             }
         }
     }
@@ -93,6 +126,33 @@ mod tests {
     use super::*;
     use crate::Session;
     use serde_json::json;
+
+    #[test]
+    fn undo_budget_counts_deep_tables_without_evicting_unrelated_steps() {
+        let mut doc = Document::from_text("old");
+        for _ in 0..20 {
+            let mut table = Table::new(1, 1, 100.0);
+            table.rows[0].cells[0].blocks = std::mem::take(&mut doc.body);
+            doc.body = vec![Arc::new(Block::Table(table))];
+        }
+        let cost = retained(&doc, &Document::new());
+        assert!(cost >= 20 * size_of::<Block>() && cost < MAX_BYTES);
+    }
+
+    #[test]
+    fn undo_budget_recognises_shared_cells_after_inserting_a_row_or_column() {
+        for row in [false, true] {
+            let mut table = Table::new(1, 1, 100.0);
+            table.rows[0].cells[0] = wordcraft_doc::Cell::with_text(&"x".repeat(256 << 10));
+            let saved = vec![Arc::new(Block::Table(table.clone()))];
+            if row {
+                table.insert_row(0, 0);
+            } else {
+                assert!(table.insert_col(0));
+            }
+            assert!(blocks(&saved, &[Arc::new(Block::Table(table))]) < 256 << 10);
+        }
+    }
 
     #[test]
     fn undo_budget_trims_private_formatting_and_restores_evicted_steps() {

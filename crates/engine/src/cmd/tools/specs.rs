@@ -109,6 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let protect_hash = s.doc.settings.protect_hash.clone();
                 let protect_formatting = s.doc.settings.protect_formatting;
                 s.doc = d;
+                s.limit_undo();
                 s.doc.settings.protection = protection;
                 s.doc.settings.protect_hash = protect_hash;
                 s.doc.settings.protect_formatting = protect_formatting;

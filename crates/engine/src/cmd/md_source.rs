@@ -310,6 +310,7 @@ pub fn apply(s: &mut Session) {
         s.md_source.as_ref().and_then(|src| src.step)
     };
     s.doc = doc;
+    s.limit_undo();
     s.note_body_replaced();
     s.math = None;
     s.touch();
