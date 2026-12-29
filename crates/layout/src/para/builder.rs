@@ -154,7 +154,9 @@ fn native_small_caps(
     features: &[wordcraft_fonts::Feature],
     around: ShapeContext<'_>,
 ) -> Option<Vec<wordcraft_fonts::ShapedGlyph>> {
-    if !text.chars().any(char::is_lowercase) {
+    // Keep decomposed letters and their marks in the same scaled shaping run
+    // until the font's coverage of the entire cluster can be established.
+    if text.chars().any(is_mark) || !text.chars().any(char::is_lowercase) {
         return None;
     }
     let mut enabled = features.to_vec();
@@ -289,7 +291,10 @@ impl<'a> Builder<'a> {
                 Some(k) if mark => k.small,
                 _ => rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}'),
             };
-            let key = SegKey { face, small, complex, rtl, twin_height };
+            // The font's native capitals are drawn at full size, but a small-caps
+            // space still needs the scaled advance. Shape those spaces separately.
+            let small_space = small && if mark { cur.is_some_and(|k| k.small_space) } else { matches!(c, ' ' | '\u{3000}') };
+            let key = SegKey { face, small, small_space, complex, rtl, twin_height };
             match cur {
                 Some(previous) if previous.same(&key) => {}
                 Some(previous) => {

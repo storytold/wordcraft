@@ -5,6 +5,7 @@ use super::{Document, FaceRef, OBJ, ResolvedChar, SOFT_HYPHEN};
 pub(super) struct SegKey {
     pub(super) face: Option<FaceRef>,
     pub(super) small: bool,
+    pub(super) small_space: bool,
     /// Formatted with the complex-script properties (Persian, Arabic, Hebrew…).
     pub(super) complex: bool,
     /// Odd bidi level: shaped right to left.
@@ -17,6 +18,7 @@ impl SegKey {
     pub(super) fn same(&self, o: &SegKey) -> bool {
         self.face.map(|f| f.id()) == o.face.map(|f| f.id())
             && self.small == o.small
+            && self.small_space == o.small_space
             && self.complex == o.complex
             && self.rtl == o.rtl
             && self.twin_height == o.twin_height

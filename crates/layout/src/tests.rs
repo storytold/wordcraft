@@ -26589,6 +26589,12 @@ fn small_caps_use_the_fonts_drawings_at_full_size_or_fall_back_to_scaled_capital
     assert_eq!(size(&p, 1), size(&p, 0));
     assert_eq!(p.line_offsets(0), all.line_offsets(0));
 
+    let spaced = lay_caps(family, "a a", false);
+    assert_eq!(size(&spaced, 0), size(&p, 0));
+    assert_eq!(size(&spaced, 2), size(&p, 0));
+    assert_eq!(size(&spaced, 1), size(&lay_caps(family, " ", false), 0));
+    assert!(size(&spaced, 1) < size(&spaced, 0));
+
     // Inter has no smcp. Source Sans 3 substitutes b but leaves the micro sign
     // alone. In both cases the whole lowercase segment needs scaled capitals.
     for (font, text) in [("Inter", "Abfi"), ("Source Sans 3", "Abµ")] {
