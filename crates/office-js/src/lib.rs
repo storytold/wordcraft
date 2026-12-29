@@ -87,4 +87,50 @@ mod bootstrap_tests {
             assert!(js.contains(hook), "{hook}");
         }
     }
+
+    /// `document.write` rewrites a real `src` attribute of an Office.js script tag, not text
+    /// that merely looks like ` src=...` inside another quoted attribute.
+    #[test]
+    fn document_write_rewrites_only_a_real_office_script_src() {
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            return;
+        }
+        let probe = r#"
+const fs = require("fs");
+const bootstrap = fs.readFileSync(process.argv[1], "utf8");
+globalThis.Element = function () {};
+globalThis.HTMLScriptElement = function () {};
+Element.prototype.setAttribute = function () {};
+Object.defineProperty(HTMLScriptElement.prototype, "src", { get() { return ""; }, set() {}, configurable: true, enumerable: true });
+let written = "";
+globalThis.document = {
+  baseURI: "https://example.test/",
+  write(s) { written = String(s); },
+  writeln(s) { written = String(s); }
+};
+eval(bootstrap);
+const OFFICE = "https://appsforoffice.microsoft.com/lib/1/hosted/office.js";
+const cases = [
+  [`<script data-note=" src='local.js'" src="${OFFICE}"></script>`, true, `<script data-note=" src='local.js'" src="data:text/javascript`],
+  [`<script data-src="local.js" src="${OFFICE}"></script>`, true, `<script data-src="local.js" src="data:text/javascript`],
+  [`<script data-note=" src='local.js'" src="local.js"></script>`, false, null],
+  [`<script data-x="a > b" src='${OFFICE}'></script>`, true, `<script data-x="a > b" src='data:text/javascript`],
+  [`<SCRIPT data-note=" src='local.js'" SRC="${OFFICE}"></SCRIPT>`, true, `<SCRIPT data-note=" src='local.js'" SRC="data:text/javascript`]
+];
+for (const [html, rewritten, keep] of cases) {
+  document.write(html);
+  const hasEmpty = written.includes("data:text/javascript");
+  const leaked = written.includes("appsforoffice.microsoft.com");
+  if (hasEmpty !== rewritten || (rewritten && leaked) || (keep && !written.startsWith(keep)) || (!rewritten && written !== html)) {
+    console.error("FAIL", html, "=>", written);
+    process.exit(1);
+  }
+}
+"#;
+        let Ok(out) = std::process::Command::new("node").arg("-e").arg(probe).arg(concat!(env!("CARGO_MANIFEST_DIR"), "/bootstrap.js")).output()
+        else {
+            return;
+        };
+        assert!(out.status.success(), "node probe failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
 }

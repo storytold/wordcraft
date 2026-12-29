@@ -60,11 +60,54 @@
     // document.write parses synchronously, before MutationObserver runs: rewrite matching
     // Office.js script tags in the written markup first.
     var realWrite = document.write, realWriteln = document.writeln;
+    // One HTML attribute: a name and an optional quoted or unquoted value. Matching attribute by
+    // attribute keeps text like ` src='x'` inside another quoted attribute from counting.
+    var ATTRIBUTE = /\s+([^\s"'=<>`\/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    function rewriteScriptTag(tag) {
+      var out = "", last = 0, match;
+      ATTRIBUTE.lastIndex = 0;
+      while ((match = ATTRIBUTE.exec(tag)) !== null) {
+        var name = match[1];
+        if (name.toLowerCase() !== "src") continue;
+        var value = match[2] !== undefined ? match[2] : (match[3] !== undefined ? match[3] : (match[4] !== undefined ? match[4] : ""));
+        if (!isOfficeJs(value)) continue;
+        var whole = match[0];
+        var eq = whole.indexOf("=", whole.indexOf(name) + name.length);
+        var valueAt = match.index + eq + 1;
+        while (valueAt < match.index + whole.length && /\s/.test(tag.charAt(valueAt))) valueAt++;
+        var quote = tag.charAt(valueAt);
+        var quoted = quote === '"' || quote === "'";
+        out += tag.slice(last, valueAt + (quoted ? 1 : 0)) + EMPTY;
+        if (quoted) out += quote;
+        last = match.index + whole.length;
+        ATTRIBUTE.lastIndex = last;
+      }
+      return out + tag.slice(last);
+    }
     function rewriteMarkup(text) {
-      return text.replace(/<script\b[^>]*?\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>/gi, function (tag, a, b, c) {
-        var src = a !== undefined ? a : (b !== undefined ? b : c);
-        return isOfficeJs(src) ? tag.split(src).join(EMPTY) : tag;
-      });
+      var out = "", at = 0;
+      var start = /<script(?=[\s/>])/gi;
+      while (true) {
+        start.lastIndex = at;
+        var match = start.exec(text);
+        if (!match) break;
+        var open = match.index, i = open + match[0].length, quote = "";
+        // Find the real end of the start tag, skipping quoted attribute values (which may hold `>`).
+        for (; i < text.length; i++) {
+          var ch = text.charAt(i);
+          if (quote) {
+            if (ch === quote) quote = "";
+          } else if (ch === '"' || ch === "'") {
+            quote = ch;
+          } else if (ch === ">") {
+            break;
+          }
+        }
+        if (i >= text.length) break;
+        out += text.slice(at, open) + rewriteScriptTag(text.slice(open, i + 1));
+        at = i + 1;
+      }
+      return out + text.slice(at);
     }
     document.write = function () {
       var joined = Array.prototype.join.call(arguments, "");

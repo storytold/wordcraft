@@ -959,6 +959,214 @@ mod requirements {
     }
 }
 
+#[cfg(unix)]
+mod scripted {
+    use super::Scratch;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    const RESPONDER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+  esac
+done
+"#;
+
+    /// Starts, then waits for a byte on `go.fifo` before answering `initialize`.
+    const BLOCKED_INIT: &str = r#"#!/bin/sh
+: > started
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      IFS= read -r trigger < ./go.fifo
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+  esac
+done
+"#;
+
+    struct Loaded {
+        plugin: std::sync::Arc<crate::Plugin>,
+        id: String,
+        scratch: Scratch,
+    }
+
+    impl Drop for Loaded {
+        fn drop(&mut self) {
+            let _ = crate::unload(&self.id);
+        }
+    }
+
+    fn load_script(tag: &str, script: &str) -> Loaded {
+        let scratch = Scratch::new(tag);
+        std::fs::create_dir_all(scratch.path()).unwrap();
+        let run = scratch.path().join("run.sh");
+        std::fs::write(&run, script).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(scratch.path().join("go.fifo")).status().unwrap();
+        assert!(made.success(), "mkfifo failed");
+        let id = format!("t.{}", tag.replace('-', "_"));
+        let manifest = json!({
+            "id": id, "name": "Script", "run": {"command": "./run.sh"},
+            "commands": [{"id": "go", "label": "Go"}]
+        });
+        std::fs::write(scratch.path().join("plugin.json"), manifest.to_string()).unwrap();
+        let plugin = crate::load(scratch.path()).unwrap();
+        Loaded { plugin, id, scratch }
+    }
+
+    fn wait_for(path: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.exists(), "the scripted plugin did not start");
+    }
+
+    #[test]
+    fn current_generation_is_read_without_waiting_for_the_state_lock() {
+        let loaded = load_script("is-current", RESPONDER);
+        let p = &loaded.plugin;
+        p.ensure_running().unwrap();
+        let generation = match &crate::lock(&p.state).0 {
+            crate::State::Running(conn) => conn.generation(),
+            _ => panic!("the scripted plugin should be running"),
+        };
+        assert!(p.is_current(generation));
+        assert!(!p.is_current(generation + 1));
+        let guard = crate::lock(&p.state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = p.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((other.is_current(generation), other.is_current(generation + 1)));
+        });
+        let answer = rx.recv_timeout(Duration::from_secs(2)).expect("is_current waited for the state lock");
+        drop(guard);
+        assert_eq!(answer, (true, false));
+        crate::set_enabled(&loaded.id, false).unwrap();
+        assert!(!p.is_current(generation), "a stopped connection is no longer current");
+    }
+
+    #[test]
+    fn a_blocked_stop_retires_the_killed_connection_even_if_the_blocker_clears() {
+        let loaded = load_script("stop-blocked", RESPONDER);
+        let p = &loaded.plugin;
+        p.ensure_running().unwrap();
+        *crate::lock(&p.blocked) = vec![crate::requires::Blocker {
+            id: None,
+            kind: crate::requires::Kind::Addin,
+            need: "another add-in".into(),
+            have: None,
+            message: "blocked for the test".into(),
+        }];
+        let guard = crate::lock(&p.state);
+        p.stop_if_blocked();
+        assert!(p.stop_pending.load(Ordering::Relaxed), "the busy state lock defers cleanup");
+        crate::lock(&p.blocked).clear();
+        drop(guard);
+        p.stop_if_blocked();
+        assert!(!p.stop_pending.load(Ordering::Relaxed));
+        assert!(!p.is_running(), "the killed connection remained running after the blocker cleared");
+        assert_eq!(p.status(), "ready");
+    }
+
+    #[test]
+    fn re_enabling_clears_deferred_lock_timeouts() {
+        let loaded = load_script("pending-reset", RESPONDER);
+        let p = &loaded.plugin;
+        p.pending_failures.store(crate::MAX_FAILURES, Ordering::Relaxed);
+        crate::set_enabled(&loaded.id, false).unwrap();
+        crate::set_enabled(&loaded.id, true).unwrap();
+        assert_eq!(p.pending_failures.load(Ordering::Relaxed), 0);
+        assert_eq!(p.state(), "loaded");
+        assert!(!p.failed(), "deferred failures from before the toggle quarantined the fresh start");
+    }
+
+    #[test]
+    fn deferred_failures_stop_startup_before_ensure_running_reports_success() {
+        let loaded = load_script("pending-start", BLOCKED_INIT);
+        let plugin = loaded.plugin.clone();
+        let scratch = loaded.scratch.path().to_path_buf();
+        let worker = std::thread::spawn(move || plugin.ensure_running());
+        wait_for(&scratch.join("started"));
+        loaded.plugin.pending_failures.store(crate::MAX_FAILURES, Ordering::Relaxed);
+        let mut go = std::fs::OpenOptions::new().write(true).open(scratch.join("go.fifo")).unwrap();
+        go.write_all(b"go\n").unwrap();
+        let result = worker.join().unwrap();
+        assert!(result.is_err(), "ensure_running reported success after deferred failures stopped the plugin");
+        assert!(loaded.plugin.failed());
+        assert!(!loaded.plugin.is_running());
+        assert_eq!(loaded.plugin.state(), "failed");
+    }
+
+    #[test]
+    fn stopping_terminates_a_child_before_waiting_for_its_busy_state_lock() {
+        let loaded = load_script("stop-busy", BLOCKED_INIT);
+        let plugin = loaded.plugin.clone();
+        let scratch = loaded.scratch.path().to_path_buf();
+        let worker = std::thread::spawn(move || plugin.ensure_running());
+        wait_for(&scratch.join("started"));
+        let start = Instant::now();
+        crate::set_enabled(&loaded.id, false).unwrap();
+        let took = start.elapsed();
+        let result = worker.join().unwrap();
+        assert!(result.is_err(), "the disabled plugin's startup still reported success");
+        assert!(took < Duration::from_secs(1), "turning the plugin off waited for startup: {took:?}");
+        assert_eq!(loaded.plugin.status(), "off");
+        assert!(!loaded.plugin.is_running());
+    }
+
+    #[test]
+    fn a_start_waiting_for_the_retirement_handoff_does_not_spawn() {
+        let loaded = load_script("retire-handoff", RESPONDER);
+        loaded.plugin.enabled.store(false, Ordering::Relaxed);
+        let kill_guard = crate::lock(&loaded.plugin.kill);
+        let plugin = loaded.plugin.clone();
+        let worker = std::thread::spawn(move || {
+            let mut failures = 0;
+            let result = plugin.start(&mut failures, None).map(drop);
+            (result, failures)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        drop(kill_guard);
+        let (result, failures) = worker.join().unwrap();
+        assert!(result.is_err(), "a retired plugin still spawned its process");
+        assert_eq!(failures, 0, "retirement is not a plugin failure");
+        assert!(crate::lock(&loaded.plugin.kill).is_none());
+    }
+
+    #[test]
+    fn an_expired_startup_deadline_counts_a_failure_and_restores_the_update() {
+        let scratch = Scratch::new("expired-start");
+        let root = scratch.path().to_path_buf();
+        let target = root.join("t.expired");
+        let backup = root.join(".replaced-t.expired-999998");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        let new = json!({"id": "t.expired", "name": "New", "run": {"command": "true"}});
+        let old = json!({"id": "t.expired", "name": "Old", "run": {"command": "true"}});
+        std::fs::write(target.join("plugin.json"), new.to_string()).unwrap();
+        std::fs::write(target.join(".publication"), "test-expired\t.replaced-t.expired-999998").unwrap();
+        std::fs::write(backup.join("plugin.json"), old.to_string()).unwrap();
+        let p = crate::load(&target).unwrap();
+        let mut failures = 0;
+        let result = p.start(&mut failures, Some(Instant::now()));
+        assert!(result.is_err());
+        assert_eq!(failures, 1, "an expired startup deadline counts as a failure");
+        assert!(!backup.exists(), "the failed update restored its predecessor");
+        let restored = std::fs::read_to_string(target.join("plugin.json")).unwrap();
+        assert!(restored.contains("\"Old\""), "restored the working version: {restored}");
+        let _ = crate::unload("t.expired");
+    }
+}
+
 #[test]
 fn multiline_fields_are_bounded() {
     use crate::dialog::{MAX_MULTILINE_VALUE, MAX_VALUE, parse_dialog};

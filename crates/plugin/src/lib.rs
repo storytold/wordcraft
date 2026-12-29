@@ -406,6 +406,8 @@ pub struct Plugin {
     state: Mutex<(State, u32)>,
     /// Off: listed, but its commands and ribbon and menu items are gone.
     enabled: AtomicBool,
+    /// The generation of the running connection, readable without the state lock (#8297).
+    current_generation: AtomicU64,
     /// Where it was installed from (`.craft-source.json`), for plugins installed from GitHub.
     pub source: Option<Json>,
     /// Sends to the running process without its lock (protocol 2's notifications).
@@ -451,6 +453,7 @@ impl Plugin {
             manifest,
             state: Mutex::new((State::Idle, 0)),
             enabled: AtomicBool::new(true),
+            current_generation: AtomicU64::new(0),
             source: install::read_source(&dir),
             dir,
             notifier: Mutex::new(None),
@@ -465,6 +468,14 @@ impl Plugin {
             stop_pending: AtomicBool::new(false),
             publication,
         }
+    }
+
+    /// Replaces `state` under the state lock, keeping the lock-free generation mirror in step.
+    fn store_state(&self, state: &mut State, next: State) -> State {
+        let generation = next.generation().unwrap_or(0);
+        let old = std::mem::replace(state, next);
+        self.current_generation.store(generation, Ordering::Release);
+        old
     }
 
     /// Records that the plugin failed too often (its state is `Failed`).
@@ -596,7 +607,7 @@ impl Plugin {
                 let (state, failures) = &mut *guard;
                 *failures += 1;
                 if *failures >= MAX_FAILURES {
-                    *state = State::Failed(format!("stopped after {failures} failures: {msg}"));
+                    self.store_state(state, State::Failed(format!("stopped after {failures} failures: {msg}")));
                     self.mark_failed();
                 }
             }
@@ -626,7 +637,7 @@ impl Plugin {
             let (state, failures) = &mut *guard;
             *failures += 1;
             if *failures >= MAX_FAILURES {
-                *state = State::Failed(format!("stopped after {failures} failures: {msg}"));
+                self.store_state(state, State::Failed(format!("stopped after {failures} failures: {msg}")));
                 self.mark_failed();
             }
             return Err(msg);
@@ -645,20 +656,25 @@ impl Plugin {
                 let msg = format!("plugin {}: the request timed out before starting it", self.manifest.id);
                 *failures += 1;
                 if *failures >= MAX_FAILURES {
-                    *state = State::Failed(format!("stopped after {failures} failures: {msg}"));
+                    self.store_state(state, State::Failed(format!("stopped after {failures} failures: {msg}")));
                     self.mark_failed();
                 }
                 return Err(msg);
             }
             match self.start(failures, deadline) {
                 Ok(conn) => {
+                    if !self.enabled() {
+                        // Retirement or turning off raced the start: never publish a dead connection.
+                        conn.shutdown();
+                        let _ = lock(&self.kill).take();
+                        return Err(format!("plugin {} is turned off", self.manifest.id));
+                    }
                     *lock(&self.notifier) = conn.sender();
-                    *lock(&self.kill) = Some(conn.kill_handle());
-                    *state = State::Running(conn);
+                    self.store_state(state, State::Running(conn));
                 }
                 Err(e) => {
                     if *failures >= MAX_FAILURES {
-                        *state = State::Failed(format!("stopped after {failures} failures: {e}"));
+                        self.store_state(state, State::Failed(format!("stopped after {failures} failures: {e}")));
                         self.mark_failed();
                     }
                     return Err(e);
@@ -673,7 +689,7 @@ impl Plugin {
                     let msg = format!("plugin {}: the request timed out while waiting for it", self.manifest.id);
                     *failures += 1;
                     if *failures >= MAX_FAILURES {
-                        *state = State::Failed(format!("stopped after {failures} failures: {msg}"));
+                        self.store_state(state, State::Failed(format!("stopped after {failures} failures: {msg}")));
                         self.mark_failed();
                     }
                     return Err(msg);
@@ -696,8 +712,10 @@ impl Plugin {
                 }
                 *failures += 1;
                 log::warn!("plugin {}: {} (failure {failures} of {MAX_FAILURES})", self.manifest.id, e.message);
-                *state =
-                    if *failures >= MAX_FAILURES { State::Failed(format!("stopped after {failures} failures: {}", e.message)) } else { State::Idle };
+                self.store_state(
+                    state,
+                    if *failures >= MAX_FAILURES { State::Failed(format!("stopped after {failures} failures: {}", e.message)) } else { State::Idle },
+                );
                 if *failures >= MAX_FAILURES {
                     self.mark_failed();
                 }
@@ -721,20 +739,39 @@ impl Plugin {
         crate::read_manifest(&self.dir).is_ok_and(|(m, _)| m == self.manifest)
     }
 
+    /// Restores the backup of a failed update candidate, remembering to reload the registration.
+    fn settle_failed_update(&self, candidate: bool) {
+        if candidate && crate::install::settle_update(&self.dir, false, self.publication.as_deref()) {
+            self.rollback_reload.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Starts the process and sends `initialize`. A failure counts.
     fn start(&self, failures: &mut u32, deadline: Option<std::time::Instant>) -> Result<Connection, String> {
         let candidate = self.update_backup.load(Ordering::Relaxed)
             && self.publication.is_some()
             && self.is_update_candidate()
             && crate::install::publication_token(&self.dir) == self.publication;
-        let mut conn = Connection::start(&self.manifest, &self.dir).inspect_err(|_| {
-            *failures += 1;
-            if candidate && crate::install::settle_update(&self.dir, false, self.publication.as_deref()) {
-                self.rollback_reload.store(true, Ordering::Relaxed);
+        // Retirement takes this same mutex before killing. Holding it from the enabled check
+        // through the spawn and handle publication means retirement can neither miss a child
+        // created meanwhile nor let a startup that observed `enabled` spawn one afterwards (#8297).
+        let mut kill_guard = lock(&self.kill);
+        if !self.enabled() {
+            return Err(format!("plugin {} is turned off", self.manifest.id));
+        }
+        let mut conn = match Connection::start(&self.manifest, &self.dir) {
+            Ok(conn) => {
+                *kill_guard = Some(conn.kill_handle());
+                drop(kill_guard);
+                conn
             }
-        })?;
-        // The process exists from here on: retire_all can kill it even while `initialize` waits.
-        *lock(&self.kill) = Some(conn.kill_handle());
+            Err(e) => {
+                drop(kill_guard);
+                *failures += 1;
+                self.settle_failed_update(candidate);
+                return Err(e);
+            }
+        };
         let mut host_info =
             json!({"id": HOST_ID, "name": HOST_NAME, "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL, "features": FEATURES});
         if let Some(lang) = host_language() {
@@ -759,7 +796,10 @@ impl Plugin {
             Some(d) => {
                 let left = d.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
+                    *failures += 1;
                     conn.shutdown();
+                    let _ = lock(&self.kill).take();
+                    self.settle_failed_update(candidate);
                     return Err(format!("plugin {}: the request timed out during startup", self.manifest.id));
                 }
                 INIT_TIMEOUT.min(left)
@@ -768,11 +808,16 @@ impl Plugin {
         };
         let mut no_host = |_: &str, _: &Json| Err(HostError { code: -32601, message: "not available during initialize".into(), data: Json::Null });
         if let Err(e) = conn.request_bounded("initialize", init, init_timeout, true, &mut no_host) {
-            *failures += 1;
-            conn.shutdown();
-            if candidate && crate::install::settle_update(&self.dir, false, self.publication.as_deref()) {
-                self.rollback_reload.store(true, Ordering::Relaxed);
+            let retired = !self.enabled();
+            if !retired {
+                *failures += 1;
             }
+            conn.shutdown();
+            let _ = lock(&self.kill).take();
+            if retired {
+                return Err(format!("plugin {} is turned off", self.manifest.id));
+            }
+            self.settle_failed_update(candidate);
             return Err(e.message);
         }
         // First executable startup proof succeeded: only this loaded update candidate may settle
@@ -783,6 +828,11 @@ impl Plugin {
                 self.update_backup.store(false, Ordering::Relaxed);
             }
         }
+        if !self.enabled() {
+            conn.shutdown();
+            let _ = lock(&self.kill).take();
+            return Err(format!("plugin {} is turned off", self.manifest.id));
+        }
         Ok(conn)
     }
 
@@ -790,11 +840,13 @@ impl Plugin {
     /// request holds the state lock). Non-blocking: if a reader briefly holds the lock, record
     /// the cleanup obligation and retry it when that reader finishes or on the next request.
     fn stop_if_blocked(&self) {
-        if !self.is_blocked() {
-            self.stop_pending.store(false, Ordering::Relaxed);
+        if !self.is_blocked() && !self.stop_pending.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(handle) = lock(&self.kill).take() {
+        // Kill the child before checking the blocker again: once termination started, the
+        // connection must be retired even if a refresh clears the blocker meanwhile (#8297).
+        let handle = lock(&self.kill).take();
+        if let Some(handle) = handle {
             handle.terminate();
         }
         let conn = {
@@ -807,12 +859,9 @@ impl Plugin {
                 }
             };
             self.stop_pending.store(false, Ordering::Relaxed);
-            if !self.is_blocked() {
-                return;
-            }
             *lock(&self.notifier) = None;
             if matches!(&guard.0, State::Running(_)) {
-                match std::mem::replace(&mut guard.0, State::Idle) {
+                match self.store_state(&mut guard.0, State::Idle) {
                     State::Running(conn) => Some(conn),
                     _ => None,
                 }
@@ -840,18 +889,20 @@ impl Plugin {
     }
 
     fn apply_pending_failures(&self) {
-        let pending = self.pending_failures.swap(0, Ordering::Relaxed);
-        if pending == 0 {
+        if self.pending_failures.load(Ordering::Relaxed) == 0 {
             return;
         }
         let mut guard = match self.state.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                self.pending_failures.fetch_add(pending, Ordering::Relaxed);
-                return;
-            }
+            Err(std::sync::TryLockError::WouldBlock) => return,
         };
+        // Consume the count only while holding the state lock: set_enabled clears it under the
+        // same lock, so failures from before an off/on toggle cannot quarantine the fresh start (#8297).
+        let pending = self.pending_failures.swap(0, Ordering::Relaxed);
+        if pending == 0 {
+            return;
+        }
         let mut conn = None;
         let mut retired_kill = None;
         let was_failed = self.failed();
@@ -860,10 +911,9 @@ impl Plugin {
             *failures = failures.saturating_add(pending);
             if *failures >= MAX_FAILURES {
                 self.mark_failed();
-                if let State::Running(old) = std::mem::replace(
-                    state,
-                    State::Failed(format!("stopped after {failures} failures: a request timed out while waiting for its lock")),
-                ) {
+                if let State::Running(old) = self
+                    .store_state(state, State::Failed(format!("stopped after {failures} failures: a request timed out while waiting for its lock")))
+                {
                     // Clear only the retired connection's handles while the state lock is held,
                     // so a plugin restarted in the meantime keeps its own (#8297).
                     *lock(&self.notifier) = None;
@@ -908,7 +958,19 @@ impl Plugin {
         self.start_requirements(deadline)?;
         let was_failed = self.failed();
         let r = self.ensure_running_inner(deadline);
+        // Failures recorded while startup held the state lock could not be applied until now.
+        self.apply_pending_failures();
         self.stop_if_blocked();
+        let r = match r {
+            Ok(()) if self.failed() => {
+                let why = match &lock(&self.state).0 {
+                    State::Failed(why) => why.clone(),
+                    _ => format!("plugin {} stopped while starting", self.manifest.id),
+                };
+                Err(why)
+            }
+            r => r,
+        };
         if let Err(e) = self.check_blocked() {
             self.reload_after_rollback();
             return Err(e);
@@ -949,14 +1011,18 @@ impl Plugin {
             State::Failed(why) => Err(why.clone()),
             State::Idle => match self.start(failures, deadline) {
                 Ok(conn) => {
+                    if !self.enabled() {
+                        conn.shutdown();
+                        let _ = lock(&self.kill).take();
+                        return Err(format!("plugin {} is turned off", self.manifest.id));
+                    }
                     *lock(&self.notifier) = conn.sender();
-                    *lock(&self.kill) = Some(conn.kill_handle());
-                    *state = State::Running(conn);
+                    self.store_state(state, State::Running(conn));
                     Ok(())
                 }
                 Err(e) => {
                     if *failures >= MAX_FAILURES {
-                        *state = State::Failed(format!("stopped after {failures} failures: {e}"));
+                        self.store_state(state, State::Failed(format!("stopped after {failures} failures: {e}")));
                         self.mark_failed();
                     }
                     Err(e)
@@ -1006,7 +1072,7 @@ impl Plugin {
         log::warn!("plugin {}: {why} (failure {failures} of {MAX_FAILURES})", self.manifest.id);
         if *failures >= MAX_FAILURES {
             self.mark_failed();
-            if let State::Running(conn) = std::mem::replace(state, State::Failed(format!("stopped after {failures} failures: {why}"))) {
+            if let State::Running(conn) = self.store_state(state, State::Failed(format!("stopped after {failures} failures: {why}"))) {
                 conn.shutdown();
             }
             *lock(&self.notifier) = None;
@@ -1018,7 +1084,7 @@ impl Plugin {
     pub fn exited(&self, generation: u64) {
         let mut guard = lock(&self.state);
         if matches!(&guard.0, State::Running(conn) if conn.generation() == generation) {
-            guard.0 = State::Idle;
+            self.store_state(&mut guard.0, State::Idle);
             self.last_exited.store(generation, Ordering::Relaxed);
             *lock(&self.notifier) = None;
         }
@@ -1040,10 +1106,11 @@ impl Plugin {
         matches!(lock(&self.state).0, State::Running(_))
     }
 
-    /// Whether `generation` is the currently running connection.
+    /// Whether `generation` is the currently running connection. Reads the generation without
+    /// the state lock, so a slow request holding it never blocks the UI (#8297).
     pub fn is_current(&self, generation: u64) -> bool {
         self.retry_stop_if_needed();
-        lock(&self.state).0.generation() == Some(generation)
+        generation != 0 && self.current_generation.load(Ordering::Acquire) == generation
     }
 
     /// Records a failure from `generation`, ignoring a stale connection's marker.
@@ -1060,7 +1127,7 @@ impl Plugin {
             log::warn!("plugin {}: {why} (failure {failures} of {MAX_FAILURES})", self.manifest.id);
             if *failures >= MAX_FAILURES {
                 self.mark_failed();
-                if let State::Running(old) = std::mem::replace(state, State::Failed(format!("stopped after {failures} failures: {why}"))) {
+                if let State::Running(old) = self.store_state(state, State::Failed(format!("stopped after {failures} failures: {why}"))) {
                     conn = Some(old);
                 }
                 *lock(&self.notifier) = None;
@@ -1082,7 +1149,7 @@ impl Plugin {
             if guard.0.generation() != Some(generation) {
                 return;
             }
-            if let State::Running(conn) = std::mem::replace(&mut guard.0, State::Failed(why.to_string())) {
+            if let State::Running(conn) = self.store_state(&mut guard.0, State::Failed(why.to_string())) {
                 conn.shutdown();
             }
             self.mark_failed();
@@ -1099,7 +1166,7 @@ impl Plugin {
         let was_failed = self.failed();
         {
             let mut guard = lock(&self.state);
-            if let State::Running(conn) = std::mem::replace(&mut guard.0, State::Failed(why.to_string())) {
+            if let State::Running(conn) = self.store_state(&mut guard.0, State::Failed(why.to_string())) {
                 conn.shutdown();
             }
             self.mark_failed();
@@ -1205,11 +1272,24 @@ impl Plugin {
     }
 
     fn stop(&self) {
-        let mut guard = lock(&self.state);
-        *lock(&self.notifier) = None;
-        if matches!(&guard.0, State::Running(_))
-            && let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle)
-        {
+        // Terminate the child first: a slow request (a document event, say) holds the state lock
+        // while waiting for the plugin, and killing it unblocks that request before we wait here (#8297).
+        let handle = lock(&self.kill).take();
+        if let Some(handle) = handle {
+            handle.terminate();
+        }
+        let conn = {
+            let mut guard = lock(&self.state);
+            *lock(&self.notifier) = None;
+            if matches!(&guard.0, State::Running(_))
+                && let State::Running(conn) = self.store_state(&mut guard.0, State::Idle)
+            {
+                Some(conn)
+            } else {
+                None
+            }
+        };
+        if let Some(conn) = conn {
             conn.shutdown();
         }
     }
@@ -1465,8 +1545,13 @@ pub fn set_enabled(id: &str, on: bool) -> Result<bool, String> {
         return Ok(false);
     }
     if on {
-        // A plugin that failed too often gets a fresh start.
-        *lock(&plugin.state) = (State::Idle, 0);
+        // A plugin that failed too often gets a fresh start; deferred timeouts from before the
+        // toggle are cleared under the same state lock apply_pending_failures uses (#8297).
+        let mut guard = lock(&plugin.state);
+        plugin.store_state(&mut guard.0, State::Idle);
+        guard.1 = 0;
+        plugin.pending_failures.store(0, Ordering::Relaxed);
+        plugin.stop_pending.store(false, Ordering::Relaxed);
         plugin.failed.store(false, Ordering::Relaxed);
         plugin.enabled.store(true, Ordering::Relaxed);
     } else {
@@ -1489,12 +1574,13 @@ pub fn retire_all() {
     };
     for p in &plugins {
         p.enabled.store(false, Ordering::Relaxed);
-        if let Some(handle) = lock(&p.kill).take() {
+        let handle = lock(&p.kill).take();
+        if let Some(handle) = handle {
             handle.terminate();
         }
         if let Ok(mut guard) = p.state.try_lock() {
             *lock(&p.notifier) = None;
-            if let State::Running(conn) = std::mem::replace(&mut guard.0, State::Idle) {
+            if let State::Running(conn) = p.store_state(&mut guard.0, State::Idle) {
                 conn.shutdown();
             }
         }

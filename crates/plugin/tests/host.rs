@@ -31,7 +31,7 @@ fn commands_reply_with_engine_commands() {
     assert_eq!(p.manifest.ui().ribbon.len(), 2);
     let ctx = json!({"selection": {"text": "quiet words"}, "paragraph": {"text": "Some quiet words here."}});
     let r = wordcraft_plugin::run_command(ID, "upperCase", json!({}), ctx.clone()).unwrap();
-    assert_eq!(r.commands, vec![("text.insert".to_string(), json!({"text": "QUIET WORDS", "raw": true}))]);
+    assert_eq!(r.commands, vec![("text.insert".to_string(), json!({"text": "QUIET WORDS", "raw": true, "literal": true}))]);
     assert_eq!(p.status(), "running");
     let r = wordcraft_plugin::run_command(ID, "countWords", json!({}), ctx).unwrap();
     assert_eq!(r.message.as_deref(), Some("2 words, 11 characters"));

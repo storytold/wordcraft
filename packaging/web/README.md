@@ -176,8 +176,9 @@ The API is there in every mode, with or without a host. Opening a file, handing 
 [craft-live](https://github.com/sirmmo/craft-live) serves this same folder as its WordCraft
 editor: Nextcloud Office opens documents in it, edited live
 ([docs/collab.md](https://github.com/storytold/wordcraft/blob/main/docs/collab.md#in-nextcloud-office-craft-live)). Point craft-live's
-configuration at the unpacked folder (or at `dist/web` after `trunk build --release` in
-`apps/wordcraft-web`):
+configuration at the unpacked folder (or at `dist/web` relative to the repository root after
+`trunk build --release` in `apps/wordcraft-web`, which writes it to `../../dist/web` from that
+directory):
 
 ```toml
 [apps]
