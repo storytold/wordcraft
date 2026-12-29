@@ -723,6 +723,14 @@ fn checkbox_mark(s: &Session, r: &ControlRange, symbols: [char; 2]) -> Option<Ch
     let mut linked = None;
     let mut single = None;
     let mut multiple = false;
+    // Symbol fonts may store the same byte as 00xx in the control and F0xx in a run.
+    fn symbol_code(ch: char) -> u32 {
+        match u32::from(ch) {
+            n @ 0xF020..=0xF0FF => n - 0xF000,
+            n => n,
+        }
+    }
+    let codes = symbols.map(symbol_code);
     for path in s.doc.paths_between(&start, &r.end) {
         let para = s.doc.para(start.story, &path)?;
         let from = if path == start.path { start.off } else { 0 };
@@ -740,7 +748,10 @@ fn checkbox_mark(s: &Session, r: &ControlRange, symbols: [char; 2]) -> Option<Ch
                     }
                 } else if depth == 0 {
                     // Some files store a single glyph that differs from the control's symbols.
-                    if !symbols.contains(&ch) {
+                    if !codes.contains(&symbol_code(ch)) {
+                        if props.link.is_some() {
+                            continue;
+                        }
                         if single.is_some() {
                             multiple = true;
                         } else {
@@ -1115,6 +1126,28 @@ mod editing_tests {
             assert!(!s.doc.has_unbalanced_controls());
             run(&mut s, "edit.undo", json!({}));
             assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, before.text);
+        }
+    }
+
+    #[test]
+    fn toggling_a_check_box_recognizes_imported_marks() {
+        use wordcraft_doc::CharProps;
+        for tracked in [true, false] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            run(&mut s, "developer.checkBox", json!({"tag": "ok"}));
+            run(&mut s, "developer.properties", json!({"control": "ok", "checkedSymbol": "þ", "uncheckedSymbol": "¨"}));
+            let r = s.doc.control_ranges(StoryRef::Body)[0].clone();
+            let at = r.content_start();
+            s.doc.delete_range(&at, &r.end).unwrap();
+            if tracked {
+                let next = s.doc.insert_text(&at, "\u{f0fe}", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+                s.doc.insert_text(&next, "\u{f0a8}", &CharProps::default()).unwrap();
+            } else {
+                let next = s.doc.insert_text(&at, "□", &CharProps::default()).unwrap();
+                s.doc.insert_text(&next, "terms", &CharProps { link: Some("https://example.test/".into()), ..Default::default() }).unwrap();
+            }
+            run(&mut s, "developer.toggleCheckBox", json!({"control": "ok"}));
+            assert_eq!(text(&s), if tracked { "þ" } else { "þterms" });
         }
     }
 
