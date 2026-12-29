@@ -1232,7 +1232,7 @@ pub(crate) fn page_pattern_candidates(p: &wordcraft_doc::PagePattern, page: &Pag
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut offsets: Vec<(f32, f32)> = Vec::new();
-    let mut push_offset = |offsets: &mut Vec<(f32, f32)>, u: f32, v: f32| {
+    let push_offset = |offsets: &mut Vec<(f32, f32)>, u: f32, v: f32| {
         if !offsets.iter().any(|(ou, ov)| (ou - u).abs() < 1e-4 && (ov - v).abs() < 1e-4) {
             offsets.push((u, v));
         }
@@ -1250,8 +1250,8 @@ pub(crate) fn page_pattern_candidates(p: &wordcraft_doc::PagePattern, page: &Pag
         }
     }
     let mut out: Vec<(f32, f32)> = Vec::new();
-    let fx = f64::from(fill.x0);
-    let fy = f64::from(fill.y0);
+    let fx = fill.x0;
+    let fy = fill.y0;
     'offsets: for (u, v) in offsets {
         let periods = |lo: f64, hi: f64, base: f64, offset: f32| -> Vec<f64> {
             let start = ((lo - base - f64::from(offset)) / f64::from(TILE)).ceil();
