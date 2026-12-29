@@ -229,6 +229,17 @@ pub(crate) fn mods_now(ctx: &egui::Context) -> Mods {
     Mods { cmd: held.command, alt: held.alt, shift: held.shift, ..Mods::NONE }
 }
 
+/// When the first movement and button-up arrive together, craft reports DragStart now and Release in a later pass.
+/// Finish the drop at the actual release point before the page applies any later input (#10118).
+pub(crate) fn drag_release(ctx: &egui::Context) -> Option<Pos2> {
+    ctx.input(|i| {
+        i.raw.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
 /// The part kind of a border.
 fn key_of(edge: Edge) -> PartKey {
     match edge {
@@ -268,6 +279,7 @@ pub(crate) fn screen_area(placed: &PlacedPage, a: &wordcraft_geom::Rect) -> Opti
 struct Grab {
     index: u64,
     key: Option<PartKey>,
+    rev: u64,
 }
 
 /// The colours of the borders' handle and preview.
@@ -320,8 +332,9 @@ impl<'a> TableBorders<'a> {
         let Some(placed) = self.pages.iter().find(|placed| placed.page == page).cloned() else { return };
         let from = page_point(&placed, origin);
         target.limit_to_selection(&self.app.session, from.1);
+        self.app.canvas.table_press_frame = cx.response.ctx.cumulative_frame_nr();
         self.app.canvas.table_resize = Some(ResizeDrag { page, from, to: from, target, ruler: false });
-        *cx.press_slot::<Grab>() = Some(Grab { index, key: Some(key) });
+        *cx.press_slot::<Grab>() = Some(Grab { index, key: Some(key), rev: self.app.session.rev() });
     }
 
     /// The drag follows the pointer to `pos` while this control holds the press.
@@ -447,6 +460,22 @@ impl Component for TableBorders<'_> {
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        // A key just before the press can still change the layout that supplied its border. Never resize a different
+        // border that now occupies the same point, or apply the preview to a different set of rows.
+        if let Some(grab) = cx.press_slot::<Grab>()
+            && let Some(d) = &self.app.canvas.table_resize
+            && grab.rev != self.app.session.rev()
+        {
+            grab.rev = self.app.session.rev();
+            let reach = reach_on(self.pages, d.page);
+            let mut target = table_resize::resize_target(self.layout, &self.app.session.doc, d.page, d.from.0, d.from.1, reach);
+            if let Some(t) = &mut target {
+                t.limit_to_selection(&self.app.session, d.from.1);
+            }
+            if target.as_ref() != Some(&d.target) {
+                drop_page_drag(self.app);
+            }
+        }
         let declared = std::mem::take(&mut self.declared);
         for (key, index, page, target) in &declared {
             let Some(result) = cx.part_if_declared(key.at(*index)) else { continue };
@@ -457,7 +486,14 @@ impl Component for TableBorders<'_> {
                         self.press(cx, start.origin, *page, *key, *index, t.clone());
                     }
                 }
-                PressPhase::Held { pos, .. } | PressPhase::DragStart { pos, .. } | PressPhase::Drag { pos, .. } => self.follow(cx, pos),
+                PressPhase::DragStart { start, pos, .. } => {
+                    if let Some(up) = drag_release(&cx.response.ctx) {
+                        self.release(cx, start.clicks, up, press.mods);
+                    } else {
+                        self.follow(cx, pos);
+                    }
+                }
+                PressPhase::Held { pos, .. } | PressPhase::Drag { pos, .. } => self.follow(cx, pos),
                 PressPhase::Release { start, pos, .. } => self.release(cx, start.clicks, pos, press.mods),
                 PressPhase::Cancel { .. } => self.cancel(cx),
                 _ => {}

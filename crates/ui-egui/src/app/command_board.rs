@@ -440,6 +440,12 @@ impl WordApp {
                 host.before_undo(ctx, self);
                 self.edits = host;
                 self.edits_gesture = None;
+                // Craft holds events after a button press for the next frame. So a table press in the frame that fired
+                // this key came after it, even if layout ran another pass in between (#10118).
+                let origin = ctx.cumulative_frame_nr_for(self.active_viewport()).checked_sub(1);
+                if !from_key || origin != Some(self.canvas.table_press_frame) {
+                    crate::keys::end_table_press(self);
+                }
             }
             let result = if painter_release.is_some_and(|release| release.double) {
                 // The first release can already have armed the ordinary toggle.

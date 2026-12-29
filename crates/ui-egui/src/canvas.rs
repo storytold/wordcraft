@@ -138,8 +138,10 @@ pub struct CanvasState {
     pub(crate) pane_comment: Option<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
-    /// A press on a table's selection area or move handle is held (`table_mouse`).
-    pub(crate) table_dragging: bool,
+    /// The press on a table's selection area or move handle, until its release, or a key that ends it (`table_mouse`).
+    pub(crate) table_press: Option<crate::table_mouse::TablePress>,
+    /// Frame of the last press on a table part or border. Undo and Redo arrive before the next frame, after any repaints.
+    pub(crate) table_press_frame: u64,
     /// The table border drag in progress, a ruler's too, from the press to its release or cancel: the page paints
     /// its dashed preview from it (`table_resize`).
     pub(crate) table_resize: Option<crate::table_resize::ResizeDrag>,
@@ -494,7 +496,8 @@ impl Default for CanvasState {
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
-            table_dragging: false,
+            table_press: None,
+            table_press_frame: 0,
             table_resize: None,
             smart_art_run: None,
             object_gesture: None,
@@ -994,6 +997,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             strip_click = equation_frame::show(app, ui, layout, body);
             crate::crop::show(app, ui, layout, body);
             crate::objects::show(app, ui, layout, body);
+            // Ahead of the table controls: they take the button before the page takes the keys of its pass.
+            crate::keys::end_table_press_by_key(app, body.pass, ui.ctx());
             // Shown after the selection areas: across controls the later one is on top of a press, and a border
             // beats the area it lies in (the engine's `target_at` answers none where a border is).
             crate::table_mouse::show(app, ui, layout, body);

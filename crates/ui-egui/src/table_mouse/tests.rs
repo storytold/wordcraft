@@ -183,10 +183,8 @@ fn triple_click_or_ctrl_click_beside_a_row_selects_the_document() {
     assert!(whole(&mut h), "ctrl+click: {:?}", h.state().session.sel);
 }
 
-/// Shift+click in the bar beside a row, with the selection started above the table, extends
-/// that selection (the ordinary Shift+click into a table), instead of selecting only the row.
-#[test]
-fn shift_click_beside_a_row_extends_a_selection_from_above() {
+/// A window with the caret in the paragraph just above an inline table.
+fn above_table_window() -> H {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("text.insert", json!({"text": "Above"})).unwrap();
     a.run("insert.table", json!({"rows": 3, "cols": 2})).unwrap();
@@ -201,6 +199,14 @@ fn shift_click_beside_a_row_extends_a_selection_from_above() {
         a,
     );
     steps(&mut h, 6);
+    h
+}
+
+/// Shift+click in the bar beside a row, with the selection started above the table, extends
+/// that selection (the ordinary Shift+click into a table), instead of selecting only the row.
+#[test]
+fn shift_click_beside_a_row_extends_a_selection_from_above() {
+    let mut h = above_table_window();
     let b = cell(&mut h, 1, 0);
     let at = screen(&mut h, 20.0, b.y + b.h / 2.0);
     h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
@@ -344,6 +350,287 @@ fn dragging_the_move_handle_moves_the_table() {
     let moved = cell(&mut h, 0, 0);
     assert!((moved.x - (a.x + 40.0)).abs() < 1.0 && (moved.y - (a.y + 30.0)).abs() < 1.0, "{a:?} → {moved:?}");
     assert_eq!(h.state().session.undo_depth(), depth + 1);
+}
+
+/// Presses the first table's move handle and keeps the button down; returns where the press is.
+fn hold_move_handle(h: &mut H) -> Pos2 {
+    let a = cell(h, 0, 0);
+    let start = screen(h, a.x - 6.0, a.y - 6.0);
+    h.event(egui::Event::PointerMoved(start));
+    steps(h, 2);
+    button(h, start, true);
+    h.app_frame();
+    start
+}
+
+/// Whether the first table floats, as a drop of its move handle leaves it.
+fn floats(h: &H) -> bool {
+    h.state().session.doc.body.iter().find_map(|b| b.as_table()).unwrap().props.float.is_some()
+}
+
+/// Enter moves the inline table down. Release must not try to move a table from the old point.
+#[test]
+fn enter_during_a_move_handle_drag_keeps_the_table_inline() {
+    let mut h = above_table_window();
+    let before = cell(&mut h, 0, 0);
+    let depth = h.state().session.undo_depth();
+    let end = hold_move_handle(&mut h) + vec2(50.0, 40.0);
+    h.event(egui::Event::PointerMoved(end));
+    h.app_frame();
+    assert!(dragging(h.state()));
+    h.key_press(egui::Key::Enter);
+    steps(&mut h, 2);
+    let after = cell(&mut h, 0, 0);
+    assert!(after.y > before.y, "Enter moved the table down");
+    let caret = h.state().session.sel.clone();
+    button(&h, end, false);
+    steps(&mut h, 2);
+    assert_eq!(h.state().status.as_ref().map(|s| s.text.as_str()), None, "no lookup at the old handle");
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "only Enter made an edit");
+    assert_eq!(h.state().session.sel, caret);
+    assert!(!floats(&h));
+
+    let end = hold_move_handle(&mut h) + vec2(50.0, 40.0);
+    h.event(egui::Event::PointerMoved(end));
+    h.app_frame();
+    button(&h, end, false);
+    steps(&mut h, 2);
+    assert!(cell(&mut h, 0, 0).x > after.x, "a fresh drag moves the table");
+}
+
+/// Undo is a command of the app, not an input of the page. It can move the table away under the press too, here with the
+/// paragraph above it, so it ends the drag: the release changes nothing and reports nothing.
+#[test]
+fn undo_during_a_move_handle_drag_ends_it() {
+    let mut h = above_table_window();
+    h.state_mut().run("text.newParagraph", json!({})).unwrap();
+    steps(&mut h, 2);
+    let before = cell(&mut h, 0, 0);
+    let depth = h.state().session.undo_depth();
+    let end = hold_move_handle(&mut h) + vec2(50.0, 40.0);
+    h.event(egui::Event::PointerMoved(end));
+    h.app_frame();
+    assert!(dragging(h.state()));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    // The command runs with the next frame.
+    steps(&mut h, 2);
+    assert!(cell(&mut h, 0, 0).y < before.y, "Undo moved the table up");
+    assert!(!dragging(h.state()), "Undo ended the drag");
+    button(&h, end, false);
+    steps(&mut h, 2);
+    assert_eq!(h.state().status.as_ref().map(|s| s.text.as_str()), None, "no lookup at the old handle");
+    assert_eq!(h.state().session.undo_depth(), depth - 1, "only Undo changed the document");
+    assert!(!floats(&h));
+}
+
+fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+}
+
+fn primary(pos: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+/// The first move and release can arrive together. The control gets DragStart first and Release later, but the drop must
+/// still use the table as it was before Enter moved it. Undo takes back Enter first, then the drop.
+#[test]
+fn a_quick_drop_before_enter_moves_the_table_before_the_paragraph_changes() {
+    for border in [false, true] {
+        let mut h = above_table_window();
+        let a = cell(&mut h, 0, 0);
+        let depth = h.state().session.undo_depth();
+        let end = if border {
+            let at = screen(&mut h, a.right(), a.y + a.h / 2.0);
+            h.event(egui::Event::PointerMoved(at));
+            steps(&mut h, 2);
+            button(&h, at, true);
+            h.app_frame();
+            at + vec2(50.0, 0.0)
+        } else {
+            hold_move_handle(&mut h) + vec2(50.0, 40.0)
+        };
+        h.input_mut().events.extend([egui::Event::PointerMoved(end), primary(end, false), key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        steps(&mut h, 3);
+        assert_eq!(h.state().status.as_ref().map(|s| s.text.as_str()), None, "border: {border}");
+        assert_eq!(h.state().session.undo_depth(), depth + 2, "border: {border}");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        let dropped = cell(&mut h, 0, 0);
+        if border {
+            assert!(dropped.w > a.w);
+        } else {
+            assert!(floats(&h) && dropped.x > a.x);
+        }
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(cell(&mut h, 0, 0), a);
+    }
+}
+
+/// A border that the edit has moved out from under a new press cannot be resized at its old position.
+#[test]
+fn enter_just_before_a_border_press_cannot_resize_the_wrong_rows() {
+    let mut h = above_table_window();
+    let a = cell(&mut h, 0, 0);
+    let at = screen(&mut h, a.right(), a.y + a.h / 2.0);
+    let depth = h.state().session.undo_depth();
+    h.event(egui::Event::PointerMoved(at));
+    steps(&mut h, 2);
+    h.input_mut().events.extend([key(egui::Key::Enter, egui::Modifiers::NONE), primary(at, true)]);
+    steps(&mut h, 2);
+    assert!(cell(&mut h, 0, 0).y > a.y);
+    let end = at + vec2(50.0, 0.0);
+    h.event(egui::Event::PointerMoved(end));
+    h.app_frame();
+    button(&h, end, false);
+    steps(&mut h, 2);
+    assert_eq!(h.state().status.as_ref().map(|s| s.text.as_str()), None);
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "only Enter made an edit");
+    assert_eq!(cell(&mut h, 0, 0).w, a.w);
+}
+
+/// Bold before the release is not the letter that follows it.
+#[test]
+fn a_shortcut_before_the_drop_does_not_move_later_typing_ahead_of_it() {
+    let mut h = above_table_window();
+    let end = hold_move_handle(&mut h) + vec2(50.0, 40.0);
+    h.event(egui::Event::PointerMoved(end));
+    h.app_frame();
+    h.input_mut().events.extend([
+        key(egui::Key::B, egui::Modifiers::COMMAND),
+        primary(end, false),
+        key(egui::Key::S, egui::Modifiers::NONE),
+        egui::Event::Text("s".into()),
+    ]);
+    steps(&mut h, 4);
+    assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).starts_with("sAbove"));
+    assert!(floats(&h));
+}
+
+/// A new paragraph or its Undo can shift a table while its handle is going down. The click must not land on a row
+/// that came to occupy the old handle's place.
+#[test]
+fn a_handle_pressed_just_after_a_key_that_shifts_the_table_still_selects_it() {
+    for undo in [false, true] {
+        let mut h = above_table_window();
+        let edit = if undo {
+            h.state_mut().run("text.newParagraph", json!({})).unwrap();
+            steps(&mut h, 2);
+            key(egui::Key::Z, egui::Modifiers::COMMAND)
+        } else {
+            key(egui::Key::Enter, egui::Modifiers::NONE)
+        };
+        let a = cell(&mut h, 0, 0);
+        let at = screen(&mut h, a.x - 6.0, a.y - 6.0);
+        h.event(egui::Event::PointerMoved(at));
+        steps(&mut h, 2);
+        h.input_mut().events.extend([edit, primary(at, true)]);
+        steps(&mut h, 3);
+        assert_ne!(cell(&mut h, 0, 0).y, a.y);
+        button(&h, at, false);
+        steps(&mut h, 3);
+        assert_eq!(h.state().status.as_ref().map(|s| s.text.as_str()), None);
+        assert_eq!(h.state().session.cell_range().map(|r| (r.rows, r.cols)), Some(((0, 2), (0, 1))), "Undo: {undo}");
+    }
+}
+
+/// One pass can bring a key and the button's release, and the controls take the release before the page takes the key.
+/// The one that came first counts, also when the whole drag comes in that pass: a letter before the drop keeps the table
+/// inline, a letter after it goes in and the table moves.
+#[test]
+fn a_letter_and_the_drop_of_the_move_handle_in_one_pass_count_in_their_order() {
+    let modifiers = egui::Modifiers::NONE;
+    for (letter_first, whole_drag) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut h = above_table_window();
+        let depth = h.state().session.undo_depth();
+        let end = hold_move_handle(&mut h) + vec2(50.0, 40.0);
+        if !whole_drag {
+            h.event(egui::Event::PointerMoved(end));
+            h.app_frame();
+        }
+        // Keypad multiply has no ordinary keymap key. Its text still has a place relative to the release.
+        let (letter, text) = if whole_drag { (egui::Key::NumpadMultiply, "*") } else { (egui::Key::S, "s") };
+        let mut batch = [[key(letter, modifiers), egui::Event::Text(text.into())], [egui::Event::PointerMoved(end), primary(end, false)]];
+        if !letter_first {
+            batch.reverse();
+        }
+        // Not through `event`, which runs a frame for each.
+        h.input_mut().events.extend(batch.into_iter().flatten());
+        steps(&mut h, 3);
+        let edits = h.state().session.undo_depth() - depth;
+        let wanted = if letter_first { (false, 1) } else { (true, 2) };
+        assert_eq!((floats(&h), edits), wanted, "letter first: {letter_first}, whole drag: {whole_drag}");
+    }
+}
+
+/// A press that comes with a key in one pass is the younger of the two, also where the key runs a command of the app: the
+/// letter goes in or the typing is undone, and the click on the move handle still selects the table.
+#[test]
+fn a_key_just_before_the_press_leaves_the_click_on_the_move_handle() {
+    let undo = key(egui::Key::Z, egui::Modifiers::COMMAND);
+    let letter = egui::Event::Text("s".into());
+    // The letter also forces another layout pass before the app runs Undo.
+    for (keys, typed) in [(vec![letter.clone()], "Products"), (vec![undo.clone()], ""), (vec![letter, undo], "Product")] {
+        let mut h = table_window();
+        h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+        let a = cell(&mut h, 0, 0);
+        let at = screen(&mut h, a.x - 6.0, a.y - 6.0);
+        h.event(egui::Event::PointerMoved(at));
+        steps(&mut h, 2);
+        // Not through `event`, which runs a frame for each.
+        h.input_mut().events.extend(keys.into_iter().chain([primary(at, true)]));
+        h.app_frame();
+        button(&h, at, false);
+        steps(&mut h, 2);
+        let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        assert_eq!(text.split('\t').next(), Some(typed));
+        assert_eq!(h.state().session.cell_range().map(|r| (r.rows, r.cols)), Some(((0, 1), (0, 2))), "the whole table is selected");
+    }
+}
+
+/// Even before the first move, typing must not turn into a click that selects the table on release.
+#[test]
+fn typing_while_holding_the_move_handle_keeps_the_caret() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut h = table_window();
+    let start = hold_move_handle(&mut h);
+    h.event(egui::Event::Text("Item".into()));
+    h.app_frame();
+    button(&h, start, false);
+    steps(&mut h, 2);
+    assert!(h.state().session.cell_range().is_none(), "release did not select the table");
+    assert!(h.query_all_by_role_and_label(egui::accesskit::Role::Canvas, "Document").any(|n| n.is_focused()));
+    h.event(egui::Event::Text("s".into()));
+    h.app_frame();
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert_eq!(text.split('\t').next(), Some("Items"));
+}
+
+/// A selection area selects on press and goes on as the pointer moves, also after Copy, which changes nothing. Once a key
+/// has moved the caret, neither the motion nor the release selects again.
+#[test]
+fn a_caret_move_ends_a_held_row_selection() {
+    let mut h = table_window();
+    let (a, b) = (cell(&mut h, 0, 0), cell(&mut h, 1, 0));
+    let start = screen(&mut h, a.x - 10.0, a.y + a.h / 2.0);
+    let end = screen(&mut h, a.x - 10.0, b.y + b.h / 2.0);
+    h.event(egui::Event::PointerMoved(start));
+    h.app_frame();
+    button(&h, start, true);
+    h.app_frame();
+    h.event(egui::Event::Copy);
+    h.app_frame();
+    h.event(egui::Event::PointerMoved(end));
+    h.app_frame();
+    assert_eq!(h.state().session.cell_range().map(|r| r.rows), Some((0, 1)), "Copy leaves the drag alone");
+    h.key_press(egui::Key::ArrowRight);
+    h.app_frame();
+    let caret = h.state().session.sel.clone();
+    assert!(caret.is_collapsed());
+    h.event(egui::Event::PointerMoved(start));
+    h.app_frame();
+    assert_eq!(h.state().session.sel, caret, "moving did not select rows again");
+    button(&h, start, false);
+    steps(&mut h, 2);
+    assert_eq!(h.state().session.sel, caret);
 }
 
 /// #1738: dropping the move handle leaves the view where it is.

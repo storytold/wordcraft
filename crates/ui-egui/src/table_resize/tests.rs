@@ -405,6 +405,36 @@ fn a_key_that_moves_the_selection_while_a_border_is_held_ends_the_drag() {
     }
 }
 
+/// #10118: one pass can bring the key and the release, and the borders take the release first. Tab before it still ends
+/// the drag; Tab after it leaves the resize as it was made.
+#[test]
+fn tab_and_the_release_of_a_border_in_one_pass_count_in_their_order() {
+    for tab_first in [true, false] {
+        let mut h = table_window();
+        let a = cell(&mut h, 0, 0);
+        let y = a.y + a.h / 2.0;
+        let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+        h.event(egui::Event::PointerMoved(start));
+        steps(&mut h, 2);
+        button(&h, start, true);
+        h.app_frame();
+        h.event(egui::Event::PointerMoved(end));
+        steps(&mut h, 2);
+        let modifiers = egui::Modifiers::NONE;
+        let mut batch = [
+            egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers },
+            egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers },
+        ];
+        if !tab_first {
+            batch.reverse();
+        }
+        // Not through `event`, which runs a frame for each.
+        h.input_mut().events.extend(batch);
+        steps(&mut h, 3);
+        assert_eq!(cell(&mut h, 0, 0).w > a.w, !tab_first, "Tab first: {tab_first}");
+    }
+}
+
 /// #10118: a border drag ended by a key still leaves the press held; its release clears it, so the next border drag
 /// starts and resizes.
 #[test]

@@ -11,6 +11,8 @@
 //! the drag. The press slot keeps the engine target the press began on, never a part index (the indices are only
 //! valid in one pass); the index kept beside it only names the held press's own part again.
 
+use std::sync::Arc;
+
 use craft::behavior::{Cursor, CursorIcon, HitLevel, HitPriority, Metrics, PaintedCursor, PartKey, PointerButton, PressPhase, PressStart, Sense};
 use craft::keymap::Mods;
 use craft::pages::ui::{PageBody, PlacedPage};
@@ -51,6 +53,9 @@ struct TableDrag {
     /// The resize reach at the press (page points).
     reach: f32,
     target: Target,
+    /// A paragraph edit above a handle can change both the table's path and its position, but not its block.
+    block: Option<Arc<wordcraft_doc::Block>>,
+    rev: u64,
     /// Shift was down at the press on a row area: the rows extend from the anchor row.
     extend: bool,
     /// The row that Shift+click extends from, read at the press: the rows it selects would
@@ -84,6 +89,8 @@ impl Default for TableDrag {
             sent: (0.0, 0.0),
             reach: REACH_PX,
             target: Target { spot: Spot::Handle, geom },
+            block: None,
+            rev: 0,
             extend: false,
             anchor: None,
             index: 0,
@@ -100,9 +107,28 @@ fn select_params(mut at: serde_json::Value, anchor: Option<usize>) -> serde_json
     at
 }
 
+/// A press on a selection area or the move handle that can still act (`CanvasState::table_press`). A key that edits or
+/// moves the selection ends it while the button is down (`keys`); the press slot stays until the release or cancel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TablePress {
+    /// The press is not a drag yet.
+    Held,
+    /// The pointer moved.
+    Dragging,
+}
+
 /// Whether a table drag (a press on a selection area or a move handle) is under way.
 pub(crate) fn dragging(app: &WordApp) -> bool {
-    app.canvas.table_dragging
+    app.canvas.table_press == Some(TablePress::Dragging)
+}
+
+/// Whether the press `d` still acts: no key has ended it, or it only holds the whole document selected.
+fn live(app: &WordApp, d: &TableDrag) -> bool {
+    d.document || app.canvas.table_press.is_some()
+}
+
+fn table_block<'a>(app: &'a WordApp, geom: &ResizeTarget) -> Option<&'a Arc<wordcraft_doc::Block>> {
+    app.session.doc.container(geom.story, &geom.table)?.get(geom.table.last())
 }
 
 /// Whether the table mouse is in reach: when resizing is, and not while a border is dragged.
@@ -195,7 +221,7 @@ pub(crate) struct TableMouse<'a> {
     handles: Vec<(usize, wordcraft_geom::Rect)>,
     /// The insert button under the pointer, with its page.
     insert: Option<(usize, InsertMark)>,
-    /// The drag as the pass's `update` left it, for the paint.
+    /// The drag as the pass's `update` left it, for the paint; none once a key ended it.
     held: Option<TableDrag>,
     /// The parts declared this pass.
     declared: Vec<Declared>,
@@ -260,6 +286,8 @@ impl<'a> TableMouse<'a> {
                 sent: (x, y),
                 reach,
                 target,
+                block: None,
+                rev: self.app.session.rev(),
                 extend: false,
                 anchor: None,
                 index,
@@ -286,12 +314,16 @@ impl<'a> TableMouse<'a> {
                 {
                     self.app.status(e);
                 }
+                self.app.canvas.table_press = Some(TablePress::Held);
+                self.app.canvas.table_press_frame = cx.response.ctx.cumulative_frame_nr();
                 *cx.press_slot::<TableDrag>() = Some(TableDrag {
                     page: placed.page,
                     from: (x, y),
                     to: (x, y),
                     sent: (x, y),
                     reach,
+                    block: table_block(self.app, &target.geom).cloned(),
+                    rev: self.app.session.rev(),
                     target,
                     extend,
                     anchor,
@@ -300,6 +332,35 @@ impl<'a> TableMouse<'a> {
                 });
             }
         }
+    }
+
+    /// A key just before the press (including Undo) can change the layout after we hit-tested it. Keep a handle on
+    /// the same table if it moved on the page, with the same pointer displacement. Never use a row now under it.
+    fn resolve(&self, d: &mut TableDrag) -> bool {
+        if d.rev == self.app.session.rev() {
+            return true;
+        }
+        let doc = &self.app.session.doc;
+        let story = self.app.session.sel.focus.story;
+        if story != d.target.geom.story {
+            return false;
+        }
+        if d.target.spot == Spot::Handle
+            && let Some(block) = &d.block
+        {
+            let handle = table_mouse::spots(self.layout, doc, story, d.page, d.reach)
+                .into_iter()
+                .find(|s| s.target.spot == Spot::Handle && table_block(self.app, &s.target.geom).is_some_and(|b| Arc::ptr_eq(b, block)));
+            if let Some(h) = handle {
+                let old = table_mouse::handle(&d.target.geom);
+                let new = table_mouse::handle(&h.target.geom);
+                let (dx, dy) = (new.x - old.x, new.y - old.y);
+                d.from = (d.from.0 + dx, d.from.1 + dy);
+                d.to = (d.to.0 + dx, d.to.1 + dy);
+                d.target = h.target;
+            }
+        }
+        table_mouse::target_at(self.layout, doc, story, d.page, d.from.0, d.from.1, d.reach).as_ref() == Some(&d.target)
     }
 
     /// `table.selectAt`'s params for the drag `d` as it stands.
@@ -314,14 +375,18 @@ impl<'a> TableMouse<'a> {
     /// first move of a held press is the start of a table drag.
     fn drag(&mut self, cx: &mut Cx<'_, Self>, pos: Pos2) {
         let Some(mut d) = cx.press_slot::<TableDrag>().clone() else { return };
-        if d.document {
+        if d.document || self.app.canvas.table_press.is_none() {
             return;
         }
-        self.app.canvas.table_dragging = true;
+        self.app.canvas.table_press = Some(TablePress::Dragging);
         if let Some(placed) = self.pages.iter().find(|placed| placed.page == d.page) {
             d.to = page_point(placed, pos);
         }
         if d.target.spot != Spot::Handle && d.to != d.sent {
+            if !self.resolve(&mut d) {
+                self.app.canvas.table_press = None;
+                return;
+            }
             d.sent = d.to;
             let _ = self.app.run_keep_view("table.selectAt", Self::drag_params(&d));
         }
@@ -341,9 +406,14 @@ impl<'a> TableMouse<'a> {
             crate::canvas::release_document_selection(self.app);
             return;
         }
-        self.app.canvas.table_dragging = false;
+        if self.app.canvas.table_press.take().is_none() {
+            return;
+        }
         if let Some(placed) = self.pages.iter().find(|placed| placed.page == d.page) {
             d.to = page_point(placed, pos);
+        }
+        if !self.resolve(&mut d) {
+            return;
         }
         if d.target.spot == Spot::Handle {
             let moved = (d.to.0 - d.from.0).abs() >= 0.5 || (d.to.1 - d.from.1).abs() >= 0.5;
@@ -368,7 +438,7 @@ impl<'a> TableMouse<'a> {
         if cx.press_slot::<TableDrag>().take().is_some_and(|d| d.document) {
             crate::canvas::release_document_selection(self.app);
         }
-        self.app.canvas.table_dragging = false;
+        self.app.canvas.table_press = None;
     }
 }
 
@@ -434,12 +504,10 @@ impl Component for TableMouse<'_> {
         self.insert = None;
         if let Some(d) = cx.press_slot::<TableDrag>() {
             let key = key_of(d.target.spot);
-            cx.part(key.at(d.index), rect)
-                .sense(Sense::DRAG)
-                .priority(HitPriority::new(HitLevel::Handle, 0))
-                .cursor(cursor_of(d.target.spot))
-                .drag_cursor(CursorIcon::Move)
-                .pointer_only("the table.selectAt and table.moveDrag commands do the same");
+            // Also after a key ended the press: its release or cancel still has to reach `update` and take the slot.
+            let part = cx.part(key.at(d.index), rect).sense(Sense::DRAG).priority(HitPriority::new(HitLevel::Handle, 0));
+            let part = if live(self.app, &d) { part.cursor(cursor_of(d.target.spot)).drag_cursor(CursorIcon::Move) } else { part };
+            part.pointer_only("the table.selectAt and table.moveDrag commands do the same");
             self.declared.push(Declared { key, index: d.index, page: d.page, target: d.target });
             return;
         }
@@ -500,14 +568,21 @@ impl Component for TableMouse<'_> {
                     }
                 }
                 PressPhase::Down { start, .. } if start.button == PointerButton::Primary => self.press(cx, start, press.mods, d.page, d.index),
-                PressPhase::DragStart { pos, .. } | PressPhase::Drag { pos, .. } => self.drag(cx, pos),
+                PressPhase::DragStart { start, pos, .. } => {
+                    if let Some(up) = crate::table_resize::drag_release(&cx.response.ctx) {
+                        self.release(cx, start.clicks, up);
+                    } else {
+                        self.drag(cx, pos);
+                    }
+                }
+                PressPhase::Drag { pos, .. } => self.drag(cx, pos),
                 PressPhase::Release { start, pos, .. } => self.release(cx, start.clicks, pos),
                 PressPhase::Cancel { .. } => self.cancel(cx),
                 _ => {}
             }
         }
         self.declared = declared;
-        self.held = cx.press_slot::<TableDrag>().clone();
+        self.held = cx.press_slot::<TableDrag>().clone().filter(|d| live(self.app, d));
     }
 
     /// The handles and the insert button, or, while a handle is dragged, a dashed outline of where the table goes.

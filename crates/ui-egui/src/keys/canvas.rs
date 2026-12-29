@@ -102,16 +102,7 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
             crate::crop::leave(app);
             continue;
         }
-        if drop_refused_replacement(app, e, &mut batch) {
-            continue;
-        }
-        // Typing and editing keys reach the page while a border drag holds the press (#10118): the drag's release
-        // would look its border up again, in the rows selected then, so an input that changes either ends it. This
-        // comes before the equation takes its keys, which change the document too.
-        if outdates_border_drag(e) {
-            crate::table_resize::drop_page_drag(app);
-        }
-        if equation_input(app, ctx, pass, e, &mut batch) {
+        if drop_refused_replacement(app, e, &mut batch) || equation_input(app, ctx, pass, e, &mut batch) {
             continue;
         }
         handle_input(app, ctx, pass, e, &mut batch);
@@ -188,7 +179,7 @@ fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> boo
 
 /// Whether the input can change the document or the selection: typed text, a deletion, a new paragraph, Tab,
 /// Shift+Tab, a caret move, Escape, or an editing command other than Copy.
-fn outdates_border_drag(e: &EditorInput) -> bool {
+fn outdates_table_press(e: &EditorInput) -> bool {
     matches!(
         e,
         EditorInput::Text(_)
@@ -203,6 +194,62 @@ fn outdates_border_drag(e: &EditorInput) -> bool {
                 EditCommand::Cut | EditCommand::Paste | EditCommand::Delete | EditCommand::SelectAll | EditCommand::Undo | EditCommand::Redo
             )
     )
+}
+
+/// Ends the press held on a table: a drag of a border (not a ruler's), or a press on the move handle or a selection area.
+/// The press looks its starting point up again when it moves or ends, in the document and the selection as they are
+/// then, so what changes either while the button is down ends it (#10118).
+pub(crate) fn end_table_press(app: &mut WordApp) {
+    app.canvas.table_press = None;
+    crate::table_resize::drop_page_drag(app);
+}
+
+/// Ends the press held on a table when an input that can change the document or the selection reaches the page while the
+/// button is down. Called ahead of the table controls, which take the button before [`page_input`] takes the keys: what
+/// they take after this, a press of this pass too, is not ended.
+pub(crate) fn end_table_press_by_key(app: &mut WordApp, pass: Option<&ToolPass>, ctx: &egui::Context) {
+    if app.keytips_active || (app.canvas.table_press.is_none() && app.canvas.table_resize.is_none()) {
+        return;
+    }
+    let Some(input) = pass.and_then(|p| p.editor_input.iter().find(|e| outdates_table_press(e))) else { return };
+    if crate::table_resize::drag_release(ctx).is_none() || before_release(ctx, input) {
+        end_table_press(app);
+    }
+}
+
+/// Match the first editing input, not an unrelated shortcut earlier in the pass. egui keeps the text events (including
+/// keypad typing) in raw input; craft keeps the keys it routed. An input without either event, such as a clipboard
+/// delivery or an input method's commit, does not pre-empt a release in the same pass.
+fn before_release(ctx: &egui::Context, input: &EditorInput) -> bool {
+    use craft::behavior::intent::Intent;
+    use craft::behavior::keys::{KeyRole, intent};
+    use craft::keymap::{Chord, Mods};
+    use craft::ui::runtime::commands::{self, CommandRef, CommandSet as _, EditCommands};
+    use egui::Event;
+
+    let up = |e: &Event| matches!(e, Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
+    if let EditorInput::Text(text) = input {
+        return ctx.input(|i| i.raw.events.iter().take_while(|e| !up(e)).any(|e| matches!(e, Event::Text(t) if t == text.as_ref())));
+    }
+    let os = craft::ui::runtime::windows::os_of(ctx);
+    let editor = KeyRole::new().document(true).text(true).deletes(true);
+    craft::ui::runtime::keys::pass_events(ctx).iter().take_while(|(_, e)| !up(e)).any(|(_, e)| {
+        let Event::Key { key, pressed: true, modifiers, .. } = e else { return false };
+        let Some(key) = craft::keymap::Key::from_egui(*key) else { return false };
+        let mods = Mods::from_egui(modifiers, os);
+        match input {
+            EditorInput::Move(mv, m) => intent(os, key, mods, editor) == Some(Intent::Move(*mv, *m)),
+            EditorInput::Delete { forward, by, shift, .. } => matches!(intent(os, key, mods, editor),
+                Some(Intent::Delete { forward: f, by: b, shift: s, .. }) if (f, b, s) == (*forward, *by, *shift)),
+            EditorInput::Newline { .. } => key == craft::keymap::Key::Enter && !mods.cmd,
+            EditorInput::Tab | EditorInput::BackTab => key == craft::keymap::Key::Tab,
+            EditorInput::Cancel => key == craft::keymap::Key::Escape,
+            EditorInput::Edit(command) => EditCommands::of(*command).is_some_and(|cmd| {
+                commands::bindings(ctx, &CommandRef::new(cmd.id())).iter().any(|b| b.trigger.chord.effective(os) == Chord::new(mods, key))
+            }),
+            _ => false,
+        }
+    })
 }
 
 /// Whether the input is a key's, not text or an input method's.
