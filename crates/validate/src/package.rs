@@ -108,6 +108,7 @@ const CT_SEEN_NON_XML: u8 = 1 << 1;
 const CT_SEEN_TEXT_XML: u8 = 1 << 2;
 const CT_SEEN_INKML: u8 = 1 << 3;
 const CT_SEEN_OTHER_CUSTOM_XML: u8 = 1 << 4;
+const CT_SEEN_NON_GENERIC_XML: u8 = 1 << 5;
 
 /// Package-stable identity of one `[Content_Types].xml` selection entry (`Override` or `Default`),
 /// allowing callers to resolve an owner's selection once per `.rels` part and compare against
@@ -226,6 +227,13 @@ impl ContentTypes {
     /// `application/xml`), using the flag precomputed when the manifest entry was recorded.
     pub fn of_is_xml(&self, part: &str) -> bool {
         self.entry(part).is_some_and(|e| e.is_xml)
+    }
+
+    /// Whether any selecting declaration for `part` specifies a content type other than generic
+    /// XML (`application/xml` or `text/xml`, ignoring `;...` parameters), using the flag
+    /// precomputed when the manifest entry was recorded.
+    pub(crate) fn has_non_generic_xml_type(&self, part: &str) -> bool {
+        self.entry(part).is_some_and(|e| (e.flags & CT_SEEN_NON_GENERIC_XML) != 0)
     }
 
     /// Whether `ct` is among the values declared for `part`'s selecting
@@ -3125,6 +3133,7 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
         return None;
     }
     let is_xml = is_xml_media_type(ty, subtype);
+    let is_generic_xml = subtype.eq_ignore_ascii_case("xml") && (ty.eq_ignore_ascii_case("application") || ty.eq_ignore_ascii_case("text"));
     let value = if let Some(params) = params_raw {
         if !valid_media_params(params) {
             return None;
@@ -3137,6 +3146,9 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
         media_raw.to_ascii_lowercase()
     };
     let mut flags = if is_xml { CT_SEEN_XML } else { CT_SEEN_NON_XML };
+    if !is_generic_xml {
+        flags |= CT_SEEN_NON_GENERIC_XML;
+    }
     if value != XML_CONTENT_TYPE {
         if value.eq_ignore_ascii_case("text/xml") {
             flags |= CT_SEEN_TEXT_XML;
