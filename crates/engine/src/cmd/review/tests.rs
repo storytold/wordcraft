@@ -1223,13 +1223,18 @@ fn comment_filters_keep_the_matching_discussion() {
     s.author = "Ali".into();
     let [one, reply, two, three] = three_commented_words(&mut s);
     s.author = "Alice".into();
-    let nested = s.run("review.reply", &json!({"id": reply, "text": "Résumé"})).unwrap()["id"].as_u64().unwrap();
+    let nested = s.run("review.reply", &json!({"id": reply, "text": "Résumé ΟΣΑ"})).unwrap()["id"].as_u64().unwrap();
     s.run("review.reply", &json!({"id": one, "text": "another branch"})).unwrap();
     s.run("review.resolveComment", &json!({"id": one})).unwrap();
     let before = s.run("review.comments", &json!({})).unwrap();
     let depth = s.undo_depth();
     let caret = s.sel.focus.clone();
     let result = s.run("review.comments", &json!({"search": "ÉSU", "author": "Alice"})).unwrap();
+    for query in ["ΟΣ", "ος", "οσ"] {
+        assert_eq!(s.run("review.comments", &json!({"search": query, "author": null})).unwrap(), result);
+    }
+    assert_eq!(s.run("review.comments", &json!({"search": null, "author": null})).unwrap(), before);
+    assert!(s.run("review.comments", &json!({"search": 3})).is_err());
     let rows = result.as_array().unwrap();
     assert_eq!(rows.len(), 4);
     let expected: Vec<_> = before.as_array().unwrap().iter().filter(|r| r["id"] != two && r["id"] != three).cloned().collect();

@@ -791,8 +791,15 @@ mod comment_wrapping {
 
         h.get_by_label("Search comments").click();
         crate::test_harness::frames(&mut h, 2);
+        // An outstanding request must not keep clearing a search the user starts.
+        h.state_mut().canvas.pending_comment_focus = Some((h.state().session.document_id(), root));
         type_text(&mut h, "check");
+        assert!(h.state().canvas.pending_comment_focus.is_none());
         assert_eq!(fields(&h, "Comment").len(), 3);
+        assert!(
+            h.query_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite) && n.value().is_some_and(|s| s.starts_with("Comments shown:")))
+                .is_none()
+        );
         h.get_by_role_and_label(Role::ComboBox, "Author").click();
         crate::test_harness::frames(&mut h, 3);
         h.get_by_label("Author: Robin").click();

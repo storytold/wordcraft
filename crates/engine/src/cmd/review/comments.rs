@@ -340,12 +340,13 @@ fn reading_order(rank: &BTreeMap<StoryRef, usize>, x: &Pos, y: &Pos) -> std::cmp
 /// Find the messages that match both filters, then keep their whole discussions. Walk up each
 /// parent chain only as far as the first shared ancestor, including in files with cycles.
 fn matching_discussions(s: &Session, search: &str, author: Option<&str>) -> BTreeSet<u32> {
-    let query = search.to_lowercase();
+    // Match a word prefix the same way as the whole word, even if a capital
+    // sigma would otherwise lowercase to final sigma only at the end of the query.
+    let fold = |text: &str| text.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect::<String>();
+    let query = fold(search);
     let mut ancestors = BTreeSet::new();
     for (&id, c) in &s.doc.comments {
-        if author.is_some_and(|name| c.author != name)
-            || (!query.is_empty() && !s.doc.plain_text(StoryRef::Part(c.part)).to_lowercase().contains(&query))
-        {
+        if author.is_some_and(|name| c.author != name) || (!query.is_empty() && !fold(&s.doc.plain_text(StoryRef::Part(c.part))).contains(&query)) {
             continue;
         }
         let mut at = id;
@@ -360,7 +361,7 @@ fn matching_discussions(s: &Session, search: &str, author: Option<&str>) -> BTre
 }
 
 pub(super) fn list_comments(s: &mut Session, v: &Value) -> CmdResult {
-    let field = |key| v.get(key).map(|_| p::req_str(v, key)).transpose();
+    let field = |key: &str| v.get(key).filter(|value| !value.is_null()).map(|_| p::req_str(v, key)).transpose();
     let search = field("search")?.unwrap_or_default();
     let author = field("author")?;
     let mut list = comment_list(s);

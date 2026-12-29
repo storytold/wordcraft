@@ -51,7 +51,8 @@ fn filtered_comments(app: &mut WordApp, ui: &mut Ui, document: u64) -> Vec<Value
     let key = egui::Id::unique(("comment_filters", document));
     let previous = ui.data(|d| d.get_temp::<Filters>(key)).unwrap_or_default();
     let mut filters = previous.clone();
-    if app.canvas.pending_comment_focus.is_some_and(|(doc, _)| doc == document) {
+    let pending = app.canvas.pending_comment_focus.is_some_and(|(doc, _)| doc == document);
+    if pending {
         filters = Filters::default();
     }
     TextField::search(tl!("Search comments").to_owned(), Bind::bound(&mut filters.search))
@@ -75,19 +76,35 @@ fn filtered_comments(app: &mut WordApp, ui: &mut Ui, document: u64) -> Vec<Value
     if let Some(author) = &filters.author {
         params["author"] = json!(author);
     }
-    let Ok(Value::Array(list)) = app.session.run("review.comments", &params) else { return Vec::new() };
-    let empty = list.is_empty() && filters != Filters::default();
-    if empty {
-        Text::new(tl!("No comments match these filters.").to_owned()).show(ui);
+    let active = filters != Filters::default();
+    // An explicit search supersedes a focus request still waiting for an editable card.
+    if pending && active {
+        app.canvas.pending_comment_focus = None;
     }
     if filters != previous {
         ui.data_mut(|d| d.insert_temp(key, filters));
-        let message = if empty {
-            tl!("No comments match these filters.").to_owned()
-        } else {
-            tl!("Comments shown: {count}").replace("{count}", &list.len().to_string())
-        };
-        crate::announce::say(app, message);
+    }
+    let list = match app.session.run("review.comments", &params) {
+        Ok(Value::Array(list)) => list,
+        Err(error) => {
+            Text::new(error.to_string()).show(ui);
+            return Vec::new();
+        }
+        Ok(_) => return Vec::new(),
+    };
+    // Announce the transition to no matches once, without talking over each keystroke.
+    let empty = list.is_empty() && active;
+    let empty_key = key.with("empty");
+    let was_empty = ui.data(|d| d.get_temp::<bool>(empty_key)).unwrap_or(false);
+    if empty != was_empty {
+        ui.data_mut(|d| d.insert_temp(empty_key, empty));
+    }
+    if empty {
+        let message = tl!("No comments match these filters.").to_owned();
+        Text::new(message.clone()).show(ui);
+        if !was_empty {
+            crate::announce::say(app, message);
+        }
     }
     list
 }
