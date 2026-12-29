@@ -397,6 +397,9 @@ mod native {
             if private_output && prepared.mode() & 0o077 != 0 {
                 return Err(io::Error::other("The unencrypted output is no longer private"));
             }
+            // Acquire the document reference before publication can succeed.
+            // Keep the original descriptor for linkat below.
+            let prepared = DocumentFile::after_write(file.try_clone()?, &prepared, &temporary)?;
             if let Some(old) = &captured.entry {
                 exchange_checked(&temporary, &target, owned, old, selected, |p| {
                     // An open writer may still change the old inode even after
@@ -424,7 +427,7 @@ mod native {
             }
             // An in-place edit after publication belongs to another writer.
             // AutoSave must compare against the bytes we prepared.
-            Ok(DocumentFile::held(file, &prepared))
+            Ok(prepared)
         })();
         if owns(&temporary, owned) {
             if exposed && let Err(error) = result {
