@@ -494,7 +494,9 @@ impl RenderOptions {
                         .collect()
                 };
                 for (x0, y0, x1, y1) in regions {
-                    for (x, y) in media::page_pattern_extremes(p, page, (x0, y0, x1, y1)) {
+                    for (x, y) in media::page_pattern_candidates(p, page, (x0, y0, x1, y1)) {
+                        // The completed fill at the candidate: a picture's own opacity hides
+                        // the pattern where it covers it, so the colour read is the one shown.
                         unders.push(self.fill_at(doc, page, x, y));
                     }
                 }

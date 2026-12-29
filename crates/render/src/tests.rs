@@ -1214,6 +1214,53 @@ fn visible_fills_in_samples_the_pattern_under_a_picture() {
     assert!(fills.iter().any(|c| c.luma() > 247.0), "the pattern's gaps are sampled too: {fills:?}");
 }
 
+/// An opaque picture hides the pattern ink under it: a rectangle over hidden ink has no black
+/// sample, while a transparent window over another ink mark still yields it.
+#[test]
+fn visible_fills_in_hides_pattern_ink_under_an_opaque_picture() {
+    use wordcraft_doc::pattern::PagePattern;
+    let mut d = Document::new();
+    d.settings.page_color = Some(Rgb(255, 255, 255));
+    d.settings.page_pattern = Some(PagePattern { preset: "pct10".into(), fore: Rgb(0, 0, 0), back: Rgb(255, 255, 255), transparency: 0.0 });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let (pw, ph) = (l.pages[0].w.ceil() as u32, l.pages[0].h.ceil() as u32);
+    let mut img = image::RgbaImage::from_pixel(pw, ph, image::Rgba([255, 255, 255, 255]));
+    for y in 76..79 {
+        for x in 72..74 {
+            img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+        }
+    }
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img), image::ImageFormat::Png).unwrap();
+    d.media.insert("window.png".into(), Arc::new(png));
+    d.settings.page_picture =
+        Some(wordcraft_doc::PagePicture { media: "window.png".into(), fill_type: "frame".into(), title: String::new(), transparency: 0.0 });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let light = RenderOptions::default();
+    // Cell (74..76) x (73.6..75.2) is ink hidden under the opaque picture: no black there.
+    let hidden = light.visible_fills_in(&d, page, &[Rect::new(73.0, 73.0, 4.0, 3.0)]);
+    assert!(hidden.iter().all(|c| c.luma() > 247.0), "hidden ink is not reported as a sample: {hidden:?}");
+    // Cell (72..74) x (76.8..78.4) lies under the transparent window: its ink is visible.
+    let windowed = light.visible_fills_in(&d, page, &[Rect::new(71.0, 76.0, 4.0, 3.5)]);
+    assert!(windowed.iter().any(|c| c.luma() < 8.0), "visible ink through the window is sampled: {windowed:?}");
+}
+
+/// A pattern scan at huge page coordinates (where an f32 step can vanish) stays bounded and
+/// returns samples instead of looping forever.
+#[test]
+fn visible_fills_in_handles_patterns_at_huge_page_coordinates() {
+    use wordcraft_doc::pattern::PagePattern;
+    let mut d = Document::new();
+    d.last_section.page_w = 134_217_728.0;
+    d.last_section.page_h = 134_217_728.0;
+    d.settings.page_pattern = Some(PagePattern { preset: "pct10".into(), fore: Rgb(0, 0, 0), back: Rgb(255, 255, 255), transparency: 0.0 });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let rect = Rect::new(134_217_728.0 - 32.0, 134_217_728.0 - 32.0, 16.0, 16.0);
+    let fills = RenderOptions::default().visible_fills_in(&d, page, &[rect]);
+    assert!(!fills.is_empty(), "samples return at huge coordinates");
+}
+
 /// Picture samples for a text rectangle read the picture where the rectangle sits, not on the
 /// gradient line through the page centre: a black band low on the page stays black for text there
 /// and the white band above stays white for text at the top.

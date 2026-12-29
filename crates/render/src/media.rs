@@ -1204,10 +1204,11 @@ fn pattern_coverage(tile: &wordcraft_doc::PatternTile, rect: &kurbo::Rect, x: f3
     hits as f32 / n as f32
 }
 
-/// The pattern's ink and gap positions inside `rect` (page points): where the tile paints most and
-/// where it leaves the paper. A caller that samples the fill uses these, so the colours it reads
-/// are the ones that really occur there.
-pub(crate) fn page_pattern_extremes(p: &wordcraft_doc::PagePattern, page: &Page, rect: (f32, f32, f32, f32)) -> Vec<(f32, f32)> {
+/// Bounded candidate positions inside `rect` (page points) where the pattern paints ink and where
+/// it leaves the paper: the most-covered and least-covered points of an integer-indexed scan. The
+/// caller evaluates the completed fill at these positions (picture opacity can hide an ink mark),
+/// so a colour read there is one that actually occurs.
+pub(crate) fn page_pattern_candidates(p: &wordcraft_doc::PagePattern, page: &Page, rect: (f32, f32, f32, f32)) -> Vec<(f32, f32)> {
     let Some(fill) = page_fill_rect(page) else { return Vec::new() };
     let (x0, y0, x1, y1) = rect;
     if !(x1 > x0 && y1 > y0) {
@@ -1215,29 +1216,73 @@ pub(crate) fn page_pattern_extremes(p: &wordcraft_doc::PagePattern, page: &Page,
     }
     let p = p.sanitized();
     let tile = p.tile();
-    // A bounded scan: enough points to find a mark, few enough to stay cheap on a whole page.
-    const TARGET: f32 = 48.0;
-    let step = (((x1 - x0) * (y1 - y0)) / TARGET).sqrt().clamp(0.25, 4.0);
-    let mut most = (f32::MIN, x0, y0);
-    let mut least = (f32::MAX, x0, y0);
-    let mut y = y0;
-    while y <= y1 {
-        let mut x = x0;
-        while x <= x1 {
-            let k = pattern_coverage(&tile, &fill, x, y);
-            if k > most.0 {
-                most = (k, x, y);
-            }
-            if k < least.0 {
-                least = (k, x, y);
-            }
-            x += step;
+    // The pattern repeats every 8 points: scan one tile on a fixed integer grid, then place those
+    // offsets at the tile periods that fall inside the rectangle. The loops are bounded at any
+    // page coordinate (a float step can vanish around 134217728 points).
+    const TILE: f32 = 8.0;
+    const SUB: usize = 16;
+    let mut scored: Vec<(f32, f32, f32)> = Vec::with_capacity((SUB + 1) * (SUB + 1));
+    for iy in 0..=SUB {
+        let v = TILE * iy as f32 / SUB as f32;
+        for ix in 0..=SUB {
+            let u = TILE * ix as f32 / SUB as f32;
+            let k = pattern_coverage(&tile, &fill, fill.x0 as f32 + u, fill.y0 as f32 + v);
+            scored.push((k, u, v));
         }
-        y += step;
     }
-    let mut out = vec![(most.1, most.2)];
-    if (least.1 - most.1).abs() > f32::EPSILON || (least.2 - most.2).abs() > f32::EPSILON {
-        out.push((least.1, least.2));
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut offsets: Vec<(f32, f32)> = Vec::new();
+    let mut push_offset = |offsets: &mut Vec<(f32, f32)>, u: f32, v: f32| {
+        if !offsets.iter().any(|(ou, ov)| (ou - u).abs() < 1e-4 && (ov - v).abs() < 1e-4) {
+            offsets.push((u, v));
+        }
+    };
+    // Several ink offsets (so one hidden by an opaque picture does not hide the rest) and two gap
+    // offsets for the light end.
+    for &(k, u, v) in scored.iter().take(12) {
+        if k > 0.0 && offsets.len() < 4 {
+            push_offset(&mut offsets, u, v);
+        }
+    }
+    for &(_, u, v) in scored.iter().rev().take(4) {
+        if offsets.len() < 6 {
+            push_offset(&mut offsets, u, v);
+        }
+    }
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    let fx = f64::from(fill.x0);
+    let fy = f64::from(fill.y0);
+    'offsets: for (u, v) in offsets {
+        let periods = |lo: f64, hi: f64, base: f64, offset: f32| -> Vec<f64> {
+            let start = ((lo - base - f64::from(offset)) / f64::from(TILE)).ceil();
+            let end = ((hi - base - f64::from(offset)) / f64::from(TILE)).floor();
+            if !(start.is_finite() && end.is_finite()) || start > end {
+                return Vec::new();
+            }
+            let mid = ((start + end) / 2.0).floor();
+            let mut v = vec![start];
+            if mid != start && mid != end {
+                v.push(mid);
+            }
+            if end != start {
+                v.push(end);
+            }
+            v
+        };
+        let xs = periods(f64::from(x0), f64::from(x1), fx, u);
+        let ys = periods(f64::from(y0), f64::from(y1), fy, v);
+        for m in &xs {
+            for n in &ys {
+                let x = (fx + m * f64::from(TILE) + f64::from(u)) as f32;
+                let y = (fy + n * f64::from(TILE) + f64::from(v)) as f32;
+                if x >= x0 && x <= x1 && y >= y0 && y <= y1 && !out.iter().any(|(ox, oy)| (ox - x).abs() < 1e-4 && (oy - y).abs() < 1e-4) {
+                    out.push((x, y));
+                }
+                if out.len() >= 12 {
+                    break 'offsets;
+                }
+            }
+        }
     }
     out
 }
