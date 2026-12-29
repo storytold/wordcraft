@@ -72,6 +72,8 @@ pub struct ParaLayout {
     pub clusters: Vec<Cluster>,
     pub lines: Vec<Line>,
     pub label: Option<Label>,
+    /// Width available to the paragraph before indents and wrapping around objects.
+    pub(crate) width: f32,
     /// Sum of line heights (without space before/after).
     pub height: f32,
     pub text_len: usize,

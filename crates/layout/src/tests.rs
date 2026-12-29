@@ -4515,6 +4515,85 @@ fn clicking_in_a_header_or_footer_table_cell_stays_in_that_cell() {
 }
 
 #[test]
+fn clicking_below_an_inline_table_reaches_the_indented_paragraph() {
+    // A table inserted in an empty paragraph uses the column width even when the
+    // paragraph left after it has a right indent (#12493).
+    for indented in [false, true] {
+        let mut d = Document::from_text("");
+        let width = d.last_section.text_width();
+        if indented {
+            para_props(&mut d, 0).indent_right = Some(width / 2.0);
+        }
+        let mut t = Table::new(1, 2, width);
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Text", Default::default()))];
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let after = Pos::body(1, 0);
+        let caret = l.caret(&after).unwrap();
+        let x = caret.x + width * 0.75;
+        let y = caret.top + caret.height / 2.0;
+        assert!(l.cell_at(caret.page, x, y).is_none());
+        assert_eq!(l.hit(caret.page, x, y, StoryRef::Body), Some(after), "indented: {indented}");
+    }
+}
+
+#[test]
+fn clicking_below_an_inline_table_stays_in_the_clicked_column() {
+    // At the same height the next column's text starts closer to the click than the
+    // indented line's end. Skipping the cell above must not send us across the gutter.
+    for page in [1, 2] {
+        let mut d = Document::from_text(&format!("after\n{}Other column", wordcraft_doc::para::COLUMN_BREAK));
+        d.last_section.page_num_start = Some(page);
+        d.last_section.columns.count = 2;
+        d.last_section.columns.space = 54.0;
+        let width = d.last_section.column_boxes()[0].1;
+        // On even pages the other column's mirrored indent moves the text origin
+        // into the first column, while the column boundary stays put.
+        para_props(&mut d, 0).indent_right = Some(width * 0.75);
+        if page == 2 {
+            para_props(&mut d, 1).mirror_indents = Some(true);
+            para_props(&mut d, 1).indent_left = Some(width / 2.0);
+        }
+        para_props(&mut d, 1).line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(96.0));
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(Table::new(1, 1, width))).unwrap();
+        let l = lay(&d);
+        let caret = l.caret(&Pos::body(1, 0)).unwrap();
+        let x = caret.x + width * 0.9;
+        let y = caret.top + caret.height / 2.0;
+        let lines = hit::page_lines(&l.pages[caret.page], StoryRef::Body);
+        let other = lines.iter().find(|line| line.left > x && line.top <= y && y < line.bottom).expect("text across the gutter");
+        if page == 2 {
+            assert!(other.x < x, "the mirrored origin extends into the first column");
+        }
+        assert!(other.left - x < x - (caret.x + width * 0.25));
+        assert_eq!(l.hit(caret.page, x, y, StoryRef::Body), Some(Pos::body(1, "after".len())));
+        assert_eq!(l.hit(caret.page, other.left, y, StoryRef::Body).unwrap().path, *other.path);
+    }
+}
+
+#[test]
+fn clicking_below_an_inline_table_inside_a_cell_stays_in_the_outer_cell() {
+    let mut d = Document::new();
+    let width = d.last_section.text_width();
+    let mut outer = Table::new(1, 1, width);
+    outer.props.cell_margins = Some([0.0, 24.0, 0.0, 0.0]);
+    let mut after = wordcraft_doc::Paragraph::new();
+    after.props.indent_left = Some(width / 2.0);
+    outer.rows[0].cells[0].blocks = vec![Block::Table(Table::new(1, 1, width * 0.9)).into(), wordcraft_doc::para_block(after)];
+    d.body = vec![Block::Table(outer).into()];
+    let l = lay(&d);
+    let pos = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 1]), off: 0 };
+    let caret = l.caret(&pos).unwrap();
+    let y = caret.top + caret.height / 2.0;
+    // Both the paragraph indent and the outer cell's left padding.
+    let origin = caret.x - width / 2.0;
+    for x in [caret.x - width * 0.25, origin - 12.0] {
+        assert_eq!(l.cell_at(caret.page, x, y), Some((StoryRef::Body, Path::top(0), 0, 0)));
+        assert_eq!(l.hit(caret.page, x, y, StoryRef::Body), Some(pos.clone()), "x = {x}");
+    }
+}
+
+#[test]
 fn a_tables_own_space_above_and_below_moves_the_text() {
     // ODT tables' `fo:margin-top`/`fo:margin-bottom`: added to the spacing around the table.
     let lay_with = |space: Option<(f32, f32)>| {
