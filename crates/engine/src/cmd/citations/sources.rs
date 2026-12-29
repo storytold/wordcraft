@@ -36,12 +36,15 @@ fn auto_tag_base(src: &Source) -> String {
 /// Search without changing the order or tags used by citations. A blank query shows
 /// the whole list. The words can match different fields of the same source.
 pub fn matching_sources<'a>(doc: &'a Document, query: &str) -> impl Iterator<Item = &'a Source> {
-    let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    // A word ending at the query boundary can have a final sigma where
+    // the same letters inside a longer source word have a medial sigma.
+    let fold = |text: &str| text.to_lowercase().replace('ς', "σ");
+    let words: Vec<_> = query.split_whitespace().map(fold).collect();
     doc.sources.iter().filter(move |s| {
         if words.is_empty() {
             return true;
         }
-        let text = format!("{} {} {} {} {} {}", s.tag, s.title, s.author, s.corporate, s.year, s.doi).to_lowercase();
+        let text = fold(&format!("{} {} {} {} {} {}", s.tag, s.title, s.author, s.corporate, s.year, s.doi));
         words.iter().all(|word| text.contains(word))
     })
 }

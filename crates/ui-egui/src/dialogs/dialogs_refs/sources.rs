@@ -276,6 +276,13 @@ impl SourceManagerForm {
 }
 
 impl WordForm for SourceManagerForm {
+    fn keep_on_set(&mut self, before: &Self) {
+        self.search_changed = before.search_changed || self.query != before.query;
+        if self.search_changed {
+            self.selected = None;
+        }
+    }
+
     fn key(&self) -> &'static str {
         "sourceManager"
     }
@@ -311,10 +318,10 @@ impl WordForm for SourceManagerForm {
             // The refreshed rows arrive in prepare_manager. Do not let an action on
             // this pass use the row that used to occupy a filtered index.
             self.selected = None;
-            self.rows.clear();
-            self.tags.clear();
             self.search_changed = true;
+            ui.ctx().request_discard("refresh the source list for the new query");
             ui.ctx().request_repaint();
+            return true;
         }
         let which: Vec<usize> = (0..self.rows.len()).collect();
         let source = keyed(which.as_slice(), |i: &usize| *i);
@@ -386,10 +393,19 @@ fn row_text(s: &Source) -> String {
 fn prepare_manager(app: &mut WordApp, id: DialogId) {
     if let Some(host) = app.dialog_host.get_mut_by_id::<FormHost<SourceManagerForm>>(id) {
         let form = host.form_mut();
-        let selected = form.picked().cloned();
+        let selected = form.selected.and_then(|i| Some((i, form.tags.get(i)?.clone(), form.rows.get(i)?.clone())));
         (form.rows, form.tags) =
             wordcraft_engine::cmd::citations::matching_sources(&app.session.doc, &form.query).map(|s| (row_text(s), s.tag.clone())).unzip();
-        form.selected = selected.and_then(|tag| form.tags.iter().position(|t| t == &tag));
+        form.selected = selected.and_then(|(i, tag, row)| {
+            // Imported bibliographies can repeat a tag. Preserve the actual row
+            // across redraws instead of jumping to the first tag match.
+            if form.tags.get(i) == Some(&tag) && form.rows.get(i) == Some(&row) {
+                return Some(i);
+            }
+            let mut matches = form.tags.iter().enumerate().filter(|(_, t)| *t == &tag);
+            let (first, _) = matches.next()?;
+            if matches.next().is_none() { Some(first) } else { form.tags.iter().zip(&form.rows).position(|(t, r)| *t == tag && *r == row) }
+        });
         if std::mem::take(&mut form.search_changed) {
             let count = form.rows.len().to_string();
             crate::announce::say(app, crate::i18n::fmt(tl!("Matching sources: {n}"), &[("n", &count)]));

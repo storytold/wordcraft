@@ -1153,6 +1153,15 @@ fn a_ref_bookmark_after_another_mark_before_a_page_break_is_not_reused() {
 }
 
 #[test]
+fn source_queries_match_both_forms_of_greek_sigma() {
+    let mut s = Session::new(Document::new());
+    s.run("references.sources", &json!({"add":{"tag":"A","title":"ΚΟΣΜΟΣ"}})).unwrap();
+    for q in ["ΚΟΣ", "κοσ", "κος"] {
+        assert_eq!(s.run("references.sources", &json!({"query":q})).unwrap(), json!([s.doc.sources[0]]));
+    }
+}
+
+#[test]
 fn source_queries_find_terms_across_fields_and_keep_the_library() {
     let mut s = Session::new(Document::new());
     for src in [
