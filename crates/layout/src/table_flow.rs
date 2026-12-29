@@ -907,13 +907,19 @@ fn fit_inline_fragment(
     let early = pb.early.get(&pb.pages.len().saturating_sub(1)).map_or(&[][..], Vec::as_slice);
     let applies =
         |i: usize, r: &Rect, y: f32| i >= pb.seeded || (table_start && r.y <= y + 0.01) || early.get(i).is_none_or(|(anchor, ..)| *anchor <= block);
-    if fixed_x.is_none() && !pb.excl.iter().enumerate().any(|(i, (r, _, _, _, kind))| drawing(*kind) && applies(i, r, y) && hits(r, y, height_at(y)))
+    let page_wraps = body_wraps(ctx, pb);
+    let fixed_count = page_wraps.len() - pb.excl.len();
+    let height = height_at(y);
+    // A page-positioned footer table can cut a later row even with no body drawing.
+    // A negative bottom margin still uses the exact-margin flow.
+    let footer_cuts_band = pb.sect.margin_bottom >= 0.0 && page_wraps[..fixed_count].iter().any(|(r, ..)| hits(r, y, height));
+    if fixed_x.is_none()
+        && !footer_cuts_band
+        && !pb.excl.iter().enumerate().any(|(i, (r, _, _, _, kind))| drawing(*kind) && applies(i, r, y) && hits(r, y, height))
     {
         return None;
     }
 
-    let page_wraps = body_wraps(ctx, pb);
-    let fixed_count = page_wraps.len() - pb.excl.len();
     let mut all: Vec<WrapArea> = Vec::new();
     let mut contour_edges = None;
     let (mut prefix_probes, mut resume_probes) = (MAX_CONTOUR_PROBES, MAX_CONTOUR_PROBES);

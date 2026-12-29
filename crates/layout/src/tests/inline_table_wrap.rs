@@ -439,6 +439,110 @@ fn inline_table_fits_the_remainder_of_a_side_span_beside_a_footer_table() {
     assert!(y >= cell.bottom() - EPS);
 }
 
+fn page_positioned_footer(rect: Rect, clearance: f32) -> Document {
+    let mut doc = Document::from_text("Dispatch schedule");
+    doc.settings.compat_mode = Some(15);
+    doc.last_section.page_w = 612.0;
+    doc.last_section.page_h = 792.0;
+    doc.last_section.margin_left = 36.0;
+    doc.last_section.margin_right = 36.0;
+    doc.last_section.margin_top = 36.0;
+    doc.last_section.margin_bottom = 36.0;
+    doc.last_section.footer = 20.0;
+
+    let mut anchored = Table::new(1, 1, rect.w);
+    anchored.props.float =
+        Some(TableFloat { x: rect.x, y: rect.y, h_rel: Anchor::Page, v_rel: Anchor::Page, dist: [0.0, clearance, 0.0, 0.0], ..Default::default() });
+    anchored.rows[0].props.height = Some(rect.h);
+    anchored.rows[0].props.height_rule = HeightRule::Exact;
+    anchored.rows[0].cells[0].blocks = vec![para_block(text("Footer inventory"))];
+    doc.last_section.footers.default = Some(doc.add_part(PartKind::Footer, vec![Arc::new(Block::Table(anchored))]));
+    doc
+}
+
+fn positioned_footer_cell(layout: &DocLayout) -> Rect {
+    layout.pages[0]
+        .footer
+        .iter()
+        .find_map(|item| match item {
+            Placed::Cell { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("positioned footer table")
+}
+
+fn schedule_rows(doc: &mut Document, width: f32, rows: usize, height: f32) {
+    for (i, row) in table(doc, width, rows).rows.iter_mut().enumerate() {
+        row.props.height = Some(height);
+        row.props.height_rule = HeightRule::Exact;
+        row.cells[0].blocks = vec![para_block(text(&format!("Batch {i}")))];
+    }
+}
+
+#[test]
+fn inline_table_rows_stop_above_a_page_positioned_footer_table() {
+    const ROWS: usize = 42;
+    const ROW_HEIGHT: f32 = 24.0;
+    const CLEARANCE: f32 = 22.0;
+    let doc = page_positioned_footer(Rect::new(145.0, 699.0, 430.0, 78.0), CLEARANCE);
+    let width = doc.last_section.text_width();
+    for (width, beside, exact_margin) in [(width, false, false), (80.0, true, false), (width, false, true)] {
+        let mut doc = doc.clone();
+        if exact_margin {
+            doc.last_section.margin_bottom = -doc.last_section.margin_bottom;
+        }
+        schedule_rows(&mut doc, width, ROWS, ROW_HEIGHT);
+
+        let layout = lay(&doc);
+        let first_page_rows = cells(&layout, 0);
+        let (_, last_cell) = first_page_rows.last().expect("body table begins on page one");
+        let footer_cell = positioned_footer_cell(&layout);
+        let boundary = footer_cell.y - CLEARANCE;
+        if beside {
+            assert!(last_cell.right() <= footer_cell.x && last_cell.bottom() > footer_cell.y);
+        } else if exact_margin {
+            assert!(last_cell.right() > footer_cell.x && last_cell.bottom() > footer_cell.y);
+        } else {
+            assert!(last_cell.right() > footer_cell.x && last_cell.x < footer_cell.right());
+            assert!(last_cell.bottom() <= boundary + EPS, "last body row {last_cell:?} crosses the clearance at {boundary}");
+            assert!(last_cell.bottom() + ROW_HEIGHT > boundary - EPS, "a complete row could still fit above the footer");
+        }
+        assert_eq!(layout.pages.len(), 2);
+        let rows: Vec<_> = first_page_rows.into_iter().chain(cells(&layout, 1)).map(|(row, _)| row).collect();
+        assert_eq!(rows, (0..ROWS).collect::<Vec<_>>(), "pagination must keep every row in order");
+    }
+}
+
+#[test]
+fn inline_table_rows_resume_below_a_page_positioned_footer_table() {
+    const CLEARANCE: f32 = 22.0;
+    let mut doc = page_positioned_footer(Rect::new(145.0, 260.0, 430.0, 80.0), CLEARANCE);
+    let width = doc.last_section.text_width();
+    schedule_rows(&mut doc, width, 18, 24.0);
+
+    let layout = lay(&doc);
+    assert_eq!(layout.pages.len(), 1, "rows have room to resume on the same page");
+    let footer = positioned_footer_cell(&layout);
+    let rows = cells(&layout, 0);
+    assert_eq!(rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(), (0..18).collect::<Vec<_>>());
+    let above = |cell: &Rect| cell.bottom() <= footer.y - CLEARANCE + EPS;
+    let below = |cell: &Rect| cell.y >= footer.bottom() - EPS;
+    assert!(rows.iter().all(|(_, cell)| above(cell) || below(cell)), "rows enter the footer: {rows:?}");
+    assert!(rows.iter().any(|(_, cell)| above(cell)) && rows.iter().any(|(_, cell)| below(cell)));
+}
+
+#[test]
+fn inline_table_rows_make_progress_when_a_repeated_footer_leaves_no_room() {
+    let mut doc = page_positioned_footer(Rect::new(145.0, 52.0, 430.0, 725.0), 8.0);
+    let width = doc.last_section.text_width();
+    schedule_rows(&mut doc, width, 2, 24.0);
+
+    let layout = lay(&doc);
+    assert!(layout.pages.len() <= 2, "a footer on every page must not stall pagination");
+    let rows: Vec<_> = (0..layout.pages.len()).flat_map(|page| cells(&layout, page)).map(|(row, _)| row).collect();
+    assert_eq!(rows, [0, 1], "the fallback must preserve both body rows in order");
+}
+
 #[test]
 fn inline_table_resumes_below_a_drawing_without_repeating_its_header() {
     let mut doc = cover(Wrap::BehindText, WrapText::BothSides, false);
