@@ -22,10 +22,10 @@ use crate::theme::Tokens;
 
 /// Shows add-in pages: implemented by the desktop app with its web view.
 pub trait OfficeHost {
-    /// Shows the page for `key` (loading `url` the first time) over `rect`, in points, in the
-    /// native window of `viewport`. `allowed`: the origins the page may navigate to and send
-    /// messages from ([`allowed_origins`]); a link anywhere else opens in the browser.
-    fn show(&mut self, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32, viewport: egui::ViewportId);
+    /// Shows the page for `key` (loading `url` the first time) over `rect`, in points. `allowed`:
+    /// the origins the page may navigate to and send messages from ([`allowed_origins`]); a link
+    /// anywhere else opens in the browser.
+    fn show(&mut self, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32);
     /// Hides the page (it keeps its state).
     fn hide(&mut self, key: &str);
     /// Closes the page.
@@ -529,7 +529,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
                 hide_shown(app, viewport);
             }
             if let Some(host) = app.services.office.as_mut() {
-                host.show(&pane.key, &pane.url, &allowed_origins(&pane.plugin, &pane.url), rect, ppp, viewport);
+                host.show(&pane.key, &pane.url, &allowed_origins(&pane.plugin, &pane.url), rect, ppp);
             }
             app.office.shown.insert(viewport, pane.key);
         }

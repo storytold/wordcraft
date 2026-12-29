@@ -228,7 +228,7 @@ struct Web {
 }
 
 impl wordcraft_ui_egui::office_pane::OfficeHost for FakeWeb {
-    fn show(&mut self, key: &str, url: &str, _allowed: &[String], _rect: egui::Rect, _ppp: f32, _viewport: egui::ViewportId) {
+    fn show(&mut self, key: &str, url: &str, _allowed: &[String], _rect: egui::Rect, _ppp: f32) {
         let mut w = self.0.lock().unwrap();
         if !w.shown.iter().any(|(k, _)| k == key) {
             w.shown.push((key.into(), url.into()));
