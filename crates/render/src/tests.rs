@@ -1206,9 +1206,11 @@ fn visible_fills_in_samples_the_pattern_under_a_picture() {
         Some(wordcraft_doc::PagePicture { media: "clear.png".into(), fill_type: "frame".into(), title: String::new(), transparency: 0.0 });
     let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
     let page = &l.pages[0];
-    let rect = Rect::new(page.w * 0.2, page.h * 0.2, page.w * 0.6, page.h * 0.2);
+    // A 16-point rectangle whose grid points fall on tile seams (white for pct10) while black
+    // ink sits inside it at (75.0, 74.4): only real pattern positions find the ink.
+    let rect = Rect::new(72.0, 72.0, 16.0, 16.0);
     let fills = RenderOptions::default().visible_fills_in(&d, page, &[rect]);
-    assert!(fills.iter().any(|c| c.luma() < 8.0), "the pattern's ink is sampled: {fills:?}");
+    assert!(fills.iter().any(|c| c.luma() < 8.0), "the pattern's ink is sampled at a real ink position: {fills:?}");
     assert!(fills.iter().any(|c| c.luma() > 247.0), "the pattern's gaps are sampled too: {fills:?}");
 }
 

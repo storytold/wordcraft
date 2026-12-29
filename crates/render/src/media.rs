@@ -1176,10 +1176,18 @@ pub(crate) fn page_pattern_at(
     let p = p.sanitized();
     let alpha = (1.0 - p.transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
     let tile = p.tile();
+    let k = pattern_coverage(&tile, &rect, x, y);
+    let (fore, back) = (ink(p.fore), ink(p.back));
+    let mix = |a: u8, b: u8| (f32::from(a) * k + f32::from(b) * (1.0 - k)).round().clamp(0.0, 255.0) as u8;
+    Some((Rgb(mix(fore.0, back.0), mix(fore.1, back.1), mix(fore.2, back.2)), alpha))
+}
+
+/// How much of the pattern's tile covers the point (`0` in a gap, `1` in ink): one pixel's box
+/// around it, sampled the way `pattern_pixmap` samples each of its pixels (soft ink edges, no
+/// binary guess).
+fn pattern_coverage(tile: &wordcraft_doc::PatternTile, rect: &kurbo::Rect, x: f32, y: f32) -> f32 {
     const TILE: f32 = 8.0;
     const SUB: usize = 3;
-    // One pixel's box around the point (the tile renders at four pixels per point), sampled the
-    // way `pattern_pixmap` samples each of its pixels: soft ink edges, no binary guess.
     let (mut hits, mut n) = (0u32, 0u32);
     for sy in 0..SUB {
         for sx in 0..SUB {
@@ -1188,15 +1196,50 @@ pub(crate) fn page_pattern_at(
             let fx = (x - rect.x0 as f32 + dx).rem_euclid(TILE) / TILE;
             let fy = (y - rect.y0 as f32 + dy).rem_euclid(TILE) / TILE;
             n += 1;
-            if in_wrapped_tile(&tile, fx, fy) {
+            if in_wrapped_tile(tile, fx, fy) {
                 hits += 1;
             }
         }
     }
-    let k = hits as f32 / n as f32;
-    let (fore, back) = (ink(p.fore), ink(p.back));
-    let mix = |a: u8, b: u8| (f32::from(a) * k + f32::from(b) * (1.0 - k)).round().clamp(0.0, 255.0) as u8;
-    Some((Rgb(mix(fore.0, back.0), mix(fore.1, back.1), mix(fore.2, back.2)), alpha))
+    hits as f32 / n as f32
+}
+
+/// The pattern's ink and gap positions inside `rect` (page points): where the tile paints most and
+/// where it leaves the paper. A caller that samples the fill uses these, so the colours it reads
+/// are the ones that really occur there.
+pub(crate) fn page_pattern_extremes(p: &wordcraft_doc::PagePattern, page: &Page, rect: (f32, f32, f32, f32)) -> Vec<(f32, f32)> {
+    let Some(fill) = page_fill_rect(page) else { return Vec::new() };
+    let (x0, y0, x1, y1) = rect;
+    if !(x1 > x0 && y1 > y0) {
+        return Vec::new();
+    }
+    let p = p.sanitized();
+    let tile = p.tile();
+    // A bounded scan: enough points to find a mark, few enough to stay cheap on a whole page.
+    const TARGET: f32 = 48.0;
+    let step = (((x1 - x0) * (y1 - y0)) / TARGET).sqrt().clamp(0.25, 4.0);
+    let mut most = (f32::MIN, x0, y0);
+    let mut least = (f32::MAX, x0, y0);
+    let mut y = y0;
+    while y <= y1 {
+        let mut x = x0;
+        while x <= x1 {
+            let k = pattern_coverage(&tile, &fill, x, y);
+            if k > most.0 {
+                most = (k, x, y);
+            }
+            if k < least.0 {
+                least = (k, x, y);
+            }
+            x += step;
+        }
+        y += step;
+    }
+    let mut out = vec![(most.1, most.2)];
+    if (least.1 - most.1).abs() > f32::EPSILON || (least.2 - most.2).abs() > f32::EPSILON {
+        out.push((least.1, least.2));
+    }
+    out
 }
 
 /// A page picture at page point (`x`, `y`): its own colour and alpha (the picture's transparency
