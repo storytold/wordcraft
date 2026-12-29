@@ -3820,6 +3820,18 @@ fn find_prefill_distinguishes_selected_paragraph_marks_and_line_breaks() {
 }
 
 #[test]
+fn find_prefill_preserves_ignored_spaces_and_avoids_expanding_long_queries() {
+    for (text, ignore) in [("a\tb\u{a0}c".to_owned(), true), (format!("a{}", "\t".repeat(512)), false)] {
+        let mut a = app_with(&text);
+        a.session.find.ignore_space = ignore;
+        a.run("select.all", json!({})).unwrap();
+        let mut h = app_harness(a);
+        open_named(&mut h, "find", json!({}));
+        assert_eq!(fields_of(h.state(), "find")["find"], text);
+    }
+}
+
+#[test]
 fn find_prefill_quotes_literal_carets_and_respects_the_open_dialog_mode() {
     let mut a = app_with("^p\tz");
     a.run("select.all", json!({})).unwrap();

@@ -53,24 +53,35 @@ fn query(app: &WordApp) -> String {
     if !fragment.parts.is_empty() || a.path.parent() != b.path.parent() {
         return fragment.plain_text();
     }
-    let mut query = String::new();
-    for (i, block) in fragment.blocks.iter().enumerate() {
-        let wordcraft_doc::Block::Para(p) = block else { return fragment.plain_text() };
-        for c in p.plain_text().chars() {
-            match c {
-                '^' => query.push_str("^^"),
-                '\n' => query.push_str("^l"),
-                '\t' => query.push_str("^t"),
-                '\u{c}' => query.push_str("^m"),
-                '\u{e}' => query.push_str("^n"),
-                '\u{a0}' => query.push_str("^s"),
-                '\u{ad}' => query.push_str("^-"),
-                _ => query.push(c),
+    let ignore_space = on("ignoreSpace", s.find.ignore_space);
+    // Keep literal whitespace when expanding it to codes would push an
+    // otherwise valid query past the engine's character limit.
+    let encode = |expand_spaces: bool| {
+        let mut query = String::new();
+        for (i, block) in fragment.blocks.iter().enumerate() {
+            let wordcraft_doc::Block::Para(p) = block else { return fragment.plain_text() };
+            for c in p.plain_text().chars() {
+                match c {
+                    '^' => query.push_str("^^"),
+                    '\n' => query.push_str("^l"),
+                    '\t' | '\u{a0}' if expand_spaces => {
+                        query.push_str(if c == '\t' { "^t" } else { "^s" });
+                    }
+                    '\u{c}' => query.push_str("^m"),
+                    '\u{e}' => query.push_str("^n"),
+                    '\u{ad}' => query.push_str("^-"),
+                    _ => query.push(c),
+                }
+            }
+            if i + 1 < fragment.blocks.len() {
+                query.push_str(if p.section.is_some() { "^b" } else { "^p" });
             }
         }
-        if i + 1 < fragment.blocks.len() {
-            query.push_str(if p.section.is_some() { "^b" } else { "^p" });
-        }
+        query
+    };
+    let query = encode(!ignore_space);
+    if !ignore_space && query.chars().count() > wordcraft_engine::cmd::find_pattern::MAX_PATTERN {
+        return encode(false);
     }
     query
 }
