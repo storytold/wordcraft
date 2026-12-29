@@ -282,3 +282,44 @@ fn headers_past_the_inlined_byte_budget_fail_the_export() {
     let out = write_wordml2003(&d);
     assert!(matches!(out, Err(wordcraft_docx::DocxError::Limit(_))), "expected a limit error, got {:?}", out.map(|x| x.len()));
 }
+
+/// #7201/#7136: custom note marks survive a Word 2003 XML round trip — `suppressRef` on
+/// export, `customMarkFollows` + the mark on re-import (both halves live in craft-docx at
+/// the pin; this pins them at the wordcraft boundary).
+#[test]
+fn custom_note_marks_survive_wordml2003_round_trip() {
+    let mut d = Document::new();
+    let foot = d.add_part(PartKind::Footnote, vec![para_block(Paragraph::with_text("Custom body", CharProps::default()))]);
+    let end = d.add_part(PartKind::Endnote, vec![para_block(Paragraph::with_text("Custom end body", CharProps::default()))]);
+    let auto = d.add_part(PartKind::Footnote, vec![para_block(Paragraph::with_text("Auto body", CharProps::default()))]);
+    let mut p = Paragraph::with_text("Custom", CharProps::default());
+    let at = p.len();
+    p.insert_object(at, InlineObject::NoteRef { kind: NoteKind::Footnote, id: foot, custom: "#".into() }, &CharProps::default()).unwrap();
+    let at = p.len();
+    p.insert_object(at, InlineObject::NoteRef { kind: NoteKind::Endnote, id: end, custom: "#".into() }, &CharProps::default()).unwrap();
+    let at = p.len();
+    p.insert_object(at, InlineObject::NoteRef { kind: NoteKind::Footnote, id: auto, custom: String::new() }, &CharProps::default()).unwrap();
+    d.body = vec![para_block(p)];
+
+    let xml = write_wordml2003(&d).expect("write");
+    let text = std::str::from_utf8(&xml).expect("utf-8");
+    assert_eq!(text.matches("w:suppressRef=\"on\"").count(), 2, "export suppresses automatic marks beside custom ones: {text}");
+
+    let back = read_xml(&xml).expect("read");
+    let refs: Vec<_> = paras(&back)
+        .iter()
+        .flat_map(|p| p.objects.iter())
+        .filter_map(|o| match o {
+            InlineObject::NoteRef { kind, id, custom } => Some((*kind, *id, custom.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refs.iter().map(|(k, _, c)| (*k, c.clone())).collect::<Vec<_>>(),
+        [(NoteKind::Footnote, "#".to_string()), (NoteKind::Endnote, "#".to_string()), (NoteKind::Footnote, String::new()),]
+    );
+    let bodies: Vec<String> = refs.iter().map(|(_, id, _)| part_text(&back, Some(*id))).collect();
+    assert_eq!(bodies, ["Custom body", "Custom end body", "Auto body"]);
+    // The marks live only in NoteRef.custom, not as literal body text.
+    assert_eq!(paras(&back)[0].plain_text(), "Custom");
+}
