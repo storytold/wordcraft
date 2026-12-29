@@ -9037,6 +9037,7 @@ dependencies = [
  "craft-mime",
  "craft-proof",
  "craft-ssip",
+ "craft-testkit",
  "craft-zip",
  "encoding_rs",
  "getrandom 0.3.4",

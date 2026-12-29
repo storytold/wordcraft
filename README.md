@@ -366,8 +366,10 @@ Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename u
 RISC-V (riscv64): `wordcraft-<ver>-linux-riscv64.tar.gz`, a tarball cross-compiled for glibc 2.39+
 (Ubuntu 24.04, Debian 13 and newer).
 
-**Read Aloud** (Review › Read Aloud) speaks through a speech program installed on the system: it
-tries `espeak-ng`, then `espeak`, and when neither is installed it talks to Speech Dispatcher.
+**Read Aloud** (Review › Read Aloud) on Linux first tries the running Speech Dispatcher
+on its local Unix socket so you can hear the voices configured for your desktop.
+If it cannot connect, it tries `espeak-ng`, then `espeak`. If neither is installed,
+it tries Speech Dispatcher again and can start it on demand.
 The `.rpm` package recommends `espeak-ng`; the `.deb` recommends `espeak-ng` or
 `speech-dispatcher`, so the package manager installs one of the two by default. With the
 AppImage or the tarball, install one yourself if neither is there (`sudo apt install espeak-ng`,

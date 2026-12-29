@@ -16,9 +16,9 @@
 //!
 //! The speech itself runs on a worker thread (desktop only): it starts `say` (macOS), `espeak-ng`
 //! / `espeak` (Linux, BSD) or the Windows speech synthesizer (PowerShell) for the current sentence,
-//! or talks to Speech Dispatcher over its socket when neither espeak is installed, and moves on when
-//! the sentence ends. Commands only change the shared state and wake the worker, which stops the
-//! running sentence when the state changed under it.
+//! or talks to Speech Dispatcher. Linux prefers a running local Speech Dispatcher. Linux and BSD
+//! also try starting it when neither espeak is installed. Commands only change the shared state
+//! and wake the worker, which stops the running sentence when the state changed under it.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -437,9 +437,14 @@ fn speak_dispatcher(text: &str, lang: Option<&str>, rate: f32, changed: &dyn Fn(
         ssip::Connection::Interrupted => return Some(Spoken::Interrupted),
         ssip::Connection::Unreachable(why) => return Some(Spoken::Failed(format!("Read Aloud couldn't reach Speech Dispatcher: {why}"))),
     };
+    Some(say_on_dispatcher(&stream, text, lang, rate, changed))
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn say_on_dispatcher(stream: &ssip::Stream, text: &str, lang: Option<&str>, rate: f32, changed: &dyn Fn() -> bool) -> Spoken {
     let lang = dispatcher_language(lang);
     let req = ssip::Request { text, rate: spd_rate(rate), lang: lang.as_deref() };
-    Some(dispatcher_spoken(ssip::converse(&stream, &req, changed)))
+    dispatcher_spoken(ssip::converse(stream, &req, changed))
 }
 
 /// How a sentence Speech Dispatcher handled ended, for the worker.
@@ -985,6 +990,12 @@ fn windows_speech(system_root: Option<std::ffi::OsString>, rate: f32, lang: Opti
 /// the program fails with the sentence's voice, the default voice says it instead.
 #[cfg(not(target_arch = "wasm32"))]
 fn speak(text: &str, lang: Option<&str>, rate: f32, changed: &dyn Fn() -> bool) -> Spoken {
+    #[cfg(target_os = "linux")]
+    if let Some(stream) = ssip::running_local() {
+        // Once the server takes a sentence, respect its pause, cancellation or error.
+        // Trying a second voice could read the same text twice.
+        return say_on_dispatcher(&stream, text, lang, rate, changed);
+    }
     let (spoken, gave_voice, exited_ok) = speak_with(text, lang, rate, changed);
     if retry_without_voice(gave_voice, exited_ok) {
         return speak_with(text, None, rate, changed).0;
