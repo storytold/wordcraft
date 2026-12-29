@@ -65,6 +65,14 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
         let read = craft_xls::read(bytes).map_err(|e| e.to_string())?;
         let names: Vec<String> = read.workbook.sheets.iter().map(|s| s.name.clone()).collect();
         let i = resolve(&names, pick)?;
+        // `craft_xls::Warning::MissingSharedString` is reported for the whole workbook, not per
+        // sheet, so any workbook with a missing shared string is refused here.
+        if read.warnings.contains(&craft_xls::Warning::MissingSharedString) {
+            return Err(
+                "this workbook can't be read in full (some cells refer to missing shared strings), so recipients may be missing; open the workbook in a spreadsheet program, save it and select it again"
+                    .into(),
+            );
+        }
         let sheet = &read.workbook.sheets[i];
         return Ok((names, cells_to_rows(&sheet.cells, |c| format_value(&c.value))));
     }
