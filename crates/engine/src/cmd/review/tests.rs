@@ -2569,6 +2569,35 @@ fn comment_paragraphs_take_the_comment_text_style() {
     }
 }
 
+#[test]
+fn page_setup_changes_are_tracked_through_the_last_section() {
+    for split in [false, true] {
+        let mut s = Session::new(Document::from_text("FirstSecond"));
+        if split {
+            s.run("caret.set", &json!({"pos": {"block": 0, "off": 5}})).unwrap();
+            s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+            s.run("layout.margins", &json!({"preset": "narrow"})).unwrap();
+        }
+        let sections = |s: &Session| s.doc.sections().into_iter().map(|(_, section)| section.clone()).collect::<Vec<_>>();
+        let original = sections(&s);
+        s.run("select.all", &json!({})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("layout.orientation", &json!({"value": "landscape"})).unwrap();
+        s.run("layout.margins", &json!({"preset": "wide"})).unwrap();
+        let pending = sections(&s);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(sections(&s), original, "reject restores each section's own page setup");
+        assert!(s.doc.revisions.is_empty());
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(sections(&s), pending);
+        assert!(pending.iter().all(|x| x.fmt_change.is_some()));
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert!(sections(&s).iter().all(|x| x.landscape && x.fmt_change.is_none()));
+        assert_eq!(s.doc.last_section.margin_left, pending.last().unwrap().margin_left);
+        assert!(s.doc.revisions.is_empty());
+    }
+}
+
 /// #5837: rejecting a section's format change keeps what `Reject All` restores `title_page` from.
 #[test]
 fn rejecting_a_section_format_change_keeps_the_compare_title_page() {
