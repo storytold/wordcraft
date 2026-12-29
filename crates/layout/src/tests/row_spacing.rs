@@ -1915,3 +1915,83 @@ fn a_table_in_a_text_box_does_not_hold_back_the_rows_below_a_raised_line() {
         assert!(at(&beside, 0, &[("B1", 630.0)]) && at(&beside, 1, &[("A1", 0.0), ("E1", LINE)]), "mode {mode}: {beside:?}");
     }
 }
+
+/// The text of a floating text box isn't the first of its cell, nor does it take part of the space
+/// before a paragraph: the cell's own lines are where they are with a shape as big in its place, above
+/// them or beside them or above the cell's top, also in a nested table.
+#[test]
+fn text_in_a_text_box_is_not_the_first_text_of_its_cell() {
+    use wordcraft_doc::para::{Float, Wrap};
+    // What the cell has, the paragraph the box is in, the room on the first page, and where the lines
+    // that tell are.
+    type Case = (&'static str, Vec<Para>, u32, Option<f32>, &'static [(usize, &'static str, f32)]);
+    let cases: [Case; 5] = [
+        ("space before", vec![para("B", 1).before(700.0)], 0, None, &[(0, "B1", 630.0)]),
+        ("space after", vec![para("B", 1).after(700.0)], 0, None, &[(0, "B1", 0.0)]),
+        ("widow control", vec![Para { lines: 3, widow: true, ..para("B", 1).before(605.0) }], 0, None, &[(0, "B1", 605.0), (0, "B2", 623.0)]),
+        ("where the row goes on", vec![para("B", 1), para("B", 2).before(700.0)], 1, Some(LINE + 2.0), &[(1, "B2", 630.0)]),
+        ("space before that goes on", vec![para("B", 1), para("B", 2).before(100.0)], 0, Some(110.0), &[(1, "B2", 100.0)]),
+    ];
+    let mut wrong = Vec::new();
+    for mode in [14, 15] {
+        for (what, b, anchor, room, expected) in &cases {
+            for wrap in [Wrap::Square, Wrap::InFrontOfText, Wrap::BehindText] {
+                for nested in [false, true] {
+                    for y in [-20.0, 4.0, 20.0, 50.0, 300.0, 600.0] {
+                        let lay = |text: bool| {
+                            let mut t = table(&[&[b.clone(), paras("C", 40)]]);
+                            if nested {
+                                t = nesting(table(&[&[Vec::new()]]), t);
+                            }
+                            let (d, laid) = lay_changed(mode, *room, t, |d| {
+                                let cell = [0, 0, 0].repeat(if nested { 2 } else { 1 });
+                                let path = [vec![u32::from(room.is_some())], cell[1..].to_vec(), vec![*anchor]].concat();
+                                let at = wordcraft_doc::Pos::new(StoryRef::Body, Path(path), 0);
+                                let float = Float { wrap, y, ..Default::default() };
+                                if text {
+                                    let id = crate::tests::text_box_at(d, &at, "", 40.0, LINE + 8.0, float);
+                                    d.parts.get_mut(&id).expect("the box").blocks = vec![para("X", 1).block()];
+                                } else {
+                                    let shape = crate::tests::picture(40.0, LINE + 8.0, float);
+                                    d.insert_object(&at, shape, &Default::default()).map(|_| ()).expect("inserted");
+                                }
+                            });
+                            let mut p = page_lines(&d, &laid);
+                            p.iter_mut().for_each(|lines| lines.retain(|(name, _)| !name.starts_with('X')));
+                            p
+                        };
+                        let (shape, text) = (lay(false), lay(true));
+                        // Text in the way of the box moves, and in a nested table the lines kept beside a space
+                        // that goes on take their part of it: then only the same as with the shape.
+                        let moved = wrap == Wrap::Square || (nested && *room == Some(110.0));
+                        let placed = moved || expected.iter().all(|&(page, name, y)| at(&text, page, &[(name, y)]));
+                        if shape != text || !placed {
+                            wrong.push(format!("mode {mode}, {what}, {wrap:?}, nested {nested}, {y}: {text:?}, with a shape {shape:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A nested table's row in a text box that goes on doesn't take along what else the cell has beside it.
+#[test]
+fn a_table_in_a_text_box_that_goes_on_leaves_a_shape_beside_it() {
+    use wordcraft_doc::para::{Float, Wrap};
+    for mode in [14, 15] {
+        let (_, laid) = lay_changed(mode, Some(42.0), table(&[&[paras("B", 1), paras("C", 5)]]), |d| {
+            let at = wordcraft_doc::Pos::new(StoryRef::Body, Path(vec![1, 0, 0, 0]), 0);
+            // From 22 pt down, its line from 25.6 to 43.6.
+            let id = crate::tests::text_box_at(d, &at, "", 60.0, 60.0, Float { wrap: Wrap::InFrontOfText, y: 22.0, ..Default::default() });
+            let outer = row_of(vec![vec![Arc::new(Block::Table(table_of(40.0, &[&[paras("X", 1)]]))), para("X", 2).block()]]);
+            d.parts.get_mut(&id).expect("the box").blocks = vec![Arc::new(Block::Table(outer)), para("X", 3).block()];
+            let shape = crate::tests::picture(20.0, 10.0, Float { wrap: Wrap::InFrontOfText, x: 80.0, y: 30.0, ..Default::default() });
+            d.insert_object(&at, shape, &Default::default()).map(|_| ()).expect("inserted");
+        });
+        let shapes = |page: &Page, h: f32| page.items.iter().filter(|it| matches!(it, Placed::Shape { rect, .. } if near(rect.h, h))).count();
+        let on = |h: f32| laid.pages.iter().map(|page| shapes(page, h)).collect::<Vec<_>>();
+        assert_eq!((on(60.0), on(10.0)), (vec![0, 1], vec![1, 0]), "mode {mode}: the box goes on, the shape stays");
+    }
+}

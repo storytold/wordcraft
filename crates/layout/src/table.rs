@@ -1745,10 +1745,11 @@ fn split_parts(row: &RowLayout, cut: f32, keep: Keep, loose: bool) -> Option<(Ro
     // A nested table's cell is deeper than the row's own.
     let own_depth = table_depth(row);
     // The top of a cell's text on this page decides which paragraph starts the cell's part of the
-    // page. Only text in the flow counts: a floating picture or shape anchored in the cell can sit
-    // above it without the text being any less the first.
+    // page. Only text in the flow counts: a floating picture, shape or text box anchored in the cell
+    // can sit above it without the text being any less the first.
+    let story = row_story(row);
     let content_top = |it: &Placed| -> Option<f32> {
-        if background(it) {
+        if background(it) || in_text_box(it, story) {
             return None;
         }
         if let Some((_, _, _, y)) = text_lines(it) {
@@ -2289,6 +2290,17 @@ fn table_depth(row: &RowLayout) -> Option<usize> {
     row.items.iter().filter_map(|it| if let Placed::Cell { table, .. } = it { Some(table.0.len()) } else { None }).min()
 }
 
+/// The story the row's own table is in.
+fn row_story(row: &RowLayout) -> Option<StoryRef> {
+    // A cell's area comes after all that is in the cell.
+    row.items.iter().rev().find_map(|it| if let Placed::Cell { story, .. } = it { Some(*story) } else { None })
+}
+
+/// Whether `it` is text in a text box, and not of the row's own `story`.
+fn in_text_box(it: &Placed, story: Option<StoryRef>) -> bool {
+    matches!(it, Placed::Lines { story: own, .. } if story.is_some_and(|story| story != *own))
+}
+
 /// How tall what goes on of `row` is, split at `cut` with its cells' text down to `limit`: `ends`
 /// is where each cell's content ends, and `moved`, `shifts` and `kept` say where what moves on of it
 /// starts, how far that moves up and whether anything stays.
@@ -2368,10 +2380,11 @@ fn leaves_a_cell_empty(row: &RowLayout, moved: &[f32], kept: &[bool], through: &
 
 /// The top of the first paragraph among a cell's `items` that moves on whole (by `splits`), its
 /// space before included. Lines kept beside that space, in the next cell of a nested table,
-/// leave the next page only the rest of it.
+/// leave the next page only the rest of it; those in a text box don't.
 fn spaced_top(row: &RowLayout, (items, marks): (&[Placed], &CellMarks), splits: &[usize]) -> f32 {
     let (mut kept_bottom, mut top) = (f32::MIN, f32::MAX);
-    for (it, &split) in items.iter().zip(splits) {
+    let story = row_story(row);
+    for (it, &split) in items.iter().zip(splits).filter(|(it, _)| !in_text_box(it, story)) {
         let Some((para, l0, _, y)) = text_lines(it) else { continue };
         if split > l0 {
             kept_bottom = kept_bottom.max(marks.clips.shown_bottom(it, crate::item_bottom(y, para, l0, split).unwrap_or(y)));
@@ -2410,7 +2423,7 @@ struct LowLine {
 /// on with its space before. Text that fits already stays where it is.
 pub(crate) fn raise_first_lines(row: &RowLayout, room: f32) -> Option<RowLayout> {
     let limit = room - row.bottom.clamp(0.0, room.max(0.0));
-    let own = table_depth(row);
+    let (own, story) = (table_depth(row), row_story(row));
     // The first lines to raise in a cell, the highest first.
     let raise = |c: &CellPart| -> Vec<LowLine> {
         // A cell that doesn't fit runs from its top whatever its alignment.
@@ -2420,7 +2433,7 @@ pub(crate) fn raise_first_lines(row: &RowLayout, room: f32) -> Option<RowLayout>
         let clips = own.map(|own| ClippedCells::of(row, content.iter().map(|it| (it, dy)), own)).unwrap_or_default();
         let cut_off =
             |it: &Placed| matches!(it, Placed::Lines { story, path, .. } if clips.around(*story, &path.0).is_some_and(|end| end <= limit + 0.01));
-        let top = |it: &Placed| text_lines(it).map(|(.., y)| y).filter(|_| !cut_off(it));
+        let top = |it: &Placed| text_lines(it).map(|(.., y)| y).filter(|_| !cut_off(it) && !in_text_box(it, story));
         let start = content.iter().filter_map(top).fold(f32::MAX, f32::min);
         // The cell's first line, and the first in each nested cell with nothing on the page above it.
         let nested = own.map(|own| nested::first_lines(content, own, start)).unwrap_or_default();
@@ -2453,7 +2466,7 @@ pub(crate) fn raise_first_lines(row: &RowLayout, room: f32) -> Option<RowLayout>
         let mut stay = true;
         for (c, lines) in raised.cells.iter().zip(&mut lines).filter(|(_, lines)| !lines.is_empty()) {
             let content = raised.items.get(c.content.clone()).unwrap_or(&[]);
-            let top = |it: &Placed| text_lines(it).map(|(.., y)| y);
+            let top = |it: &Placed| text_lines(it).map(|(.., y)| y).filter(|_| !in_text_box(it, story));
             let start = content.iter().filter_map(top).fold(f32::MAX, f32::min);
             if let Some(cut) = own.and_then(|own| nested_cut(&raised, content, own, limit, start)) {
                 let raised = lines.len();
@@ -2538,10 +2551,15 @@ struct NestedRow {
 fn nested_cut(row: &RowLayout, items: &[Placed], own: usize, limit: f32, above: f32) -> Option<NestedCut> {
     let mut rows: BTreeMap<(StoryRef, &[u32], usize), NestedRow> = BTreeMap::new();
     let clips = ClippedCells::of(row, items.iter().map(|it| (it, 0.0)), own);
+    let flow = row_story(row);
     // Only the rows that start above the limit count, and a cell's text comes before its area.
     let mut last = 0;
     for (i, it) in items.iter().enumerate() {
         let Placed::Cell { rect, table, row: r, cell, story, .. } = it else { continue };
+        // One in a text box goes with the box.
+        if flow != Some(*story) {
+            continue;
+        }
         // One in a nested cell that cuts it off above the limit stays with that cell.
         if table.0.len() > own && rect.y < limit && clips.around(*story, &table.0).is_none_or(|bottom| bottom > limit + 0.01) {
             last = i;

@@ -168,6 +168,7 @@ impl Objects {
         i
     }
 }
+
 /// The cells found so far from the last of some items on, by their areas: those just as big in the
 /// order found, so one before those in it. Each with whether its shading is still to be found.
 #[derive(Default)]
