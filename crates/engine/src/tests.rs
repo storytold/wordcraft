@@ -17437,6 +17437,25 @@ fn word_xml_alt_chunks_keep_their_place_and_alignment_on_save() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn word_xml_alt_chunks_share_limits_and_cannot_restart_nested_imports() {
+    let chunk = r#"<w:altChunk r:id="rIdC"/>"#;
+    let xml = |inner: &str| {
+        format!(r#"<x:wordDocument xmlns:x="http://schemas.microsoft.com/office/word/2003/wordml"><x:body>{inner}</x:body></x:wordDocument>"#)
+    };
+    for inner in ["<x:altChunk/>", "<x:binData>AA==</x:binData>", "<x:binaryData>AA==</x:binaryData>"] {
+        let host = docx_with_chunk(chunk, "xml", "application/xml", xml(inner).as_bytes());
+        assert!(matches!(crate::io::read_docx(&host, None), Err(wordcraft_docx::DocxError::Limit(_))));
+    }
+    // A single reference fits. Every reference to the same part must count.
+    let part = xml(&format!("<x:p/><!--{}-->", " ".repeat(128 * 1024)));
+    let host = docx_with_chunk(chunk, "xml", "application/xml", part.as_bytes());
+    assert!(crate::io::read_docx(&host, None).is_ok());
+    let host = docx_with_chunk(&chunk.repeat(130), "xml", "application/xml", part.as_bytes());
+    assert!(matches!(crate::io::read_docx(&host, None), Err(wordcraft_docx::DocxError::Limit(_))));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn unrelated_or_unreadable_xml_alt_chunks_leave_the_host_intact() {
     let body = r#"<w:altChunk r:id="rIdC"/><w:p><w:r><w:t>After</w:t></w:r></w:p>"#;
     for xml in [

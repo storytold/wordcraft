@@ -73,6 +73,40 @@ pub fn read_with(bytes: &[u8], opts: &ReadOptions) -> Result<wordcraft_doc::Docu
     from_shared_model(shared)
 }
 
+/// Shared across every reference in one host document, including references
+/// reached through a nested DOCX. The standalone XML reader has its own limits
+/// and cannot debit the surrounding package for decoded media or nested chunks.
+pub struct XmlChunkBudget {
+    bytes: std::cell::Cell<usize>,
+    elements: std::cell::Cell<usize>,
+}
+
+impl Default for XmlChunkBudget {
+    fn default() -> Self {
+        Self { bytes: std::cell::Cell::new(16 * 1024 * 1024), elements: std::cell::Cell::new(250_000) }
+    }
+}
+
+impl XmlChunkBudget {
+    /// Allow ordinary XML text and formatting only. Refuse expansion before
+    /// decoding a binary payload or invoking the standalone reader recursively.
+    pub fn read(&self, bytes: &[u8]) -> Result<wordcraft_doc::Document, DocxError> {
+        let over = || DocxError::Limit("embedded Word XML exceeds the document budget".into());
+        self.bytes.set(self.bytes.get().checked_sub(bytes.len()).ok_or_else(over)?);
+        let utf8 = craft_xml::to_utf8(bytes);
+        let mut events = craft_xml::Options::local().events(&utf8);
+        while let Some(event) = events.next().map_err(|e| DocxError::Xml(e.to_string()))? {
+            if let craft_xml::Event::Start { name, .. } = event {
+                self.elements.set(self.elements.get().checked_sub(1).ok_or_else(over)?);
+                if matches!(name.as_str(), "altChunk" | "binaryData" | "binData") {
+                    return Err(DocxError::Limit("embedded Word XML cannot contain nested imports or binary data".into()));
+                }
+            }
+        }
+        read_xml(bytes)
+    }
+}
+
 /// Read a Word XML file (`.xml`).
 pub fn read_xml(bytes: &[u8]) -> Result<wordcraft_doc::Document, DocxError> {
     let shared = craft_docx::read_xml(bytes)?;
