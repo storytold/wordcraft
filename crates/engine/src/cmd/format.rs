@@ -199,7 +199,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"mark"?: "none" | "dot" | "comma" | "circle" | "underDot"}"#),
         CommandSpec::new("format.charStyle", "Apply Character Style", "Home › Styles", char_style).params(r#"{"style": string}"#),
-        CommandSpec::new("format.set", "Set Character Formatting", "Home › Font › Font", set).params(r#"{"props": CharProps}"#),
+        CommandSpec::new("format.set", "Set Character Formatting", "Home › Font › Font", set).params(r#"{"props": CharProps (including optional sizeEa in points, boldEa and italicEa for East Asian text)}"#),
         CommandSpec::new("format.fontDialog", "Font Dialog", "Home › Font", |s, _| {
             s.push_ui_request(json!({"open": "font"}));
             sel_result(s)
@@ -1053,6 +1053,9 @@ fn compute_state(s: &Session) -> Value {
         "font": font,
         "fontShownAs": shown_as,
         "fontEastAsia": font_ea,
+        "sizeEa": same(&|r| json!(r.size_ea.unwrap_or(r.size))),
+        "boldEa": same(&|r| json!(r.bold_ea.unwrap_or(r.bold))),
+        "italicEa": same(&|r| json!(r.italic_ea.unwrap_or(r.italic))),
         "namedEastAsianFont": named_east_asian,
         "size": same(&|r| json!(r.size)),
         // In an equation being edited, the math text's bold at the caret (#10462).

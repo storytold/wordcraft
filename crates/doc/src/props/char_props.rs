@@ -335,6 +335,14 @@ pub struct CharProps {
     /// `majorEastAsia`…), taking precedence over `font_ea` when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_ea_theme: Option<ThemeFont>,
+    /// East Asian size (points), bold and italic. Each inherits independently,
+    /// falling back to the corresponding Western property if no level sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_ea: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bold_ea: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub italic_ea: Option<bool>,
     /// Complex-script size, points (`w:szCs`). `None` leaves the inherited value unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_cs: Option<f32>,
@@ -574,7 +582,7 @@ impl CharProps {
         // A theme slot stays while its named font does; a same font stays when its slot differs.
         let keep = self.font_ea_theme;
         let ea = self.font_ea.clone();
-        drop_same_fields!(self, base; cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+        drop_same_fields!(self, base; cs, font_cs, font_ea, font_ea_theme, size_ea, bold_ea, italic_ea, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
         if self.font_ea.is_none() && keep != base.font_ea_theme {
             self.font_ea = ea;
         }
@@ -589,8 +597,7 @@ impl CharProps {
 
     /// Apply every `Some` field of `patch` on top of `self`.
     ///
-    /// Plain and complex-script properties inherit independently. Commands that intend to
-    /// format both scripts must set both values explicitly.
+    /// Western, East Asian and complex-script properties inherit independently.
     pub fn overlay(&mut self, patch: &CharProps) {
         self.overlay_text_style(patch);
         self.overlay_run_visibility(patch);
@@ -616,7 +623,7 @@ impl CharProps {
         if patch.font_ea.is_some() && patch.font_ea_theme.is_none() {
             self.font_ea_theme = None;
         }
-        overlay_fields!(self, patch; cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+        overlay_fields!(self, patch; cs, font_cs, font_ea, font_ea_theme, size_ea, bold_ea, italic_ea, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
     }
 
     fn overlay_document_marks(&mut self, patch: &CharProps) {

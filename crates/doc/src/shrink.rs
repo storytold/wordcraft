@@ -117,6 +117,9 @@ fn scale_char_props(c: &mut CharProps, delta_pt: f32) {
         if let Some(s) = c.size.as_mut() {
             *s = scale_size(*s, delta_pt);
         }
+        if let Some(s) = c.size_ea.as_mut() {
+            *s = scale_size(*s, delta_pt);
+        }
         if let Some(s) = c.size_cs.as_mut() {
             *s = scale_size(*s, delta_pt);
         }
@@ -195,23 +198,13 @@ fn freeze_para_formatting(
 ) {
     let style = p.props.style.clone();
     if delta_pt > 0.0 {
-        for r in &mut p.runs {
-            if r.props.size.is_none() {
-                let resolved = styles.resolve_char_in(style.as_deref(), table_chr, &r.props).size;
-                r.props.size = Some(resolved);
-            }
-            if r.props.size_cs.is_none() {
-                let resolved_cs = styles.resolve_char_in(style.as_deref(), table_chr, &r.props).size_cs;
-                r.props.size_cs = Some(resolved_cs);
-            }
-        }
-        if p.mark.size.is_none() {
-            let resolved = styles.resolve_char_in(style.as_deref(), table_chr, &p.mark).size;
-            p.mark.size = Some(resolved);
-        }
-        if p.mark.size_cs.is_none() {
-            let resolved_cs = styles.resolve_char_in(style.as_deref(), table_chr, &p.mark).size_cs;
-            p.mark.size_cs = Some(resolved_cs);
+        // A header or footer keeps all of its inherited script sizes when the
+        // underlying styles shrink. An absent East Asian size still follows size.
+        for props in p.runs.iter_mut().map(|r| &mut r.props).chain([&mut p.mark]) {
+            let resolved = styles.resolve_char_in(style.as_deref(), table_chr, props);
+            props.size.get_or_insert(resolved.size);
+            props.size_cs.get_or_insert(resolved.size_cs);
+            props.size_ea = props.size_ea.or(resolved.size_ea);
         }
     }
     if space_factor < 1.0 - f32::EPSILON {
@@ -313,6 +306,9 @@ pub fn fit_document_typography(doc: &mut Document, delta_pt: f32, space_factor: 
         // Default character formatting
         let default_size = st.default_chr.size.unwrap_or(crate::props::DEFAULT_FONT_SIZE);
         st.default_chr.size = Some(scale_size(default_size, delta_pt));
+        if let Some(ea) = st.default_chr.size_ea.as_mut() {
+            *ea = scale_size(*ea, delta_pt);
+        }
         if let Some(cs) = st.default_chr.size_cs.as_mut() {
             *cs = scale_size(*cs, delta_pt);
         }

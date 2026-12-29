@@ -84,7 +84,7 @@ type Reset = (fn(&CharProps) -> bool, fn(&mut CharProps));
 /// The direct character formatting applying a paragraph style can reset, as observed in Word.
 /// Word keeps highlight, superscript and subscript, scale, shading, borders, the underline's
 /// colour, language, no-proof and the character style whatever they cover, so they are not here.
-const RESETS: [Reset; 24] = [
+const RESETS: [Reset; 27] = [
     (|c| c.font.is_some(), |c| c.font = None),
     (|c| c.font_cs.is_some(), |c| c.font_cs = None),
     (
@@ -95,11 +95,14 @@ const RESETS: [Reset; 24] = [
         },
     ),
     (|c| c.size.is_some(), |c| c.size = None),
+    (|c| c.size_ea.is_some(), |c| c.size_ea = None),
     (|c| c.size_cs.is_some(), |c| c.size_cs = None),
     (|c| c.color.is_some(), |c| c.color = None),
     (|c| c.bold.is_some(), |c| c.bold = None),
+    (|c| c.bold_ea.is_some(), |c| c.bold_ea = None),
     (|c| c.bold_cs.is_some(), |c| c.bold_cs = None),
     (|c| c.italic.is_some(), |c| c.italic = None),
+    (|c| c.italic_ea.is_some(), |c| c.italic_ea = None),
     (|c| c.italic_cs.is_some(), |c| c.italic_cs = None),
     (|c| c.underline.is_some(), |c| c.underline = None),
     (|c| c.strike.is_some(), |c| c.strike = None),

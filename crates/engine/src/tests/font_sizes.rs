@@ -257,3 +257,61 @@ fn several_selected_paragraph_breaks_report_mixed_mark_sizes() {
     s.run("select.range", &json!({"anchor": Pos::body(0, 6), "focus": Pos::body(2, 0)})).unwrap();
     assert!(s.run("format.state", &json!({})).unwrap()["size"].is_null());
 }
+
+/// #12522: within a single run, East Asian type can differ from both Latin and complex script.
+#[test]
+fn east_asian_formatting_follows_styles_and_direct_edits_in_a_mixed_run() {
+    let mut s = Session::new(Document::from_text("A漢한بZ"));
+    let drawn = |s: &mut Session| {
+        let layout = s.layout();
+        let para = layout.pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                wordcraft_layout::Placed::Lines { para, .. } => Some(para),
+                _ => None,
+            })
+            .unwrap();
+        "A漢한بZ"
+            .char_indices()
+            .map(|(at, _)| {
+                let cluster = para.clusters.iter().find(|c| c.start == at).unwrap();
+                let style = &para.styles[cluster.style as usize];
+                (style.size, style.rc.bold, style.rc.italic)
+            })
+            .collect::<Vec<_>>()
+    };
+    let western = (12.0, false, true);
+    let complex = (16.0, true, true);
+    let inherited = (22.0, true, false);
+    let direct = (25.0, false, false);
+    s.run(
+        "styles.modify",
+        &json!({"style": "Normal", "chr": {
+            "size": western.0, "bold": western.1, "italic": western.2,
+            "sizeCs": complex.0, "boldCs": complex.1, "italicCs": complex.2
+        }}),
+    )
+    .unwrap();
+    assert_eq!(drawn(&mut s), [western, western, western, complex, western]);
+    s.run(
+        "styles.modify",
+        &json!({"style": "Normal", "chr": {
+            "sizeEa": inherited.0, "boldEa": inherited.1, "italicEa": inherited.2
+        }}),
+    )
+    .unwrap();
+    let styled = [western, inherited, inherited, complex, western];
+    assert_eq!(drawn(&mut s), styled);
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.set", &json!({"props": {"sizeEa": direct.0, "boldEa": direct.1}})).unwrap();
+    assert_eq!(drawn(&mut s), [western, direct, direct, complex, western]);
+    let state = s.run("format.state", &json!({})).unwrap();
+    assert_eq!((&state["sizeEa"], &state["boldEa"], &state["italicEa"]), (&json!(direct.0), &json!(direct.1), &json!(direct.2)));
+    // DOCX shares the Western size and emphasis with East Asian text.
+    let saved = wordcraft_docx::write(&s.doc).unwrap();
+    let mut back = Session::new(wordcraft_docx::read(&saved).unwrap());
+    assert_eq!(drawn(&mut back), [western, western, western, complex, western]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(drawn(&mut s), styled);
+}

@@ -82,8 +82,12 @@ fn min_para_font_size(
         if uses_cs {
             min_size = min_size.min(resolved.size_cs);
         }
-        let has_standard = run_text.is_empty() || run_text.chars().any(|c| !resolved.uses_complex(c));
-        if has_standard {
+        let mut standard = run_text.chars().filter(|&c| !resolved.uses_complex(c));
+        if let Some(size) = resolved.size_ea.filter(|_| !run_text.is_empty()) {
+            for c in standard {
+                min_size = min_size.min(if wordcraft_layout::para::uses_east_asian_font(c) { size } else { resolved.size });
+            }
+        } else if run_text.is_empty() || standard.next().is_some() {
             min_size = min_size.min(resolved.size);
         }
     }
@@ -354,6 +358,7 @@ fn collect_blocks_font_sizes(doc: &Document, blocks: &[Arc<wordcraft_doc::Block>
                 if !matches!(resolved.vert_align, wordcraft_doc::props::VertAlign::Superscript | wordcraft_doc::props::VertAlign::Subscript) {
                     out.push(resolved.size);
                     out.push(resolved.size_cs);
+                    out.extend(resolved.size_ea);
                 }
             }
         } else if let Some(tbl) = b.as_table() {
@@ -497,6 +502,9 @@ fn collect_blocks_font_locations(
                 if !matches!(resolved.vert_align, wordcraft_doc::props::VertAlign::Superscript | wordcraft_doc::props::VertAlign::Subscript) {
                     out.insert(format!("{block_prefix}/r{ri}/size"), resolved.size);
                     out.insert(format!("{block_prefix}/r{ri}/size_cs"), resolved.size_cs);
+                    if let Some(size) = resolved.size_ea {
+                        out.insert(format!("{block_prefix}/r{ri}/size_ea"), size);
+                    }
                 }
             }
         } else if let Some(tbl) = b.as_table() {
@@ -1132,6 +1140,21 @@ pub fn fit_one_page(s: &mut Session, v: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitting_a_page_checks_the_size_of_the_script_actually_drawn() {
+        let unreadable = |text, size, size_ea| {
+            let mut s = Session::new(Document::from_text(text));
+            s.run("select.all", &serde_json::json!({})).unwrap();
+            s.run("format.set", &serde_json::json!({"props": {"size": size, "sizeEa": size_ea}})).unwrap();
+            doc_has_unreadable_body_font(&s.doc, &LayoutOptions::default())
+        };
+        let small = MIN_COMFORTABLE_BODY_FONT_SIZE - 1.0;
+        let large = MIN_COMFORTABLE_BODY_FONT_SIZE + 1.0;
+        assert!(unreadable("A漢", large, small));
+        assert!(!unreadable("A", large, small));
+        assert!(!unreadable("한", small, large));
+    }
 
     #[test]
     fn candidate_steps_bounded_by_max_fine_steps() {

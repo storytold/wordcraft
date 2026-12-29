@@ -1,12 +1,19 @@
 use super::{Document, FaceRef, OBJ, ResolvedChar, SOFT_HYPHEN};
 
+/// Character properties used for a segment, independent of the selected font face.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScriptFormat {
+    Western,
+    Complex,
+    EastAsian,
+}
+
 /// What a piece of text is shaped as: one face, case, script formatting and direction.
 #[derive(Clone, Copy)]
 pub(super) struct SegKey {
     pub(super) face: Option<FaceRef>,
     pub(super) small: bool,
-    /// Formatted with the complex-script properties (Persian, Arabic, Hebrew…).
-    pub(super) complex: bool,
+    pub(super) script: ScriptFormat,
     /// Odd bidi level: shaped right to left.
     pub(super) rtl: bool,
     /// Fallback face keeps a Times New Roman twin's line height because Times New Roman covers the character.
@@ -17,7 +24,7 @@ impl SegKey {
     pub(super) fn same(&self, o: &SegKey) -> bool {
         self.face.map(|f| f.id()) == o.face.map(|f| f.id())
             && self.small == o.small
-            && self.complex == o.complex
+            && self.script == o.script
             && self.rtl == o.rtl
             && self.twin_height == o.twin_height
     }

@@ -75,6 +75,14 @@ pub struct ResolvedChar {
     /// `font_ea` when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_ea_theme: Option<ThemeFont>,
+    /// Absent East Asian properties follow the Western values, including size
+    /// adjustments made by layout (for example for a drop cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_ea: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold_ea: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic_ea: Option<bool>,
     pub size_cs: f32,
     pub bold_cs: bool,
     pub italic_cs: bool,
@@ -122,6 +130,9 @@ impl From<&CharProps> for ResolvedChar {
             font_cs: c.font_cs.clone().or_else(|| c.font.clone()).unwrap_or_else(|| crate::styles::UNNAMED_FONT.to_string()),
             font_ea: c.font_ea.clone(),
             font_ea_theme: c.font_ea_theme,
+            size_ea: c.size_ea.map(|s| s.clamp(1.0, 1638.0)),
+            bold_ea: c.bold_ea,
+            italic_ea: c.italic_ea,
             size_cs: c.size_cs.or(c.size).unwrap_or(crate::props::DEFAULT_FONT_SIZE).clamp(1.0, 1638.0),
             // A run marked complex script (`w:cs`) is bold and italic only by `w:bCs` and `w:iCs`:
             // Word draws Thai with `<w:b/><w:cs/>` and no `w:bCs` upright and plain (measured in
