@@ -521,12 +521,14 @@ struct Target {
 }
 
 /// What a [`Job`] found.
+#[derive(Clone)]
 struct Found {
     document: u64,
     paragraphs: Vec<FoundEdits>,
     suggest: bool,
 }
 
+#[derive(Clone)]
 struct FoundEdits {
     story: StoryRef,
     path: Path,
@@ -584,6 +586,9 @@ pub struct Corrections {
     ready: Vec<Found>,
     suggestions: Vec<Suggestion>,
     last_id: u64,
+    /// The first [`Paragraph::rev`] of a paragraph that got new ones only because its revisions
+    /// were renumbered, by those it got: nothing was edited, so what was found for it still holds.
+    renumbered: std::collections::HashMap<u64, u64>,
     /// Set by a front end that calls [`poll`]: Enter then doesn't wait for the correction.
     pub in_background: bool,
 }
@@ -601,6 +606,11 @@ impl Corrections {
 
     pub(crate) fn put_back(&mut self, waiting: Vec<Suggestion>) {
         self.suggestions = waiting;
+    }
+
+    /// `rev`, or the one it had before its paragraph's revisions were renumbered.
+    fn first_rev(&self, rev: u64) -> u64 {
+        self.renumbered.get(&rev).copied().unwrap_or(rev)
     }
 
     /// Hands `job` to the other thread. Without one (none can be made), it is done here, and
@@ -674,9 +684,18 @@ pub fn poll(s: &mut Session) {
         suggest(s, found);
     }
     if s.corrections.ready.iter().any(|f| f.document == document) {
+        let ready = s.corrections.ready.iter().filter(|f| f.document == document);
+        let jobs: Vec<Found> = if ready.clone().count() > 1 { ready.cloned().collect() } else { Vec::new() };
         // Refused in a document that can't be edited now: what was found for it is let go.
         if s.run("review.finishCorrections", &json!({})).is_err() {
             s.corrections.ready.retain(|f| f.document != document);
+            // Part of it may be editable: one job that isn't doesn't take the others with it.
+            for job in jobs {
+                s.corrections.ready.push(job);
+                if s.run("review.finishCorrections", &json!({})).is_err() {
+                    s.corrections.ready.retain(|f| f.document != document);
+                }
+            }
         }
     }
 }
@@ -732,14 +751,36 @@ impl Job {
 
 /// Where the paragraph that was at `path` with this `rev` is now, when it hasn't changed. Another
 /// one with the same text is not it: nobody asked to correct that one.
-fn find_again(doc: &Document, story: StoryRef, path: &Path, rev: u64) -> Option<Path> {
-    let same = |p: &Path| doc.para(story, p).is_some_and(|x| x.rev == rev);
+fn find_again(s: &Session, story: StoryRef, path: &Path, rev: u64) -> Option<Path> {
+    let (doc, rev) = (&s.doc, s.corrections.first_rev(rev));
+    let same = |p: &Path| doc.para(story, p).is_some_and(|x| s.corrections.first_rev(x.rev) == rev);
     if same(path) {
         return Some(path.clone());
     }
     // Paragraphs came or went above it. Two can't be told apart.
     let mut found = doc.para_paths(story).into_iter().filter(same);
     found.next().filter(|_| found.next().is_none())
+}
+
+/// [`super::changes::drop_unused_revisions`], which gives a paragraph a new [`Paragraph::rev`] when
+/// the revisions it names get other numbers. What was found for it goes on waiting.
+fn drop_unused_revisions(s: &mut Session) {
+    let c = &mut s.corrections;
+    if c.suggestions.is_empty() && c.ready.is_empty() && c.under_way == 0 {
+        c.renumbered.clear();
+        return super::changes::drop_unused_revisions(&mut s.doc);
+    }
+    let revs = |doc: &Document| -> Vec<u64> {
+        let paths = stories(doc).into_iter().flat_map(|story| doc.para_paths(story).into_iter().map(move |path| (story, path)));
+        paths.filter_map(|(story, path)| doc.para(story, &path).map(|p| p.rev)).collect()
+    };
+    let before = revs(&s.doc);
+    super::changes::drop_unused_revisions(&mut s.doc);
+    // The same paragraphs, in the same order.
+    for (old, new) in before.into_iter().zip(revs(&s.doc)).filter(|(old, new)| old != new) {
+        let first = s.corrections.first_rev(old);
+        s.corrections.renumbered.insert(new, first);
+    }
 }
 
 /// `new`, which replaces `start..end` of `para`, in pieces with the formatting each letter had: the
@@ -772,7 +813,7 @@ fn put_in(s: &mut Session, found: Found, out: &mut Outcome) -> Result<(), CmdErr
     let mut controls = Controls::default();
     for FoundEdits { story, path, rev, language, edits, left, .. } in found.paragraphs {
         out.left += left;
-        let Some(path) = find_again(&s.doc, story, &path, rev) else { continue };
+        let Some(path) = find_again(s, story, &path, rev) else { continue };
         let Some(mut para) = s.doc.para(story, &path).cloned() else { continue };
         let locked = controls.locked(&s.doc, story, &path, para.len());
         if let Some(l) = language.filter(|_| formats)
@@ -830,7 +871,7 @@ fn put_in(s: &mut Session, found: Found, out: &mut Outcome) -> Result<(), CmdErr
             }
         }
     }
-    super::changes::drop_unused_revisions(&mut s.doc);
+    drop_unused_revisions(s);
     out.corrected.reverse();
     s.clamp_selection();
     Ok(())
@@ -847,15 +888,16 @@ fn correct(s: &mut Session, places: &[(StoryRef, Path)]) -> Result<Outcome, CmdE
 /// Adds what was found to the list that waits for the person, in place of what waited for the same
 /// paragraphs. What is for a paragraph that changed since can't be taken any more, and goes.
 fn suggest(s: &mut Session, found: Found) {
-    let Session { doc, corrections: Corrections { suggestions: list, last_id, .. }, .. } = s;
+    let Session { doc, corrections: Corrections { suggestions: list, last_id, renumbered, .. }, .. } = s;
     let document = found.document;
+    let first = |rev: u64| renumbered.get(&rev).copied().unwrap_or(rev);
     let there: std::collections::HashSet<(StoryRef, u64)> = stories(doc)
         .into_iter()
-        .flat_map(|story| doc.para_paths(story).into_iter().filter_map(|path| Some((story, doc.para(story, &path)?.rev))).collect::<Vec<_>>())
+        .flat_map(|story| doc.para_paths(story).into_iter().filter_map(|path| Some((story, first(doc.para(story, &path)?.rev)))).collect::<Vec<_>>())
         .collect();
-    let again: std::collections::HashSet<(StoryRef, u64)> = found.paragraphs.iter().map(|p| (p.story, p.rev)).collect();
-    list.retain(|x| x.document != document || (there.contains(&(x.story, x.rev)) && !again.contains(&(x.story, x.rev))));
-    for p in found.paragraphs.into_iter().filter(|p| there.contains(&(p.story, p.rev))) {
+    let again: std::collections::HashSet<(StoryRef, u64)> = found.paragraphs.iter().map(|p| (p.story, first(p.rev))).collect();
+    list.retain(|x| x.document != document || (there.contains(&(x.story, first(x.rev))) && !again.contains(&(x.story, first(x.rev)))));
+    for p in found.paragraphs.into_iter().filter(|p| there.contains(&(p.story, first(p.rev)))) {
         for e in p.edits {
             if list.len() < WAITING {
                 *last_id += 1;
@@ -873,8 +915,12 @@ fn scope(s: &Session, v: &Value) -> Result<Vec<(StoryRef, Path)>, CmdError> {
             Ok(stories(&s.doc).into_iter().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |path| (st, path))).collect())
         }
         Some("selection") => {
-            let (a, b) = s.sel.ordered();
-            Ok(s.doc.para_paths(a.story).into_iter().filter(|path| *path >= a.path && *path <= b.path).map(|path| (a.story, path)).collect())
+            let whole = [s.sel.ordered()].map(|(a, b)| (a.clone(), b.clone()));
+            // Some cells of the rows, or a block: not all that is between its corners.
+            let parts = s.column_segments().unwrap_or(&whole);
+            let story = s.sel.focus.story;
+            let selected = |path: &Path| parts.iter().any(|(a, b)| a.path <= *path && *path <= b.path);
+            Ok(s.doc.para_paths(story).into_iter().filter(selected).map(|path| (story, path)).collect())
         }
         Some(_) => Err(CmdError::Params("`scope`: document|selection".into())),
     }
@@ -882,9 +928,9 @@ fn scope(s: &Session, v: &Value) -> Result<Vec<(StoryRef, Path)>, CmdError> {
 
 /// `review.correctAll`.
 pub(super) fn correct_all(s: &mut Session, v: &Value) -> CmdResult {
-    scope(s, v)?;
-    clear_all(s);
+    // Before the marks go: that moves the ends of the selection, and a block is no longer one.
     let places = scope(s, v)?;
+    clear_all(s);
     if p::bool(v, "background").unwrap_or(false) && s.corrections.in_background {
         let job = prepare(s, &places, &mut Outcome::default());
         s.corrections.start(job);
@@ -909,10 +955,10 @@ pub(super) fn finish_corrections(s: &mut Session, _: &Value) -> CmdResult {
     s.corrections.collect();
     forget_closed(s);
     let document = s.document_id();
-    let (mine, others): (Vec<Found>, Vec<Found>) = std::mem::take(&mut s.corrections.ready).into_iter().partition(|f| f.document == document);
-    s.corrections.ready = others;
     let mut out = Outcome::default();
-    for found in mine {
+    // One by one: those left are still known to wait while one goes in.
+    while let Some(at) = s.corrections.ready.iter().position(|f| f.document == document) {
+        let found = s.corrections.ready.remove(at);
         if found.suggest {
             suggest(s, found);
         } else {
@@ -948,7 +994,7 @@ pub(super) fn take_correction(s: &mut Session, v: &Value) -> CmdResult {
     // The last of a paragraph first: the places of the others hold.
     for i in wanted.into_iter().rev() {
         let x = s.corrections.suggestions.remove(i);
-        let Some(path) = find_again(&s.doc, x.story, &x.path, x.rev) else { continue };
+        let Some(path) = find_again(s, x.story, &x.path, x.rev) else { continue };
         let edit = Edit { start: x.start, end: x.end, text: x.to.clone() };
         let (story, text, rev, language) = (x.story, x.text.clone(), x.rev, x.language);
         let paragraphs = vec![FoundEdits { story, path: path.clone(), text, rev, language, edits: vec![edit], left: 0 }];
@@ -956,7 +1002,9 @@ pub(super) fn take_correction(s: &mut Session, v: &Value) -> CmdResult {
         // The other corrections of the paragraph are for the text it has now.
         let (now, rev) = s.doc.para(x.story, &path).map_or((String::new(), 0), |p| (p.text.clone(), p.rev));
         let grown = now.len() as isize - x.text.len() as isize;
-        for other in s.corrections.suggestions.iter_mut().filter(|o| o.document == x.document && o.story == x.story && o.rev == x.rev) {
+        let Corrections { suggestions, renumbered, .. } = &mut s.corrections;
+        let first = |rev: u64| renumbered.get(&rev).copied().unwrap_or(rev);
+        for other in suggestions.iter_mut().filter(|o| o.document == x.document && o.story == x.story && first(o.rev) == first(x.rev)) {
             if other.start >= x.end {
                 other.start = other.start.saturating_add_signed(grown);
                 other.end = other.end.saturating_add_signed(grown);
@@ -991,7 +1039,7 @@ fn chosen(s: &Session, v: &Value) -> Result<Vec<usize>, CmdError> {
 fn clear_all(s: &mut Session) {
     let mut sel = s.sel.clone();
     clear_marks(&mut s.doc, &mut [&mut sel.anchor, &mut sel.focus]);
-    super::changes::drop_unused_revisions(&mut s.doc);
+    drop_unused_revisions(s);
     s.sel = sel;
     s.clamp_selection();
 }
@@ -1426,6 +1474,101 @@ mod tests {
         assert_eq!(s.run("review.correctAll", &json!({"scope": "selection"})).unwrap()["corrected"], 2);
         assert!(s.column_segments().is_none());
         assert_eq!(text(&without_marks(&s.doc).unwrap()), "We received it.\nWe received it.\nWe recieved it.");
+    }
+
+    /// A table of `rows` by 2 with "We recieved it." in each cell, and the paths of its cells.
+    fn table(rows: usize) -> (Session, Vec<Path>) {
+        let mut s = session("");
+        s.run("insert.table", &json!({"rows": rows, "cols": 2})).unwrap();
+        let cells: Vec<Path> = s.doc.para_paths(StoryRef::Body).into_iter().filter(|p| p.0.len() > 1).collect();
+        for path in &cells {
+            s.doc.para_mut(StoryRef::Body, path).unwrap().insert_text(0, "We recieved it.", &CharProps::default()).unwrap();
+        }
+        s.touch();
+        (s, cells)
+    }
+
+    #[test]
+    fn only_the_selected_cells_are_corrected() {
+        let at = |path: &Path| Pos { story: StoryRef::Body, path: path.clone(), off: 0 };
+        for twice in [false, true] {
+            let (mut s, cells) = table(3);
+            // Marks left by an earlier run go first, which moves the ends of the selection.
+            if twice {
+                s.run("select.range", &json!({"anchor": at(&cells[0]), "focus": at(&cells[0])})).unwrap();
+                s.run("review.correctAll", &json!({"scope": "selection"})).unwrap();
+            }
+            s.sel = crate::Selection::caret(at(&cells[0]));
+            s.run("table.selectColumn", &json!({})).unwrap();
+            assert!(s.column_segments().is_some());
+            s.run("review.suggestCorrections", &json!({"scope": "selection"})).unwrap();
+            assert_eq!(suggestions_waiting(&s).count(), if twice { 2 } else { 3 });
+            s.run("review.correctAll", &json!({"scope": "selection"})).unwrap();
+            let clean = without_marks(&s.doc).unwrap();
+            let corrected: Vec<bool> = cells.iter().map(|p| clean.para(StoryRef::Body, p).unwrap().text.contains("received")).collect();
+            assert_eq!(corrected, [true, false, true, false, true, false], "twice: {twice}");
+        }
+    }
+
+    #[test]
+    fn a_pasted_copy_does_not_take_the_suggestion_of_its_source() {
+        let (mut s, cells) = table(1);
+        s.run("review.suggestCorrections", &json!({})).unwrap();
+        assert_eq!(suggestions_waiting(&s).count(), 2);
+        s.run("select.all", &json!({})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        assert_eq!(text(&s.doc).matches("recieved").count(), 4);
+        // Both sources change: what was found is for neither of the copies.
+        for path in &cells {
+            s.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
+            s.run("text.insert", &json!({"text": "Now ", "raw": true})).unwrap();
+        }
+        assert_eq!(s.run("review.takeCorrection", &json!({})).unwrap()["corrected"], 0);
+        assert_eq!(text(&s.doc).matches("recieved").count(), 4);
+    }
+
+    #[test]
+    fn renumbered_revisions_do_not_lose_what_waits() {
+        for background in [false, true] {
+            let mut s = session("You ate a apple.\nWe recieved it.");
+            s.sel = crate::Selection::caret(Pos::body(0, 0));
+            s.run("review.correctAll", &json!({"scope": "selection"})).unwrap();
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+            s.sel = crate::Selection::caret(Pos::body(1, 15));
+            s.run("text.insert", &json!({"text": " Good", "raw": true})).unwrap();
+            s.corrections.in_background = background;
+            s.run("review.suggestCorrections", &json!({"scope": "selection", "background": background})).unwrap();
+            let rev = |s: &Session| s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().rev;
+            let before = rev(&s);
+            s.run("review.clearCorrectionMarks", &json!({})).unwrap();
+            assert_ne!(rev(&s), before);
+            wait(&mut s);
+            assert_eq!(suggestions_waiting(&s).count(), 1, "background: {background}");
+            assert_eq!(s.run("review.takeCorrection", &json!({})).unwrap()["corrected"], 1);
+        }
+    }
+
+    #[test]
+    fn one_refused_job_does_not_lose_the_others() {
+        let mut s = session("We recieved it.\nYou ate a apple.\nWe recieved it.");
+        s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 15)})).unwrap();
+        s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+        s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+        s.corrections.in_background = true;
+        for i in [1, 0, 2] {
+            let place = [(StoryRef::Body, Path::top(i))];
+            let job = prepare(&s, &place, &mut Outcome::default());
+            s.corrections.start(job);
+        }
+        while s.corrections.under_way() {
+            s.corrections.collect();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        poll(&mut s);
+        assert_eq!(text(&without_marks(&s.doc).unwrap()), "We received it.\nYou ate a apple.\nWe recieved it.");
+        assert!(s.corrections.ready.is_empty());
     }
 
     #[test]

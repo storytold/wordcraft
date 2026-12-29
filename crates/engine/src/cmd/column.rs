@@ -218,7 +218,8 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             s.prefs.paste_adjusts_spacing = adjusts;
             r
         }
-        // A correction is for whole paragraphs, those the block goes through. Its pieces are
+        // A correction is for whole paragraphs: those the block goes through, or those of the
+        // selected cells, not of the cells between them. Its pieces are
         // places in the text as it was, so the block ends.
         "review.correctAll" | "review.finishCorrections" | "review.takeCorrection" => {
             let r = run(s, v)?;

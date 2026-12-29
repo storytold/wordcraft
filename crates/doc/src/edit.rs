@@ -2470,6 +2470,10 @@ impl Document {
             frag.box_alloc.take().warn();
             return Ok(pos.clone());
         }
+        // A copy is another paragraph than its source, which may still be here.
+        for b in &mut blocks {
+            each_para_mut(b, 0, &mut Paragraph::touch);
+        }
         let Some(dest_para) = self.para_at(pos) else {
             return Err(DocError::BadPath(pos.path.to_string()));
         };
