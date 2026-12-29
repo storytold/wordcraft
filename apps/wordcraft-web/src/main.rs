@@ -29,6 +29,8 @@ mod api;
 mod host;
 #[cfg(any(target_arch = "wasm32", test))]
 mod page_params;
+#[cfg(any(target_arch = "wasm32", test))]
+mod stored_fonts;
 #[cfg(target_arch = "wasm32")]
 mod web;
 

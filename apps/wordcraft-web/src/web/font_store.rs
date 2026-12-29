@@ -5,10 +5,14 @@
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
-use web_sys::{IdbDatabase, IdbRequest, IdbTransactionMode};
+use web_sys::{IdbDatabase, IdbKeyRange, IdbRequest, IdbTransactionMode};
+use wordcraft_fonts::UserFontError;
+
+use crate::stored_fonts;
 
 const DB_NAME: &str = "wordcraft";
 const STORE: &str = "fonts";
+const KEY_BATCH: usize = 32;
 
 fn js(e: JsValue) -> String {
     format!("{e:?}")
@@ -16,18 +20,25 @@ fn js(e: JsValue) -> String {
 
 /// Wait for an IndexedDB request; its result.
 async fn done(req: &IdbRequest) -> Result<JsValue, String> {
+    // Keep ownership of both callbacks so the one that never fires is also released.
+    let mut handlers = None;
     let promise = js_sys::Promise::new(&mut |resolve: js_sys::Function, reject: js_sys::Function| {
         let ok_req = req.clone();
-        let ok = Closure::once_into_js(move || {
+        let ok = Closure::once(move || {
             let _ = resolve.call1(&JsValue::NULL, &ok_req.result().unwrap_or(JsValue::UNDEFINED));
         });
-        let err = Closure::once_into_js(move || {
+        let err = Closure::once(move || {
             let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("IndexedDB request failed"));
         });
-        req.set_onsuccess(Some(ok.unchecked_ref()));
-        req.set_onerror(Some(err.unchecked_ref()));
+        req.set_onsuccess(Some(ok.as_ref().unchecked_ref()));
+        req.set_onerror(Some(err.as_ref().unchecked_ref()));
+        handlers = Some((ok, err));
     });
-    wasm_bindgen_futures::JsFuture::from(promise).await.map_err(js)
+    let result = wasm_bindgen_futures::JsFuture::from(promise).await.map_err(js);
+    req.set_onsuccess(None);
+    req.set_onerror(None);
+    drop(handlers);
+    result
 }
 
 /// The database, with its font store made on first use.
@@ -90,33 +101,62 @@ pub fn load_all(ctx: egui::Context) {
     wasm_bindgen_futures::spawn_local(async move {
         let r: Result<(), String> = async {
             let db = open().await?;
-            let store = db.transaction_with_str(STORE).map_err(js)?.object_store(STORE).map_err(js)?;
-            let keys = done(&store.get_all_keys().map_err(js)?).await?;
-            let values = done(&store.get_all().map_err(js)?).await?;
-            let (keys, values) = (js_sys::Array::from(&keys), js_sys::Array::from(&values));
-            for i in 0..keys.length().min(values.length()) {
-                let Some(name) = keys.get(i).as_string() else { continue };
-                let bytes = match values.get(i).dyn_into::<js_sys::Uint8Array>() {
-                    Ok(b) => b,
-                    Err(_) => {
-                        log::warn!("stored font entry {i} is not a byte array");
-                        continue;
-                    }
-                };
-                if bytes.length() as usize > wordcraft_fonts::MAX_FONT_FILE_BYTES {
-                    log::warn!("stored font {name} is too large; skipped");
-                    continue;
-                }
-                if let Err(e) = wordcraft_fonts::FontDb::global().install_font(&name, &bytes.to_vec()) {
-                    log::warn!("stored font {name} skipped: {e}");
-                }
-            }
-            Ok(())
+            stored_fonts::scan(
+                KEY_BATCH,
+                async |after| read_keys(&db, after).await,
+                async |key: &JsValue| {
+                    let Some(name) = key.as_string() else { return Ok(()) };
+                    load_one(&db, key, &name).await.map_err(str::to_owned)
+                },
+                |page, index, error| log::warn!("stored font entry {index} on page {page} skipped: {error}"),
+            )
+            .await
         }
         .await;
         if let Err(e) = r {
-            log::warn!("no stored fonts: {e}");
+            log::warn!("could not finish loading stored fonts: {e}");
         }
         ctx.request_repaint();
     });
+}
+
+/// Get a bounded page of keys, without materializing any values.
+async fn read_keys(db: &IdbDatabase, after: Option<&JsValue>) -> Result<Vec<JsValue>, String> {
+    let store = db.transaction_with_str(STORE).map_err(js)?.object_store(STORE).map_err(js)?;
+    // Advance by the actual IndexedDB key, including any non-string key we skipped.
+    let query = match after {
+        Some(key) => IdbKeyRange::lower_bound_with_open(key, true).map_err(js)?.into(),
+        None => JsValue::UNDEFINED,
+    };
+    let request = store.get_all_keys_with_key_and_limit(&query, KEY_BATCH as u32).map_err(js)?;
+    let keys = done(&request).await?.dyn_into::<js_sys::Array>().map_err(js)?;
+    Ok(keys.iter().collect())
+}
+
+/// Read one value in its own transaction so an aborted read cannot stop later fonts.
+async fn load_one(db: &IdbDatabase, key: &JsValue, name: &str) -> Result<(), &'static str> {
+    let transaction = db.transaction_with_str(STORE).map_err(|_| "could not start a read transaction")?;
+    let store = transaction.object_store(STORE).map_err(|_| "could not open the font store")?;
+    let request = store.get(key).map_err(|_| "could not request the entry")?;
+    let value = done(&request).await.map_err(|_| "could not read the entry")?;
+    let bytes = value.dyn_into::<js_sys::Uint8Array>().map_err(|_| "entry is not a byte array")?;
+    // IndexedDB materializes this value, but oversized values never get copied to Rust.
+    if bytes.length() as usize > wordcraft_fonts::MAX_FONT_FILE_BYTES {
+        return Err("file is too large");
+    }
+    wordcraft_fonts::FontDb::global().install_font(name, &bytes.to_vec()).map(|_| ()).map_err(install_error)
+}
+
+/// Log the reason without embedding file names, font metadata or arbitrary JavaScript values.
+fn install_error(error: UserFontError) -> &'static str {
+    match error {
+        UserFontError::Empty => "file is empty",
+        UserFontError::TooLarge { .. } => "file is too large",
+        UserFontError::NotAFont => "file is not a supported font",
+        UserFontError::BadWebFont(_) => "web font could not be decoded",
+        UserFontError::Unusable(_) => "font has no usable face",
+        UserFontError::AlreadyAvailable(_) => "font faces are already available",
+        UserFontError::TooMany => "added font limit reached",
+        UserFontError::NotUserFont(_) | UserFontError::RemoveFailed { .. } => "could not install the font",
+    }
 }
