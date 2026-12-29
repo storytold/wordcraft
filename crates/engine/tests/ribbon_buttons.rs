@@ -14,10 +14,8 @@ const PLUGIN: &str = "org.wordcraft.test-ribbon-macros";
 struct TempDirs;
 impl TempDirs {
     fn clear() {
-        for prefix in ["wordcraft-engine-ribbon"] {
-            let dir = std::env::temp_dir().join(format!("{}-{}", prefix, std::process::id()));
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        let dir = std::env::temp_dir().join(format!("wordcraft-engine-ribbon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 impl Drop for TempDirs {

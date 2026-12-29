@@ -103,7 +103,7 @@ pub fn track(app: &mut WordApp) {
     let cleared = app.session.doc.chat.cleared_at;
     let open = app.session.view.chat_pane;
     let st = &mut app.collab.chat;
-    let (seen_doc, seen_last, seen_cleared) = st.seen.clone();
+    let (seen_doc, _, seen_cleared) = st.seen.clone();
     if seen_doc != doc || seen_cleared != cleared {
         let switching = seen_doc != doc;
         if !switching && seen_cleared != cleared {
