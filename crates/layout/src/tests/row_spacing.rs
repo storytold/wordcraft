@@ -1698,3 +1698,211 @@ fn a_text_box_that_goes_on_keeps_its_room_in_the_cell() {
         }
     }
 }
+
+/// The lines in each frame of a text box on each page, the frames from the top down. Each frame's
+/// shape is on its page, and each line named `X` in one frame only.
+fn frames(d: &Document, laid: &DocLayout) -> Vec<Vec<String>> {
+    let (mut shown, mut placed) = (Vec::new(), 0);
+    let lines = page_lines(d, laid);
+    for (page, lines) in laid.pages.iter().zip(&lines) {
+        let mut rects: Vec<Rect> = Vec::new();
+        for it in &page.items {
+            let Placed::Object { rect, text_box, group_boxes, .. } = it else { continue };
+            rects.extend(text_box.map(|_| *rect));
+            rects.extend(group_boxes.iter().map(|(r, _)| Rect::new(rect.x + r.x, rect.y + r.y, r.w, r.h)));
+        }
+        rects.sort_by(|a, b| a.y.total_cmp(&b.y));
+        let is_shape = |it: &Placed, frame: &Rect| matches!(it, Placed::Shape { rect, .. } if near(rect.x, frame.x) && near(rect.y, frame.y) && near(rect.h, frame.h));
+        for frame in &rects {
+            let drawn = |it: &&Placed| match it {
+                Placed::Clip { items, .. } => items.iter().any(|it| is_shape(it, frame)),
+                it => is_shape(it, frame),
+            };
+            assert_eq!(page.items.iter().filter(drawn).count(), 1, "the shape of the frame at {frame:?} is on its page");
+        }
+        let inside = |frame: &Rect| {
+            let top = frame.y - page.body.y;
+            let names = lines.iter().filter(|(_, y)| *y >= top && y + LINE <= top + frame.h).map(|(name, _)| name.as_str());
+            names.filter(|name| name.starts_with(['N', 'X'])).collect::<Vec<_>>().join(" ")
+        };
+        shown.push(rects.iter().map(inside).collect::<Vec<_>>());
+        placed += lines.iter().filter(|(name, _)| name.starts_with('X')).count();
+    }
+    let framed: usize = shown.iter().flatten().map(|names| names.matches('X').count()).sum();
+    assert_eq!(framed, placed, "each line is in a frame: {shown:?}, {lines:?}");
+    shown
+}
+
+const WRAPS: [wordcraft_doc::para::Wrap; 4] = {
+    use wordcraft_doc::para::Wrap;
+    [Wrap::Square, Wrap::TopAndBottom, Wrap::InFrontOfText, Wrap::BehindText]
+};
+
+/// A row with text boxes, put by `f` in the second paragraph of its first cell, that has `room` on
+/// the first page: what is in each frame of them on each page.
+fn frames_in_split_row(mode: u32, room: f32, f: impl FnOnce(&mut Document, &wordcraft_doc::Pos)) -> (DocLayout, Vec<Vec<String>>) {
+    let (d, laid) = lay_changed(mode, Some(room), table(&[&[paras("B", 3), paras("C", 16)]]), |d| {
+        f(d, &wordcraft_doc::Pos::new(StoryRef::Body, Path(vec![1, 0, 0, 1]), 0));
+    });
+    let p = page_lines(&d, &laid);
+    assert!(p.len() == 2 && at(&p, 0, &[("B1", 648.0 - room), ("C1", 648.0 - room)]) && !p[1].is_empty(), "the row splits: {p:?}");
+    let shown = frames(&d, &laid);
+    (laid, shown)
+}
+
+/// Two lines and the frame's own margins, with a little to spare.
+const FRAME: f32 = 2.0 * LINE + 8.0;
+
+/// Linked text boxes show one story, each a part of it. Each frame stays on the page or goes on with
+/// its own part, whichever comes first and also where they overlap.
+#[test]
+fn linked_text_boxes_in_a_split_row_keep_their_own_text() {
+    use wordcraft_doc::para::Float;
+    for mode in [14, 15] {
+        for wrap in WRAPS {
+            // How far down each frame of the chain is.
+            for ys in [[4.0, 104.0], [104.0, 4.0], [4.0, 40.0], [40.0, 4.0]] {
+                // Both go on, the page ends between their ends, both stay.
+                for (room, higher, lower) in [(40.0, 1, 1), (80.0, 0, 1), (180.0, 0, 0)] {
+                    let (_, shown) = frames_in_split_row(mode, room, |d, at| {
+                        let ids = ys.map(|y| crate::tests::text_box_at(d, at, "", 60.0, FRAME, Float { wrap, y, ..Default::default() }));
+                        d.parts.get_mut(&ids[0]).expect("the first box").blocks = paras("X", 4).iter().map(Para::block).collect();
+                        d.parts.get_mut(&ids[0]).expect("the first box").body.next = Some(ids[1]);
+                    });
+                    let mut parts = ["X1 X2", "X3 X4"];
+                    if ys[0] > ys[1] {
+                        parts.swap(0, 1);
+                    }
+                    let mut expected = vec![Vec::new(), Vec::new()];
+                    expected[higher].push(parts[0]);
+                    expected[lower].push(parts[1]);
+                    assert_eq!(shown, expected, "mode {mode}, {wrap:?}, at {ys:?}, room {room}");
+                }
+            }
+        }
+    }
+}
+
+/// So does a text box in a linked one, also one that starts in the room the first frame has left below
+/// its text, so that both frames show its shape.
+#[test]
+fn a_text_box_in_linked_ones_goes_with_the_frame_around_it() {
+    use wordcraft_doc::para::{Float, Wrap};
+    for mode in [14, 15] {
+        for wrap in WRAPS {
+            for inner in [Wrap::InFrontOfText, Wrap::BehindText] {
+                // Its line has no room of its own in the first frame, where only one that comes before the frame's text shows.
+                let cut = if inner == Wrap::BehindText { "N1" } else { "" };
+                for (anchor, expected) in [(0, [vec!["N1 X1 X2", "N1"], vec!["X3 X4"]]), (2, [vec!["X1 X2", cut], vec!["N1 X3 X4", "N1"]])] {
+                    let (_, shown) = frames_in_split_row(mode, 100.0, |d, at| {
+                        let ids = [(4.0, FRAME + 9.0), (104.0, FRAME)]
+                            .map(|(y, h)| crate::tests::text_box_at(d, at, "", 60.0, h, Float { wrap, y, ..Default::default() }));
+                        let head = d.parts.get_mut(&ids[0]).expect("the first box");
+                        head.blocks = paras("X", 4).iter().map(Para::block).collect();
+                        head.body.next = Some(ids[1]);
+                        let at = wordcraft_doc::Pos::new(StoryRef::Part(ids[0]), Path(vec![anchor]), 0);
+                        let id = crate::tests::text_box_at(d, &at, "", 40.0, LINE + 8.0, Float { wrap: inner, y: 6.0, ..Default::default() });
+                        d.parts.get_mut(&id).expect("the box in it").blocks = vec![para("N", 1).block()];
+                    });
+                    assert_eq!(shown, expected, "mode {mode}, {wrap:?}, {inner:?} in {anchor}");
+                }
+            }
+        }
+    }
+}
+
+/// A group stays or goes on whole, with the text of its text boxes and its pictures, on a drawing
+/// canvas too; so it does when they are linked to each other and to one outside the group.
+#[test]
+fn a_group_with_text_boxes_in_a_split_row_keeps_all_that_is_in_it() {
+    use wordcraft_doc::para::{CanvasStyle, Float, GroupChild, ShapeKind};
+    let text_box = |d: &mut Document, blocks: Vec<Para>| {
+        let id = d.add_part(wordcraft_doc::PartKind::TextBox, blocks.iter().map(Para::block).collect());
+        let mut shape = crate::tests::picture(60.0, LINE + 8.0, Float::default());
+        if let InlineObject::Shape { kind, story, .. } = &mut shape {
+            (*kind, *story) = (ShapeKind::TextBox, Some(id));
+        }
+        (id, shape)
+    };
+    let picture = InlineObject::Image {
+        media: "picture".into(),
+        w: 60.0,
+        h: 10.0,
+        alt: String::new(),
+        float: Float::default(),
+        crop: [0.0; 4],
+        ole: None,
+        fx: Default::default(),
+    };
+    for mode in [14, 15] {
+        for wrap in WRAPS {
+            for (linked, canvas) in [(false, false), (false, true), (true, false), (true, true)] {
+                // The group is from 22 to 102 pt down, the frame outside it from 122 to 166.
+                for (room, group, other) in [(40.0, 1, 1), (80.0, 1, 1), (110.0, 0, 1), (180.0, 0, 0)] {
+                    let what = format!("mode {mode}, {wrap:?}, linked {linked}, canvas {canvas}, room {room}");
+                    let (laid, shown) = frames_in_split_row(mode, room, |d, at| {
+                        let (first, a) = text_box(d, paras("X", if linked { 4 } else { 1 }));
+                        let (second, b) = text_box(d, if linked { Vec::new() } else { vec![para("X", 2)] });
+                        let child = |y: f32, obj: InlineObject| GroupChild { x: 0.0, y, obj };
+                        let group = InlineObject::Group {
+                            w: 60.0,
+                            h: 80.0,
+                            float: Float { wrap, y: 4.0, ..Default::default() },
+                            ch_w: 60.0,
+                            ch_h: 80.0,
+                            children: vec![child(0.0, a), child(30.0, picture.clone()), child(50.0, b)],
+                            canvas: canvas.then_some(CanvasStyle { fill: None, stroke: None, stroke_width: 0.0 }),
+                        };
+                        d.insert_object(at, group, &Default::default()).map(|_| ()).expect("inserted");
+                        let third = crate::tests::text_box_at(d, at, "", 60.0, FRAME, Float { wrap, y: 104.0, ..Default::default() });
+                        if linked {
+                            d.parts.get_mut(&first).expect("the first box").body.next = Some(second);
+                            d.parts.get_mut(&second).expect("the second box").body.next = Some(third);
+                        } else {
+                            d.parts.get_mut(&third).expect("the third box").blocks = vec![para("X", 3).block(), para("X", 4).block()];
+                        }
+                    });
+                    let mut expected = vec![Vec::new(), Vec::new()];
+                    expected[group].extend(["X1", "X2"]);
+                    expected[other].push("X3 X4");
+                    assert_eq!(shown, expected, "{what}");
+                    let pictures = |page: &Page| {
+                        let is = |it: &Placed| matches!(it, Placed::Image { .. });
+                        page.items.iter().filter(|it| is(it) || matches!(it, Placed::Clip { items, .. } if items.iter().any(is))).count()
+                    };
+                    assert_eq!((pictures(&laid.pages[group]), pictures(&laid.pages[1 - group])), (1, 0), "{what}: its picture");
+                }
+            }
+        }
+    }
+}
+
+/// The rows below a raised line in a nested table move up with it, whatever a table in a text box
+/// beside them has at the same place in its own text.
+#[test]
+fn a_table_in_a_text_box_does_not_hold_back_the_rows_below_a_raised_line() {
+    use wordcraft_doc::para::{Float, Wrap};
+    for mode in [14, 15] {
+        let lay = |with_box: bool| {
+            let t = nesting(table(&[&[Vec::new()]]), table(&[&[vec![para("B", 1).before(700.0)]], &[paras("A", 1)]]));
+            let (d, laid) = lay_changed(mode, None, t, |d| {
+                if with_box {
+                    let at = wordcraft_doc::Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 1]), 0);
+                    let id = crate::tests::text_box_at(d, &at, "", 90.0, 110.0, Float { wrap: Wrap::InFrontOfText, y: -86.0, ..Default::default() });
+                    // Its second row is beside the raised line.
+                    let mut deep = table_of(60.0, &[&[paras("X", 1)], &[vec![para("X", 2)]]]);
+                    (deep.rows[1].props.height, deep.rows[1].props.height_rule) = (Some(80.0), HeightRule::AtLeast);
+                    let outer = row_of(vec![vec![Arc::new(Block::Table(deep)), para("X", 3).block()]]);
+                    d.parts.get_mut(&id).expect("the box").blocks = vec![Arc::new(Block::Table(outer)), para("X", 4).block()];
+                }
+            });
+            let mut p = page_lines(&d, &laid);
+            p.iter_mut().for_each(|lines| lines.retain(|(name, _)| !name.starts_with('X')));
+            p
+        };
+        let alone = lay(false);
+        assert!(at(&alone, 0, &[("B1", 630.0)]) && at(&alone, 1, &[("A1", 0.0), ("E1", LINE)]), "mode {mode}: {alone:?}");
+        let beside = lay(true);
+        assert!(at(&beside, 0, &[("B1", 630.0)]) && at(&beside, 1, &[("A1", 0.0), ("E1", LINE)]), "mode {mode}: {beside:?}");
+    }
+}

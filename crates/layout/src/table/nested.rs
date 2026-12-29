@@ -53,8 +53,8 @@ impl ParaSpacing {
 }
 
 /// The item among `items` each of them goes with: a paragraph's shading and borders with its lines
-/// (`edges`), a cell's with its area, a shape with its object, and all that is in a text box with the
-/// outermost object around it. The others go with themselves, or with the item before them when
+/// (`edges`), a cell's with its area, a shape or picture with its object, and all that is in a text box
+/// with the outermost object around it. The others go with themselves, or with the item before them when
 /// there is no telling.
 pub(super) fn owners(items: &[Placed], edges: &[Option<(usize, ParaEdge)>]) -> Vec<usize> {
     let objects = Objects::of(items);
@@ -67,7 +67,8 @@ pub(super) fn owners(items: &[Placed], edges: &[Option<(usize, ParaEdge)>]) -> V
         let edge = edges.get(i).copied().flatten().map(|(text, _)| text);
         let owner = match it {
             _ if edge.is_some() => edge,
-            Placed::Lines { .. } | Placed::Image { .. } | Placed::Graphic { .. } | Placed::Object { .. } => Some(i),
+            Placed::Lines { .. } | Placed::Object { .. } => Some(i),
+            Placed::Image { .. } | Placed::Graphic { .. } => objects.drawn_by(i).or(Some(i)),
             Placed::Cell { .. } => {
                 areas.open(items, i);
                 Some(i)
@@ -76,9 +77,9 @@ pub(super) fn owners(items: &[Placed], edges: &[Option<(usize, ParaEdge)>]) -> V
             Placed::Clip { rect, .. } => match super::pictured_table(it) {
                 Some(table) => areas.of_table(items, rect, table),
                 // A drawing canvas's members, right after the canvas.
-                None => i.checked_sub(1).and_then(|k| objects.drawn_by(items.get(k)?)),
+                None => i.checked_sub(1).and_then(|k| objects.drawn_by(k)),
             },
-            Placed::Shape { .. } => objects.drawn_by(it),
+            Placed::Shape { .. } => objects.drawn_by(i),
             Placed::Rule { .. } => cell,
         };
         cell = match it {
@@ -100,54 +101,73 @@ pub(super) fn owners(items: &[Placed], edges: &[Option<(usize, ParaEdge)>]) -> V
         .collect()
 }
 
-/// The objects among some items.
-struct Objects<'a> {
-    /// Each by where it is in the text.
-    at: HashMap<(StoryRef, &'a [u32], usize), usize>,
-    /// Each by the stories of the text boxes it shows.
-    boxes: HashMap<u32, usize>,
+/// The objects among some items. Neither a text box's story nor an object's place in the text tells
+/// one: linked text boxes all show the first one's story, and an object in that story can be in two of
+/// them. The order does: an object comes after what draws it, and what is in its text boxes after both,
+/// or for one behind the text between them.
+struct Objects {
+    /// For each item that draws an object, and for the object itself, where that is.
+    drawn: Vec<Option<usize>>,
+    /// By the story shown, the last first: where the content of each object's text boxes starts, right
+    /// after this item, and the object.
+    boxes: HashMap<u32, Vec<(usize, usize)>>,
 }
 
-impl<'a> Objects<'a> {
-    fn of(items: &'a [Placed]) -> Self {
-        let (mut at, mut boxes) = (HashMap::new(), HashMap::new());
-        for (i, it) in items.iter().enumerate() {
-            if let Placed::Object { story, path, off, text_box, group_boxes, .. } = it {
-                at.insert((*story, path.0.as_slice(), *off), i);
-                boxes.extend(text_box.iter().copied().chain(group_boxes.iter().map(|(_, id)| *id)).map(|id| (id, i)));
+impl Objects {
+    fn of(items: &[Placed]) -> Self {
+        let mut found = Objects { drawn: vec![None; items.len()], boxes: HashMap::new() };
+        // From the last: the object an item draws is the next one at its place in the text.
+        let mut next: HashMap<(StoryRef, &[u32], usize), usize> = HashMap::new();
+        for (i, it) in items.iter().enumerate().rev() {
+            let (at, own) = match it {
+                Placed::Object { story, path, off, .. } => ((*story, path.0.as_slice(), *off), true),
+                Placed::Image { story, path, off, .. } | Placed::Graphic { story, path, off, .. } => ((*story, path.0.as_slice(), *off), false),
+                Placed::Shape { object: Some(pos), .. } => ((pos.story, pos.path.0.as_slice(), pos.off), false),
+                _ => continue,
+            };
+            if own {
+                next.insert(at, i);
+            }
+            let Some(&object) = next.get(&at) else { continue };
+            // Only the last of a group's members has the content after it.
+            let last = found.drawn_by(i + 1) != Some(object);
+            if let Some(slot) = found.drawn.get_mut(i) {
+                *slot = Some(object);
+            }
+            let Some(Placed::Object { text_box, group_boxes, wrap, .. }) = items.get(object) else { continue };
+            if last && own != (*wrap == Wrap::BehindText) {
+                for id in text_box.iter().chain(group_boxes.iter().map(|(_, id)| id)) {
+                    found.boxes.entry(*id).or_default().push((i, object));
+                }
             }
         }
-        Objects { at, boxes }
+        found
     }
 
-    /// The object the shape `it` draws.
-    fn drawn_by(&self, it: &Placed) -> Option<usize> {
-        let Placed::Shape { object: Some(pos), .. } = it else { return None };
-        self.at.get(&(pos.story, pos.path.0.as_slice(), pos.off)).copied()
+    /// The object the item `i` draws.
+    fn drawn_by(&self, i: usize) -> Option<usize> {
+        self.drawn.get(i).copied().flatten()
     }
 
     /// The outermost object whose text box the item `i` is in, or that item.
     fn around(&self, items: &[Placed], mut i: usize) -> usize {
-        // No more of them than there are boxes.
-        for _ in 0..self.boxes.len() {
-            let story = match items.get(i) {
-                Some(
-                    Placed::Lines { story, .. }
-                    | Placed::Image { story, .. }
-                    | Placed::Graphic { story, .. }
-                    | Placed::Object { story, .. }
-                    | Placed::Cell { story, .. },
-                ) => *story,
-                _ => return i,
-            };
-            let StoryRef::Part(id) = story else { return i };
-            let Some(&object) = self.boxes.get(&id) else { return i };
-            i = object;
+        // Each box starts before what is in it, so this ends.
+        let mut at = i;
+        while let Some(
+            Placed::Lines { story: StoryRef::Part(id), .. }
+            | Placed::Image { story: StoryRef::Part(id), .. }
+            | Placed::Graphic { story: StoryRef::Part(id), .. }
+            | Placed::Object { story: StoryRef::Part(id), .. }
+            | Placed::Cell { story: StoryRef::Part(id), .. },
+        ) = items.get(i)
+        {
+            let before = |boxes: &Vec<(usize, usize)>| boxes.get(boxes.partition_point(|(start, _)| *start >= at)).copied();
+            let Some((start, object)) = self.boxes.get(id).and_then(before) else { break };
+            (at, i) = (start, object);
         }
         i
     }
 }
-
 /// The cells found so far from the last of some items on, by their areas: those just as big in the
 /// order found, so one before those in it. Each with whether its shading is still to be found.
 #[derive(Default)]
@@ -548,7 +568,8 @@ impl Raised {
         }
         let (Some(depth), Some(row), Some(its_row)) = (at.checked_sub(own + 3), self.path.get(at), path.get(at)) else { return true };
         // One in another row is beside the line when a cell is merged down.
-        let runs = |((_, table, r), _): &(NestedKey, usize)| path.starts_with(&table.0) && table.0.len() == at && *r == *its_row as usize;
+        let runs =
+            |((s, table, r), _): &(NestedKey, usize)| *s == story && path.starts_with(&table.0) && table.0.len() == at && *r == *its_row as usize;
         !(depth % 3 == 1 || (depth % 3 == 0 && (its_row < row || through.iter().any(runs))))
     }
 
