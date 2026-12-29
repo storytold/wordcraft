@@ -76,6 +76,24 @@ impl SpoolBackend for Fake {
     }
 }
 
+/// A rejected job must not refresh fields in the live document.
+#[test]
+fn custom_print_margins_reject_before_updating_fields() {
+    let fake = Fake::accepting();
+    let mut app = app_over(&fake);
+    choose_queue(&mut app, json!({}));
+    app.ui.update_fields_before_print = true;
+    app.run("insert.field", json!({"instr":"DOCPROPERTY Title","result":"stale"})).unwrap();
+    app.session.doc.core.title = "Updated report".into();
+    let before = serde_json::to_value(&app.session.doc).unwrap();
+    let job = json!({"customMarginsCm":{"top":1,"bottom":1,"left":30,"right":1}});
+    assert!(app.run("ui.printSubmit", job).is_err());
+    assert_eq!(fake.jobs(), 0);
+    assert_eq!(serde_json::to_value(&app.session.doc).unwrap(), before);
+    app.run("references.updateFields", json!({"all":true})).unwrap();
+    assert_ne!(serde_json::to_value(&app.session.doc).unwrap(), before);
+}
+
 /// A page made reachable by custom margins can be submitted to the native spooler.
 #[test]
 fn custom_print_margins_apply_before_native_page_selection() {

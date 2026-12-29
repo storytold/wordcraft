@@ -426,6 +426,8 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         // the copies twice, and duplex could put the end of one copy behind the next.
         object.insert("copies".into(), json!(1));
     }
+    // Field updates edit the live document, so reject invalid job margins first.
+    wordcraft_engine::print::PrintMargins::read(&pdf_params, &app.session.doc).map_err(|e| e.to_string())?;
     if app.ui.update_fields_before_print
         && let Err(error) = app.session.run("references.updateFields", &json!({"all": true}))
     {

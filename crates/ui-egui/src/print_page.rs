@@ -428,24 +428,24 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: Option<&DocLayout>, hide_messag
     if margin_controls(ui, sheet, &app.session) {
         sheet.preview = 0;
         ui.ctx().request_repaint();
-        return;
-    }
-    let Some(lay) = lay else {
+    } else if let Some(lay) = lay {
+        let total = lay.pages.len();
+        let current = app.session.current_pages(lay);
+        match wordcraft_engine::print::plan(&app.print.settings.params(), total, current) {
+            Ok(plan) => {
+                let msg = crate::i18n::fmt(
+                    tl!("{count} of {total} pages will print"),
+                    &[("count", &plan.chosen.to_string()), ("total", &total.to_string())],
+                );
+                // Production's count is dim, a note under the choices rather than one of them.
+                Text::new(msg).shade(Shade::Muted).show(ui);
+            }
+            Err(e) => {
+                Text::new(e.to_string()).tone(Tone::Bad).show(ui);
+            }
+        }
+    } else {
         Text::new(tl!("Reduce the print margins to leave room for text in every section.")).tone(Tone::Bad).show(ui);
-        return;
-    };
-    let total = lay.pages.len();
-    let current = app.session.current_pages(lay);
-    match wordcraft_engine::print::plan(&app.print.settings.params(), total, current) {
-        Ok(plan) => {
-            let msg =
-                crate::i18n::fmt(tl!("{count} of {total} pages will print"), &[("count", &plan.chosen.to_string()), ("total", &total.to_string())]);
-            // Production's count is dim, a note under the choices rather than one of them.
-            Text::new(msg).shade(Shade::Muted).show(ui);
-        }
-        Err(e) => {
-            Text::new(e.to_string()).tone(Tone::Bad).show(ui);
-        }
     }
     // A rule sets the export formats apart from the print settings, as production's.
     Divider::horizontal().show(ui);

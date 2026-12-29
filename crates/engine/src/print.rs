@@ -37,7 +37,21 @@ impl PrintMargins {
             .map_err(|_| CmdError::Params("customMarginsCm requires top, bottom, left and right in centimetres".into()))?;
         let [t, b, l, r] = margins.points();
         if ![margins.top, margins.bottom, margins.left, margins.right].iter().all(|x| x.is_finite() && *x >= 0.0)
-            || !doc.sections().iter().all(|(_, s)| crate::cmd::page::margins_fit((s.page_w, s.page_h), (t, b, l, r), s.gutter))
+            || !doc.sections().iter().all(|&(_, s)| {
+                if !crate::cmd::page::margins_fit((s.page_w, s.page_h), (t, b, l, r), s.gutter) {
+                    return false;
+                }
+                if s.columns.count == 1 && s.columns.widths.is_empty() {
+                    return true;
+                }
+                // Fixed widths and minimum column widths can overflow even when the page
+                // has room for text. Check both edges since RTL columns grow leftwards.
+                let mut section = s.clone();
+                section.margin_left = l;
+                section.margin_right = r;
+                let width = section.text_width();
+                section.column_boxes().iter().all(|&(x, w)| x >= -0.01 && x + w <= width + 0.01)
+            })
         {
             return Err(CmdError::Params(crate::cmd::page::MARGINS_DONT_FIT.into()));
         }
@@ -355,6 +369,20 @@ mod tests {
         assert!(count > s.print_pdf(&json!({})).unwrap().1.chosen);
         assert_eq!(s.print_job_pdf(&job).unwrap().1.chosen, count);
         assert_eq!((s.rev(), s.dirty, serde_json::to_value(&s.doc).unwrap()), before);
+    }
+
+    #[test]
+    fn custom_print_margins_keep_columns_inside_the_text_area() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("two columns"));
+        s.run("layout.columns", &json!({"preset":"left"})).unwrap();
+        let job = |left: f64| json!({"customMarginsCm":{"top":2.54,"bottom":2.54,"left":left,"right":1.0}});
+        for rtl in [false, true] {
+            s.doc.last_section.rtl = rtl;
+            assert!(s.print_document(&job(10.0)).is_err());
+            assert!(s.print_document(&job(1.0)).is_ok());
+        }
+        s.run("layout.columns", &json!({"count":2})).unwrap();
+        assert!(s.print_document(&job(10.0)).is_ok());
     }
 
     #[test]

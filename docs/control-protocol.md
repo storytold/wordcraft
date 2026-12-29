@@ -336,7 +336,11 @@ margins in centimetres for all sections. Set it to `null` to restore each sectio
 own margins. The document and its undo history stay unchanged. Specify the same
 object on `ui.printSubmit`, `ui.print` or `file.printPdf` to paginate with those
 margins before selecting pages and scaling to paper. All four values must be
-nonnegative and leave room for text in every section, including the gutter.
+nonnegative and leave room for text in every section, including the gutter and all
+columns. An override cannot shrink fixed-width columns to fit. Before submitting
+to an older build, check that `engine.commands` lists `customMarginsCm` for the
+chosen command. Older builds may silently ignore this option and print different
+content for the same page numbers.
 
 `engine.commands {"search":"print"}` lists the engine print commands and the app-owned
 `ui.printSettings`, `ui.printSubmit`, and legacy `ui.print` alias, with current enablement
