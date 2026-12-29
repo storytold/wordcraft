@@ -2,13 +2,13 @@
 //! encoding the bytes look like (GBK/GB18030, Big5, Shift_JIS, EUC-KR, Windows code pages…;
 //! #778), Windows-1252 when nothing fits better.
 //! Export writes UTF-8 with CRLF line ends; list paragraphs get their label and a tab, table
-//! cells are separated by tabs.
+//! cells are separated by tabs; footnotes and endnotes follow the text as `[mark] note`.
 
 use wordcraft_doc::{Document, Paragraph, para_block};
 
 pub use wordcraft_doc::encoding::cp1252;
 
-use crate::model::{FBlock, ListCounter, flow_paras, from_doc};
+use crate::model::{FBlock, FlowOpts, Fmt, Inline, ListCounter, from_doc_with, part_flow};
 
 #[cfg(test)]
 mod legacy_oracle_tests;
@@ -160,12 +160,53 @@ fn blocks_text(blocks: &[FBlock], starts: &[bool], out: &mut Vec<String>, lists:
     }
 }
 
-/// UTF-8 text, CRLF line ends; a page break is a form feed and a column break U+000E.
+/// A note's text on one line: its paragraphs and cells apart by a space.
+fn note_text(blocks: &[FBlock]) -> String {
+    let mut lines = Vec::new();
+    blocks_text(blocks, &[], &mut lines, &mut ListCounter::default(), 1);
+    let text = lines.join(" ").replace('\u{000E}', " ");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Puts the mark of each note reference in the text as `[mark]` and adds its `[mark] note` line to
+/// `notes`. Footnotes and endnotes share one numbering, so no two automatic marks are the same; a
+/// custom mark takes a number too, as in the layout.
+fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>) {
+    for b in blocks {
+        match b {
+            FBlock::Para(p) => {
+                for i in &mut p.inlines {
+                    if let Inline::Note { custom, blocks, .. } = i {
+                        // A reference whose note isn't in the document (a copied fragment has only
+                        // the body) has no text to show: it leaves no mark and no note.
+                        let mark = if blocks.is_empty() {
+                            String::new()
+                        } else {
+                            let mark = if custom.is_empty() { format!("[{}]", notes.len() + 1) } else { format!("[{custom}]") };
+                            notes.push(format!("{mark} {}", note_text(blocks)));
+                            mark
+                        };
+                        *i = Inline::Text(mark, Fmt::default());
+                    }
+                }
+            }
+            FBlock::Table(t) => {
+                for c in t.rows.iter_mut().flatten().filter(|c| !c.covered) {
+                    mark_notes(&mut c.blocks, notes);
+                }
+            }
+        }
+    }
+}
+
+/// UTF-8 text, CRLF line ends; a page break is a form feed and a column break U+000E. The notes
+/// follow the text after an empty line.
 pub fn export(doc: &Document) -> Vec<u8> {
     let Ok(shared) = wordcraft_docx::to_shared_model(doc) else {
         return Vec::new();
     };
-    let flow = from_doc(&shared);
+    let opts = FlowOpts { notes: true, ..Default::default() };
+    let mut flow = from_doc_with(&shared, opts);
     // The flow splits a paragraph at each page break inside it, the same as two paragraphs with a
     // break starting the second: which flow paragraphs start one of the document's tells them apart.
     let starts: Vec<bool> = shared
@@ -173,22 +214,28 @@ pub fn export(doc: &Document) -> Vec<u8> {
         .iter()
         .flat_map(|b| {
             let pieces = match &**b {
-                craft_wordmodel::Block::Para(p) => flow_paras(&shared, p).len().max(1),
+                craft_wordmodel::Block::Para(_) => part_flow(&shared, &vec![b.clone()], opts).len().max(1),
                 craft_wordmodel::Block::Table(_) => 1,
             };
             std::iter::once(true).chain(std::iter::repeat_n(false, pieces - 1))
         })
         .collect();
     let starts = if starts.len() == flow.blocks.len() { starts } else { Vec::new() };
+    let mut notes = Vec::new();
+    mark_notes(&mut flow.blocks, &mut notes);
     let mut lines = Vec::new();
     blocks_text(&flow.blocks, &starts, &mut lines, &mut ListCounter::default(), 0);
+    if !notes.is_empty() {
+        lines.push(String::new());
+        lines.extend(notes);
+    }
     lines.join("\r\n").into_bytes()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Cell, Fmt, Para};
+    use crate::model::{Cell, Para};
     use wordcraft_doc::para::{COLUMN_BREAK, LINE_BREAK, PAGE_BREAK};
     use wordcraft_doc::{Block, CharProps, Paragraph, SectionProps, Table, para_block};
 

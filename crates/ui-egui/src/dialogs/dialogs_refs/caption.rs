@@ -20,7 +20,7 @@ use crate::dialogs::host::{Asks, ChildAnswer, Filed, WordForm, open_form};
 use egui::Ui;
 
 /// The body action that deletes the form's label from the preferences.
-const DELETE_LABEL: u32 = 1;
+pub(super) const DELETE_LABEL: u32 = 1;
 
 /// The Caption dialog's fields.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -42,6 +42,9 @@ pub struct CaptionForm {
     pub separator: String,
     #[serde(skip)]
     preview: Option<CaptionPreview>,
+    /// Custom labels that Delete Label took off the form and that the preferences have yet to drop.
+    #[serde(skip)]
+    pub(super) deleted: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +81,7 @@ impl CaptionForm {
             chapter_level: 1,
             separator: "-".into(),
             preview: None,
+            deleted: Vec::new(),
         }
     }
 
@@ -204,7 +208,7 @@ impl WordForm for CaptionForm {
         let custom = !BUILT_IN_LABELS.contains(&self.label.as_str());
         if Button::new(Label::from(tl!("Delete Label").to_string())).enabled(custom).show(ui).clicked() {
             self.labels.retain(|l| *l != self.label);
-            self.label = "Figure".into();
+            self.deleted.push(std::mem::replace(&mut self.label, "Figure".into()));
             asks.push(Asks::Act(DELETE_LABEL));
         }
         if Button::new(Label::from(tl!("Numbering…").to_string())).show(ui).clicked() {
@@ -237,11 +241,15 @@ impl WordForm for CaptionForm {
     }
 
     /// Every preference write of the Caption dialog: the last label after OK, and the custom labels
-    /// the form no longer lists after Delete Label.
+    /// the form deleted with Delete Label (a label another WordCraft process added since the form
+    /// opened stays).
     fn applied(&mut self, app: &mut WordApp, filed: Filed, _outcome: Result<&[Value], &str>) {
         match filed {
             Filed::Ok => app.ui.last_caption_label = self.label.clone(),
-            Filed::Act(DELETE_LABEL) => app.ui.caption_labels.retain(|l| self.labels.contains(l)),
+            Filed::Act(DELETE_LABEL) => {
+                let gone = std::mem::take(&mut self.deleted);
+                app.ui.caption_labels.retain(|l| !gone.contains(l));
+            }
             _ => {}
         }
     }

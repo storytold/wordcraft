@@ -394,7 +394,8 @@ pub(crate) fn vector_for(cache: &VectorCache, doc: &Document, key: &str) -> Opti
     }
     let v = build_vector(bytes).map(Arc::new);
     if v.is_none() {
-        log::warn!("picture `{key}` is a metafile that could not be read");
+        // The key comes from the document: quoted and escaped, it stays one log record.
+        log::warn!("picture {key:?} is a metafile that could not be read");
     }
     let size = v.as_ref().map_or(0, |v| v.bytes());
     // Room for this parse comes first from the placements other drawings keep, then from their
@@ -1483,5 +1484,17 @@ mod tests {
             assert_eq!(finer.join().unwrap().width(), 32);
         });
         assert_eq!(decodes(src) - before, 1, "the finer request shares the original full decode");
+    }
+
+    #[test]
+    fn unreadable_metafile_warning_escapes_the_media_key() {
+        let key = "bad.wmf\nERROR forged record";
+        let mut doc = Document::new();
+        // The signature of a metafile with nothing after it: recognised, but it does not parse.
+        doc.media.insert(key.to_string(), Arc::new(vec![0xD7, 0xCD, 0xC6, 0x9A]));
+        let cache = Mutex::new(MediaCache::default());
+        let (vector, lines) = crate::test_log::warnings(|| vector_for(&cache, &doc, key));
+        assert!(vector.is_none());
+        assert_eq!(lines, [r#"picture "bad.wmf\nERROR forged record" is a metafile that could not be read"#]);
     }
 }
