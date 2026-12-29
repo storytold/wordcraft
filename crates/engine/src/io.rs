@@ -156,6 +156,16 @@ impl DocumentFile {
     #[cfg(unix)]
     fn held(file: std::fs::File, meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
+        // A live writer prevents execution on Linux. Downgrade through the
+        // descriptor itself, never through the potentially replaced filename.
+        #[cfg(target_os = "linux")]
+        let file = {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            // Without procfs, retain the original handle rather than lose the
+            // only reference to an unlinked document.
+            std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap_or(file)
+        };
         Self { stamp: FileStamp::of(meta), source: Some(SourceFile { _handle: file, id: (meta.dev(), meta.ino()) }) }
     }
 
@@ -1729,6 +1739,8 @@ fn export_copy_uses_the_handle_that_read_or_wrote_the_document() {
         assert_eq!(file_stamp(&path), Some(document.stamp));
         let id = document.source.unwrap();
         assert_eq!(id.id, crate::file_access::file_identity(&alias).unwrap());
+        #[cfg(target_os = "linux")]
+        assert!(rustix::fs::fcntl_getfl(&id._handle).unwrap().contains(rustix::fs::OFlags::PATH));
         assert!(check_export_target(Some((&path, Some(id.id))), &alias).is_err());
     }
 }
