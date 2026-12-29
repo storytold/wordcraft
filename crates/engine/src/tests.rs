@@ -19620,6 +19620,50 @@ fn verified_native_data_compares_across_chunks_and_rejects_replacement() {
     assert!(crate::io::verify_native_data(&file, &data).is_none());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn export_copy_keeps_distinct_missing_names() {
+    let temp = ExportTestDir::new("case");
+    let source = temp.0.join("Report.txt");
+    let copy = temp.0.join("report.txt");
+    std::fs::write(&source, "saved").unwrap();
+    if copy.exists() {
+        return;
+    }
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "file.open", json!({"path": source}));
+    std::fs::remove_file(&source).unwrap();
+    run(&mut s, "file.saveAs", json!({"path": copy, "copy": true}));
+    assert!(copy.exists() && !source.exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn export_copy_preserves_the_last_link_after_unlink() {
+    for ext in ["docx", "txt"] {
+        let temp = ExportTestDir::new("last-link");
+        let original = temp.0.join(format!("draft.{ext}"));
+        let alias = temp.0.join("last.pdf");
+        let other = temp.0.join("other.txt");
+        let mut saved = Session::new(wordcraft_doc::Document::new());
+        run(&mut saved, "text.insert", json!({"text": "original"}));
+        run(&mut saved, "file.save", json!({"path": original}));
+        let mut opened = Session::new(wordcraft_doc::Document::new());
+        run(&mut opened, "file.open", json!({"path": original}));
+        let bytes = std::fs::read(&original).unwrap();
+        std::fs::hard_link(&original, &alias).unwrap();
+        std::fs::write(&other, b"unrelated").unwrap();
+        std::fs::remove_file(&original).unwrap();
+        for s in [Some(&mut opened), (ext == "docx").then_some(&mut saved)].into_iter().flatten() {
+            run(s, "text.insert", json!({"text": " revised"}));
+            assert!(s.run("file.exportPdf", &json!({"path": alias})).unwrap_err().to_string().contains("working document"));
+            assert_eq!(std::fs::read(&alias).unwrap(), bytes);
+            run(s, "file.saveAs", json!({"path": other, "copy": true}));
+            assert!(s.dirty);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn an_export_copy_cannot_replace_the_working_document_or_an_alias() {
