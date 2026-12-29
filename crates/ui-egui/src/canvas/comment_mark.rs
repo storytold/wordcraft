@@ -1,4 +1,4 @@
-//! The live outline for the text of the selected comment: its balloon's, or its card's in the Comments pane.
+//! Outline the text of a hovered or selected comment in the margin or Comments pane.
 
 use craft::behavior::{Input, Metrics, Sense};
 use craft::pages::ui::PageBody;
@@ -15,10 +15,10 @@ use crate::i18n;
 /// neighbouring word, so the point must also lie in the range drawn on this page.
 pub(super) fn tip(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32, pos: &Pos) -> Option<String> {
     let session = &app.session;
-    if !session.view.show_markup || !session.prefs.markup.comments || session.doc.comments.is_empty() {
+    let doc = page_doc(app);
+    if !session.view.show_markup || !session.prefs.markup.comments || doc.comments.is_empty() {
         return None;
     }
-    let doc = &session.doc;
     let para = doc.para_at(pos)?;
     if para.objects.is_empty() {
         return None;
@@ -65,8 +65,10 @@ fn selected(app: &WordApp) -> Option<(u32, Pos)> {
     if !session.view.show_markup || !session.prefs.markup.comments {
         return None;
     }
-    if session.balloons_shown() {
-        return Some((app.canvas.selected_balloon()?, session.sel.focus.clone()));
+    if session.balloons_shown()
+        && let Some(id) = app.canvas.selected_balloon()
+    {
+        return Some((id, session.sel.focus.clone()));
     }
     let (document, id) = app.canvas.pane_comment?;
     if !session.view.comments_pane || document != session.document_id() {
@@ -127,7 +129,8 @@ fn span(app: &WordApp, target: Option<(u32, Pos)>) -> Option<(&Document, Pos, Po
     Some((doc, start, end))
 }
 
-/// A hover previews the card's text without changing the selection or the spoken feedback.
+/// Preview a hovered card with a complete range. Otherwise outline the selected
+/// balloon or pane card. Only selection changes trigger an announcement.
 pub(super) fn ranges(app: &WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
     let session = &app.session;
     let hovered = app
@@ -136,7 +139,8 @@ pub(super) fn ranges(app: &WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft
         .filter(|(doc, _)| *doc == session.document_id() && session.view.show_markup && session.prefs.markup.comments)
         .filter(|_| session.balloons_shown() || session.view.comments_pane)
         .and_then(|(_, id)| anchor(session, id));
-    span(app, hovered).or_else(|| span(app, selected(app)))
+    span(app, hovered)
+        .or_else(|| span(app, selected(app)))
         .map(|(doc, start, end)| layout.selection_rects(doc, &start, &end, session.page_hint))
         .unwrap_or_default()
 }
@@ -299,6 +303,9 @@ mod tests {
         assert_eq!(expected.len(), 1);
         assert_ne!(expected, before, "the displayed word moved away from the original outline");
         assert_eq!(ranges(&app, &preview), expected, "only the relocated comment range is outlined");
+        let (page, rect) = expected[0];
+        let text = tip(&app, &preview, page, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, &moved).unwrap();
+        assert!(text.contains("Amber comment"));
         assert_eq!(app.canvas.selected_balloon(), Some(id));
         assert_eq!(app.session.sel.focus, anchor);
         assert_eq!(app.session.rev(), revision);

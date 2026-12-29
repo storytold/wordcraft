@@ -503,8 +503,12 @@ impl WordApp {
             self.backstage_state.clear_errors();
             self.export_error.clear();
         }
+        let picked = (self.canvas.selected_balloon(), self.canvas.pane_comment);
+        self.canvas.comment_hit = None;
         let regions = self.paint_window(ui);
         if !moved(self) {
+            let changed = picked != (self.canvas.selected_balloon(), self.canvas.pane_comment);
+            self.canvas.finish_comment_hover(ui, changed);
             self.show_overlays(ui, &ctx, &regions);
         }
         // Last in the pass: the Escape that nothing in the window took.
