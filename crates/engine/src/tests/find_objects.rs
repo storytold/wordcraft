@@ -424,3 +424,50 @@ fn a_field_copy_is_not_left_open_across_the_end_of_a_field_from_outside() {
     assert_eq!(fields_around(&s, 'c'), 0, "{:?}", written(&s));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "bbc");
 }
+
+/// "abc" in a content control (`whole`) or with one around "ab", and "b" (`whole`) or "bc" the
+/// result of a field: the field is inside the control, or starts in it and ends behind it.
+fn field_and_control(whole: bool) -> Session {
+    let mut s = Session::new(Document::from_text("abc"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, if whole { 3 } else { 2 })}));
+    run(&mut s, "developer.richText", json!({}));
+    let p = s.doc.body[0].as_para().unwrap();
+    let (b, end) = (p.text.find('b').unwrap(), if whole { p.text.find('c').unwrap() } else { p.text.len() });
+    for (off, instr) in [(end, None), (b, Some("F"))] {
+        s.doc.insert_object(&Pos::body(0, off), field_end(instr), &Default::default()).unwrap();
+    }
+    s
+}
+
+#[test]
+fn a_field_copy_is_not_left_open_across_the_end_of_a_content_control() {
+    // The replacement has the field start, the control start, the field start again, the control
+    // end and the field end twice: the second copy of the field would start in the control and
+    // end behind it.
+    let mut s = field_and_control(true);
+    let find = "(\u{FFFC})a(\u{FFFC})b(\u{FFFC})c(\u{FFFC})";
+    assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": find, "with": "$2$1$2$4$3$3", "regex": true}))["replaced"], 1);
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    assert_eq!(ranges.len(), 1);
+    let p = s.doc.body[0].as_para().unwrap();
+    let inside =
+        |o: &InlineObject| p.objects_with_offsets().filter(|(off, x)| (ranges[0].start.off..ranges[0].end.off).contains(off) && *x == o).count();
+    let starts = p
+        .objects_with_offsets()
+        .filter(|(off, o)| (ranges[0].start.off..ranges[0].end.off).contains(off) && matches!(o, InlineObject::FieldStart { .. }))
+        .count();
+    assert_eq!(starts, inside(&InlineObject::FieldEnd), "{:?}", written(&s));
+    assert_eq!(field_ends(&s), [Some("F".to_string()), None], "the first copy is whole");
+}
+
+#[test]
+fn a_field_that_ends_behind_its_content_control_is_put_back_as_found() {
+    // The field starts in the content control and ends behind it: put back in the order they
+    // have, the four ends are as the document had them.
+    for way in [Way::All, Way::Each] {
+        let mut s = field_and_control(false);
+        let before = (written(&s).to_string(), objects(&s));
+        assert_eq!(replace(&mut s, way, "\u{FFFC}a\u{FFFC}b\u{FFFC}c\u{FFFC}", "$0", "regex"), (1, 0), "{way:?}");
+        assert_eq!((written(&s).to_string(), objects(&s)), before, "{way:?}");
+    }
+}

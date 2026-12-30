@@ -86,12 +86,14 @@ fn closes_in_turn(nested: &[&Pos], starts: &BTreeMap<&Pos, &Pos>) -> bool {
 }
 
 /// The places in the replacement of the field copies that come as text. `field_ends` has the field
-/// ends as the replacement has them: where each stood, its place, whether it is a second copy, and
-/// whether its other end is outside the match; `fields` has each whole field's start, by its end.
+/// ends as the replacement has them, and the ends of whole content controls where it first has
+/// them: where each stood, its place, whether it is a second copy, and whether its other end is
+/// outside the match; `fields` has each whole field's or content control's start, by its end.
 ///
 /// A second copy of a field comes with both its ends, each start before its end. A copy that does
 /// not close comes as text, and so does one that is open across a field end or start from outside
-/// the match, which would close it or be closed by its end.
+/// the match, which would close it or be closed by its end, or across an end of a content control,
+/// which it would start inside and end behind.
 fn unclosed_copies(field_ends: &[(&Pos, usize, bool, bool)], fields: &BTreeMap<&Pos, &Pos>) -> BTreeSet<usize> {
     let mut open: Vec<(&Pos, usize, bool)> = Vec::new();
     let mut gone: BTreeSet<usize> = BTreeSet::new();
@@ -235,6 +237,8 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
     // Where each object of the match first stands in the replacement.
     let mut placed: BTreeMap<&Pos, usize> = BTreeMap::new();
     let mut last_nested = None;
+    // Whether an end of a whole field or content control comes before one it stood behind.
+    let mut moved = false;
     // The ends of whole fields as the replacement has them, each with its place in `out` and
     // whether it is a second copy; and, marked so, each field end or start whose other end is
     // outside the match.
@@ -257,6 +261,9 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
             field_ends.push((pos, out.len(), again, false));
         } else if !again && matches!(obj, InlineObject::FieldStart { .. } | InlineObject::FieldEnd) {
             field_ends.push((pos, out.len(), false, true));
+        } else if !again && whole.contains(pos) {
+            // A whole content control's end: a field copy is not left open across it.
+            field_ends.push((pos, out.len(), false, false));
         }
         if again {
             if !repeats(obj) && !whole_field {
@@ -265,13 +272,15 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
         } else {
             placed.insert(pos, out.len());
             if nests(obj) {
+                let out_of_turn = last_nested.is_some_and(|last| last > pos);
+                last_nested = Some(pos);
                 if strays {
                     // Fields and content controls nest, so their ends keep the order they have.
-                    if last_nested.is_some_and(|last| last > pos) {
+                    if out_of_turn {
                         return None;
                     }
-                    last_nested = Some(pos);
                 } else {
+                    moved |= out_of_turn;
                     nested.push(pos);
                 }
             }
@@ -286,10 +295,12 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
     if !whole_or_gone {
         return None;
     }
-    if !closes_in_turn(&nested, &nest_starts) {
+    // In the order they have they are as the document has them, a field that starts in a content
+    // control and ends behind it too.
+    if moved && !closes_in_turn(&nested, &nest_starts) {
         return None;
     }
-    let gone = unclosed_copies(&field_ends, &fields);
+    let gone = unclosed_copies(&field_ends, &nest_starts);
     let mut at = 0;
     out.retain(|_| {
         at += 1;
