@@ -317,7 +317,6 @@ fn a_tracked_replace_does_not_open_an_editable_range_a_second_time() {
         // "  Next" stays editable: the range starts just before the two spaces.
         run(&mut s, "select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 10)}));
         run(&mut s, "review.restrict", json!({"exception": "add"}));
-        let end = s.doc.end_of(StoryRef::Body);
         let done = if matches!(way, Way::Tracked) {
             // The change is still to accept: the struck-out start stands beside any new one.
             run(&mut s, "review.trackChanges", json!({"value": true}));
@@ -327,7 +326,8 @@ fn a_tracked_replace_does_not_open_an_editable_range_a_second_time() {
             replace(&mut s, way, "(?) {2,}", r"\1 ", "wildcards")
         };
         assert_eq!(done.0 + done.1, 1, "{way:?}");
-        let ranges = s.doc.perm_ranges();
+        // The end of the story as it is now: a range that ran on to it would have no end of its own.
+        let (ranges, end) = (s.doc.perm_ranges(), s.doc.end_of(StoryRef::Body));
         assert!(!ranges.is_empty(), "{way:?}");
         assert!(ranges.iter().all(|r| r.end < end && s.doc.plain_text(StoryRef::Body).contains("more")), "{way:?}: {ranges:?}");
         assert_eq!((done, ranges.len()), ((1, 0), 1), "{way:?}");
