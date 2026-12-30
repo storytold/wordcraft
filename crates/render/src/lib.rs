@@ -577,12 +577,16 @@ fn draw_watermark(ctx: &mut RenderContext, view: Affine, page: &Page, wm: &wordc
 
 /// Does `view` map page points to device pixels without rotation, skew or mirroring, scaling both
 /// axes alike? Only then do hinted outlines (made on the pixel grid) line up with the screen.
-/// "Alike" allows the two axes a fifth of a percent apart: a page raster made to fill a whole
-/// number of pixels each way ([`render_area_to`]) is scaled that little differently across and
-/// down (a pixel in some two thousand), and is as upright as any.
-fn is_upright(view: Affine) -> bool {
+/// A page fitted by [`render_area_to`] can differ from a uniformly scaled page by one pixel on
+/// each axis. Allow those rounding errors in opposite directions, keeping the usual 0.2% tolerance
+/// for large pages and capping it at 2% so a tiny crop cannot hide a real stretch.
+fn is_upright(view: Affine, (w, h): (u16, u16)) -> bool {
     let [a, b, c, d, e, f] = view.as_coeffs();
-    [a, b, c, d, e, f].iter().all(|v| v.is_finite()) && b == 0.0 && c == 0.0 && a > 0.0 && (a - d).abs() <= a * 2e-3
+    if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) || b != 0.0 || c != 0.0 || a <= 0.0 || d <= 0.0 {
+        return false;
+    }
+    let rounding = a / f64::from(w) + d / f64::from(h);
+    (a - d).abs() <= rounding.clamp(a * 2e-3, a * 2e-2)
 }
 
 /// How far, in device pixels, macOS-style font smoothing pushes each side of a glyph outline out
@@ -792,7 +796,7 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
             stroke_segment(ctx, (x0, y0, x1, y1), (-nx, -ny));
         }
         _ => {
-            let (st, off) = match snap_rule(fr.view, (x0, y0, x1, y1), w) {
+            let (st, off) = match snap_rule(fr.view, (ctx.width(), ctx.height()), (x0, y0, x1, y1), w) {
                 // The width is across the rule: in points by the scale that way.
                 Some((w_px, off)) => (kurbo::Stroke { width: w_px / rule_scale(fr.view, y0 == y1), ..st }, off),
                 None => (st, (0.0, 0.0)),
@@ -807,8 +811,8 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
 /// width covers the same number of pixels at any zoom (#5967). Returns the stroke width in device
 /// pixels and the offset, in points, that moves the line onto the snapped spot; `None` for slanted
 /// lines or a view that rotates or skews.
-fn snap_rule(view: Affine, (x0, y0, x1, y1): (f64, f64, f64, f64), width: f64) -> Option<(f64, (f64, f64))> {
-    if !is_upright(view) {
+fn snap_rule(view: Affine, raster: (u16, u16), (x0, y0, x1, y1): (f64, f64, f64, f64), width: f64) -> Option<(f64, (f64, f64))> {
+    if !is_upright(view, raster) {
         return None;
     }
     let [_, _, _, _, tx, ty] = view.as_coeffs();
@@ -880,7 +884,7 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     // Hinted outlines are in device pixels, and a snapped baseline is a row of them: only for an
     // upright, unmirrored, evenly scaled view (not rotated text boxes), where the pixel grid
     // lines up with the glyphs.
-    let upright = is_upright(view);
+    let upright = is_upright(view, (ctx.width(), ctx.height()));
     let hint_ppem = (opts.hinting && !colour && upright).then_some(ppem as f32);
     let snap = opts.baseline_snap && upright;
     // The outline strokes in device pixels, for the hinted outlines.
@@ -1538,3 +1542,6 @@ mod cache_tests;
 
 #[cfg(test)]
 mod fill_alpha_tests;
+
+#[cfg(test)]
+mod test_log;

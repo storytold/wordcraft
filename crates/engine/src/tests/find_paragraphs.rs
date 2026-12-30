@@ -144,3 +144,93 @@ fn regex_paragraph_matches_do_not_cross_a_tracked_deleted_mark() {
     let result = run(&mut s, "edit.find", json!({"text": pattern, "regex": true}));
     assert_eq!(result["matches"], json!([first_match, live_match]));
 }
+
+#[test]
+fn regex_cross_paragraph_replace_preserves_following_paragraph_props() {
+    // 1. Replace All with Heading1 + bulleted first paragraph and Normal following paragraphs.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha end\nbeta start\ntail"}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "para.style", json!({"style": "Heading1"}));
+    run(&mut s, "para.bullets", json!({}));
+    let p0_before = s.doc.body[0].as_para().unwrap().props.clone();
+    let p1_before = s.doc.body[1].as_para().unwrap().props.clone();
+    let p2_before = s.doc.body[2].as_para().unwrap().props.clone();
+    assert_eq!(p0_before.style.as_deref(), Some("Heading1"));
+    assert!(p0_before.numbering.is_some());
+    assert_eq!(p1_before.style.as_deref(), None);
+    assert_eq!(p1_before.numbering, None);
+
+    let res = run(&mut s, "edit.replaceAll", json!({"text": r"(Alpha end)\n(beta start)", "with": r"$1\n$2", "regex": true}));
+    assert_eq!(res["replaced"], 1);
+    assert_eq!(text(&s), "Alpha end\nbeta start\ntail");
+    assert_eq!(s.doc.body[0].as_para().unwrap().props, p0_before);
+    assert_eq!(s.doc.body[1].as_para().unwrap().props, p1_before);
+    assert_eq!(s.doc.body[2].as_para().unwrap().props, p2_before);
+
+    // 2. Single Replace (`edit.replace`) on the selected cross-paragraph match.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 10)}));
+    let single = run(&mut s, "edit.replace", json!({"text": r"(Alpha end)\n(beta start)", "with": r"$1\n$2", "regex": true}));
+    assert_eq!(single["replaced"], 1);
+    assert_eq!(text(&s), "Alpha end\nbeta start\ntail");
+    assert_eq!(s.doc.body[0].as_para().unwrap().props, p0_before);
+    assert_eq!(s.doc.body[1].as_para().unwrap().props, p1_before);
+    assert_eq!(s.doc.body[2].as_para().unwrap().props, p2_before);
+}
+
+#[test]
+fn single_replace_with_soft_break_preserves_following_paragraph_props() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "asoft\nbeta start\ntail"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 1)}));
+    run(&mut s, "text.lineBreak", json!({}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "para.style", json!({"style": "Heading1"}));
+    run(&mut s, "para.bullets", json!({}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(2, 0)}));
+    run(&mut s, "para.style", json!({"style": "Heading2"}));
+
+    let p0_before = s.doc.body[0].as_para().unwrap().props.clone();
+    let p1_before = s.doc.body[1].as_para().unwrap().props.clone();
+    let p2_before = s.doc.body[2].as_para().unwrap().props.clone();
+    assert_eq!(p2_before.style.as_deref(), Some("Heading2"));
+
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 10)}));
+    let single = run(&mut s, "edit.replace", json!({"text": r"(a\nsoft)\n(beta start)", "with": r"$1\n$2", "regex": true}));
+    assert_eq!(single["replaced"], 1);
+    let paragraphs: Vec<_> = s.doc.body.iter().map(|b| b.as_para().unwrap().text.as_str()).collect();
+    assert_eq!(paragraphs, ["a\nsoft", "beta start", "tail"]);
+    assert_eq!(s.doc.body[0].as_para().unwrap().props, p0_before);
+    assert_eq!(s.doc.body[1].as_para().unwrap().props, p1_before);
+    assert_eq!(s.doc.body[2].as_para().unwrap().props, p2_before);
+}
+
+#[test]
+fn single_replace_across_paragraphs_lets_new_rtl_text_set_the_direction() {
+    let (heading, center) = (Some("Heading1"), Some(wordcraft_doc::props::Align::Center));
+    let rtl = Some(true);
+    for (second, direction, query, with, expected) in [
+        // A paragraph whose text is all new takes the direction of that text.
+        ("beta", None, r"(.+)\n(.+)", "$1\\nשלום", [None, rtl]),
+        ("beta", None, r"(.+)\n(.+)", "שלום\\nעולם", [rtl, rtl]),
+        ("beta", None, r"(.+)\n(.+)", "שלום\\n$2", [rtl, None]),
+        // One that keeps letters of its own, or has a direction, stays as it is.
+        ("beta rest", None, r"(Alpha)\nbeta", "$1\\nשלום", [None, None]),
+        ("beta", Some("para.ltr"), r"(.+)\n(.+)", "$1\\nשלום", [None, Some(false)]),
+    ] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": format!("Alpha\n{second}")}));
+        run(&mut s, "para.style", json!({"style": "Heading1"}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(1, 0)}));
+        run(&mut s, "para.alignCenter", json!({}));
+        if let Some(command) = direction {
+            run(&mut s, command, json!({}));
+        }
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 4)}));
+        let result = run(&mut s, "edit.replace", json!({"text": query, "with": with, "regex": true}));
+        assert_eq!(result["replaced"], 1);
+        let [first, last] = [0, 1].map(|i| s.doc.body[i].as_para().unwrap().props.clone());
+        assert_eq!([first.bidi, last.bidi], expected, "{second:?} with {with:?}");
+        assert_eq!((first.style.as_deref(), last.align), (heading, center), "the other properties stay with their paragraphs");
+    }
+}

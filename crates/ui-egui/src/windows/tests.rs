@@ -25,24 +25,41 @@ struct Rig {
     drawn: Vec<ViewportId>,
     /// How the viewports asked to open their windows in every frame so far.
     builders: Vec<egui::ViewportBuilder>,
+    /// The system cursor each viewport asked for in the last frame.
+    cursors: Vec<(ViewportId, egui::CursorIcon)>,
+    /// The access tree of each viewport in the last frame.
+    trees: Vec<(ViewportId, craft::ui::testing::access::AccessTree)>,
 }
 
 impl Rig {
+    fn of(kit: Kit) -> Rig {
+        Rig {
+            kit,
+            focused: None,
+            closing: Vec::new(),
+            commands: Vec::new(),
+            drawn: Vec::new(),
+            builders: Vec::new(),
+            cursors: Vec::new(),
+            trees: Vec::new(),
+        }
+    }
+
     fn new() -> Rig {
-        Rig { kit: Kit::new(), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+        Rig::of(Kit::new())
     }
 
     fn with_clipboard() -> Rig {
         let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::ui::testing::windows::FakeSystem::new()))
             .clipboard(craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::MemoryClipboard::default()));
-        Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+        Rig::of(Kit::with(spec))
     }
 
     /// A rig whose root is a windowless logical root: every document window is a child.
     fn windowless() -> Rig {
         let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::ui::testing::windows::FakeSystem::new()))
             .windowless_root();
-        Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+        Rig::of(Kit::with(spec))
     }
 
     fn ctx(&self) -> egui::Context {
@@ -89,6 +106,8 @@ impl Rig {
         self.builders.extend(out.builders.into_iter().map(|(_, b)| b));
         self.commands = out.commands;
         self.drawn = out.trees.iter().map(|(v, _)| *v).collect();
+        self.cursors = out.cursors;
+        self.trees = out.trees;
         self.closing.clear();
         // A native Close command asks the OS for a close event; the kit records commands
         // without echoing them. Deliver each actual target on the following frame.
@@ -939,6 +958,90 @@ fn new_window_shows_the_document_twice_each_with_its_own_caret_and_zoom() {
     assert_eq!(a.session.documents().len(), 1);
 }
 
+/// With two more windows open, one on the same document and one on another, every frame draws all three. A shape clicked in
+/// a drawing canvas stays picked through that: a drag moves the shape in its canvas, and Delete takes it and not the whole
+/// canvas (#11742).
+#[test]
+fn other_windows_leave_the_shape_clicked_in_a_canvas_picked() {
+    use wordcraft_engine::cmd::canvas::{selected_canvas, selected_member};
+    let mut rig = Rig::new();
+    let mut a = app("Drawing");
+    a.run("insert.canvas", json!({"width": 300, "height": 200})).unwrap();
+    for kind in ["rectangle", "ellipse"] {
+        a.run("insert.shape", json!({"kind": kind})).unwrap();
+    }
+    a.run("canvas.member", json!({"index": 0, "x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+    rig.frames(&mut a, 2);
+    for open in ["view.newWindow", "file.new"] {
+        a.run(open, json!({})).unwrap();
+    }
+    rig.frames(&mut a, 2);
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    assert_eq!((a.window_count(), a.active_viewport()), (3, ViewportId::ROOT));
+
+    // Where the canvas is on its page, and the shapes in it.
+    let drawing = |a: &mut WordApp| {
+        let pos = selected_canvas(&a.session).map(|(pos, _)| pos).expect("the canvas is selected");
+        let shapes = a.session.run("canvas.member", &json!({})).unwrap()["members"].as_array().unwrap().clone();
+        (a.session.layout().object(&pos, 0).expect("the canvas is laid out").rect, shapes)
+    };
+    let (canvas, shapes) = drawing(&mut a);
+    let on_rectangle = crate::canvas::page_to_screen(&mut a, 0, canvas.x + 50.0, canvas.y + 40.0).expect("the page is on the screen");
+    let move_to = egui::Event::PointerMoved;
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    for events in [vec![move_to(on_rectangle), button(on_rectangle, true)], vec![button(on_rectangle, false)], vec![], vec![]] {
+        rig.frame_events(&mut a, events, Vec::new());
+    }
+    assert_eq!(selected_member(&a.session).map(|(_, i, _)| i), Some(0), "the shape is still picked");
+
+    let (halfway, to) = (on_rectangle + egui::vec2(20.0, 15.0), on_rectangle + egui::vec2(40.0, 30.0));
+    for events in [vec![button(on_rectangle, true)], vec![move_to(halfway)], vec![move_to(to)], vec![button(to, false)], vec![]] {
+        rig.frame_events(&mut a, events, Vec::new());
+    }
+    let (after, moved) = drawing(&mut a);
+    assert_eq!(after, canvas, "the canvas stays where it is");
+    assert!(moved[0]["x"].as_f64() > shapes[0]["x"].as_f64(), "the shape moved in it: {moved:?}");
+
+    a.run("text.delete", json!({})).unwrap();
+    assert_eq!(drawing(&mut a).1.len(), 1, "Delete took the shape alone");
+}
+
+/// #8983: a text field in a second document window on Windows also asks for the painted I-beam, so that window's system
+/// cursor is off over it. Other shells keep the system text cursor.
+#[test]
+fn a_second_windows_text_field_hides_the_windows_system_ibeam() {
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    let cursor_over_field = |os: Os| {
+        let shell = ShellInfo::default().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+        let mut rig = Rig::of(Kit::with(craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::FakeSystem::new()))));
+        let mut a = app("Hello");
+        rig.frames(&mut a, 2);
+        a.run("view.newWindow", json!({})).unwrap();
+        rig.frames(&mut a, 3);
+        let child = a.active_viewport();
+        assert_ne!(child, ViewportId::ROOT);
+        rig.focus(child);
+        // Wide enough that the dialog's field keeps its width.
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+        a.run("ui.dialog", json!({"name": "link"})).unwrap();
+        for _ in 0..4 {
+            rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+        }
+        let (_, tree) = rig.trees.iter().find(|(v, _)| *v == child).expect("the second window draws");
+        let address = |k: &_| tree.role_of(*k) == Some(craft::ui::contract::Role::TEXT_INPUT) && tree.name_of(*k) == Some("Address:");
+        let field = tree.keys().into_iter().find(address).and_then(|k| tree.bounds_of(k)).expect("the dialog's field is in the second window");
+        for _ in 0..2 {
+            rig.kit.send(child, vec![egui::Event::PointerMoved(field.center())]);
+            rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+        }
+        rig.cursors.iter().find(|(v, _)| *v == child).map(|(_, icon)| *icon)
+    };
+    assert_eq!(cursor_over_field(Os::Windows), Some(egui::CursorIcon::None), "the painted I-beam replaces the system one");
+    assert_eq!(cursor_over_field(Os::Linux), Some(egui::CursorIcon::Text), "other shells keep the system text cursor");
+}
+
 /// Closing one of two windows on a document asks nothing, even with unsaved changes, and the
 /// other window goes back to the plain name; closing the last one asks. Quitting with a
 /// document in two windows asks once.
@@ -1161,7 +1264,7 @@ fn new_document_builder(inner_rect: Option<egui::Rect>, outer_rect: Option<egui:
     let pixels = [1800, 1350];
     system.set_monitors(vec![Monitor::new(MonitorKey::new("Display", pixels), [0, 0], pixels, 1.5)]);
     let kit = Kit::with(craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), system));
-    let mut rig = Rig { kit, focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() };
+    let mut rig = Rig::of(kit);
     let mut a = app("First draft");
     rig.kit.root_info(ViewportInfo { inner_rect, outer_rect, native_pixels_per_point: Some(1.5), focused: Some(true), ..Default::default() });
     rig.kit.child_info(rig.info(true));
@@ -1188,6 +1291,45 @@ fn new_document_cascade_keeps_the_predecessors_client_size_and_outer_origin() {
         assert_eq!(builder.inner_size, Some(client), "client size with frame {frame:?}");
         assert_eq!(builder.position, Some(origin + egui::Vec2::splat(step)), "cascade uses the outer origin");
     }
+}
+
+/// #11593: new document windows inherit maximization once from the most recent window,
+/// and opening another from a restored window leaves it in the normal state.
+#[test]
+fn new_document_window_inherits_the_last_active_maximized_state() {
+    let mut rig = Rig::new();
+    let mut a = app("First draft");
+    let mut root = rig.info(false);
+    root.maximized = Some(true);
+    root.focused = Some(true);
+    rig.kit.root_info(root.clone());
+    rig.kit.child_info(rig.info(true));
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+
+    a.run("file.new", json!({})).unwrap();
+    let second = a.windows.shown();
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+    let second_viewport = a.window_viewport(second).expect("new native window");
+    assert!(rig.sent(second_viewport, &ViewportCommand::Maximized(true)), "the new window is maximized");
+    assert!(!rig.sent(ViewportId::ROOT, &ViewportCommand::Maximized(true)), "the existing window is untouched");
+
+    // The second window was restored by the user. The first is still maximized.
+    root.focused = Some(false);
+    rig.kit.root_info(root);
+    let mut child = rig.info(true);
+    child.maximized = Some(false);
+    child.focused = Some(true);
+    rig.kit.child_info(child);
+    rig.focus(second_viewport);
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+    assert!(!rig.sent(second_viewport, &ViewportCommand::Maximized(true)), "restoring the new window is respected");
+    assert_eq!(a.windows.active(), Some(second));
+
+    a.run("file.new", json!({})).unwrap();
+    let third = a.windows.shown();
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+    let third_viewport = a.window_viewport(third).expect("third native window");
+    assert!(!rig.sent(third_viewport, &ViewportCommand::Maximized(true)), "opening from a normal window stays normal");
 }
 
 #[test]
@@ -1553,6 +1695,64 @@ fn windowless_root_draws_every_document_in_a_child_and_closes_exactly_the_reques
     assert!(!a.session.is_open(first_doc) && a.session.is_open(second_doc));
     assert_eq!(text(&a), "Second");
     assert_eq!(a.window_count(), 1);
+}
+
+/// With the windowless root (macOS, Windows, Wayland) a document's page is in a child viewport, and focus is kept per
+/// viewport. A click on a ribbon tab gives the page the keyboard back there too, so typing goes on in the document: in
+/// the body, then in the footnote the tab's button makes.
+#[test]
+fn typing_after_a_ribbon_tab_click_goes_into_a_child_windows_document() {
+    let mut rig = Rig::windowless();
+    let mut a = app("Body");
+    // The size the first window opens at has room for the tab's buttons.
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 920.0));
+    rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+    let mut frame = |a: &mut WordApp, events| rig.frame_with_reported_info(a, Vec::new(), events);
+    frame(&mut a, vec![]);
+    frame(&mut a, vec![]);
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+    let mut click_and_type = |a: &mut WordApp, name: &str, typed: &str| {
+        let controls = a.chrome.last_ribbon.as_ref().and_then(|ribbon| ribbon.controls.clone()).expect("the window shows a ribbon");
+        let called = |said: &str| said.split_whitespace().eq(name.split_whitespace());
+        let shown = controls.elements.iter().find(|e| e.facts.as_ref().and_then(|f| f.name.as_deref()).is_some_and(called));
+        let pos = shown.unwrap_or_else(|| panic!("the ribbon shows {name}")).rect.center();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(pos), button(true)], vec![button(false)], vec![], vec![egui::Event::Text(typed.into())]] {
+            frame(a, events);
+        }
+    };
+    click_and_type(&mut a, "References", " text");
+    assert_eq!(text(&a), "Body text", "the typing after the tab click goes on in the body");
+    click_and_type(&mut a, "Insert Footnote", "A note");
+    let note = a.session.sel.focus.story;
+    assert_ne!(note, StoryRef::Body, "the caret is in the new note");
+    assert!(a.session.doc.plain_text(note).contains("A note"), "and the typing goes there");
+}
+
+/// A ribbon tab opened with the keys keeps the focus, in a child window too: the next keys go on through the ribbon and
+/// not into the document.
+#[test]
+fn a_ribbon_tab_opened_with_the_keys_keeps_the_focus_in_a_child_window() {
+    let mut rig = Rig::windowless();
+    let mut a = app("Body");
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 920.0));
+    rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+    // The name of the node with the focus after `key`.
+    let mut press = |a: &mut WordApp, key| {
+        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        for events in [vec![event(true)], vec![event(false)], vec![]] {
+            rig.frame_with_reported_info(a, Vec::new(), events);
+        }
+        assert_ne!(a.active_viewport(), ViewportId::ROOT);
+        let (_, tree) = rig.trees.iter().find(|(v, _)| *v == a.active_viewport()).expect("the document's window draws");
+        tree.name_of(craft::ui::testing::access::focused_key(tree)).map(str::to_owned)
+    };
+    let on_tabs = (0..4).any(|_| press(&mut a, egui::Key::F6).as_deref() == Some("Home"));
+    assert!(on_tabs, "F6 goes through the window's regions, the ribbon's tabs among them");
+    press(&mut a, egui::Key::ArrowRight);
+    let focused = press(&mut a, egui::Key::Enter);
+    assert_eq!(a.ui.tab, "Insert", "Enter opens the tab beside Home");
+    assert_eq!(focused.as_deref(), Some("Insert"), "the focus stays on the tab");
 }
 
 /// #10142: releases from separate ribbon passes can share a single app command drain.
