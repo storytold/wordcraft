@@ -2460,6 +2460,45 @@ fn shape_outline_no_line_dash_and_cap_round_trip_docx() {
     assert_eq!(extra.cap, wordcraft_doc::connector::LineCap::Square);
 }
 
+/// #6644: editing a single parameter in the pane preserves each shape's other
+/// parameters. The original command still accepts a replacement effect.
+#[test]
+fn shape_effect_fields_preserve_each_targets_other_settings() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    for (angle, color) in [(12, "112233"), (68, "445566")] {
+        s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+        s.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
+        s.run("shape.effects", &json!({"shadow": {"angle": angle, "color": color}, "glow": {"size": 6, "color": color}, "softEdge": 2})).unwrap();
+    }
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    let effects = |s: &Session| {
+        all_objects(s)
+            .into_iter()
+            .map(|(_, o)| {
+                let InlineObject::Shape { effects, float, .. } = o else { panic!("expected a shape") };
+                assert_eq!(float.effect, effects.extent());
+                effects
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = effects(&s);
+    assert_ne!(before[0], before[1]);
+    s.run("shape.effects", &json!({"merge": true, "shadow": {"blur": 13}, "glow": {"size": 16}})).unwrap();
+    for (old, new) in before.iter().zip(effects(&s)) {
+        let mut expected = *old;
+        expected.shadow.as_mut().unwrap().blur = 13.0;
+        expected.glow.as_mut().unwrap().size = 16.0;
+        assert_eq!(new, expected);
+    }
+    assert!(s.undo());
+    assert_eq!(effects(&s), before);
+    s.run("shape.effects", &json!({"shadow": {"blur": 13}})).unwrap();
+    let replaced = effects(&s);
+    assert_eq!(replaced[0].shadow, replaced[1].shadow);
+    assert_eq!(replaced[0].shadow.unwrap().angle, wordcraft_doc::effects::Shadow::default().angle);
+}
+
 /// Issue #5896: mixed multi-selections enable `shape.fill`, `shape.outline`, `shape.effects`,
 /// `shape.alignText`, and `shape.textDirection` whenever at least one selected target matches.
 #[test]

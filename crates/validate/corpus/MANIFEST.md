@@ -78,3 +78,11 @@ fixture are recorded in EVIDENCE.md.
 | `27-dml-integer-control.docx` | — | valid DML custom-geometry arcTo integer-radius control | 14042 | `3aaf5649a5b1d01563d8c886159c6bb41c1a38f1306438ceb28bea3dfae43320` |
 | `28-dml-fractional.docx` | DML-COORDINATE | fractional wR/hR on a:arcTo in Supported-selected branch | 14047 | `01c785e3b86f9ea7f2a8757cd7df84a5f90af0ad092f65c438a5f71ba6e35d24` |
 | `29-dml-fallback-fractional.docx` | DML-COORDINATE | fractional wR/hR on a:arcTo inside mc:Fallback behind Supported mc:Choice | 14087 | `3185c7ce30f8b5f6887bbf8cc162ce016222e47d4ec5d6bbc89b0cc8f17493df` |
+| `30-coreprop-timestamp-control.docx` | — | valid core-properties dcterms:created/dcterms:modified canonical UTC control | 1989 | `082d370256a1eb960afc9c1f3f3afdd629087fc62bd15a9c3a532bde9c5be836` |
+| `31-coreprop-modified-frac10-z.docx` | COREPROP-TIMESTAMP | dcterms:modified 10-digit fraction with Z (`2026-12-02T15:04:05.1234567890Z`) | 2001 | `1f1b252ef348f720beaa069d46dc9575aeddcd1c12c6665854330e35dc9a9fa2` |
+| `32-coreprop-modified-frac4-offset.docx` | COREPROP-TIMESTAMP | dcterms:modified 4-digit fraction with `+02:00` (`2026-12-02T15:04:05.1234+02:00`) | 1999 | `c3528ba8c20d6c62ede8879209bc8b81d056c56f09852565581fb337115500ab` |
+| `33-coreprop-modified-frac1-neg1201.docx` | COREPROP-TIMESTAMP | dcterms:modified 1-digit fraction with `-12:01` (`-721` min window edge) | 1992 | `bff2d4a1321812b7c8487f208316f893bbc7a8aee37d2f77154494191e32b2d0` |
+| `34-coreprop-modified-frac1-pos1261.docx` | COREPROP-TIMESTAMP | dcterms:modified 1-digit fraction with `+12:61` (`+781` min minute-overflow edge) | 1994 | `1450a64e53f6f975cf9c5a2f100c518635853ab10f2237075834ff8d896267b0` |
+| `35-coreprop-modified-lowerz.docx` | COREPROP-TIMESTAMP | dcterms:modified 7-digit fraction with lowercase `z` | 1999 | `fd16e9b4733f9d5b1b61ede34c8893f1a0610b1b36b5c676fe6791767e5d82ef` |
+| `36-coreprop-modified-tab-leading.docx` | COREPROP-TIMESTAMP | dcterms:modified with leading literal TAB before canonical UTC | 1992 | `655dfe7ccf42ee54a873863414d4502e28a71e28d395c5f6bbe0464ff0cbba8c` |
+| `37-coreprop-created-frac9.docx` | COREPROP-TIMESTAMP | dcterms:created 9-digit fraction with Z (`2026-12-02T15:04:05.123456789Z`) | 2000 | `9c0ff27db86d034d15726b51ab85e137837d929214ae1a02b337d3ad5efd7015` |

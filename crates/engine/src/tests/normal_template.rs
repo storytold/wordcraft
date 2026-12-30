@@ -507,7 +507,9 @@ fn a_failing_macro_does_not_reset() {
         {"command": "no.such.command", "params": {}},
     ]);
     run(&mut s, "tools.macros", json!({"define": {"name": "m", "steps": steps}}));
-    assert!(s.run("tools.macros", &json!({"run": "m"})).is_err());
+    let error = s.run("tools.macros", &json!({"run": "m"})).unwrap_err().to_string();
+    assert!(error.contains("stopped at step 2 (1 completed)"), "{error}");
+    assert!(error.contains("default formatting changes of the completed steps were not saved"), "{error}");
     assert_eq!(store.get(), saved, "the template is unchanged");
 }
 

@@ -322,6 +322,7 @@ impl WordApp {
         if self.ui.start_screen {
             self.ui.backstage = true;
             self.ui.backstage_page = "home".into();
+            self.backstage_state.focus_on_launch = true;
             self.no_document = Some(self.session.document_id());
             self.session.release_untitled_name();
         }
