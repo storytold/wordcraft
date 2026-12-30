@@ -945,6 +945,10 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         let spanned = if !s.doc.settings.track_changes { capture_spanned_para_state(&s.doc, &f.a, &f.b) } else { Vec::new() };
         let parts_count = rep.split(['\r', '\u{2029}']).count();
         super::paste_text(s, &rep)?;
+        // Replacing with nothing is deleting: a control left empty shows its placeholder again.
+        if rep.is_empty() {
+            super::controls::restore_placeholder(s)?;
+        }
         restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned);
         if parts_count > 1 && spanned.len() > 1 {
             direct_new_paras(s, &f.a);
@@ -1136,6 +1140,8 @@ fn direct_new_paras(s: &mut Session, start: &Pos) {
 
 /// Replace the matches of one story, last first.
 fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
+    // Read once, as they are before any match is replaced: enough to tell which matches reach into one.
+    let controls = results.first().map(|f| s.doc.control_ranges(f.a.story)).unwrap_or_default();
     for Found { a, b, rep, .. } in results.into_iter().rev() {
         let with = rep.unwrap_or_default();
         if s.doc.settings.track_changes {
@@ -1160,6 +1166,9 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
             }
         }
         restore_spanned_para_state(&mut s.doc, &a, parts_count, &spanned);
+        if (a != b || !with.is_empty()) && controls.iter().any(|r| r.content_start() <= b && a <= r.end) {
+            at = super::controls::after_replacement(s, &a, at)?;
+        }
         keep_place(s, &a, &b, len, &at);
     }
     Ok(())

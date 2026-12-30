@@ -485,18 +485,54 @@ pub fn restore_placeholder(s: &mut Session) -> Result<(), CmdError> {
     if !r.is_empty() || r.control.showing_placeholder {
         return Ok(());
     }
-    let text = r.control.placeholder_shown().to_string();
-    if text.is_empty() {
-        return Ok(());
+    if show_placeholder(s, &r)? > 0 {
+        s.sel = Selection::caret(r.content_start());
     }
-    let base = content_base(s, &r);
-    let props = placeholder_props(s, &base);
-    s.doc.insert_text(&r.content_start(), &text, &props)?;
-    if let Some(c) = s.doc.control_mut(&r.start) {
-        c.showing_placeholder = true;
-    }
-    s.sel = Selection::caret(r.content_start());
     Ok(())
+}
+
+/// Put the placeholder into the empty control `r`, which shows it from then on. A control that has
+/// none to show isn't showing one. Returns the length of the text that went in.
+fn show_placeholder(s: &mut Session, r: &ControlRange) -> Result<usize, CmdError> {
+    let text = r.control.placeholder_shown().to_string();
+    if !text.is_empty() {
+        let base = content_base(s, r);
+        let props = placeholder_props(s, &base);
+        s.doc.insert_text(&r.content_start(), &text, &props)?;
+    }
+    if let Some(c) = s.doc.control_mut(&r.start) {
+        c.showing_placeholder = !text.is_empty();
+    }
+    Ok(text.len())
+}
+
+/// After Replace All put its text in from `a` to `at` (#12658): a control that the text reaches into
+/// holds content now, not its placeholder, so typing there adds to it. What is left of the
+/// placeholder's words is content too, in the formatting typed text would get. A control left empty
+/// shows its placeholder. Returns `at`, moved along with a placeholder that went in before it.
+pub fn after_replacement(s: &mut Session, a: &Pos, mut at: Pos) -> Result<Pos, CmdError> {
+    let mut reached: Vec<ControlRange> = s.doc.control_ranges(a.story).into_iter().filter(|r| r.content_start() <= at && *a <= r.end).collect();
+    for r in reached.iter().filter(|r| r.control.showing_placeholder && !r.is_empty()) {
+        let own = r.control.run_props.as_ref().map(|rp| content_props(&s.doc, rp));
+        let placeholder = placeholder_style_id(&s.doc);
+        s.doc.format_range(&r.content_start(), &r.end, &|p| match &own {
+            Some(own) => *p = own.clone(),
+            None if p.style.as_deref().is_some_and(|id| id == PLACEHOLDER_STYLE || id == placeholder) => p.style = None,
+            None => {}
+        })?;
+        if let Some(c) = s.doc.control_mut(&r.start) {
+            c.showing_placeholder = false;
+        }
+    }
+    // The last one first: a placeholder that goes in moves what is behind it in its paragraph.
+    reached.sort_by(|x, y| y.start.cmp(&x.start));
+    for r in reached.iter().filter(|r| r.is_empty()) {
+        let len = show_placeholder(s, r)?;
+        if r.end.path == at.path && r.end < at {
+            at.off += len;
+        }
+    }
+    Ok(at)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1671,5 +1707,69 @@ mod editing_tests {
             assert!(kinds.contains(&k), "{k:?} in {kinds:?}");
         }
         assert_eq!(doc.plain_text(StoryRef::Body), s.doc.plain_text(StoryRef::Body));
+    }
+
+    /// `Name: ` and a plain text control that shows its placeholder; returns the placeholder too.
+    fn name_field() -> (Session, String) {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "text.insert", json!({"text": "Name: "}));
+        run(&mut s, "developer.plainText", json!({"tag": "name"}));
+        let placeholder = info(&mut s)["placeholder"].as_str().unwrap().to_string();
+        (s, placeholder)
+    }
+
+    /// Type `!` at the end of the only control.
+    fn type_at_its_end(s: &mut Session) {
+        let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+        s.sel = crate::Selection::caret(r.end);
+        run(s, "text.insert", json!({"text": "!"}));
+    }
+
+    /// Replace All in a placeholder leaves content (#12658): typing adds to it, where it took the
+    /// placeholder's place before. That holds for all of the placeholder and for a part of it.
+    #[test]
+    fn text_that_replace_all_puts_in_a_placeholder_is_content() {
+        let placeholder = name_field().1;
+        let word = placeholder.split(' ').next_back().unwrap();
+        for (find, left) in [(placeholder.as_str(), "NEW".to_string()), (word, placeholder.replace(word, "NEW"))] {
+            let (mut s, _) = name_field();
+            let before = s.doc.clone();
+            assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": find, "with": "NEW"}))["replaced"], 1, "{find}");
+            let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+            assert!(!r.control.showing_placeholder, "{find}");
+            let para = s.doc.para_at(&r.start).unwrap();
+            let styles =
+                |para: &wordcraft_doc::Paragraph| (r.content_start().off..r.end.off).filter_map(|off| para.props_of_char(off).style.clone()).count();
+            assert_eq!(styles(para), 0, "{find}: none of it looks like a placeholder");
+            type_at_its_end(&mut s);
+            assert_eq!(text(&s), format!("Name: {left}!"), "{find}");
+            // Undo brings the placeholder back as one.
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, before, "{find}");
+        }
+    }
+
+    /// Replacing with nothing is deleting: the control it empties shows its placeholder, whether it
+    /// was the placeholder or content that went.
+    #[test]
+    fn a_control_that_replace_empties_shows_its_placeholder() {
+        let placeholder = name_field().1;
+        for command in ["edit.replaceAll", "edit.replace"] {
+            for content in [None, Some("cat")] {
+                let (mut s, _) = name_field();
+                if content.is_some() {
+                    run(&mut s, "text.insert", json!({"text": "cat"}));
+                }
+                let find = content.unwrap_or(&placeholder);
+                run(&mut s, "edit.find", json!({"text": find}));
+                run(&mut s, command, json!({"text": find, "with": ""}));
+                let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+                assert!(r.control.showing_placeholder, "{command} {find}");
+                assert_eq!(text(&s), format!("Name: {placeholder}"), "{command} {find}");
+                type_at_its_end(&mut s);
+                assert_eq!(text(&s), "Name: !", "{command} {find}");
+            }
+        }
     }
 }
