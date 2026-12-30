@@ -125,7 +125,7 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
     let lower = word.to_ascii_lowercase();
     if ac.links && (lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")) && word.len() > 8 {
         let url = word.trim_end_matches(|c: char| ".,;:!?)]\"'”’".contains(c));
-        let href = if lower.starts_with("www.") { format!("http://{url}") } else { url.to_string() };
+        let href = if lower.starts_with("www.") { format!("{}{url}", wordcraft_doc::link::WWW_SCHEME) } else { url.to_string() };
         let url_end = start + url.len();
         s.doc.format_range(&at(start), &at(url_end), &|c| {
             c.link = Some(href.clone());

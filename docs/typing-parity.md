@@ -303,6 +303,15 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   `autocorrect_goes_on_after_bold_and_italic_marks`).
 - `word -- word` → en dash, `word - word` → en dash, `word--word` → em dash (`dashes`).
 - Web addresses become links; following text isn't linked (`web_addresses_become_links`).
+- An address that starts with `www.` gets `http://` in front, typed in the text or given to
+  Insert › Link (`insert.link`), so the link can be followed and is not saved as a file beside
+  the document. Every other address given to Insert › Link is stored as given: one with a
+  scheme, a place in the document, and a file path, which a bare domain (`example.com/a`) or an
+  email address without `mailto:` can't be told from (the dialog's E-mail Address target writes
+  `mailto:`). WordCraft's own rule; not compared live. A target a document came with is never
+  changed (`a_www_address_given_to_a_link_gets_a_scheme`,
+  `a_link_address_that_is_not_www_is_stored_as_given`,
+  `a_document_keeps_a_www_target_it_came_with`).
 - A hyperlink covers only its own text: typing at either end of it, or after Enter at its end,
   isn't linked; typing inside it is. Linking a whole paragraph doesn't link its mark, so the
   paragraphs Enter makes from it aren't links (#413; `a_link_covers_only_its_own_text`,
@@ -729,6 +738,7 @@ DOCX and Undo/Redo (Leaf #152). No new Word or native UI comparison was run.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-30 | trivial | Insert › Link: an address that starts with `www.` gets `http://`, as the same address typed in the text does; other addresses are stored as given |
 | 2026-12-25 | trivial | Track Changes records inserted inline fields (#11824). |
 | 2026-12-19 | minor | AutoCorrect recognizes a word-finishing delimiter delivered in the same IME commit as the word (#11595). |
 | 2026-12-19 | trivial | Insert Table carries the caret’s direct font and size into the new cell marks, including after DOCX reopen (#11536) |

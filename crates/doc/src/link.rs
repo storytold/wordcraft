@@ -2,6 +2,22 @@
 //! document: followed by the OS, or written into an exported HTML/Markdown file where a browser
 //! would run them.
 
+/// The scheme a web address written without one gets (`www.example.com`): the same for an address
+/// typed in the text (AutoFormat As You Type) and one given to Insert › Link.
+pub const WWW_SCHEME: &str = "http://";
+
+/// `address` as a link stores it when the user gave it as a link's address: an address that
+/// starts with `www.` (in any case) has no scheme, so it would be read as a file beside the
+/// document, and gets `WWW_SCHEME`. Every other address is returned as it is, because nothing in
+/// it says it is a web address: one with a scheme, a place in the document (`#name`), and a file
+/// path (`report.docx`, `example.com/a`, `..\x`, `C:\x`, `/x`, `\\server\share`).
+pub fn with_www_scheme(address: &str) -> std::borrow::Cow<'_, str> {
+    match address.get(..4) {
+        Some(www) if www.eq_ignore_ascii_case("www.") && address.len() > 4 => format!("{WWW_SCHEME}{address}").into(),
+        _ => address.into(),
+    }
+}
+
 /// Whether `url` starts with a scheme Ctrl/⌘+click may follow (`http`, `https` or `mailto`). Exact:
 /// a leading space or a control character makes it not a link. Says nothing about whether the
 /// rest of the link is well formed (see `followable_url`).
@@ -188,6 +204,45 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(hyperlink_target(code).as_deref(), want, "{code:?}");
+        }
+    }
+
+    /// A `www.` address gets a scheme; nothing else is touched, least of all a file path.
+    #[test]
+    fn only_a_www_address_gets_a_scheme() {
+        for (typed, stored) in [
+            ("www.example.com", "http://www.example.com"),
+            ("WWW.Example.com/a b?q=1#top", "http://WWW.Example.com/a b?q=1#top"),
+            ("www.example.com:8080/x", "http://www.example.com:8080/x"),
+        ] {
+            assert_eq!(with_www_scheme(typed), stored);
+            assert!(followable_url(stored).is_some(), "{stored}");
+        }
+        for same in [
+            "",
+            "www.",
+            "https://www.example.com",
+            "http://example.com",
+            "HTTP://www.example.com",
+            "mailto:a@example.com",
+            "ftp://www.example.com",
+            "file:///www.example.com",
+            "#www.bookmark",
+            "#top",
+            "example.com/path",
+            "a@example.com",
+            "report.docx",
+            "wwwexample.com",
+            "docs/www.example.com",
+            " www.example.com",
+            "..\\x",
+            "../www.html",
+            "C:\\Users\\a\\www.docx",
+            "/Users/a/report.docx",
+            "\\\\server\\share",
+            "wwé.x",
+        ] {
+            assert_eq!(with_www_scheme(same), same);
         }
     }
 

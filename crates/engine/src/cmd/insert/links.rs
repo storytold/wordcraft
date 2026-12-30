@@ -41,7 +41,9 @@ fn place_target(s: &mut Session, v: &Value) -> Result<Option<(String, String)>, 
 
 pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
     let (url, label) = match p::str(v, "url") {
-        Some(url) => (url.to_string(), url.to_string()),
+        // An address typed as `www.example.com` gets a scheme, as one typed in the text does;
+        // the text it shows by default stays as typed.
+        Some(url) => (wordcraft_doc::link::with_www_scheme(url).into_owned(), url.to_string()),
         None => match place_target(s, v)? {
             Some(t) => t,
             None => {
