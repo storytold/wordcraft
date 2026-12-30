@@ -18,8 +18,35 @@ pub const MANIFEST_URL: &str = "fonts/manifest.json";
 /// Most fonts one manifest may list; the rest are ignored.
 pub const MAX_ENTRIES: usize = 200;
 /// Most font bytes loaded from one manifest (wasm memory is small).
-#[cfg(target_arch = "wasm32")]
 pub const MAX_TOTAL_BYTES: usize = 256 << 20;
+/// Largest manifest read.
+#[cfg(target_arch = "wasm32")]
+const MAX_MANIFEST_BYTES: usize = 1 << 20;
+
+/// What the server fonts have downloaded so far. Every byte received counts, whether or not the
+/// file turns out to be usable, so a list of oversized or broken files can't download without end.
+#[derive(Default)]
+pub struct Budget {
+    used: usize,
+}
+
+impl Budget {
+    /// The most the next file may be: the per-file cap, or what is left of the total.
+    pub fn file_limit(&self) -> usize {
+        wordcraft_fonts::MAX_FONT_FILE_BYTES.min(MAX_TOTAL_BYTES.saturating_sub(self.used))
+    }
+
+    /// Count `bytes` received.
+    pub fn spend(&mut self, bytes: usize) {
+        self.used = self.used.saturating_add(bytes);
+    }
+
+    /// Whether a file of `len` bytes, refused for its size, ends the loading: it is within the
+    /// per-file cap, so it is the total that ran out. A file over the per-file cap is only skipped.
+    pub fn ends_at(&self, len: usize) -> bool {
+        len > self.file_limit() && len <= wordcraft_fonts::MAX_FONT_FILE_BYTES
+    }
+}
 
 /// Why a manifest couldn't be used.
 #[derive(Debug, PartialEq, Eq)]
@@ -92,7 +119,7 @@ mod fetch {
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::JsValue;
 
-    use super::{MANIFEST_URL, MAX_TOTAL_BYTES, parse_manifest};
+    use super::{Budget, MANIFEST_URL, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, parse_manifest};
 
     /// GET `url` (relative to the page); `Ok(None)` for a 404.
     async fn get(url: &str) -> Result<Option<web_sys::Response>, String> {
@@ -118,9 +145,36 @@ mod fetch {
         response.headers().get("content-length").ok().flatten().and_then(|v| v.trim().parse().ok())
     }
 
-    async fn bytes_of(response: &web_sys::Response) -> Result<Vec<u8>, JsValue> {
-        let buffer = wasm_bindgen_futures::JsFuture::from(response.array_buffer()?).await?;
-        Ok(js_sys::Uint8Array::new(&buffer).to_vec())
+    /// Stop downloading a body that won't be used.
+    fn discard(response: &web_sys::Response) {
+        if let Some(body) = response.body() {
+            drop(body.cancel());
+        }
+    }
+
+    /// The body, read chunk by chunk and given up on once it passes `limit` bytes, so a server
+    /// that declares no length (or a false one) can't fill wasm memory. `Ok(None)` when it is
+    /// over the limit. `received` counts what arrived either way.
+    async fn bytes_of(response: &web_sys::Response, limit: usize, received: &mut usize) -> Result<Option<Vec<u8>>, JsValue> {
+        let Some(body) = response.body() else {
+            return Ok(Some(Vec::new()));
+        };
+        let reader: web_sys::ReadableStreamDefaultReader = body.get_reader().dyn_into().map_err(JsValue::from)?;
+        let mut bytes = Vec::new();
+        loop {
+            let step = wasm_bindgen_futures::JsFuture::from(reader.read()).await?;
+            if js_sys::Reflect::get(&step, &JsValue::from_str("done"))?.is_truthy() {
+                return Ok(Some(bytes));
+            }
+            let chunk: js_sys::Uint8Array = js_sys::Reflect::get(&step, &JsValue::from_str("value"))?.dyn_into()?;
+            let len = chunk.length() as usize;
+            *received = received.saturating_add(len);
+            if bytes.len().saturating_add(len) > limit {
+                drop(reader.cancel());
+                return Ok(None);
+            }
+            bytes.extend_from_slice(&chunk.to_vec());
+        }
     }
 
     /// Fetch the manifest and add every font it lists to the font database (each checked like
@@ -129,10 +183,7 @@ mod fetch {
     pub fn load_all(ctx: egui::Context) {
         wasm_bindgen_futures::spawn_local(async move {
             let text = match get(MANIFEST_URL).await {
-                Ok(Some(response)) => match response.text() {
-                    Ok(promise) => wasm_bindgen_futures::JsFuture::from(promise).await.ok().and_then(|t| t.as_string()),
-                    Err(_) => None,
-                },
+                Ok(Some(response)) => bytes_of(&response, MAX_MANIFEST_BYTES, &mut 0).await.ok().flatten().and_then(|b| String::from_utf8(b).ok()),
                 Ok(None) => return,
                 Err(e) => {
                     log::warn!("server fonts: {MANIFEST_URL}: {e}");
@@ -154,27 +205,11 @@ mod fetch {
                 log::warn!("server fonts: skipped {name:?}: {why}");
             }
             let folder = MANIFEST_URL.rsplit_once('/').map_or("", |(dir, _)| dir);
-            let (mut total, mut added) = (0usize, 0usize);
+            let (mut budget, mut added) = (Budget::default(), 0usize);
             for file in files {
                 let url = format!("{folder}/{}", encode(&file));
-                let bytes = match get(&url).await {
-                    // A size the server declares is checked before the body is read, so an oversized
-                    // file is never held in memory; the length of what arrives is checked again below.
-                    Ok(Some(response)) if declared_len(&response).is_some_and(|n| n > wordcraft_fonts::MAX_FONT_FILE_BYTES) => {
-                        log::warn!("server fonts: {file:?} is too large; skipped");
-                        continue;
-                    }
-                    Ok(Some(response)) if declared_len(&response).is_some_and(|n| total.saturating_add(n) > MAX_TOTAL_BYTES) => {
-                        log::warn!("server fonts: stopped at {file:?}: more than {} MB in all", MAX_TOTAL_BYTES >> 20);
-                        break;
-                    }
-                    Ok(Some(response)) => match bytes_of(&response).await {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            log::warn!("server fonts: couldn't read {file:?}: {e:?}");
-                            continue;
-                        }
-                    },
+                let response = match get(&url).await {
+                    Ok(Some(response)) => response,
                     Ok(None) => {
                         log::warn!("server fonts: {file:?} is listed but not on the server");
                         continue;
@@ -184,15 +219,39 @@ mod fetch {
                         continue;
                     }
                 };
-                if bytes.len() > wordcraft_fonts::MAX_FONT_FILE_BYTES {
-                    log::warn!("server fonts: {file:?} is too large; skipped");
-                    continue;
-                }
-                total = total.saturating_add(bytes.len());
-                if total > MAX_TOTAL_BYTES {
-                    log::warn!("server fonts: stopped at {file:?}: more than {} MB in all", MAX_TOTAL_BYTES >> 20);
-                    break;
-                }
+                let limit = budget.file_limit();
+                let mut received = 0;
+                // `Err` holds the size of a file over the limit. A size the server declares is
+                // checked before any of the body is read; what arrives is held to the same limit.
+                let read = match declared_len(&response).filter(|&n| n > limit) {
+                    Some(n) => {
+                        discard(&response);
+                        Err(n)
+                    }
+                    None => match bytes_of(&response, limit, &mut received).await {
+                        Ok(Some(bytes)) => Ok(bytes),
+                        Ok(None) => Err(limit.saturating_add(1)),
+                        Err(e) => {
+                            budget.spend(received);
+                            log::warn!("server fonts: couldn't read {file:?}: {e:?}");
+                            continue;
+                        }
+                    },
+                };
+                // Asked before this file is counted: was there room for it?
+                let ends = read.as_ref().err().is_some_and(|&len| budget.ends_at(len));
+                budget.spend(received);
+                let bytes = match read {
+                    Ok(bytes) => bytes,
+                    Err(_) if ends => {
+                        log::warn!("server fonts: stopped at {file:?}: more than {} MB in all", MAX_TOTAL_BYTES >> 20);
+                        break;
+                    }
+                    Err(_) => {
+                        log::warn!("server fonts: {file:?} is too large; skipped");
+                        continue;
+                    }
+                };
                 match wordcraft_fonts::FontDb::global().install_font(&file, &bytes) {
                     Ok(_) => {
                         added += 1;
@@ -242,6 +301,24 @@ mod tests {
         for text in ["", "[]", "{}", r#"{"fonts": "A.ttf"}"#, "not json"] {
             assert!(parse_manifest(text).is_err(), "{text}");
         }
-        assert_eq!(files(r#"{"fonts": []}"#), Vec::<String>::new());
+        assert_eq!(parse_manifest(r#"{"fonts": []}"#), Ok((Vec::new(), Vec::new())));
+    }
+
+    #[test]
+    fn budget_counts_every_byte_and_ends_when_the_total_runs_out() {
+        let cap = wordcraft_fonts::MAX_FONT_FILE_BYTES;
+        let mut budget = Budget::default();
+        // With room left, a file over the per-file cap is skipped, not the end.
+        assert_eq!(budget.file_limit(), cap);
+        assert!(!budget.ends_at(cap + 1));
+        // Bytes of rejected files count too.
+        budget.spend(MAX_TOTAL_BYTES - 10);
+        assert_eq!(budget.file_limit(), 10);
+        assert!(!budget.ends_at(10));
+        assert!(budget.ends_at(11));
+        assert!(!budget.ends_at(cap + 1));
+        budget.spend(usize::MAX);
+        assert_eq!(budget.file_limit(), 0);
+        assert!(budget.ends_at(1));
     }
 }

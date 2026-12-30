@@ -79,7 +79,8 @@ fonts/my-fonts/Moul.woff2
 - At start-up the app fetches `fonts/manifest.json` (relative to the page, so any path works),
   then each listed file, and adds the fonts the way Add Font does. They show in the font list and
   documents that name their family use them. No `fonts/manifest.json` means no server fonts.
-- Files: TTF, OTF, TTC, OTC, WOFF or WOFF2, at most 50 MB each, 200 fonts and 256 MB in all.
+- Files: TTF, OTF, TTC, OTC, WOFF or WOFF2, at most 50 MB each, 200 fonts and 256 MB in all
+  (bytes of rejected files count too).
   Paths are relative to `fonts/`; `..`, absolute paths and URLs are skipped. Names with spaces
   are fine.
 - A font whose family and style the app already has (the bundled ones) is skipped, as with Add

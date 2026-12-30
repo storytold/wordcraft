@@ -32,10 +32,11 @@ cp -R "$SITE/." "$WORK/$NAME/"
 # Sample server configs (MIME type, caching, compression); harmless where unused.
 cp "$HERE/_headers" "$HERE/.htaccess" "$WORK/$NAME/"
 cp "$HERE/README.md" "$WORK/$NAME/HOSTING.md"
-# Server-fonts folder: only a sample manifest ships, never fonts/manifest.json, so unzipping a
-# release over a live site can't replace the administrator's own manifest (HOSTING.md).
+# Server-fonts folder: only the sample manifest and its README ship. Whatever is in dist/web/fonts
+# (font files or a manifest from local testing) is dropped, and there is never a
+# fonts/manifest.json, so unzipping a release over a live site keeps the administrator's own.
+rm -rf "$WORK/$NAME/fonts"
 mkdir -p "$WORK/$NAME/fonts"
-rm -f "$WORK/$NAME/fonts/manifest.json" # a copy in dist/web must not ship either
 cp "$HERE/fonts/README.txt" "$HERE/fonts/manifest.sample.json" "$WORK/$NAME/fonts/"
 copy_docs "$WORK/$NAME"
 rm -f "$DIST/$NAME.zip"
