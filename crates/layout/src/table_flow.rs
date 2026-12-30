@@ -144,8 +144,15 @@ pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: u
 }
 
 fn table_page_break_before(doc: &wordcraft_doc::Document, t: &wordcraft_doc::Table) -> bool {
+    row_page_break_before(doc, t, 0)
+}
+
+/// Whether row `ri` starts a page: the first paragraph of its first cell has Page Break Before.
+/// Word heeds it on any row, but not on the paragraphs of the other cells, nor a page break
+/// character in a cell (from the page breaks it saved).
+fn row_page_break_before(doc: &wordcraft_doc::Document, t: &wordcraft_doc::Table, ri: usize) -> bool {
     t.rows
-        .first()
+        .get(ri)
         .and_then(|r| r.cells.first())
         .and_then(|c| c.blocks.first())
         .and_then(|b| b.as_para())
@@ -640,6 +647,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let mut fresh = false;
         // Nothing but this table's header rows above it on a page it started at the top of.
         let under_top_headers = ri == first && table_at_top;
+        let starts_page = ri > 0 && ri >= header_rows.len() && !pb.web && row_page_break_before(ctx.doc, t, ri);
         // Each pass places the part of the row that fits, then breaks the page.
         for _ in 0..1000 {
             let bottom = pb.bottom.min(fragment_bottom);
@@ -654,11 +662,12 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let defer_merge = obstructed && pb.y + merged_content_bottom(cur, false) > bottom + 0.01;
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
-            let defer_kept = pb.y + cur.height <= bottom + 0.01
-                && !pb.web
-                && (obstructed || (!pb.at_page_top() && !fresh))
-                && rest.is_none()
-                && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed);
+            let defer_kept = (starts_page && rest.is_none() && !pb.at_page_top() && !fresh)
+                || (pb.y + cur.height <= bottom + 0.01
+                    && !pb.web
+                    && (obstructed || (!pb.at_page_top() && !fresh))
+                    && rest.is_none()
+                    && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed));
             // A row another row follows needs room for the border below it too (measured in Word).
             if pb.y + cur.height + cur.edge <= bottom + 0.01 && !(defer_kept || defer_merge) {
                 break;

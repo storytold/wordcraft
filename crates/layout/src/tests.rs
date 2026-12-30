@@ -25318,6 +25318,28 @@ fn a_kept_caption_stays_when_page_break_before_table_row_does_not_fit() {
     assert!(layout.pages[1].items.iter().any(|it| matches!(it, Placed::Cell { row: 0, .. })));
 }
 
+/// A row whose first paragraph has Page Break Before starts a page, as Word's saved page breaks
+/// show; the same on another cell of the row, or a page break character in the first, moves nothing.
+#[test]
+fn a_table_row_with_page_break_before_starts_a_page() {
+    crate::test_fonts();
+    let pages = |cell: usize, before: bool, text: &str| {
+        let mut table = Table::new(3, 2, 468.0);
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.page_break_before = before.then_some(true);
+        table.rows[1].cells[cell].blocks = vec![wordcraft_doc::para_block(p)];
+        let mut doc = Document::from_text("Before");
+        doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
+        let l = lay(&doc);
+        (0..3)
+            .map(|r| l.pages.iter().position(|p| p.items.iter().any(|i| matches!(i, Placed::Cell { row, .. } if *row == r))).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pages(0, true, "Row"), [0, 1, 1]);
+    assert_eq!(pages(1, true, "Row"), [0, 0, 0]);
+    assert_eq!(pages(0, false, "\u{c}Row"), [0, 0, 0]);
+}
+
 /// Before Word 2013 layout (compatibility mode 15, measured in Word for Mac in modes 12 and 14) a
 /// row split across pages divides its cells' text at any line, the repeated header row may stay
 /// alone at the foot of a page, and a caption kept with the table keeps with the header row only.
