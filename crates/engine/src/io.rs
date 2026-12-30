@@ -785,6 +785,19 @@ fn open_regular_file(path: &std::path::Path) -> Result<(std::fs::File, std::fs::
     Ok((file, meta))
 }
 
+/// Open a saved document for handing to another application. Check the stamp of the
+/// handle we give it, so replacing the path between a check and an open cannot bypass
+/// the check. As for AutoSave, equal size and modification time count as unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_saved_file(path: &std::path::Path, expected: FileStamp) -> Result<std::fs::File, String> {
+    crate::file_access::check_read(path.to_str().ok_or("invalid document path")?)?;
+    let (file, metadata) = open_regular_file(path)?;
+    if FileStamp::of(&metadata) != expected {
+        return Err("the document changed on disk".into());
+    }
+    Ok(file)
+}
+
 /// Up to `limit + 1` bytes of `file` (more than `limit` means too large), however long it says it is.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_bounded(file: std::fs::File, meta: &std::fs::Metadata, limit: u64) -> std::io::Result<Vec<u8>> {

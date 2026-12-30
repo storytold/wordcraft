@@ -550,6 +550,13 @@ impl WordApp {
     /// User commands can ask for a supported Save As target or an opening password (#55).
     /// Scripts and agents use [`WordApp::execute`], which never opens these dialogs.
     pub(crate) fn execute_user(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // Only a user action can ask another app to compose a message. The attachment
+        // is always the active saved document, never a path from the command parameters.
+        #[cfg(target_os = "linux")]
+        if id == "ui.emailAttachment" {
+            self.email_attachment()?;
+            return Ok(json!({"pending": "emailAttachment"}));
+        }
         // A toolbar button supplies no arguments. Use the Print page's current settings
         // and picker, leaving explicit print jobs and automation on the engine path (#6121).
         if id == "file.printPdf" && params.as_object().is_some_and(|p| p.is_empty()) && !self.browser_saves() && command_enabled(self, id) {
