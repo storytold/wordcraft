@@ -97,6 +97,9 @@ pub(crate) struct PageKeys {
     keys: Vec<Option<u64>>,
     /// Pages fingerprinted since the layout last changed.
     pub(crate) hashed: usize,
+    /// Calls to the page source to make a picture, including new pictures of an already fingerprinted page.
+    #[cfg(test)]
+    pub(crate) render_requests: usize,
 }
 
 impl PageKeys {

@@ -536,33 +536,35 @@ fn nav_pane_inline_harness() -> egui_kittest::Harness<'static, WordApp> {
         move || crate::test_harness::install_spec().jobs(jobs)
     })
     .with_size(egui::vec2(800.0, 500.0))
-    .with_max_steps(8)
     .build_eframe(move |_| {
         let host = Host::builder(crate::APP).files(Arc::new(ScriptedFiles::new())).jobs(jobs.clone()).build();
         WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(Arc::new(host))
     })
 }
 
+/// A click queues a move, press and release. One step drains all three. Check the selection immediately,
+/// then again after deferred work (#9657). An unrelated texture upload can keep the window repainting
+/// (#9658), so count requests for new document pictures directly instead of waiting for global idle (#9573).
+fn click_nav_tab(h: &mut egui_kittest::Harness<WordApp>, label: &str, key: &str) {
+    let before = h.state().canvas.page_keys.render_requests;
+    assert!(before > 0, "the page has been drawn");
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, label).click();
+    h.step();
+    assert_eq!(h.state().ui.nav_tab, key, "the click selects {label}");
+    h.run_steps(4);
+    assert_eq!(h.state().ui.nav_tab, key);
+    assert_eq!(h.state().canvas.page_keys.render_requests, before, "switching to {label} should reuse the page picture");
+}
+
 /// #8945: clicking a Navigation pane tab shows that view (the tab strip's selection event, not its overflow pick).
 #[test]
 fn nav_pane_tabs_switch_on_click() {
-    // A page view that comes to rest draws once more at its exact size, so a switch settles in a few more frames.
     let mut h = nav_pane_inline_harness();
     h.state_mut().session.view.nav_pane = true;
-    for _ in 0..2 {
-        h.step();
-    }
+    // Opening the pane changes the page placement. Let the exact-size picture settle before switching tabs.
+    h.run_steps(4);
     for (label, key) in [("Pages", "pages"), ("Results", "results"), ("Headings", "headings")] {
-        h.get_by_role_and_label(egui::accesskit::Role::Tab, label).click();
-        // Wait for the tab switch without `h.run()`, since page texture loads can keep requesting repaints (#9658).
-        for _ in 0..8 {
-            h.step();
-            if h.state().ui.nav_tab == key {
-                break;
-            }
-        }
-        h.run_steps(4);
-        assert_eq!(h.state().ui.nav_tab, key);
+        click_nav_tab(&mut h, label, key);
     }
 }
 
@@ -618,8 +620,6 @@ fn table_properties_text_wrapping() {
 /// #9229: switching Navigation pane tabs keeps the active search highlights in the document.
 #[test]
 fn nav_pane_switching_tabs_keeps_search_highlights() {
-    // A page view that comes to rest draws once more at its exact size, and inline jobs keep page picture
-    // renders deterministic instead of racing the harness's settle loop on a background thread.
     let mut h = nav_pane_inline_harness();
     h.state_mut().run("document.setText", json!({"text": "Kilns fire clay. Kilns cool."})).unwrap();
     h.state_mut().session.view.nav_pane = true;
@@ -641,17 +641,7 @@ fn nav_pane_switching_tabs_keeps_search_highlights() {
     assert_eq!(found_count(&mut h), 2, "Results tab highlights both matches");
 
     for (label, key) in [("Headings", "headings"), ("Pages", "pages"), ("Results", "results")] {
-        h.get_by_role_and_label(egui::accesskit::Role::Tab, label).click();
-        // Wait for the tab and its marks; page textures can still be requesting repaints.
-        for _ in 0..8 {
-            h.step();
-            if h.state().ui.nav_tab == key && found_count(&mut h) == 2 {
-                break;
-            }
-        }
-        // Step a few more frames so deferred commands or panel redraws cannot drop highlights unnoticed (#9657).
-        h.run_steps(4);
-        assert_eq!(h.state().ui.nav_tab, key);
+        click_nav_tab(&mut h, label, key);
         assert_eq!(found_count(&mut h), 2, "tab `{label}` must keep both search highlights");
     }
 }

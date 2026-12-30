@@ -178,6 +178,10 @@ impl ThumbSource<usize> for WordPages {
 
     fn render(&self, page: &usize, request: &ThumbRequest) -> ThumbRender {
         let index = *page;
+        #[cfg(test)]
+        {
+            self.keys.borrow_mut().render_requests += 1;
+        }
         let Some(RasterPlan { whole, area, scale, pixels, options }) = self.plan(index, request) else { return ThumbRender::Blank };
         let (doc, layout) = (Arc::clone(&self.doc), Arc::clone(&self.layout));
         // The caret's page renders in the pass that asks for it, so a typed letter shows in the frame of its key,
