@@ -176,6 +176,9 @@ pub(crate) fn read_direction_chord(app: &mut WordApp, ctx: &egui::Context) {
     // took included. Neither counts Ctrl or Shift.
     let keyed = craft::ui::runtime::keys::keyed(ctx);
     let key_down = !craft::ui::runtime::keys::held(ctx).is_empty();
+    // A key the last frame already knew nothing of is let go in this one unless this frame knows of it (`keep`):
+    // until then it is half of no pair, whatever is pressed and let go in this frame.
+    let (stale_ctrl, stale_shift) = (chord.ctrl_unseen, chord.shift_unseen);
     chord.pending = ctx.input(|i| {
         let mut wanted = None;
         let (mut ctrl, mut shift) = (i.modifiers.ctrl, i.modifiers.shift);
@@ -197,7 +200,7 @@ pub(crate) fn read_direction_chord(app: &mut WordApp, ctx: &egui::Context) {
         if other {
             chord.spoil();
         }
-        wanted.filter(|_| !other)
+        wanted.filter(|_| !other && (ctrl || !stale_ctrl) && (shift || !stale_shift))
     });
     app.canvas.direction_chord = chord;
 }
@@ -221,13 +224,20 @@ pub(crate) fn direction_chord(app: &mut WordApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether every paragraph the direction commands would format already reads `rtl`.
+/// Whether every paragraph the direction commands would format already reads `rtl`, as layout reads it: with the
+/// paragraph formatting of the style of the table it is in, which may set the direction where neither the
+/// paragraph nor its own style does.
 fn reads(app: &WordApp, rtl: bool) -> bool {
     let s = &app.session;
+    let story = s.sel.focus.story;
     let paths = wordcraft_engine::cmd::selected_paths(s);
     !paths.is_empty()
         && paths.into_iter().all(|path| {
+            // [.., table, row, cell, block]: the innermost table is the path less its last three steps.
+            let table = path.0.len().checked_sub(3).filter(|&n| n > 0).and_then(|n| path.0.get(..n));
+            let table = table.and_then(|t| s.doc.table(story, &wordcraft_doc::Path(t.to_vec())));
+            let styled = table.and_then(|t| s.doc.styles.table_style(t.props.style.as_deref()?)).map(|t| t.para);
             let at = wordcraft_doc::Pos { path, off: 0, ..s.sel.focus.clone() };
-            s.doc.para_at(&at).is_some_and(|p| s.doc.styles.resolve_para(&p.props).bidi == rtl)
+            s.doc.para_at(&at).is_some_and(|p| s.doc.styles.resolve_para_in(&p.props, styled.as_ref()).bidi == rtl)
         })
 }

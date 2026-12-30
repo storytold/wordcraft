@@ -1880,6 +1880,53 @@ fn control_shift_toward_the_direction_already_set_changes_nothing() {
     assert!(h.state().session.undo_depth() > steps, "the other side is an edit");
 }
 
+/// #4553: a paragraph in a table reads as its table's style has it, where neither it nor its own style says. The
+/// pair toward the other direction is an edit there, not a pair toward the direction already set.
+#[test]
+fn control_shift_sees_the_direction_a_table_style_gives() {
+    let mut h = direction_app();
+    run(&mut h, "insert.table", json!({"rows": 1, "cols": 1}));
+    let app = h.state_mut();
+    std::sync::Arc::make_mut(&mut app.session.doc.styles).get_mut("TableGrid").unwrap().para.bidi = Some(true);
+    app.session.touch();
+    crate::test_harness::frames(&mut h, 2);
+    let own = |h: &H| h.state().session.doc.para_at(&h.state().session.sel.focus).and_then(|p| p.props.bidi);
+    assert_eq!(own(&h), None, "the cell's paragraph says nothing of its own");
+    let steps = h.state().session.undo_depth();
+    control_shift(&mut h, Key::ShiftLeft, |_, _| {});
+    assert_eq!(own(&h), Some(false), "Ctrl+left Shift in a paragraph its table style makes right to left");
+    assert!(h.state().session.undo_depth() > steps);
+}
+
+/// #4553: a Ctrl or Shift key whose release never arrived is no half of a pair. For one frame it is still taken as
+/// held (its event and its modifier may come a frame apart); the other key pressed and let go within the next
+/// frame, with nothing in that frame knowing of the first, sets no direction.
+#[test]
+fn a_key_whose_release_was_lost_makes_no_pair_with_a_tap_of_the_other() {
+    let ctrl = control_held();
+    let shift = Modifiers { shift: true, ..Default::default() };
+    for (lost, held, tap, tapped) in [(Key::ControlLeft, ctrl, Key::ShiftRight, shift), (Key::ShiftRight, shift, Key::ControlLeft, ctrl)] {
+        // Each step is one frame with all its events.
+        let mut h = direction_app();
+        batch_frame(&mut h, vec![egui::Event::ModifiersChanged(held), key_event(lost, true, held)]);
+        batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        batch_frame(&mut h, vec![key_event(tap, true, tapped), key_event(tap, false, Modifiers::NONE)]);
+        crate::test_harness::frames(&mut h, 2);
+        assert!(!reads_rtl(&h), "{lost:?} lost, {tap:?} tapped");
+        // The same keys with the first still held do set it: the tap was not refused for another reason.
+        let mut h = direction_app();
+        let both = Modifiers { shift: true, ..ctrl };
+        batch_frame(&mut h, vec![egui::Event::ModifiersChanged(held), key_event(lost, true, held)]);
+        batch_frame(&mut h, vec![]);
+        batch_frame(
+            &mut h,
+            vec![egui::Event::ModifiersChanged(both), key_event(tap, true, both), egui::Event::ModifiersChanged(held), key_event(tap, false, held)],
+        );
+        crate::test_harness::frames(&mut h, 2);
+        assert!(reads_rtl(&h), "{lost:?} held, {tap:?} tapped");
+    }
+}
+
 /// #4553: while a dialog has the window, the pair does not reach the document behind it.
 #[test]
 fn control_shift_under_a_dialog_leaves_the_document_alone() {
