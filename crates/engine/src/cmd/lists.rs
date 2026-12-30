@@ -157,7 +157,8 @@ pub fn levels_of(s: &Session, num: u32) -> Option<Vec<Level>> {
 /// In a protected document the definitions stay as they are, so the move is still allowed in an
 /// editable region.
 pub(in crate::cmd) fn define_missing_level(s: &mut Session, num: u32, level: u8) -> Result<(), CmdError> {
-    let guarded = s.doc.settings.protection.as_deref().is_some_and(|m| !matches!(m, "none" | "trackedChanges"));
+    let settings = &s.doc.settings;
+    let guarded = settings.protection.as_deref().is_some_and(|m| settings.protect_formatting || !matches!(m, "none" | "trackedChanges"));
     if guarded || !s.doc.numbering.lacks_level(num, level) || !Arc::make_mut(&mut s.doc.numbering).define_missing_level(num, level) {
         return Ok(());
     }

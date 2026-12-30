@@ -6383,6 +6383,11 @@ fn moving_an_item_to_a_level_the_list_leaves_out_keeps_its_bullet() {
         assert!(s.doc.numbering.lacks_level(num, 1), "{command}: undo takes the level back too");
         assert_eq!(label_and_text_x(&mut s), top, "{command}: undone");
     }
+    // Restricting only formatting still protects the list definition when Tab moves an item.
+    let (mut s, num) = first_only();
+    run(&mut s, "review.restrict", json!({"mode": "none", "formatting": true}));
+    run(&mut s, "text.tab", json!({}));
+    assert!(s.doc.numbering.lacks_level(num, 1), "Tab must not reformat the shared list");
     // A protected document keeps its list definitions; the move inside an exception still goes through.
     let (mut s, num) = first_only();
     run(&mut s, "caret.set", json!({"pos": serde_json::to_value(Pos::body(0, 4)).unwrap()}));
