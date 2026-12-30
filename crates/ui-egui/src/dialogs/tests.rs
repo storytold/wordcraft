@@ -3330,6 +3330,49 @@ fn modify_style_shows_the_asian_text_font_a_style_has() {
     assert_eq!((&fields["asian"], &fields["fontEa"]), (&json!(true), &json!("SimSun")));
 }
 
+/// #5377: the note for a missing Asian text font is said as well as shown, and said again for another missing font
+/// that is shown in the same substitute: the sentence names the font, so it changed though the substitute did not.
+#[test]
+fn modify_style_announces_each_missing_asian_text_font() {
+    use egui::accesskit::{Live, Role};
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut app = app_with("Hello");
+    app.run("styles.modify", json!({"style": "Heading1", "chr": {"fontEa": "JetBrains Mono"}})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "modifyStyle", json!({"style": "Heading1"}));
+    h.run_steps(2);
+    let live_text = |h: &egui_kittest::Harness<'_, WordApp>| {
+        h.query_all(egui_kittest::kittest::By::new().predicate(|n| n.role() == Role::Label && n.data().live() == Some(Live::Polite)))
+            .filter_map(|n| n.accesskit_node().value())
+            .collect::<Vec<_>>()
+    };
+    const ONE: &str = "MissingAsianStyleFont";
+    const TWO: &str = "MissingAsianStyleFontTwo";
+    assert!(!live_text(&h).iter().any(|t| t.contains(ONE) || t.contains("JetBrains Mono")), "an installed font has no note to say");
+    let latin = fields_of(h.state(), "modifyStyle")["font"].as_str().unwrap_or("").to_string();
+    let face = |h: &mut egui_kittest::Harness<'_, WordApp>, family: &str| h.state_mut().east_asian_font_box_warning(family, &latin);
+    let (face_one, face_two) = (face(&mut h, ONE).expect("a missing font has a substitute"), face(&mut h, TWO));
+    assert_eq!(face_two.as_deref(), Some(face_one.as_str()), "both missing fonts are shown in the same font");
+
+    set_field(&mut h, "modifyStyle", "fontEa", json!(ONE));
+    h.run_steps(3);
+    let said = live_text(&h);
+    assert!(said.iter().any(|t| t.contains(ONE) && t.contains(&face_one)), "the first missing font is announced: {said:?}");
+
+    set_field(&mut h, "modifyStyle", "fontEa", json!(TWO));
+    h.run_steps(3);
+    let said = live_text(&h);
+    assert!(said.iter().any(|t| t.contains(TWO) && t.contains(&face_one)), "the second missing font is announced: {said:?}");
+}
+
 /// #5833: right-to-left styles round-trip unchanged on OK without swapping visual left/right coordinates,
 /// and visual edits convert back to logical values on save.
 #[test]

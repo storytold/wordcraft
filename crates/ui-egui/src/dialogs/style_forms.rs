@@ -543,11 +543,12 @@ fn modify_prepare(app: &mut WordApp, id: DialogId) {
     }
     let first = d.notes_for.is_none();
     let was = d.shown_as_ea.clone();
+    let was_family = d.notes_for.as_ref().map(|(_, ea, _)| ea.trim().to_string());
     let (font, font_ea) = (app.previews.font_stored(now.0.trim()), app.previews.font_stored(now.1.trim()));
     let shown_as = if font_ea.is_empty() { None } else { app.east_asian_font_box_warning(&font_ea, &font) };
     // The note appears beside the box, away from where the user is typing: say it too, as the Font dialog does.
     if !first
-        && shown_as != was
+        && (shown_as != was || was_family.as_deref() != Some(now.1.trim()))
         && let Some(face) = &shown_as
     {
         let words = app.host.words().set::<craft::font_manager::missing::MissingFontsWords>();
