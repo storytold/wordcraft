@@ -9,7 +9,10 @@ use wordcraft_assistant::{Agent, Config, Delta, Event, Observer};
 use wordcraft_engine::file_access::{AutomationRoots, confine_process, unconfined};
 use wordcraft_mcp::Headless;
 
-use super::*;
+use super::{
+    CliError, Document, Io, Result, RunOutput, Session, Value, check_output_place, clip, engine_error, errln, escape_output_path, escape_peer, json,
+    new_session, open, password_from, plain_copy, set_author, unicode,
+};
 use crate::args::AskArgs;
 
 pub(super) fn ask(a: AskArgs, io: &mut Io) -> Result<()> {

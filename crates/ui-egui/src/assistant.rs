@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use craft::automation::control::{ControlChannel, ControlRequest, Reply, result_reply};
-use serde_json::Value;
+use serde_json::{Value, json};
 use wordcraft_assistant::{Agent, Config, Delta, Event, Observer, Provider};
 use wordcraft_engine::file_access::{AutomationRoots, confine};
 use wordcraft_mcp::Backend;
@@ -453,6 +453,56 @@ pub fn open(app: &mut WordApp) {
     app.assistant.greet();
 }
 
+/// Runs GeenioAI's interface commands:
+/// - `ui.assistant {value?}` shows or hides the pane; none toggles.
+/// - `ui.assistant.ask {prompt, draft?}` opens the pane and sends `prompt` with the document context (the selection, or
+///   where the caret is). `draft` asks for the answer in the document.
+/// - `ui.assistant.new` forgets the conversation and starts over; the pane asks first.
+/// - `ui.assistant.settings {open?, language?, model?}` shows or hides the settings page and sets the reply language
+///   (`auto`, `interface` or `en`) and the model's id (an empty one follows the account's suggestion).
+pub(crate) fn command(app: &mut WordApp, id: &str, params: &Value) -> Result<Value, String> {
+    let text = |key: &str| params.get(key).and_then(Value::as_str);
+    let flag = |key: &str| params.get(key).and_then(Value::as_bool);
+    match id {
+        "ui.assistant.ask" => {
+            let prompt = text("prompt").map(str::trim).filter(|t| !t.is_empty()).ok_or("missing `prompt`")?;
+            let ctx = app.ctx.clone().unwrap_or_default();
+            open(app);
+            ask(app, &ctx, prompt, flag("draft").unwrap_or(false))?;
+            Ok(json!({"sent": true}))
+        }
+        "ui.assistant.new" => {
+            if app.assistant.busy {
+                return Err(tl!("The assistant is still working on the last request.").into());
+            }
+            new_conversation(&mut app.assistant);
+            Ok(json!({}))
+        }
+        "ui.assistant.settings" => {
+            let language = text("language").map(|code| Language::parse(code).ok_or("`language` must be auto, interface or en")).transpose()?;
+            let a = &mut app.assistant;
+            if let Some(language) = language {
+                a.set_language(language);
+            }
+            if let Some(model) = text("model") {
+                a.set_model(Some(model.to_owned()));
+            }
+            if let Some(open) = flag("open") {
+                a.show_settings(open);
+            }
+            Ok(json!({"language": a.language.code(), "model": a.model}))
+        }
+        _ => {
+            if flag("value").unwrap_or(!app.assistant.open) {
+                open(app);
+            } else {
+                app.assistant.open = false;
+            }
+            Ok(json!({"open": app.assistant.open, "available": app.assistant.available(), "connected": app.assistant.ready()}))
+        }
+    }
+}
+
 /// Run on a worker thread, or report that this build can't.
 fn spawn(work: impl FnOnce() + Send + 'static) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -784,7 +834,7 @@ fn refresh_balance(a: &mut Assistant, ctx: &egui::Context) {
 }
 
 /// Forget the conversation and start over with the greeting (`ui.assistant.new`).
-pub(crate) fn new_conversation(a: &mut Assistant) {
+fn new_conversation(a: &mut Assistant) {
     a.conversation = None;
     a.messages.clear();
     a.greet();

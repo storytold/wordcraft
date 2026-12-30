@@ -1028,16 +1028,7 @@ fn main() -> eframe::Result {
                 wordcraft_engine::packs::use_font_store(true);
             }
         }
-        // GeenioAI, the AI assistant (Home › GeenioAI): its account key lives in the settings folder.
-        // Runs without preferences get no assistant, so they never touch the key.
-        if prefs::enabled()
-            && let Some(dir) = wordcraft_control_key::settings_dir()
-        {
-            match assistant_host::LayerHost::new(&dir) {
-                Ok(host) => app.assistant.set_host(Arc::new(host)),
-                Err(e) => log::warn!("GeenioAI is off: the AI layer is not available ({e})"),
-            }
-        }
+        assistant_host::attach(&mut app);
         // The first blank document, like every other: the Normal template's formatting
         // (#4237), on the paper of the region chosen in File › Options, else the system's
         // (#838), in the saved proofing language.

@@ -266,6 +266,18 @@ impl Provider for LayerProvider {
     }
 }
 
+/// Gives `app` its assistant (Home › GeenioAI). A run without preferences gets none, so it never touches the key.
+pub fn attach(app: &mut wordcraft_ui_egui::WordApp) {
+    if crate::prefs::enabled()
+        && let Some(dir) = wordcraft_control_key::settings_dir()
+    {
+        match LayerHost::new(&dir) {
+            Ok(host) => app.assistant.set_host(Arc::new(host)),
+            Err(e) => log::warn!("GeenioAI is off: the AI layer is not available ({e})"),
+        }
+    }
+}
+
 pub struct LayerHost {
     layer: Arc<Layer>,
     /// The key file of an older WordCraft, moved into the keychain when found.

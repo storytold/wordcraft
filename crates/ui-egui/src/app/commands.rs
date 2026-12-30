@@ -919,52 +919,9 @@ impl WordApp {
                 }
                 json!({})
             }
-            // GeenioAI, the AI assistant pane (Home › GeenioAI): `value` shows or hides it, none toggles.
-            "ui.assistant" => {
-                let open = p.get("value").and_then(Value::as_bool).unwrap_or(!self.assistant.open);
-                if open {
-                    crate::assistant::open(self);
-                } else {
-                    self.assistant.open = false;
-                }
-                json!({"open": self.assistant.open, "available": self.assistant.available(), "connected": self.assistant.ready()})
-            }
-            // Ask the assistant: the pane opens and `prompt` is sent with the document context
-            // (the selection, or where the caret is). `draft` asks for the answer in the document.
-            "ui.assistant.ask" => {
-                let Some(prompt) = s("prompt").map(str::trim).filter(|t| !t.is_empty()) else { return Some(Err("missing `prompt`".into())) };
-                let draft = p.get("draft").and_then(Value::as_bool).unwrap_or(false);
-                let ctx = self.ctx.clone().unwrap_or_default();
-                crate::assistant::open(self);
-                if let Err(e) = crate::assistant::ask(self, &ctx, prompt, draft) {
-                    return Some(Err(e));
-                }
-                json!({"sent": true})
-            }
-            // Forget the conversation and start over; the pane asks first.
-            "ui.assistant.new" => {
-                if self.assistant.busy {
-                    return Some(Err(tl!("The assistant is still working on the last request.").into()));
-                }
-                crate::assistant::new_conversation(&mut self.assistant);
-                json!({})
-            }
-            // GeenioAI's settings: `open` shows or hides their page, `language` is `auto`, `interface` or `en`, and
-            // `model` a model's id (an empty one follows the account's suggestion).
-            "ui.assistant.settings" => {
-                if let Some(code) = s("language") {
-                    let Some(language) = crate::assistant::Language::parse(code) else {
-                        return Some(Err("`language` must be auto, interface or en".into()));
-                    };
-                    self.assistant.set_language(language);
-                }
-                if let Some(model) = s("model") {
-                    self.assistant.set_model(Some(model.to_owned()));
-                }
-                if let Some(open) = p.get("open").and_then(Value::as_bool) {
-                    self.assistant.show_settings(open);
-                }
-                json!({"language": self.assistant.language.code(), "model": self.assistant.model})
+            // GeenioAI, the AI assistant (Home › GeenioAI).
+            "ui.assistant" | "ui.assistant.ask" | "ui.assistant.new" | "ui.assistant.settings" => {
+                return Some(crate::assistant::command(self, id, p));
             }
             "ui.changePicture" => {
                 let Some(media) = self.selected_picture_media() else {
