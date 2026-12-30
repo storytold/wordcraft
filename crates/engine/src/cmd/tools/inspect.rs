@@ -31,10 +31,10 @@ pub(super) fn inspect_doc(s: &mut Session, v: &Value) -> CmdResult {
     for r in &remove {
         match r.as_str() {
             "comments" => {
-                s.run("review.deleteComment", &json!({"all": true}))?;
+                run_joined(s, "review.deleteComment", &json!({"all": true}))?;
             }
             "revisions" => {
-                s.run("review.acceptAll", &json!({}))?;
+                run_joined(s, "review.acceptAll", &json!({}))?;
             }
             "properties" => {
                 let title = s.doc.core.title.clone();
@@ -43,8 +43,11 @@ pub(super) fn inspect_doc(s: &mut Session, v: &Value) -> CmdResult {
             }
             "hidden" => removed_notes = remove_hidden(&mut s.doc)?,
             "headers" => {
-                s.run("insert.removeHeader", &json!({}))?;
-                s.run("insert.removeFooter", &json!({}))?;
+                // Every section's slots and the parts, wherever the caret is; the caret may sit in
+                // a header or footer, and `clamp_selection` below moves it out.
+                if crate::cmd::insert::remove_all_headers_footers(&mut s.doc) {
+                    s.touch();
+                }
             }
             _ => {}
         }
@@ -59,6 +62,13 @@ pub(super) fn inspect_doc(s: &mut Session, v: &Value) -> CmdResult {
         Vec::new()
     };
     Ok(json!({"found": report, "removed": remove, "residual": residual, "removedNotes": removed_notes}))
+}
+
+/// Runs a removal as part of `file.inspect`'s undo step instead of adding one of its own, so
+/// Remove All is one Undo.
+fn run_joined(s: &mut Session, id: &str, params: &Value) -> CmdResult {
+    s.join_next_undo();
+    s.run(id, params)
 }
 
 /// Most hidden pieces (and removed notes) `file.inspect` lists (the count is always exact).
