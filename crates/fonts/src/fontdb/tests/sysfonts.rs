@@ -319,6 +319,117 @@ fn a_localized_name_only_a_claimant_has_is_a_missing_family() {
     assert!(db.has_family("Sysfont Other"), "the claimant by its own name");
 }
 
+/// A cataloged face with these names.
+fn cataloged(family: &str, legacy: &str, full_name: Option<&str>, local: &[(&str, &str)]) -> crate::fontdb::names::CatalogEntry {
+    crate::fontdb::names::CatalogEntry {
+        family: family.into(),
+        style: "Regular".into(),
+        legacy: legacy.into(),
+        full_name: full_name.map(Into::into),
+        postscript: full_name.map(|n| format!("{}-PS", n.replace(' ', ""))),
+        local: local.iter().map(|(name, english)| LocalName { lang: "th".into(), name: (*name).into(), english: (*english).into() }).collect(),
+        east_asian: false,
+        path: "cataloged.ttf".into(),
+    }
+}
+
+/// A loaded face with the names of `c`.
+fn loaded(c: &crate::fontdb::names::CatalogEntry) -> Arc<FontFace> {
+    let mut f = make_face(FontBytes::Static(BUNDLED[0]), 0, c.family.clone(), c.style.clone(), c.legacy.clone(), Vec::new()).unwrap();
+    f.full_name = c.full_name.clone();
+    f.postscript = c.postscript.clone();
+    f.local_names = c.local.clone();
+    Arc::new(f)
+}
+
+#[test]
+fn the_family_set_holds_exactly_the_names_has_family_accepts() {
+    // (what is installed, names available, names missing), each loaded and cataloged.
+    let claimant = || cataloged(FAMILY, "Sysfont Other", Some("Sysfont Other Full"), &[("ทดสอบ", FAMILY), ("ของตัวเอง", "Sysfont Other")]);
+    let cases = [
+        // A claimant alone: neither FAMILY nor the localized name standing for it.
+        (vec![claimant()], vec!["Sysfont Other", "Sysfont Other Full", "SysfontOtherFull-PS", "ของตัวเอง"], vec![FAMILY, "ทดสอบ"]),
+        // With the family's own face, or a style named after it, both are there.
+        (vec![claimant(), cataloged(FAMILY, FAMILY, None, &[])], vec![FAMILY, "ทดสอบ", "Sysfont Other"], vec![]),
+        (vec![cataloged(FAMILY, "Sysfont Sans3 Light", None, &[("ทดสอบ", FAMILY)])], vec![FAMILY, "Sysfont Sans3 Light", "ทดสอบ"], vec![]),
+        // One localized name for two families: the first face's counts, as `english_family` says.
+        (vec![claimant(), cataloged("Sysfont Third", "Sysfont Third", None, &[("ทดสอบ", "Sysfont Third")])], vec!["Sysfont Third"], vec!["ทดสอบ"]),
+        (vec![cataloged("Sysfont Third", "Sysfont Third", None, &[("ทดสอบ", "Sysfont Third")]), claimant()], vec!["ทดสอบ"], vec![FAMILY]),
+        // A localized name standing for a name that is itself only localized is missing.
+        (vec![cataloged("Sysfont Third", "Sysfont Third", None, &[("ก", "Sysfont Third"), ("ข", "ก")])], vec!["ก"], vec!["ข"]),
+        // A claimant whose full name is the family's is found by it, as any full name.
+        (vec![cataloged(FAMILY, "Sysfont Other", Some(FAMILY), &[("ทดสอบ", FAMILY)])], vec![FAMILY, "ทดสอบ"], vec![]),
+    ];
+    for (i, (entries, available, missing)) in cases.iter().enumerate() {
+        // How many of them are loaded, the rest being cataloged.
+        for n in 0..=entries.len() {
+            let db = FontDb::with_font_dirs(vec![]);
+            db.set_system_fallback(false);
+            db.load_system_fonts();
+            let (load, catalog) = entries.split_at(n);
+            db.faces.write().unwrap().extend(load.iter().map(loaded));
+            db.catalog.write().unwrap().extend(catalog.iter().map(|c| {
+                let local: Vec<(&str, &str)> = c.local.iter().map(|l| (l.name.as_str(), l.english.as_str())).collect();
+                cataloged(&c.family, &c.legacy, c.full_name.as_deref(), &local)
+            }));
+            let set = db.family_set();
+            for (names, there) in [(available, true), (missing, false), (&vec!["No Such Font"], false)] {
+                for name in names {
+                    assert_eq!(db.has_family(name), there, "has_family({name}), case {i}, {n} loaded");
+                    assert_eq!(set.contains(&name.to_ascii_lowercase()), there, "family_set: {name}, case {i}, {n} loaded");
+                    if n == entries.len() {
+                        assert_eq!(db.face(name, "Regular").family != FALLBACK_FAMILY, there, "face({name}), case {i}");
+                    }
+                }
+            }
+            for name in set.iter() {
+                assert!(db.has_family(name), "{name} is in the set only, case {i}, {n} loaded");
+            }
+            assert!(Arc::ptr_eq(&set, &db.family_set()), "built once");
+        }
+    }
+}
+
+#[test]
+fn a_fallback_list_passes_over_a_family_only_a_claimant_names() {
+    use crate::word::resolve_in;
+    let claimant = cataloged(FAMILY, "Sysfont Other", None, &[("ทดสอบ", FAMILY)]);
+    for load in [true, false] {
+        let db = FontDb::with_font_dirs(vec![]);
+        db.set_system_fallback(false);
+        db.load_system_fonts();
+        if load {
+            db.faces.write().unwrap().push(loaded(&claimant));
+        } else {
+            db.catalog.write().unwrap().push(cataloged(FAMILY, "Sysfont Other", None, &[("ทดสอบ", FAMILY)]));
+        }
+        for missing in [FAMILY, "ทดสอบ"] {
+            let r = resolve_in(&db, &format!("{missing};Source Serif 4"), false, false);
+            assert_eq!((r.face.family.as_str(), r.substituted), ("Source Serif 4", false), "{missing}, loaded: {load}");
+        }
+        assert!(!db.is_loaded(FAMILY));
+        if load {
+            let r = resolve_in(&db, "Sysfont Other;Source Serif 4", false, false);
+            assert_eq!((r.face.legacy_family.as_str(), r.substituted), ("Sysfont Other", false), "by its own name");
+        }
+    }
+}
+
+#[test]
+fn a_character_falls_back_to_the_familys_own_regular_file_not_a_claimants() {
+    // The search reaches the family's Bold file first and takes its most regular sibling: the
+    // family's own Regular, though a claimant's Regular comes before it in path order.
+    let dir = font_dir("char-claimant");
+    let claimant = claimant_of_family("SourceSans3-Regular.ttf", "Sysfont Othr3");
+    std::fs::write(dir.join("1-own-bold.ttf"), mapping("SourceSans3-Bold.ttf", FAMILY, 0xF_0009, 0xF_0009)).unwrap();
+    std::fs::write(dir.join("2-claimant.ttf"), mapping_in(claimant, 0xF_0009, 0xF_0009)).unwrap();
+    std::fs::write(dir.join("3-own.ttf"), mapping("SourceSans3-Regular.ttf", FAMILY, 0xF_0009, 0xF_0009)).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let latin = db.face(FALLBACK_FAMILY, "Regular");
+    let f = db.fallback_for('\u{F0009}', latin.id()).expect("the family maps it");
+    assert_eq!((f.legacy_family.as_str(), f.style.as_str()), (FAMILY, "Regular"));
+}
+
 #[test]
 fn the_asian_font_list_names_a_claimant_by_its_own_name() {
     // An East Asian face claiming FAMILY lists as itself, as in the main font list, since
@@ -602,7 +713,11 @@ fn fallback_reads_each_installed_font_file_once_however_many_characters_miss() {
 /// A bundled Source Sans 3 `file` renamed `family` whose last cmap group (the single character
 /// U+1F916) maps `first..=last` instead.
 fn mapping(file: &str, family: &str, first: u32, last: u32) -> Vec<u8> {
-    let mut data = renamed_to(file, family);
+    mapping_in(renamed_to(file, family), first, last)
+}
+
+/// [`mapping`] in the font file `data`, a Source Sans 3 file.
+fn mapping_in(mut data: Vec<u8>, first: u32, last: u32) -> Vec<u8> {
     let from = [0x0001_F916_u32.to_be_bytes(); 2].concat();
     let to = [first.to_be_bytes(), last.to_be_bytes()].concat();
     let mut patched = 0;

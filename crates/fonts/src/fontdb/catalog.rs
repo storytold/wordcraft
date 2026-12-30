@@ -56,9 +56,10 @@ impl FontDb {
     }
 
     /// Every name [`FontDb::has_family`] accepts, lowercased: [`FontDb::families`] plus the
-    /// localized family names and the full and PostScript face names of loaded and cataloged
-    /// faces. Kept until the generation, the loaded face count or the font folder scan changes,
-    /// so a fallback-list lookup doesn't rebuild it or scan the catalog per candidate (#11435).
+    /// full and PostScript face names of loaded and cataloged faces, and the localized names of
+    /// the families among those (not of one only a claimant names, see `keep_own_faces`).
+    /// Kept until the generation, the loaded face count or the font folder scan changes, so a
+    /// fallback-list lookup doesn't rebuild it or scan the catalog per candidate (#11435).
     pub(crate) fn family_set(&self) -> Arc<std::collections::HashSet<String>> {
         #[cfg(not(target_arch = "wasm32"))]
         let scans = self.catalog_gen.load(Ordering::Acquire);
@@ -71,8 +72,14 @@ impl FontDb {
             return Arc::clone(&m.set);
         }
         let mut set: std::collections::HashSet<String> = self.families().into_iter().map(|f| f.to_ascii_lowercase()).collect();
+        // The English family each localized name stands for: the first one, as `english_family`
+        // finds it (loaded faces, then cataloged).
+        let mut english: HashMap<String, String> = HashMap::new();
         let mut add_aliases = |full: &Option<String>, postscript: &Option<String>, local: &[LocalName]| {
-            set.extend(full.iter().chain(postscript).chain(local.iter().map(|n| &n.name)).map(|n| n.to_ascii_lowercase()));
+            set.extend(full.iter().chain(postscript).map(|n| n.to_ascii_lowercase()));
+            for n in local {
+                english.entry(n.name.to_ascii_lowercase()).or_insert_with(|| n.english.to_ascii_lowercase());
+            }
         };
         for f in self.read_faces().iter() {
             add_aliases(&f.full_name, &f.postscript, &f.local_names);
@@ -81,6 +88,10 @@ impl FontDb {
         for c in self.read_catalog().iter() {
             add_aliases(&c.full_name, &c.postscript, &c.local);
         }
+        // Only the names of families that are there by an English name: a localized name of a face
+        // claiming another family (TH SarabunIT๙) doesn't make that family available.
+        let localized: Vec<String> = english.into_iter().filter(|(_, en)| set.contains(en)).map(|(name, _)| name).collect();
+        set.extend(localized);
         let set = Arc::new(set);
         *memo = Some(FamilySetMemo { key, set: Arc::clone(&set) });
         set

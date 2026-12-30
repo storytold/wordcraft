@@ -23,9 +23,25 @@ pub(super) fn owns_name(legacy: &str, family: &str) -> bool {
         && legacy.get(family.len()..).is_some_and(|rest| rest.chars().next().is_none_or(|c| c == ' '))
 }
 
-/// Is `f` a face claiming `family` only by its typographic name (see `keep_own_faces`)?
-fn is_claimant(f: &FontFace, family: &str) -> bool {
-    f.family.eq_ignore_ascii_case(family) && !owns_name(&f.legacy_family, family)
+/// Are two faces of typographic family `family`, with legacy family names `a` and `b`, of one
+/// family: both `family`'s own, or both claiming it (see `keep_own_faces`) under one name?
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn same_family(family: &str, a: &str, b: &str) -> bool {
+    match (owns_name(a, family), owns_name(b, family)) {
+        (true, true) => true,
+        (false, false) => owns_name(a, b) || owns_name(b, a),
+        _ => false,
+    }
+}
+
+/// Does `f` go by `name`, as [`FontFace::named`], but not only by claiming that family by its
+/// typographic name (see `keep_own_faces`)? The faces [`FontDb::find`] chooses among.
+fn goes_by(f: &FontFace, name: &str) -> bool {
+    let is = |n: &Option<String>| n.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(name));
+    (f.family.eq_ignore_ascii_case(name) && owns_name(&f.legacy_family, name))
+        || f.legacy_family.eq_ignore_ascii_case(name)
+        || is(&f.full_name)
+        || is(&f.postscript)
 }
 
 impl FontDb {
@@ -161,7 +177,7 @@ impl FontDb {
     /// [`FontDb::has_family`] without localized names: a loaded or installed face has `family`
     /// as its own typographic family, its legacy family name, or its full or PostScript name.
     fn has_own_family(&self, family: &str) -> bool {
-        if self.read_faces().iter().any(|f| f.named(family) && !is_claimant(f, family)) {
+        if self.read_faces().iter().any(|f| goes_by(f, family)) {
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -176,9 +192,10 @@ impl FontDb {
         false
     }
 
-    /// Is a face named `family` (typographic, legacy, full or PostScript) loaded?
+    /// Is a face named `family` (typographic, legacy, full or PostScript) loaded? As in
+    /// [`FontDb::has_family`], a face claiming the family only by its typographic name doesn't count.
     pub fn is_loaded(&self, family: &str) -> bool {
-        self.read_faces().iter().any(|f| f.named(family))
+        self.read_faces().iter().any(|f| goes_by(f, family))
     }
 
     /// A variable font's axes: (tag, name, min, default, max), empty for static fonts.
@@ -233,7 +250,7 @@ impl FontDb {
             {
                 let faces = self.read_faces();
                 // Never a claimant's instance (see `keep_own_faces`).
-                if let Some(f) = faces.iter().find(|f| f.named(family) && f.style == style && !is_claimant(f, family)) {
+                if let Some(f) = faces.iter().find(|f| f.style == style && goes_by(f, family)) {
                     return Some(f.clone());
                 }
             }
