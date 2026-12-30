@@ -22,7 +22,7 @@ use super::notes::NoteBox;
 use super::page::PageBuilder;
 use super::pass::Snap;
 use super::placed::Placed;
-use super::{LayoutCache, LayoutOptions, Page, Path, StoryRef, TypingWord};
+use super::{HideDeleted, LayoutCache, LayoutOptions, Page, Path, StoryRef, TypingWord};
 
 /// Blocks between marks when no page begins (a reflowed document is one page).
 const EVERY: usize = 24;
@@ -422,15 +422,19 @@ pub(crate) fn plan(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions
     while p + s < n0.min(n1) && Arc::ptr_eq(&was[n0 - 1 - s], &now[n1 - 1 - s]) {
         s += 1;
     }
-    // Notes are numbered through the document: the edited blocks keep theirs, in order.
-    fn refs(blocks: &[Arc<Block>]) -> Vec<(u32, &str)> {
+    // Keep the notes counted by note_info in order. Rejecting a hidden deletion can
+    // renumber later notes without adding or removing a reference object.
+    fn refs(doc: &Document, range: std::ops::Range<usize>, hide_deleted: HideDeleted) -> Vec<(u32, &str)> {
         let mut v = Vec::new();
-        for b in blocks {
-            note_refs(b, &mut v);
+        for b in &doc.body[range] {
+            note_refs(doc, b, hide_deleted, &mut v);
         }
         v
     }
-    if !was[p..n0 - s].iter().chain(&now[p..n1 - s]).all(|b| plain_block(b)) || refs(&was[p..n0 - s]) != refs(&now[p..n1 - s]) {
+    let hide_deleted = opts.hides_deleted(StoryRef::Body);
+    if !was[p..n0 - s].iter().chain(&now[p..n1 - s]).all(|b| plain_block(b))
+        || refs(&old.doc, p..n0 - s, hide_deleted) != refs(doc, p..n1 - s, hide_deleted)
+    {
         return None;
     }
     let delta = n1 as isize - n0 as isize;
@@ -463,13 +467,16 @@ pub(crate) fn plan(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions
     Some(Plan { old, start, edited_end, delta, started: false })
 }
 
-fn note_refs<'b>(b: &'b Block, v: &mut Vec<(u32, &'b str)>) {
+fn note_refs<'b>(doc: &Document, b: &'b Block, hide_deleted: HideDeleted, v: &mut Vec<(u32, &'b str)>) {
     match b {
-        Block::Para(p) => v.extend(p.objects.iter().filter_map(|o| match o {
-            InlineObject::NoteRef { id, custom, .. } => Some((*id, custom.as_str())),
-            _ => None,
-        })),
-        Block::Table(t) => t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).for_each(|b| note_refs(b, v)),
+        Block::Para(p) => {
+            let gone = crate::floats::left_out_objects(doc, p, None, true, hide_deleted);
+            v.extend(p.objects.iter().enumerate().filter_map(|(k, o)| match o {
+                InlineObject::NoteRef { id, custom, .. } if !gone(k) => Some((*id, custom.as_str())),
+                _ => None,
+            }));
+        }
+        Block::Table(t) => t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).for_each(|b| note_refs(doc, b, hide_deleted, v)),
     }
 }
 
