@@ -1,4 +1,4 @@
-//! Title bar (Quick Access Toolbar, title, search, account) and status bar, on the framework's parts.
+//! Title bar (Quick Access Toolbar, title, search, community) and status bar, on the framework's parts.
 //!
 //! The framework draws the bars; this module keeps the rules the app owns: which commands the Quick Access
 //! Toolbar holds, when AutoSave can switch on and what the status bar says.
@@ -320,8 +320,6 @@ impl WordApp {
         self.autosaves().hash(&mut h);
         self.autosave_block().map(|b| std::mem::discriminant(&b)).hash(&mut h);
         self.session.undo_label().hash(&mut h);
-        self.session.author.hash(&mut h);
-        self.session.user_initials().hash(&mut h);
         self.session.ribbon.qat().hash(&mut h);
         std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
         self.ui.language.hash(&mut h);

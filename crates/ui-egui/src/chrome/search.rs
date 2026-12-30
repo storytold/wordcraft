@@ -1,4 +1,4 @@
-//! Command search: a `CommandPalette` in its in-place face, over the registry's commands.
+//! Command search: a magnifier opening a `CommandPalette` over the registry's commands.
 
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use craft::ui::menu::search::{HelpEntry, SearchIndex, SearchWords, Synonyms};
 use craft::ui::patterns::panels::{CommandPalette, PaletteFace};
 use craft::ui::runtime::env::{Env, EnvView, Label, WordTemplate};
 use craft::ui::runtime::inspect;
-use craft::ui::style::FieldLook;
+use craft::ui::style::GlyphRole;
 use egui::Ui;
 use serde_json::json;
 
@@ -65,12 +65,8 @@ pub(crate) fn help_entries(app: &WordApp) -> Vec<HelpEntry> {
         .collect()
 }
 
-/// The least width of the in-place result list, in points: v0.19.1's popup, wide enough for a row's place and
-/// shortcut beside its name (#7983). The closed field is narrower (about 130).
-const SEARCH_POPUP_MIN_WIDTH: f32 = 350.0;
-
-/// Opens the search where this window shows its field (the title bar, or Immersive's screen bar). `false`
-/// when it shows none: Focus hides it, so the Search dialog takes over.
+/// Opens the launcher from the title bar or Immersive's screen bar. In Focus both are hidden,
+/// so the dialog host takes over.
 pub(crate) fn open(app: &mut WordApp) -> bool {
     if matches!(crate::chrome::Screen::of(&app.session.view), crate::chrome::Screen::Focus) {
         return false;
@@ -84,38 +80,30 @@ pub(crate) fn is_open(app: &WordApp) -> bool {
     app.chrome.search
 }
 
-/// Shows the search field, and its results while it is open, as the inspected region the keytips badge; returns the
-/// rect it took. `compact` (a narrow window, #5886) shows the magnifier alone, and the search opens as a box over
-/// the window, since the bar has no room for the field.
-pub(super) fn show(app: &mut WordApp, ui: &mut Ui, compact: bool) -> egui::Rect {
-    // There in every pass the field runs: the palette opens inside its own `show`, so the entries are there before
-    // it knows. They and their index are kept between passes ([`SearchCache`]).
+/// KeyTips badge the magnifier. The palette opens over the page at every window width.
+pub(super) fn show(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
     let kept = app.search_cache.take();
     let suggested: Vec<CommandRef> = crate::dialogs::SEARCH_SUGGESTIONS.iter().map(|id| CommandRef::new(*id)).collect();
     let mut open = app.chrome.search;
     let name = tl!("Search commands and help").to_string();
     let commands: &WordApp = app;
     let ((rect, out, cache), _) = inspect::record(ui, crate::keytips::search_region(), |ui| {
-        let mut rect = None;
-        if compact {
-            let button = IconButton::new(IconId::new("wordcraft.search")).label(name.clone()).tooltip(TooltipSpec::new(name.clone())).show(ui);
-            if button.response.clicked() {
-                open = true;
-            }
-            rect = Some(button.response.rect);
-        }
+        let search = CommandRef::with_params("ui.dialog", json!({"name": "commands"}));
+        let button = IconButton::command(IconId::new("wordcraft.search"), search)
+            .glyphs(GlyphRole::Tool)
+            .label(name.clone())
+            .tooltip(TooltipSpec::new(name.clone()))
+            .show(ui);
         let env = Env::of(ui);
         let view = env.view();
         let cache = SearchCache::for_pass(kept, commands, &view);
         let out = CommandPalette::new(name.clone(), &cache.entries, &cache.index, Bind::bound(&mut open))
-            .popup_min_width(SEARCH_POPUP_MIN_WIDTH)
-            .face(if compact { PaletteFace::Dialog } else { PaletteFace::InPlace })
-            .look(FieldLook::Quiet)
-            .placeholder(Label::from(name.clone()))
+            .face(PaletteFace::Dialog)
+            .placeholder(Label::from(name))
             .suggested((Label::from(tl!("Suggested").to_string()), suggested))
             .fallback(WordTemplate::new(tl!("Find “{text}” in the document")))
             .show(ui);
-        (rect.unwrap_or(out.response.rect), out, cache)
+        (button.response.rect, out, cache)
     });
     app.search_cache = Some(cache);
     app.chrome.search = open;

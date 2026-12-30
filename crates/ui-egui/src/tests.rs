@@ -2262,10 +2262,10 @@ fn the_ribbon_boxes_name_themselves_for_a_screen_reader() {
     }
 }
 
-/// All title-bar inputs have accessible names. Clicking the title opens Rename Document, and
-/// clicking Account opens Backstage options.
+/// Title bar controls have accessible names. The title opens Rename Document, and File › Options
+/// still reaches the user name after the initials button was removed (#12663).
 #[test]
-fn title_and_account_buttons_work() {
+fn title_bar_controls_and_author_settings() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
     let mut h = harness(app());
@@ -2279,11 +2279,11 @@ fn title_and_account_buttons_work() {
         (Role::Button, "Customize Quick Access Toolbar"),
         (Role::Button, "Document1 \u{2014} Not saved"),
         (Role::Button, "Discord"),
-        (Role::Button, "WordCraft User"),
+        (Role::Button, "Search commands and help"),
     ] {
         assert!(h.query_by_role_and_label(role, label).is_some(), "title bar missing {role:?} {label:?}");
     }
-    assert!(h.query_by_label("Search commands and help").is_some(), "title bar missing Search commands and help");
+    assert!(h.query_by_role_and_label(Role::Button, "WordCraft User").is_none());
 
     h.get_by_role_and_label(Role::Button, "Document1 \u{2014} Not saved").click();
     h.step();
@@ -2327,7 +2327,9 @@ fn title_and_account_buttons_work() {
     assert!(h.state().dialog_host.open_dialogs().is_empty());
     assert_eq!(h.state().title_stem(), long_name.trim());
 
-    h.get_by_role_and_label(Role::Button, "WordCraft User").click();
+    h.get_by_label("File").click();
+    h.run_steps(2);
+    h.get_by_label("Options").click();
     h.run_steps(2);
     assert!(h.state().ui.backstage);
     assert_eq!(h.state().ui.backstage_page, "options");
@@ -2760,7 +2762,11 @@ fn text_fields_outside_the_ribbon_show_a_painted_ibeam_on_windows() {
     }
     type Field = (&'static str, fn(&mut WordApp), fn(&H) -> egui::Rect);
     let fields: [Field; 4] = [
-        ("the title bar's search", |_| {}, |h| h.get_by_label("Search commands and help").rect()),
+        (
+            "command search",
+            |a| drop(a.run("ui.dialog", json!({"name": "commands"})).unwrap()),
+            |h| h.get_by_role_and_label(Role::TextInput, "Search commands").rect(),
+        ),
         ("the Link dialog's address", |a| drop(a.run("ui.dialog", json!({"name": "link"})).unwrap()), |h| h.get_by_label("Address:").rect()),
         ("the mini toolbar's font box", select, |h| lowest(h, |v| v.chars().any(char::is_alphabetic))),
         ("the mini toolbar's size box", select, |h| lowest(h, |v| v.trim().parse::<f64>().is_ok())),

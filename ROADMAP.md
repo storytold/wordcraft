@@ -11,6 +11,8 @@
 > **Security hardening update:** 2026-11-11 · The merged hardening PRs (#5332-#5471) are recorded in the gap #3 note and the parity revision histories; open ones add their entries when they merge. Readiness unchanged.
 > **Floating anchor row segments:** 2026-11-07 · A floating anchor after a manual page/column break counts visible content on the far side of the same wrapped row. Marker-only cover anchors retain their previous-page rule. Synthetic picture spacing, placement and history controls; no new native Word measurement. Readiness estimates unchanged.
 
+> **Command search** · 2026-12-30 · The title bar now has a magnifier and leaves author settings in File › Options (#12663).
+
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
 **Stage: alpha** · next: beta, ~12 points (~63% → 75% ready for real work, 2026-11-28 re-measure) and ~175–275 h away (incl. #8994/#10029 port follow-ups)
@@ -157,6 +159,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 - 2026-12-25: Gujarati interface language (`gu`): File › Options › Interface language offers ગુજરાતી, and `gu`, `gu-IN` and `gu_IN.UTF-8` system locales pick it. The catalog is craft-i18n's `locales/gu/wordcraft.tsv` (`craft-i18n.rev` at 78b1108e); interface text is drawn by the embedded Noto Sans Gujarati face. The Gujarati interface doesn't set the language of new documents. The web build embeds no Gujarati, Devanagari, Arabic or Korean face, so there a Gujarati, Hindi, Arabic or Korean browser language doesn't pick the interface by itself; each stays a choice in Options. Readiness estimates unchanged.
 - 2026-12-24: Five Indian interface languages: File › Options › Interface language offers বাংলা, मराठी, తెలుగు, മലയാളം and ଓଡ଼ିଆ, and their system locales pick them. The catalogs are in craft-i18n. No proofing, so none sets the language of new documents. The web build has no font for these scripts and doesn't start in them (or in Hindi, Arabic or Korean) by itself. Readiness estimates unchanged.
 - 2026-12-25 · AutoFit replaces the grid by one of two paths (#9142). When the table's own point width differs from the grid total by more than 0.5 pt, complete point-width rows whose boundaries agree within 0.01 pt and add up to the table width within 0.5 pt replace it. When that does not apply (a difference of 0.5 pt or less, or a row total more than 0.5 pt from the table width), rows with consistent boundaries (agreeing within 0.01 pt) replace it only when their total also equals the grid total within 0.01 pt; otherwise the grid is kept, as it is when the rows' boundaries disagree.
+- 2026-12-30 · Click the magnifier or press Alt+Q (Command+Option+K on macOS) to search for commands (#12663).
 - 2026-12-25: The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 - 2026-12-25: CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).
 - 2026-12-25: Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).
@@ -1075,6 +1078,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 ## Revision history
 
 > 2026-12-25 · Document the separate AutoFit and wrap gap thresholds (#9142).
+> 2026-12-30 · Documented the command launcher and its keyboard shortcuts (#12663).
 > 2026-12-25 · The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 > 2026-12-25 · CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).
