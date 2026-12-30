@@ -101,6 +101,12 @@ fn found_text_that_is_put_back_keeps_its_objects() {
                 let (replaced, skipped) = replace(&mut s, way, find, with, mode);
                 let case = format!("{kind}: {find} by {with}, {way:?}");
                 assert!(replaced > 0 && skipped == 0, "{case}: {replaced} replaced, {skipped} left alone");
+                if around && matches!(way, Way::Tracked) {
+                    // A range around text stays with the struck-out text, and goes with it when
+                    // the change is accepted (`a_tracked_replacement_does_not_copy_a_range`).
+                    assert_eq!(written(&s), "one two", "{case}");
+                    continue;
+                }
                 assert_eq!(s.doc.body, body, "{case}");
                 // A note's text is a story of its own, shown as long as its mark is in the text.
                 assert_eq!(s.doc.shown_stories(), stories, "{case}");
@@ -140,6 +146,28 @@ fn rejecting_a_tracked_replacement_leaves_the_object_where_it_was() {
     }
 }
 
+/// With Track Changes on, a bookmark, comment or content control around replaced text stays with
+/// the struck-out text and is not copied into the new text. A file keeps their ends with no mark
+/// of who inserted or deleted them, so after a save a copy would be a second range for good.
+#[test]
+fn a_tracked_replacement_does_not_copy_a_range() {
+    let reopened = |d: &Document| Session::new(wordcraft_docx::read(&wordcraft_docx::write(d).unwrap()).unwrap());
+    for (kind, around, at) in KINDS.into_iter().filter(|(_, around, _)| *around) {
+        let mut s = one_two(around, &at);
+        let listed = |s: &mut Session| run(s, "review.comments", json!({})).as_array().map_or(0, Vec::len);
+        let (ranges, comments) = (objects(&s), listed(&mut s));
+        let untouched = reopened(&s.doc);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "o* two", "with": "^&", "wildcards": true}))["replaced"], 1, "{kind}");
+        assert_eq!(objects(&s), ranges, "{kind}: no second range beside the struck-out one");
+        assert_eq!(listed(&mut s), comments, "{kind}: a comment is listed once");
+        // Saved, opened again and rejected, the document is the one that was there before.
+        let mut back = reopened(&s.doc);
+        run(&mut back, "review.rejectAll", json!({}));
+        assert_eq!((written(&back), objects(&back)), (written(&untouched), objects(&untouched)), "{kind}");
+    }
+}
+
 #[test]
 fn objects_move_with_the_text_of_their_group() {
     for way in WAYS {
@@ -151,6 +179,13 @@ fn objects_move_with_the_text_of_their_group() {
         });
         let before = objects(&s);
         assert_eq!(replace(&mut s, way, "(o*)( )(two)", r"\3\2\1", "wildcards"), (1, 0), "{way:?}");
+        if matches!(way, Way::Tracked) {
+            // The note mark moves; the bookmark stayed with the struck-out text.
+            let notes: Vec<_> = before.into_iter().filter(|o| matches!(o, InlineObject::NoteRef { .. })).collect();
+            assert_eq!(written(&s), "two one\u{FFFC}");
+            assert_eq!(objects(&s), notes);
+            continue;
+        }
         assert_eq!(written(&s), "two o\u{FFFC}ne\u{FFFC}\u{FFFC}", "{way:?}");
         assert_eq!(objects(&s), before, "{way:?}");
     }
@@ -180,6 +215,11 @@ fn a_match_whose_content_control_would_come_apart_is_left_alone_and_reported() {
         for way in WAYS {
             let mut s = one_two(true, &|s| drop(run(s, "developer.richText", json!({}))));
             let body = s.doc.body.clone();
+            if matches!(way, Way::Tracked) {
+                // The control stays whole, with the struck-out text: nothing comes apart.
+                assert_eq!(replace(&mut s, way, find, with, "wildcards"), (1, 0), "{find}, {way:?}");
+                continue;
+            }
             assert_eq!(replace(&mut s, way, find, with, "wildcards"), (0, 1), "{find}, {way:?}");
             assert_eq!(s.doc.body, body, "{find}, {way:?}");
             assert!(s.status.contains("left as found"), "{find}, {way:?}: {}", s.status);
@@ -290,10 +330,6 @@ fn a_tracked_replace_does_not_open_an_editable_range_a_second_time() {
         let ranges = s.doc.perm_ranges();
         assert!(!ranges.is_empty(), "{way:?}");
         assert!(ranges.iter().all(|r| r.end < end && s.doc.plain_text(StoryRef::Body).contains("more")), "{way:?}: {ranges:?}");
-        if matches!(way, Way::Tracked) {
-            assert_eq!(done, (0, 1), "left as found and reported");
-        } else {
-            assert_eq!((done, ranges.len()), ((1, 0), 1), "{way:?}");
-        }
+        assert_eq!((done, ranges.len()), ((1, 0), 1), "{way:?}");
     }
 }

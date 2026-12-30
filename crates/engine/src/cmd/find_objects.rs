@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use wordcraft_doc::para::OBJ;
-use wordcraft_doc::{CharProps, ControlRange, Document, InlineObject, Pos, RevisionKind};
+use wordcraft_doc::{CharProps, ControlRange, Document, InlineObject, Pos};
 
 use super::find_pattern::Piece;
 use crate::{CmdError, Session};
@@ -71,6 +71,22 @@ fn repeats(obj: &InlineObject) -> bool {
     }
 }
 
+/// The ends of the ranges a file keeps with no mark of who inserted or deleted them: with Track
+/// Changes on they stay with the struck-out text ([`carried`]).
+fn untracked(obj: &InlineObject) -> bool {
+    matches!(
+        obj,
+        InlineObject::BookmarkStart { .. }
+            | InlineObject::BookmarkEnd { .. }
+            | InlineObject::CommentStart { .. }
+            | InlineObject::CommentEnd { .. }
+            | InlineObject::PermStart { .. }
+            | InlineObject::PermEnd { .. }
+            | InlineObject::ControlStart { .. }
+            | InlineObject::ControlEnd
+    )
+}
+
 /// The two ends of a field or a content control, which nest.
 fn nests(obj: &InlineObject) -> bool {
     matches!(obj, InlineObject::FieldStart { .. } | InlineObject::FieldEnd | InlineObject::ControlStart { .. } | InlineObject::ControlEnd)
@@ -85,12 +101,13 @@ fn nests(obj: &InlineObject) -> bool {
 /// rearranges the text of its chain. Replace leaves such a match alone and says so.
 ///
 /// `controls` holds the story's content controls once one is needed. A content control marker
-/// whose other end is outside the match is not carried: the deletion leaves it where it is. With
-/// Track Changes on it is struck out like the text, so there it is carried.
+/// whose other end is outside the match is not carried: the deletion leaves it where it is.
 ///
-/// With Track Changes on, the start of an editable range that ends outside the match is not put
-/// back either, and the match is left alone: the struck-out start stays in the text, and a second
-/// start would open the range again, with no end of its own (`Document::perm_ranges`).
+/// With Track Changes on, the ends of bookmarks, comments, editable ranges and content controls
+/// are not carried ([`untracked`]): they stay with the struck-out text, as in Word. A file keeps
+/// them with no mark of who inserted or deleted them, so a copy in the insertion would stand
+/// beside the struck-out one for good once the document is saved and opened again: two bookmarks
+/// of one name, a comment listed twice, and neither Accept nor Reject taking one away.
 pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, controls: &mut Option<Vec<ControlRange>>) -> Option<Vec<Carried>> {
     if from.is_empty() {
         return Some(Vec::new());
@@ -138,8 +155,6 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
             _ => {}
         }
     }
-    // The editable ranges that start in the match and end outside it.
-    let open_ranges: BTreeSet<&Pos> = named.iter().filter(|((kind, ..), _)| *kind == 2).map(|(_, pos)| *pos).collect();
     let field_starts: BTreeSet<&Pos> = fields.values().copied().collect();
     // Whole content controls in the match. The deletion takes these along, and leaves the markers
     // of all others, unless it is tracked.
@@ -165,11 +180,10 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
         if !boxes.is_empty() && doc.text_box_chains().iter().flatten().any(|id| boxes.contains(id)) {
             return None;
         }
-        if doc.settings.track_changes && open_ranges.contains(pos) {
-            return None;
+        if doc.settings.track_changes && untracked(obj) {
+            continue;
         }
-        let stays = !doc.settings.track_changes && !whole.contains(pos);
-        if stays && matches!(obj, InlineObject::ControlStart { .. } | InlineObject::ControlEnd) {
+        if !whole.contains(pos) && matches!(obj, InlineObject::ControlStart { .. } | InlineObject::ControlEnd) {
             continue;
         }
         let whole_field = fields.contains_key(pos) || field_starts.contains(pos);
@@ -223,13 +237,12 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
 }
 
 /// Put `carried` into the replacement `with`, which went in as text and ends at `end`: each object
-/// where its character stands in `with`. With Track Changes on they are part of the insertion.
-/// Returns where the replacement ends now.
-pub(crate) fn put_back(s: &mut Session, with: &str, carried: Vec<Carried>, end: Pos) -> Result<Pos, CmdError> {
+/// where its character stands in `with`. With Track Changes on they are part of the insertion
+/// `ins`, the revision the text went in with. Returns where the replacement ends now.
+pub(crate) fn put_back(s: &mut Session, with: &str, carried: Vec<Carried>, end: Pos, ins: Option<u32>) -> Result<Pos, CmdError> {
     if carried.is_empty() {
         return Ok(end);
     }
-    let ins = s.doc.settings.track_changes.then(|| super::new_revision(s, RevisionKind::Insert));
     // Each paragraph's part of the replacement: its text as it went in, and how much text stands
     // before each of its object characters.
     let parts: Vec<(String, Vec<usize>)> = with
