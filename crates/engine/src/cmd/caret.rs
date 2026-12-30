@@ -186,7 +186,7 @@ fn lr_along(s: &mut Session, v: &Value, is_left: bool, sideways: bool) -> CmdRes
     let edge = logical_edge(s, &from, is_left, hidden);
     if !ext
         && !s.math_left
-        && let Some(r) = into_equation(s, &from, edge, is_left, hidden)
+        && let Some(r) = into_equation(s, &from, edge.off, is_left, hidden)
     {
         return r;
     }
@@ -245,15 +245,19 @@ fn run_at_byte(para: &Paragraph, byte: usize) -> Option<(usize, std::ops::Range<
     if byte >= para.len() {
         return None;
     }
+    let hit = |i, range: std::ops::Range<usize>| {
+        wordcraft_doc::work::steps(1);
+        range.contains(&byte).then_some((i, range))
+    };
     if byte < para.len() / 2 {
-        para.run_ranges().enumerate().find_map(|(i, (range, _))| range.contains(&byte).then_some((i, range)))
+        para.run_ranges().enumerate().find_map(|(i, (range, _))| hit(i, range))
     } else {
         let mut end = para.len();
         para.runs.iter().enumerate().rev().find_map(|(i, run)| {
             let start = end.saturating_sub(run.len);
             let range = start..end;
             end = start;
-            range.contains(&byte).then_some((i, range))
+            hit(i, range)
         })
     }
 }
@@ -286,29 +290,48 @@ fn hidden_runs<'a>(s: &'a Session, para: &'a Paragraph, at: &'a Pos, deleted: Hi
     })
 }
 
-/// The two ends of a hidden span share a caret position. Cross the whole span
-/// before taking the normal grapheme step, including adjacent hidden runs.
-fn hidden_run_edge(para: &Paragraph, off: usize, is_left: bool, hides: impl Fn(&CharProps) -> bool) -> usize {
-    // At a run boundary, inspect the byte on the side the caret is moving toward.
-    let Some(byte) = off.checked_sub(usize::from(is_left)) else { return off };
-    let Some((i, range)) = run_at_byte(para, byte) else { return off };
-    if !hides(&para.runs[i].props) {
-        return off;
-    }
-    if is_left {
-        range.start - para.runs[..i].iter().rev().take_while(|run| hides(&run.props)).map(|run| run.len).sum::<usize>()
-    } else {
-        range.end + para.runs[i + 1..].iter().take_while(|run| hides(&run.props)).map(|run| run.len).sum::<usize>()
+/// Run position for one logical step. A cluster can cross several runs, and a
+/// hidden span can lead into another cluster. Neither needs a new run search.
+struct RunCursor {
+    off: usize,
+    /// Run index and its far edge (start going left, end going right).
+    run: Option<(usize, usize)>,
+}
+
+impl RunCursor {
+    fn skip_hidden(&mut self, para: &Paragraph, is_left: bool, hides: impl Fn(&CharProps) -> bool) {
+        while let Some((i, far)) = self.run {
+            // Skip runs that the cluster crossed completely. If it ended exactly
+            // at a run edge, a visible byte on the side we came from keeps the stop.
+            let reached = if is_left { far <= self.off } else { far >= self.off };
+            if reached {
+                if !hides(&para.runs[i].props) {
+                    break;
+                }
+                self.off = far;
+            }
+            let next = if is_left { i.checked_sub(1) } else { Some(i + 1) };
+            self.run = next.and_then(|j| {
+                let len = para.runs.get(j)?.len;
+                wordcraft_doc::work::steps(1);
+                Some((j, if is_left { far.saturating_sub(len) } else { far.saturating_add(len) }))
+            });
+        }
     }
 }
 
-fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: HideDeleted) -> usize {
+fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: HideDeleted) -> RunCursor {
+    let mut edge = RunCursor { off: from.off, run: None };
     if let Some(para) = s.doc.para_at(from)
         && let Some(hides) = hidden_runs(s, para, from, hidden)
+        // Before the first cluster, start on the side we are moving towards.
+        && let Some(byte) = from.off.checked_sub(usize::from(is_left))
+        && let Some((i, range)) = run_at_byte(para, byte)
     {
-        return hidden_run_edge(para, from.off, is_left, hides);
+        edge.run = Some((i, if is_left { range.start } else { range.end }));
+        edge.skip_hidden(para, is_left, hides);
     }
-    from.off
+    edge
 }
 
 fn logical_step(s: &mut Session, from: &Pos, is_left: bool, visual_left: Option<bool>) -> Pos {
@@ -317,32 +340,31 @@ fn logical_step(s: &mut Session, from: &Pos, is_left: bool, visual_left: Option<
 }
 
 /// One cluster from the visible `edge`, or None at the paragraph boundary.
-fn grapheme_step(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Option<usize> {
+fn grapheme_step(s: &Session, from: &Pos, mut edge: RunCursor, is_left: bool) -> Option<usize> {
     let para = s.doc.para_at(from)?;
     let step = |off| if is_left { para.prev_boundary(off) } else { para.next_boundary(off) };
-    let mut off = step(edge);
+    let mut off = step(edge.off);
     // The first byte crossed is visible, but a cluster can end in hidden text.
-    if off.abs_diff(edge) > 1
+    if off.abs_diff(edge.off) > 1
         && let Some(hides) = hidden_runs(s, para, from, s.layout_hides_deleted(from.story))
     {
-        // Keep a stop with visible text on either side. Only cross a span if the
-        // step came through hidden text and there is more of it ahead.
-        while hidden_run_edge(para, off, !is_left, &hides) != off {
-            let far = hidden_run_edge(para, off, is_left, &hides);
-            if far == off || wordcraft_doc::cluster::is_cluster_boundary(&para.text, far) {
-                return Some(far);
+        loop {
+            edge.off = off;
+            edge.skip_hidden(para, is_left, &hides);
+            if edge.off == off || wordcraft_doc::cluster::is_cluster_boundary(&para.text, edge.off) {
+                return Some(edge.off);
             }
             // The far edge itself splits a cluster. Finish it and check again.
-            off = step(far);
+            off = step(edge.off);
         }
     }
-    (off != edge).then_some(off)
+    (off != edge.off).then_some(off)
 }
 
 /// Step from `edge` one caret stop back or forward. `is_left` is the logical direction; when
 /// the step would leave a table cell, `visual_left` picks the cell on that visual side of the
 /// row instead of document paragraph order (`None`: document order).
-fn step_from_edge(s: &mut Session, from: &Pos, edge: usize, is_left: bool, visual_left: Option<bool>) -> Pos {
+fn step_from_edge(s: &mut Session, from: &Pos, edge: RunCursor, is_left: bool, visual_left: Option<bool>) -> Pos {
     if let Some(off) = grapheme_step(s, from, edge, is_left) {
         return Pos { off, ..from.clone() };
     }

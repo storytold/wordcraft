@@ -2870,6 +2870,8 @@ fn visible_units_and_arrows_skip_text_hidden_by_a_table_style() {
     run(&mut s, "caret.docStart", json!({}));
     run(&mut s, "select.word", json!({}));
     assert_eq!((s.sel.anchor.off, s.sel.focus.off), (0, 1));
+    run(&mut s, "caret.right", json!({"extend": true}));
+    assert_eq!((s.sel.anchor.off, s.sel.focus.off), (0, "a.".len()));
 }
 
 #[test]
@@ -3035,9 +3037,9 @@ fn check_arrow_stops(s: &mut Session, command: &str, start: usize, stops: &[usiz
 
 #[test]
 fn grapheme_steps_preserve_hidden_span_edges_but_never_stop_inside() {
-    // Both show “ac”. In the first, the stop after “a” is just before the hidden “b”.
-    // In the second, stepping over the accent lands between two hidden characters.
-    for (text, hidden, after_a) in [("Xabc", "b", 2), ("Xa\u{0301}bc", "\u{0301}b", 5)] {
+    // Keep the stop before the hidden “b” even when the visible letter takes two bytes.
+    // With a hidden accent, the same step lands between two hidden characters instead.
+    for (text, hidden, after_a) in [("Xabc", "b", 2), ("Xábc", "b", 3), ("Xa\u{0301}bc", "\u{0301}b", 5)] {
         let mut s = typed(text);
         for part in ["X", hidden] {
             run(&mut s, "select.text", json!({"text": part}));
@@ -3065,6 +3067,36 @@ fn grapheme_steps_cross_adjoining_hidden_and_deleted_runs_without_splitting_a_cl
     run(&mut s, "review.markup", json!({"value": "noMarkup"}));
     check_arrow_stops(&mut s, "caret.left", 7, &[6, 0]);
     check_arrow_stops(&mut s, "caret.right", 0, &[6, 7]);
+}
+
+#[test]
+fn grapheme_steps_walk_hidden_runs_linearly_in_both_directions() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, para_block, work};
+
+    let steps = |n| {
+        // Each cluster ends inside a hidden run, whose far edge splits the next cluster.
+        let mut p = Paragraph::with_text("a", CharProps::default());
+        let runs = [("\u{0301}b".len(), CharProps { hidden: Some(true), ..Default::default() }), ("\u{0302}".len(), CharProps::default())];
+        p.append_text_runs(&"\u{0301}b\u{0302}".repeat(n), std::iter::repeat_n(runs, n).flatten());
+        let before_z = Pos::body(0, p.len());
+        p.insert_text(p.len(), "z", &CharProps::default()).unwrap();
+        let mut doc = Document::new();
+        doc.body = vec![para_block(p)];
+        let mut s = Session::new(doc);
+        let _ = s.layout();
+
+        let right = work::count(|| run(&mut s, "caret.right", json!({})));
+        assert_eq!(s.sel.focus, before_z);
+        let left = work::count(|| run(&mut s, "caret.left", json!({"extend": true})));
+        assert_eq!(s.sel.anchor, before_z);
+        assert_eq!(s.sel.focus, Pos::body(0, 0));
+        [right, left]
+    };
+    let (small, large) = (steps(8), steps(64));
+    eprintln!("Right and Shift+Left steps for 8x hidden runs: {small:?} -> {large:?}");
+    for (a, b) in small.into_iter().zip(large) {
+        assert!(a > 0 && b > a && b <= 12 * a, "repeated run searches: {a} -> {b} steps for 8x hidden runs");
+    }
 }
 
 #[test]
