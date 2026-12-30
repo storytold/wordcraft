@@ -529,7 +529,7 @@ fn range(id: &Value) -> Value {
 
 #[test]
 fn a_consumed_range_stays_empty_instead_of_naming_later_inserted_text() {
-    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000c1", "ReadWriteDocument");
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000c8", "ReadWriteDocument");
     let mut s = session("ABCDE");
     let r = ok(
         &mut s,
