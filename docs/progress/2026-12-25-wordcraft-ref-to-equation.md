@@ -1,0 +1,1 @@
+- 2026-12-25 · A cross-reference to a bookmark holding an equation keeps its result ("Eq. 1") in PDF, print and Update Field, instead of showing the equation's source text.
