@@ -779,7 +779,10 @@ fn selection_bar_drag_and_wheel_scroll_does_not_snap_back() {
 
     h.event(button(last_margin, false));
     h.app_frame();
-    assert_eq!(h.state().session.sel.anchor, prev_p0, "selection stays anchored at the starting line");
+    // Scrolling up moved the pointer above `prev_p0`, so `select.dragUnit` keeps the starting
+    // line selected by anchoring at its end (`last_p0`) and extending the focus upward.
+    assert_eq!(h.state().session.sel.anchor, last_p0, "selection stays anchored at the end of the starting line");
+    assert!(h.state().session.sel.focus < prev_p0, "scrolling up extends the selection above the starting line");
 }
 
 /// A right-to-left paragraph's selection bar is the right margin; the left margin beside it
