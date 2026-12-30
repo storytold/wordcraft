@@ -1,0 +1,1 @@
+- 2026-12-30 · With Whole words on, Find and Replace match `C++` and `#tag` on their own, not inside `C++17` or `x#tag`. Match prefix and Match suffix check the corresponding end.

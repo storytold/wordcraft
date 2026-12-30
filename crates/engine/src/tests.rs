@@ -1730,6 +1730,22 @@ fn find_replace_special_codes() {
 }
 
 #[test]
+fn whole_word_edges_allow_leading_punctuation() {
+    let doc = "#tag x#tag #tagged";
+    assert_eq!(rep_mode(doc, "#tag", "X", json!({"wholeWord": true})), "X x#tag #tagged");
+    assert_eq!(rep_mode(doc, "#tag", "X", json!({"matchPrefix": true})), "X x#tag Xged");
+}
+
+#[test]
+fn whole_word_edges_allow_trailing_punctuation() {
+    let doc = "C++ C++17 AC++";
+    assert_eq!(rep_mode(doc, "C++", "X", json!({"wholeWord": true})), "X C++17 AC++");
+    assert_eq!(rep_mode(doc, "C++", "X", json!({"matchSuffix": true})), "X C++17 AX");
+    // A regular expression can still ask for the transition from the last '+' to a digit.
+    assert_eq!(rep_mode(doc, r"C\+\+\b", "X", json!({"regex": true, "wholeWord": true})), "C++ X17 AC++");
+}
+
+#[test]
 fn find_replace_wildcards() {
     let mut s = s();
     // Groups and back-references swap words; Use wildcards matches case.
