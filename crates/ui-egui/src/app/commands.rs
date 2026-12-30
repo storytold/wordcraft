@@ -253,15 +253,13 @@ impl WordApp {
         // Joining replaces the document (or opens another into the room): the engine sees only
         // the session's own dirty flag, so the interface's Visual Basic and comment drafts need
         // this preflight too. A discard the user authorized in the Share dialog allows it.
-        if id == "collab.join"
-            && params.as_object().is_some_and(|o| !o.is_empty())
-            && params.get("mode").and_then(Value::as_str) != Some("share")
-        {
+        if id == "collab.join" && params.as_object().is_some_and(|o| !o.is_empty()) && params.get("mode").and_then(Value::as_str) != Some("share") {
             let doc = self.session.document_id();
             let authorized = self.collab.join_discard.is_some_and(|(d, rev)| d == doc && rev == self.session.rev());
             if !authorized && (self.document_unsaved_by_id(doc) || self.document_has_comment_drafts(doc)) {
                 return Err(
-                    "the open document has unsaved changes (including Visual Basic or comment drafts): save them, or discard them before joining".into(),
+                    "the open document has unsaved changes (including Visual Basic or comment drafts): save them, or discard them before joining"
+                        .into(),
                 );
             }
         }

@@ -38,18 +38,8 @@ const MAX_HELD: usize = 1_000;
 /// Roots besides `body` and `meta`, each with its own observer.
 const MAP_ROOTS: [&str; 10] = ["headers", "footers", "notes", "textBoxes", "comments", "styles", "numbering", "settings", "media", "files"];
 /// The document-wide values in `settings`.
-const SETTINGS_KEYS: [&str; 10] = [
-    "settings",
-    "lastSection",
-    "core",
-    "sources",
-    "customProps",
-    "footnoteSeparators",
-    "endnoteSeparators",
-    "ribbon",
-    "glossary",
-    "fitState",
-];
+const SETTINGS_KEYS: [&str; 10] =
+    ["settings", "lastSection", "core", "sources", "customProps", "footnoteSeparators", "endnoteSeparators", "ribbon", "glossary", "fitState"];
 /// Prefix of the per-revision entries in the shared `settings` map.
 const REVISION_PREFIX: &str = "revision:";
 /// The key of the style sheet's defaults in `styles`.
@@ -1705,12 +1695,8 @@ fn write_revisions(txn: &mut TransactionMut, base: Option<&Document>, base_ids: 
     if settings.contains_key(txn, "revisions") {
         settings.remove(txn, "revisions");
     }
-    let before: HashMap<u32, &wordcraft_doc::Revision> = base_ids
-        .iter()
-        .copied()
-        .zip(base.map(|b| b.revisions.iter()).into_iter().flatten())
-        .map(|(id, r)| (id, r))
-        .collect();
+    let before: HashMap<u32, &wordcraft_doc::Revision> =
+        base_ids.iter().copied().zip(base.map(|b| b.revisions.iter()).into_iter().flatten()).map(|(id, r)| (id, r)).collect();
     for (id, rev) in cur_ids.iter().copied().zip(cur.revisions.iter()) {
         if before.get(&id).is_none_or(|old| *old != rev)
             && let Ok(v) = serde_json::to_value(rev)

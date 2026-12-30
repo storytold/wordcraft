@@ -162,7 +162,13 @@ fn concurrent_row_deletions_empty_the_table_without_replacing_paragraphs() {
         a.body.len(),
         1,
         "the empty shared table is not part of the model: {:?}",
-        a.body.iter().map(|b| match &**b { Block::Para(p) => format!("p({})", p.text), Block::Table(t) => format!("table({} rows)", t.rows.len()) }).collect::<Vec<_>>()
+        a.body
+            .iter()
+            .map(|b| match &**b {
+                Block::Para(p) => format!("p({})", p.text),
+                Block::Table(t) => format!("table({} rows)", t.rows.len()),
+            })
+            .collect::<Vec<_>>()
     );
     assert!(matches!(&*a.body[0], Block::Para(p) if p.text == "After"));
     assert_eq!(canonical(&a), canonical(&b));

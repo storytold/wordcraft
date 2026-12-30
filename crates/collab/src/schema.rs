@@ -148,8 +148,7 @@ fn tag_of(e: &XmlElementRef) -> Option<&str> {
 /// Whether `e` is a table the model cannot read (`read_block` returns `None`): every row is
 /// missing or has no cells left (two peers deleting different rows or columns concurrently).
 fn empty_table<T: ReadTxn>(txn: &T, e: &XmlElementRef) -> bool {
-    tag_of(e) == Some("table")
-        && !children_tagged(txn, e, "tr").iter().any(|(_, tr)| !children_tagged(txn, tr, "tc").is_empty())
+    tag_of(e) == Some("table") && !children_tagged(txn, e, "tr").iter().any(|(_, tr)| !children_tagged(txn, tr, "tc").is_empty())
 }
 
 /// The block elements of a story or cell (`<p>` and `<table>`) with their raw child indexes;

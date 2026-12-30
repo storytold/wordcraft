@@ -104,9 +104,7 @@ fn to_any_field(v: &Json, key: Option<&str>) -> Any {
         }
         Json::String(s) => Any::String(Arc::from(s.as_str())),
         Json::Array(a) => Any::Array(a.iter().map(|v| to_any_field(v, None)).collect::<Vec<_>>().into()),
-        Json::Object(o) => {
-            Any::Map(Arc::new(o.iter().map(|(k, v)| (k.clone(), to_any_field(v, Some(k.as_str())))).collect::<HashMap<_, _>>()))
-        }
+        Json::Object(o) => Any::Map(Arc::new(o.iter().map(|(k, v)| (k.clone(), to_any_field(v, Some(k.as_str())))).collect::<HashMap<_, _>>())),
     }
 }
 
