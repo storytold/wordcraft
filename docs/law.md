@@ -135,6 +135,10 @@ The three parts per document type, as in [`LAWCRAFT.md`](../.lawcraft/LAWCRAFT.m
   `telephone`, `email`, `signature`). The checks find a section by a paragraph whose whole text is
   its `name`; a section with `matchStyle` (a style of the same document type) is found instead at
   its first paragraph in that style, for sections with no fixed heading (a caption, a title).
+  Where several sections share a style, a heading that reads as a section's `name` is that
+  section's and the others go to the remaining sections in order. The certificate of compliance
+  replaces what follows its heading, so with a shared style it goes only under a heading with its
+  `name`; without one it is added at the end of the document.
 - **styles** — page size and margins, line numbers (exactly the arguments `layout.lineNumbers`
   takes, plus `enabled` for "none"), page numbering, and the named styles. A style is a standard
   WordCraft style object: `chr` and `para` are the same `CharProps` / `ParaProps` the `styles.*`

@@ -243,7 +243,7 @@ fn write_certificate(
 ) -> Result<(), LawError> {
     let heading = sec.name.trim();
     let body_paths = session.doc.para_paths(StoryRef::Body);
-    let heading_i = find_heading_index(&session.doc, &body_paths, sec);
+    let heading_i = find_heading_index(&session.doc, &body_paths, spec, sec);
     let cert_style = sec.style.as_deref().or(Some("Certificate"));
     let style_id = cert_style.and_then(|name| session.doc.styles.find(name).map(|s| s.id.clone()));
 
@@ -315,10 +315,21 @@ fn append_certificate(
     Ok(())
 }
 
-/// Where `sec`'s heading sits among `paths`, found by the profile's rules for it (its name, or its
-/// `matchStyle`), as the checks find it.
-fn find_heading_index(doc: &Document, paths: &[Path], sec: &crate::profile::SectionSpec) -> Option<usize> {
-    paths.iter().position(|path| doc.para(StoryRef::Body, path).is_some_and(|p| crate::checks::section_heading_matches(doc, p, sec)))
+/// Where the certificate section `sec`'s heading sits among `paths`: the heading the checks give
+/// it. What follows that heading is replaced, so one found by style alone is taken only when
+/// nothing else could own it (no other section matches it, no other heading has the style); an
+/// argument in the same style is then never taken for the certificate. `None`: add a section.
+fn find_heading_index(doc: &Document, paths: &[Path], spec: &DocSpec, sec: &crate::profile::SectionSpec) -> Option<usize> {
+    use crate::checks::{locate_sections, section_heading_matches, section_heading_named};
+    let located = locate_sections(doc, spec).into_iter().find(|s| s.id == sec.id)?;
+    let para = doc.para(StoryRef::Body, &located.path)?;
+    let certain = section_heading_named(para, sec)
+        || (!spec.sections.iter().any(|other| other.id != sec.id && section_heading_matches(doc, para, other))
+            && paths.iter().filter_map(|path| doc.para(StoryRef::Body, path)).filter(|p| section_heading_matches(doc, p, sec)).count() == 1);
+    if !certain {
+        return None;
+    }
+    paths.iter().position(|path| *path == located.path)
 }
 
 /// Where the certificate's text ends: the next profile section heading after it, else the end of the body.

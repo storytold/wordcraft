@@ -340,15 +340,15 @@ enum Coverage {
 
 /// Whether a page's own text covers it, or a picture dominates it so its text can't be trusted.
 fn page_coverage(page: &PageText) -> Coverage {
+    // A page whose only marks are shapes or unmapped glyphs isn't blank: its words (a body written as
+    // shapes when its font couldn't be embedded) can't be found, and text on another page doesn't
+    // make them searchable. A picture on the page, however small, doesn't either.
+    if page.unsearchable_marks && !has_text_layer(&page.content) {
+        return Coverage::Uncertain;
+    }
     if !page.image {
         // A page with its own text, or a blank or furniture-only page, never leaves a gap; the
-        // document-wide "any text at all" rule is what rejects a PDF with no text layer. A page
-        // whose only marks are shapes or unmapped glyphs isn't blank: its words (a body written as
-        // shapes when its font couldn't be embedded) can't be found, and text on another page
-        // doesn't make them searchable.
-        if page.unsearchable_marks && !has_text_layer(&page.content) {
-            return Coverage::Uncertain;
-        }
+        // document-wide "any text at all" rule is what rejects a PDF with no text layer.
         return Coverage::Covered;
     }
     let coverage = if page.page_area > 0.0 && page.image_area.is_finite() { (page.image_area / page.page_area).clamp(0.0, 1.0) } else { 1.0 };
@@ -436,6 +436,21 @@ mod coverage_tests {
         // A genuinely blank page still passes.
         let blank = pdf(&["BT /F1 12 Tf 72 720 Td (Cover) Tj ET", ""], (1, 1));
         assert_eq!(extract_verdict_detail(&blank).verdict, Verdict::Searchable);
+    }
+
+    /// A small picture (a seal, a logo) beside a body drawn as outlines doesn't make the page
+    /// searchable either; the same picture on a page with its own words, or alone, still passes.
+    #[test]
+    fn a_small_picture_does_not_certify_a_page_of_shapes() {
+        let cover = "BT /F1 12 Tf 72 720 Td (Cover) Tj ET";
+        let seal = "q 40 0 0 40 500 720 cm /Im Do Q";
+        let shapes = format!("72 700 m 300 700 l 300 680 l h f {seal}");
+        let detail = extract_verdict_detail(&pdf(&[cover, &shapes], (1, 1)));
+        assert_eq!(detail.verdict, Verdict::Uncertain);
+        assert_eq!(detail.unverifiable_pages, vec![2]);
+        let words = format!("BT /F1 12 Tf 72 700 Td (Body) Tj ET {shapes}");
+        assert_eq!(extract_verdict_detail(&pdf(&[cover, &words], (1, 1))).verdict, Verdict::Searchable);
+        assert_eq!(extract_verdict_detail(&pdf(&[cover, seal], (1, 1))).verdict, Verdict::Searchable);
     }
 
     /// Stroke-only text (`1 Tr`) is text: a document of it has a text layer.

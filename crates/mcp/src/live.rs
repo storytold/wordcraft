@@ -23,7 +23,7 @@ use craft::automation::agents::{self, AgentSettings, Consent, HeadlessFolders, L
 use craft::settings::{Location, OpenOptions, Settings, SettingsStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use wordcraft_engine::file_access::AutomationRoots;
+use wordcraft_engine::file_access::{self, AutomationRoots};
 
 use crate::Headless;
 use crate::backend::{Backend, Remote};
@@ -217,13 +217,15 @@ fn headless(
             how_to_let_agents_in()
         )
     })?;
-    let mut session = Headless::default().with_automation_roots(Some(roots));
+    let mut session = Headless::default().with_automation_roots(Some(roots.clone()));
     if let Some(region) = region {
         session.session.system_region = region.clone();
         session.session.doc = session.session.normal_document();
     }
     if let Some(prepare) = prepare {
-        prepare(&mut session.session);
+        // Under the session's own folders, as its calls run: what the host loads here (a module's
+        // saved files) can be read back by a later call, so it is read only where a call may read.
+        file_access::invoke_automation(|| file_access::confine(Some(&roots), || prepare(&mut session.session)));
     }
     if let Some(name) = author {
         session.session.run("file.setAuthor", &serde_json::json!({"name": name})).map_err(|e| format!("--author: {e}"))?;

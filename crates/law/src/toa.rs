@@ -77,11 +77,14 @@ pub fn build(s: &mut Session, v: &Value) -> Result<Value, CmdError> {
         }
         // The tables already there take this build's passim setting too, either way.
         set_passim(s, passim);
-        // Part of this Build's one undo step, as the marks and new tables are.
-        s.join_next_undo();
-        s.run("references.updateAuthorities", &json!({}))?;
         missing
     };
+    // Every table reads its pages with all of them in place (the last ones in moved what follows
+    // them). Part of this Build's one undo step, as the marks and new tables are.
+    if !existing.is_empty() || !inserted.is_empty() {
+        s.join_next_undo();
+        s.run("references.updateAuthorities", &json!({}))?;
+    }
     s.touch();
     Ok(json!({
         "pack": pack_id,

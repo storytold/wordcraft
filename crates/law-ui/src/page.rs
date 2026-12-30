@@ -628,8 +628,10 @@ fn styles_editor(app: &mut Ctx<'_>, ui: &mut Ui, profile_id: &str, doc_key: &str
                 // points under its own rule. Unset stays unset until the person sets it.
                 let rule = st.pointer("/para/lineSpacing/rule").and_then(Value::as_str).unwrap_or("multiple").to_string();
                 let mut spacing = st.pointer("/para/lineSpacing/value").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let (caption, range, speed) =
-                    if rule == "multiple" { ("Line spacing (multiple):", 0.5..=4.0, 0.05) } else { ("Line spacing (pt):", 1.0..=1584.0, 0.5) };
+                let multiple = rule == "multiple";
+                let (caption, speed) = if multiple { ("Line spacing (multiple):", 0.05) } else { ("Line spacing (pt):", 0.5) };
+                // Every value a profile may hold: a narrower range would change a valid one on edit.
+                let range = wordcraft_law::profile::line_spacing_range(multiple);
                 ui.horizontal(|ui| {
                     let value_label = ui.label(caption);
                     if ui

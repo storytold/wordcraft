@@ -354,18 +354,8 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             }
         }
         // Remove old entries, keeping their tab leader.
-        let leader = s
-            .doc
-            .body
-            .get(i + 1)
-            .and_then(|b| b.as_para())
-            .filter(|p| is_list_entry(p))
-            .and_then(|p| p.props.tabs.as_ref()?.last().map(|t| t.leader))
-            .or(saved_leader)
-            .unwrap_or(TabLeader::Dot);
-        while s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry) {
-            s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
-        }
+        let leader = entry_leader(s, i).or(saved_leader).unwrap_or(TabLeader::Dot);
+        remove_entries(s, i)?;
         // The pages are read from the layout: one kept from before the entries went (a contents
         // table updated just before leaves one) has every caption that many blocks further on.
         s.touch();
@@ -380,9 +370,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             if measured == lines {
                 break;
             }
-            while s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry) {
-                s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
-            }
+            remove_entries(s, i)?;
             insert_entries(s, i, &measured, leader, width)?;
             lines = measured;
         }
@@ -390,6 +378,69 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         i += 1;
     }
     s.touch();
+    settle_pages(s)
+}
+
+/// Read every list's pages again with all the lists in place: one rebuilt later can push what an
+/// earlier one lists onto the next page. Repeated until no list changes, a few times at most.
+fn settle_pages(s: &mut Session) -> Result<(), CmdError> {
+    // One list alone settled as it was built.
+    if s.doc.body.iter().filter_map(|b| list_kind(b.as_para()?)).count() < 2 {
+        return Ok(());
+    }
+    for _ in 0..MAX_PAGE_PASSES {
+        let mut moved = false;
+        let mut i = 0;
+        while i < s.doc.body.len() {
+            let kind = s.doc.body.get(i).and_then(|b| b.as_para()).and_then(list_kind);
+            if let Some(kind) = kind.filter(|k| !k.starts_with("BIBLIOGRAPHY")) {
+                let shown = entry_texts(s, i);
+                if kind.starts_with("INDEX") {
+                    crate::cmd::index::rebuild_from(s, i, None, kind)?;
+                    moved |= entry_texts(s, i) != shown;
+                } else {
+                    let lines = entries_for(s, &kind);
+                    if !lines.iter().map(|(text, _)| text).eq(&shown) {
+                        let leader = entry_leader(s, i).unwrap_or(TabLeader::Dot);
+                        let width = crate::cmd::page::sect(s).text_width();
+                        remove_entries(s, i)?;
+                        insert_entries(s, i, &lines, leader, width)?;
+                        moved = true;
+                    }
+                }
+                if moved {
+                    s.touch();
+                }
+            }
+            i += 1;
+        }
+        if !moved {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The entry paragraphs of the generated list whose field is at top-level block `i`.
+fn list_entries(s: &Session, i: usize) -> impl Iterator<Item = &Paragraph> {
+    s.doc.body.iter().skip(i.saturating_add(1)).map_while(|b| b.as_para().filter(|p| is_list_entry(p)))
+}
+
+/// What the entries of the list at top-level block `i` read.
+fn entry_texts(s: &Session, i: usize) -> Vec<String> {
+    list_entries(s, i).map(Paragraph::plain_text).collect()
+}
+
+/// The tab leader the entries of the list at top-level block `i` have.
+fn entry_leader(s: &Session, i: usize) -> Option<TabLeader> {
+    list_entries(s, i).next()?.props.tabs.as_ref()?.last().map(|t| t.leader)
+}
+
+/// Take the entries of the list at top-level block `i` out.
+fn remove_entries(s: &mut Session, i: usize) -> Result<(), CmdError> {
+    for _ in 0..list_entries(s, i).count() {
+        s.doc.remove_block(StoryRef::Body, &Path::top(i.saturating_add(1)))?;
+    }
     Ok(())
 }
 

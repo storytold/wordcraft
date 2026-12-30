@@ -35,6 +35,12 @@ const MAX_PT: f32 = 1584.0;
 /// Word's largest type size, in points.
 const MAX_TYPE: f32 = 4096.0;
 
+/// The line spacing values a profile may hold: a multiple of the line's height, or points for
+/// exact and at-least spacing. The options page's control offers the same range.
+pub fn line_spacing_range(multiple: bool) -> std::ops::RangeInclusive<f32> {
+    0.05..=if multiple { 132.0 } else { MAX_PT }
+}
+
 /// A court profile: one court's formatting rules per document type.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -706,8 +712,8 @@ fn check_para(out: &mut Vec<String>, at: &str, p: Option<&ParaProps>) {
             LineSpacing::AtLeast(v) => ("atLeast", v),
             LineSpacing::Exactly(v) => ("exactly", v),
         };
-        let max = if what == "multiple" { 132.0 } else { MAX_PT };
-        check_points(out, &format!("{at}.lineSpacing.{what}"), v, 0.05, max);
+        let range = line_spacing_range(what == "multiple");
+        check_points(out, &format!("{at}.lineSpacing.{what}"), v, *range.start(), *range.end());
     }
 }
 

@@ -460,6 +460,51 @@ fn a_certificate_section_found_by_its_style_is_replaced_in_place() {
     assert!(!t.contains("Certificate of Compliance"), "no second certificate section was added: {t}");
 }
 
+/// When the argument and the certificate are found by one style, the certificate never takes the
+/// argument's place: only the heading that names it is its own, wherever it sits, and without one
+/// the certificate is added at the end.
+#[test]
+fn a_certificate_sharing_its_style_with_the_argument_leaves_the_argument_alone() {
+    let id = "test-cert-shared-style";
+    let mut p = serde_json::to_value(store().get(MISSOURI).expect("profile")).expect("json");
+    p["id"] = json!(id);
+    let brief = &mut p["docs"]["brief"];
+    brief["certificateOfCompliance"] = json!({"template": "I certify {wordCount} words.", "source": "Test Rule"});
+    brief["styles"] = json!([{"name": "Normal"}, {"name": "Heading 1"}]);
+    brief["sections"] = json!([
+        {"id": "argument", "name": "Argument", "matchStyle": "Heading 1"},
+        {"id": checks::CERT_SECTION_ID, "name": "Certificate of Compliance", "matchStyle": "Heading 1"}
+    ]);
+    brief["checks"] = json!([{"kind": "wordLimit", "limit": 1000, "excludeSections": [checks::CERT_SECTION_ID], "source": "Test Rule"}]);
+    run(&mut law(), "law.profiles.create", p);
+    let cert = ("Certificate of Compliance", "old certificate text");
+    let argument = ("Argument", "why we win");
+    // A second heading in the style that no section names.
+    let point = ("Second Point", "why we still win");
+    for headings in [vec![argument], vec![argument, point], vec![argument, cert], vec![cert, argument], vec![argument, point, cert]] {
+        let mut s = law();
+        run(&mut s, "law.profiles.apply", json!({"id": id, "doc": "brief"}));
+        s.doc.body = headings
+            .iter()
+            .flat_map(|(heading, text)| {
+                let heading_style = s.doc.styles.find("Heading 1").expect("Heading 1").id.clone();
+                [Paragraph::with_text(heading, CharProps::default()).styled(&heading_style), Paragraph::with_text(text, CharProps::default())]
+            })
+            .map(|p| std::sync::Arc::new(Block::Para(p)))
+            .collect();
+        s.touch();
+        let counted: u64 = headings.iter().filter(|h| **h != cert).map(|(h, t)| format!("{h} {t}").split_whitespace().count() as u64).sum();
+        for _ in 0..2 {
+            let r = compliance(&mut s, id, "brief");
+            let t = s.doc.plain_text(StoryRef::Body);
+            assert!(headings.iter().filter(|h| **h != cert).all(|(h, text)| t.contains(&format!("{h}\n{text}"))), "{headings:?}: {t}");
+            assert_eq!((t.matches(cert.0).count(), t.matches("I certify").count()), (1, 1), "{headings:?}: {t}");
+            assert!(!t.contains(cert.1), "{headings:?}: {t}");
+            assert_eq!(r["wordCount"], json!(counted), "only the certificate is left out of the count, {headings:?}: {t}");
+        }
+    }
+}
+
 /// A template piece the paragraph can't hold as written (an object marker) doesn't shift where
 /// the rest goes: the count and the text after it are all there.
 #[test]

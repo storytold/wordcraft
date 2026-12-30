@@ -278,6 +278,30 @@ fn a_multi_paragraph_table_counts_as_its_category() {
     assert_eq!(r["inserted"], json!([]), "{r}");
 }
 
+/// Each table a build inserts names the pages its citations end on, once every table is in and the
+/// blank paragraph they were built in is gone: later tables push what earlier ones list.
+#[test]
+fn every_table_names_the_pages_its_citations_end_on() {
+    for fillers in 24..44 {
+        let mut s = law();
+        for _ in 0..fillers {
+            insert(&mut s, "Filler line.");
+            run(&mut s, "text.newParagraph", json!({}));
+        }
+        insert(&mut s, &format!("The court held in Thummel v. King, {CASE}, that it applies."));
+        for n in 0..6 {
+            run(&mut s, "text.newParagraph", json!({}));
+            insert(&mut s, &format!("The statute, Section 537.08{n}, RSMo, says so."));
+        }
+        run(&mut s, "caret.docStart", json!({}));
+        run(&mut s, "law.toa.build", json!({"pack": "missouri"}));
+        let built = s.doc.plain_text(StoryRef::Body);
+        // An update that finds every page right changes nothing.
+        run(&mut s, "references.updateAuthorities", json!({}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), built, "{fillers} filler paragraphs");
+    }
+}
+
 /// Change the body's inline objects in place.
 fn edit_fields(s: &mut Session, mut f: impl FnMut(&mut InlineObject)) {
     for i in 0..s.doc.body.len() {

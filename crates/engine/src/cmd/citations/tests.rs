@@ -1106,11 +1106,31 @@ fn a_negative_category_is_refused_not_ignored() {
     s.run("references.markCitation", &json!({"entry": "Roe v. Wade"})).unwrap();
 }
 
+/// The page each citation marked in the body is on, by entry, as a list writes it.
+fn marked_pages(s: &mut Session) -> Vec<(String, String)> {
+    use crate::cmd::references::{page_at, page_formats, page_text};
+    let formats = page_formats(s);
+    let layout = s.page_layout();
+    let mut out = Vec::new();
+    for path in s.doc.para_paths(StoryRef::Body) {
+        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        for off in p.object_offsets() {
+            let Some(InlineObject::Field { instr, .. }) = p.object_at(off) else { continue };
+            if !instr.starts_with("TA ") {
+                continue;
+            }
+            let entry = instr.split('"').nth(1).unwrap_or_default().to_string();
+            let (_, n, fmt) = page_at(&layout, &formats, &Pos { story: StoryRef::Body, path: path.clone(), off }).expect("the mark's page");
+            out.push((entry, page_text(n, fmt)));
+        }
+    }
+    out
+}
+
 /// A table of authorities names the page a citation is on with the table in place: its entries
 /// can push a citation that ended page 1 onto page 2.
 #[test]
 fn a_table_of_authorities_names_the_page_its_own_entries_push_a_citation_onto() {
-    use crate::cmd::references::{page_at, page_formats, page_text};
     for fillers in 20..50 {
         let mut s = Session::new(wordcraft_doc::Document::new());
         s.run("text.newParagraph", &json!({})).unwrap();
@@ -1123,23 +1143,42 @@ fn a_table_of_authorities_names_the_page_its_own_entries_push_a_citation_onto() 
         s.run("caret.docStart", &json!({})).unwrap();
         s.run("references.tableOfAuthorities", &json!({"category": 1})).unwrap();
         let text = s.doc.plain_text(StoryRef::Body);
-        let listed = text.lines().find_map(|l| l.strip_prefix("Roe v. Wade\t")).unwrap_or_else(|| panic!("{fillers}: no entry: {text}")).to_string();
-        let mark = s
-            .doc
-            .para_paths(StoryRef::Body)
-            .into_iter()
-            .find_map(|path| {
-                let p = s.doc.para(StoryRef::Body, &path)?;
-                let off = p
-                    .object_offsets()
-                    .into_iter()
-                    .find(|off| matches!(p.object_at(*off), Some(InlineObject::Field { instr, .. }) if instr.starts_with("TA ")))?;
-                Some(Pos { story: StoryRef::Body, path, off })
-            })
-            .expect("the mark");
-        let formats = page_formats(&s);
-        let layout = s.page_layout();
-        let (_, n, fmt) = page_at(&layout, &formats, &mark).expect("the mark's page");
-        assert_eq!(listed, page_text(n, fmt), "{fillers} filler paragraphs");
+        for (entry, page) in marked_pages(&mut s) {
+            assert!(text.lines().any(|l| l == format!("{entry}\t{page}")), "{fillers} filler paragraphs, {entry} is on {page}: {text}");
+        }
+    }
+}
+
+/// With a table per category, an update names each citation's page with every table in place: the
+/// entries a later table gains can push a citation an earlier table lists onto the next page.
+#[test]
+fn an_earlier_table_names_the_page_a_later_tables_entries_push_its_citation_onto() {
+    const STATUTES: usize = 6;
+    for fillers in 20..45 {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.newParagraph", &json!({})).unwrap();
+        for _ in 0..fillers {
+            s.run("text.insert", &json!({"text": "Filler line."})).unwrap();
+            s.run("text.newParagraph", &json!({})).unwrap();
+        }
+        s.run("text.insert", &json!({"text": "Roe v. Wade"})).unwrap();
+        s.run("references.markCitation", &json!({"entry": "Roe v. Wade", "category": 1})).unwrap();
+        // The table of category 2 goes in first, below the table of category 1, both before the
+        // statutes are marked.
+        for category in [2, 1] {
+            s.run("caret.docStart", &json!({})).unwrap();
+            s.run("references.tableOfAuthorities", &json!({"category": category})).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for n in 0..STATUTES {
+            s.run("references.markCitation", &json!({"entry": format!("Section {n}"), "category": 2})).unwrap();
+        }
+        s.run("references.updateAuthorities", &json!({})).unwrap();
+        let text = s.doc.plain_text(StoryRef::Body);
+        let pages = marked_pages(&mut s);
+        assert_eq!(pages.len(), STATUTES + 1);
+        for (entry, page) in pages {
+            assert!(text.lines().any(|l| l == format!("{entry}\t{page}")), "{fillers} filler paragraphs, {entry} is on {page}: {text}");
+        }
     }
 }

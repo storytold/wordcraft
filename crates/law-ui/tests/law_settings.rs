@@ -681,6 +681,49 @@ fn editing_style_font_and_line_spacing_together_keeps_both() {
     assert_eq!(after["verified"], json!(false));
 }
 
+/// A line spacing typed on the page is saved as typed when a profile may hold it.
+#[test]
+fn a_typed_line_spacing_is_kept_when_a_profile_may_hold_it() {
+    let (_lock, _) = serial();
+    for (rule, typed) in [("multiple", "0.2"), ("multiple", "8"), ("exactly", "0.8")] {
+        let mut a = law_app();
+        let id = unique_id("ui-law-spacing-range");
+        a.run(
+            "law.profiles.create",
+            json!({
+                "schema": 1,
+                "id": id,
+                "name": "Spacing range test",
+                "jurisdiction": "Test",
+                "docs": {
+                    "brief": {
+                        "styles": [{"name": "Norm1", "chr": {"size": 12.0}, "para": {"lineSpacing": {"rule": rule, "value": 2.0}}}],
+                        "sections": [{"id": "cover", "name": "Cover"}],
+                        "source": "Test"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        open_law_options(&mut a);
+        a.law().selected = Some(id.clone());
+        a.law().doc_type = "brief".into();
+        let mut h = harness(a);
+        h.run_steps(8);
+        h.get_by_label("Norm1").click();
+        h.run_steps(4);
+        // The size, then the spacing: focusing it selects its text, which the typing replaces.
+        h.query_all_by_role(egui::accesskit::Role::SpinButton).nth(1).expect("the spacing control").focus();
+        h.run_steps(2);
+        h.event(egui::Event::Text(typed.into()));
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        let after = h.state_mut().run("law.profiles.get", json!({"id": id})).unwrap();
+        let spacing = after["docs"]["brief"]["styles"][0]["para"]["lineSpacing"]["value"].as_f64().unwrap();
+        assert!((spacing - typed.parse::<f64>().unwrap()).abs() < 0.001, "{rule}: {typed} was saved as {spacing}");
+    }
+}
+
 #[test]
 fn switching_profiles_commits_a_field_that_never_blurred() {
     let (_lock, _) = serial();

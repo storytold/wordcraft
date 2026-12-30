@@ -92,9 +92,9 @@ fn run_one(
 }
 
 /// A profile section heading found in the document.
-struct LocatedSection {
-    id: String,
-    path: Path,
+pub(crate) struct LocatedSection {
+    pub(crate) id: String,
+    pub(crate) path: Path,
 }
 
 /// Body block index of a profile section's heading when it is present.
@@ -103,18 +103,42 @@ pub fn section_body_index(doc: &Document, spec: &DocSpec, section_id: &str) -> O
 }
 
 /// Section headings found in document order (by matching profile section names, or the
-/// paragraph style for a section with `matchStyle`). Each heading is one section's: of the
-/// sections not found yet that it matches, the first in the profile's order. Two sections
-/// matched by one style need two headings in that style.
-fn locate_sections(doc: &Document, spec: &DocSpec) -> Vec<LocatedSection> {
-    let mut found: Vec<LocatedSection> = Vec::new();
-    for path in doc.para_paths(StoryRef::Body) {
-        let Some(para) = doc.para(StoryRef::Body, &path) else { continue };
-        if let Some(sec) = spec.sections.iter().find(|sec| !found.iter().any(|f| f.id == sec.id) && section_heading_matches(doc, para, sec)) {
-            found.push(LocatedSection { id: sec.id.clone(), path: path.clone() });
+/// paragraph style for a section with `matchStyle`). Each heading is one section's: the one it
+/// names, where several share its style; otherwise, of the sections not found yet that it matches,
+/// the first in the profile's order. Two sections matched by one style need two headings in that
+/// style.
+pub(crate) fn locate_sections(doc: &Document, spec: &DocSpec) -> Vec<LocatedSection> {
+    let headings: Vec<(Path, &Paragraph)> = doc
+        .para_paths(StoryRef::Body)
+        .into_iter()
+        .filter_map(|path| doc.para(StoryRef::Body, &path).map(|para| (path, para)))
+        .filter(|(_, para)| spec.sections.iter().any(|sec| section_heading_matches(doc, para, sec)))
+        .collect();
+    // The heading that says a section's name is that section's, whatever comes before it.
+    let mut owner: Vec<Option<&SectionSpec>> = vec![None; headings.len()];
+    for sec in &spec.sections {
+        let named = headings
+            .iter()
+            .zip(&owner)
+            .position(|((_, para), owner)| owner.is_none() && section_heading_named(para, sec) && section_heading_matches(doc, para, sec));
+        if let Some(owner) = named.and_then(|i| owner.get_mut(i)) {
+            *owner = Some(sec);
+        }
+    }
+    let mut left: Vec<&SectionSpec> = spec.sections.iter().filter(|sec| !owner.iter().flatten().any(|o| o.id == sec.id)).collect();
+    let mut found = Vec::new();
+    for ((path, para), owner) in headings.into_iter().zip(owner) {
+        let sec = owner.or_else(|| left.iter().position(|sec| section_heading_matches(doc, para, sec)).map(|i| left.remove(i)));
+        if let Some(sec) = sec {
+            found.push(LocatedSection { id: sec.id.clone(), path });
         }
     }
     found
+}
+
+/// Whether a heading's text, as it reads with tracked changes accepted, is the section's name.
+pub(crate) fn section_heading_named(para: &Paragraph, sec: &SectionSpec) -> bool {
+    para.final_text().trim().eq_ignore_ascii_case(sec.name.trim())
 }
 
 /// Whether `para` is the heading of `sec`: by style when the section names one, else by text as
@@ -123,7 +147,7 @@ fn locate_sections(doc: &Document, spec: &DocSpec) -> Vec<LocatedSection> {
 pub(crate) fn section_heading_matches(doc: &Document, para: &Paragraph, sec: &SectionSpec) -> bool {
     match &sec.match_style {
         Some(style) => para_style_name(doc, para).is_some_and(|n| n.eq_ignore_ascii_case(style)),
-        None => !is_contents_entry(doc, para) && para.final_text().trim().eq_ignore_ascii_case(sec.name.trim()),
+        None => !is_contents_entry(doc, para) && section_heading_named(para, sec),
     }
 }
 
