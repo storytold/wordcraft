@@ -657,6 +657,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
     }
     let mut out = Vec::new();
     let mut controls = None;
+    // How many of `out` Replace All replaces: a match it leaves as found takes no place under the limit.
+    let mut replacing = 0;
     let mut caps = re.create_captures();
     let mut regions = match mode {
         SearchMode::ReplaceAll { editable, .. } => editable.map(|ranges| ranges.iter().peekable()),
@@ -774,11 +776,12 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                         continue;
                     }
                     // Reject only the first excess edit. Every story is checked before any edits.
-                    if out.len() >= limit {
+                    if carried.is_some() && replacing >= limit {
                         return Err(CmdError::Failed(format!("Replace All exceeded {limit} replacements per story. No text was changed.")));
                     }
                     // A match that is left alone (`carried`) stays as the text in front of the next.
                     if carried.is_some() {
+                        replacing += 1;
                         last = Some((m.end(), rep.as_deref().and_then(|r| r.chars().next_back()).or(before)));
                     }
                 }
@@ -1284,6 +1287,23 @@ mod replace_all_tests {
         assert_eq!(result["replaced"], 2);
         assert_eq!(s.doc.plain_text(StoryRef::Body), "it’s don’t");
         assert_eq!(s.doc.plain_text(StoryRef::Part(header)), "can’t");
+    }
+
+    #[test]
+    fn a_match_left_as_found_takes_no_place_under_the_limit() {
+        let mut s = Session::new(Document::from_text("ax ay az"));
+        // A linked text box stands between "a" and "x": that match is left as found.
+        let text_box = |s: &mut Session, off| {
+            s.run("caret.set", &json!({"pos": Pos::body(0, off)})).unwrap();
+            s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32
+        };
+        let (first, second) = (text_box(&mut s, 1), text_box(&mut s, 0));
+        s.doc.parts.get_mut(&first).unwrap().body.next = Some(second);
+        s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+        // The two other matches are as many as the limit allows.
+        let result = replace_all(&mut s, &json!({"text": "a(?)", "with": r"b\1", "wildcards": true}), 2).unwrap();
+        assert_eq!((result["replaced"].as_u64(), result["skipped"].as_u64()), (Some(2), Some(1)));
+        assert!(replace_all(&mut s, &json!({"text": "b(?)", "with": r"c\1", "wildcards": true}), 1).is_err(), "one more than the limit is still refused");
     }
 
     #[test]
