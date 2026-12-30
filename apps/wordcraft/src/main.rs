@@ -26,7 +26,7 @@ mod launch_profile;
 #[cfg(any(target_os = "macos", test))]
 mod native_menu;
 mod nightly_session;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod paste_requests;
 mod prefs;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -275,7 +275,7 @@ struct ChildWindows {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     dialogs: Arc<DialogWindows>,
     /// The paste requests of the windows, which eframe leaves unanswered for immediate viewports (#11842).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pastes: Arc<paste_requests::PasteRequests>,
 }
 
@@ -294,13 +294,13 @@ impl DialogWindows {
 
 impl ChildWindows {
     /// Puts the pastes asked of this input's window in it, from the clipboard as it is now.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn answer_pastes(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.pastes.answer(raw, || paste_requests::clipboard_event(ctx));
     }
 
-    /// Elsewhere the windows' own key handling pastes.
-    #[cfg(not(target_os = "macos"))]
+    /// On Linux and BSD paste requests are left as they were: a clipboard read there can wait on another program.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn answer_pastes(&self, _: &egui::Context, _: &mut egui::RawInput) {}
 }
 
@@ -921,13 +921,13 @@ fn main() -> eframe::Result {
     let drops = intake.sender();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let dialog_windows = Arc::new(DialogWindows::default());
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let paste_requests = Arc::new(paste_requests::PasteRequests::default());
     options.viewport_hooks = Some(Arc::new(ChildWindows {
         drops: drops.clone(),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         dialogs: dialog_windows.clone(),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         pastes: paste_requests.clone(),
     }));
     #[cfg(target_os = "macos")]
@@ -994,8 +994,9 @@ fn main() -> eframe::Result {
         }
         // PLAN: assumed `wordcraft_ui_egui::ui_fonts` re-exports sh.A10's `app::fonts::ui_fonts` (`mod app` is private; app-hub/shell-w11).
         embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)).map_err(|e| format!("the runtime could not be installed: {e}"))?;
-        // Every window is an immediate viewport here, and eframe answers no paste request of those (#11842).
-        #[cfg(target_os = "macos")]
+        // Every window is an immediate viewport here, and eframe answers no paste request of those (#11842). On
+        // Windows that is Paste in a text field's right-click menu (#12667); Ctrl+V does not ask this way.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         paste_requests::install(&ctx, paste_requests);
         // The system region picks the new document's paper, the units and the decimal
         // separator (#838).

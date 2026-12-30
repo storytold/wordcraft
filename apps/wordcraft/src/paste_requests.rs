@@ -7,6 +7,10 @@
 //! never read. On macOS the root has no window and every WordCraft window is an immediate viewport, so nothing was
 //! pasted.
 //!
+//! Windows has the same windowless root. Ctrl+V does not ask this way there (egui-winit turns the key into the paste
+//! event itself), but Paste in a text field's right-click menu does, as does any Paste command the framework hands to
+//! the focused text field: it did nothing in a dialog's field, such as the Link dialog's Address box (#12667).
+//!
 //! [`PasteRequests`] takes these requests out of each pass's output and puts the paste event in the window's next
 //! input itself. eframe never sees a request taken here, so one that answers immediate viewports too
 //! (storytold/egui#142) finds nothing to answer: a request is one paste before and after the egui pin moves. Once it
@@ -14,7 +18,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use craft::ui::runtime::commands::ClipboardHandle;
 use egui::{Event, FullOutput, RawInput, ViewportCommand, ViewportId};
 
@@ -69,7 +73,7 @@ impl PasteRequests {
 
 /// The paste event for what the installed clipboard holds, as egui-winit makes it for ⌘V: its text, else its image,
 /// else an empty paste.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn clipboard_event(ctx: &egui::Context) -> Event {
     let clipboard = ClipboardHandle::of(ctx);
     if let Some(text) = clipboard.read_text().ok().flatten() {
