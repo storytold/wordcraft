@@ -2066,6 +2066,25 @@ fn text_lines(it: &Placed) -> Option<(&ParaLayout, usize, usize, f32)> {
     }
 }
 
+/// The two parts of `row` when its first line in some cell is taller than the `room` of a whole
+/// page (a picture): that line stays, running over, and what follows it goes on on the next page
+/// as below a tall line of the body, instead of running off the paper with it.
+pub(crate) fn split_after_tall_line(row: &RowLayout, room: f32) -> Option<(RowLayout, RowLayout)> {
+    let mut cuts: Vec<f32> = row
+        .cells
+        .iter()
+        .filter_map(|cell| {
+            let (para, l0, _, y) = row.items.get(cell.content.clone())?.iter().find_map(text_lines)?;
+            // One lower on the page is there for some other reason (a float beside it).
+            let bottom = crate::item_bottom(y, para, l0, l0 + 1)?;
+            (bottom - y + cell.top + row.bottom > room).then_some(bottom + row.bottom + 0.01)
+        })
+        .filter(|cut| *cut > room)
+        .collect();
+    cuts.sort_by(f32::total_cmp);
+    cuts.into_iter().find_map(|cut| split_row(row, cut))
+}
+
 /// The first of lines `l0..l1` of `para` (placed with line `l0`'s top at `y`) that does not fit
 /// above `limit`: the last line of a cell's last paragraph needs room down to the cell's content
 /// `end`, its space after. Widow control keeps two lines on either side of the break, or moves

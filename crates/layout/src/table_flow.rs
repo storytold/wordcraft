@@ -676,7 +676,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 (false, _) => None,
                 (true, true) => split_keeping_nested(ctx.doc, cur, room),
                 // On a fresh page, a nested row taller than the room splits rather than overflowing.
-                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room)).or_else(|| table::split_row(cur, room)),
+                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room)).or_else(|| table::split_row(cur, room)).or_else(|| {
+                    let whole_page = !obstructed && (pb.at_top() || fresh);
+                    if whole_page { table::split_after_tall_line(cur, room) } else { None }
+                }),
             };
             match split {
                 Some((a, b)) => {
