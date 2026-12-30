@@ -1163,7 +1163,10 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
         }
         restore_spanned_para_state(&mut s.doc, &a, parts_count, &spanned);
         if (a != b || !with.is_empty()) && controls.iter().any(|r| r.content_start() <= b && a <= r.end) {
-            at = super::controls::after_replacement(s, &a, at)?;
+            // A control with one marker in the match keeps it, behind the new text.
+            let taken = |marker: &Pos| a <= *marker && *marker < b;
+            let kept = controls.iter().filter(|r| taken(&r.start) != taken(&r.end)).count();
+            at = super::controls::after_replacement(s, &a, at, kept)?;
         }
         keep_place(s, &a, &b, len, &at);
     }

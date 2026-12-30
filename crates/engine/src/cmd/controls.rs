@@ -508,13 +508,18 @@ fn show_placeholder(s: &mut Session, r: &ControlRange) -> Result<usize, CmdError
 
 /// After Replace All put its text in from `a` to `at` (#12658): a control that the text reaches into
 /// holds content now, not its placeholder, so typing there adds to it. What is left of the
-/// placeholder's words is content too, in the formatting typed text would get. A control left empty
-/// shows its placeholder. Returns `at`, moved along with a placeholder that went in before it.
-pub fn after_replacement(s: &mut Session, a: &Pos, mut at: Pos) -> Result<Pos, CmdError> {
-    let mut reached: Vec<ControlRange> = s.doc.control_ranges(a.story).into_iter().filter(|r| r.content_start() <= at && *a <= r.end).collect();
-    for r in reached.iter().filter(|r| r.control.showing_placeholder && !r.is_empty()) {
+/// placeholder's words is content too, in the formatting typed text would get; its revision marks
+/// and links are not formatting and stay. A control left empty shows its placeholder: also one
+/// whose marker the match took in from outside, which stays behind the new text with the other
+/// `kept` markers. Returns `at`, moved along with a placeholder that went in before it.
+pub fn after_replacement(s: &mut Session, a: &Pos, mut at: Pos, kept: usize) -> Result<Pos, CmdError> {
+    let behind = Pos { off: at.off + kept * OBJ.len_utf8(), ..at.clone() };
+    let mut reached: Vec<ControlRange> = s.doc.control_ranges(a.story).into_iter().filter(|r| r.content_start() <= behind && *a <= r.end).collect();
+    for r in reached.iter().filter(|r| r.control.showing_placeholder && !r.is_empty() && r.content_start() <= at) {
         let props = replacement_props(s, r);
-        s.doc.format_range(&r.content_start(), &r.end, &|p| *p = props.clone())?;
+        s.doc.format_range(&r.content_start(), &r.end, &|p| {
+            *p = CharProps { link: p.link.take(), ins: p.ins, del: p.del, fmt_change: p.fmt_change.take(), ..props.clone() };
+        })?;
         if let Some(c) = s.doc.control_mut(&r.start) {
             c.showing_placeholder = false;
         }
@@ -1800,5 +1805,62 @@ mod editing_tests {
             let style = s.doc.para_at(&r.start).unwrap().props_of_char(r.content_start().off).style.clone();
             assert_eq!(style, run_props.and_then(|p| p.style));
         }
+    }
+
+    /// What Replace All leaves of a placeholder becomes content in new formatting, and no more than
+    /// its formatting changes: a word that is marked as deleted stays so, and a link stays a link.
+    #[test]
+    fn replace_all_in_a_placeholder_keeps_revision_marks_and_links() {
+        let (mut s, placeholder) = name_field();
+        let (first, last) = (placeholder.split(' ').next().unwrap(), placeholder.split(' ').next_back().unwrap());
+        let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+        let cs = r.content_start();
+        let word = Pos { off: cs.off + first.len(), ..cs.clone() };
+        s.doc.settings.track_changes = true;
+        s.sel = crate::Selection { anchor: cs.clone(), focus: word.clone() };
+        run(&mut s, "text.delete", json!({}));
+        s.doc.settings.track_changes = false;
+        s.doc.format_range(&word, &Pos { off: word.off + 1, ..word.clone() }, &|c| c.link = Some("https://example.org".into())).unwrap();
+        let marks = |s: &Session| {
+            let para = s.doc.para_at(&cs).unwrap();
+            (para.props_of_char(cs.off).del.is_some(), para.props_of_char(word.off).link.is_some())
+        };
+        assert_eq!(marks(&s), (true, true), "deleted and linked to begin with");
+        run(&mut s, "edit.replaceAll", json!({"text": last, "with": "NEW"}));
+        assert!(!s.doc.control_ranges(StoryRef::Body)[0].control.showing_placeholder);
+        assert_eq!(marks(&s), (true, true));
+    }
+
+    /// A match that begins or ends outside a control can take all that is in it and leave the
+    /// control: it shows its placeholder then, as does every control that one match empties.
+    #[test]
+    fn every_control_that_a_match_from_outside_empties_shows_its_placeholder() {
+        let placeholder = name_field().1;
+        let shown = |s: &Session| {
+            let all = s.doc.control_ranges(StoryRef::Body);
+            all.iter().filter(|r| r.control.showing_placeholder && s.doc.control_text(r) == placeholder).count()
+        };
+        for content in [placeholder.as_str(), "cat"] {
+            let (mut s, _) = name_field();
+            if content == "cat" {
+                run(&mut s, "text.insert", json!({"text": "cat"}));
+            }
+            run(&mut s, "caret.docEnd", json!({}));
+            run(&mut s, "text.insert", json!({"text": " end"}));
+            let found = run(&mut s, "edit.replaceAll", json!({"text": format!(": ?{content}"), "with": "X", "wildcards": true}));
+            assert_eq!(found["replaced"], 1, "{content}");
+            assert_eq!(text(&s), format!("NameX{placeholder} end"), "{content}");
+            assert_eq!(shown(&s), 1, "{content}");
+        }
+        // Two controls side by side, and a match from the first one's content to the second one's.
+        let (mut s, _) = name_field();
+        run(&mut s, "text.insert", json!({"text": "cat"}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "developer.plainText", json!({"tag": "pet"}));
+        run(&mut s, "text.insert", json!({"text": "dog"}));
+        assert_eq!(text(&s), "Name: catdog");
+        assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "cat??dog", "with": "", "wildcards": true}))["replaced"], 1);
+        assert_eq!(text(&s), format!("Name: {placeholder}{placeholder}"));
+        assert_eq!(shown(&s), 2);
     }
 }
