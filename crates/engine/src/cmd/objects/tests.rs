@@ -1064,6 +1064,54 @@ fn move_with_text_and_fix_position_keep_the_picture_in_place() {
     assert_eq!(v_rel(&s), Anchor::Page);
 }
 
+/// Past the foot of the page an object can't go by its paragraph and stay in place, as layout would
+/// move it up: Move with Text leaves it as it was and says so. Behind the text it can.
+#[test]
+fn move_with_text_leaves_an_object_past_the_foot_of_the_page() {
+    use wordcraft_doc::para::Anchor;
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("text.insert", &json!({"text": "First paragraph\nSecond"})).unwrap();
+    let data = super::super::insert::base64_encode(&png(20, 20));
+    s.run("insert.picture", &json!({"data": data, "width": 200})).unwrap();
+    s.run("arrange.wrap", &json!({"wrap": "square"})).unwrap();
+    s.run("arrange.moveWithText", &json!({"value": false})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 80, "y": 700})).unwrap();
+    let float = |s: &Session| selected(s).unwrap().1.frame().unwrap().2.clone();
+    let before = float(&s);
+    assert_eq!((before.v_rel, before.y), (Anchor::Page, 700.0));
+    assert!(s.run("arrange.moveWithText", &json!({"value": true})).is_err());
+    assert_eq!(float(&s), before);
+    s.run("arrange.wrap", &json!({"wrap": "behindText"})).unwrap();
+    s.run("arrange.moveWithText", &json!({"value": true})).unwrap();
+    let pos = selected(&s).unwrap().0;
+    assert!((s.layout().object(&pos, 0).unwrap().rect.y - 700.0).abs() < 0.01);
+}
+
+/// What counts is the object as drawn: with a share of the page for its height, and turned.
+#[test]
+fn an_object_dropped_with_its_drawn_foot_past_the_page_keeps_its_height_on_the_page() {
+    use wordcraft_doc::para::{Anchor, RelSize, SizeFrom};
+    for turned in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(&vec!["Some text"; 60].join("\n")));
+        let data = super::super::insert::base64_encode(&png(80, 10));
+        s.run("insert.picture", &json!({"data": data, "width": 400})).unwrap();
+        s.run("arrange.wrap", &json!({"wrap": "square"})).unwrap();
+        let pos = selected(&s).unwrap().0;
+        super::select::edit_float(&mut s, &pos, |f| {
+            if turned {
+                f.rot = 90.0;
+            } else {
+                f.rel_h = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+            }
+        })
+        .unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 80, "y": 600})).unwrap();
+        let (pos, obj) = selected(&s).unwrap();
+        assert_eq!(obj.frame().unwrap().2.v_rel, Anchor::Page, "turned: {turned}");
+        assert!((s.layout().object(&pos, 0).unwrap().rect.y - 600.0).abs() < 0.01);
+    }
+}
+
 /// #332: Rotate and Flip turn the frame (an angle and mirroring), never the pixels; an exact
 /// angle is normalised; each is one undo step; the rotated frame takes its rotated room.
 #[test]
