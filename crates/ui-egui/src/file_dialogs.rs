@@ -513,7 +513,16 @@ impl WordApp {
             if failed.is_empty() && protected.is_empty() { self.status(msg.clone()) } else { self.status_bad(msg.clone()) }
         }
         if opened == 0 {
-            return Err(msg.unwrap_or_default());
+            let msg = msg.unwrap_or_default();
+            // With no document there is no status bar (#1464): File › Open stays and says why,
+            // as it does after one file that didn't open.
+            if !self.has_document() {
+                self.ui.backstage = true;
+                self.ui.backstage_page = "open".into();
+                self.backstage_state.open_error = None;
+                self.backstage_state.browse_error = Some(msg.clone());
+            }
+            return Err(msg);
         }
         Ok(json!({"opened": opened, "failed": names, "needsPassword": protected, "skipped": skipped}))
     }

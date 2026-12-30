@@ -1921,6 +1921,34 @@ fn a_picked_file_the_browser_did_not_read_is_not_opened_as_a_blank_document() {
     assert_eq!(a.session.documents().len(), before + 1, "nothing opened");
 }
 
+/// Several files picked from the empty window, none of which opens (#2158 with #1464): no
+/// document means no status bar, so File › Open stays and names them, as it does for one file.
+/// When one of them opens, the window shows it and the notice is gone.
+#[test]
+fn several_picked_files_that_all_fail_in_the_empty_window_are_named_on_the_open_page() {
+    let dir = scratch("open-several-empty-window");
+    let missing = dir.join("missing.docx").to_string_lossy().into_owned();
+    let gone = dir.join("gone.docx").to_string_lossy().into_owned();
+    let good = text_files(&dir, &["good.txt"]);
+    let (mut a, files) = async_app();
+    assert!(a.start_screen());
+    a.ui.backstage = false;
+    a.open_dialog();
+    answer_all(&files, &[&missing, &gone]);
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert!(!a.has_document(), "nothing opened");
+    assert!(a.ui.backstage && a.ui.backstage_page == "open", "File › Open shows why");
+    assert_eq!(a.backstage_state.browse_error.as_deref(), Some(error.as_str()));
+    assert!(error.contains("missing.docx") && error.contains("gone.docx"), "{error}");
+
+    a.open_dialog();
+    answer_all(&files, &[&missing, &good[0]]);
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(a.has_document() && !a.ui.backstage, "the file that opened shows");
+    assert!(a.backstage_state.browse_error.is_none(), "the old notice is gone");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// #6121: a toolbar command has no path. Only the interactive request should ask for one.
 #[test]
 fn print_to_pdf_asks_for_a_path_and_keeps_the_print_settings() {
