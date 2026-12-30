@@ -22,16 +22,12 @@ const SAFE: f64 = 9_007_199_254_740_991.0;
 /// A live-session revision reference translation, active only around a shared-document
 /// transaction: local model revision indexes → stable shared ids when writing, and shared ids →
 /// local indexes when reading (#8297).
+#[derive(Default)]
 enum RevTranslation {
+    #[default]
     None,
     ToShared(Vec<u32>),
     ToLocal(HashMap<u32, u32>),
-}
-
-impl Default for RevTranslation {
-    fn default() -> Self {
-        RevTranslation::None
-    }
 }
 
 thread_local! {

@@ -1696,7 +1696,7 @@ fn write_revisions(txn: &mut TransactionMut, base: Option<&Document>, base_ids: 
         settings.remove(txn, "revisions");
     }
     let before: HashMap<u32, &wordcraft_doc::Revision> =
-        base_ids.iter().copied().zip(base.map(|b| b.revisions.iter()).into_iter().flatten()).map(|(id, r)| (id, r)).collect();
+        base_ids.iter().copied().zip(base.map(|b| b.revisions.iter()).into_iter().flatten()).collect();
     for (id, rev) in cur_ids.iter().copied().zip(cur.revisions.iter()) {
         if before.get(&id).is_none_or(|old| *old != rev)
             && let Ok(v) = serde_json::to_value(rev)
