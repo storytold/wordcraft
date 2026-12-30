@@ -158,8 +158,9 @@ pub fn set_backend(backend: Option<Arc<dyn Backend>>) {
 /// for testing packs before they are published), which the font store reads itself. Returns
 /// whether there is a store folder. In the Flatpak, startup waits up to five seconds for each
 /// attempt to copy missing Language packs from the old private store into the shared one.
-/// The shared store's completion marker skips later attempts, including when there was nothing to
-/// copy. An interrupted attempt can resume on the next launch.
+/// An attempt needs the shared store mounted writable. The shared store's completion marker skips
+/// later attempts, including when there was nothing to copy. An interrupted attempt can resume on
+/// the next launch, without bringing back a pack it already handled.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn use_font_store(user: bool) -> bool {
     #[cfg(target_os = "linux")]
