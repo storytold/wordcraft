@@ -31,6 +31,11 @@ pub(crate) fn renamed_to(file: &str, family: &str) -> Vec<u8> {
 /// SarabunPSK: its typographic family (name ID 16) is [`FAMILY`] and its own family name (name
 /// ID 1, also its full and PostScript names) is `legacy`. The `name` table is rewritten at the end of the file.
 fn claimant_of_family(file: &str, legacy: &str) -> Vec<u8> {
+    claimant_with(file, legacy, &[])
+}
+
+/// [`claimant_of_family`] with more names: (Windows language id, name ID, name).
+fn claimant_with(file: &str, legacy: &str, extra: &[(u16, u16, &str)]) -> Vec<u8> {
     let mut data = renamed(file);
     let u16_at = |d: &[u8], at: usize| u16::from_be_bytes([d[at], d[at + 1]]);
     let u32_at = |d: &[u8], at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap());
@@ -56,6 +61,7 @@ fn claimant_of_family(file: &str, legacy: &str) -> Vec<u8> {
         r.4 = if r.0 == 1 { name.into_bytes() } else { utf16(&name) };
     }
     records.push((3, 1, 0x409, 16, utf16(FAMILY)));
+    records.extend(extra.iter().map(|(lang, id, name)| (3, 1, *lang, *id, utf16(name))));
     records.sort_by_key(|r| (r.0, r.1, r.2, r.3));
     let mut table = Vec::new();
     let mut store = Vec::new();
@@ -491,6 +497,47 @@ fn a_claimants_style_does_not_stand_in_for_the_familys_own() {
     let light = cataloged(FAMILY, "Sysfont Sans3 Light", None, &[]);
     assert!(!loaded(&other).can_style_fallback(&loaded(&own), &['A']) && !loaded(&own).can_style_fallback(&loaded(&other), &['A']));
     assert!(loaded(&light).can_style_fallback(&loaded(&own), &['A']) && loaded(&other).can_style_fallback(&loaded(&other), &['A']));
+}
+
+#[test]
+fn a_claimants_localized_name_shared_with_the_family_it_claims_is_its_own_too() {
+    // One localized name for the typographic family (name ID 16) and the font's own (name ID 1).
+    let file = claimant_with("SourceSans3-Regular.ttf", "Sysfont Othr3", &[(0x0804, 16, "测试宋体"), (0x0804, 1, "测试宋体")]);
+    let dir = font_dir("claimant-shared-name");
+    let own = [dir.join("Sysfont-Regular.ttf"), dir.join("Sub/Sysfont-Bold.TTF")];
+    std::fs::write(dir.join("0-claimant.ttf"), &file).unwrap();
+    // The family installed too: the name is the family's, and the claimant lists by its English one.
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert_eq!(db.localized_names("zh-hans"), [(FAMILY.to_string(), "测试宋体".to_string())]);
+    let list = db.families_in("zh-hans");
+    assert!(has(&list, "测试宋体") && has(&list, "Sysfont Othr3") && !has(&list, FAMILY), "{list:?}");
+    assert_eq!(db.face("测试宋体", "Regular").legacy_family, FAMILY);
+    // The claimant alone: the name is its own, in the list and in lookups.
+    for p in own {
+        std::fs::remove_file(p).unwrap();
+    }
+    let db = FontDb::with_font_dirs(vec![dir]);
+    assert!(db.has_family("测试宋体") && db.family_set().contains("测试宋体"));
+    assert_eq!(db.english_family("测试宋体").as_deref(), Some("Sysfont Othr3"));
+    assert_eq!(db.localized_names("zh-hans"), [("Sysfont Othr3".to_string(), "测试宋体".to_string())]);
+    let list = db.families_in("zh-hans");
+    assert!(has(&list, "测试宋体") && !has(&list, "Sysfont Othr3") && !has(&list, FAMILY), "{list:?}");
+    assert!(has(&db.families_in("en"), "Sysfont Othr3"));
+    assert_eq!(db.face("测试宋体", "Regular").legacy_family, "Sysfont Othr3");
+}
+
+#[test]
+fn a_fonts_localized_names_are_bounded_for_each_of_its_family_names() {
+    let names: Vec<String> = (0..100).map(|i| format!("测试{i}")).collect();
+    let extra: Vec<(u16, u16, &str)> = [16, 1].into_iter().flat_map(|id| names.iter().map(move |n| (0x0804, id, n.as_str()))).collect();
+    let data = claimant_with("SourceSans3-Regular.ttf", "Sysfont Othr3", &extra);
+    let local = font_faces(&skrifa::FontRef::new(&data).unwrap(), 0).remove(0).local;
+    for english in [FAMILY, "Sysfont Othr3"] {
+        assert_eq!(local.iter().filter(|n| n.english == english).count(), 64, "{english}");
+    }
+    // The same name twice for one family is one name.
+    let data = claimant_with("SourceSans3-Regular.ttf", "Sysfont Othr3", &[(0x0804, 1, "测试"), (0x0804, 1, "测试")]);
+    assert_eq!(font_faces(&skrifa::FontRef::new(&data).unwrap(), 0).remove(0).local.len(), 1);
 }
 
 #[test]

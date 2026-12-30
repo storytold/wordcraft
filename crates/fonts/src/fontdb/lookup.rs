@@ -82,7 +82,7 @@ impl FontDb {
     /// `face`'s family in another style, as [`FontDb::face`] finds it. A face claiming a family
     /// only by its typographic name (see `keep_own_faces`) takes the style from the family of its
     /// own name: TH SarabunIT๙'s Bold, not TH SarabunPSK's.
-    pub fn restyled(&self, face: &FontFace, style: &str) -> Arc<FontFace> {
+    pub(super) fn restyled(&self, face: &FontFace, style: &str) -> Arc<FontFace> {
         self.face(if owns_name(&face.legacy_family, &face.family) { &face.family } else { &face.legacy_family }, style)
     }
 
@@ -183,18 +183,23 @@ impl FontDb {
     /// [`FontDb::has_family`] without localized names: a loaded or installed face has `family`
     /// as its own typographic family, its legacy family name, or its full or PostScript name.
     pub(super) fn has_own_family(&self, family: &str) -> bool {
-        if self.read_faces().iter().any(|f| goes_by(f, family)) {
-            return true;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.read_catalog().iter().any(|c| {
+        self.read_faces().iter().any(|f| goes_by(f, family)) || self.is_cataloged(family)
+    }
+
+    /// The part of [`FontDb::has_own_family`] about installed faces.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_cataloged(&self, family: &str) -> bool {
+        self.read_catalog().iter().any(|c| {
             (c.family.eq_ignore_ascii_case(family) && owns_name(&c.legacy, family))
                 || c.legacy.eq_ignore_ascii_case(family)
                 || c.full_name.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(family))
                 || c.postscript.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(family))
-        }) {
-            return true;
-        }
+        })
+    }
+
+    /// Nothing is installed on wasm.
+    #[cfg(target_arch = "wasm32")]
+    fn is_cataloged(&self, _family: &str) -> bool {
         false
     }
 

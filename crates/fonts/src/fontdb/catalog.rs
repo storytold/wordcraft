@@ -113,12 +113,16 @@ impl FontDb {
 
     /// Every family's name in the interface language `lang` (`zh-hans`, `zh-hant`, `ja`…), as
     /// (English name, localized name) pairs: SimSun is 宋体 in Simplified Chinese. Families without
-    /// a name in that language are left out.
+    /// a name in that language are left out, as are those only a claimant names (see
+    /// `keep_own_faces`); a name of several families is the first one's, so it stands for one.
     pub fn localized_names(&self, lang: &str) -> Vec<(String, String)> {
+        let there = self.family_set();
         let mut v: Vec<(String, String)> = Vec::new();
         let mut add = |names: &[LocalName]| {
             for n in names.iter().filter(|n| name_language_matches(lang, &n.lang)) {
-                if !v.iter().any(|(e, _)| e.eq_ignore_ascii_case(&n.english)) {
+                if there.contains(&n.english.to_ascii_lowercase())
+                    && !v.iter().any(|(e, l)| e.eq_ignore_ascii_case(&n.english) || l.eq_ignore_ascii_case(&n.name))
+                {
                     v.push((n.english.clone(), n.name.clone()));
                 }
             }

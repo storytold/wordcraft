@@ -516,9 +516,12 @@ fn face_runs<'a>(
     let db = wordcraft_fonts::FontDb::global();
     let df_face_for = |df: &std::sync::Arc<wordcraft_fonts::FontFace>, covered: &[char]| {
         if bold {
-            let styled = db.restyled(df, "Bold");
-            if styled.can_style_fallback(df, covered) {
-                return FaceRef::of(&styled);
+            // By its own family name when its typographic family is another font's.
+            for family in [&df.family, &df.legacy_family] {
+                let styled = db.face(family, "Bold");
+                if styled.can_style_fallback(df, covered) {
+                    return FaceRef::of(&styled);
+                }
             }
         }
         FaceRef::of(df)
