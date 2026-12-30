@@ -120,6 +120,8 @@ struct Strings {
     /// Interface size's Auto entry label (`"Auto (200%)"`).
     auto_size: String,
     auto_percent: u16,
+    zoom_choices: Vec<(String, String)>,
+    zoom_id: String,
     languages: Vec<(String, String)>,
     units: Vec<(String, String)>,
     unit_id: String,
@@ -148,6 +150,36 @@ impl Strings {
         // The template keeps the percent sign outside its placeholder, so `fmt` isolates the number
         // without it and a right-to-left line draws "(%200)": the sign goes inside the isolate.
         let auto_size = crate::i18n::fmt(tl!("Auto ({percent}%)"), &[("percent", &drawn.to_string())]).replace("\u{2069}%", "%\u{2069}");
+
+        use wordcraft_doc::ZoomFit;
+
+        let mut zoom_choices: Vec<_> = [
+            ("document", tl!("Use document zoom")),
+            ("onePage", tl!("One Page")),
+            ("pageWidth", tl!("Page Width")),
+            ("textWidth", tl!("Text Width")),
+        ]
+        .into_iter()
+        .map(|(id, label)| (id.to_string(), label.to_string()))
+        .collect();
+        let zoom_presets = [75, 90, 100, 125, 150, 200];
+        zoom_choices.extend(zoom_presets.map(|percent| (percent.to_string(), format!("{percent}%"))));
+        let zoom_id = match app.session.prefs.default_zoom {
+            None => "document".to_string(),
+            Some(zoom) => match zoom.fit {
+                Some(ZoomFit::OnePage) => "onePage".to_string(),
+                Some(ZoomFit::PageWidth) => "pageWidth".to_string(),
+                Some(ZoomFit::TextWidth) => "textWidth".to_string(),
+                None => {
+                    let percent = zoom.percent;
+                    let key = percent.to_string();
+                    if !zoom_presets.contains(&percent) {
+                        zoom_choices.push((key.clone(), format!("{percent}%")));
+                    }
+                    key
+                }
+            },
+        };
 
         let system = crate::i18n::system_lang();
         let mut languages = vec![(AUTO.to_string(), crate::i18n::fmt(tl!("Automatic ({language})"), &[("language", system.name())]))];
@@ -193,6 +225,8 @@ impl Strings {
         Strings {
             auto_size,
             auto_percent: drawn,
+            zoom_choices,
+            zoom_id,
             languages,
             units,
             unit_id,
@@ -296,6 +330,8 @@ impl<'a> OptionsModel<'a> {
                 ("advanced.insertKeyOvertype", Bool(prefs.insert_key_overtype)),
                 ("advanced.overtype", Bool(prefs.overtype)),
                 ("advanced.alignmentGuides", Bool(ui.alignment_guides)),
+                ("advanced.defaultZoom", Choice("document".to_string())),
+                ("advanced.overrideDocumentZoom", Bool(false)),
                 ("advanced.recentCount", Int(ui.recent_shown() as i64)),
                 ("advanced.units", Choice("auto".to_string())),
                 ("advanced.region", Choice("auto".to_string())),
@@ -453,6 +489,10 @@ impl PreferencesModel for OptionsModel<'_> {
                         custom("proofing.customDictionary", tl!("Custom dictionary")),
                     ],
                 ),
+                GroupSpec::new(
+                    Some(tl!("Your languages")),
+                    vec![custom("proofing.yourLanguages", tl!("Your languages")).keywords(tl!("Proofing language"))],
+                ),
             ],
         );
 
@@ -559,7 +599,18 @@ impl PreferencesModel for OptionsModel<'_> {
             ],
         );
 
-        let display_group = vec![
+        let mut display_group = vec![
+            RowSpec::new("advanced.defaultZoom", tl!("Default document zoom:"), RowKind::choice(&s.zoom_id, owned(&s.zoom_choices)))
+                .help(tl!("Applies to new and opened documents. Saved document zoom takes priority unless you override it.")),
+        ];
+        if let Some(zoom) = prefs.default_zoom.filter(|zoom| zoom.fit.is_none()) {
+            display_group.push(RowSpec::new("advanced.zoomPercent", tl!("Zoom"), RowKind::int(i64::from(zoom.percent), 10..=500).unit_text("%")));
+        }
+        display_group.push(
+            b("advanced.overrideDocumentZoom", tl!("Override zoom saved in documents"), prefs.override_document_zoom)
+                .enabled(prefs.default_zoom.is_some()),
+        );
+        display_group.extend([
             RowSpec::new(
                 "advanced.recentCount",
                 tl!("Recent documents to show:"),
@@ -568,7 +619,7 @@ impl PreferencesModel for OptionsModel<'_> {
             RowSpec::new("advanced.units", tl!("Measurement units:"), RowKind::choice(&s.unit_id, owned(&s.units))),
             RowSpec::new("advanced.region", tl!("Region:"), RowKind::choice(&s.region_id, owned(&s.regions))),
             b("advanced.keytips", tl!("Show KeyTips (Alt or F10)"), app.ui.keytips_enabled),
-        ];
+        ]);
 
         let mut groups = vec![
             GroupSpec::new(
@@ -726,6 +777,12 @@ impl PreferencesModel for OptionsModel<'_> {
             ("advanced.insertKeyOvertype", Bool(v)) => self.options(json!({"insertKeyOvertype": v})),
             ("advanced.overtype", Bool(v)) => self.options(json!({"overtype": v})),
             ("advanced.alignmentGuides", Bool(v)) => self.run("ui.alignmentGuides", json!({"value": v})),
+            ("advanced.defaultZoom", Choice(c)) => {
+                let zoom = c.parse::<u32>().map_or_else(|_| json!(c), |percent| json!(percent));
+                self.options(json!({"defaultZoom": zoom}));
+            }
+            ("advanced.zoomPercent", Int(percent)) => self.options(json!({"defaultZoom": percent})),
+            ("advanced.overrideDocumentZoom", Bool(v)) => self.options(json!({"overrideDocumentZoom": v})),
             ("advanced.recentCount", Int(n)) => self.app.ui.recent_count = n.clamp(0, crate::MAX_RECENT as i64) as _,
             ("advanced.units", Choice(c)) => self.options(json!({"units": c})),
             ("advanced.region", Choice(c)) => self.options(json!({"region": c})),
@@ -764,8 +821,12 @@ impl PreferencesModel for OptionsModel<'_> {
                 false
             }
             // PLAN: assumed `your_languages(app: &mut WordApp, ui: &mut Ui)` (chrome-w12)
-            "language.yourLanguages" => {
-                crate::language_packs::your_languages(self.app, ui);
+            "proofing.yourLanguages" | "language.yourLanguages" => {
+                if key == "proofing.yourLanguages" {
+                    built_in_proofing(ui);
+                }
+                // A search can show both pages' controls in one pass.
+                ui.push_id(key, |ui| crate::language_packs::your_languages(self.app, ui));
                 false
             }
             "language.dictionaryFiles" => {
@@ -1051,6 +1112,24 @@ impl OptionsModel<'_> {
         });
         changed
     }
+}
+
+/// #8053: the language table follows the default, document and installed
+/// packs. Also show the built-in data, including English variants not in use.
+fn built_in_proofing(ui: &mut Ui) {
+    use wordcraft_engine::proof::{ProofLang, packs::embedded_locales};
+    let mut names: Vec<_> = crate::ribbon::PROOFING_LANGUAGES
+        .iter()
+        .filter(|(tag, _)| ProofLang::from_tag(Some(tag)).is_english())
+        .map(|(tag, _)| crate::ribbon::display_name(Some(tag)))
+        .collect();
+    for locale in embedded_locales() {
+        if !ProofLang::from_tag(Some(locale)).is_english() {
+            names.push(crate::ribbon::display_name(Some(locale)));
+        }
+    }
+    let line = crate::i18n::fmt(tl!("Built-in language data: {languages}"), &[("languages", &names.join(", "))]);
+    Text::new(line).show(ui);
 }
 
 /// The dictionary each language found (#1063): its file, "no dictionary found", or why the file

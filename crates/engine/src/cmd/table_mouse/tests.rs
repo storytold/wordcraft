@@ -746,6 +746,44 @@ fn a_selection_into_a_table_shades_its_rows_whole_cells() {
     assert_eq!(selection_rects(&l, &s.doc, &start, &end, 0), l.selection_rects(&s.doc, &start, &end, 0));
 }
 
+/// #11797: a selection in one cell can still take whole rows of a nested table.
+#[test]
+fn a_selection_between_paragraphs_in_a_cell_shades_the_nested_table() {
+    let mut s = table_session(1, 1);
+    let start = cell_pos(&s, 0, 0);
+    let mut nested = Table::new(1, 2, 200.0);
+    nested.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("inside", Default::default()))];
+    let table = table_path(&s);
+    s.doc.table_mut(StoryRef::Body, &table).unwrap().rows[0].cells[0].blocks = vec![
+        wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("before", Default::default())),
+        std::sync::Arc::new(wordcraft_doc::Block::Table(nested)),
+        wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("after", Default::default())),
+    ];
+    let end = Pos::new(StoryRef::Body, start.path.with_last(2), 3);
+    let layout = s.layout();
+    let inner = start.path.with_last(1);
+    let shaded = selection_rects(&layout, &s.doc, &start, &end, 0);
+    // Both tables have a cell at row 0, column 0. Match the table path as well.
+    let cells = |path: &Path| {
+        layout.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Placed::Cell { table, rect, .. } if table == path => Some(*rect),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let inside = cells(&inner);
+    let outside = cells(&table);
+    assert_eq!(inside.len(), 2);
+    assert_eq!(outside.len(), 1);
+    assert!(inside.iter().all(|rect| shaded.contains(&(0, *rect))), "both inner cells, including the empty one");
+    assert!(!shaded.contains(&(0, outside[0])), "the outer cell is only partly selected");
+    let local = Pos { off: 4, ..start.clone() };
+    assert_eq!(selection_rects(&layout, &s.doc, &start, &local, 0), layout.selection_rects(&s.doc, &start, &local, 0));
+}
+
 /// Clicks away from the areas, and hostile numbers: an error and no change, never a panic.
 #[test]
 fn misses_and_hostile_params_change_nothing() {

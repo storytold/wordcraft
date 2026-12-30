@@ -42,6 +42,11 @@ fn numbering() -> String {
     for i in 0..schemes.len() {
         out.push_str(&format!(r#"<w:num w:numId="{}"><w:abstractNumId w:val="{i}"/></w:num>"#, i + 1));
     }
+    // A second instance of scheme 1 whose level 2 template differs from the abstract list's.
+    out.push_str(&format!(
+        r#"<w:num w:numId="7"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="1">{}</w:lvlOverride></w:num>"#,
+        lvl(1, "decimal", "%2.")
+    ));
     out + "</w:numbering>"
 }
 
@@ -290,6 +295,26 @@ fn numeric_refs_in_headers_use_the_body_target_number() {
     assert_eq!(result, "1(a)");
 }
 
+/// A parent's period separates its number from the literal prefix of a child label.
+#[test]
+fn full_context_keeps_the_parent_period_before_a_prefixed_child() {
+    let mut s = open(
+        &[
+            para(Some((1, 0)), &text("First")),
+            para(Some((1, 0)), &text("Second")),
+            para(Some((1, 1)), &marked("_Target", 69, "Target")),
+            para(None, &field(r"REF _Target \w", "STALE")),
+            para(None, &field(r"REF _Target \n", "STALE")),
+        ]
+        .concat(),
+    );
+    let abs = std::sync::Arc::make_mut(&mut s.doc.numbering).abstracts.iter_mut().find(|a| a.id == 0).unwrap();
+    abs.levels[1].text = "Item %2".into();
+    s.run("references.updateFields", &json!({"all":true})).unwrap();
+    let got: Vec<_> = fields(&s).into_iter().map(|(_, s)| s).collect();
+    assert_eq!(got, ["2.Item 1", "Item 1"]);
+}
+
 /// Separate bare numeric level labels cannot be concatenated without inventing a delimiter.
 #[test]
 fn ambiguous_numeric_label_join_keeps_the_cached_full_context() {
@@ -309,6 +334,69 @@ fn ambiguous_numeric_label_join_keeps_the_cached_full_context() {
     s.run("references.updateFields", &json!({"all":true})).unwrap();
     let got: Vec<_> = fields(&s).into_iter().map(|(_, s)| s).collect();
     assert_eq!(got, ["1.1.1", "1"]);
+}
+
+/// A parent's period does not separate it from a bare numeric child label.
+#[test]
+fn parent_period_does_not_join_a_bare_numeric_child() {
+    let mut s = open(
+        &[
+            para(Some((1, 0)), &text("First")),
+            para(Some((1, 0)), &text("Second")),
+            para(Some((1, 1)), &marked("_Target", 69, "Target")),
+            para(None, &field(r"REF _Target \w", "STALE")),
+            para(None, &field(r"REF _Target \n", "STALE")),
+        ]
+        .concat(),
+    );
+    let abs = std::sync::Arc::make_mut(&mut s.doc.numbering).abstracts.iter_mut().find(|a| a.id == 0).unwrap();
+    abs.levels[1].text = "%2".into();
+    s.run("references.updateFields", &json!({"all":true})).unwrap();
+    let got: Vec<_> = fields(&s).into_iter().map(|(_, s)| s).collect();
+    assert_eq!(got, ["STALE", "1"]);
+}
+
+/// The prefix test follows the template that rendered the cached ancestor label, even when another
+/// instance of the same abstract list overrides that level.
+#[test]
+fn prefix_follows_the_template_that_rendered_the_ancestor_label() {
+    let mut s = open(
+        &[
+            para(Some((1, 0)), &text("First")),
+            para(Some((1, 0)), &text("Second")),
+            para(Some((1, 1)), &text("Item")),
+            para(Some((7, 2)), &marked("_Target", 69, "Target")),
+            para(None, &field(r"REF _Target \w", "STALE")),
+        ]
+        .concat(),
+    );
+    let abs = std::sync::Arc::make_mut(&mut s.doc.numbering).abstracts.iter_mut().find(|a| a.id == 0).unwrap();
+    abs.levels[1].text = "Item %2.".into();
+    s.run("references.updateFields", &json!({"all":true})).unwrap();
+    let got: Vec<_> = fields(&s).into_iter().map(|(_, s)| s).collect();
+    assert_eq!(got, ["2.Item 1(a)"]);
+}
+
+/// An empty level label between a parent and a prefixed child adds nothing and does not hide the
+/// child's literal prefix.
+#[test]
+fn empty_middle_label_keeps_the_prefixed_child_context() {
+    let mut s = open(
+        &[
+            para(Some((1, 0)), &text("First")),
+            para(Some((1, 0)), &text("Second")),
+            para(Some((1, 1)), &text("Middle")),
+            para(Some((1, 2)), &marked("_Target", 69, "Target")),
+            para(None, &field(r"REF _Target \w", "STALE")),
+        ]
+        .concat(),
+    );
+    let abs = std::sync::Arc::make_mut(&mut s.doc.numbering).abstracts.iter_mut().find(|a| a.id == 0).unwrap();
+    abs.levels[1].text = String::new();
+    abs.levels[2].text = "Item %3".into();
+    s.run("references.updateFields", &json!({"all":true})).unwrap();
+    let got: Vec<_> = fields(&s).into_iter().map(|(_, s)| s).collect();
+    assert_eq!(got, ["2.Item a"]);
 }
 
 /// Reusing the lookup keeps the first body bookmark even with duplicate names and many updates.
