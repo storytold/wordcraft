@@ -966,6 +966,53 @@ fn the_alignment_buttons_mark_the_paragraph_as_seen_on_the_page() {
     }
 }
 
+/// The bar's row mirrors in a right-to-left interface, but Align Left, Center and Align Right keep
+/// their physical order, with Justify at the reading end.
+#[test]
+fn the_alignment_buttons_keep_left_on_left_in_a_right_to_left_interface() {
+    for (interface_rtl, paragraph_rtl) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Text")), Default::default());
+        a.run("select.all", json!({})).unwrap();
+        if paragraph_rtl {
+            a.run("para.rtl", json!({})).unwrap();
+        }
+        // The bar writes in the interface fonts, which take effect the frame after they are set.
+        let mut fonts = false;
+        let mut h = crate::test_harness::builder().with_size(Vec2::new(500.0, 200.0)).build_ui_state(
+            move |ui, app: &mut WordApp| {
+                if !fonts {
+                    fonts = true;
+                    return;
+                }
+                let ctx = ui.ctx().clone();
+                ctx.global_style_mut(|s| s.right_to_left = interface_rtl);
+                egui::Area::new(egui::Id::unique("mini_align_order_probe")).fixed_pos(pos2(10.0, 10.0)).show(&ctx, |ui| {
+                    let direction = if interface_rtl { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr };
+                    with_env(ui, |o| o.direction = Some(direction), |ui| members(app, ui, true));
+                });
+                ctx.global_style_mut(|s| s.right_to_left = false);
+            },
+            a,
+        );
+        steps(&mut h);
+        let case = format!("interface_rtl={interface_rtl}, paragraph_rtl={paragraph_rtl}");
+        let [left, center, right, justify] = ["Align Left", "Center", "Align Right", "Justify"].map(|label| h.get_by_label(label).rect());
+        assert!(
+            left.center().x < center.center().x && center.center().x < right.center().x,
+            "{case}: left {left:?}, center {center:?}, right {right:?}"
+        );
+        if interface_rtl {
+            assert!(justify.center().x < left.center().x, "{case}: Justify {justify:?} sits left of Align Left {left:?}");
+        } else {
+            assert!(right.center().x < justify.center().x, "{case}: Justify {justify:?} sits right of Align Right {right:?}");
+        }
+        let toggled = |label: &str| h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+        let (lit, unlit) = if paragraph_rtl { ("Align Right", "Align Left") } else { ("Align Left", "Align Right") };
+        assert!(toggled(lit), "{case}: {lit} is marked");
+        assert!(!toggled(unlit), "{case}: {unlit} is not marked");
+    }
+}
+
 /// After a click on a member no preview shows until the pointer leaves it: a toggle would
 /// otherwise preview its other state under the pointer and look as if it flashed.
 #[test]

@@ -11,7 +11,7 @@ use craft::ui::contract::{Bind, Entry, Gap, Hover, Props, Show as _, ShowContain
 use craft::ui::display::Divider;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::pickers::ComboBox;
-use craft::ui::runtime::env::{Label, with_env};
+use craft::ui::runtime::env::{Env, Label, with_env};
 use egui::{Rect, Ui, pos2};
 use serde_json::{Value, json};
 
@@ -295,12 +295,17 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                     let _ = Divider::vertical().show(ui);
 
                     use wordcraft_doc::Align as A;
-                    for (id, icon, a) in [
+                    let mut entries = [
                         ("para.alignLeft", "alignLeft", A::Left),
                         ("para.alignCenter", "alignCenter", A::Center),
                         ("para.alignRight", "alignRight", A::Right),
                         ("para.justify", "justify", A::Justify),
-                    ] {
+                    ];
+                    // The row mirrors in RTL. Keep the physical order of left, center and right.
+                    if Env::of(ui).direction.is_rtl() {
+                        entries[..3].reverse();
+                    }
+                    for (id, icon, a) in entries {
                         toggle(ui, app, id, icon, align == a, preview);
                     }
                 });

@@ -1,0 +1,1 @@
+- 2026-12-29 In an RTL interface, the floating mini toolbar's alignment buttons keep their physical left-to-right meaning (Align Left, Center, Align Right) with Justify at the reading end, as on the Home ribbon; LTR order is unchanged.
