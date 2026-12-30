@@ -282,3 +282,42 @@ fn normal_inline_table_paint_order_is_unchanged() {
         page.items.iter().position(|it| matches!(it, Placed::Fill { color, .. } if *color == PARA_SHADE)).expect("after paragraph shading");
     assert!(*tbl_items.last().unwrap() < after_fill, "normal table stays in body order before following paragraph");
 }
+
+#[test]
+fn matching_paragraph_shading_stays_with_the_floating_cell_above_a_body_border() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Above\nBeside");
+    let above = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    above.props.indent_right = Some(468.0 - 150.0);
+    above.props.shading = Some(PARA_SHADE);
+    above.props.space_after = Some(0.0);
+    let beside = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    beside.props.space_before = Some(0.0);
+    beside.props.space_after = Some(0.0);
+    beside.props.borders = Some(Borders { bottom: Some(Border::single(1.0)), ..Default::default() });
+
+    // The cell paragraph starts where the equally wide, equally shaded body paragraph ends.
+    let mut t = Table::new(1, 1, 150.0);
+    t.props.style = None;
+    t.props.fixed = true;
+    t.props.cell_margins = Some([0.0; 4]);
+    t.props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: [9.0, 0.0, 9.0, 0.0], ..Default::default() });
+    let mut p = Paragraph::with_text("First\nSecond", Default::default());
+    p.props.space_before = Some(0.0);
+    p.props.space_after = Some(0.0);
+    p.props.shading = Some(PARA_SHADE);
+    t.rows[0].cells[0].blocks = vec![para_block(p)];
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let cell = table_area(page, 1);
+    let border = page
+        .items
+        .iter()
+        .position(|it| matches!(it, Placed::Rule { x0, x1, y0, .. } if *x0 < cell.right() && *x1 > cell.x && *y0 > cell.y && *y0 < cell.bottom()));
+    let border = border.expect("the body paragraph's border crosses the cell");
+    let fill = page.items.iter().position(|it| matches!(it, Placed::Fill { rect, color } if *color == PARA_SHADE && rect.intersects(&cell)));
+    assert!(fill.is_some_and(|k| k > border), "cell shading {fill:?} must cover body border {border}");
+    assert_reading_permutation(page);
+}
