@@ -89,7 +89,19 @@ pub(super) fn direction(s: &mut Session, v: &Value, rtl: bool) -> CmdResult {
 }
 
 pub(super) fn tog(s: &mut Session, v: &Value, get: fn(&wordcraft_doc::resolve::ResolvedPara) -> bool, set: fn(&mut ParaProps, bool)) -> CmdResult {
-    let on = p::bool(v, "value").unwrap_or_else(|| !get(&cur(s)));
+    let on = if let Some(value) = p::bool(v, "value") {
+        value
+    } else {
+        // Read the focus end of the paragraphs fmt will change. An empty last cell belongs
+        // to a selected column, even though a text range ending at offset zero stops short.
+        let paths = crate::cmd::selected_paths(s);
+        let end = if s.sel.focus < s.sel.anchor { paths.first() } else { paths.last() };
+        let Some(path) = end else { return sel_result(s) };
+        let story = s.sel.focus.story;
+        let para = s.doc.para(story, path).ok_or_else(|| wordcraft_doc::DocError::BadPath(path.to_string()))?;
+        let table = table_style_para(&s.doc, story, path);
+        !get(&s.doc.styles.resolve_para_in(&para.props, table.as_ref()))
+    };
     fmt(s, &|p| set(p, on))
 }
 

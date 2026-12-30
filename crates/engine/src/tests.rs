@@ -6427,6 +6427,69 @@ fn line_and_page_break_toggles_read_the_selected_paragraphs_effective_setting() 
 }
 
 #[test]
+fn keep_with_next_reads_the_selected_column_even_when_its_last_cell_is_empty() {
+    for last in ["C", ""] {
+        let mut s = typed_table(2, &["A", "B", last, "D"]);
+        let table = s.sel.focus.path.0[0];
+        run(&mut s, "caret.set", json!({"pos": cell_at(table, 0, 0)}));
+        run(&mut s, "table.selectColumn", json!({}));
+        let selection = s.sel.clone();
+        let before = s.doc.body[table as usize].clone();
+        run(&mut s, "para.keepNext", json!({"value": true}));
+        run(&mut s, "para.keepNext", json!({}));
+        assert_eq!(s.sel, selection);
+        assert_eq!(cells(&s), Some(((0, 1), (0, 0))));
+        let after = s.doc.body[table as usize].as_table().unwrap();
+        for (row, old) in after.rows.iter().zip(&before.as_table().unwrap().rows) {
+            assert_eq!(row.cells[0].blocks[0].as_para().unwrap().props.keep_next, Some(false), "last cell: {last:?}");
+            assert_eq!(row.cells[1], old.cells[1]);
+        }
+    }
+}
+
+#[test]
+fn widow_control_toggles_the_table_setting_then_the_direct_override() {
+    use wordcraft_doc::{Style, StyleKind};
+    for table in [false, true] {
+        let mut doc = wordcraft_doc::Document::new();
+        doc.settings.compat_mode = Some(15);
+        let styles = Arc::make_mut(&mut doc.styles);
+        styles.default_para.widow_control = Some(!table);
+        let mut style = Style { id: "CellDefault".into(), name: "CellDefault".into(), kind: StyleKind::Table, ..Default::default() };
+        style.para.widow_control = Some(table);
+        styles.upsert(style);
+        let mut s = Session::new(doc);
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 2, "style": "CellDefault"}));
+        run(&mut s, "text.insert", json!({"text": "A"}));
+        let at = s.sel.focus.clone();
+        let widow = |s: &mut Session| s.layout().para_props_at(&at, 0).unwrap().widow_control;
+        assert_eq!(widow(&mut s), table);
+        run(&mut s, "para.widowControl", json!({}));
+        assert_eq!(widow(&mut s), !table);
+        run(&mut s, "para.widowControl", json!({"value": !table}));
+        assert_eq!(widow(&mut s), !table);
+        run(&mut s, "para.widowControl", json!({}));
+        assert_eq!(widow(&mut s), table);
+    }
+}
+
+#[test]
+fn keep_with_next_follows_the_focus_end_of_a_mixed_range() {
+    for reverse in [false, true] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "Heading\nBody\nAfter"}));
+        let (a, b) = (Pos::body(0, 0), Pos::body(2, 0));
+        run(&mut s, "caret.set", json!({"pos": a}));
+        run(&mut s, "para.heading1", json!({}));
+        let (anchor, focus) = if reverse { (b, a) } else { (a, b) };
+        run(&mut s, "select.range", json!({"anchor": anchor, "focus": focus}));
+        run(&mut s, "para.keepNext", json!({}));
+        let settings = [0, 1, 2].map(|i| s.doc.para_at(&Pos::body(i, 0)).unwrap().props.keep_next);
+        assert_eq!(settings, [Some(!reverse), Some(!reverse), None]);
+    }
+}
+
+#[test]
 fn line_and_page_break_toggles_take_an_explicit_value() {
     // #967: a script sets keep with next on a heading and clears it on the paragraph after,
     // which inherits it through Enter, without tracking the toggle state.
