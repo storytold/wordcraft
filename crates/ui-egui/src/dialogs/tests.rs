@@ -1466,12 +1466,26 @@ fn dismissing_the_size_list_keeps_mixed_font_sizes() {
     // A mixed selection has no smaller preset. Down must not apply the numeric minimum.
     open_named(&mut h, "font", json!({}));
     h.run_steps(2);
+    // Check the tree in the action frame, before a later repaint can hide a stale value.
+    let assert_blank = |h: &egui_kittest::Harness<'_, WordApp>| {
+        let field = h.get_by_role_and_label(Role::SpinButton, "Size:");
+        assert_eq!(fields_of(h.state(), "font").get("size"), Some(&Json::Null));
+        assert_eq!(field.accesskit_node().numeric_value(), None);
+        assert!(field.accesskit_node().data().supports_action(egui::accesskit::Action::Decrement));
+    };
+    assert_blank(&h);
+    h.get_by_role_and_label(Role::SpinButton, "Size:").decrement_accesskit();
+    h.step();
+    assert_blank(&h);
     h.get_by_role_and_label(Role::SpinButton, "Size:").click();
     h.run_steps(2);
     for key in [Key::ArrowDown, Key::PageDown] {
-        h.key_press(key);
-        h.run_steps(2);
-        assert_eq!(fields_of(h.state(), "font").get("size"), Some(&Json::Null), "{key:?} from blank");
+        h.key_down(key);
+        h.step();
+        assert_blank(&h);
+        h.key_up(key);
+        h.step();
+        assert_blank(&h);
     }
     // A held key can deliver more than one decrement in the same frame.
     for pressed in [true, true, false] {

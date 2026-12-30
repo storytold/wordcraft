@@ -12,6 +12,7 @@ use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::FormCx;
 use craft::ui::runtime::env::{Label, UnitKind, WheelScope, with_env};
+use craft::ui::runtime::frame;
 use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
 use craft::ui::style::SurfaceKind;
 use craft::ui::text::{NumberField, NumberPick};
@@ -488,6 +489,12 @@ fn size_field(ui: &mut Ui, size: &mut Option<f64>) {
                     .any(|event| matches!(event, craft::behavior::EditEvent::Set { before, .. } if before.same() == Some(&None)))
             {
                 *size = None;
+                // The field already exposed 1 pt to AccessKit. Rebuild the tree before this frame is shown.
+                if frame::discardable(ui.ctx()) {
+                    frame::discard_pass(ui.ctx(), "the font size stayed blank after a decrement");
+                } else {
+                    frame::request_repaint(ui.ctx());
+                }
             }
         },
     );
