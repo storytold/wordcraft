@@ -82,14 +82,16 @@ fn comment_export_discovery_scales_with_unrelated_markers() {
 
 #[test]
 fn a_quote_stops_growing_at_its_limit_whatever_follows() {
-    let mut quote = String::new();
+    let mut quote = (String::new(), 0);
     for _ in 0..(MAX_QUOTE * 3) {
         push_quote(&mut quote, ' ');
     }
-    assert_eq!(quote.chars().count(), MAX_QUOTE + 1, "one past the limit is kept for the cut");
-    let mut wide = String::new();
+    assert_eq!(quote.0.chars().count(), MAX_QUOTE + 1, "one past the limit is kept for the cut");
+    assert_eq!(quote.1, MAX_QUOTE + 1, "the kept length is the text's");
+    let mut wide = (String::new(), 0);
     for _ in 0..(MAX_QUOTE * 3) {
         push_quote(&mut wide, 'é');
     }
-    assert_eq!(wide.chars().count(), MAX_QUOTE + 1);
+    assert_eq!(wide.0.chars().count(), MAX_QUOTE + 1);
+    assert_eq!(wide.1, MAX_QUOTE + 1);
 }
