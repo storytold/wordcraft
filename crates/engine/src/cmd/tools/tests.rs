@@ -1,5 +1,7 @@
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod compare_endpoints;
 mod compare_stage0;
 mod compare_tracked_deletions;
 

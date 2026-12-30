@@ -2,6 +2,8 @@
 
 > **Last updated:** 2026-12-15 · DOCX preserves the surviving paragraph mark's formatting change after a tracked join (#10893).
 
+> **Compare tests** · 2026-12-30 · After reopening the comparison DOCX, Accept All and Reject All are checked against the inputs for text, bold spans, cell paths, text boxes, section boundaries and default header and footer references (#11795).
+
 > **2026-12-06 tracked changes update:** WordCraft JSON documents retain the author of tracked cell merges in earlier formatting when their tables are pasted into another document (#9867).
 
 > **2026-11-08:** `wordcraft-cli convert --strict` refuses a PDF or PNG that would draw an empty box for a character or leave out a picture, including those a DOCX names outside the file or not at all (#6005); never fetched.
@@ -360,6 +362,7 @@ The file.save command restores the save metadata when the output does not become
 
 ## Revision history
 
+> 2026-12-30 · Added Compare tests for both outcomes in memory and after a DOCX round trip (#11795).
 > 2026-12-25 · PDF and plain-text exports preserve the active document’s last save time and revision (#12013).
 
 > 2026-12-15 · Accepting a deleted break or rejecting an inserted break keeps the following mark's current formatting, prior formatting and author through DOCX save and reopen. When both marks carry changes, the removed mark's change goes with it (#10893).
