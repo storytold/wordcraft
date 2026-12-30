@@ -121,10 +121,10 @@ pub(crate) struct BackstageState {
 }
 
 impl BackstageState {
-    /// Forgets every error message, so none comes back when File is opened next time.
+    /// Forgets every error message that is news only while File is open, so none comes back when File
+    /// is opened next time. The Recent list's warning stays until a save works (`home::error_lines`).
     pub(crate) fn clear_errors(&mut self) {
         self.open_error = None;
-        self.recent_save_error = None;
         self.browse_error = None;
         self.save_as_error = None;
         self.personal_error = None;

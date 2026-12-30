@@ -742,12 +742,12 @@ fn the_recent_list_has_a_clear_all_button_of_its_own() {
     }
 }
 
-/// A failed save of the Recent list shows on the page until the store's own retry works; another
-/// error on the page stays.
-#[test]
-fn the_recent_save_warning_goes_when_a_retried_save_works() {
+/// File › Open after Clear All could not save the Recent list: the page with its warning, the
+/// warning's text, and the settings folder with the folder that stands where its file goes (taking
+/// that one away lets the store's own retry work).
+fn recent_clear_not_saved(tag: &str) -> (egui_kittest::Harness<'static, WordApp>, String, std::path::PathBuf, std::path::PathBuf) {
     use craft::settings::{Location, OpenOptions, SettingsStore, SharedSettings};
-    let dir = std::env::temp_dir().join(format!("wc-recent-save-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("wc-recent-save-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let options = OpenOptions::new(Location::Dir(dir.clone())).debounce(std::time::Duration::ZERO);
     let (store, _) = SettingsStore::<crate::prefs::Prefs>::open_with(options);
@@ -761,17 +761,49 @@ fn the_recent_save_warning_goes_when_a_retried_save_works() {
     h.run_steps(4);
     let warning = h.state().backstage_state.recent_save_error.clone().expect("the failed save is kept");
     h.get_by_label(warning.as_str());
-    h.state_mut().backstage_state.open_error = Some("Another error".into());
+    (h, warning, dir, config)
+}
 
-    std::fs::remove_dir(&config).unwrap();
+/// Runs the page until the store's retry has ended the Recent list's warning, for half a minute at most.
+fn wait_for_the_retried_save(h: &mut egui_kittest::Harness<'static, WordApp>) {
     let started = std::time::Instant::now();
     while h.state().backstage_state.recent_save_error.is_some() && started.elapsed() < std::time::Duration::from_secs(30) {
         std::thread::sleep(std::time::Duration::from_millis(100));
         h.run_steps(2);
     }
     h.run_steps(2);
+}
+
+/// A failed save of the Recent list shows on the page until the store's own retry works; another
+/// error on the page stays.
+#[test]
+fn the_recent_save_warning_goes_when_a_retried_save_works() {
+    let (mut h, warning, dir, config) = recent_clear_not_saved("retry");
+    h.state_mut().backstage_state.open_error = Some("Another error".into());
+
+    std::fs::remove_dir(&config).unwrap();
+    wait_for_the_retried_save(&mut h);
     assert!(h.query_by_label(warning.as_str()).is_none(), "the retried save ends the warning");
     h.get_by_label("Another error");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Recent list is still not saved when File is closed and opened again, so its warning is
+/// still there, unlike an error that was news only while File was open. It goes once a save works.
+#[test]
+fn the_recent_save_warning_is_still_there_when_file_is_opened_again() {
+    let (mut h, warning, dir, config) = recent_clear_not_saved("reopen");
+    h.state_mut().backstage_state.open_error = Some("Another error".into());
+    h.state_mut().run("ui.backstage", json!({"value": false})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "open"})).unwrap();
+    h.run_steps(3);
+    h.get_by_label(warning.as_str());
+    assert!(h.query_by_label("Another error").is_none(), "the other error went when File closed");
+
+    std::fs::remove_dir(&config).unwrap();
+    wait_for_the_retried_save(&mut h);
+    assert!(h.query_by_label(warning.as_str()).is_none(), "the retried save ends the warning");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
