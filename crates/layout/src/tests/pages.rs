@@ -270,6 +270,54 @@ fn moving_a_footnote_reference_updates_page_fields_in_the_continuation() {
 }
 
 #[test]
+fn moving_a_footnote_reference_past_a_list_item_updates_the_number_in_the_continuation() {
+    let line = |height, new_page| {
+        let mut p = Paragraph::with_text("Text", Default::default());
+        p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(height));
+        p.props.space_after = Some(0.0);
+        p.props.page_break_before = Some(new_page);
+        p
+    };
+    let mut doc = Document::new();
+    let num = Arc::make_mut(&mut doc.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    let item = |height, new_page| {
+        let mut p = line(height, new_page);
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        para_block(p)
+    };
+    doc.last_section.page_h = doc.last_section.margin_top + 200.0 + doc.last_section.margin_bottom;
+    doc.body = vec![para_block(line(140.0, false)), item(60.0, true), para_block(line(20.0, true)), para_block(line(20.0, false))];
+    // The last line of the note counts in the same list as the item in the body.
+    let mut note: Vec<_> = (0..9).map(|_| para_block(line(20.0, false))).collect();
+    note.push(item(20.0, false));
+    let id = doc.add_part(PartKind::Footnote, note);
+    let reference = InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: "*".into() };
+    doc.insert_object(&Pos::body(0, 0), reference.clone(), &Default::default()).unwrap();
+    let opts = LayoutOptions { incremental: true, ..Default::default() };
+    let mut cache = LayoutCache::new();
+    let before = layout(&doc, &mut cache, &opts);
+
+    // The reference moves from before the item to inside it. The same lines wait at the top of
+    // page three and the list has counted as far, but the note's number has changed.
+    doc.body[0] = para_block(line(140.0, false));
+    doc.body[1] = item(20.0, true);
+    doc.insert_object(&Pos::body(1, 0), reference, &Default::default()).unwrap();
+    let updated = layout(&doc, &mut cache, &opts);
+    let full = lay(&doc);
+    let numbers = |l: &DocLayout| -> Vec<String> {
+        let label = |it: &Placed| match it {
+            Placed::Lines { story: StoryRef::Part(p), para, .. } if *p == id => para.label.as_ref().map(|l| l.text.clone()),
+            _ => None,
+        };
+        l.pages[2].items.iter().filter_map(label).collect()
+    };
+    assert_eq!(numbers(&full).len(), 1);
+    assert_ne!(numbers(&before), numbers(&full));
+    assert_eq!(numbers(&updated), numbers(&full));
+    assert_eq!(format!("{:?}", updated.pages), format!("{:?}", full.pages));
+}
+
+#[test]
 fn caret_in_a_continued_footnote_is_found_on_its_page() {
     crate::test_fonts();
     // #457: one long footnote paragraph split over pages 1 and 2.

@@ -22,7 +22,7 @@ use super::notes::NoteBox;
 use super::page::PageBuilder;
 use super::pass::Snap;
 use super::placed::Placed;
-use super::{HideDeleted, LayoutCache, LayoutOptions, Page, Path, StoryRef, TypingWord};
+use super::{HideDeleted, LayoutCache, LayoutOptions, Page, ParaLayout, Path, StoryRef, TypingWord};
 
 /// Blocks between marks when no page begins (a reflowed document is one page).
 const EVERY: usize = 24;
@@ -375,12 +375,16 @@ fn same(m: &Mark, pb: &PageBuilder, ctx: &Ctx) -> bool {
 
 /// The same notes waiting for the foot of the page.
 fn notes_same(a: &[NoteBox], b: &[NoteBox]) -> bool {
-    // A continuation can fit exactly as before but show a different PAGE from its reference.
+    // A continuation can fit exactly as before but show a different PAGE from its reference, or
+    // another number when its reference moved past an item of the same list.
+    fn label(p: &ParaLayout) -> Option<&str> {
+        p.label.as_ref().map(|l| l.text.as_str())
+    }
     fn same_text(a: &[Placed], b: &[Placed]) -> bool {
         a.len() == b.len()
             && a.iter().zip(b).all(|(x, y)| match (x, y) {
                 (Placed::Lines { para: p, l0, l1, .. }, Placed::Lines { para: q, l0: r0, l1: r1, .. }) => {
-                    l0 == r0 && l1 == r1 && (Arc::ptr_eq(p, q) || p.shown == q.shown)
+                    l0 == r0 && l1 == r1 && (Arc::ptr_eq(p, q) || (p.shown == q.shown && label(p) == label(q)))
                 }
                 (Placed::Clip { items: p, .. }, Placed::Clip { items: q, .. }) => same_text(p, q),
                 _ => std::mem::discriminant(x) == std::mem::discriminant(y),
