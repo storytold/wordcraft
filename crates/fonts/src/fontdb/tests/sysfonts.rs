@@ -352,8 +352,12 @@ fn the_family_set_holds_exactly_the_names_has_family_accepts() {
         // With the family's own face, or a style named after it, both are there.
         (vec![claimant(), cataloged(FAMILY, FAMILY, None, &[])], vec![FAMILY, "ทดสอบ", "Sysfont Other"], vec![]),
         (vec![cataloged(FAMILY, "Sysfont Sans3 Light", None, &[("ทดสอบ", FAMILY)])], vec![FAMILY, "Sysfont Sans3 Light", "ทดสอบ"], vec![]),
-        // One localized name for two families: the first face's counts, as `english_family` says.
-        (vec![claimant(), cataloged("Sysfont Third", "Sysfont Third", None, &[("ทดสอบ", "Sysfont Third")])], vec!["Sysfont Third"], vec!["ทดสอบ"]),
+        // One localized name for two families: it is the one that is there, in either order.
+        (
+            vec![claimant(), cataloged("Sysfont Third", "Sysfont Third", None, &[("ทดสอบ", "Sysfont Third")])],
+            vec!["Sysfont Third", "ทดสอบ"],
+            vec![FAMILY],
+        ),
         (vec![cataloged("Sysfont Third", "Sysfont Third", None, &[("ทดสอบ", "Sysfont Third")]), claimant()], vec!["ทดสอบ"], vec![FAMILY]),
         // A localized name standing for a name that is itself only localized is missing.
         (vec![cataloged("Sysfont Third", "Sysfont Third", None, &[("ก", "Sysfont Third"), ("ข", "ก")])], vec!["ก"], vec!["ข"]),
@@ -413,6 +417,80 @@ fn a_fallback_list_passes_over_a_family_only_a_claimant_names() {
             assert_eq!((r.face.legacy_family.as_str(), r.substituted), ("Sysfont Other", false), "by its own name");
         }
     }
+}
+
+#[test]
+fn a_localized_name_finds_the_family_that_is_there_whichever_face_comes_first() {
+    // A claimant and an installed family share a localized name. The claimant's stands for FAMILY,
+    // which isn't there, so the name is the other family's, in either order.
+    let entries = || {
+        [
+            cataloged(FAMILY, "Sysfont Other", None, &[("ทดสอบ", FAMILY)]),
+            cataloged("Sysfont Third", "Sysfont Third", None, &[("ทดสอบ", "Sysfont Third")]),
+        ]
+    };
+    for reversed in [false, true] {
+        for n in 0..=2 {
+            let db = FontDb::with_font_dirs(vec![]);
+            db.set_system_fallback(false);
+            db.load_system_fonts();
+            let mut entries = entries();
+            if reversed {
+                entries.reverse();
+            }
+            db.faces.write().unwrap().extend(entries.iter().take(n).map(loaded));
+            db.catalog.write().unwrap().extend(entries.into_iter().skip(n));
+            let case = format!("reversed: {reversed}, {n} loaded");
+            assert_eq!(db.english_family("ทดสอบ").as_deref(), Some("Sysfont Third"), "{case}");
+            assert!(db.has_family("ทดสอบ"), "{case}");
+            assert!(db.family_set().contains("ทดสอบ"), "{case}");
+            assert_eq!(db.styles("ทดสอบ"), ["Regular"], "{case}");
+            if n == 2 {
+                assert_eq!(db.face("ทดสอบ", "Regular").family, "Sysfont Third", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fallback_takes_its_bold_from_its_own_family_not_one_sharing_the_typographic_name() {
+    let (regular, bold) = ("SourceSans3-Regular.ttf", "SourceSans3-Bold.ttf");
+    let c = '\u{F000A}';
+    let own = |file: &str, maps: bool| if maps { mapping(file, FAMILY, 0xF_000A, 0xF_000A) } else { renamed(file) };
+    let claimant = |file: &str, maps: bool| {
+        let data = claimant_of_family(file, "Sysfont Othr3");
+        if maps { mapping_in(data, 0xF_000A, 0xF_000A) } else { data }
+    };
+    // (files, the legacy family and style a bold character is drawn in)
+    let cases = [
+        // Drawn from the claimant: its own Bold, not the claimed family's.
+        (vec![own(regular, false), own(bold, true), claimant(regular, true), claimant(bold, true)], ("Sysfont Othr3", "Bold")),
+        // Its own Bold lacks the character: its Regular.
+        (vec![own(regular, false), own(bold, true), claimant(regular, true), claimant(bold, false)], ("Sysfont Othr3", "Regular")),
+        // The reverse: drawn from the family's own face, never a claimant's Bold.
+        (vec![claimant(regular, false), claimant(bold, true), own(regular, true), own(bold, true)], (FAMILY, "Bold")),
+        (vec![claimant(regular, false), claimant(bold, true), own(regular, true)], (FAMILY, "Regular")),
+    ];
+    for (i, (files, expected)) in cases.into_iter().enumerate() {
+        let db = FontDb::with_font_dirs(vec![]);
+        db.set_system_fallback(false);
+        for data in files {
+            assert_eq!(db.add_font(data), 1);
+        }
+        let latin = db.face(FALLBACK_FAMILY, "Regular");
+        let single = db.fallback_styled(c, latin.id(), true, false).expect("a face maps it");
+        assert_eq!((single.legacy_family.as_str(), single.style.as_str()), expected, "character, case {i}");
+        let run = db.fallback_for_run(&[c], latin.id(), true, false).expect("a face maps it");
+        assert_eq!((run.legacy_family.as_str(), run.style.as_str()), expected, "run, case {i}");
+    }
+}
+
+#[test]
+fn a_claimants_style_does_not_stand_in_for_the_familys_own() {
+    let (own, other) = (cataloged(FAMILY, FAMILY, None, &[]), cataloged(FAMILY, "Sysfont Other", None, &[]));
+    let light = cataloged(FAMILY, "Sysfont Sans3 Light", None, &[]);
+    assert!(!loaded(&other).can_style_fallback(&loaded(&own), &['A']) && !loaded(&own).can_style_fallback(&loaded(&other), &['A']));
+    assert!(loaded(&light).can_style_fallback(&loaded(&own), &['A']) && loaded(&other).can_style_fallback(&loaded(&other), &['A']));
 }
 
 #[test]

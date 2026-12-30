@@ -72,14 +72,11 @@ impl FontDb {
             return Arc::clone(&m.set);
         }
         let mut set: std::collections::HashSet<String> = self.families().into_iter().map(|f| f.to_ascii_lowercase()).collect();
-        // The English family each localized name stands for: the first one, as `english_family`
-        // finds it (loaded faces, then cataloged).
-        let mut english: HashMap<String, String> = HashMap::new();
+        // Each localized name with an English family it stands for.
+        let mut english: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         let mut add_aliases = |full: &Option<String>, postscript: &Option<String>, local: &[LocalName]| {
             set.extend(full.iter().chain(postscript).map(|n| n.to_ascii_lowercase()));
-            for n in local {
-                english.entry(n.name.to_ascii_lowercase()).or_insert_with(|| n.english.to_ascii_lowercase());
-            }
+            english.extend(local.iter().map(|n| (n.name.to_ascii_lowercase(), n.english.to_ascii_lowercase())));
         };
         for f in self.read_faces().iter() {
             add_aliases(&f.full_name, &f.postscript, &f.local_names);
@@ -148,17 +145,28 @@ impl FontDb {
     }
 
     /// The English family a localized family name stands for (宋体 → SimSun), when no face has
-    /// `family` as its English name. `None` for names no font has.
+    /// `family` as its English name. `None` for names no font has. When it stands for several, the
+    /// first that is there ([`FontDb::has_family`]): a claimant's (see `keep_own_faces`) may stand
+    /// for a missing family.
     pub fn english_family(&self, family: &str) -> Option<String> {
-        let hit = |names: &[LocalName]| names.iter().find(|n| n.name.eq_ignore_ascii_case(family)).map(|n| n.english.clone());
-        if let Some(e) = self.read_faces().iter().find_map(|f| hit(&f.local_names)) {
-            return Some(e);
+        let mut found: Vec<String> = Vec::new();
+        let mut add = |names: &[LocalName]| {
+            for n in names.iter().filter(|n| n.name.eq_ignore_ascii_case(family)) {
+                if !found.iter().any(|e| e.eq_ignore_ascii_case(&n.english)) {
+                    found.push(n.english.clone());
+                }
+            }
+        };
+        for f in self.read_faces().iter() {
+            add(&f.local_names);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(e) = self.read_catalog().iter().find_map(|c| hit(&c.local)) {
-            return Some(e);
+        for c in self.read_catalog().iter() {
+            add(&c.local);
         }
-        None
+        // Checked with the locks released: `has_own_family` takes them again.
+        let there = if found.len() > 1 { found.iter().position(|en| self.has_own_family(en)) } else { None };
+        (!found.is_empty()).then(|| found.swap_remove(there.unwrap_or(0)))
     }
 
     /// Style names available for `family` (Regular first, then by weight). For a legacy family

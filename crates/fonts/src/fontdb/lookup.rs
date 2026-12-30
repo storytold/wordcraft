@@ -25,7 +25,6 @@ pub(super) fn owns_name(legacy: &str, family: &str) -> bool {
 
 /// Are two faces of typographic family `family`, with legacy family names `a` and `b`, of one
 /// family: both `family`'s own, or both claiming it (see `keep_own_faces`) under one name?
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn same_family(family: &str, a: &str, b: &str) -> bool {
     match (owns_name(a, family), owns_name(b, family)) {
         (true, true) => true,
@@ -78,6 +77,13 @@ impl FontDb {
             .or_else(|| self.find(FALLBACK_FAMILY, "Regular"))
             .or_else(|| self.read_faces().first().cloned())
             .unwrap_or_else(last_resort_face)
+    }
+
+    /// `face`'s family in another style, as [`FontDb::face`] finds it. A face claiming a family
+    /// only by its typographic name (see `keep_own_faces`) takes the style from the family of its
+    /// own name: TH SarabunIT๙'s Bold, not TH SarabunPSK's.
+    pub fn restyled(&self, face: &FontFace, style: &str) -> Arc<FontFace> {
+        self.face(if owns_name(&face.legacy_family, &face.family) { &face.family } else { &face.legacy_family }, style)
     }
 
     /// The face a font list entry draws `family`'s name in: its Regular face (or the closest
@@ -176,7 +182,7 @@ impl FontDb {
 
     /// [`FontDb::has_family`] without localized names: a loaded or installed face has `family`
     /// as its own typographic family, its legacy family name, or its full or PostScript name.
-    fn has_own_family(&self, family: &str) -> bool {
+    pub(super) fn has_own_family(&self, family: &str) -> bool {
         if self.read_faces().iter().any(|f| goes_by(f, family)) {
             return true;
         }

@@ -5,7 +5,6 @@ use super::fallback_data::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::fallback_data::{CoverageIndex, IndexedFile, SYS_MISSES_MAX, SYSTEM_FALLBACKS, file_stamp, ranges_hold, read_fallback_file};
-#[cfg(not(target_arch = "wasm32"))]
 use super::lookup::same_family;
 use super::{Arc, FontDb};
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,7 +33,7 @@ impl FontDb {
             (true, false) => "Bold",
             _ => "Italic",
         };
-        let styled = self.face(&base.family, style);
+        let styled = self.restyled(&base, style);
         Some(if styled.id != exclude && styled.can_style_fallback(&base, &[c]) { styled } else { base })
     }
 
@@ -285,7 +284,7 @@ impl FontDb {
         // only picks among the family's loaded faces and loads nothing: a later count could only
         // take in a face another thread loaded meanwhile, and cache this answer for faces it never
         // saw (#7863).
-        let styled = self.face(&base.family, style);
+        let styled = self.restyled(&base, style);
         #[cfg(test)]
         if let Some(hook) = self.run_style_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             hook(self);
@@ -669,7 +668,7 @@ impl FontFace {
     /// Can this style of the fallback family draw the run? When the base covers all three
     /// check box states, keep them in one face in bold and italic text too (#7863).
     pub fn can_style_fallback(&self, base: &Self, chars: &[char]) -> bool {
-        if !self.family.eq_ignore_ascii_case(&base.family) {
+        if !self.family.eq_ignore_ascii_case(&base.family) || !same_family(&base.family, &base.legacy_family, &self.legacy_family) {
             return false;
         }
         if only_ballot_boxes(chars) && BALLOT_BOXES.iter().all(|b| base.covers(*b)) {
