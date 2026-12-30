@@ -487,18 +487,24 @@ impl Replica {
     }
 
     /// Each revision of `cur` as a stable shared id: a record still in `base` keeps its id, a
-    /// new one gets a fresh id (#8297).
+    /// new one gets a fresh id (#8297). A revision whose metadata changed (a tracked paste
+    /// naming a cut as a move's source sets its `move_name`) is still that revision: it keeps
+    /// its shared id, so the shared text referencing it and its updated record stay in step.
     fn map_revisions(&mut self, base: &Document, cur: &Document) -> Result<Vec<u32>, CollabError> {
         let mut ids = Vec::with_capacity(cur.revisions.len());
         let mut at = 0usize;
         for rev in &cur.revisions {
-            if let Some(offset) = base.revisions.get(at..).and_then(|rest| rest.iter().position(|b| b == rev)) {
-                let i = at + offset;
-                let id = self.rev_ids.get(i).copied().ok_or_else(|| CollabError::Other("revision mapping is out of step".into()))?;
-                ids.push(id);
-                at = i + 1;
-            } else {
-                ids.push(self.alloc_revision_id()?);
+            let same_change =
+                |b: &wordcraft_doc::Revision| b.kind == rev.kind && b.author == rev.author && b.date == rev.date && b.date_utc == rev.date_utc;
+            let rest = base.revisions.get(at..).unwrap_or(&[]);
+            let found = rest.iter().position(|b| b == rev).or_else(|| rest.iter().position(same_change)).map(|offset| at + offset);
+            match found {
+                Some(i) => {
+                    let id = self.rev_ids.get(i).copied().ok_or_else(|| CollabError::Other("revision mapping is out of step".into()))?;
+                    ids.push(id);
+                    at = i + 1;
+                }
+                None => ids.push(self.alloc_revision_id()?),
             }
         }
         Ok(ids)
@@ -1689,6 +1695,42 @@ fn shared_revisions<T: ReadTxn>(txn: &T) -> Vec<(u32, wordcraft_doc::Revision)> 
     out
 }
 
+/// The local revision indexes that `cur`'s shared content references through `ins`, `del` or
+/// `rev` fields, exactly as `write_doc` translates them to shared ids (#8297).
+fn referenced_revisions(cur: &Document) -> HashSet<u32> {
+    fn walk(v: &Json, out: &mut HashSet<u32>) {
+        match v {
+            Json::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Json::Object(o) => {
+                for (k, x) in o {
+                    if matches!(k.as_str(), "ins" | "del" | "rev")
+                        && let Some(n) = x.as_u64().and_then(|n| u32::try_from(n).ok())
+                    {
+                        out.insert(n);
+                    }
+                    walk(x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    let shared = [
+        serde_json::to_value(&cur.body),
+        serde_json::to_value(&cur.parts),
+        serde_json::to_value(&cur.styles),
+        serde_json::to_value(&cur.numbering),
+        serde_json::to_value(&cur.last_section),
+        serde_json::to_value(&cur.footnote_separators),
+        serde_json::to_value(&cur.endnote_separators),
+        serde_json::to_value(&cur.glossary),
+    ];
+    for v in shared.into_iter().flatten() {
+        walk(&v, &mut out);
+    }
+    out
+}
+
 /// Writes each current revision under its stable shared id and removes ids no longer present.
 fn write_revisions(txn: &mut TransactionMut, base: Option<&Document>, base_ids: &[u32], cur: &Document, cur_ids: &[u32]) {
     let settings = txn.get_or_insert_map("settings");
@@ -1697,11 +1739,22 @@ fn write_revisions(txn: &mut TransactionMut, base: Option<&Document>, base_ids: 
     }
     let before: HashMap<u32, &wordcraft_doc::Revision> =
         base_ids.iter().copied().zip(base.map(|b| b.revisions.iter()).into_iter().flatten()).collect();
-    for (id, rev) in cur_ids.iter().copied().zip(cur.revisions.iter()) {
-        if before.get(&id).is_none_or(|old| *old != rev)
-            && let Ok(v) = serde_json::to_value(rev)
-        {
-            settings.insert(txn, format!("{REVISION_PREFIX}{id}").as_str(), to_any(&v));
+    // A record the model still has can be absent from the shared document: an undo reverts the
+    // shared insert that wrote it while this peer's model keeps the revision slot (#8297).
+    // Write a missing record again when current content references it; an unused revision
+    // (an undone insertion nobody uses) stays out of the shared state.
+    let mut referenced: Option<HashSet<u32>> = None;
+    for (i, (id, rev)) in cur_ids.iter().copied().zip(cur.revisions.iter()).enumerate() {
+        let key = format!("{REVISION_PREFIX}{id}");
+        let write = if before.get(&id).is_none_or(|old| *old != rev) {
+            true
+        } else if !settings.contains_key(txn, key.as_str()) {
+            referenced.get_or_insert_with(|| referenced_revisions(cur)).contains(&(i as u32))
+        } else {
+            false
+        };
+        if write && let Ok(v) = serde_json::to_value(rev) {
+            settings.insert(txn, key.as_str(), to_any(&v));
         }
     }
     for id in base_ids {

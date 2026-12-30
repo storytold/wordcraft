@@ -218,6 +218,8 @@ struct FakeWeb(std::sync::Arc<Mutex<Web>>);
 #[derive(Default)]
 struct Web {
     shown: Vec<(String, String)>,
+    /// The document window (`ViewportId`) each shown page was drawn in, as told to the host.
+    owners: std::collections::HashMap<String, egui::ViewportId>,
     inbox: Vec<(String, String)>,
     replies: Vec<(String, String)>,
     hidden: Vec<String>,
@@ -228,8 +230,9 @@ struct Web {
 }
 
 impl wordcraft_ui_egui::office_pane::OfficeHost for FakeWeb {
-    fn show(&mut self, key: &str, url: &str, _allowed: &[String], _rect: egui::Rect, _ppp: f32) {
+    fn show(&mut self, viewport: egui::ViewportId, key: &str, url: &str, _allowed: &[String], _rect: egui::Rect, _ppp: f32) {
         let mut w = self.0.lock().unwrap();
+        w.owners.insert(key.into(), viewport);
         if !w.shown.iter().any(|(k, _)| k == key) {
             w.shown.push((key.into(), url.into()));
         }
@@ -279,6 +282,7 @@ fn an_office_add_ins_task_pane_reads_and_writes_the_document() {
         k
     });
     let key = key.expect("the pane's page was shown");
+    assert_eq!(web.0.lock().unwrap().owners.get(&key), Some(&egui::ViewportId::ROOT), "the page belongs to the window that drew it");
     // One context.sync(): a paragraph at the end, then the body's text.
     let msg = json!({"id": 7, "actions": [
         {"op": "call", "path": [{"p": "document"}, {"p": "body"}], "method": "insertParagraph", "args": ["World", "End"]},

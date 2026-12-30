@@ -1088,53 +1088,7 @@ fn write_checked_source(
             Err(_) => {
                 #[cfg(unix)]
                 drop(file);
-                // Last resort on filesystems without atomic no-replace rename or hard links
-                // (some exFAT/FAT32 mounts): reserve the destination exclusively. If writing
-                // fails, leave the incomplete file rather than risk unlinking a competing
-                // writer's replacement, and tell the user cleanup is required.
-                let open = {
-                    let mut opts = std::fs::OpenOptions::new();
-                    opts.write(true).create_new(true);
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::fs::OpenOptionsExt as _;
-                        opts.share_mode(0);
-                    }
-                    opts.open(path)
-                };
-                let mut direct = match open {
-                    Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
-                    Err(e) => return Err(format!("{}: {e}", path.display())),
-                };
-                let written = direct.write_all(bytes).and_then(|()| safe_save::sync_file(&direct));
-                match written {
-                    Ok(()) => {
-                        #[cfg(unix)]
-                        let same = same_open_file(path, &direct);
-                        #[cfg(not(unix))]
-                        let same = direct.metadata().ok().is_some_and(|open| {
-                            std::fs::metadata(path)
-                                .is_ok_and(|on_path| on_path.len() == open.len() && on_path.modified().ok() == open.modified().ok())
-                        });
-                        // Close the writing handle before reading the stamp: Windows can settle
-                        // the last-write time on close, and the next AutoSave's unchanged check
-                        // compares against the on-disk stamp (#8297).
-                        drop(direct);
-                        if !same {
-                            return Err(format!("{}: the destination was replaced before completion", path.display()));
-                        }
-                        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                        return Ok(FileStamp::of(&meta));
-                    }
-                    Err(e) => {
-                        drop(direct);
-                        return Err(format!(
-                            "{}: {e}; the incomplete file was left at this path and must be removed before retrying",
-                            path.display()
-                        ));
-                    }
-                }
+                return write_direct(path, bytes);
             }
         }
     }
@@ -1142,6 +1096,61 @@ fn write_checked_source(
         Ok(meta) => Ok(FileStamp::of(&meta)),
         Err(e) if e.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>()) => Err(e.to_string()),
         Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Last resort on filesystems without atomic no-replace rename or hard links (some
+/// exFAT/FAT32 mounts): reserve the destination exclusively and write straight to it. If
+/// writing fails, leave the incomplete file rather than risk unlinking a competing writer's
+/// replacement, and tell the user cleanup is required (#8297).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_direct(path: &std::path::Path, bytes: &[u8]) -> Result<FileStamp, String> {
+    use std::io::Write as _;
+    let open = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            opts.share_mode(0);
+        }
+        opts.open(path)
+    };
+    let mut direct = match open {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} already exists", path.display())),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let written = direct.write_all(bytes).and_then(|()| safe_save::sync_file(&direct));
+    match written {
+        Ok(()) => {
+            // Read the stamp from the handle that wrote the file, never from the path
+            // afterwards: a replacement between closing the handle and reading the path would
+            // hand `file.save` the other program's stamp (#8297).
+            #[cfg(unix)]
+            let meta = direct.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+            #[cfg(not(unix))]
+            let meta = {
+                // Windows settles the last-write time when the writing handle closes. Set it
+                // now, while the exclusive handle is still open, so this stamp is the settled
+                // one and nothing can replace or write the file before it is captured (#8297).
+                direct.set_modified(std::time::SystemTime::now()).map_err(|e| format!("{}: {e}", path.display()))?;
+                direct.metadata().map_err(|e| format!("{}: {e}", path.display()))?
+            };
+            #[cfg(unix)]
+            let same = same_open_file(path, &direct);
+            #[cfg(not(unix))]
+            let same = std::fs::metadata(path).is_ok_and(|on_path| on_path.len() == meta.len() && on_path.modified().ok() == meta.modified().ok());
+            drop(direct);
+            if !same {
+                return Err(format!("{}: the destination was replaced before completion", path.display()));
+            }
+            Ok(FileStamp::of(&meta))
+        }
+        Err(e) => {
+            drop(direct);
+            Err(format!("{}: {e}; the incomplete file was left at this path and must be removed before retrying", path.display()))
+        }
     }
 }
 

@@ -215,6 +215,76 @@ fn concurrent_tracked_inserts_keep_their_own_revision_author() {
 }
 
 #[test]
+fn a_revision_metadata_update_keeps_its_shared_id_and_record() {
+    use wordcraft_doc::{Revision, RevisionKind};
+    // A cut: a Delete revision marked on the text it deletes.
+    let mut d = doc_of(&[]);
+    d.revisions.push(Revision::new(RevisionKind::Delete, "Ann", "2026-01-01T00:00:00Z"));
+    d.body = vec![para_block(Paragraph::with_text("Hello", CharProps { del: Some(0), ..Default::default() }))];
+    let (mut ra, mut a, mut rb, mut b) = pair(&d);
+    // A tracked paste names the recorded cut as the source of a move: only the revision's
+    // metadata changes, the text still points at the same revision slot.
+    a.revisions[0].move_name = Some("move1".into());
+    let ua = ra.commit(&a, false).unwrap().expect("the metadata change is shared");
+    b = deliver(Some(ua), &mut rb, &b);
+    let del_revision =
+        |d: &Document| d.para(StoryRef::Body, &Path::top(0)).and_then(|p| p.props_of_char(0).del).and_then(|i| d.revisions.get(i as usize)).cloned();
+    assert_eq!(del_revision(&b).and_then(|r| r.move_name), Some("move1".into()), "the peer reads the move source: {:?}", b.revisions);
+    assert_eq!(b.revisions.len(), 1, "the metadata update kept the revision's shared id: {:?}", b.revisions);
+    // A newcomer reading the room state resolves the same reference to the updated record.
+    let mut rc = Replica::new(3);
+    rc.apply_update(&ra.full_state()).unwrap();
+    let c = rc.refresh(&Document::new()).unwrap().unwrap().doc;
+    assert_eq!(c.revisions.len(), 1, "one shared record: {:?}", c.revisions);
+    assert_eq!(del_revision(&c).and_then(|r| r.move_name), Some("move1".into()));
+    assert_eq!(del_revision(&c).map(|r| r.author), Some("Ann".into()));
+    assert_eq!(canonical(&c), canonical(&b));
+}
+
+#[test]
+fn a_reused_revision_slot_rewrites_a_missing_shared_record() {
+    use wordcraft_doc::{Revision, RevisionKind};
+    let d = doc_of(&["Hello"]);
+    let (mut ra, mut a, mut rb, mut b) = pair(&d);
+    // A tracked insertion: its revision record and the text referencing it are shared together.
+    a.revisions.push(Revision::new(RevisionKind::Insert, "Ann", "2026-01-01T00:00:00Z"));
+    a.insert_text(&Pos::body(0, 0), "X", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+    let ua = ra.commit(&a, false).unwrap().unwrap();
+    b = deliver(Some(ua), &mut rb, &b);
+    assert_eq!(text(&b, 0), "XHello");
+    assert_eq!(b.revisions.len(), 1);
+    // Undo reverts the shared text and record, while this peer's model keeps the revision slot.
+    let undone = ra.undo().unwrap().expect("undo sends an update");
+    let _ = deliver(Some(undone), &mut rb, &b);
+    a = ra.refresh(&a).unwrap().expect("undo refreshes the model").doc;
+    assert_eq!(text(&a, 0), "Hello");
+    assert_eq!(a.revisions.len(), 1, "the local slot stays: {:?}", a.revisions);
+    // A plain change does not restore the unused undone revision to the shared state.
+    a.insert_text(&Pos::body(0, 5), "!", &CharProps::default()).unwrap();
+    let _ = ra.commit(&a, false).unwrap();
+    let mut rc = Replica::new(4);
+    rc.apply_update(&ra.full_state()).unwrap();
+    let state = rc.refresh(&Document::new()).unwrap().unwrap().doc;
+    assert!(state.revisions.is_empty(), "an unreferenced undone revision is not restored: {:?}", state.revisions);
+    // A new insertion reusing that slot (same author, kind and second) references its id: the
+    // missing record is written again, so a newcomer resolves it.
+    a.insert_text(&Pos::body(0, 0), "Y", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+    let _ = ra.commit(&a, false).unwrap().expect("the insertion is shared");
+    let mut rc = Replica::new(5);
+    rc.apply_update(&ra.full_state()).unwrap();
+    let joined = rc.refresh(&Document::new()).unwrap().unwrap().doc;
+    assert_eq!(text(&joined, 0), "YHello!");
+    let ins = joined.para(StoryRef::Body, &Path::top(0)).and_then(|p| p.props_of_char(0).ins);
+    let rev = ins.and_then(|i| joined.revisions.get(i as usize));
+    assert_eq!(
+        rev.map(|r| (r.kind, r.author.as_str())),
+        Some((RevisionKind::Insert, "Ann")),
+        "the reused slot's record is in shared state: {:?}",
+        joined.revisions
+    );
+}
+
+#[test]
 fn concurrent_pictures_get_distinct_room_media_keys() {
     let d = doc_of(&["Text"]);
     let (mut ra, _, mut rb, mut b) = pair(&d);

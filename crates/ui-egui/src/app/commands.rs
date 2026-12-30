@@ -255,8 +255,14 @@ impl WordApp {
         // this preflight too. A discard the user authorized in the Share dialog allows it.
         if id == "collab.join" && params.as_object().is_some_and(|o| !o.is_empty()) && params.get("mode").and_then(Value::as_str) != Some("share") {
             let doc = self.session.document_id();
+            // A join with `path` opens that file, and an open replaces only an untouched blank
+            // document: a used or dirty current document is kept beside the joined one, so its
+            // work is not at risk. When the current document is an untouched blank the open
+            // would replace it, and interface-only drafts on it still need the consent.
+            let path_backed = params.get("path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty());
+            let replaces = !path_backed || self.session.is_untouched_blank();
             let authorized = self.collab.join_discard.is_some_and(|(d, rev)| d == doc && rev == self.session.rev());
-            if !authorized && (self.document_unsaved_by_id(doc) || self.document_has_comment_drafts(doc)) {
+            if replaces && !authorized && (self.document_unsaved_by_id(doc) || self.document_has_comment_drafts(doc)) {
                 return Err(
                     "the open document has unsaved changes (including Visual Basic or comment drafts): save them, or discard them before joining"
                         .into(),
@@ -1617,6 +1623,60 @@ mod tests {
         assert!(matches!(&app.dialog, Some(OfficeDialog::Developer(DevDialog::VisualBasic(e))) if e.dirty), "the draft is preserved");
         app.collab.join_discard = Some((doc, app.session.rev()));
         assert!(app.execute("collab.join", params).is_ok(), "the authorized discard allows the join");
+    }
+
+    /// A join with `path` opens that file beside a used or dirty current document, keeping its
+    /// unsaved work: the preflight must not refuse a file-backed join for that document.
+    #[test]
+    fn a_file_backed_join_keeps_a_dirty_current_document() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-join-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("room.docx");
+        let mut saved = Session::new(wordcraft_doc::Document::from_text("Room document"));
+        saved.run("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Keep me")), crate::Services::default());
+        app.session.collab_serve_in_memory("fake");
+        app.session.dirty = true;
+        let doc = app.session.document_id();
+        let joined = app.execute("collab.join", json!({"plugin": "fake", "room": "fake:join", "mode": "join", "path": path.to_string_lossy()}));
+        assert!(joined.is_ok(), "{joined:?}");
+        assert!(app.session.is_open(doc), "the dirty document stays open beside the joined one");
+        app.session.activate(doc).unwrap();
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Keep me");
+        assert!(app.session.dirty, "its unsaved state is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a file into an untouched blank replaces it: a Visual Basic draft on that blank
+    /// still refuses the path-backed join until the user consents to discarding it.
+    #[test]
+    fn a_file_backed_join_refuses_to_replace_a_blank_with_a_vba_draft() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-join-path-blank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("room.docx");
+        let mut saved = Session::new(wordcraft_doc::Document::from_text("Room document"));
+        saved.run("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.session.collab_serve_in_memory("fake");
+        assert!(app.session.is_untouched_blank());
+        let doc = app.session.document_id();
+        app.dialog = Some(OfficeDialog::Developer(DevDialog::VisualBasic(Editor {
+            modules: vec![("Module1".into(), "module".into(), "old".into())],
+            current: 0,
+            dirty: true,
+            text: "new".into(),
+            document: Some(doc),
+            ..Default::default()
+        })));
+        let params = json!({"plugin": "fake", "room": "fake:join", "mode": "join", "path": path.to_string_lossy()});
+        let err = app.execute("collab.join", params).expect_err("replacing the blank would lose the draft");
+        assert!(err.contains("unsaved changes"), "{err}");
+        assert_eq!(app.session.document_id(), doc);
+        assert!(app.session.is_untouched_blank(), "the blank is preserved");
+        assert!(matches!(&app.dialog, Some(OfficeDialog::Developer(DevDialog::VisualBasic(e))) if e.dirty), "the draft is preserved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A document the host doesn't own closes through its ordinary Save / Don't Save / Cancel

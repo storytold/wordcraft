@@ -106,6 +106,10 @@ struct View {
     /// The interface scale egui drew `rect` with.
     scale: f32,
     visible: bool,
+    /// The document window (`ViewportId`) that owns the page: `None` for a function page loaded
+    /// hidden (no window of its own). A page is created and shown only in the window it belongs
+    /// to; all views are children of the one window the app can hand the host (#8297).
+    viewport: Option<egui::ViewportId>,
     /// Scripts waiting for the page (answers, function commands, events).
     scripts: Rc<RefCell<Vec<String>>>,
     closed: Rc<Cell<bool>>,
@@ -132,7 +136,9 @@ impl Host {
     }
 
     /// Creates, moves, shows and hides the web views, and delivers the waiting scripts.
-    pub fn flush(&self, window: &impl HasWindowHandle) {
+    /// `viewport` is the document window `window` belongs to: a page owned by another window is
+    /// not created here and never shows in this one (#8297).
+    pub fn flush(&self, viewport: egui::ViewportId, window: &impl HasWindowHandle) {
         let mut inner = self.0.borrow_mut();
         let inbox = inner.inbox.clone();
         let library = inner.library.clone();
@@ -142,12 +148,17 @@ impl Host {
         }
         inner.views.retain(|_, v| !v.closed.get());
         for (key, view) in inner.views.iter_mut() {
+            let owned = view.viewport.is_none_or(|v| v == viewport);
+            let visible = view.visible && owned;
             let scale = view.scale.max(0.01);
             let bounds = Rect {
                 position: PhysicalPosition::new((view.rect.min.x * scale).round() as i32, (view.rect.min.y * scale).round() as i32).into(),
                 size: PhysicalSize::new((view.rect.width().max(1.0) * scale).round() as u32, (view.rect.height().max(1.0) * scale).round() as u32)
                     .into(),
             };
+            if view.webview.is_none() && !owned {
+                continue;
+            }
             if view.webview.is_none() {
                 let k = key.clone();
                 let inbox = inbox.clone();
@@ -161,7 +172,7 @@ impl Host {
                 let mut builder = WebViewBuilder::new()
                     .with_url(view.url.clone())
                     .with_bounds(bounds)
-                    .with_visible(view.visible)
+                    .with_visible(visible)
                     // Links that open a new window go to the browser, never a second web view.
                     .with_new_window_req_handler(|url, _features| {
                         open_with_system(&url);
@@ -229,7 +240,7 @@ impl Host {
             }
             if let Some(w) = &view.webview {
                 let _ = w.set_bounds(bounds);
-                let _ = w.set_visible(view.visible);
+                let _ = w.set_visible(visible);
                 for script in view.scripts.borrow_mut().drain(..) {
                     if let Err(e) = w.evaluate_script(&script) {
                         log::warn!("Office add-in pane {key}: {e}");
@@ -261,7 +272,7 @@ fn call(function: &str, arg: &str) -> String {
 }
 
 impl OfficeHost for Host {
-    fn show(&mut self, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32) {
+    fn show(&mut self, viewport: egui::ViewportId, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32) {
         let mut inner = self.0.borrow_mut();
         if inner.views.get(key).is_some_and(|v| v.closed.get()) {
             inner.views.remove(key);
@@ -274,6 +285,7 @@ impl OfficeHost for Host {
             rect,
             scale: pixels_per_point.max(0.01),
             visible: true,
+            viewport: Some(viewport),
             scripts: Rc::new(RefCell::new(Vec::new())),
             closed: Rc::new(Cell::new(false)),
         });
@@ -288,6 +300,7 @@ impl OfficeHost for Host {
         view.rect = rect;
         view.scale = pixels_per_point.max(0.01);
         view.visible = true;
+        view.viewport = Some(viewport);
     }
     fn hide(&mut self, key: &str) {
         if let Some(v) = self.0.borrow_mut().views.get_mut(key) {
@@ -317,6 +330,7 @@ impl OfficeHost for Host {
             rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0)),
             scale: 1.0,
             visible: false,
+            viewport: None,
             scripts: Rc::new(RefCell::new(Vec::new())),
             closed: Rc::new(Cell::new(false)),
         });

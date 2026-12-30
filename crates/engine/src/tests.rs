@@ -10132,6 +10132,22 @@ fn pdf_save_with_metric_notices_respects_password_policy() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The direct-write fallback (filesystems without atomic no-replace rename or hard links)
+/// reports the stamp of the file it wrote, and refuses to overwrite an existing file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_direct_write_fallback_returns_the_written_files_stamp() {
+    let dir = scratch_dir("direct-write-stamp");
+    let path = dir.join("document.txt");
+    let stamp = crate::io::write_direct(&path, b"letters").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"letters");
+    assert_eq!(crate::io::file_stamp(&path), Some(stamp), "the stamp is the file just written");
+    let err = crate::io::write_direct(&path, b"other").unwrap_err();
+    assert!(err.contains("already exists"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"letters");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_conditional_pdf_save_with_metric_notices_updates_the_written_stamp() {

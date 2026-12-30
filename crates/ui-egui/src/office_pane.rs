@@ -22,10 +22,11 @@ use crate::theme::Tokens;
 
 /// Shows add-in pages: implemented by the desktop app with its web view.
 pub trait OfficeHost {
-    /// Shows the page for `key` (loading `url` the first time) over `rect`, in points. `allowed`:
-    /// the origins the page may navigate to and send messages from ([`allowed_origins`]); a link
-    /// anywhere else opens in the browser.
-    fn show(&mut self, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32);
+    /// Shows the page for `key` (loading `url` the first time) over `rect`, in points, in the
+    /// document window drawing `viewport`: the window that owns the pane. `allowed`: the origins
+    /// the page may navigate to and send messages from ([`allowed_origins`]); a link anywhere
+    /// else opens in the browser.
+    fn show(&mut self, viewport: egui::ViewportId, key: &str, url: &str, allowed: &[String], rect: egui::Rect, pixels_per_point: f32);
     /// Hides the page (it keeps its state).
     fn hide(&mut self, key: &str);
     /// Closes the page.
@@ -529,7 +530,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
                 hide_shown(app, viewport);
             }
             if let Some(host) = app.services.office.as_mut() {
-                host.show(&pane.key, &pane.url, &allowed_origins(&pane.plugin, &pane.url), rect, ppp);
+                host.show(viewport, &pane.key, &pane.url, &allowed_origins(&pane.plugin, &pane.url), rect, ppp);
             }
             app.office.shown.insert(viewport, pane.key);
         }
@@ -557,6 +558,37 @@ mod tests {
     #[test]
     fn explicit_pane_ids_and_fallback_urls_do_not_collide() {
         assert_ne!(key("acme", Some("https://a.example/"), "https://b.example/", 1), key("acme", None, "https://a.example/", 1));
+    }
+
+    /// Hiding a window's page leaves the page another window shows alone: `shown` is kept per
+    /// window (`ViewportId`), and the host is told which window owns each page (#8297).
+    #[test]
+    fn hiding_one_windows_page_keeps_another_windows_page() {
+        struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        impl super::OfficeHost for Recorder {
+            fn show(&mut self, _viewport: egui::ViewportId, _key: &str, _url: &str, _allowed: &[String], _rect: egui::Rect, _ppp: f32) {}
+            fn hide(&mut self, key: &str) {
+                self.0.lock().unwrap().push(key.into());
+            }
+            fn close(&mut self, _key: &str) {}
+            fn load_hidden(&mut self, _key: &str, _url: &str, _allowed: &[String]) {}
+            fn take_messages(&mut self) -> Vec<(String, String)> {
+                Vec::new()
+            }
+            fn reply(&mut self, _key: &str, _json: &str) {}
+            fn call(&mut self, _key: &str, _entry: &str, _json: &str) {}
+        }
+        let hidden = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = crate::WordApp::new(
+            wordcraft_engine::Session::new(wordcraft_doc::Document::new()),
+            crate::Services { office: Some(Box::new(Recorder(hidden.clone()))), ..Default::default() },
+        );
+        let (w1, w2) = (egui::ViewportId::from_hash_of("w1"), egui::ViewportId::from_hash_of("w2"));
+        app.office.shown.insert(w1, "page-1".into());
+        app.office.shown.insert(w2, "page-2".into());
+        super::hide_shown(&mut app, w1);
+        assert_eq!(*hidden.lock().unwrap(), ["page-1"]);
+        assert_eq!(app.office.shown.get(&w2).map(String::as_str), Some("page-2"), "the other window's page stays shown");
     }
 
     #[test]

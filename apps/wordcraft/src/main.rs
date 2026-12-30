@@ -104,15 +104,18 @@ impl App {
 
     /// One pass of the root window's UI.
     fn ui_pass(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let viewport = ui.ctx().viewport_id();
         if let Some(frame) = frame {
             embed::before_ui(ui.ctx(), frame);
         }
         self.app.ui(ui);
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
-        // Office add-ins' task panes: their web views follow the panes drawn this frame.
+        // Office add-ins' task panes: their web views follow the panes drawn this frame, in the
+        // window this frame belongs to.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(frame) = frame {
-            office_web::flush(frame);
+            office_web::flush(viewport, frame);
         }
     }
 
