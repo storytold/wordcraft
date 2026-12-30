@@ -21,6 +21,8 @@ use serde::Serialize;
 
 use crate::{CmdError, Session};
 
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+mod flatpak_store;
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
 
@@ -154,9 +156,15 @@ pub fn set_backend(backend: Option<Arc<dyn Backend>>) {
 /// (`user`: an Install click may turn downloading on) or as an agent (the CLI, headless MCP: it
 /// never can). The pack index is the pinned one, or `CRAFT_LANGUAGE_PACK_INDEX` (a URL or a path,
 /// for testing packs before they are published), which the font store reads itself. Returns
-/// whether there is a store folder.
+/// whether there is a store folder. In the Flatpak, startup waits up to five seconds for each
+/// attempt to copy missing Language packs from the old private store into the shared one.
+/// An attempt needs the shared store mounted writable. The shared store's completion marker skips
+/// later attempts, including when there was nothing to copy. An interrupted attempt can resume on
+/// the next launch, without bringing back a pack it already handled.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn use_font_store(user: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    flatpak_store::migrate_private_store();
     match store::FontStoreBackend::new(user) {
         Some(b) => {
             set_backend(Some(Arc::new(b)));
@@ -1137,6 +1145,9 @@ impl Backend for FixedBackend {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod flatpak_store;
+
     /// CP4.4 (`cargo xtask language`): a build embeds English Language data and nothing it
     /// wasn't asked to. A Language build names the locales it embeds in `CRAFT_PROOF_EMBED`
     /// (`en` alone: English only); the default embeds the carry-over locales too, until Language
