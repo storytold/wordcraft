@@ -9877,6 +9877,23 @@ fn text_boxes_show_in_headers_footers_cells_and_notes() {
     assert_eq!(l.header_footer_text_box_at(0, r.x + 5.0, r.y + 5.0), Some(inline));
 }
 
+/// A tracked replacement that puts a footnote's text back leaves two marks of the one note in the
+/// text, the struck-out one and its copy (#11889): the note takes one number, and the notes after
+/// it keep theirs.
+#[test]
+fn a_note_marked_twice_takes_one_number() {
+    let mut d = Document::from_text("One two three");
+    let first = footnote(&mut d, &Pos::body(0, 3), "First note.");
+    let end = d.end_of(StoryRef::Body);
+    let second = footnote(&mut d, &end, "Second note.");
+    let before = note_numbers(&d, HideDeleted::default());
+    assert!(before.get(&first) < before.get(&second), "{before:?}");
+    // The copy stands in front of the mark it copies, as the replacement leaves the two.
+    let copy = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: first, custom: String::new() };
+    d.insert_object(&Pos::body(0, 3), copy, &Default::default()).unwrap();
+    assert_eq!(note_numbers(&d, HideDeleted::default()), before);
+}
+
 #[test]
 fn footnotes_inside_text_boxes_are_numbered_and_placed() {
     crate::test_fonts();
