@@ -1,0 +1,1 @@
+- 2026-12-30 · Floating objects alone after a page break are drawn on the new page, except in the document's first block (a cover page).

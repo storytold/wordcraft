@@ -11994,6 +11994,21 @@ fn a_cover_box_stays_on_the_cover_with_a_bookmark_after_it_but_not_with_a_pictur
     assert_eq!(cover(rect_shape(20.0, 20.0, Default::default())), (0, 1), "with an inline picture: on page two");
 }
 
+/// Past the document's first paragraph Word draws the box on the new page, as its saved page breaks
+/// show: a page-high picture there would push the text before the break off the paper.
+#[test]
+fn a_float_after_a_later_page_break_is_drawn_on_the_new_page() {
+    use wordcraft_doc::para::Wrap;
+    let mut d = Document::from_text(&format!("Text\nTitle\n{}", wordcraft_doc::para::PAGE_BREAK));
+    let f = wordcraft_doc::para::Float { wrap: Wrap::Square, ..page_float(0.0, 0.0) };
+    d.insert_object(&Pos::body(2, wordcraft_doc::para::PAGE_BREAK.len_utf8()), rect_shape(612.0, 792.0, f), &Default::default()).unwrap();
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2);
+    assert!(shapes(&l.pages[0].items).is_empty() && shapes(&l.pages[1].items).len() == 1);
+    let title = l.caret(&Pos::body(1, 0)).unwrap();
+    assert!(title.page == 0 && title.top < 200.0, "{title:?}");
+}
+
 /// #4262: with text after the anchor, though, the line after the break is on the next page, and
 /// so is the float anchored at its start. Observed in Word for Mac: a shape dragged beside the
 /// first line after a page break inside a paragraph is anchored right after the break and stays
