@@ -3305,6 +3305,14 @@ fn precomposed_guards_fall_back_to_shared_ranges() {
     assert_eq!(out, "a\u{F020}");
     assert_eq!(parts, ranges);
     assert!(actual.is_empty());
+    // A supplementary private-use rev char likewise stays shared.
+    let glyphs = [(131, 0.0, 0.0), (436, 0.0, 0.0)];
+    let ranges = [0..5, 0..5];
+    let rev: std::collections::HashMap<u32, char> = [(131, 'a'), (436, '\u{F0000}')].into_iter().collect();
+    let (out, parts, actual) = split_clusters_with_actual("a\u{F0000}", &glyphs, &ranges, &rev, true);
+    assert_eq!(out, "a\u{F0000}");
+    assert_eq!(parts, ranges);
+    assert!(actual.is_empty());
     // Glyph 0, whatever the reverse map says for it, never engages.
     let ranges = [0..2, 0..2];
     let glyphs = [(131, 0.0, 0.0), (0, 0.0, 0.0)];

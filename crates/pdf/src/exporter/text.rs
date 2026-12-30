@@ -396,13 +396,21 @@ fn glyph_segments<'a>(
     if actual_spans.is_empty() {
         return vec![(0..placed.len(), None)];
     }
+    debug_assert!(actual_spans.windows(2).all(|w| w[0].0.end <= w[1].0.start), "actual spans are built in document order");
     let mut emitted = vec![false; actual_spans.len()];
     let mut segs = Vec::new();
     let mut start = 0usize;
     let mut cur: Option<usize> = None;
+    // Spans are in document order and disjoint, so a forward pointer replaces the
+    // per-glyph scan for the containing span.
+    let mut span_ix = 0usize;
     for (pos, (_, _, _, r)) in placed.iter().enumerate() {
+        while span_ix < actual_spans.len() && actual_spans[span_ix].0.end <= r.start {
+            span_ix += 1;
+        }
         let next =
-            actual_spans.iter().position(|(sr, _)| sr.start <= r.start && r.end <= sr.end).filter(|&i| !emitted.get(i).copied().unwrap_or(true));
+            (span_ix < actual_spans.len() && !emitted[span_ix] && actual_spans[span_ix].0.start <= r.start && r.end <= actual_spans[span_ix].0.end)
+                .then_some(span_ix);
         if pos == 0 {
             cur = next;
             continue;
@@ -420,4 +428,78 @@ fn glyph_segments<'a>(
     }
     segs.push((start..placed.len(), cur.and_then(|i| actual_spans.get(i).map(|s| s.1))));
     segs
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    /// #7473: the exporter gate reaches the decomposed split for a precomposed cluster:
+    /// both glyphs of á (base + combining acute sharing one range) carry ToUnicode entries.
+    #[test]
+    fn precomposed_cluster_glyphs_each_carry_a_codepoint() {
+        use crate::{Document, LayoutCache, PdfOptions, Writer, layout};
+        use wordcraft_layout::LayoutOptions;
+
+        let db = wordcraft_fonts::FontDb::global();
+        let face = FaceRef::of(&db.face("Inter", "Regular"));
+        let a = face.glyph_for('a');
+        let acute = face.glyph_for('\u{0301}');
+        assert!(a != 0 && acute != 0, "Inter must carry a and combining acute");
+        let doc = Document::new();
+        let lay = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
+        let opts = PdfOptions::default();
+        let outlined = std::collections::HashSet::new();
+        let mut ex = Exporter {
+            doc: &doc,
+            lay: &lay,
+            opts: &opts,
+            out_index: HashMap::new(),
+            fonts: HashMap::new(),
+            font_error: None,
+            outlined: &outlined,
+            cmaps: HashMap::new(),
+            images: HashMap::new(),
+            vectors: HashMap::new(),
+            tags: Vec::new(),
+            tag_index: HashMap::new(),
+            objects: crate::exporter::ObjectLookup::new(&doc),
+            at: (0, 0),
+            links: Vec::new(),
+            last_link: None,
+            picture_link_at: HashMap::new(),
+            figure_links: Vec::new(),
+            bookmarks: std::cell::OnceCell::new(),
+        };
+        let settings = crate::krilla::SerializeSettings { compress_content_streams: false, enable_tagging: false, ..Default::default() };
+        let mut writer = Writer::new_with_language(settings, crate::metadata::metadata(&doc, &opts), None);
+        let pdf = writer.document_mut();
+        let mut page = pdf.start_page_with(crate::PageSettings::new(crate::Size::from_wh(200.0, 200.0).unwrap()));
+        let mut surface = page.surface();
+        ex.glyphs(
+            &mut surface,
+            (&face, 18.0),
+            &[(a, 72.0, 89.0), (acute, 82.0, 89.0)],
+            GlyphPaint { color: Rgb(0, 0, 0), alpha: 1.0, bold: false, italic: false },
+            ("á", &[0..2, 0..2]),
+            None,
+        );
+        surface.finish();
+        page.finish();
+        let bytes = writer.finish().expect("serialize");
+        // The subset's ToUnicode maps both glyphs: base 'a' and combining acute U+0301.
+        let pdf = hayro_syntax::Pdf::new(bytes).expect("parse");
+        let mut cmap_text = String::new();
+        for o in pdf.objects() {
+            if let hayro_syntax::object::Object::Stream(st) = o
+                && let Ok(data) = st.decoded()
+            {
+                cmap_text.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(cmap_text.contains("<0061>"), "base glyph mapped: {cmap_text}");
+        assert!(cmap_text.contains("<0301>"), "combining mark glyph mapped: {cmap_text}");
+    }
 }

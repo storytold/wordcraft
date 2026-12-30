@@ -213,7 +213,7 @@ fn precomposed_rev_chars(sub: &str, cluster_glyphs: &[(u32, f32, f32)], rev: &Ha
             return None;
         }
         let c = *rev.get(&g.0)?;
-        if matches!(c, '\u{E000}'..='\u{F8FF}') {
+        if matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}') {
             return None;
         }
         rev_chars.push(c);
