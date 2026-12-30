@@ -866,6 +866,51 @@ fn picking_from_the_bars_own_list_keeps_it() {
     assert!(visible(h.state()) && bar_shown(&h), "the bar stays up after its own list is used");
 }
 
+/// #12654: a custom background replaces a standard highlight on the selection alone.
+/// It survives DOCX and can be removed from the same menu.
+#[test]
+fn custom_highlight_keeps_the_selection_shaded_in_docx() {
+    use craft::color_ui::ui::{ColorPickerDialog, PickedColor};
+    use craft::theme::Srgba;
+    use wordcraft_doc::{Pos, Rgb};
+
+    let mut h = bar_over("brown fox");
+    h.state_mut().run("format.highlight", json!({"color": "yellow"})).unwrap();
+    steps(&mut h);
+    let arrow = split_arrow(&h, "Text Highlight Color");
+    click_at(&mut h, arrow.center());
+    let more = h.get_by_label("More Colors…").rect().center();
+    click_at(&mut h, more);
+    let ctx = h.ctx.clone();
+    let dialog = h.state_mut().dialog_host.get_mut::<ColorPickerDialog>().expect("More Colors opens the picker");
+    dialog.set_color(PickedColor::rgb(Srgba::rgb(0.2, 0.4, 0.6)));
+    assert!(h.state_mut().dialog_host.confirm::<ColorPickerDialog>(&ctx));
+    steps(&mut h);
+    let state = format_state(&mut h);
+    assert_eq!(state["shading"], "336699");
+    assert_eq!(state["highlight"], Value::Null);
+
+    let bytes = wordcraft_engine::io::save_bytes("picked.docx", &h.state().session.doc).unwrap();
+    let back = wordcraft_engine::io::open_bytes("picked.docx", &bytes).unwrap();
+    let p = back.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.props.shading, None);
+    assert_eq!(p.props_of_char(9).shading, None);
+    assert_eq!(p.props_of_char(10).shading, Some(Rgb(0x33, 0x66, 0x99)));
+    assert_eq!(p.props_of_char(18).shading, Some(Rgb(0x33, 0x66, 0x99)));
+    assert_eq!(p.props_of_char(19).shading, None);
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(format_state(&mut h)["highlight"], "FFFF00");
+    assert_eq!(format_state(&mut h)["shading"], Value::Null);
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    steps(&mut h);
+    let arrow = h.get_all_by_label("Text Highlight Color options").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    click_at(&mut h, arrow.center());
+    let clear = h.get_by_label("Clear Character Shading").rect().center();
+    click_at(&mut h, clear);
+    assert_eq!(format_state(&mut h)["shading"], Value::Null);
+}
+
 /// #2105: No Color becomes the Highlight button's choice: the next click removes highlighting.
 #[test]
 fn no_color_becomes_the_highlight_buttons_choice() {

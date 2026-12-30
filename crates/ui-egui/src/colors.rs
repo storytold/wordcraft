@@ -627,6 +627,22 @@ fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (Color
         }
         cx.request_close();
     }
+    // DOCX highlights have a fixed palette. A custom fill is character shading (#12654).
+    // Remove any highlight above it in the same edit so the picked colour is visible.
+    let selected = !app.session.sel.is_collapsed();
+    if MenuItem::new(tl!("More Colors…").to_string()).enabled(selected).show(ui).ran {
+        let target = Target::at("format.set", json!({"props": {"highlight": Highlight::None, "shading": null}}), "/props/shading");
+        let current = in_effect
+            .flatten()
+            .or_else(|| wordcraft_engine::cmd::format::cached_state(&app.session).get("shading").and_then(Value::as_str).and_then(parse));
+        open_for(app, &target, current, ColorPickerTab::Custom);
+        cx.request_close();
+    }
+    // No Color above deliberately clears only a named highlight (#4685).
+    let clear = CommandRef::with_params("format.shading", json!({"color": null}));
+    if MenuItem::new(tl!("Clear Character Shading").to_string()).command(clear).enabled(selected).show(ui).ran {
+        cx.request_close();
+    }
     let empty_hovered = no_color.response.hovered() && !no_color.ran;
     (ColorPick { response: out.response, picked, preview, hover: Hover::default() }, empty_hovered)
 }
