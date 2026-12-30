@@ -1984,6 +1984,10 @@ fn many_failed_files_in_the_empty_window_are_counted_past_the_first() {
     let named = (0..paths.len()).filter(|i| error.contains(&format!("absent{i}.docx"))).count();
     assert_eq!(named, MAX_CAUSES_SHOWN, "{error}");
     assert!(error.contains("absent0.docx") && error.contains(&extra.to_string()), "the first are named and the rest counted: {error}");
+    // A long cause is cut to the limit, and the ellipsis that ends it counts.
+    let cut = listed_causes(&[("a.docx".into(), "x".repeat(MAX_CAUSE_CHARS + 1))]);
+    let cause = cut.strip_prefix("a.docx: ").expect("the file's name comes first");
+    assert!(cause.chars().count() <= MAX_CAUSE_CHARS && cause.ends_with('…'), "{} characters: {cause}", cause.chars().count());
     let _ = std::fs::remove_dir_all(dir);
 }
 

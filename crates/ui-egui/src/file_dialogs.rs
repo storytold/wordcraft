@@ -48,7 +48,7 @@ fn listed_causes(causes: &[(String, String)]) -> String {
     let one = |(name, cause): &(String, String)| {
         let mut cause: String = cause.split_whitespace().collect::<Vec<_>>().join(" ");
         if cause.chars().count() > MAX_CAUSE_CHARS {
-            cause = cause.chars().take(MAX_CAUSE_CHARS).chain(['…']).collect();
+            cause = cause.chars().take(MAX_CAUSE_CHARS - 1).chain(['…']).collect();
         }
         crate::i18n::fmt(tl!("{name}: {error}"), &[("name", name), ("error", &cause)])
     };
