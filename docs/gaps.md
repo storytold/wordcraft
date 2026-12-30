@@ -54,6 +54,8 @@
 
 > **Opening local files** · 2026-12-17 · The browser cannot reopen a local file from its name alone. WordCraft now leaves those names out of Recent (#7338).
 
+> **Hosted DOCX saves** · 2026-12-30 · The app test checks the bytes returned to the host. The Nextcloud conflict prompt still needs a live check with two sessions (#7718).
+
 > **Browser export update:** 2026-12-11 · File › Export and File › Print send copies through the browser’s save service. The File page reports failed deliveries and warns if an export is already pending (#10291). Save As and saving a range of pages as PDF are separate actions.
 
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
@@ -290,6 +292,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 > 2026-12-25 · CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).
 > 2026-12-25 · Joined paragraphs keep the full height of a shared line through consecutive hidden marks (#7834).
+> 2026-12-30 · Added hosted DOCX save and copy checks (#7718).
 > 2026-12-25 · PDF and plain-text exports preserve the active document’s last save time and revision (#12013).
 > 2026-12-25 · Updating a contents table or page cross-reference uses page numbers with hidden text and field codes out of view (#9899).
 > 2026-12-25 · Track Changes records inserted inline fields, including page numbers at the caret and updating dates (#11824).

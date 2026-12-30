@@ -2956,6 +2956,47 @@ fn host_open(a: &mut WordApp, name: &str) {
     assert!(a.session.dirty);
 }
 
+/// #7718: a hosting page sends a DOCX through file intake. Check the actual bytes
+/// handed back to the page, including a copy made after someone else saved first.
+#[test]
+fn hosted_docx_reopens_with_the_edit_and_a_copy_leaves_a_newer_original_alone() {
+    use craft::host::{Files, WriteIntent};
+    use std::path::Path;
+    use wordcraft_engine::io::{open_bytes, save_bytes_with};
+
+    let name = "Meeting notes.docx";
+    let copy = "My notes.docx";
+    let docx = |text| save_bytes_with(name, &wordcraft_doc::Document::from_text(text), None, &Default::default()).unwrap();
+    let files = Arc::new(ScriptedFiles::new().in_browser().hosted().saving_suggested().with_file(name, docx("Agenda")));
+    let mut a = app_with_files(files.clone());
+    drop_files(&mut a, vec![dropped_bytes(name, files.read(Path::new(name)).unwrap())]);
+    let mut h = harness(a);
+    h.run_steps(4);
+    let a = h.state_mut();
+    assert_eq!(body_text(a), "Agenda");
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("text.insert", json!({"text": " for Friday"})).unwrap();
+    a.run("file.save", json!({})).unwrap();
+    a.settle_saves();
+    let reopen = |path| open_bytes(path, &files.read(Path::new(path)).unwrap()).unwrap().plain_text(wordcraft_doc::StoryRef::Body);
+    assert_eq!(reopen(name), "Agenda for Friday");
+    assert!(!a.document_unsaved());
+
+    // Conflict detection and the prompt belong to the page. Exercise WordCraft's
+    // side of the choice to keep the local changes in a separate file.
+    a.run("text.insert", json!({"text": " at noon"})).unwrap();
+    let newer = docx("Moved to Monday");
+    files.write(Path::new(name), &newer, WriteIntent::Save).unwrap();
+    a.run("file.saveAs", json!({"path": copy, "copy": true})).unwrap();
+    a.settle_saves();
+    let requests: Vec<_> = files.requests().into_iter().filter(|r| r.kind == PickKind::Save).map(|r| (r.file_name.unwrap(), r.save_as)).collect();
+    assert_eq!(requests, [(name.to_owned(), false), (copy.to_owned(), false)]);
+    assert_eq!(files.read(Path::new(name)).unwrap(), newer, "the newer original is untouched");
+    assert_eq!(reopen(copy), "Agenda for Friday at noon");
+    assert_eq!(a.session.path.as_deref(), Some(Path::new(name)));
+    assert!(a.document_unsaved(), "saving a copy does not mark the original saved");
+}
+
 /// Save hands the opened file back under its own name and format; Save As says so and
 /// becomes the file the next Save writes.
 #[test]

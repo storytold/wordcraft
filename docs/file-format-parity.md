@@ -4,6 +4,8 @@
 
 > **2026-12-06 tracked changes update:** WordCraft JSON documents retain the author of tracked cell merges in earlier formatting when their tables are pasted into another document (#9867).
 
+> **Hosted DOCX saves** · 2026-12-30 · A regression test opens DOCX bytes from a host, saves an edit under the original name and checks the contents of both the saved file and a later copy (#7718).
+
 > **2026-11-08:** `wordcraft-cli convert --strict` refuses a PDF or PNG that would draw an empty box for a character or leave out a picture, including those a DOCX names outside the file or not at all (#6005); never fetched.
 > **2026-11-05:** A Word template opened from the file manager starts a new document based on it, and is never saved over (#3433).
 > **2026-11-05:** Strict Open XML documents open with their shapes, text boxes, groups and canvases (#3548).
@@ -360,6 +362,7 @@ The file.save command restores the save metadata when the output does not become
 
 ## Revision history
 
+> 2026-12-30 · Added hosted DOCX save and copy checks (#7718).
 > 2026-12-25 · PDF and plain-text exports preserve the active document’s last save time and revision (#12013).
 
 > 2026-12-15 · Accepting a deleted break or rejecting an inserted break keeps the following mark's current formatting, prior formatting and author through DOCX save and reopen. When both marks carry changes, the removed mark's change goes with it (#10893).
