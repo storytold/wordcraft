@@ -1,6 +1,4 @@
 use super::*;
-use std::hint::black_box;
-use std::time::{Duration, Instant};
 use wordcraft_doc::{Document, Path};
 
 fn marked(objects: Vec<InlineObject>) -> Session {
@@ -22,46 +20,17 @@ fn marker_heavy(n: usize) -> Session {
     marked(objects)
 }
 
-fn cpu_nanos() -> Option<u64> {
-    std::fs::read_to_string("/proc/thread-self/schedstat").ok()?.split_whitespace().next()?.parse().ok()
-}
-
-// Linux CPU time avoids host scheduling delays. A missing or non-advancing counter uses
-// elapsed time so an unavailable counter cannot turn a sample into zero work.
-fn cost(mut work: impl FnMut()) -> Duration {
-    let mut best = Duration::MAX;
-    for _ in 0..3 {
-        let start = Instant::now();
-        let cpu = cpu_nanos();
-        let mut rounds = 0;
-        loop {
-            work();
-            rounds += 1;
-            if start.elapsed() >= Duration::from_millis(10) {
-                break;
-            }
-        }
-        let used = cpu.zip(cpu_nanos()).and_then(|(a, b)| b.checked_sub(a)).filter(|n| *n > 0);
-        best = best.min(used.map(Duration::from_nanos).unwrap_or_else(|| start.elapsed()) / rounds);
-    }
-    best
-}
-
 #[test]
 fn reference_scan_scales_without_rescanning_object_prefixes() {
-    let small = marker_heavy(2_048);
-    let large = marker_heavy(16_384);
-    let scan = |s: &Session| {
-        let refs = note_refs(black_box(s), Some(NoteKind::Footnote));
-        assert_eq!(refs.len(), 1);
-        black_box(refs);
+    let measure = |n| {
+        let s = marker_heavy(n);
+        wordcraft_doc::work::count(|| {
+            let refs = note_refs(&s, Some(NoteKind::Footnote));
+            assert_eq!(refs, [Pos::body(0, "é".len() + n * wordcraft_doc::para::OBJ.len_utf8())]);
+        })
     };
-    scan(&small);
-    scan(&large);
-    let a = cost(|| scan(&small));
-    let b = cost(|| scan(&large));
-    eprintln!("note reference walk, 8x input: {a:?} -> {b:?}");
-    assert!(b < a.saturating_mul(24), "8x markers must not take quadratic work: {a:?} -> {b:?}");
+    let (small, large) = (measure(2_048), measure(16_384));
+    assert!(small > 0 && large <= 12 * small, "lookup steps for 8x markers grew from {small} to {large}");
 }
 
 #[test]
@@ -106,4 +75,35 @@ fn next_footnote_keeps_wraparound_and_empty_document_state() {
     let selection = empty.sel.clone();
     empty.run("references.nextFootnote", &json!({})).unwrap();
     assert_eq!(empty.sel, selection);
+}
+
+#[test]
+fn next_footnote_visits_table_cells_in_body_order_and_skips_note_stories() {
+    use wordcraft_doc::{Block, Table};
+    let anchor = |id| {
+        let mut p = Paragraph::with_text("é", CharProps::default());
+        p.insert_object(p.len(), reference(NoteKind::Footnote, id), &CharProps::default()).unwrap();
+        para_block(p)
+    };
+    let mut doc = Document::new();
+    let mut table = Table::new(1, 2, 400.0);
+    let mut anchor_with_note = || {
+        let id = doc.try_add_part(PartKind::Footnote, Vec::new()).unwrap();
+        doc.set_story(StoryRef::Part(id), vec![anchor(id)]).unwrap();
+        anchor(id)
+    };
+    let before = anchor_with_note();
+    for cell in &mut table.rows[0].cells {
+        cell.blocks = vec![anchor_with_note()];
+    }
+    let after = anchor_with_note();
+    doc.body = vec![before, std::sync::Arc::new(Block::Table(table)), after];
+    let mut s = Session::new(doc);
+    s.sel = Selection::caret(Pos::body(0, 2));
+    for at in
+        [Pos::new(StoryRef::Body, Path(vec![1, 0, 0, 0]), 2), Pos::new(StoryRef::Body, Path(vec![1, 0, 1, 0]), 2), Pos::body(2, 2), Pos::body(0, 2)]
+    {
+        s.run("references.nextFootnote", &json!({})).unwrap();
+        assert_eq!(s.sel, Selection::caret(at));
+    }
 }
