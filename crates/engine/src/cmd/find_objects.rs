@@ -159,7 +159,8 @@ fn nests(obj: &InlineObject) -> bool {
 /// Also for a text box that is linked to another: taking it out of the text, even for a moment,
 /// rearranges the text of its chain. Replace leaves such a match alone and says so.
 ///
-/// `controls` holds the story's content controls once one is needed. A content control marker
+/// `controls` holds the story's content controls once one is needed, and `linked` the text boxes
+/// of the document's chains: both are read once for a search, not once for each match. A content control marker
 /// whose other end is outside the match is not carried: the deletion leaves it where it is.
 ///
 /// With Track Changes on, the ends of bookmarks, comments, editable ranges and content controls
@@ -170,7 +171,14 @@ fn nests(obj: &InlineObject) -> bool {
 /// That holds for a range with both ends in the match. One end alone, put back by the replacement,
 /// would be struck out with the text and go when the change is accepted, its other end left
 /// behind: such a match is left alone.
-pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, controls: &mut Option<Vec<ControlRange>>) -> Option<Vec<Carried>> {
+pub(crate) fn carried(
+    doc: &Document,
+    a: &Pos,
+    b: &Pos,
+    from: Vec<Option<Pos>>,
+    controls: &mut Option<Vec<ControlRange>>,
+    linked: &mut Option<BTreeSet<u32>>,
+) -> Option<Vec<Carried>> {
     if from.is_empty() {
         return Some(Vec::new());
     }
@@ -251,7 +259,9 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
     for (nth, pos) in from.iter().enumerate() {
         let Some((pos, (obj, props))) = pos.as_ref().and_then(|pos| found.get_key_value(pos)) else { continue };
         let boxes = obj.text_boxes();
-        if !boxes.is_empty() && doc.text_box_chains().iter().flatten().any(|id| boxes.contains(id)) {
+        if !boxes.is_empty()
+            && linked.get_or_insert_with(|| doc.text_box_chains().into_iter().flatten().collect()).iter().any(|id| boxes.contains(id))
+        {
             return None;
         }
         if doc.settings.track_changes && untracked(obj) {

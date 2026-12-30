@@ -673,6 +673,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
     }
     let mut out = Vec::new();
     let mut controls = None;
+    let mut linked = None;
     // How many of `out` Replace All replaces: a match it leaves as found takes no place under the limit.
     let mut replacing = 0;
     let mut caps = re.create_captures();
@@ -786,7 +787,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 let group = |n: usize| caps.get_group(n).map(|g| g.range());
                 let from = find_objects::sources(pieces.as_deref().unwrap_or_default(), &hay, m.range(), &group, &s.clipboard_text);
                 let from = from.into_iter().map(|x| x.and_then(|x| pos_of(x, false))).collect();
-                let carried = find_objects::carried(&s.doc, &a, &b, from, &mut controls);
+                let carried = find_objects::carried(&s.doc, &a, &b, from, &mut controls, &mut linked);
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
                     if keep {
                         continue;
