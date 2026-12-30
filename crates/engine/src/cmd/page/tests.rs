@@ -925,3 +925,47 @@ fn exact_margins_survive_margins_and_orientation() {
     sides.sort_by(f32::total_cmp);
     assert_eq!(sides, [40.0, 60.0], "the exact margins' sizes go to the sides");
 }
+
+/// `layout.margins` over two sections whose margins and page sizes differ, both selected: a value
+/// left out keeps each section's own, and a value that fits only one of them changes neither.
+#[test]
+fn margins_over_two_sections_keep_what_is_left_out() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("one\ntwo"));
+    s.run("select.text", &json!({"text": "one"})).unwrap();
+    s.run("caret.end", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    let ends: Vec<usize> = s.doc.sections().iter().map(|(e, _)| *e).collect();
+    let &[first, second] = &ends[..] else { panic!("two sections: {ends:?}") };
+    let x = s.doc.section_mut(first);
+    (x.page_w, x.page_h) = (300.0, 400.0);
+    (x.margin_top, x.margin_bottom, x.margin_left, x.margin_right, x.gutter) = (-30.0, 40.0, 50.0, 60.0, 10.0);
+    let x = s.doc.section_mut(second);
+    (x.page_w, x.page_h) = (612.0, 792.0);
+    (x.margin_top, x.margin_bottom, x.margin_left, x.margin_right, x.gutter) = (72.0, 80.0, 90.0, 100.0, 0.0);
+    let both = |s: &Session| -> Vec<wordcraft_doc::section::SectionProps> { s.doc.sections().iter().map(|(_, x)| (*x).clone()).collect() };
+    s.run("select.all", &json!({})).unwrap();
+
+    // Header and footer only: nothing else moves in either section.
+    let mut want = both(&s);
+    s.run("layout.margins", &json!({"header": 20.0, "footer": 25.0})).unwrap();
+    for x in &mut want {
+        (x.header, x.footer) = (20.0, 25.0);
+    }
+    assert_eq!(both(&s), want);
+
+    // One side only: the other sides and the gutter stay each section's own.
+    s.run("layout.margins", &json!({"left": 55.0})).unwrap();
+    for x in &mut want {
+        x.margin_left = 55.0;
+    }
+    assert_eq!(both(&s), want);
+
+    // The caret's section (612 pt wide) has room for this gutter, the 300 pt one doesn't.
+    let depth = s.undo_depth();
+    for v in [json!({"gutter": 200.0, "header": 5.0, "mirror": true}), json!({"left": 220.0, "footer": 5.0})] {
+        assert!(s.run("layout.margins", &v).is_err(), "{v}");
+        assert_eq!(both(&s), want, "a refused change leaves both sections alone: {v}");
+    }
+    assert!(!s.doc.settings.mirror_margins);
+    assert_eq!(s.undo_depth(), depth);
+}
