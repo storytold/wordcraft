@@ -296,7 +296,7 @@ pub(super) fn adjust_media(
         .cloned()
         .or_else(|| cur.as_ref().and_then(|m| s.originals.get(m).cloned()))
         .unwrap_or_else(|| cur.clone().unwrap_or_else(|| key.clone()));
-    s.originals.entry(key.clone()).or_insert(orig);
+    std::sync::Arc::make_mut(&mut s.originals).entry(key.clone()).or_insert(orig);
     with_obj(s, |o| {
         if let InlineObject::Image { media, fx: pic_fx, .. } = o {
             *media = key.clone();
@@ -387,7 +387,7 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook)) -> 
     if let Some((_, InlineObject::Image { media, .. })) = selected(s)
         && let Some(drawn) = s.doc.media.get(&media).cloned()
     {
-        s.picture_looks.insert(media, PictureLook { drawn, ..look });
+        std::sync::Arc::make_mut(&mut s.picture_looks).insert(media, PictureLook { drawn, ..look });
     }
     Ok(out)
 }
