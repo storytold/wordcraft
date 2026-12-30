@@ -11529,7 +11529,8 @@ fn chart_form_refuses_an_identical_chart_replacing_the_opening_chart() {
     let binding = crate::cmd::chart::chart_binding(&s, &pos).unwrap();
     // Delete the opening chart (caret just after its object marker) and insert an identical one
     // at the same position.
-    s.sel = crate::doc_state::Selection { anchor: wordcraft_doc::Pos::body(0, 1), focus: wordcraft_doc::Pos::body(0, 1) };
+    let after_marker = wordcraft_doc::Pos::body(0, wordcraft_doc::para::OBJ.len_utf8());
+    s.sel = crate::doc_state::Selection { anchor: after_marker.clone(), focus: after_marker };
     run(&mut s, "text.backspace", json!({}));
     run(&mut s, "insert.chart", json!({"type": "line"}));
     assert_eq!(

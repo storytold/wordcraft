@@ -443,9 +443,8 @@ pub fn chart_binding(s: &Session, pos: &wordcraft_doc::Pos) -> Option<Value> {
 /// never falls back to the selected chart. Commands without a `chart` keep addressing the
 /// selected chart.
 fn edit_bound(s: &mut Session, v: &Value, f: impl Fn(&mut ChartSpec) -> Result<(), CmdError>) -> CmdResult {
-    if v.get("chart").is_some() {
-        let bound = super::parse_pos(v.get("chart").expect("checked above"))
-            .ok_or_else(|| CmdError::Params("`chart`: a chart position (the binding a form opened with)".into()))?;
+    if let Some(chart_v) = v.get("chart") {
+        let bound = super::parse_pos(chart_v).ok_or_else(|| CmdError::Params("`chart`: a chart position (the binding a form opened with)".into()))?;
         let revision =
             v.get("chart_revision").and_then(Value::as_u64).ok_or_else(|| CmdError::Params("`chart_revision` is required with `chart`".into()))?;
         let para_rev =
