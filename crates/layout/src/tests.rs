@@ -16,6 +16,7 @@ mod combining_marks;
 mod comment_shading;
 mod complex;
 mod float_space_before;
+mod float_table_paint_order;
 mod float_top;
 mod footer_legacy_float;
 mod grid;
@@ -12884,12 +12885,18 @@ fn floating_tables_take_no_room_and_text_wraps_beside_them() {
     d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(wide)).unwrap();
     d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(narrow)).unwrap();
     let l = lay(&d);
-    let lines: Vec<(f32, f32, f32)> = l.pages[0]
+    let page = &l.pages[0];
+    let mut lines: Vec<(usize, f32, f32, f32)> = page
         .items
         .iter()
-        .filter_map(|i| if let Placed::Lines { x, y, para, .. } = i { Some((*x, *y, para.lines[0].left)) } else { None })
+        .enumerate()
+        .filter_map(|(k, i)| match i {
+            Placed::Lines { x, y, para, .. } => Some((page.reading.get(k).copied().unwrap_or(k), *x, *y, para.lines[0].left)),
+            _ => None,
+        })
         .collect();
-    let [(wx, wy, _), (nx, ny, _), (bx, by, bleft)] = lines.as_slice() else { panic!("{lines:?}") };
+    lines.sort_by_key(|&(rank, ..)| rank);
+    let [(_, wx, wy, _), (_, nx, ny, _), (_, bx, by, bleft)] = lines.as_slice() else { panic!("{lines:?}") };
     // The wide table stands where the text is; the narrow one may not overlap it, so it goes
     // right below, keeping its 9pt from the text's left edge.
     assert!(*wy >= 72.0 && *wy < 80.0, "wide at {wy}");
@@ -12929,9 +12936,18 @@ fn a_floating_table_moved_below_another_keeps_its_edge_before_word_2013_layout()
             }
         }
         let l = lay(&d);
-        let xs: Vec<(f32, f32)> =
-            l.pages[0].items.iter().filter_map(|i| if let Placed::Lines { x, y, .. } = i { Some((*x, *y)) } else { None }).collect();
-        let [(wx, wy), (nx, ny), ..] = xs.as_slice() else { panic!("{xs:?}") };
+        let page = &l.pages[0];
+        let mut xs: Vec<(usize, f32, f32)> = page
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(k, i)| match i {
+                Placed::Lines { x, y, .. } => Some((page.reading.get(k).copied().unwrap_or(k), *x, *y)),
+                _ => None,
+            })
+            .collect();
+        xs.sort_by_key(|&(rank, _, _)| rank);
+        let [(_, wx, wy), (_, nx, ny), ..] = xs.as_slice() else { panic!("{xs:?}") };
         assert!(*ny > *wy + 10.0, "mode {mode}, in cell {in_cell}: narrow at {ny}, below the wide table at {wy}: {xs:?}");
         nx - wx
     };

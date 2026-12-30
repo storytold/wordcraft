@@ -5,6 +5,17 @@ use super::notes::{NOTE_SEP, NOTE_SEP_W, NoteBox, NoteSeps, v_span};
 use super::placed::Placed;
 use super::{Block, Border, FloatAlign, Page, ParaLayout, Rect, SectionProps, StoryRef};
 
+/// Paint layer above body text for [`PageBuilder::raise_front`]: floating tables sit over body
+/// text and paragraph shading so later shading cannot cover them (#7728), while foreground
+/// floating objects stay above floating tables even when anchored earlier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FrontLayer {
+    /// Body floating tables (`w:tblpPr`), kept as whole groups in placement order.
+    FloatTable,
+    /// Floating objects not behind the text (`#5534`).
+    Object,
+}
+
 /// Where the body paragraph being placed goes across when its text frame keeps it in the flow:
 /// its left edge on an odd and on an even page, and its width (`None`: the column's).
 #[derive(Clone, Copy)]
@@ -81,10 +92,10 @@ pub(crate) struct PageBuilder<'a> {
     /// Per page: how many items were inserted at the front of its list (behind the text), so a
     /// [`Snap`] can take them out again.
     pub(crate) behind: Vec<usize>,
-    /// Per page: the items of its floating objects that are not behind the text (indices counted
-    /// after the items behind it), drawn over all of its text once it is laid out
-    /// ([`PageBuilder::raise_front`]).
-    pub(crate) front: Vec<Vec<std::ops::Range<usize>>>,
+    /// Per page: items raised over the page's body text once it is laid out
+    /// ([`PageBuilder::raise_front`]) — floating tables and floating objects not behind the text,
+    /// each range in indices counted after the items behind the text.
+    pub(crate) front: Vec<Vec<(FrontLayer, std::ops::Range<usize>)>>,
     /// The bottom of the tallest column on the current page before the current one.
     pub(crate) max_y: f32,
     /// The bottom of the lowest line or table row placed on the current page (without the space
@@ -361,23 +372,30 @@ impl PageBuilder<'_> {
         self.page_items_start = self.pages.last().map_or(0, |p| p.items.len());
         true
     }
-    /// Draw each page's floating objects that are not behind the text over all of its text, in
-    /// their own order: Word draws them on top, and the shading, borders and lines of the
-    /// paragraphs and tables after their anchor would otherwise cover them (#5534). Once all
-    /// pages are laid out, so going back to a [`Snap`] still finds the items where they went.
-    /// Their place in reading order stays in [`Page::reading`].
+    /// Draw each page's body floating tables and non-behind floating objects over all of its body
+    /// text, in their own order: floating tables above body text and paragraph shading (#7728) as
+    /// whole groups, and foreground floating objects above both (#5534), even when anchored
+    /// earlier. Once all pages are laid out, so going back to a [`Snap`] still finds the items
+    /// where they went. Their place in reading order stays in [`Page::reading`].
     pub(crate) fn raise_front(&mut self) {
         for ((pg, ranges), behind) in self.pages.iter_mut().zip(&mut self.front).zip(&self.behind) {
             if ranges.is_empty() {
                 continue;
             }
-            let mut raised = vec![false; pg.items.len()];
-            for r in ranges.drain(..) {
+            let mut layers = vec![None; pg.items.len()];
+            for (layer, r) in ranges.drain(..) {
                 let (start, end) = (r.start.saturating_add(*behind), r.end.saturating_add(*behind));
-                raised.get_mut(start..end.min(pg.items.len())).into_iter().flatten().for_each(|f| *f = true);
+                layers.get_mut(start..end.min(pg.items.len())).into_iter().flatten().for_each(|l| *l = (*l).max(Some(layer)));
             }
-            let (top, under): (Vec<_>, Vec<_>) = std::mem::take(&mut pg.items).into_iter().zip(raised).enumerate().partition(|(_, (_, up))| *up);
-            (pg.reading, pg.items) = under.into_iter().chain(top).map(|(at, (it, _))| (at, it)).unzip();
+            let (mut under, mut tables, mut top) = (Vec::new(), Vec::new(), Vec::new());
+            for (at, (it, layer)) in std::mem::take(&mut pg.items).into_iter().zip(layers).enumerate() {
+                match layer {
+                    None => under.push((at, it)),
+                    Some(FrontLayer::FloatTable) => tables.push((at, it)),
+                    Some(FrontLayer::Object) => top.push((at, it)),
+                }
+            }
+            (pg.reading, pg.items) = under.into_iter().chain(tables).chain(top).unzip();
         }
     }
     /// Finish the current page: the lines between its columns, its vertical alignment and its
