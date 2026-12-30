@@ -5,6 +5,41 @@ fn doc(lines: &[&str]) -> Document {
     Document::from_text(&lines.join("\n"))
 }
 
+/// #12082: the initial caret and the end of a story only need its outermost
+/// paragraphs, even when those are inside tables with empty cells.
+#[test]
+fn story_edges_skip_the_middle_of_a_long_document() {
+    let story = StoryRef::Body;
+    let mut d = doc(&["middle"]);
+    let mut table = Table::new(1, 3, 300.0);
+    table.rows[0].cells[0].blocks.clear();
+    table.rows[0].cells[2].blocks.clear();
+    let mut inner = Table::new(1, 2, 100.0);
+    inner.rows[0].cells[1].blocks = vec![crate::para_block(crate::Paragraph::with_text("Last", Default::default()))];
+    table.rows[0].cells[1].blocks = vec![Arc::new(Block::Table(inner))];
+    let edge = Arc::new(Block::Table(table));
+    d.body.insert(0, edge.clone());
+    d.body.push(edge);
+    let measure = |d: &Document| {
+        let paths = d.para_paths(story);
+        let last = paths.last().unwrap();
+        let len = d.para(story, last).unwrap().len();
+        crate::work::count(|| {
+            assert_eq!(d.start_of(story), Pos::new(story, paths[0].clone(), 0));
+            assert_eq!(d.end_of(story), Pos::new(story, last.clone(), len));
+        })
+    };
+    let small = measure(&d);
+    let middle = d.body[1].clone();
+    d.body.splice(1..2, vec![middle; 4096]);
+    let large = measure(&d);
+    assert_eq!(large, small, "unrelated paragraphs should add no work");
+
+    d.body.clear();
+    assert_eq!(d.start_of(story), Pos::body(0, 0));
+    assert_eq!(d.end_of(story), d.start_of(story));
+}
+
 /// Paths between two positions are those of all the story's paragraphs between them.
 #[test]
 fn paths_between_matches_every_path_filtered() {
@@ -1541,6 +1576,36 @@ fn a_table_nested_deeper_than_the_paragraph_walk_is_never_removed_whole() {
     assert!(d.body.get(1).is_some_and(|b| b.as_table().is_some()), "a table with paragraphs the walk never saw was removed");
 }
 
+/// #12289: a leading bookmark moves the split back to zero. A new paragraph joined
+/// to the original words must not get a second copy of the destination drop cap.
+#[test]
+fn pasting_before_a_bookmark_does_not_repeat_the_drop_cap() {
+    let source = doc(&["First", "Second"]);
+    for end in [0, "Second".len()] {
+        let fragment = source.copy_range(&Pos::body(0, 0), &Pos::body(1, end));
+        let mut d = doc(&["original"]);
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.drop_cap = Some(3);
+        p.props.drop_cap_margin = Some(true);
+        p.props.drop_cap_distance = Some(4.0);
+        p.props.drop_cap_font = Some("Serif".into());
+        p.props.keep_next = Some(true);
+        let cap = p.props.clone();
+        let caret = d.insert_object(&Pos::body(0, 0), InlineObject::BookmarkStart { name: "start".into() }, &CharProps::default()).unwrap();
+        d.insert_fragment(&caret, &fragment).unwrap();
+
+        assert_eq!(d.para_at(&Pos::body(0, 0)).unwrap().props, cap);
+        let joined = d.para_at(&Pos::body(1, 0)).unwrap();
+        assert_eq!(joined.text, format!("{}{}original", &"Second"[..end], crate::para::OBJ));
+        if end == 0 {
+            // A trailing paragraph break leaves the bookmarked paragraph untouched.
+            assert_eq!(joined.props, cap);
+        } else {
+            assert_eq!(joined.props, ParaProps { keep_next: Some(true), ..Default::default() });
+        }
+    }
+}
+
 /// Whole paragraphs pasted at a caret with only bookmark starts before it go in front of them,
 /// so the bookmarks stay with the paragraph's text; past any other mark or text, the paste goes
 /// at the caret as before.
@@ -2339,6 +2404,40 @@ fn copy_range_from_cell_into_para_after_table() {
         })
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
+}
+
+#[test]
+fn inserting_a_document_relinks_cell_backgrounds() {
+    use crate::props::{CellPicture, CellProps, PropChange};
+    use crate::{Revision, RevisionKind};
+
+    let (mut src, mut dst) = (doc(&["source"]), doc(&["destination"]));
+    let picture = |doc: &mut Document, bytes: &[u8]| {
+        let media = doc.add_media(bytes.to_vec(), "png");
+        Some(Box::new(CellPicture { media, ..Default::default() }))
+    };
+    let mut outer = Table::new(1, 1, 100.0);
+    let cell = &mut outer.rows[0].cells[0];
+    cell.props.picture = picture(&mut src, b"current");
+    src.revisions.push(Revision { kind: RevisionKind::Format, ..Revision::default() });
+    let old = CellProps { picture: picture(&mut src, b"previous"), ..Default::default() };
+    cell.props.fmt_change = PropChange::boxed(0, old);
+    let mut nested = Table::new(1, 1, 50.0);
+    nested.rows[0].cells[0].props.picture = picture(&mut src, b"nested");
+    cell.blocks.insert(0, Arc::new(Block::Table(nested)));
+    src.insert_block(StoryRef::Body, &Path::top(0), Block::Table(outer)).unwrap();
+    for bytes in [b"one", b"two", b"abc"] {
+        dst.add_media(bytes.to_vec(), "png");
+    }
+
+    let fragment = dst.adopt(src);
+    dst.insert_fragment(&Pos::body(0, 0), &fragment).unwrap();
+    let cell = &dst.body.iter().find_map(|b| b.as_table()).unwrap().rows[0].cells[0];
+    let previous = &cell.props.fmt_change.as_ref().unwrap().old;
+    let nested = &cell.blocks[0].as_table().unwrap().rows[0].cells[0].props;
+    for (props, expected) in [(&cell.props, "current"), (previous, "previous"), (nested, "nested")] {
+        assert_eq!(dst.media[&props.picture.as_ref().unwrap().media].as_slice(), expected.as_bytes());
+    }
 }
 
 /// Cell backgrounds (in a nested table, a text box and a tracked change) come with a copy, under

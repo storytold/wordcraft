@@ -150,6 +150,12 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("sl", &["sl", "sl-SI", "SL-si"], Some("Slovenščina")),
     ("bs", &["bs", "bs-BA", "bs-Latn-BA"], Some("Bosanski")),
     ("hi", &["hi", "hi-IN", "hi_IN.UTF-8", "hi-Deva-IN"], Some("हिन्दी")),
+    ("gu", &["gu", "gu-IN", "gu_IN.UTF-8", "gu-Gujr-IN"], Some("ગુજરાતી")),
+    ("bn", &["bn", "bn-IN", "bn-BD", "bn_IN.UTF-8", "bn-Beng-BD"], Some("বাংলা")),
+    ("mr", &["mr", "mr-IN", "mr_IN.UTF-8", "mr-Deva-IN"], Some("मराठी")),
+    ("te", &["te", "te-IN", "te_IN.UTF-8", "te-Telu-IN"], Some("తెలుగు")),
+    ("ml", &["ml", "ml-IN", "ml_IN.UTF-8", "ml-Mlym-IN"], Some("മലയാളം")),
+    ("or", &["or", "or-IN", "or_IN.UTF-8", "or-Orya-IN"], Some("ଓଡ଼ିଆ")),
     ("ar", &["ar", "ar-MA", "ar_EG.UTF-8", "AR-sa", "ar-Arab-AE"], None),
 ];
 
@@ -244,6 +250,27 @@ fn the_interface_language_sets_the_language_of_new_documents() {
 fn the_editing_languages_are_the_ones_wordcraft_can_proof() {
     let with: Vec<(&str, &str)> = LANGUAGES.iter().filter_map(|l| l.editing_lang.map(|e| (l.code, e))).collect();
     assert_eq!(with, [("pt-br", "pt-BR"), ("pl", "pl-PL"), ("cs", "cs-CZ"), ("tr", "tr-TR"), ("it", "it-IT")]);
+}
+
+/// The web build embeds no face for these scripts, so it must not start in one of them by itself:
+/// the next preferred language is used, or English when there is none.
+#[test]
+fn a_language_whose_script_has_no_face_does_not_start_by_itself() {
+    for code in ["ar", "ko", "hi", "gu", "bn", "mr", "te", "ml", "or"] {
+        assert!(!script_is_embedded(code, &[]), "{code}");
+    }
+    for code in ["en", "ja", "fr"] {
+        assert!(script_is_embedded(code, &[]), "{code}");
+    }
+    needs_catalogs!();
+    let web = |code: &str| script_is_embedded(code, &[]);
+    assert_eq!(first_starting(["ar-SA", "ko-KR", "en-US", "fr-FR"], web), Some(Lang::EN), "English keeps its place in the order");
+    for tag in ["gu-IN", "bn-BD", "mr-IN", "te-IN", "ml-IN", "or-IN"] {
+        assert_eq!(first_starting([tag, "hi-IN", "fr-FR", "ja-JP"], web), Some(lang("fr")), "{tag}: the next preferred language is used");
+        assert_eq!(first_starting([tag], web), None, "{tag}");
+    }
+    assert_eq!(first_starting(["xx-XX", "ar-EG", "ja-JP"], web), Some(lang("ja")), "an unsupported language is still passed over");
+    assert_eq!(first_starting(["gu-IN", "fr-FR"], |_| true), Some(lang("gu")), "a build with the face starts in it");
 }
 
 /// The framework's coverage check is each app's to run over its own catalogs: every shipped
@@ -357,11 +384,11 @@ fn the_languages_offered_are_the_embedded_ones_of_the_list() {
 /// read the file; the manifest has to name it itself).
 #[test]
 fn the_flatpak_manifest_pins_the_craft_i18n_rev() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let rev = std::fs::read_to_string(root.join("craft-i18n.rev")).unwrap();
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let rev = std::fs::read_to_string(here.join("../../craft-i18n.rev")).unwrap();
     let rev = rev.trim();
     assert!(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()), "craft-i18n.rev holds one full SHA: {rev:?}");
-    let manifest = std::fs::read_to_string(root.join("packaging/linux/flatpak/ai.storyteller.wordcraft.yml")).unwrap();
+    let manifest = std::fs::read_to_string(here.join("../../packaging/linux/flatpak/ai.storyteller.wordcraft.yml")).unwrap();
     let source = manifest.split("url: https://github.com/storytold/craft-i18n").nth(1).expect("a craft-i18n git source");
     let source = source.split("- type:").next().unwrap_or(source);
     let commit = source.lines().find_map(|l| l.trim().strip_prefix("commit:")).expect("the craft-i18n source pins a commit");
@@ -372,8 +399,8 @@ fn the_flatpak_manifest_pins_the_craft_i18n_rev() {
 /// The macOS bundle declares the registered UI languages for AppKit's system dialogs.
 #[test]
 fn the_macos_bundle_declares_the_registered_languages() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let plist = std::fs::read_to_string(root.join("packaging/macos/Info.plist.in")).unwrap();
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plist = std::fs::read_to_string(here.join("../../packaging/macos/Info.plist.in")).unwrap();
     let (_, localizations) = plist.split_once("<key>CFBundleLocalizations</key>").expect("CFBundleLocalizations key");
     let localizations = localizations.trim_start().strip_prefix("<array>").expect("CFBundleLocalizations array");
     let (localizations, _) = localizations.split_once("</array>").expect("end of CFBundleLocalizations array");
