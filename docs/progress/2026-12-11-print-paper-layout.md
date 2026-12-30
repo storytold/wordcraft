@@ -1,0 +1,1 @@
+- 2026-12-11 · With Print Markup off, WordCraft requests the paper for the first page in the printed range even when hiding tracked deletions shifts a section break (#8443).

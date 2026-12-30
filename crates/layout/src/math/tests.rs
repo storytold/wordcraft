@@ -106,6 +106,45 @@ fn long_display_equations_wrap_before_operators_and_indent() {
 }
 
 #[test]
+fn oversized_display_equation_wraps_inside_a_simple_fence() {
+    let short = "0.524637+1.221949+1.413971+1.581638+1.736821+2.102351";
+    let long = format!("{short}+2.761324+3.410289");
+    let prefix = "≈0.5\u{2009}";
+    let math = |sum: &str| Math {
+        nodes: vec![
+            MNode::Run(MRun::new("Q")),
+            MNode::Run(MRun::new(prefix)),
+            MNode::Delim { beg: Some('('), end: Some(')'), sep: None, grow: false, shp_match: false, elems: vec![vec![MNode::Run(MRun::new(sum))]] },
+        ],
+        ..Default::default()
+    };
+    let mp = MathProps::default();
+    let short_width = lay_in(&math(short), "", true, 1e4, &mp).width;
+    let full_width = lay_in(&math(&long), "", true, 1e4, &mp).width;
+    let avail = 468.0f32.clamp(short_width + 1.0, full_width - 1.0);
+    let wrapped = lay_in(&math(&long), "", true, avail, &mp);
+    let drawn = lines(&wrapped);
+    assert!(drawn.len() >= 2, "{drawn:?}");
+    let indent = mp.wrap_indent.min(avail * 0.5);
+    for (_, row) in drawn.iter().skip(1) {
+        assert!((row[0].0 - indent).abs() < 0.01 && row[0].1 == "+", "{row:?}");
+    }
+    let text: String = drawn.iter().flat_map(|(_, row)| row.iter().map(|(_, text)| text.as_str())).collect();
+    assert!(text.ends_with(&format!("({long})")), "{text}");
+    assert!(wrapped.width <= avail + 0.01);
+    assert!(wrapped.slots.iter().all(|s| s.x >= -0.01 && s.x <= avail + 0.01));
+    let start = wrapped.slot(&[(2, 0)], 0).unwrap();
+    let end = wrapped.slot(&[(2, 0)], long.len()).unwrap();
+    assert_eq!((start.off, end.off), (0, long.len()));
+    assert!(end.y < start.y);
+    let after_fence = wrapped.slot(&[], prefix.chars().count() + 2).unwrap();
+    assert_eq!(after_fence.off, prefix.chars().count() + 2);
+    assert!(after_fence.x > end.x && (after_fence.y - end.y).abs() < 0.01);
+    assert_eq!(lines(&lay_in(&math(short), "", true, avail, &mp)).len(), 1);
+    assert_eq!(lines(&lay_in(&math(&long), "", false, avail, &mp)).len(), 1);
+}
+
+#[test]
 fn manual_breaks_start_new_lines() {
     crate::test_fonts();
     let mp = MathProps::default();
@@ -415,4 +454,30 @@ fn a_long_text_run_lays_out_in_linear_time() {
     let eq = |n: usize| Math { nodes: vec![MNode::Run(MRun { nor: true, ..MRun::new("a".repeat(n)) })], ..Default::default() };
     let lay = |m: &Math| drop(std::hint::black_box(lay_in(m, "", false, 1e6, &MathProps::default())));
     assert_linear_steps("math text run", 400, eq, lay);
+}
+
+#[test]
+fn an_equation_with_a_size_of_its_own_is_all_that_size() {
+    use wordcraft_doc::math::*;
+    let sized = |lin: &str, size: Option<f32>| {
+        let mut nodes = parse_linear(lin);
+        wordcraft_doc::math_edit::each_run_mut(&mut nodes, &mut |r| r.size = size);
+        Math { nodes, ..Default::default() }
+    };
+    let lay = |m: &Math, at: f32| layout_equation(m, "", &ResolvedChar { size: at, ..rc() }, true, 400.0, &MathProps::default(), &mut 0);
+    // Brackets, a fraction, a root and a sum: parts no run draws. In 9 pt text the equation of
+    // 12 pt runs is the one in 12 pt text.
+    let lin = "(x/y)=√(a)+∑_(i=1)^n▒b";
+    let (own, plain) = (lay(&sized(lin, Some(12.0)), 9.0), lay(&sized(lin, None), 12.0));
+    assert!(plain.width > lay(&sized(lin, None), 9.0).width + 1.0);
+    assert_eq!((own.width, own.ascent, own.descent), (plain.width, plain.ascent, plain.descent));
+    // Runs of different sizes, or one without a size: the rest follows the text around.
+    let mut mixed = sized(lin, Some(12.0));
+    let mut first = true;
+    wordcraft_doc::math_edit::each_run_mut(&mut mixed.nodes, &mut |r| {
+        if std::mem::take(&mut first) {
+            r.size = None;
+        }
+    });
+    assert!(lay(&mixed, 9.0).width < own.width);
 }
