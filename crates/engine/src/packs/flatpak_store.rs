@@ -7,9 +7,10 @@
 //! reach both, so the copy runs there, through the host spawn the updater already needs
 //! (`--talk-name=org.freedesktop.Flatpak`).
 //!
-//! It runs from [`super::use_font_store`], so both the app and `wordcraft-cli` try it at startup.
-//! Each startup waits at most five seconds for the copy, and a separate deadline stops the host
-//! copy itself. The next startup retries an interrupted copy.
+//! It runs from [`super::use_font_store`], so both the app and `wordcraft-cli` try it at startup
+//! until the shared store has a completion marker. The host also writes the marker if the shared
+//! store exists and there is nothing to copy. Startup waits at most five seconds for an attempt,
+//! and a separate deadline stops the host copy itself. The next startup retries unfinished work.
 //!
 //! The copy adds missing locales and leaves existing shared entries and the old store intact.
 //! WordCraft reads the installed packs from their folders. The private installed record is copied
@@ -48,20 +49,40 @@ finished && exit 0
 src_packs="$src/language-packs"
 src_record="$src/language-packs.json"
 dst_record="$dst/language-packs.json"
-have_dir=0
-have_record=0
-[ ! -L "$src_packs" ] && [ -d "$src_packs" ] && have_dir=1
-[ ! -L "$src_record" ] && [ -f "$src_record" ] && have_record=1
-[ "$have_dir" = 1 ] || [ "$have_record" = 1 ] || exit 0
-mkdir -p "$dst" || exit 1
+read_source() {
+  have_dir=0
+  have_record=0
+  if [ ! -L "$src_packs" ] && [ -d "$src_packs" ]; then have_dir=1; fi
+  if [ ! -L "$src_record" ] && [ -f "$src_record" ]; then have_record=1; fi
+}
+have_source() { [ "$have_dir" = 1 ] || [ "$have_record" = 1 ]; }
+if [ ! -d "$dst" ]; then
+  read_source
+  have_source || exit 0
+  mkdir -p "$dst" || exit 1
+fi
 cd -P "$dst" || exit 1
 dst_packs="$PWD/language-packs"
 [ ! -L "$dst/.lock" ] || exit 1
 exec 9>> "$dst/.lock"
 flock -x 9 || exit 1
 finished && exit 0
-
-find "$dst" -maxdepth 1 -type d -name '.wordcraft-migrating.*' -mmin +1440 -prune -exec rm -rf {} + 2>/dev/null
+read_source
+if ! have_source; then
+  # A failed lookup can look like a missing store. Check that the nearest existing
+  # directory and its entries can be read before treating the absence as final.
+  ancestor="$src"
+  while [ "$ancestor" != / ] && [ ! -e "$ancestor" ] && [ ! -L "$ancestor" ]; do
+    ancestor=${ancestor%/*}
+    ancestor=${ancestor:-/}
+  done
+  [ -d "$ancestor" ] && [ -x "$ancestor" ] || exit 1
+  find -H "$ancestor" -maxdepth 1 -ls >/dev/null || exit 1
+  read_source
+fi
+if have_source; then
+  find "$dst" -maxdepth 1 -type d -name '.wordcraft-migrating.*' -mmin +1440 -prune -exec rm -rf {} + 2>/dev/null
+fi
 stage=$(mktemp -d "$dst/.wordcraft-migrating.XXXXXX") || exit 1
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -164,7 +185,7 @@ fn wait_for_child(cmd: &mut Command, deadline: Instant) -> io::Result<ExitStatus
     Err(error)
 }
 
-/// Copy missing private Language packs into the Flatpak's shared store before opening it.
+/// Attempt the Flatpak's private store migration before opening the shared store.
 /// A failure or timeout is logged and the next startup retries unfinished work.
 pub(super) fn migrate_private_store() {
     let in_flatpak = Path::new("/.flatpak-info").exists();

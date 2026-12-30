@@ -76,7 +76,7 @@ fn the_host_script_copies_packs_once_and_never_overwrites() {
     assert!(run(&private, &shared));
     assert!(!shared.join("language-packs").exists());
 
-    // A missing or empty old store is not an error and creates nothing.
+    // A missing or empty old store does not create a shared store.
     let shared = root.join("three/shared");
     assert!(run(&root.join("three/none"), &shared));
     fs::create_dir_all(root.join("three/empty")).unwrap();
@@ -122,6 +122,23 @@ fn the_host_script_copies_packs_once_and_never_overwrites() {
     assert!(!names(&shared).iter().any(|n| n.starts_with(".wordcraft-migrating")));
     assert!(!shared.join("language-packs/language-packs").exists());
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_host_script_marks_an_existing_shared_store_when_there_are_no_old_packs() {
+    let root = test_root("nothing-to-copy");
+    let settings_only = root.join("settings-only");
+    fs::create_dir_all(&settings_only).unwrap();
+    fs::write(settings_only.join("settings.json"), "{\"network\":\"on\"}").unwrap();
+    for private in [root.join("missing"), settings_only] {
+        let shared = private.with_extension("shared");
+        fs::create_dir_all(&shared).unwrap();
+        assert!(run(&private, &shared));
+        assert!(shared.join(DONE_FILE).symlink_metadata().unwrap().is_file());
+        assert_eq!(names(&shared), [".lock", DONE_FILE]);
+        assert!(run(&private, &shared));
+    }
     let _ = fs::remove_dir_all(&root);
 }
 

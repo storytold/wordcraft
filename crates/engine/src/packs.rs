@@ -156,9 +156,10 @@ pub fn set_backend(backend: Option<Arc<dyn Backend>>) {
 /// (`user`: an Install click may turn downloading on) or as an agent (the CLI, headless MCP: it
 /// never can). The pack index is the pinned one, or `CRAFT_LANGUAGE_PACK_INDEX` (a URL or a path,
 /// for testing packs before they are published), which the font store reads itself. Returns
-/// whether there is a store folder. In the Flatpak, startup waits up to five seconds to copy
-/// missing Language packs from the old private store into the shared one. An interrupted copy
-/// can resume on the next launch.
+/// whether there is a store folder. In the Flatpak, startup waits up to five seconds for each
+/// attempt to copy missing Language packs from the old private store into the shared one.
+/// The shared store's completion marker skips later attempts, including when there was nothing to
+/// copy. An interrupted attempt can resume on the next launch.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn use_font_store(user: bool) -> bool {
     #[cfg(target_os = "linux")]
