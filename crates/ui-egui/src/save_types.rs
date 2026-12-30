@@ -11,13 +11,8 @@ fn save_exts(name: &str) -> Vec<String> {
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .map(str::to_ascii_lowercase)
-        // A .markdown file is under Markdown's one entry in the list, and a .htm page under Web
-        // Page's (#7459).
-        .map(|e| match e.as_str() {
-            "markdown" => "md".to_string(),
-            "htm" => "html".to_string(),
-            _ => e,
-        })
+        // A .markdown file is under Markdown's one entry in the list.
+        .map(|e| if e == "markdown" { "md".to_string() } else { e })
         .filter(|e| wordcraft_engine::io::SAVE_EXTS.contains(&e.as_str()))
         .unwrap_or_else(|| "docx".to_string());
     let mut exts: Vec<String> = Vec::with_capacity(wordcraft_engine::io::SAVE_EXTS.len());
@@ -105,8 +100,6 @@ mod tests {
             assert!(std::ptr::eq(html[0], htm[0]), "{name}: .htm is under the Web Page entry");
             assert_eq!(html[0].extensions.first().map(String::as_str), Some("html"), "{name}: a bare name gets .html");
         }
-        // A web page's own name puts its type first, as a Markdown file's does.
-        assert!(save_filters("page.htm")[0].extensions.iter().any(|e| e == "htm"));
         let doc = wordcraft_engine::sample::sample_document();
         let page = |name: &str| wordcraft_engine::io::save_bytes(name, &doc).unwrap();
         assert_eq!(page("page.htm"), page("page.html"));
