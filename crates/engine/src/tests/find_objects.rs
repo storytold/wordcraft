@@ -218,6 +218,8 @@ fn a_match_whose_content_control_would_come_apart_is_left_alone_and_reported() {
             if matches!(way, Way::Tracked) {
                 // The control stays whole, with the struck-out text: nothing comes apart.
                 assert_eq!(replace(&mut s, way, find, with, "wildcards"), (1, 0), "{find}, {way:?}");
+                // Accepted, the control is gone with the struck-out text: no mark of it is left.
+                assert!(!written(&s).contains('\u{FFFC}'), "{find}, {way:?}: {:?}", written(&s));
                 continue;
             }
             assert_eq!(replace(&mut s, way, find, with, "wildcards"), (0, 1), "{find}, {way:?}");
