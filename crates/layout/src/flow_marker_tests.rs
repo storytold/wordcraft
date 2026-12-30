@@ -53,13 +53,11 @@ fn marker_only_suffix_scan_does_not_repeat_paragraph_prefix_work() {
         };
         (p, start)
     };
-    let (small, small_start) = paragraph(2_000);
-    let (big, big_start) = paragraph(16_000);
-    let (t1, tk, ratio) = crate::tests::cost_ratio(
-        8,
-        || assert!(std::hint::black_box(only_markers(&small, small_start..small.len()))),
-        || assert!(std::hint::black_box(only_markers(&big, big_start..big.len()))),
-    );
-    eprintln!("8x markers cost {ratio:.2}x: {t1:.6}s -> {tk:.6}s");
-    assert!(ratio < 20.0, "8x markers cost {ratio:.2}x: {t1:.6}s -> {tk:.6}s");
+    let steps = |n| {
+        let (p, start) = paragraph(n);
+        wordcraft_doc::work::count(|| assert!(only_markers(&p, start..p.len())))
+    };
+    let (small, big) = (steps(2_000), steps(16_000));
+    assert!(small > 0, "the object walk must be counted");
+    assert!(big <= 12 * small, "8x markers took {small} → {big} steps");
 }

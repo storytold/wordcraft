@@ -1,18 +1,33 @@
-//! A count of the characters a paragraph's object lookups walk, for the linear-time tests of the
-//! crates that use them: an input 8x the size must cost about 8x the steps, which a busy machine
-//! can't skew the way it skews a timing. Counted only in tests (this crate's, and other crates'
-//! through the `test-support` feature, which they turn on as a dev-dependency); in the app the
-//! count is nothing.
+//! A step counter for linear-time tests across crates. It records paragraph object-lookup
+//! character walks, block and path walks, and page items inspected by layout's object lookups,
+//! including non-objects and misses. Engine tests measure connector rerouting with this counter.
+//! Enabled in this crate's tests and by the test-support feature for callers' tests. In the app
+//! the count is nothing.
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// The steps counted on this thread.
     static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The paragraphs inspected by text box anchor lookups on this thread.
+    static TEXT_BOX_ANCHOR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Count `n` steps of a walk (nothing outside tests).
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn text_box_anchor_visit() {
+    TEXT_BOX_ANCHOR_VISITS.with(|steps| steps.set(steps.get().saturating_add(1)));
+}
+
+/// The number of paragraphs inspected by text box anchor lookups during the action.
+#[cfg(any(test, feature = "test-support"))]
+pub fn count_text_box_anchor_visits(f: impl FnOnce()) -> usize {
+    let before = TEXT_BOX_ANCHOR_VISITS.with(std::cell::Cell::get);
+    f();
+    TEXT_BOX_ANCHOR_VISITS.with(std::cell::Cell::get).saturating_sub(before)
+}
+
+/// Count steps in a walk. Shared by document traversal and callers that measure related work.
 #[inline(always)]
-pub(crate) fn steps(n: usize) {
+pub fn steps(n: usize) {
     #[cfg(any(test, feature = "test-support"))]
     STEPS.with(|s| s.set(s.get().saturating_add(n as u64)));
     #[cfg(not(any(test, feature = "test-support")))]
