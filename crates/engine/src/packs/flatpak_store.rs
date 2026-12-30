@@ -111,7 +111,7 @@ pub(super) fn store_paths(env: impl Fn(&str) -> Option<OsString>, in_flatpak: bo
     (private != shared).then_some((private, shared))
 }
 
-fn command(private: &Path, shared: &Path) -> Command {
+pub(super) fn command(private: &Path, shared: &Path) -> Command {
     let mut cmd = Command::new("flatpak-spawn");
     // Keep the host timer independent of the client so it can stop the whole copy if the
     // sandbox kills flatpak-spawn before the host command exits.

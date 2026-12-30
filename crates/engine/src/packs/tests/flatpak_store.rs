@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use super::super::flatpak_store::{DONE_FILE, SCRIPT, STARTUP_WAIT, run_with_deadline, store_paths};
+use super::super::flatpak_store::{DONE_FILE, SCRIPT, STARTUP_WAIT, command, run_with_deadline, store_paths};
 
 #[test]
 fn store_paths_come_from_the_sandbox_and_host_data_homes() {
@@ -22,6 +22,17 @@ fn store_paths_come_from_the_sandbox_and_host_data_homes() {
     assert_eq!(store_paths(env_of(chosen), true), None);
     let same = &[("XDG_DATA_HOME", "/h/.local/share"), ("HOME", "/h")];
     assert_eq!(store_paths(env_of(same), true), None);
+}
+
+/// The host runs the script under a timer of its own, with the stores and the done file in the
+/// order the script reads them.
+#[test]
+fn the_host_command_runs_the_script_under_its_own_timer() {
+    let cmd = command(Path::new("/old"), Path::new("/shared"));
+    assert_eq!(cmd.get_program(), "flatpak-spawn");
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(args[..7], ["--host", "timeout", "--kill-after=1s", "4s", "sh", "-c", SCRIPT]);
+    assert_eq!(args[7..], ["sh", "/old", "/shared", DONE_FILE]);
 }
 
 fn run(private: &Path, shared: &Path) -> bool {
