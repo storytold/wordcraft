@@ -97,6 +97,9 @@ fn nests(obj: &InlineObject) -> bool {
 ///
 /// `None` when the replacement would take a range apart: one end of a field, content control,
 /// bookmark, comment or editable range put back and the other deleted, or the ends out of order.
+/// Whole fields and content controls may change places, as long as each still closes inside the
+/// one it opened in; beside a field or control that has one end outside the match, they keep the
+/// order they have.
 /// Also for a text box that is linked to another: taking it out of the text, even for a moment,
 /// rearranges the text of its chain. Replace leaves such a match alone and says so.
 ///
@@ -167,13 +170,21 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
             }
         }
     }
+    // Each whole field's or content control's start, by its end.
+    let mut nest_starts: BTreeMap<&Pos, &Pos> = fields.clone();
+    nest_starts.extend(pairs.iter().filter(|(start, _)| whole.contains(start)).map(|(start, end)| (*end, *start)));
+    // Whether a field or content control has one end outside the match.
+    let strays = found.iter().any(|(pos, (obj, _))| nests(obj) && !nest_starts.contains_key(pos) && !nest_starts.values().any(|start| *start == pos));
+    // The ends of whole fields and content controls, as the replacement first has them.
+    let mut nested: Vec<&Pos> = Vec::new();
     let mut out = Vec::new();
     // Where each object of the match first stands in the replacement.
     let mut placed: BTreeMap<&Pos, usize> = BTreeMap::new();
     let mut last_nested = None;
     // The ends of whole fields as the replacement has them, each with its place in `out` and
-    // whether it is a second copy.
-    let mut field_ends: Vec<(&Pos, usize, bool)> = Vec::new();
+    // whether it is a second copy; and, marked so, each field end or start whose other end is
+    // outside the match.
+    let mut field_ends: Vec<(&Pos, usize, bool, bool)> = Vec::new();
     for (nth, pos) in from.iter().enumerate() {
         let Some((pos, (obj, props))) = pos.as_ref().and_then(|pos| found.get_key_value(pos)) else { continue };
         let boxes = obj.text_boxes();
@@ -189,7 +200,9 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
         let whole_field = fields.contains_key(pos) || field_starts.contains(pos);
         let again = placed.contains_key(pos);
         if whole_field {
-            field_ends.push((pos, out.len(), again));
+            field_ends.push((pos, out.len(), again, false));
+        } else if !again && matches!(obj, InlineObject::FieldStart { .. } | InlineObject::FieldEnd) {
+            field_ends.push((pos, out.len(), false, true));
         }
         if again {
             if !repeats(obj) && !whole_field {
@@ -198,11 +211,15 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
         } else {
             placed.insert(pos, out.len());
             if nests(obj) {
-                // Fields and content controls nest, so their ends keep the order they have.
-                if last_nested.is_some_and(|last| last > pos) {
-                    return None;
+                if strays {
+                    // Fields and content controls nest, so their ends keep the order they have.
+                    if last_nested.is_some_and(|last| last > pos) {
+                        return None;
+                    }
+                    last_nested = Some(pos);
+                } else {
+                    nested.push(pos);
                 }
-                last_nested = Some(pos);
             }
         }
         out.push(Carried { nth, obj: (*obj).clone(), props: (*props).clone() });
@@ -215,24 +232,52 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
     if !whole_or_gone {
         return None;
     }
-    // A second copy of a field comes with both its ends, each start before its end. Should the
-    // copies not make whole fields, they come as text.
-    let mut open = Vec::new();
-    let closed = field_ends.iter().all(|(pos, ..)| match fields.get(pos) {
-        Some(start) => open.pop() == Some(*start),
+    // Whole fields and content controls that changed places: each end closes the start it has.
+    let mut within = Vec::new();
+    for pos in nested {
+        match nest_starts.get(pos) {
+            Some(start) if within.pop() != Some(*start) => return None,
+            Some(_) => {}
+            None => within.push(pos),
+        }
+    }
+    // A second copy of a field comes with both its ends, each start before its end. A copy that
+    // does not close comes as text, and so does one that is open across a field end or start from
+    // outside the match, which would close it or be closed by its end.
+    let mut open: Vec<(&Pos, usize, bool)> = Vec::new();
+    let mut gone: BTreeSet<usize> = BTreeSet::new();
+    for (pos, at, again, stray) in &field_ends {
+        if *stray {
+            gone.extend(open.iter().filter(|(.., again)| *again).map(|(_, at, _)| *at));
+            open.retain(|(.., again)| !*again);
+        } else if let Some(start) = fields.get(pos) {
+            if open.last().is_some_and(|(top, ..)| top == start) {
+                open.pop();
+            } else if *again {
+                gone.insert(*at);
+            }
+        } else {
+            open.push((*pos, *at, *again));
+        }
+    }
+    gone.extend(open.iter().filter(|(.., again)| *again).map(|(_, at, _)| *at));
+    // What is left pairs up; should it not, every copy comes as text.
+    let mut left = Vec::new();
+    let pairs_up = field_ends.iter().filter(|(_, at, _, stray)| !stray && !gone.contains(at)).all(|(pos, ..)| match fields.get(pos) {
+        Some(start) => left.pop() == Some(*start),
         None => {
-            open.push(*pos);
+            left.push(*pos);
             true
         }
     });
-    if !(closed && open.is_empty()) {
-        let copies: BTreeSet<usize> = field_ends.iter().filter(|(.., again)| *again).map(|(_, at, _)| *at).collect();
-        let mut at = 0;
-        out.retain(|_| {
-            at += 1;
-            !copies.contains(&(at - 1))
-        });
+    if !(pairs_up && left.is_empty()) {
+        gone.extend(field_ends.iter().filter(|(_, _, again, _)| *again).map(|(_, at, ..)| *at));
     }
+    let mut at = 0;
+    out.retain(|_| {
+        at += 1;
+        !gone.contains(&(at - 1))
+    });
     Some(out)
 }
 

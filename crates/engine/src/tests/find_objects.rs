@@ -333,3 +333,89 @@ fn a_tracked_replace_does_not_open_an_editable_range_a_second_time() {
         assert_eq!((done, ranges.len()), ((1, 0), 1), "{way:?}");
     }
 }
+
+/// A field start with `instr`, or a field end.
+fn field_end(instr: Option<&str>) -> InlineObject {
+    match instr {
+        Some(instr) => InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false },
+        None => InlineObject::FieldEnd,
+    }
+}
+
+/// `text` with field ends put in at the given places, last place first.
+fn with_fields(text: &str, ends: &[(usize, Option<&str>)]) -> Session {
+    let mut s = Session::new(Document::from_text(text));
+    for (off, instr) in ends {
+        s.doc.insert_object(&Pos::body(0, *off), field_end(*instr), &Default::default()).unwrap();
+    }
+    s
+}
+
+/// The instruction of each field start, and `None` for each field end, in the text's order.
+fn field_ends(s: &Session) -> Vec<Option<String>> {
+    objects(s)
+        .into_iter()
+        .filter_map(|o| match o {
+            InlineObject::FieldStart { instr, .. } => Some(Some(instr)),
+            InlineObject::FieldEnd => Some(None),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many fields the first `letter` of the text stands in.
+fn fields_around(s: &Session, letter: char) -> i32 {
+    let p = s.doc.body[0].as_para().unwrap();
+    let at = p.text.find(letter).unwrap();
+    p.objects_with_offsets().filter(|(off, _)| *off < at).map(|(_, o)| i32::from(matches!(o, InlineObject::FieldStart { .. })) - i32::from(*o == InlineObject::FieldEnd)).sum()
+}
+
+#[test]
+fn two_whole_fields_or_content_controls_change_places() {
+    let (a, b) = (Some("A".to_string()), Some("B".to_string()));
+    for way in WAYS {
+        // "one" and "two", each the result of a field of its own.
+        let mut s = with_fields("one two", &[(7, None), (4, Some("B")), (3, None), (0, Some("A"))]);
+        assert_eq!(replace(&mut s, way, "(?one?) (?two?)", r"\2 \1", "wildcards"), (1, 0), "{way:?}");
+        assert_eq!(written(&s), "\u{FFFC}two\u{FFFC} \u{FFFC}one\u{FFFC}", "{way:?}");
+        assert_eq!(field_ends(&s), [b.clone(), None, a.clone(), None], "{way:?}");
+    }
+    // Content controls stay with struck-out text, so these are the ways without Track Changes.
+    for way in [Way::All, Way::Each] {
+        let mut s = Session::new(Document::from_text("one two"));
+        for (from, to) in [(4, 7), (0, 3)] {
+            run(&mut s, "select.range", json!({"anchor": Pos::body(0, from), "focus": Pos::body(0, to)}));
+            run(&mut s, "developer.richText", json!({}));
+        }
+        let before = objects(&s);
+        assert_eq!(before.len(), 4, "two controls, each with two ends");
+        assert_eq!(replace(&mut s, way, "(?one?) (?two?)", r"\2 \1", "wildcards"), (1, 0), "{way:?}");
+        assert_eq!(written(&s), "\u{FFFC}two\u{FFFC} \u{FFFC}one\u{FFFC}", "{way:?}");
+        assert_eq!(objects(&s), [&before[2..], &before[..2]].concat(), "{way:?}");
+    }
+}
+
+#[test]
+fn only_the_field_copies_that_do_not_close_come_as_text() {
+    // Two whole fields; the replacement repeats the start of the second alone, then the first whole.
+    let mut s = with_fields("one two", &[(7, None), (4, Some("B")), (3, None), (0, Some("A"))]);
+    let find = "((\u{FFFC}one\u{FFFC}) (\u{FFFC})two\u{FFFC})";
+    assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": find, "with": "$1$3$2", "regex": true}))["replaced"], 1);
+    assert_eq!(written(&s), "\u{FFFC}one\u{FFFC} \u{FFFC}two\u{FFFC}\u{FFFC}one\u{FFFC}");
+    let (a, b) = (Some("A".to_string()), Some("B".to_string()));
+    assert_eq!(field_ends(&s), [a.clone(), None, b, None, a, None]);
+}
+
+#[test]
+fn a_field_copy_is_not_left_open_across_the_end_of_a_field_from_outside() {
+    // "a" and the field around "b" are the result of an outer field that starts before the match;
+    // "c" follows that field. The replacement repeats the inner start in front of the outer end
+    // and the inner end behind "c", where the outer end would close the copy and "c" would become
+    // part of the outer field's result.
+    let mut s = with_fields("abc", &[(2, None), (2, None), (1, Some("IN")), (0, Some("OUT"))]);
+    assert_eq!(fields_around(&s, 'c'), 0);
+    let find = "a(\u{FFFC}b)(\u{FFFC})(\u{FFFC}c)";
+    assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": find, "with": "$1$2$1$3$2", "regex": true}))["replaced"], 1);
+    assert_eq!(fields_around(&s, 'c'), 0, "{:?}", written(&s));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "bbc");
+}
