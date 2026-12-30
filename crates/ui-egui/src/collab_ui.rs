@@ -520,14 +520,8 @@ fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool, doc_rev: (u64, u64)) -> A
         }
     });
     if d.join {
+        expire_stale_consent(d, dirty, doc_rev);
         if dirty {
-            // The consent covers only the revision the box was ticked at: a later edit (from
-            // another window on the same document) drops it and has to be ticked again.
-            if d.discard && d.discard_rev != Some(doc_rev) {
-                d.discard = false;
-                d.discard_rev = None;
-                d.error = tl!("This document changed since you agreed to discard changes; review Join again.").to_string();
-            }
             ui.add_space(4.0);
             ui.label(RichText::new(tl!("Joining replaces this document, which has unsaved changes.")).color(t.orange));
             let before = d.discard;
@@ -558,6 +552,20 @@ fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool, doc_rev: (u64, u64)) -> A
         }
     });
     action
+}
+
+/// Drops a consent that no longer covers the document's revision. The consent was given for one
+/// revision: a later edit (from another window on the same document) is not covered by it. A dirty
+/// document asks for the box again; a clean one needs no consent at all, so the stale one is
+/// dropped silently and the join goes on (#8297).
+fn expire_stale_consent(d: &mut ShareDialog, dirty: bool, doc_rev: (u64, u64)) {
+    if d.discard && d.discard_rev != Some(doc_rev) {
+        d.discard = false;
+        d.discard_rev = None;
+        if dirty {
+            d.error = tl!("This document changed since you agreed to discard changes; review Join again.").to_string();
+        }
+    }
 }
 
 /// Runs the transport's `share` or `join` command; its answer's `collab.join` starts the session
@@ -627,5 +635,42 @@ mod tests {
         assert!(err.contains("changed since you agreed"), "{err}");
         assert!(app.session.dirty, "the document stays dirty and unsaved");
         assert!(app.collab.join_discard.is_none(), "no discard consent was recorded");
+    }
+
+    /// A consent that no longer covers the document's revision is dropped. A dirty document asks
+    /// for the box again (#8297).
+    #[test]
+    fn a_stale_discard_consent_asks_again_for_a_dirty_document() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Draft")), crate::Services::default());
+        app.session.dirty = true;
+        let mut d = ShareDialog::new(&mut app, true);
+        d.discard = true;
+        d.discard_rev = Some((app.session.document_id(), app.session.rev()));
+        // Another window sharing the session edits the document after the box was ticked.
+        app.session.run("text.insert", &json!({"text": " later"})).unwrap();
+        let doc_rev = (app.session.document_id(), app.session.rev());
+        expire_stale_consent(&mut d, true, doc_rev);
+        assert!(!d.discard, "the stale consent is dropped");
+        assert!(d.discard_rev.is_none(), "the stale revision is dropped with it");
+        assert!(d.error.contains("changed since you agreed"), "{}", d.error);
+    }
+
+    /// A clean document needs no consent: a stale one is dropped silently, so the join goes on
+    /// instead of refusing for a revision the document no longer has (#8297).
+    #[test]
+    fn a_stale_discard_consent_does_not_refuse_a_clean_document() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Saved")), crate::Services::default());
+        let mut d = ShareDialog::new(&mut app, true);
+        d.discard = true;
+        d.discard_rev = Some((app.session.document_id(), app.session.rev()));
+        // Another window sharing the session edits the document after the box was ticked, and the
+        // document is saved: it is clean now, so there is nothing to discard.
+        app.session.run("text.insert", &json!({"text": " later"})).unwrap();
+        app.session.dirty = false;
+        let doc_rev = (app.session.document_id(), app.session.rev());
+        expire_stale_consent(&mut d, false, doc_rev);
+        assert!(!d.discard, "the stale consent is dropped");
+        assert!(d.discard_rev.is_none(), "the stale revision is dropped with it");
+        assert!(d.error.is_empty(), "a clean document needs no consent, so nothing is refused");
     }
 }
