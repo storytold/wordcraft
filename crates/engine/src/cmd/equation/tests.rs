@@ -423,6 +423,81 @@ fn left_and_right_step_into_an_equation_next_to_the_caret() {
     assert_eq!(editing(&s), Some((p0.path.clone(), 1, MathPos::default())));
 }
 
+fn drawn_equation(s: &mut Session) -> String {
+    use wordcraft_layout::{Placed, math::MItem};
+
+    let layout = s.layout();
+    let mut drawn = String::new();
+    for item in &layout.pages[0].items {
+        let Placed::Lines { para, l0: 0, .. } = item else { continue };
+        for (_, math) in &para.maths {
+            for part in &math.items {
+                if let MItem::Glyphs { text, .. } = part {
+                    drawn.push_str(text);
+                }
+            }
+        }
+    }
+    drawn
+}
+
+#[test]
+fn enter_preserves_normal_text_before_an_equation_number() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "See "})).unwrap();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.normalText", &json!({"value": true})).unwrap();
+    s.run("equation.type", &json!({"text": "item #7"})).unwrap();
+    s.run("equation.normalText", &json!({"value": false})).unwrap();
+    s.run("equation.type", &json!({"text": "a=b"})).unwrap();
+    let original = linear(&s);
+    s.run("equation.type", &json!({"text": "#(9)"})).unwrap();
+    s.run("equation.enter", &json!({})).unwrap();
+    let drawn = drawn_equation(&mut s);
+    s.run("equation.number", &json!({"value": false})).unwrap();
+    assert_eq!(linear(&s), original, "drawn before removing the number: {drawn}");
+    assert!(drawn.contains("#7") && drawn.contains('9') && drawn.matches('#').count() == 1, "{drawn}");
+}
+
+/// #7860: a typed equation number kept its visible separator when the equation started inline.
+#[test]
+fn enter_places_a_typed_equation_number_after_text() {
+    for prefix in ["", "Given "] {
+        let mut s = session();
+        if !prefix.is_empty() {
+            s.run("text.insert", &json!({"text": prefix})).unwrap();
+        }
+        s.run("insert.equation", &json!({})).unwrap();
+        s.run("equation.type", &json!({"text": "a=b#(7)"})).unwrap();
+        let before = s.doc.clone();
+        s.run("equation.enter", &json!({})).unwrap();
+        let drawn = drawn_equation(&mut s);
+        assert!(drawn.contains('7') && !drawn.contains('#'), "{prefix:?}: {drawn:?}");
+        assert_eq!(linear(&s), "a=b#(7)");
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        let at = Pos::body(0, prefix.len());
+        let para = reopened.para_at(&at).unwrap();
+        assert!(para.text.starts_with(prefix));
+        assert!(matches!(para.object_at(at.off), Some(InlineObject::Equation { display: true, linear, .. }) if linear == "a=b#(7)"));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc, before);
+    }
+}
+
+#[test]
+fn enter_leaves_a_hash_in_normal_equation_text_inline() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "See "})).unwrap();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.normalText", &json!({"value": true})).unwrap();
+    s.run("equation.type", &json!({"text": "item #7"})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    s.run("equation.enter", &json!({})).unwrap();
+    let obj = s.doc.para_at(&at).unwrap().object_at(at.off).unwrap();
+    assert!(matches!(obj, InlineObject::Equation { display: false, .. }));
+    assert!(obj.plain_text().contains("#7"));
+}
+
 #[test]
 fn numbering_conversion_and_display() {
     let mut s = session();
