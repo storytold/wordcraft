@@ -277,6 +277,9 @@ impl PageBuilder {
     }
     /// A top-level block starts here (see `block_marks`).
     pub(crate) fn mark_block(&mut self) {
+        if self.web {
+            return;
+        }
         if let Some(pg) = self.pages.last() {
             let behind = self.behind.last().copied().unwrap_or(0);
             self.block_marks.push(pg.items.len().saturating_sub(behind));

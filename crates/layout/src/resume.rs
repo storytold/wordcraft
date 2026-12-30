@@ -670,6 +670,19 @@ mod tests {
         edits_match(ViewMode::Web, 42);
     }
 
+    #[test]
+    fn web_and_draft_snapshots_do_not_accumulate_block_marks() {
+        let doc = Document::from_text(&"Body\n".repeat(100));
+        for view in [ViewMode::Web, ViewMode::Draft] {
+            let opts = LayoutOptions { view, web_width: 500.0, incremental: true, ..Default::default() };
+            let mut cache = LayoutCache::new();
+            layout(&doc, &mut cache, &opts);
+            let marks = &cache.resume.as_ref().unwrap().marks;
+            assert!(marks.len() > 1);
+            assert!(marks.iter().all(|(_, m)| m.snap.pb.block_marks.is_empty()), "{view:?}");
+        }
+    }
+
     /// Long keep-with-next chains of numbered paragraphs: each looks ahead to the chain's end,
     /// and measures it again from its start.
     #[test]
