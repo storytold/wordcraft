@@ -188,6 +188,11 @@ pub mod p {
     pub fn str<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
         v.get(k).and_then(Value::as_str)
     }
+    /// Field text with the vertical tab many programs write for a manual line break turned into `\n`:
+    /// the .docx writer cannot hold the vertical tab (#3383).
+    pub fn line_feeds(text: &str) -> String {
+        text.replace('\u{B}', "\n")
+    }
     pub fn req_str<'a>(v: &'a Value, k: &str) -> Result<&'a str, CmdError> {
         str(v, k).ok_or_else(|| CmdError::Params(format!("`{k}` (string) is required")))
     }
@@ -207,6 +212,17 @@ pub mod p {
     }
     pub fn bool(v: &Value, k: &str) -> Option<bool> {
         v.get(k).and_then(Value::as_bool)
+    }
+    /// Check the argument names before editing. A shortcut may supply null instead of an empty object.
+    pub(crate) fn only_keys(v: &Value, allowed: &[&str]) -> Result<(), CmdError> {
+        if v.is_null() {
+            return Ok(());
+        }
+        let args = v.as_object().ok_or_else(|| CmdError::Params("expected a parameter object".into()))?;
+        if let Some(key) = args.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(CmdError::Params(format!("unknown parameter `{key}`")));
+        }
+        Ok(())
     }
     /// Read an optional properties object. Unknown non-null keys are refused: the parsed value is
     /// serialized back, and every non-null input key must be one the value can produce. `None` when

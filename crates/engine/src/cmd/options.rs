@@ -18,12 +18,12 @@ pub const MAX_WORD_CHARS: usize = 64;
 /// Most words one call may add or remove.
 const MAX_WORDS_PER_CALL: usize = 1000;
 
-/// Command specifications for options commands.
+/// Register the options command and its parameter contract for UI and automation.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("file.options", "Options", "File", options)
             .params(
-                r#"{"pane"?: "general|display|proofing|save|language|accessibility|advanced|agents", "author"?: string, "initials"?: string, "units"?: "inches|centimeters|millimeters|points|picas|auto" (auto: the region's), "region"?: string (a locale tag like pl-PL, saved: the paper File › New starts on, the default units and the decimal separator; auto: the system's), "typingReplacesSelection"?: bool, "pasteAdjustsSpacing"?: bool (paste adds the missing space after . ! ? before pasted words; default on), "insertKeyOvertype"?: bool, "overtype"?: bool, "marks"?: {"tabs"?: bool, "spaces"?: bool, "paragraphs"?: bool, "hidden"?: bool}, "checkSpelling"?: bool, "markGrammar"?: bool, "ignoreUppercase"?: bool, "ignoreNumbers"?: bool, "ignoreInternet"?: bool, "dictionariesFolder"?: string (a folder of Hunspell .aff/.dic files searched first, saved; auto: clear the configured folder), "customDictionary"?: string (a custom-word dictionary file like custom.dic, saved; auto: the default custom-dictionary.txt in the settings folder), "userTemplatesFolder"?: string (the folder File › New lists personal templates from, saved; auto: the app's own Templates folder; not a network folder), "defaultFileLocation"?: string (fallback folder for Open and Save As, saved; a remembered folder takes priority; auto: clear the fallback; local folder only), "addWords"?: [string], "removeWords"?: [string], "pictureMemoryMiB"?: n (the memory one picture may take to decode, saved: 512 up to `pictureMemoryMaxMiB`, brought within that range; pictures needing more show as a grey box, and a higher limit lets a document with a hostile picture take that much memory)} — with any setting it changes them and opens nothing; without, it opens File › Options (at `pane`). Returns the settings."#,
+                r#"{"pane"?: "general|display|proofing|save|language|accessibility|advanced|agents", "author"?: string, "initials"?: string, "defaultZoom"?: integer (10–500 percent)|"onePage"|"pageWidth"|"textWidth"|"document"|null (new/opened documents; does not change this view), "overrideDocumentZoom"?: bool (prefer the default over a saved document zoom), "units"?: "inches|centimeters|millimeters|points|picas|auto" (auto: the region's), "region"?: string (a locale tag like pl-PL, saved: the paper File › New starts on, the default units and the decimal separator; auto: the system's), "typingReplacesSelection"?: bool, "pasteAdjustsSpacing"?: bool (paste adds the missing space after . ! ? before pasted words; default on), "insertKeyOvertype"?: bool, "skipBlankListParagraphs"?: bool, "overtype"?: bool, "marks"?: {"tabs"?: bool, "spaces"?: bool, "paragraphs"?: bool, "hidden"?: bool}, "checkSpelling"?: bool, "markGrammar"?: bool, "ignoreUppercase"?: bool, "ignoreNumbers"?: bool, "ignoreInternet"?: bool, "dictionariesFolder"?: string (a folder of Hunspell .aff/.dic files searched first, saved; auto: clear the configured folder), "customDictionary"?: string (a custom-word dictionary file like custom.dic, saved; auto: the default custom-dictionary.txt in the settings folder), "userTemplatesFolder"?: string (the folder File › New lists personal templates from, saved; auto: the app's own Templates folder; not a network folder), "defaultFileLocation"?: string (fallback folder for Open and Save As, saved; a remembered folder takes priority; auto: clear the fallback; local folder only), "addWords"?: [string], "removeWords"?: [string], "pictureMemoryMiB"?: n (the memory one picture may take to decode, saved: 512 up to `pictureMemoryMaxMiB`, brought within that range; pictures needing more show as a grey box, and a higher limit lets a document with a hostile picture take that much memory)} — with any setting it changes them and opens nothing; without, it opens File › Options (at `pane`). Returns the settings."#,
             )
             .pure(),
         CommandSpec::new("text.overtype", "Overtype", "File › Options › Advanced", |s, v| {
@@ -36,11 +36,13 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// The on/off settings by their `file.options` name.
-fn flags() -> [(&'static str, fn(&mut Prefs) -> &mut bool); 8] {
+fn flags() -> [(&'static str, fn(&mut Prefs) -> &mut bool); 10] {
     [
+        ("overrideDocumentZoom", |p| &mut p.override_document_zoom),
         ("typingReplacesSelection", |p| &mut p.typing_replaces_selection),
         ("pasteAdjustsSpacing", |p| &mut p.paste_adjusts_spacing),
         ("insertKeyOvertype", |p| &mut p.insert_key_overtype),
+        ("skipBlankListParagraphs", |p| &mut p.skip_blank_list_paragraphs),
         ("overtype", |p| &mut p.overtype),
         ("markGrammar", |p| &mut p.mark_grammar),
         ("ignoreUppercase", |p| &mut p.ignore_uppercase),
@@ -88,7 +90,7 @@ fn words_param(v: &Value, k: &str) -> Result<Vec<String>, CmdError> {
     Ok(out)
 }
 
-/// Open File › Options (or change settings programmatically via `file.options`).
+/// Validate all supplied preferences before applying them, or open the requested options pane.
 fn options(s: &mut Session, v: &Value) -> CmdResult {
     let pane = match p::str(v, "pane") {
         Some(name) if PANES.contains(&name) => name,
@@ -106,6 +108,7 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         Some(Value::String(i)) => Some(i.trim().chars().filter(|c| !c.is_control()).take(MAX_INITIALS_CHARS).collect::<String>()),
         Some(_) => return Err(CmdError::Params("`initials` must be a string".into())),
     };
+    let default_zoom = v.get("defaultZoom").map(default_zoom_param).transpose()?;
     let units = match v.get("units") {
         None | Some(Value::Null) => None,
         // `auto` forgets the choice: lengths follow the region again (#838).
@@ -181,6 +184,7 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
 
     let setting = author.is_some()
         || initials.is_some()
+        || default_zoom.is_some()
         || units.is_some()
         || region.is_some()
         || folder.is_some()
@@ -198,6 +202,9 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(i) = initials {
         s.initials = i;
+    }
+    if let Some(zoom) = default_zoom {
+        s.prefs.default_zoom = zoom;
     }
     if let Some(u) = units {
         s.prefs.units = u;
@@ -235,12 +242,7 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         s.view.proofing = b;
         s.prefs.check_spelling = b;
     }
-    if let Some(mib) = picture_memory {
-        // Saturating: negative is 0 and huge is u64::MAX, both then brought within range.
-        let mib = mib.round() as u64;
-        s.prefs.picture_memory_mib = mib;
-        s.prefs.apply_picture_memory();
-    }
+    set_picture_memory(s, picture_memory);
     for w in &add {
         wordcraft_proof::add_word(w);
     }
@@ -263,6 +265,15 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     Ok(r)
 }
 
+/// Applies `pictureMemoryMiB`, when it was given.
+fn set_picture_memory(s: &mut Session, mib: Option<f64>) {
+    if let Some(mib) = mib {
+        // Saturating: negative is 0 and huge is u64::MAX, both then brought within range.
+        s.prefs.picture_memory_mib = mib.round() as u64;
+        s.prefs.apply_picture_memory();
+    }
+}
+
 /// The settings `file.options` reads and sets.
 pub fn current(s: &Session) -> Value {
     let pr = &s.prefs;
@@ -270,6 +281,8 @@ pub fn current(s: &Session) -> Value {
     json!({
         "author": s.author,
         "initials": s.user_initials(),
+        "defaultZoom": default_zoom_value(pr.default_zoom),
+        "overrideDocumentZoom": pr.override_document_zoom,
         "units": s.units(),
         "unitsFromRegion": pr.units.is_none(),
         "region": {"language": region.language, "territory": region.territory, "paper": region.paper().0, "decimal": region.decimal().to_string()},
@@ -277,6 +290,7 @@ pub fn current(s: &Session) -> Value {
         "typingReplacesSelection": pr.typing_replaces_selection,
         "pasteAdjustsSpacing": pr.paste_adjusts_spacing,
         "insertKeyOvertype": pr.insert_key_overtype,
+        "skipBlankListParagraphs": pr.skip_blank_list_paragraphs,
         "overtype": pr.overtype,
         "marks": pr.marks,
         "checkSpelling": s.view.proofing,
@@ -298,6 +312,35 @@ pub fn current(s: &Session) -> Value {
             .map(|(lang, dic)| json!({"language": lang.tag(), "file": dic.map(|d| d.to_string_lossy().into_owned())}))
             .collect::<Vec<_>>(),
     })
+}
+
+/// The preferred opening zoom: a whole percentage, a fit mode, or the document's own choice.
+fn default_zoom_param(v: &Value) -> Result<Option<wordcraft_doc::Zoom>, CmdError> {
+    use wordcraft_doc::{Zoom, ZoomFit};
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) if s == "document" => Ok(None),
+        Value::String(s) if s == "onePage" => Ok(Some(Zoom { percent: 100, fit: Some(ZoomFit::OnePage) })),
+        Value::String(s) if s == "pageWidth" => Ok(Some(Zoom { percent: 100, fit: Some(ZoomFit::PageWidth) })),
+        Value::String(s) if s == "textWidth" => Ok(Some(Zoom { percent: 100, fit: Some(ZoomFit::TextWidth) })),
+        _ => v.as_u64().filter(|n| (10..=500).contains(n)).map(|n| Some(Zoom { percent: n as u32, fit: None })).ok_or_else(|| {
+            CmdError::Params("`defaultZoom` must be a whole percentage from 10 to 500, onePage, pageWidth, textWidth, document, or null".into())
+        }),
+    }
+}
+
+/// Serialize the setting in the same form `file.options` accepts.
+fn default_zoom_value(zoom: Option<wordcraft_doc::Zoom>) -> Value {
+    use wordcraft_doc::ZoomFit;
+    match zoom {
+        None => json!("document"),
+        Some(z) => match z.fit {
+            Some(ZoomFit::OnePage) => json!("onePage"),
+            Some(ZoomFit::PageWidth) => json!("pageWidth"),
+            Some(ZoomFit::TextWidth) => json!("textWidth"),
+            None => json!(z.percent),
+        },
+    }
 }
 
 /// The path the custom dictionary becomes and the words it holds, read before any setting is

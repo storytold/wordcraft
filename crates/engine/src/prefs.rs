@@ -35,8 +35,15 @@ pub struct Prefs {
     pub paste_adjusts_spacing: bool,
     /// The Insert key switches overtype on and off.
     pub insert_key_overtype: bool,
+    /// Home › Paragraph › Numbering and Bullets leave blank paragraphs unnumbered when applying a list.
+    pub skip_blank_list_paragraphs: bool,
     /// Overtype: typed characters replace the ones after the caret.
     pub overtype: bool,
+    /// Preferred zoom for new/opened documents; absent keeps the existing view behavior.
+    #[serde(deserialize_with = "lenient_default_zoom")]
+    pub default_zoom: Option<wordcraft_doc::Zoom>,
+    /// Prefer `default_zoom` even when the document records a zoom of its own.
+    pub override_document_zoom: bool,
     /// The unit rulers and dialogs show lengths in, when the user chose one (File › Options ›
     /// Advanced › Measurement units); `None` follows the region ([`Session::units`]). Saved under
     /// a new key; an older `units` value other than inches (the old default) carries over on load.
@@ -84,7 +91,7 @@ pub struct Prefs {
 }
 
 impl Default for Prefs {
-    /// Default preference values.
+    /// Start with standard editing preferences and no user override for document zoom.
     fn default() -> Self {
         Prefs {
             paper_color: Default::default(),
@@ -95,7 +102,10 @@ impl Default for Prefs {
             typing_replaces_selection: true,
             paste_adjusts_spacing: true,
             insert_key_overtype: false,
+            skip_blank_list_paragraphs: true,
             overtype: false,
+            default_zoom: None,
+            override_document_zoom: false,
             units: Default::default(),
             region: None,
             dictionaries_folder: None,
@@ -123,6 +133,12 @@ pub const MIB: u64 = 1024 * 1024;
 /// The setting in MiB for a decode budget of `bytes`, rounded up so that it sets that budget again.
 pub fn picture_memory_mib(bytes: u64) -> u64 {
     bytes.div_ceil(MIB)
+}
+
+/// A damaged saved zoom must not discard the remaining editing preferences.
+fn lenient_default_zoom<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<wordcraft_doc::Zoom>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<wordcraft_doc::Zoom>(value).ok().filter(|z| (10..=500).contains(&z.percent)))
 }
 
 impl Prefs {

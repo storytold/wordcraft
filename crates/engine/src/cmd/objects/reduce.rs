@@ -200,7 +200,7 @@ fn reduce_one(s: &mut Session, pos: &Pos, o: &InlineObject, f: &ReduceFit, to: (
     let (old, key) = (media.clone(), s.doc.add_media(out, ext));
     // Chained onto the picture's first original, so Reset Picture brings that back.
     let first = s.originals.get(&old).cloned().unwrap_or(old);
-    s.originals.entry(key.clone()).or_insert(first);
+    std::sync::Arc::make_mut(&mut s.originals).entry(key.clone()).or_insert(first);
     edit_obj(s, pos, |o| {
         if let InlineObject::Image { media, .. } = o {
             media.clone_from(&key);
