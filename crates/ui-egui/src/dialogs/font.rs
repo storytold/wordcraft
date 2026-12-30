@@ -462,7 +462,8 @@ fn size_field(ui: &mut Ui, size: &mut Option<f64>) {
         ui,
         |o| o.wheel = Some(WheelScope::Scroll),
         |ui| {
-            NumberField::new(Label::from(tl!("Size:")), Bind::bound(size))
+            let decrements = std::cell::Cell::new(0);
+            let out = NumberField::new(Label::from(tl!("Size:")), Bind::bound(size))
                 .unit_kind(UnitKind::Points)
                 .range(1.0..=1638.0)
                 .step(0.5)
@@ -470,10 +471,24 @@ fn size_field(ui: &mut Ui, size: &mut Option<f64>) {
                 .presets(&presets)
                 .step_from_typed()
                 .stepper(|from, direction, _| {
+                    decrements.set(if direction < 0 { decrements.get() + 1 } else { 0 });
                     let mut sizes = SIZES.into_iter().map(f64::from);
                     if direction > 0 { sizes.find(|&pt| pt > from) } else { sizes.rfind(|&pt| pt < from) }.unwrap_or(from)
                 })
                 .show(ui);
+            // Each decrement emits a Set, even when held at the minimum. Look
+            // back through just these steps so an explicitly typed 1 pt survives.
+            if *size == Some(1.0)
+                && out
+                    .edit
+                    .events
+                    .iter()
+                    .rev()
+                    .take(decrements.get())
+                    .any(|event| matches!(event, craft::behavior::EditEvent::Set { before, .. } if before.same() == Some(&None)))
+            {
+                *size = None;
+            }
         },
     );
 }

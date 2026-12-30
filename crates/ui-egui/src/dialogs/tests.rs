@@ -1347,6 +1347,8 @@ fn font_size_applies_typed_points_and_steps_from_the_typed_value() {
         ("7", &[(Key::ArrowUp, 8.0)], 8.0),
         ("100", &[(Key::ArrowDown, 72.0)], 72.0),
         ("1", &[], 1.0),
+        ("1", &[(Key::ArrowDown, 1.0)], 1.0),
+        ("7", &[(Key::ArrowDown, 7.0)], 7.0),
         ("100", &[], 100.0),
         ("1638", &[], 1638.0),
         ("11.5", &[], 11.5),
@@ -1460,6 +1462,48 @@ fn dismissing_the_size_list_keeps_mixed_font_sizes() {
     assert!(!is_open(h.state(), "font"));
     assert_eq!(sizes(h.state()), before);
     assert_eq!(h.state().session.undo_depth(), undo, "leaving the sizes untouched adds no undo step");
+
+    // A mixed selection has no smaller preset. Down must not apply the numeric minimum.
+    open_named(&mut h, "font", json!({}));
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::SpinButton, "Size:").click();
+    h.run_steps(2);
+    for key in [Key::ArrowDown, Key::PageDown] {
+        h.key_press(key);
+        h.run_steps(2);
+        assert_eq!(fields_of(h.state(), "font").get("size"), Some(&Json::Null), "{key:?} from blank");
+    }
+    // A held key can deliver more than one decrement in the same frame.
+    for pressed in [true, true, false] {
+        h.input_mut().events.push(egui::Event::Key { key: Key::ArrowDown, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(2);
+    assert_eq!(fields_of(h.state(), "font").get("size"), Some(&Json::Null), "repeated Down from blank");
+    press(&mut h, "OK");
+    assert_eq!(sizes(h.state()), before);
+    assert_eq!(h.state().session.undo_depth(), undo);
+
+    open_named(&mut h, "font", json!({}));
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::SpinButton, "Size:").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::SpinButton, "Size:").type_text("1");
+    h.run_steps(2);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(fields_of(h.state(), "font")["size"].as_f64(), Some(1.0));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(1);
+    h.key_press(Key::Backspace);
+    h.run_steps(2);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(fields_of(h.state(), "font").get("size"), Some(&Json::Null));
+    h.key_press(Key::ArrowUp);
+    h.run_steps(2);
+    assert_eq!(fields_of(h.state(), "font")["size"].as_f64(), Some(8.0));
+    press(&mut h, "OK");
+    assert_eq!(sizes(h.state()), (Some(8.0), Some(8.0)));
 }
 
 // ---------------------------------------------------------------- Find and Replace
