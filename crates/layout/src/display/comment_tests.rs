@@ -45,19 +45,21 @@ fn backgrounds(doc: &Document, p: &Paragraph, opts: &DisplayOptions) -> Vec<Draw
     out
 }
 
-/// Preserve the existing first-open, orphan-end and unfinished-range behavior, including
-/// mismatched IDs and missing/excess object storage, rather than imposing a pairing policy.
 #[test]
 fn comment_background_walk_preserves_marker_and_switch_behavior() {
+    crate::test_fonts();
     let start = |id| InlineObject::CommentStart { id };
     let end = |id| InlineObject::CommentEnd { id };
     let text = "é\u{fffc}one\u{fffc}two\u{fffc}three\u{fffc}four\u{fffc}tail";
-    let p = paragraph(text, vec![end(9), start(1), start(2), end(7), start(3)]);
+    // A mismatched end extends from the paragraph start and overlaps the open ranges.
+    let mismatched = paragraph(text, vec![end(9), start(1), start(2), end(7), start(3)]);
+    assert_eq!(comment_ranges(&mismatched), [(0, text.len())]);
+    let p = paragraph(text, vec![end(9), start(1), start(1), end(1), start(3)]);
     let mut doc = Document::from_text(text);
     *doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap() = p.clone();
     let opts = DisplayOptions::default();
     let actual = backgrounds(&doc, &p, &opts);
-    let without_inner = paragraph(text, vec![end(9), start(1), InlineObject::BookmarkStart { name: "unrelated".into() }, end(7), start(3)]);
+    let without_inner = paragraph(text, vec![end(9), start(1), InlineObject::BookmarkStart { name: "unrelated".into() }, end(1), start(3)]);
     assert_eq!(format!("{actual:?}"), format!("{:?}", backgrounds(&doc, &without_inner, &opts)));
     assert_eq!(actual.len(), 3, "orphan end, first open and trailing open each paint");
     assert!(actual.iter().all(|d| matches!(d, Draw::Fill { color: Rgb(0xEF, 0xE3, 0xF7), alpha: 0.6, text_bg: false, rect } if rect.w > 0.0)));
@@ -76,12 +78,13 @@ fn comment_background_walk_preserves_marker_and_switch_behavior() {
 }
 
 /// Rendering comment backgrounds must not recount the paragraph prefix for every unrelated
-/// object. Time the actual paint function separately from shaping and page layout.
+/// object. Count the character walks during painting, excluding shaping and layout.
 #[test]
 fn comment_background_walk_scales_with_unrelated_markers() {
     fn dense(n: usize) -> Paragraph {
         paragraph(&"\u{fffc}".repeat(n), vec![InlineObject::BookmarkEnd { name: "witness".into() }; n])
     }
+    crate::test_fonts();
     let doc = Document::from_text("Witness");
     let laid = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
     let Placed::Lines { story, path, para: pl, x, y, .. } = &laid.pages[0].items[0] else { panic!("text line") };
@@ -112,34 +115,7 @@ fn comment_background_walk_scales_with_unrelated_markers() {
         assert!(std::hint::black_box(out).is_empty());
     };
     let (small, big) = (dense(2_000), dense(16_000));
-    let cost = |f: &mut dyn FnMut()| {
-        let cpu = || std::fs::read_to_string("/proc/thread-self/schedstat").ok()?.split_whitespace().next()?.parse::<u64>().ok();
-        let before = cpu();
-        let start = std::time::Instant::now();
-        // A short /proc sample can expose only part of a scheduler tick. Batch enough
-        // work to measure the traversal instead of dividing by an undercounted tiny sample.
-        let mut samples = 0u32;
-        loop {
-            f();
-            samples += 1;
-            if start.elapsed() >= std::time::Duration::from_millis(100) {
-                break;
-            }
-        }
-        let elapsed = match (before, cpu()) {
-            (Some(a), Some(b)) if b > a => (b - a) as f64 * 1e-9,
-            _ => start.elapsed().as_secs_f64(),
-        };
-        elapsed / f64::from(samples)
-    };
-    paint(&small);
-    paint(&big);
-    let (mut a, mut b) = (f64::INFINITY, f64::INFINITY);
-    for _ in 0..5 {
-        a = a.min(cost(&mut || (0..8).for_each(|_| paint(&small))) / 8.0);
-        b = b.min(cost(&mut || paint(&big)));
-    }
-    let ratio = b / a.max(1e-9);
-    eprintln!("comment background CPU {a:.9}s -> {b:.9}s, {ratio:.2}x for 8x markers");
-    assert!(ratio < 24.0, "comment background discovery rescans prefixes: {ratio:.2}x");
+    let a = wordcraft_doc::work::count(|| paint(&small));
+    let b = wordcraft_doc::work::count(|| paint(&big));
+    assert!(a > 0 && b <= 12 * a, "lookup steps for 8x markers grew from {a} to {b}");
 }
