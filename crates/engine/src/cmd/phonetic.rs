@@ -100,6 +100,7 @@ fn phonetic(s: &mut Session, v: &Value) -> CmdResult {
         lang: String::new(),
         props: Default::default(),
     };
+    super::controls::check_delete(s, &a, &b)?;
     s.doc.delete_range(&a, &b)?;
     let end = s.doc.insert_object(&a, obj, &props)?;
     s.sel = Selection { anchor: a, focus: end };

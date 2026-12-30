@@ -8,6 +8,18 @@
 //! - [`hit`]: point ↔ position, caret geometry, line navigation, selection rectangles.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// Installs the pinned test fonts as the process-wide font database. The layout entry points
+/// (`layout`, `layout_para`, `layout_equation`, `display::mark_text_width`) call it first in test
+/// builds, so the shared `lay` helper and every test that goes through them are covered; a test
+/// that looks up fonts itself before any such call (fixtures, `word::resolve`, `FontDb::global`)
+/// calls it at its start. It is idempotent and never calls back into layout, so it cannot recurse.
+/// The choice is process-wide and immutable, which keeps font and math caches consistent across
+/// test threads.
+#[cfg(test)]
+fn test_fonts() {
+    assert!(wordcraft_fonts::FontDb::init_test_fonts(), "layout tests must initialize fixed fonts before any global font lookup");
+}
+
 pub mod balloons;
 mod contour;
 pub mod display;
@@ -37,8 +49,9 @@ use wordcraft_geom::{Point, Rect, Spin};
 
 pub use fields::FieldCtx;
 pub use hit::VisualStep;
+pub use missing::{MetafileTextLayout, layout_metafile_text};
 pub use para::{LineEnd, ParaLayout};
-pub use table::{autofit_widths, cell_margins, measure_table_columns};
+pub use table::{CellBorders, CellLook, autofit_widths, cell_borders, cell_fill, cell_margins, measure_table_columns};
 
 mod boxes;
 mod cache;
@@ -46,17 +59,21 @@ mod ctx;
 mod floats;
 mod flow;
 mod headers;
+mod metafile;
+mod missing;
 mod notes;
 mod page;
 mod pass;
 mod placed;
+mod strict;
+mod substituted;
 mod table_flow;
 
 #[cfg(test)]
 use boxes::{BOX_INSET_X, BOX_INSET_Y};
 use boxes::{BoxInput, BoxLayout, Edges, fit_box, layout_box, push_para};
 pub use cache::LayoutCache;
-use cache::{MAX_TOTAL_PASSES, Totals};
+use cache::{MAX_PAGE_REF_PASSES, MAX_TOTAL_PASSES, Totals};
 #[cfg(test)]
 use ctx::picture_outline;
 use ctx::{Ctx, Pass};
@@ -66,6 +83,11 @@ pub use floats::{is_floating, shape_figure_alt};
 use floats::{left_out_objects, wrap_area};
 #[cfg(test)]
 use headers::MAX_HEADER_ITEMS;
+#[cfg(test)]
+use headers::placed_cost;
+use headers::placed_cost_by;
+pub use metafile::{MAX_METAFILE_DASHES, crop_sides, crop_window, metafile_average_color, metafile_dashes, metafile_miter_limit};
+pub use missing::{MAX_MISSING_GLYPHS, MetafileTextRun, MetafileTextSpan, MissingGlyphs, metafile_text_run, missing_watermark_glyphs, watermark_run};
 pub use notes::DECOR_STORY;
 pub(crate) use notes::NOTE_SEP_W;
 use notes::{MAX_NOTE_PASSES, footnote_pages};
@@ -74,7 +96,10 @@ use notes::{NOTE_SEP, note_numbers};
 use page::item_bottom;
 use pass::layout_pass;
 pub use pass::now_ms;
+pub use pass::share_base_on;
 pub use placed::{HfSlot, Placed, turn_point, turn_rect, unturn_point};
+pub use strict::{MAX_PDF_PICTURE_SIDE, MAX_PNG_PICTURE_SIDE, StrictOutput, media_check, undecodable_pictures};
+pub use substituted::MAX_SUBSTITUTED;
 
 /// How the document is viewed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -210,6 +235,14 @@ pub struct LayoutOptions {
     pub filename: Option<Arc<str>>,
     /// Document full path for FILENAME \p fields ([`FieldCtx::filepath`]).
     pub filepath: Option<Arc<str>>,
+    /// Output (PDF, print, page images): `PAGEREF` fields in the body show the page their
+    /// bookmark is on, as Word fills them in when it prints or exports. The editor leaves this
+    /// off: there a body `PAGEREF` keeps its result until fields are updated, as in Word.
+    pub output_page_refs: bool,
+    /// What output shows for a `PAGEREF` to a bookmark the document doesn't have: Word prints
+    /// "Error! Bookmark not defined." in its interface language. `None` is the English text,
+    /// [`fields::BOOKMARK_NOT_DEFINED`].
+    pub bookmark_error: Option<Arc<str>>,
 }
 
 /// The word being typed ([`LayoutOptions::typing_word`]): the paragraph by its revision
@@ -271,7 +304,12 @@ pub struct Page {
     pub section: usize,
     /// Page number as displayed (after section restarts).
     pub number: u32,
+    /// The body's items in drawing order: floating objects in front of the text after all of it.
     pub items: Vec<Placed>,
+    /// Where each of `items` comes in reading order (its anchor's), when that isn't its place in
+    /// `items`: floating objects in front of the text are drawn after it (#5534) but read after
+    /// their anchor. Empty when the two orders are the same; items past its end are read in place.
+    pub reading: Vec<usize>,
     /// Header / footer items (drawn dimmed while editing the body).
     pub header: Vec<Placed>,
     pub footer: Vec<Placed>,
@@ -291,6 +329,10 @@ pub struct Page {
     /// The top-level body tables placed on this page as floating tables (`w:tblpPr`): a click
     /// outside one doesn't land in its cells ([`DocLayout::hit`]).
     pub float_tables: Vec<Path>,
+    /// The section frames floating objects on this page were placed with, top down: its own
+    /// section's, then that of each continuous section starting on it, as laid out in the view
+    /// (reflowed in the continuous views, unturned in a turned section) ([`share_base_on`]).
+    pub sect_frames: Vec<(usize, Arc<SectionProps>)>,
 }
 
 /// The whole layout.
@@ -307,19 +349,31 @@ pub struct DocLayout {
 
 /// Lay out the whole document.
 pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> DocLayout {
+    #[cfg(test)]
+    crate::test_fonts();
     let t0 = now_ms();
     // Page totals shown in the body (`NUMPAGES`, `SECTIONPAGES`) are known only after
     // paginating: lay out again with the totals found until they hold (bounded). Footnotes
     // numbered again on each page likewise settle over a few more passes.
     let per_page = opts.view == ViewMode::Print
         && doc.sections().iter().any(|(_, s)| doc.note_options(s, false).num_restart == wordcraft_doc::section::NoteRestart::EachPage);
-    let mut note_pages = HashMap::new();
+    let mut locations = pass::PassPages::default();
     let mut note_passes = 1;
     let mut totals = Totals::first_guess(doc.sections().len());
     let mut passes = 0;
     let (mut early, mut rewraps) = (EarlyFloats::new(), 0);
+    // Output's `PAGEREF`s in the body, text boxes and notes ([`LayoutOptions::output_page_refs`])
+    // show the pages the pass before found for their bookmarks, until those hold (bounded, like
+    // the totals). The first pass, with no pages found yet, shows their stored results.
+    let page_refs = opts.output_page_refs && headers::flow_refers_to_pages(doc);
+    let mut mark_passes = 0;
+    let mut cell_passes = 0;
+    // Linked boxes sized as a share of the page or a margin split their text at their size on the
+    // page the pass before drew them on. First-page parts shown by continuous or next-column
+    // sections also use their first drawn section (bounded).
+    let mut chain_passes = 0;
     let mut l = loop {
-        match layout_pass(doc, cache, opts, &note_pages, &totals, passes < MAX_TOTAL_PASSES, (&early, rewraps < MAX_REWRAP_PASSES)) {
+        match layout_pass(doc, cache, opts, &locations, &totals, passes < MAX_TOTAL_PASSES, (&early, rewraps < MAX_REWRAP_PASSES)) {
             Pass::Again(t) => {
                 totals = t;
                 passes += 1;
@@ -332,9 +386,44 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
                 if per_page && note_passes < MAX_NOTE_PASSES {
                     // Number each page's footnotes from where the pass before placed them, until they stay.
                     let placed = footnote_pages(doc, &l.pages);
-                    if placed != note_pages {
-                        note_pages = placed;
+                    if placed != locations.notes {
+                        locations.notes = placed;
                         note_passes += 1;
+                        continue;
+                    }
+                }
+                // Row placement is known only after measuring the cells. Rebreak their
+                // paragraphs with the displayed page numbers (a wider result can move a row).
+                if cell_passes < MAX_PAGE_REF_PASSES {
+                    let found = table_flow::cell_pages(doc, &l);
+                    if found != *locations.cells {
+                        locations.cells = Arc::new(found);
+                        cell_passes += 1;
+                        passes = 0;
+                        note_passes = 1;
+                        continue;
+                    }
+                }
+                if page_refs && mark_passes < MAX_PAGE_REF_PASSES {
+                    let found = headers::bookmark_pages(doc, &l.pages, &doc.sections());
+                    if locations.marks.as_deref() != Some(&found) {
+                        locations.marks = Some(Arc::new(found));
+                        mark_passes += 1;
+                        // The page numbers shown can move text to other pages: the page totals and
+                        // footnotes numbered per page get their passes to settle again.
+                        passes = 0;
+                        note_passes = 1;
+                        continue;
+                    }
+                }
+                if chain_passes < textbox::MAX_CHAIN_PASSES {
+                    let found = textbox::chain_pages(doc, &l.pages);
+                    if found != *locations.chains {
+                        locations.chains = Arc::new(found);
+                        chain_passes += 1;
+                        // The text split anew can move text to other pages, as page numbers can.
+                        passes = 0;
+                        note_passes = 1;
                         continue;
                     }
                 }
