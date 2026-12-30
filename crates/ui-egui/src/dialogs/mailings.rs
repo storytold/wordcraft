@@ -76,6 +76,13 @@ pub struct RecipientFilter {
     pub find: String,
     /// Show only the records the filter keeps (#1576).
     pub only_merged: bool,
+    /// Display plain table cells except in the record opened for editing (#3023).
+    pub compact: bool,
+    #[serde(skip)]
+    pub(crate) edit_record: Option<usize>,
+    /// Take focus just once when the editor appears, leaving Tab free to move on.
+    #[serde(skip)]
+    pub(crate) focus_column: Option<usize>,
     /// The grid's rows held while one of its cells is edited (see [`hold_rows`]).
     #[serde(skip)]
     pub(crate) held: Option<Vec<usize>>,
@@ -377,6 +384,17 @@ fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool,
     }
     Checkbox::new(Bind::bound(&mut filter.only_merged)).label(tl!("Show only records that will be merged")).enabled(order.is_some()).show(ui);
     labelled(ui, tl!("Find in list:"), |name, ui| TextField::search(name, Bind::bound(&mut filter.find)).show(ui));
+    let was_compact = filter.compact;
+    ToggleButton::new(tl!("Compact view"), Bind::bound(&mut filter.compact))
+        .tooltip(tl!("Double-click a cell or press Enter on a record to edit it. Turn off Compact view to add or remove records and fields."))
+        .show(ui);
+    let compact = filter.compact;
+    if was_compact != compact {
+        *editing = false;
+        filter.held = None;
+        filter.edit_record = None;
+        filter.focus_column = None;
+    }
     // The rows the grid shows, by real index: edits and removes go to the right record.
     let fresh = visible_recipients(rows, order.as_deref(), &filter.find, filter.only_merged);
     // A press that ends a cell's edit (one on the row's Remove part) completes its click on release, a pass later: the
@@ -388,21 +406,29 @@ fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool,
         Text::new(crate::i18n::fmt(tl!("Matches: {count}"), &[("count", &count)])).show(ui);
     }
 
+    let edit_record = filter.edit_record.filter(|r| visible.contains(r));
+    filter.edit_record = edit_record;
+    let focus_column = filter.focus_column.take();
     let acts = RefCell::new(Vec::<Act>::new());
     let acts_ref = &acts;
     let can_remove = fields.len() > 1;
     let columns = fields
         .iter()
         .enumerate()
-        .map(|(j, f)| ColumnSpec::new(ColumnKey::index(j as u32), f.clone(), ColumnWidth::Controls(6.0)).removable(tl!("Remove field"), can_remove))
+        .map(|(j, f)| {
+            let column = ColumnSpec::new(ColumnKey::index(j as u32), f.clone(), ColumnWidth::Controls(6.0));
+            if compact { column } else { column.removable(tl!("Remove field"), can_remove) }
+        })
         .collect();
     // The dialog body scrolls, and a collection owns its own scroll: the grid shows this many records and scrolls
     // the rest itself.
     let mut table = Table::<usize>::new(tl!("Recipients"), columns).striped(true).max_rows(10);
-    for (j, name) in fields.iter().enumerate() {
-        table = table.header_field(ColumnKey::index(j as u32), TextField::new(tl!("Field name"), Bind::given(name.clone())), move |out| {
-            acts_ref.borrow_mut().push(Act::Field(j, edit_of(&out).0));
-        });
+    if !compact {
+        for (j, name) in fields.iter().enumerate() {
+            table = table.header_field(ColumnKey::index(j as u32), TextField::new(tl!("Field name"), Bind::given(name.clone())), move |out| {
+                acts_ref.borrow_mut().push(Act::Field(j, edit_of(&out).0));
+            });
+        }
     }
     let widest = rows.len().to_string();
     let (fields_ro, rows_ro) = (&*fields, &*rows);
@@ -417,20 +443,47 @@ fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool,
         let mut row = ListRow::new(num.clone()).cells(icx.cells()).lead_text(num, widest.clone());
         for j in 0..fields_ro.len() {
             let text = rows_ro.get(r).and_then(|x| x.get(j)).cloned().unwrap_or_default();
+            let key = ColumnKey::index(j as u32);
             let field_name = fields_ro.get(j).map_or("", String::as_str);
             let label = crate::i18n::fmt(tl!("{field}, record {n}"), &[("field", field_name), ("n", &(r + 1).to_string())]);
-            row = row.cell_field(ColumnKey::index(j as u32), TextField::new(label, Bind::given(text)), move |out| {
-                let (value, edge) = edit_of(&out);
-                acts_ref.borrow_mut().push(Act::Cell(r, j, value, edge));
-            });
-            if !kept {
-                row = row.cell_muted(ColumnKey::index(j as u32));
+            if compact && edit_record != Some(r) {
+                row = row.cell(key.clone(), text).cell_tip(key.clone(), label);
+            } else {
+                let mut field = TextField::new(label, Bind::given(text));
+                if compact && focus_column == Some(j) {
+                    field = field.request_focus(craft::ui::runtime::focus::FocusRequest::Take);
+                }
+                row = row.cell_field(key.clone(), field, move |out| {
+                    let (value, edge) = edit_of(&out);
+                    acts_ref.borrow_mut().push(Act::Cell(r, j, value, edge));
+                });
             }
+            if !kept {
+                row = row.cell_muted(key);
+            }
+        }
+        if compact {
+            return row;
         }
         row.trailing_part(TrailingPart::new(0), TrailingFace::Icon(IconSpec::svg(IconId::new("wordcraft.close"))), tl!("Remove recipient"))
     });
     for event in response.events {
         match event {
+            CollectionEvent::Activate(r) if compact => {
+                filter.edit_record = Some(r);
+                // Ask the table which gesture activated the row. A key starts in
+                // the first field even if the pointer rests over another column.
+                let mut column = 0;
+                if response.activation_clicks > 0
+                    && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+                    && let Some(row) = response.shown.iter().find(|row| row.key == r)
+                    && let Some((key, _)) = row.cells.iter().find(|(_, rect)| rect.contains(pos))
+                    && let Some(j) = key.position()
+                {
+                    column = j as usize;
+                }
+                filter.focus_column = Some(column);
+            }
             CollectionEvent::Column(ColumnEvent::Removed { key }) => {
                 if let Some(j) = key.position() {
                     acts.borrow_mut().push(Act::RemoveField(j as usize));
@@ -486,13 +539,13 @@ fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool,
             Act::RemoveField(_) | Act::RemoveRow(_) => {}
         }
     }
-    if Button::new(tl!("New Entry")).show(ui).clicked() {
+    if !compact && Button::new(tl!("New Entry")).show(ui).clicked() {
         // The view would hide the new, empty entry.
         filter.show_all();
         *editing = false;
         rows.push(vec![String::new(); fields.len()]);
     }
-    if Button::new(tl!("Add Field")).show(ui).clicked() {
+    if !compact && Button::new(tl!("Add Field")).show(ui).clicked() {
         fields.push(String::new());
         for r in rows.iter_mut() {
             r.push(String::new());
@@ -587,11 +640,14 @@ impl StackDialog for RecipientListDialog {
             "fields" => self.draft.fields = serde_json::from_value(value).map_err(|_| bad("a list of names"))?,
             "rows" => self.draft.rows = serde_json::from_value(value).map_err(|_| bad("a list of rows"))?,
             "find" => self.draft.filter.find = value.as_str().ok_or_else(|| bad("text"))?.to_string(),
+            "compact" => self.draft.filter.compact = value.as_bool().ok_or_else(|| bad("true or false"))?,
             "onlyMerged" => self.draft.filter.only_merged = value.as_bool().ok_or_else(|| bad("true or false"))?,
             _ => return Err(format!("no field `{field}`")),
         }
         self.editing = false;
         self.draft.filter.held = None;
+        self.draft.filter.edit_record = None;
+        self.draft.filter.focus_column = None;
         Ok(())
     }
 }
