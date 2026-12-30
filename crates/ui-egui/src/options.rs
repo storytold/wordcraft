@@ -290,6 +290,7 @@ impl<'a> OptionsModel<'a> {
                 ("general.darkPage", Bool(view.dark_mode)),
                 ("general.showCommunity", Bool(ui.show_discord)),
                 ("general.fontDownloadNotice", Bool(ui.font_download_notice)),
+                ("general.markdownNotice", Bool(ui.markdown_notice)),
                 ("general.startScreen", Bool(ui.start_screen)),
                 ("general.initials", Text(String::new())),
             ],
@@ -396,6 +397,7 @@ impl PreferencesModel for OptionsModel<'_> {
                             tl!("Tell me when a document's missing fonts can be downloaded"),
                             app.ui.font_download_notice,
                         ),
+                        b("general.markdownNotice", tl!("Show formatting limits when editing Markdown files"), app.ui.markdown_notice),
                         RowSpec::new("general.defaultApp", "", RowKind::CustomRows)
                             .keywords(tl!("Make WordCraft the default for Word documents…"))
                             .visible(can_default),
@@ -720,6 +722,7 @@ impl PreferencesModel for OptionsModel<'_> {
             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
             ("general.showCommunity", Bool(v)) => self.app.ui.show_discord = v,
             ("general.fontDownloadNotice", Bool(v)) => self.app.ui.font_download_notice = v,
+            ("general.markdownNotice", Bool(v)) => self.app.ui.markdown_notice = v,
             ("general.darkPage", Bool(v)) => self.run("view.darkMode", json!({"value": v})),
             ("general.startScreen", Bool(v)) => self.run("ui.startScreen", json!({"value": v})),
             ("general.userName", Text(t)) => {

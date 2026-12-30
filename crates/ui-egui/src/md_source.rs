@@ -6,13 +6,38 @@ use egui::Ui;
 use craft::behavior::{EditEvent, EditEvents};
 use craft::platform::clock::monotonic_ms;
 use craft::theme::variant::Tone;
-use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
-use craft::ui::notices::Notice;
+use craft::ui::contract::{Bind, BodyCx, Politeness, Props as _, Show as _, Sizing};
+use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::runtime::frame::request_repaint_after;
 use craft::ui::text::TextField;
 
 use crate::WordApp;
+
+/// Markdown Source has its own warning about changing the document. This one
+/// explains the limits of saving the formatted view, even before the first edit.
+pub(crate) fn show_notice(app: &WordApp) -> bool {
+    app.ui.markdown_notice
+        && app.has_document()
+        && app.session.md_source.is_none()
+        && app.session.path.as_deref().is_some_and(wordcraft_engine::cmd::md_source::is_markdown_file)
+        && !app.markdown_dismissed.contains(&app.session.document_id())
+}
+
+pub(crate) fn notice(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
+    let out = Notice::new(Tone::Info, tl!(wordcraft_engine::cmd::md_source::FORMATTING_NOTICE))
+        .layout(NoticeLayout::Bar)
+        .announce(Politeness::Polite)
+        .dismiss()
+        .action(NoticeAction::new(tl!("Don't show again")))
+        .show(ui);
+    if out.dismissed {
+        app.markdown_dismissed.retain(|id| app.session.is_open(*id));
+        app.markdown_dismissed.insert(app.session.document_id());
+    } else if out.action.is_some() {
+        app.ui.markdown_notice = false;
+    }
+}
 
 /// How often a text with edits reaches the document while it is being typed, in milliseconds, so
 /// crash recovery has them.
@@ -154,6 +179,40 @@ mod tests {
     /// Whether the board resolves the edit command `id` as enabled for the focused field.
     fn enabled(ctx: &egui::Context, id: &str) -> bool {
         craft::ui::runtime::commands::resolve(ctx, id).enabled
+    }
+
+    /// #12603: dismiss for one open document or opt out for all documents. The
+    /// notice is absent from the source editor, which has its own loss warning.
+    #[test]
+    fn markdown_formatting_notice_follows_the_document_and_the_preference() {
+        let (app, dir) = opened("notice");
+        let mut h = harness(app);
+        let id = h.state().session.document_id();
+        h.get_by_label_contains("Markdown keeps only basic formatting");
+        h.state_mut().run("view.markdownSource", json!({})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("Markdown keeps only basic formatting").is_none());
+        h.state_mut().run("view.markdownSource", json!({})).unwrap();
+        h.run_steps(3);
+        h.get_by_label("Dismiss").click();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("Markdown keeps only basic formatting").is_none());
+        h.state_mut().run("file.open", json!({"path":"second.MARKDOWN","data":"SGk="})).unwrap();
+        h.run_steps(3);
+        let second = h.state().session.document_id();
+        h.get_by_label_contains("Markdown keeps only basic formatting");
+        h.state_mut().run("view.switchWindows", json!({"id":id})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("Markdown keeps only basic formatting").is_none());
+        h.state_mut().run("view.switchWindows", json!({"id":second})).unwrap();
+        h.run_steps(3);
+        h.get_by_label("Don't show again").click();
+        h.run_steps(3);
+        h.state_mut().run("file.open", json!({"path":"third.md","data":"SGk="})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("Markdown keeps only basic formatting").is_none());
+        assert!(!h.state().session.dirty);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Verifies Markdown Source pane displays text and captures keyboard focus.

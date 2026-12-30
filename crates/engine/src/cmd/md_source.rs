@@ -134,6 +134,9 @@ const TEXT: &str = "view.markdownSourceText";
 /// The views that replace this one: they show the document, so the text goes into it first.
 const LEAVES: [&str; 5] = ["view.printLayout", "view.webLayout", "view.draft", "view.outline", "view.readMode"];
 
+/// The opening notice applies to saving edited documents, including ones opened from bytes.
+pub const FORMATTING_NOTICE: &str = "Markdown keeps only basic formatting. Save as DOCX to keep fonts, colours and page layout.";
+
 /// Whether a file's name says it is Markdown.
 pub fn is_markdown_file(path: &std::path::Path) -> bool {
     path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
@@ -418,6 +421,19 @@ mod tests {
         s.path = Some(PathBuf::from("/tmp/wordcraft-md-source-test.md"));
         s.dirty = false;
         s
+    }
+
+    #[test]
+    fn markdown_formatting_notice_on_open_and_reactivation_only_for_markdown() {
+        let mut s = Session::new(Document::new());
+        let opened = s.run("file.open", &json!({"path": "note.Md", "data": "SGk="})).unwrap();
+        let notice = opened["formattingNotice"].as_str().unwrap();
+        assert!(notice.contains("Markdown"));
+        let other = s.run("file.open", &json!({"path": "note.md.txt", "data": "SGk="})).unwrap();
+        assert!(other.get("formattingNotice").is_none());
+        let again = s.run("file.open", &json!({"path":"note.Md"})).unwrap();
+        assert_eq!(again["alreadyOpen"], true);
+        assert_eq!(again["formattingNotice"], notice);
     }
 
     /// Runs the Markdown Source text command with `text`.

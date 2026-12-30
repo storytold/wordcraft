@@ -133,6 +133,7 @@ impl WordApp {
             // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
             // the default size (one options bar high) clips it, so a press on it reached nothing.
             .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
+            .top(Slot::new("markdownNotice").size(SlotSize::Content).visible(crate::md_source::show_notice(self)), |_| None, crate::md_source::notice)
             .status(true, WordApp::status_bar_slot_version, chrome::status_bar::show)
             .body(|ui, cx, app: &mut WordApp| {
                 // The main window isn't moved or sized with the keyboard, so Alt+F7 and Alt+F8 pass on to Spelling and
