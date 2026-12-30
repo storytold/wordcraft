@@ -5,8 +5,9 @@
 //! directory (output in `dist/web`).
 //!
 //! Differences from the desktop app: no TCP control channel; Open and Insert › Pictures use the
-//! browser file picker (bytes arrive through `Services::inbox`); Save and Export download.
-//! Preferences (theme, interface size, editing options…) are kept in `localStorage` (`prefs`).
+//! browser file picker (bytes arrive through the host's `Files`); Save and Export download.
+//! Preferences (theme, interface size, editing options…) are kept by the settings store in
+//! `localStorage` (`prefs`).
 //! Fonts an admin uploads next to the app (`fonts/manifest.json`) load at start-up (`server_fonts`).
 //! URL flags: `?webgl` forces WebGL2; `?sample` opens the sample document.
 //! `?host=parent` (inside an `<iframe>`) talks to a same-origin parent page instead: it sends the
@@ -17,9 +18,11 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(any(target_arch = "wasm32", test))]
-mod prefs;
+mod copy_formats;
 #[cfg(any(target_arch = "wasm32", test))]
-mod save_fallback;
+mod font_order;
+#[cfg(any(target_arch = "wasm32", test))]
+mod prefs;
 #[cfg(any(target_arch = "wasm32", test))]
 mod server_fonts;
 
@@ -27,6 +30,8 @@ mod server_fonts;
 mod api;
 #[cfg(target_arch = "wasm32")]
 mod host;
+#[cfg(any(target_arch = "wasm32", test))]
+mod page_params;
 #[cfg(target_arch = "wasm32")]
 mod web;
 

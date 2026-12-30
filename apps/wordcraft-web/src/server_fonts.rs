@@ -113,6 +113,11 @@ mod fetch {
         path.split('/').map(|part| String::from(js_sys::encode_uri_component(part))).collect::<Vec<_>>().join("/")
     }
 
+    /// The body length the server declares (`Content-Length`), if any.
+    fn declared_len(response: &web_sys::Response) -> Option<usize> {
+        response.headers().get("content-length").ok().flatten().and_then(|v| v.trim().parse().ok())
+    }
+
     async fn bytes_of(response: &web_sys::Response) -> Result<Vec<u8>, JsValue> {
         let buffer = wasm_bindgen_futures::JsFuture::from(response.array_buffer()?).await?;
         Ok(js_sys::Uint8Array::new(&buffer).to_vec())
@@ -153,6 +158,16 @@ mod fetch {
             for file in files {
                 let url = format!("{folder}/{}", encode(&file));
                 let bytes = match get(&url).await {
+                    // A size the server declares is checked before the body is read, so an oversized
+                    // file is never held in memory; the length of what arrives is checked again below.
+                    Ok(Some(response)) if declared_len(&response).is_some_and(|n| n > wordcraft_fonts::MAX_FONT_FILE_BYTES) => {
+                        log::warn!("server fonts: {file:?} is too large; skipped");
+                        continue;
+                    }
+                    Ok(Some(response)) if declared_len(&response).is_some_and(|n| total.saturating_add(n) > MAX_TOTAL_BYTES) => {
+                        log::warn!("server fonts: stopped at {file:?}: more than {} MB in all", MAX_TOTAL_BYTES >> 20);
+                        break;
+                    }
                     Ok(Some(response)) => match bytes_of(&response).await {
                         Ok(bytes) => bytes,
                         Err(e) => {
