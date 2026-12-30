@@ -468,10 +468,21 @@ pub(crate) fn snippet_blocks(base: &Document, blocks: Vec<Block>, options: Snipp
 
 /// One character formatted by `chr` (at its size, or fitted to `w`×`h` points without one), centred in the
 /// picture: laid out like document text, so symbol fonts show what the page will (Define New Bullet, #2786).
-pub fn glyph_image(ch: &str, chr: &CharProps, (w, h, ppp): (f32, f32, f32), dark: bool) -> Option<ColorImage> {
+pub fn glyph_image(ch: &str, chr: &CharProps, size: (f32, f32, f32), dark: bool) -> Option<ColorImage> {
+    glyph_image_aligned(ch, chr, size, dark, wordcraft_doc::props::Align::Center)
+}
+
+/// [`glyph_image`] with the character at the picture's left or right edge, or centred, as `align` says.
+pub fn glyph_image_aligned(
+    ch: &str,
+    chr: &CharProps,
+    (w, h, ppp): (f32, f32, f32),
+    dark: bool,
+    align: wordcraft_doc::props::Align,
+) -> Option<ColorImage> {
     let chr = CharProps { size: Some(chr.size.unwrap_or(h * 0.7)), ..chr.clone() };
     let mut p = Paragraph::with_text(ch, chr);
-    p.props.align = Some(wordcraft_doc::props::Align::Center);
+    p.props.align = Some(align);
     p.props.space_before = Some(0.0);
     p.props.space_after = Some(0.0);
     snippet_blocks(

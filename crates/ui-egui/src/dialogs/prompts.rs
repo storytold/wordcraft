@@ -1,10 +1,12 @@
-//! The small questions: a protected file's password, the password a document is saved with, and
-//! discarding a recovery copy.
+//! The small questions: a protected file's password, the password a document is saved with,
+//! discarding a recovery copy, reclaiming temporary save backups, and what to do with an
+//! embedded object's file.
 
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, PromptChoice, StackDialog, StandardPrompt, dialog_id};
 use craft::ui::patterns::form_dialogs::{PasswordDialog, PasswordPurpose, Secret};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
+use wordcraft_engine::cmd::objects::EmbeddedFile;
 
 use super::host::{DialogHooks, Keyed, Settle, open_with};
 use crate::WordApp;
@@ -24,6 +26,7 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
         }
         "encryptPassword" => Some(open_prompt(app, parent, Ask::Encrypt, None)),
         "discardRecovery" if !text("id").is_empty() => Some(open_discard_recovery(app, text("id"), text("name"))),
+        "reclaimBackups" => Some(open_reclaim_backups(app, params.get("count").and_then(Value::as_u64).unwrap_or(0))),
         _ => None,
     }
 }
@@ -160,6 +163,32 @@ pub(crate) fn open_discard_recovery(app: &mut WordApp, id: &str, name: &str) -> 
     open_with(app, None, Keyed::new("discardRecovery", prompt), DialogHooks { prepare: None, settle: settle_discard })
 }
 
+/// Confirm an explicit export without adopting the lossy copy as the document's own file.
+pub(crate) fn open_radio_export(app: &mut WordApp, path: String) -> DialogId {
+    let document = app.session.document_id();
+    let revision = app.session.rev();
+    let prompt = StandardPrompt::custom(tl!("Radio choices will become locked labels in the Word copy."))
+        .title(tl!("Export radio choices"))
+        .paragraph(tl!("Save as ODT to keep the radio groups editable."))
+        .button(PromptChoice::Proceed, tl!("Export copy"))
+        .button(PromptChoice::Cancel, tl!("Cancel"))
+        .tag((document, revision, path));
+    open_with(app, None, Keyed::new("exportRadioChoices", prompt), DialogHooks { prepare: None, settle: settle_radio_export })
+}
+
+fn settle_radio_export(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    if let DialogResult::Ok(mut answer) = result
+        && matches!(answer.choice, PromptChoice::Proceed)
+        && let Some((document, revision, path)) = answer.take_tag::<(u64, u64, String)>()
+    {
+        app.finish_radio_export(document, revision, path);
+    }
+    Settle::Done
+}
+
 /// The open discard-recovery prompt, for `ui.recoveryDiscard {answer}` to answer through the host.
 pub(crate) fn pending_discard_recovery(app: &WordApp) -> Option<DialogId> {
     // PLAN: assumed `OpenDialog { id: DialogId, key: Option<String> }` (`open_dialogs()`).
@@ -177,6 +206,80 @@ fn settle_discard(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Sett
         && let Err(e) = app.execute("file.recover", json!({"discard": recovery}))
     {
         app.status(e);
+    }
+    Settle::Done
+}
+
+/// Asks whether to delete the `count` previous versions that saves keep beside their documents.
+pub(crate) fn open_reclaim_backups(app: &mut WordApp, count: u64) -> DialogId {
+    let prompt = StandardPrompt::custom(tl!("Reclaim temporary save backups?"))
+        .title(tl!("Reclaim temporary save backups"))
+        .paragraph(crate::i18n::fmt(
+            tl!("{count} previous versions kept beside your documents will be deleted permanently. The saved documents themselves are not touched."),
+            &[("count", &count.to_string())],
+        ))
+        .button(PromptChoice::Proceed, tl!("Reclaim"))
+        .button(PromptChoice::Cancel, tl!("Cancel"));
+    open_with(app, None, Keyed::new("reclaimBackups", prompt), DialogHooks { prepare: None, settle: settle_reclaim })
+}
+
+/// The open reclaim prompt, for `ui.recoveryReclaim {answer}` to answer through the host.
+pub(crate) fn pending_reclaim_backups(app: &WordApp) -> Option<DialogId> {
+    app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("reclaimBackups")).map(|d| d.id)
+}
+
+/// The only code that runs `file.recover {reclaimBackups}`.
+fn settle_reclaim(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    if let DialogResult::Ok(answer) = result
+        && matches!(answer.choice, PromptChoice::Proceed)
+        && let Err(e) = app.execute("file.recover", json!({"reclaimBackups": true}))
+    {
+        app.status(e);
+    }
+    Settle::Done
+}
+
+/// What a double-click on an embedded object asks (#8823): open its file in an app the user picks
+/// in the system's chooser, or save a copy. The file is taken now, so the answer acts on this
+/// object even if the selection moves while the question is open.
+pub(crate) fn open_embedded_file(app: &mut WordApp, file: EmbeddedFile) -> DialogId {
+    let name = file.name.clone();
+    let mut prompt = StandardPrompt::custom(crate::i18n::fmt(tl!("This object holds {name}."), &[("name", &name)])).title(tl!("Embedded file"));
+    prompt = if !crate::open_with::AVAILABLE {
+        prompt
+            .paragraph(tl!("Opening embedded files isn't available on this system yet. You can save a copy."))
+            .default_choice(PromptChoice::Alternate)
+    } else if !crate::open_with::openable(&name, &file.bytes) {
+        prompt.paragraph(tl!("This kind of file can only be saved, not opened from the document.")).default_choice(PromptChoice::Alternate)
+    } else {
+        prompt
+            .paragraph(tl!("Open With shows your system's list of apps to choose from. Save As saves a copy."))
+            .button(PromptChoice::Proceed, tl!("Open With…"))
+    };
+    let prompt = prompt.button(PromptChoice::Alternate, tl!("Save As…")).button(PromptChoice::Cancel, tl!("Cancel")).tag(file);
+    open_with(app, None, Keyed::new("embeddedFile", prompt), DialogHooks { prepare: None, settle: settle_embedded })
+}
+
+/// The open embedded-file question, for `ui.embeddedFile {answer}` to answer through the host.
+pub(crate) fn pending_embedded_file(app: &WordApp) -> Option<DialogId> {
+    app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("embeddedFile")).map(|d| d.id)
+}
+
+fn settle_embedded(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    let DialogResult::Ok(mut answer) = result else { return Settle::Done };
+    let Some(file) = answer.take_tag::<EmbeddedFile>() else { return Settle::Done };
+    match answer.choice {
+        PromptChoice::Proceed => {
+            let _ = app.open_embedded_with(file);
+        }
+        PromptChoice::Alternate => app.save_embedded_file_dialog(file),
+        _ => {}
     }
     Settle::Done
 }

@@ -594,6 +594,26 @@ fn stretched_hinted_text_is_darkened_as_far_as_unstretched() {
 }
 
 #[test]
+fn rounding_a_small_page_to_whole_pixels_keeps_its_baseline_snapped() {
+    let (d, l) = flat_capitals();
+    let area = wordcraft_geom::Rect::new(0.0, 0.0, 595.28, 841.89);
+    // At 25% on a 1x display the two edges of an A4 page can round in opposite directions.
+    // Moving the crop a fraction of a pixel gives the same ink while the baseline stays in its row.
+    let render = |y, h, snap| {
+        let opts = RenderOptions { baseline_snap: snap, ..Default::default() };
+        render_area_to(&d, &l.pages[0], wordcraft_geom::Rect { y, ..area }, 198, h, &opts)
+    };
+    let rests = |h, snap| {
+        let page = render(0.0, h, snap);
+        assert!(ink(&page) > 0);
+        [-0.75, 0.75].into_iter().any(|dy| render(dy, h, snap).pixels == page.pixels)
+    };
+    assert!(!rests(281, false));
+    assert!(rests(281, true), "a rounded page keeps its text on the pixel grid");
+    assert!(!rests(300, true), "a deliberately stretched page stays unsnapped");
+}
+
+#[test]
 fn an_area_rendered_to_a_pixel_size_fills_it_and_keeps_its_text_on_the_grid() {
     let (d, l) = flat_capitals();
     let page = &l.pages[0];
@@ -615,8 +635,9 @@ fn an_area_rendered_to_a_pixel_size_fills_it_and_keeps_its_text_on_the_grid() {
         img.pixels[foot * w * 4..(foot + 1) * w * 4].as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap_or(255) < 16
     };
     assert!(foot_is_dark(&exact) && foot_is_dark(&up));
-    assert!(is_upright(Affine::scale_non_uniform(2.0, 2.002)) && is_upright(Affine::scale_non_uniform(2.933, 2.9334)));
-    assert!(!is_upright(Affine::scale_non_uniform(2.0, 2.01)));
+    let raster = (w as u16, h as u16);
+    assert!(is_upright(Affine::scale_non_uniform(2.0, 2.002), raster) && is_upright(Affine::scale_non_uniform(2.933, 2.9334), raster));
+    assert!(!is_upright(Affine::scale_non_uniform(2.0, 2.01), raster));
     // Hostile sizes and areas: clamped, never a panic.
     for (area, w, h) in [
         (wordcraft_geom::Rect::new(0.0, 0.0, 0.0, 0.0), 10, 10),
@@ -673,9 +694,9 @@ fn rotated_or_mirrored_views_are_not_hinted() {
         assert!(ink(&plain) > 0, "{view:?}");
         assert_eq!(plain.pixels, hinted.pixels, "{view:?}");
     }
-    assert!(is_upright(Affine::translate((3.5, 7.25)) * Affine::scale(1.93)));
-    assert!(!is_upright(Affine::scale(f64::NAN)));
-    assert!(!is_upright(Affine::scale(0.0)));
+    assert!(is_upright(Affine::translate((3.5, 7.25)) * Affine::scale(1.93), (600, 300)));
+    assert!(!is_upright(Affine::scale(f64::NAN), (600, 300)));
+    assert!(!is_upright(Affine::scale(0.0), (600, 300)));
 }
 
 #[test]
@@ -709,6 +730,26 @@ fn page_picture_is_painted_behind_the_text() {
     let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
     let img = render_page(&d, &l.pages[0], 1.0, &RenderOptions::default());
     assert_eq!(&img.pixels[0..3], &[255, 255, 255]);
+}
+
+/// A tiled page picture repeats at its natural size at any zoom, also when it is kept reduced
+/// by a step that does not divide its sides (101 px at half size: a tile every 37.875 px).
+#[test]
+fn tiled_page_picture_repeats_at_its_natural_size_when_zoomed_out() {
+    let tile = image::RgbaImage::from_fn(101, 8, |x, _| if x < 4 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255, 255, 255, 255]) });
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(tile), image::ImageFormat::Png).unwrap();
+    let mut d = Document::new();
+    d.media.insert("bg.png".into(), Arc::new(png));
+    d.settings.page_picture = Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "tile".into(), title: String::new() });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let img = render_page(&d, &l.pages[0], 0.5, &RenderOptions::default());
+    let row = |x: u32| img.pixels[((100 * img.width + x) * 4) as usize];
+    let starts: Vec<u32> = (1..img.width).filter(|&x| row(x) < 128 && row(x - 1) >= 128).collect();
+    assert!(starts.len() >= 6, "{starts:?}");
+    for (k, x) in starts.iter().enumerate() {
+        let want = (k + 1) as f64 * 37.875;
+        assert!((f64::from(*x) - want).abs() <= 1.5, "band {k} starts at {x}, want {want}: {starts:?}");
+    }
 }
 
 /// Read Mode's Page Color: the reading paper replaces the document's page color and page
@@ -801,13 +842,17 @@ fn decode_budget_is_checked_from_the_header() {
     let img = image::RgbaImage::from_fn(16, 8, |x, y| image::Rgba([x as u8, y as u8, 9, 255]));
     let buf = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img.clone()), image::ImageFormat::Png).unwrap();
     // Decode, the RGBA conversion and the premultiplied copy are charged: two buffers at peak.
-    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1024).is_some());
-    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1023).is_none());
+    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1024).is_ok());
+    // Past the budget it is refused as too large, so the grey box says so (#5637).
+    assert_eq!(
+        decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1023).err(),
+        Some(wordcraft_geom::picture::Refusal::TooLarge { width: 16, height: 8 })
+    );
     // 16-bit RGBA decodes to 8 bytes a pixel, alive with its RGBA8 copy: 12 bytes a pixel.
     let img16 = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(16, 8, |x, y| image::Rgba([x as u16 * 999, y as u16, 9, 65535]));
     let wide = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba16(img16).clone(), image::ImageFormat::Png).unwrap();
-    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1024).is_none(), "two RGBA8 buffers' worth is not enough for RGBA16");
-    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1536).is_some());
+    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1024).is_err(), "two RGBA8 buffers' worth is not enough for RGBA16");
+    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1536).is_ok());
     // A header (valid CRC) claiming 60000x60000 with no pixel data reads fine, then the budget refuses it.
     let hdr = ihdr_only_png(60_000, 60_000);
     assert_eq!(image_size(&hdr), Some((60_000, 60_000)));
@@ -893,7 +938,7 @@ fn pictures_too_large_for_the_cache_are_kept_smaller() {
     let px = vello_cpu::color::PremulRgba8 { r: 40, g: 80, b: 120, a: 200 };
     // 6000 × 6000 is 144 MB of RGBA, past the 128 MB cache.
     let big = Pixmap::from_parts(vec![px; 6000 * 6000], 6000, 6000);
-    let small = cacheable(big);
+    let small = cacheable(Arc::new(big));
     let bytes = small.width() as usize * small.height() as usize * 4;
     assert!(bytes <= CACHE_BYTES / 2, "{} x {}", small.width(), small.height());
     assert!(small.width() >= 3000 && small.width() == small.height(), "aspect kept");
@@ -901,10 +946,10 @@ fn pictures_too_large_for_the_cache_are_kept_smaller() {
     let mut cache = MediaCache::default();
     // A source file larger than the whole cache (an uncompressed BMP, say) doesn't count against it.
     let src = Arc::new(vec![0u8; CACHE_BYTES + 1]);
-    cache.insert("big", &src, Some(Arc::new(small)), bytes);
+    cache.insert("big", &src, Some(small), bytes);
     assert!(cache.get("big", &src).is_some(), "cached");
     // Pictures the cache holds as they are keep their size.
-    assert_eq!(cacheable(Pixmap::from_parts(vec![px; 100 * 50], 100, 50)).width(), 100);
+    assert_eq!(cacheable(Arc::new(Pixmap::from_parts(vec![px; 100 * 50], 100, 50))).width(), 100);
 }
 
 #[test]
@@ -2643,8 +2688,8 @@ fn rules_of_one_width_cover_the_same_whole_pixels_at_every_zoom() {
             let mut widths = Vec::new();
             for i in 0..20 {
                 let pos = 10.0 + f64::from(i) * 17.37;
-                let (w_h, (_, oy)) = snap_rule(view, (5.0, pos, 400.0, pos), 0.5).unwrap();
-                let (w_v, (ox, _)) = snap_rule(view, (pos, 5.0, pos, 400.0), 0.5).unwrap();
+                let (w_h, (_, oy)) = snap_rule(view, (800, 1200), (5.0, pos, 400.0, pos), 0.5).unwrap();
+                let (w_v, (ox, _)) = snap_rule(view, (800, 1200), (pos, 5.0, pos, 400.0), 0.5).unwrap();
                 widths.push(w_h);
                 widths.push(w_v);
                 for (w, centre) in [(w_h, (pos + oy) * k + 12.9), (w_v, (pos + ox) * k + 37.3)] {
@@ -2655,8 +2700,8 @@ fn rules_of_one_width_cover_the_same_whole_pixels_at_every_zoom() {
             assert!(widths.iter().all(|w| *w == widths[0] && *w >= 1.0 && w.fract() == 0.0), "zoom {zoom} ppp {ppp}: {widths:?}");
         }
     }
-    assert!(snap_rule(Affine::rotate(0.3), (0.0, 0.0, 9.0, 0.0), 0.5).is_none());
-    assert!(snap_rule(Affine::scale(2.0), (0.0, 0.0, 9.0, 4.0), 0.5).is_none());
+    assert!(snap_rule(Affine::rotate(0.3), (800, 1200), (0.0, 0.0, 9.0, 0.0), 0.5).is_none());
+    assert!(snap_rule(Affine::scale(2.0), (800, 1200), (0.0, 0.0, 9.0, 4.0), 0.5).is_none());
 }
 
 #[test]
@@ -2664,13 +2709,19 @@ fn rules_snap_by_the_scale_across_them_on_a_page_scaled_a_little_differently_eac
     // A page raster made to fill a whole number of pixels is scaled a pixel in a thousand or two
     // differently across and down. A level rule lies where the scale down the page puts it, and
     // an upright one where the scale across does.
-    for (kx, ky) in [(2.0, 2.002), (2.002, 2.0), (2.933, 2.9334), (1.3333, 1.3329)] {
+    for (kx, ky, raster) in [
+        (2.0, 2.002, (1190, 1685)),
+        (2.002, 2.0, (1192, 1684)),
+        (2.933, 2.9334, (1746, 2470)),
+        (1.3333, 1.3329, (794, 1122)),
+        (198.0 / 595.28, 281.0 / 841.89, (198, 281)),
+    ] {
         let view = Affine::new([kx, 0.0, 0.0, ky, 37.3, 12.9]);
-        assert!(is_upright(view));
+        assert!(is_upright(view, raster));
         for i in 0..40 {
             let pos = 10.0 + f64::from(i) * 17.37;
-            let (w_h, (_, oy)) = snap_rule(view, (5.0, pos, 400.0, pos), 0.5).unwrap();
-            let (w_v, (ox, _)) = snap_rule(view, (pos, 5.0, pos, 400.0), 0.5).unwrap();
+            let (w_h, (_, oy)) = snap_rule(view, raster, (5.0, pos, 400.0, pos), 0.5).unwrap();
+            let (w_v, (ox, _)) = snap_rule(view, raster, (pos, 5.0, pos, 400.0), 0.5).unwrap();
             for (w, centre, lies) in [(w_h, (pos + oy) * ky + 12.9, pos * ky + 12.9), (w_v, (pos + ox) * kx + 37.3, pos * kx + 37.3)] {
                 let edge = centre - w / 2.0;
                 assert!((edge - edge.round()).abs() < 1e-9, "scales {kx} {ky}: edge {edge} is off the pixel grid");
@@ -2682,7 +2733,7 @@ fn rules_snap_by_the_scale_across_them_on_a_page_scaled_a_little_differently_eac
     // The case from review: a level rule at 250 pt, half a point wide, at 2.0 across and 2.002 down, is a pixel
     // wide and centred on 500.5 already. It stays there.
     let view = Affine::scale_non_uniform(2.0, 2.002);
-    let (w, (_, oy)) = snap_rule(view, (5.0, 250.0, 400.0, 250.0), 0.5).unwrap();
+    let (w, (_, oy)) = snap_rule(view, (800, 1200), (5.0, 250.0, 400.0, 250.0), 0.5).unwrap();
     assert_eq!(w, 1.0);
     assert!(((250.0 + oy) * 2.002 - 500.5).abs() < 1e-9, "centre {}", (250.0 + oy) * 2.002);
     assert_eq!((rule_scale(view, true), rule_scale(view, false)), (2.002, 2.0));

@@ -1,5 +1,5 @@
 //! Table formulas (Table Layout › Data › Formula): `=SUM(ABOVE)`, cell references and ranges
-//! (`=SUM(B2:B4)`, `=A1*2`), arithmetic, and the functions Word offers in tables. A formula field
+//! (`=SUM(B2:B4)`, `=A1*2`, `=SUM(R2C2:R4C2)`), arithmetic, and the functions Word offers in tables. A formula field
 //! is re-evaluated by Update Field (F9), so its result follows the cells it reads.
 //! A bookmark around a scalar in a body table cell can also be used as an operand.
 //!
@@ -11,6 +11,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use wordcraft_doc::table::{MAX_COLS, MAX_ROWS};
 use wordcraft_doc::{Cell, Document, InlineObject, Path, Pos, StoryRef, Table};
@@ -179,14 +180,81 @@ pub fn split_switch(instr: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// The picture of the `\#` switch in a field's switch text: a quoted one (`"#,##0.00"`) or a
-/// single word.
+/// A table formula's picture is literal text, including backslashes inside quotes.
 fn picture_of(switch: &str) -> Option<String> {
     let rest = switch[switch.find("\\#")? + 2..].trim_start();
     let picture = match rest.strip_prefix('"') {
         Some(quoted) => quoted.split('"').next().unwrap_or_default(),
         None => rest.split_whitespace().next().unwrap_or_default(),
     };
+    bounded_picture(picture)
+}
+
+/// A merge field's picture follows an unquoted `\#` switch, with or without a space before or
+/// after the switch.
+/// Also return the bare argument's byte span so case scanning can skip its literal text.
+pub(super) fn merge_field_picture(instr: &str) -> Option<(String, Option<Range<usize>>)> {
+    if !instr.contains("\\#") {
+        return None;
+    }
+    let mut words = super::references::field_words_with_offsets(instr);
+    let (mut switch, at) = words.find_map(|word| {
+        let at = if word.quoted { None } else { picture_switch_at(&word.text) };
+        at.map(|at| (word, at + 2))
+    })?;
+    let argument = if switch.text.len() > at {
+        switch.text = switch.text.split_off(at);
+        switch.start += at;
+        switch
+    } else {
+        let argument = words.next()?;
+        if !argument.quoted && argument.text.starts_with('\\') {
+            return None;
+        }
+        argument
+    };
+    let picture = if argument.quoted { argument.text.as_str() } else { before_merge_format_switch(&argument.text) };
+    let span = (!argument.quoted).then_some(argument.start..argument.start + picture.len());
+    Some((bounded_picture(picture)?, span))
+}
+
+/// Where the `\#` switch starts in an unquoted word, which may join it to the switch before it
+/// (`\*Upper\#0.00`). Doubled backslashes don't start a switch.
+fn picture_switch_at(word: &str) -> Option<usize> {
+    let mut chars = word.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some((_, '#')) => return Some(at),
+                _ => continue,
+            }
+        }
+    }
+    None
+}
+
+/// A joined general formatting switch ends an unquoted picture. Picture literals in
+/// single quotes and doubled backslashes keep their original text.
+fn before_merge_format_switch(picture: &str) -> &str {
+    let mut chars = picture.char_indices().peekable();
+    let mut quoted = false;
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' => match chars.peek().map(|&(_, next)| next) {
+                Some('\\') => {
+                    chars.next();
+                }
+                Some('*') if !quoted => return &picture[..at],
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    picture
+}
+
+fn bounded_picture(picture: &str) -> Option<String> {
     let picture: String = picture.chars().take(MAX_PICTURE).collect();
     (!picture.is_empty()).then_some(picture)
 }
@@ -641,6 +709,10 @@ impl Parser {
                     self.leave();
                     return Ok(Expr::Call(name, args));
                 }
+                // A declared row/column address must stay an address even when it is out of bounds.
+                if row_column_parts(&name).is_some() && cell_ref(&name).is_none() {
+                    return Err(syntax(format!("`{name}` isn't a cell reference or a function")));
+                }
                 let side = match name.as_str() {
                     "ABOVE" => Some(Side::Above),
                     "LEFT" => Some(Side::Left),
@@ -681,8 +753,20 @@ impl Parser {
     }
 }
 
-/// `B4` → (row 3, column 1): the row counts from 1 and the column from A.
+/// The decimal row and column of a fully specified same-table `RnCn` operand.
+fn row_column_parts(name: &str) -> Option<(&str, &str)> {
+    let (row, col) = name.strip_prefix('R')?.split_once('C')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|ch| ch.is_ascii_digit());
+    (digits(row) && digits(col)).then_some((row, col))
+}
+
+/// `B4` and `R4C2` both refer to zero-based row 3, grid column 1.
 fn cell_ref(name: &str) -> Option<(usize, usize)> {
+    if let Some((row, col)) = row_column_parts(name) {
+        let row = row.parse::<usize>().ok()?.checked_sub(1)?;
+        let col = col.parse::<usize>().ok()?.checked_sub(1)?;
+        return (row < MAX_ROWS && col < MAX_COLS).then_some((row, col));
+    }
     let letters: String = name.chars().take_while(char::is_ascii_alphabetic).collect();
     let digits = name.get(letters.len()..)?;
     if letters.is_empty() || digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
@@ -759,31 +843,58 @@ impl Here<'_> {
         parse_number(&text, lang.as_deref())
     }
 
-    /// Read a paired bookmark within one cell paragraph. Field results are read as stored,
+    /// Read a paired bookmark within one cell. Field results are read as stored,
     /// just as they are for a cell reference. A bookmark in the formula's own cell is ignored.
     fn bookmark_number(&self, name: &str) -> Result<Option<f64>, CmdError> {
         self.visit(1)?;
-        Ok(self.bookmark_value(name))
+        self.bookmark_value(name)
     }
 
-    fn bookmark_value(&self, name: &str) -> Option<f64> {
-        let doc = self.doc?;
-        let (name, path) = self.bookmarks.find(doc, name)?;
-        let (table_path, r, c) = path.cell()?;
-        let table = doc.table(StoryRef::Body, &table_path)?;
+    /// `Ok(None)` when the bookmark is missing or holds no single number; an error only
+    /// when the scan of its cell exceeds the visit budget.
+    fn bookmark_value(&self, name: &str) -> Result<Option<f64>, CmdError> {
+        let Some(doc) = self.doc else { return Ok(None) };
+        let Some((name, path)) = self.bookmarks.find(doc, name) else { return Ok(None) };
+        let Some((table_path, r, c)) = path.cell() else { return Ok(None) };
+        let Some(table) = doc.table(StoryRef::Body, &table_path) else { return Ok(None) };
         if self.r == r && self.c == c && std::ptr::eq(table, self.t) {
-            return None;
+            return Ok(None);
         }
-        let para = doc.para(StoryRef::Body, path)?;
-        let start = para
+        let Some(para) = doc.para(StoryRef::Body, path) else { return Ok(None) };
+        let Some(start) = para
             .objects_with_offsets()
-            .find_map(|(off, obj)| matches!(obj, InlineObject::BookmarkStart { name: found } if found == name).then_some(off))?;
-        let end = super::insert::bookmark_end_in_paragraph(para, name, Some(start))?;
+            .find_map(|(off, obj)| matches!(obj, InlineObject::BookmarkStart { name: found } if found == name).then_some(off))
+        else {
+            return Ok(None);
+        };
+        // A whole-cell bookmark can include empty paragraphs around the value.
+        // Stop at the cell boundary or a nested table, even if the end lies beyond it.
+        // Each block examined is charged to the budget, which also bounds the span copied below.
+        let Some(blocks) = doc.container(StoryRef::Body, path) else { return Ok(None) };
+        let mut to = None;
+        for (i, block) in blocks.iter().enumerate().skip(path.last()) {
+            self.visit(1)?;
+            let Some(para) = block.as_para() else { break };
+            let after = (i == path.last()).then_some(start);
+            if let Some(end) = super::insert::bookmark_end_in_paragraph(para, name, after) {
+                to = Some(Pos::new(StoryRef::Body, path.with_last(i), end));
+                break;
+            }
+        }
+        let Some(to) = to else { return Ok(None) };
         let from = Pos::new(StoryRef::Body, path.clone(), start + wordcraft_doc::para::OBJ.len_utf8());
-        let to = Pos::new(StoryRef::Body, path.clone(), end);
         let marked = doc.copy_range(&from, &to);
-        let lang = marked.blocks.first().and_then(wordcraft_doc::Block::as_para).and_then(|p| bookmark_operand_lang(doc, p));
-        parse_number(&marked.plain_text(), lang.as_deref().or(self.default_lang))
+        let mut values = marked.blocks.iter().filter_map(|b| {
+            let p = b.as_para()?;
+            let text = p.plain_text();
+            (!text.trim().is_empty()).then_some((p, text))
+        });
+        let Some((p, text)) = values.next() else { return Ok(None) };
+        if values.next().is_some() {
+            return Ok(None);
+        }
+        let lang = bookmark_operand_lang(doc, p);
+        Ok(parse_number(&text, lang.as_deref().or(self.default_lang)))
     }
 
     /// The number in the cell covering grid column `g` of row `r`, counted against the budget.
@@ -1157,6 +1268,57 @@ mod tests {
         assert_eq!(ev(&t, 1, 0, "=SUM(A1:B1)"), Ok(50.0), "spanning cell A1:B1 is evaluated once");
         assert_eq!(ev(&t, 1, 0, "=COUNT(A1:B1)"), Ok(1.0), "spanning cell A1:B1 has count 1");
         assert_eq!(ev(&t, 1, 0, "=SUM(A1:C1)"), Ok(60.0), "spanning cell A1:B1 plus cell C1 = 60");
+        assert_eq!(ev(&t, 1, 0, "=SUM(R1C1:R1C3)"), Ok(60.0), "row/column addresses use the same grid");
+    }
+
+    #[test]
+    fn row_column_references_use_the_existing_cell_and_range_rules() {
+        let t = table(&[&["2", "3", "11"], &["5", "7", "13"], &["", "", ""]]);
+        assert_eq!(ev(&t, 2, 2, "=B1"), Ok(3.0));
+        assert_eq!(ev(&t, 2, 2, "=r1c2"), Ok(3.0));
+        assert_eq!(ev(&t, 2, 2, "=SUM(A1:B2)"), Ok(17.0));
+        assert_eq!(ev(&t, 2, 2, "=SUM(R1C1:R2C2)"), Ok(17.0));
+        assert_eq!(ev(&t, 2, 2, "=C1"), Ok(11.0));
+        assert_eq!(ev(&t, 2, 2, "=SUM(ABOVE)"), Ok(24.0));
+        for invalid in ["=R1C", "=RC2", "=R[1]C2", "=OtherTable R1C2", "=DEFINED(R0C1)", "=SUM(R1C1:R2C64)", "=R999999999999999999999C1"] {
+            assert!(ev(&t, 2, 2, invalid).is_err(), "{invalid} must remain an error");
+        }
+    }
+
+    #[test]
+    fn updating_docx_table_formulas_keeps_row_column_instructions() {
+        use serde_json::json;
+        use wordcraft_doc::{Block, Document, InlineObject, Path, Pos, StoryRef};
+
+        let mut doc = Document::from_text("After the table");
+        let grid = table(&[&["2", "3", "11", "0"], &["5", "7", "13", "0"], &["", "", "", ""]]);
+        doc.body.insert(0, std::sync::Arc::new(Block::Table(grid)));
+        let fields = [("=r1c2", "3"), ("=B1", "3"), ("=SUM(R1C1:R2C2)", "17"), ("=SUM(A1:B2)", "17")];
+        for (col, (instr, _)) in fields.iter().enumerate() {
+            let at = Pos::new(StoryRef::Body, Path(vec![0, 2, col as u32, 0]), 0);
+            let field =
+                InlineObject::Field { instr: (*instr).into(), result: "stale".into(), locked: false, dirty: true, code: false, form: String::new() };
+            doc.insert_object(&at, field, &Default::default()).unwrap();
+        }
+        let round_trip = |doc: &Document| {
+            let bytes = crate::io::save_bytes("row-column-formulas.docx", doc).unwrap();
+            crate::io::open_bytes("row-column-formulas.docx", &bytes).unwrap()
+        };
+        let mut session = crate::Session::new(round_trip(&doc));
+        let assert_fields = |doc: &Document, updated: bool| {
+            let table = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+            for (cell, (expected_instr, expected_value)) in table.rows[2].cells.iter().zip(fields) {
+                let p = cell.blocks[0].as_para().unwrap();
+                let [InlineObject::Field { instr, result, dirty, .. }] = p.objects.as_slice() else { panic!("expected a formula field") };
+                assert_eq!(instr, expected_instr);
+                assert_eq!(result, if updated { expected_value } else { "stale" });
+                assert!(!updated || !dirty);
+            }
+        };
+        assert_fields(&session.doc, false);
+        session.run("references.updateFields", &json!({"all": true})).unwrap();
+        assert_fields(&session.doc, true);
+        assert_fields(&round_trip(&session.doc), true);
     }
 
     #[test]
@@ -1310,6 +1472,37 @@ mod tests {
         assert!(eval("=SUM(gross_income:B1)").is_err(), "bookmark operands do not denote ranges");
         assert_eq!(eval("=SUM(A1:B1)"), Ok(3.5));
         assert_eq!(evaluate_with(t, Some(&doc), Some("pl-PL"), 0, 0, "=DEFINED(gross_income)"), Ok(0.0));
+    }
+
+    #[test]
+    fn bookmarked_cell_number_can_have_paragraph_breaks_around_it() {
+        use wordcraft_doc::{CharProps, Paragraph, para_block};
+
+        let mut doc = bookmarked_cells("");
+        let path = Path(vec![0, 0, 0, 0]);
+        let mut first = Paragraph::with_text("Outside", Default::default());
+        let mut last = Paragraph::with_text("Also outside", Default::default());
+        first.insert_object(first.len(), InlineObject::BookmarkStart { name: "Amount".into() }, &Default::default()).unwrap();
+        last.insert_object(0, InlineObject::BookmarkEnd { name: "Amount".into() }, &Default::default()).unwrap();
+        let value = Paragraph::with_text("3,50", CharProps { lang: Some("pl-PL".into()), ..Default::default() });
+        *doc.container_mut(StoryRef::Body, &path).unwrap() = vec![para_block(first), para_block(value), para_block(last)];
+        let eval = |doc: &Document, formula| {
+            let t = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+            evaluate_with(t, Some(doc), Some("en-US"), 0, 2, formula)
+        };
+        assert_eq!(eval(&doc, "=DEFINED(amount)"), Ok(1.0));
+        assert_eq!(eval(&doc, "=amount*2"), Ok(7.0));
+
+        let blocks = doc.container_mut(StoryRef::Body, &path).unwrap();
+        let end = blocks.pop().unwrap();
+        let adjacent = Path(vec![0, 0, 1, 0]);
+        doc.container_mut(StoryRef::Body, &adjacent).unwrap().push(end);
+        assert_eq!(eval(&doc, "=DEFINED(amount)"), Ok(0.0), "the end is in another cell");
+        let end = doc.container_mut(StoryRef::Body, &adjacent).unwrap().pop().unwrap();
+        let blocks = doc.container_mut(StoryRef::Body, &path).unwrap();
+        blocks.push(para_block(Paragraph::with_text("8", Default::default())));
+        blocks.push(end);
+        assert_eq!(eval(&doc, "=DEFINED(amount)"), Ok(0.0), "two numbers are not a scalar");
     }
 
     #[test]
@@ -1539,6 +1732,8 @@ mod tests {
         assert_eq!(shown("=A1 \\# \"#,##0.00\""), "1,234.50");
         assert_eq!(shown("=A1"), "1234.50");
         assert_eq!(shown("=A1 \\# 0"), "1235", "a bare picture word");
+        assert_eq!(shown(r"=A1 \#0.0"), "1234.5", "a bare picture attached to its switch");
+        assert_eq!(shown(r#"=A1 \#"0.0""#), "1234.5", "a quoted picture attached to its switch");
         assert_eq!(shown("=A1 \\# \"\""), "1234.50", "an empty picture is none");
     }
 

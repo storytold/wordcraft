@@ -89,6 +89,31 @@ fn methods_address_an_open_document_by_id() {
     assert_eq!(r["result"]["blocks"][0]["text"], "First more", "{r}");
 }
 
+/// A request to a document in the background, also one that only reads, leaves the shape picked in the active document's
+/// drawing canvas picked: Delete takes the shape and not the whole canvas (#11742).
+#[test]
+fn a_request_to_a_background_document_keeps_the_picked_canvas_shape() {
+    let requests = [("engine.execute", json!({"command": "text.insert", "params": {"text": " more"}})), ("document.inspect", json!({}))];
+    for (method, mut request) in requests {
+        let mut a = app();
+        let (first, _) = two_documents(&mut a);
+        for (command, params) in [
+            ("insert.canvas", json!({})),
+            ("insert.shape", json!({"kind": "rectangle"})),
+            ("insert.shape", json!({"kind": "ellipse"})),
+            ("select.member", json!({"index": 0})),
+        ] {
+            assert_eq!(exec(&mut a, command, params)["ok"], true, "{command}");
+        }
+        request["doc"] = json!(first);
+        let r = send(&mut a, method, request);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(exec(&mut a, "text.delete", json!({}))["ok"], true);
+        let left = exec(&mut a, "canvas.member", json!({}));
+        assert_eq!(left["result"]["members"].as_array().map(Vec::len), Some(1), "{method}: {left}");
+    }
+}
+
 /// A control command resolving a parked thread writes that document's comment and reply drafts first (#9335).
 #[test]
 fn resolving_an_addressed_comment_saves_its_parked_drafts() {

@@ -19,6 +19,29 @@ fn word_count() {
     assert_eq!(count_words(" -- "), 0);
 }
 
+/// Every break in a paragraph separates words, without spaces too. The column break (U+000E) is
+/// the one that Unicode doesn't class as whitespace.
+#[test]
+fn word_count_splits_at_line_page_and_column_breaks() {
+    for brk in [para::LINE_BREAK, para::PAGE_BREAK, para::COLUMN_BREAK] {
+        assert_eq!(count_words(&format!("left{brk}right")), 2, "{brk:?}");
+    }
+}
+
+/// #7223: em and en dashes separate words (without spaces too); hyphens and apostrophes don't.
+#[test]
+fn word_count_splits_at_em_and_en_dashes() {
+    assert_eq!(count_words("stopped\u{2014}then"), 2);
+    assert_eq!(count_words("pages 10\u{2013}12"), 3);
+    assert_eq!(count_words("a \u{2014} b"), 2);
+    assert_eq!(count_words("well-known"), 1);
+    assert_eq!(count_words("well\u{2011}known"), 1, "a non-breaking hyphen doesn't separate");
+    assert_eq!(count_words("don't"), 1);
+    assert_eq!(count_words("don\u{2019}t"), 1);
+    assert_eq!(count_words("\u{2014}"), 0);
+    assert_eq!(count_words("word\u{2014}\u{2014}word"), 2);
+}
+
 /// #2797: the status bar's character counts, worded like the Word Count dialog's: characters
 /// with spaces leave the paragraph breaks out, characters without spaces leave every
 /// whitespace character out.
@@ -112,6 +135,25 @@ fn word_count_keeps_a_cjk_list_label_one_word() {
     d.body = vec![Arc::new(Block::Para(p))];
     // The label 第十二章 stays one word (#4547 changed only document text); 总结 is two.
     assert_eq!(d.word_count(), 1 + 2);
+}
+
+/// #11481: numbered-list labels split at em and en dashes just like paragraph text.
+#[test]
+fn word_count_splits_numbered_list_labels_at_em_and_en_dashes() {
+    for dash in ['\u{2014}', '\u{2013}'] {
+        let mut d = Document::new();
+        let num_id = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        let aid = d.numbering.num(num_id).expect("list num exists").abstract_id;
+        let a = Arc::make_mut(&mut d.numbering).abstracts.iter_mut().find(|a| a.id == aid).expect("abstract num exists");
+        a.levels[0].text = format!("Chapter %1{dash}Opening");
+        let mut p = Paragraph::with_text("Intro", CharProps::default());
+        p.props.numbering = Some(props::NumRef { num: num_id, level: 0 });
+        d.body = vec![Arc::new(Block::Para(p))];
+
+        let same_as_para = count_words(&format!("Chapter 1{dash}Opening Intro"));
+        assert_eq!(same_as_para, 4);
+        assert_eq!(d.word_count(), same_as_para, "dash U+{:04X}", dash as u32);
+    }
 }
 
 #[test]
@@ -930,6 +972,35 @@ fn deleting_across_many_lone_control_markers_is_not_quadratic() {
     assert_eq!(at, Pos::body(0, 3));
     assert_eq!(d.plain_text(StoryRef::Body), "befter");
     assert!(t.elapsed().as_secs_f32() < 10.0, "{:?}", t.elapsed());
+}
+
+/// #3973: looking up controls at each new paragraph must not revisit all earlier text.
+#[test]
+fn control_lookup_at_the_end_does_not_rescan_the_story() {
+    let measure = |n: usize| {
+        let mut d = Document::new();
+        crate::work::count(|| {
+            for i in 0..n {
+                d.body.push(para_block(Paragraph::with_text("Text.", CharProps::default())));
+                assert!(d.control_at(&Pos::body(i + 1, 5)).is_none());
+            }
+        })
+    };
+    let small = measure(64);
+    let large = measure(512);
+    assert!(small > 0 && large < small * 16, "eight times the paragraphs took {small} → {large} steps");
+}
+
+#[test]
+fn a_control_can_span_a_plain_paragraph_and_close_in_the_last() {
+    let mut d = Document::from_text("before\ninside\nafter");
+    d.body[0] = para_block(para_of_objects(vec![InlineObject::ControlStart { control: Box::default() }]));
+    d.body[2] = para_block(para_of_objects(vec![InlineObject::ControlEnd]));
+    let at = Pos::body(1, 3);
+    let control = d.control_at(&at).unwrap();
+    assert_eq!(control.end, Pos::body(2, 0));
+    assert!(d.control_at(&control.end).is_some());
+    assert!(d.control_at(&Pos::body(2, para::OBJ.len_utf8())).is_none());
 }
 
 #[test]

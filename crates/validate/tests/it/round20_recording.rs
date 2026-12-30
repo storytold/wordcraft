@@ -254,19 +254,94 @@ fn n1_p15_unparsed_directory_does_not_claim_duplicate_check() {
         },
     );
 }
+const STYLE_RULES: &[&str] = &["STYLE-DUP-ID", "STYLE-DUP-NAME", "STYLE-RESERVED-NAME", "STYLE-RESERVED-ID", "STYLE-COUNT", "STYLE-ID-LENGTH"];
+
+fn vocabulary(report: &Report, styles: bool, fonts: bool) {
+    for (rules, ran) in [(STYLE_RULES, styles), (&["FONT-DUP-NAME"][..], fonts)] {
+        for rule in rules {
+            assert_eq!(report.checks_run.iter().filter(|id| *id == rule).count(), usize::from(ran), "{rule}: {report:?}");
+        }
+    }
+}
+
 #[test]
-fn n1_p16_style_and_font_recording_remains_a_named_residual() {
-    let mut d = Doc::minimal();
-    d.add_with_override("word/styles.xml", CT_STYLES, format!(r#"<w:styles {NS}><w:style"#));
-    d.set_doc_rels(&edge("styles", "styles", "styles.xml"));
-    orders(d, unchanged, |r| {
-        exact(
-            r,
-            Verdict::Fail,
-            &[("XML-MALFORMED", "word/styles.xml")],
-            &["STYLE-DUP-ID", "STYLE-DUP-NAME", "STYLE-RESERVED-NAME", "STYLE-RESERVED-ID", "STYLE-COUNT", "STYLE-ID-LENGTH", "FONT-DUP-NAME"],
-            &[],
+fn n1_p16_unexamined_vocabulary_does_not_count_as_checked() {
+    for (kind, root, ct) in [("styles", "styles", CT_STYLES), ("fontTable", "fonts", CT_FONT_TABLE)] {
+        let path = format!("word/{kind}.xml");
+        let fixture = |body: &str| {
+            let mut d = Doc::minimal();
+            d.add_with_override(&path, ct, format!("<w:{root} {NS}>{body}</w:{root}>"));
+            d.set_doc_rels(&edge("v", kind, &format!("{kind}.xml")));
+            d
+        };
+        let skipped = |r: &Report| vocabulary(r, kind != "styles", kind != "fontTable");
+        orders(fixture(""), unchanged, |r| vocabulary(r, true, true));
+        orders(fixture(""), |b| corrupt_entry_data(b, &path), skipped);
+        orders(fixture(&depth_bomb("")), unchanged, |r| {
+            note_names(r, "budget");
+            skipped(r);
+        });
+        let mut malformed = fixture("");
+        malformed.set(&path, format!("<w:{root} {NS}><w:broken"));
+        orders(malformed, unchanged, |r| {
+            exact(r, Verdict::Fail, &[("XML-MALFORMED", &path)], &[], &[]);
+            note_names(r, if kind == "styles" { "style vocabulary was not checked" } else { "FONT-DUP-NAME was not checked" });
+            skipped(r);
+        });
+    }
+}
+
+#[test]
+fn vocabulary_records_absence_but_not_ambiguous_or_unknown_sources() {
+    for fallback in [false, true] {
+        let mut d = Doc::minimal();
+        if fallback {
+            d.set("_rels/.rels", rels_xml(""));
+        }
+        let discovery = if fallback { "[Content_Types].xml" } else { "word/_rels/document.xml.rels" };
+        orders(Doc { entries: d.entries.clone() }, unchanged, |r| vocabulary(r, true, true));
+        orders(
+            Doc { entries: d.entries.clone() },
+            |b| corrupt_entry_data(b, discovery),
+            |r| {
+                note_names(r, "unknown styles selection");
+                note_names(r, "unknown fontTable selection");
+                vocabulary(r, false, false);
+            },
         );
-        note_names(r, "style vocabulary was not checked");
-    });
+        let mut rels = String::new();
+        for (kind, root, ct) in [("styles", "styles", CT_STYLES), ("fontTable", "fonts", CT_FONT_TABLE)] {
+            for n in 1..=2 {
+                let id = format!("{kind}{n}");
+                d.add_with_override(&format!("word/{id}.xml"), ct, format!("<w:{root} {NS}/>"));
+                rels += &edge(&id, kind, &format!("{id}.xml"));
+            }
+        }
+        d.set_doc_rels(&rels);
+        orders(d, unchanged, |r| {
+            note_names(r, "ambiguous styles selection");
+            note_names(r, "ambiguous fontTable selection");
+            vocabulary(r, false, false);
+        });
+    }
+}
+
+#[test]
+fn only_an_examined_vocabulary_part_can_count_alongside_a_skipped_owner() {
+    for main in [false, true] {
+        let mut d = Doc::minimal();
+        if main {
+            d.add_with_override("word/styles.xml", CT_STYLES, format!("<w:styles {NS}/>"));
+            d.set_doc_rels(&edge("s", "styles", "styles.xml"));
+        }
+        glossary(&mut d, false);
+        d.add_with_override("word/glossary/styles.xml", CT_STYLES, "<broken");
+        d.add_with_override("word/glossary/fonts.xml", CT_FONT_TABLE, "<broken");
+        d.set("word/glossary/_rels/document.xml.rels", rels_xml(&(edge("s", "styles", "styles.xml") + &edge("f", "fontTable", "fonts.xml"))));
+        orders(d, unchanged, |r| {
+            note_names(r, "word/glossary/styles.xml");
+            note_names(r, "word/glossary/fonts.xml");
+            vocabulary(r, main, false);
+        });
+    }
 }
