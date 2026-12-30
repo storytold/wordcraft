@@ -74,7 +74,7 @@ pub fn shown_ppi(pixels: (u32, u32), shown: (f32, f32), visible: (f64, f64)) -> 
     let along = |px: u32, pt: f32, share: f64| {
         let inches = f64::from(pt) / 72.0;
         let visible = f64::from(px) * share;
-        (inches > 0.0 && visible > 0.0).then(|| visible / inches)
+        (inches > 0.0 && visible > 0.0).then_some(visible / inches)
     };
     let ppi = along(pixels.0, shown.0, visible.0)?.min(along(pixels.1, shown.1, visible.1)?);
     ppi.is_finite().then_some(ppi)
