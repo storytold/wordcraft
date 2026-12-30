@@ -1,4 +1,4 @@
-use super::boxes::{BoxInput, layout_box};
+use super::boxes::{BoxInput, layout_box, measure_footer};
 use super::cache::{Totals, hash_of};
 use super::ctx::{Ctx, with_pct_base, with_pin};
 use super::flow::again;
@@ -545,7 +545,7 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
             let base = hf.defining_width(true, page.section, fid);
             // The footer's height fixes where it sits, which page-relative floats need.
             let (h, ..) = with_pin(ctx, id, sect, page.number, None, |ctx| {
-                with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, None)).height)
+                with_pct_base(ctx, base, |c| measure_footer(c, id, &blocks, sect, page.number).height)
             });
             let frame = PageFrame { sect, margin_area: None, origin: (x, sect.page_h - sect.footer - h), number: page.number, mirror: ctx.mirror };
             let (mut items, behind, front) = with_pin(ctx, id, sect, page.number, frame.margin_area, |ctx| {
