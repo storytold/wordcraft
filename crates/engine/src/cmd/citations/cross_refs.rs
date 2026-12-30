@@ -148,9 +148,10 @@ pub fn ref_targets(s: &Session, to: &str) -> Vec<(String, Pos)> {
             for path in s.doc.para_paths(StoryRef::Body) {
                 if let Some(p) = s.doc.para(StoryRef::Body, &path)
                     && s.doc.styles.resolve_para(&p.props).outline_level.is_some()
-                    && !p.plain_text().trim().is_empty()
+                    && let text = wordcraft_doc::para::one_line(&p.plain_text())
+                    && !text.is_empty()
                 {
-                    targets.push((wordcraft_doc::para::one_line(&p.plain_text()), Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
+                    targets.push((text, Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
                 }
             }
         }
