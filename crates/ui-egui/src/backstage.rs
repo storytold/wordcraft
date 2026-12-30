@@ -100,10 +100,14 @@ pub(crate) struct PersonalListing {
 /// template listing and the New page's search text.
 #[derive(Default)]
 pub(crate) struct BackstageState {
+    /// Ask for the first template's keyboard focus once, on the initial Home page only.
+    pub(crate) focus_on_launch: bool,
     /// Why the last attempt to open a recent document failed.
     pub(crate) open_error: Option<String>,
     /// Why the last removal from or clear of the Recent list isn't saved, until a save works.
     pub(crate) recent_save_error: Option<String>,
+    /// File › Open's live notice when Browse failed before the first document.
+    pub(crate) browse_error: Option<String>,
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
     /// status bar, so a failed write (no permission, disk full, a bad path) says why here.
     pub(crate) save_as_error: Option<String>,
@@ -121,6 +125,7 @@ impl BackstageState {
     pub(crate) fn clear_errors(&mut self) {
         self.open_error = None;
         self.recent_save_error = None;
+        self.browse_error = None;
         self.save_as_error = None;
         self.personal_error = None;
     }
@@ -210,7 +215,11 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         }
         let _ = body.show(ui, |ui, _| {
             ui.add_space(page_band);
-            page_body(ui, app, &current);
+            if !craft::ui::runtime::measure::active(&ctx) && std::mem::take(&mut app.backstage_state.focus_on_launch) && current == "home" {
+                craft::ui::runtime::focus::request_first_in(&ctx, || page_body(ui, app, &current));
+            } else {
+                page_body(ui, app, &current);
+            }
         });
     });
     if choice.about.get() {
