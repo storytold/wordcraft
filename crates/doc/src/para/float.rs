@@ -1,4 +1,4 @@
-use super::*;
+use super::{Deserialize, Serialize};
 
 /// How a floating object is placed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -103,6 +103,46 @@ pub enum FloatAlign {
     Outside,
 }
 
+/// What an anchored object's relative width or height is a share of (`relativeFrom` of
+/// `wp14:sizeRelH` and `wp14:sizeRelV`, [MS-ODRAWXML]). As craft-wordmodel's, which the DOCX
+/// bridge carries it from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SizeFrom {
+    /// The page's text area (the page less its margins).
+    Margin,
+    Page,
+    LeftMargin,
+    RightMargin,
+    TopMargin,
+    BottomMargin,
+    InsideMargin,
+    OutsideMargin,
+}
+
+/// An anchored object's width or height as a share of the page or a margin (`wp14:sizeRelH` with
+/// `wp14:pctWidth`, `wp14:sizeRelV` with `wp14:pctHeight`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelSize {
+    pub from: SizeFrom,
+    /// Thousandths of a percent: 100000 is the whole length. 0 leaves the object its own size, as
+    /// Word does.
+    pub pct: u32,
+}
+
+/// Longest side a share of the page or a margin gives an object, points: ten times the largest
+/// page Word makes (22 inches), the most a share reaches (1000 %, as Word reads it). It bounds a
+/// group's members as the group scales them too, not the 4000 pt an object's own size stops at.
+pub const MAX_SHARE_LEN: f32 = 15_840.0;
+
+impl RelSize {
+    /// The length this share gives of `base` (points), `None` for a share of 0.
+    pub fn of(self, base: f32) -> Option<f32> {
+        (self.pct > 0).then(|| base.max(0.0) * self.pct as f32 / 100_000.0)
+    }
+}
+
 impl FloatAlign {
     /// From an OOXML alignment (`wp:align`, `w:tblpXSpec`, `w:tblpYSpec`).
     pub fn from_ooxml(v: &str) -> Option<FloatAlign> {
@@ -186,6 +226,23 @@ pub struct Float {
     /// top. 0 = unknown, drawn in document order (objects inserted here, or from other formats).
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub z: u32,
+    /// The page a drawing anchored to a page is on, from 1 (ODF's `text:anchor-page-number`,
+    /// §19.872); 0 = anchored to its paragraph or not said. Kept for saving: the layout places a
+    /// drawing on its anchor paragraph's page.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub page: u32,
+    /// The width and the height as a share of the page or a margin (`wp14:sizeRelH`,
+    /// `wp14:sizeRelV`), which Word sizes the object by instead of its own size: a cover page's
+    /// sidebar is as tall as any page (#6770). See [`RelSize`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_w: Option<RelSize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_h: Option<RelSize>,
+    /// Turned, but the file keeps no room for the turn (`wp:effectExtent` missing or zero, as
+    /// files from other tools have): Word then keeps an inline one's line to its frame and lets
+    /// the turned object overhang it (see [`Float::line_pad`]). Cleared by [`Float::set_spin`].
+    #[serde(skip_serializing_if = "is_false")]
+    pub bare_turn: bool,
 }
 
 /// Longest alternative text kept (characters): hostile files and commands are capped.
@@ -241,6 +298,7 @@ impl Float {
         self.rot = wordcraft_geom::normalize_degrees(s.deg);
         self.flip_h = s.flip_h;
         self.flip_v = s.flip_v;
+        self.bare_turn = false;
     }
     /// How far a `w` × `h` frame's rotated bounds reach past it on each side (x, y): the room a
     /// rotated object takes beyond its frame (zero unrotated; negative where the turned object
@@ -249,6 +307,23 @@ impl Float {
         let (w, h) = (wordcraft_geom::finite(w).clamp(0.0, 4000.0), wordcraft_geom::finite(h).clamp(0.0, 4000.0));
         let (bw, bh) = self.spin().extent(w, h);
         ((bw - w) / 2.0, (bh - h) / 2.0)
+    }
+    /// A [`Float::bare_turn`] still inline and without effects room: made floating, or given room
+    /// for a shadow or glow since, it saves, and so lays out, with the turn's room again.
+    pub fn is_bare_turn(&self) -> bool {
+        self.bare_turn && self.wrap == Wrap::Inline && self.effect_extent() == [0.0; 4]
+    }
+    /// The room an inline `w` × `h` object's line keeps past its frame on each side (x, y) for its
+    /// turn: its rotated bounds ([`Float::spin_pad`]) — or, for a [`Float::is_bare_turn`], none, except
+    /// that Word 2013+ layout (`modern`) exchanges the frame's width and height from 45° up to 135°
+    /// and from 225° up to 315°.
+    pub fn line_pad(&self, w: f32, h: f32, modern: bool) -> (f32, f32) {
+        if !self.is_bare_turn() {
+            return self.spin_pad(w, h);
+        }
+        let (w, h) = (wordcraft_geom::finite(w).clamp(0.0, 4000.0), wordcraft_geom::finite(h).clamp(0.0, 4000.0));
+        let deg = wordcraft_geom::normalize_degrees(self.rot);
+        if modern && ((45.0..135.0).contains(&deg) || (225.0..315.0).contains(&deg)) { ((h - w) / 2.0, (w - h) / 2.0) } else { (0.0, 0.0) }
     }
     /// The effect extents, finite and clamped (left, top, right, bottom).
     pub fn effect_extent(&self) -> [f32; 4] {

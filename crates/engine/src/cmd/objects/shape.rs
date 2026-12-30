@@ -1,14 +1,35 @@
-use super::select::{all_objects, edit_obj, picked_objects, selected, selected_all};
-use super::*;
+use super::select::{all_objects, edit_obj, picked_objects, selected, target_objects};
+use super::{CmdError, CmdResult, InlineObject, Pos, Rgb, Session, StoryRef, TextBody, Value, json, p};
 
 pub(super) const NO_TEXT_BOX: &str = "select a text box first";
 
 pub(super) fn has_text_box(s: &Session) -> Option<&'static str> {
-    if text_box_target(s).is_some() { None } else { Some(NO_TEXT_BOX) }
+    if text_box_targets(s).is_empty() { Some(NO_TEXT_BOX) } else { None }
 }
 
 fn is_text_box(s: &Session, id: u32) -> bool {
     s.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox)
+}
+
+/// Target text boxes for Shape Format › Text commands: all selected text boxes (including
+/// those added with `select.addObject` or the active canvas text box member), falling back
+/// to the text box containing the caret when no object is selected.
+pub fn text_box_targets(s: &Session) -> Vec<(Pos, u32)> {
+    let mut targets: Vec<(Pos, u32)> = target_objects(s, |o| matches!(o, InlineObject::Shape { story: Some(id), .. } if is_text_box(s, *id)))
+        .into_iter()
+        .filter_map(|(pos, o)| match o {
+            InlineObject::Shape { story: Some(id), .. } => Some((pos, id)),
+            _ => None,
+        })
+        .collect();
+    if targets.is_empty()
+        && selected(s).is_none()
+        && picked_objects(s).is_empty()
+        && let Some(t) = text_box_target(s)
+    {
+        targets.push(t);
+    }
+    targets
 }
 
 /// The text box the Shape Format › Text commands work on: the selected one, or the one whose
@@ -23,20 +44,27 @@ pub fn text_box_target(s: &Session) -> Option<(Pos, u32)> {
     if !is_text_box(s, id) {
         return None;
     }
-    let after = s.doc.text_box_anchor(id)?;
+    let after = s.text_box_anchor(id)?;
     let off = after.off.checked_sub(wordcraft_doc::para::OBJ.len_utf8())?;
     Some((Pos { off, ..after }, id))
 }
 
-/// Change the target text box's text direction, alignment or link.
+/// Change the target text boxes' text direction, alignment or link.
 pub(crate) fn set_text_body(s: &mut Session, f: impl Fn(&mut TextBody)) -> CmdResult {
-    let (pos, id) = text_box_target(s).ok_or_else(|| CmdError::Disabled(NO_TEXT_BOX.into()))?;
-    let part = s.doc.parts.get_mut(&id).ok_or_else(|| CmdError::Failed("text box vanished".into()))?;
-    f(&mut part.body);
-    let body = part.body;
-    // Its paragraph is laid out again.
-    edit_obj(s, &pos, |_| {})?;
-    Ok(json!({"textBox": id, "body": body}))
+    let targets = text_box_targets(s);
+    if targets.is_empty() {
+        return Err(CmdError::Disabled(NO_TEXT_BOX.into()));
+    }
+    let mut last_id = 0;
+    let mut last_body = TextBody::default();
+    for (pos, id) in targets {
+        let part = s.doc.parts.get_mut(&id).ok_or_else(|| CmdError::Failed("text box vanished".into()))?;
+        f(&mut part.body);
+        (last_id, last_body) = (id, part.body);
+        // Its paragraph is laid out again.
+        edit_obj(s, &pos, |_| {})?;
+    }
+    Ok(json!({"textBox": last_id, "body": last_body}))
 }
 
 pub(super) fn can_link(s: &Session) -> Option<&'static str> {
@@ -70,7 +98,8 @@ pub(super) fn link_text_box(s: &mut Session, v: &Value) -> CmdResult {
     if s.doc.text_box_chains().iter().any(|c| c.iter().skip(1).any(|id| *id == to)) {
         return Err(CmdError::Failed("another text box already links to that one".into()));
     }
-    if !s.doc.plain_text(StoryRef::Part(to)).trim().is_empty() {
+    // Linking hides the destination's own blocks while it shows overflow from the chain.
+    if !s.doc.story_is_empty(StoryRef::Part(to)) {
         return Err(CmdError::Failed("the text box to link to must be empty".into()));
     }
     if let Some(p) = s.doc.parts.get_mut(&from) {
@@ -81,12 +110,16 @@ pub(super) fn link_text_box(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"textBox": from, "next": to}))
 }
 
-/// Most shapes one `shape.effects` changes.
-const MAX_EFFECT_SHAPES: usize = 10_000;
-
 /// `shape.effects`: set or clear the shadow, glow and soft edges of the selected shapes.
 pub(super) fn shape_effects(s: &mut Session, v: &Value) -> CmdResult {
     use wordcraft_doc::effects::{Glow, Shadow, ShapeEffects};
+    // The pane edits one field at a time. With merge, use each shape's own
+    // effect as the base for an object of settings, unless a preset is named.
+    let merge = match v.get("merge") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(CmdError::Params("`merge` must be true or false".into())),
+    };
     let color = |o: &Value| p::str(o, "color").and_then(Rgb::parse);
     // Each change is `None` (leave as it is) or `Some(new value)`.
     let shadow: Option<Option<Shadow>> = match v.get("shadow") {
@@ -96,16 +129,11 @@ pub(super) fn shape_effects(s: &mut Session, v: &Value) -> CmdResult {
         Some(Value::String(id)) if id == "none" => Some(None),
         Some(Value::String(id)) => Some(Some(Shadow::preset(id).ok_or_else(|| CmdError::Params(format!("unknown shadow preset `{id}`")))?)),
         Some(o @ Value::Object(_)) => {
-            let mut sh = match p::str(o, "preset") {
+            let sh = match p::str(o, "preset") {
                 Some(id) => Shadow::preset(id).ok_or_else(|| CmdError::Params(format!("unknown shadow preset `{id}`")))?,
                 None => Shadow::default(),
             };
-            sh.color = color(o).unwrap_or(sh.color);
-            sh.transparency = p::f32(o, "transparency").unwrap_or(sh.transparency);
-            sh.blur = p::f32(o, "blur").unwrap_or(sh.blur);
-            sh.distance = p::f32(o, "distance").unwrap_or(sh.distance);
-            sh.angle = p::f32(o, "angle").unwrap_or(sh.angle);
-            Some(Some(sh.sanitized()))
+            Some(Some(sh))
         }
         Some(_) => return Err(CmdError::Params("`shadow`: a preset name, an object or null".into())),
     };
@@ -114,17 +142,7 @@ pub(super) fn shape_effects(s: &mut Session, v: &Value) -> CmdResult {
         Some(Value::Null) => Some(None),
         Some(Value::String(id)) if id == "none" => Some(None),
         Some(n @ Value::Number(_)) => Some(Some(Glow { size: n.as_f64().unwrap_or(0.0) as f32, ..Glow::default() }.sanitized())),
-        Some(o @ Value::Object(_)) => {
-            let d = Glow::default();
-            Some(Some(
-                Glow {
-                    color: color(o).unwrap_or(d.color),
-                    size: p::f32(o, "size").unwrap_or(d.size),
-                    transparency: p::f32(o, "transparency").unwrap_or(d.transparency),
-                }
-                .sanitized(),
-            ))
-        }
+        Some(Value::Object(_)) => Some(Some(Glow::default())),
         Some(_) => return Err(CmdError::Params("`glow`: a size in points, an object or null".into())),
     };
     let soft: Option<Option<f32>> = match v.get("softEdge") {
@@ -133,27 +151,39 @@ pub(super) fn shape_effects(s: &mut Session, v: &Value) -> CmdResult {
         Some(n @ Value::Number(_)) => Some(n.as_f64().map(|x| x as f32)),
         Some(_) => return Err(CmdError::Params("`softEdge`: a radius in points or null".into())),
     };
-    // The shapes in the selection and those added to it (Shift+click).
-    let mut targets: Vec<Pos> =
-        selected_all(s, MAX_EFFECT_SHAPES).into_iter().filter(|(_, o)| matches!(o, InlineObject::Shape { .. })).map(|(pos, _)| pos).collect();
-    for pos in picked_objects(s) {
-        if !targets.contains(&pos) && matches!(s.doc.para_at(&pos).and_then(|q| q.object_at(pos.off)), Some(InlineObject::Shape { .. })) {
-            targets.push(pos);
-        }
-    }
+    // The shapes in the selection, those added with `select.addObject`, or the active text box.
+    let targets = target_objects(s, |o| matches!(o, InlineObject::Shape { .. }));
     if targets.is_empty() {
         return Err(CmdError::Disabled("no shape selected".into()));
     }
     let mut last = ShapeEffects::default();
-    for pos in &targets {
+    for (pos, _) in &targets {
         let o = edit_obj(s, pos, |o| {
             if let InlineObject::Shape { effects, float, .. } = o {
                 let mut e = *effects;
-                if let Some(x) = shadow {
-                    e.shadow = x;
+                if let Some(mut next) = shadow {
+                    if let (Some(sh), Some(o @ Value::Object(_))) = (&mut next, v.get("shadow")) {
+                        if merge && o.get("preset").is_none() {
+                            *sh = e.shadow.unwrap_or_default();
+                        }
+                        sh.color = color(o).unwrap_or(sh.color);
+                        sh.transparency = p::f32(o, "transparency").unwrap_or(sh.transparency);
+                        sh.blur = p::f32(o, "blur").unwrap_or(sh.blur);
+                        sh.distance = p::f32(o, "distance").unwrap_or(sh.distance);
+                        sh.angle = p::f32(o, "angle").unwrap_or(sh.angle);
+                    }
+                    e.shadow = next;
                 }
-                if let Some(x) = glow {
-                    e.glow = x;
+                if let Some(mut next) = glow {
+                    if let (Some(g), Some(o @ Value::Object(_))) = (&mut next, v.get("glow")) {
+                        if merge {
+                            *g = e.glow.unwrap_or_default();
+                        }
+                        g.color = color(o).unwrap_or(g.color);
+                        g.size = p::f32(o, "size").unwrap_or(g.size);
+                        g.transparency = p::f32(o, "transparency").unwrap_or(g.transparency);
+                    }
+                    e.glow = next;
                 }
                 if let Some(x) = soft {
                     e.soft_edge = x;

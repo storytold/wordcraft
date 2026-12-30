@@ -1,4 +1,4 @@
-use super::*;
+use super::{DocLayout, Pos, WordApp};
 
 /// The simple field at or just before `pos` when it shows its code (View › Field Codes, or its
 /// own toggle): where it is.
@@ -43,8 +43,25 @@ pub(super) fn is_generated_bookmark_link(link: &str) -> bool {
     link.strip_prefix("#_").is_some()
 }
 
-/// Whether Ctrl/⌘+click may hand a document's hyperlink to the system: web and email links only,
-/// so a document can't launch `file:` paths, programs or custom-scheme handlers.
-pub(super) fn is_followable_link(url: &str) -> bool {
-    wordcraft_doc::link::is_web_or_mail_link(url)
+/// Ctrl/⌘+click on `link` (in the text or on a picture): a place in this document takes the caret
+/// to its bookmark; a web or email address opens in the browser; any other is not followed.
+pub(crate) fn follow_link(app: &mut WordApp, link: String) {
+    if let Some(name) = link.strip_prefix('#') {
+        // The caret goes to the bookmark's start, as in Word (Go To selects its text).
+        if app.run("edit.goto", serde_json::json!({"bookmark": name})).is_ok() {
+            let _ = app.run("select.collapse", serde_json::json!({}));
+        }
+    } else if let Some(url) = followable_link(&link) {
+        app.canvas.open_url = Some(url);
+    } else if wordcraft_doc::link::has_followable_scheme(&link) {
+        app.status(tl!("This link is not a valid web or email address"));
+    } else {
+        app.status(tl!("Only web (http, https) and email (mailto) links can be followed"));
+    }
+}
+
+/// The URL Ctrl/⌘+click may hand to the system, parsed: web and email links only, so a document
+/// can't launch `file:` paths, programs or custom-scheme handlers.
+pub(super) fn followable_link(url: &str) -> Option<String> {
+    wordcraft_doc::link::followable_url(url)
 }

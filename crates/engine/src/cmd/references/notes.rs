@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    CharProps, CmdError, CmdResult, InlineObject, NoteKind, Paragraph, PartKind, Pos, Selection, Session, StoryRef, Value, delete_selection, json, p,
+    para_block,
+};
 
 pub(super) fn note(s: &mut Session, v: &Value, kind: NoteKind) -> CmdResult {
     let text = p::str(v, "text").unwrap_or("").to_string();
@@ -19,7 +22,10 @@ pub(super) fn note(s: &mut Session, v: &Value, kind: NoteKind) -> CmdResult {
     para.insert_text(len, &format!(" {text}"), &CharProps::default())?;
     s.doc.set_story(StoryRef::Part(id), vec![para_block(para)])?;
     let at = delete_selection(s)?;
-    s.doc.insert_object(&at, InlineObject::NoteRef { kind, id, custom }, &CharProps { style: Some(refstyle.into()), ..Default::default() })?;
+    // The reference anchors the entire note. Its own number inside the note is not a second insertion.
+    let mut props = CharProps { style: Some(refstyle.into()), ..Default::default() };
+    crate::cmd::mark_inline_insertion(s, &mut props);
+    s.doc.insert_object(&at, InlineObject::NoteRef { kind, id, custom }, &props)?;
     // Like Word, the caret moves into the new note.
     s.sel = Selection::caret(s.doc.end_of(StoryRef::Part(id)));
     Ok(json!({"id": id}))

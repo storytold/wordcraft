@@ -1,7 +1,8 @@
 use super::cells::{cell, selected_cells};
 use super::clear::{cell_prefix, guard_delete, text_spans};
 use super::layout::{fix_caret, sync_cell_widths};
-use super::*;
+use super::{Block, CmdError, CmdResult, Paragraph, Pos, Selection, Session, Value, json, p, sel_result};
+use wordcraft_doc::Path;
 
 /// Insert Above / Below: rows like the caret's, as many as the selection spans; the caret goes into the first.
 pub(in crate::cmd) fn row(s: &mut Session, below: bool) -> CmdResult {
@@ -21,13 +22,22 @@ pub(in crate::cmd) fn col(s: &mut Session, right: bool) -> CmdResult {
     let t = s.doc.table_mut(s.sel.focus.story, &tp)?;
     let g = t.grid_col(r, c);
     let span = t.rows.get(r).and_then(|x| x.cells.get(c)).map(|x| x.span()).unwrap_or(1);
-    t.insert_col(if right { g + span } else { g });
+    // The insertion may also supply missing widths before the caret's column.
+    let before = t.total_width();
+    if !t.insert_col(if right { g + span } else { g }) {
+        return Err(CmdError::Failed("a table can have at most 63 columns".into()));
+    }
     // Keep the table within its width: shrink all columns proportionally.
-    let total: f32 = t.grid.iter().sum();
-    let before: f32 = total - t.grid.get(if right { g + span } else { g }).copied().unwrap_or(0.0);
-    if before > 0.0 {
+    let total = t.total_width();
+    if before > 0.0 && total > 0.0 {
         let k = before / total;
         t.grid.iter_mut().for_each(|w| *w *= k);
+        // Gaps have preferred widths just like cells, but no cell for sync_cell_widths to visit.
+        for row in &mut t.rows {
+            for w in row.props.w_before.iter_mut().chain(&mut row.props.w_after) {
+                *w *= k;
+            }
+        }
     }
     // The inserted cells carry the pre-scale column width, and the layout prefers a cell width
     // over the grid: sync them, or the shrink never reaches the layout or the saved `w:tcW`.
@@ -59,20 +69,25 @@ pub(super) fn del_col(s: &mut Session, _: &Value) -> CmdResult {
     let cells = selected_cells(s);
     let story = s.sel.focus.story;
     let Some(t) = s.doc.table(story, &tp) else { return Err(CmdError::Failed("no table".into())) };
-    if t.grid.len() <= 1 {
+    let ncols = t.cols();
+    if ncols <= 1 {
         return del_table(s, &Value::Null);
     }
-    // Every grid column a selected cell covers goes (the caret's alone without a selection).
+    // A short row can end before the selection does, and a merged cell can reach past it.
+    // Delete only the columns both occupied by selected cells and in the selected range.
     let mut cols = std::collections::BTreeSet::new();
     for (rr, cc) in cells {
         let g = t.grid_col(rr, cc);
         let span = t.rows.get(rr).and_then(|x| x.cells.get(cc)).map_or(1, wordcraft_doc::Cell::span);
-        cols.extend(g..g.saturating_add(span).min(t.grid.len()));
+        cols.extend(g..g.saturating_add(span).min(ncols));
+    }
+    if let Some(range) = s.cell_range().filter(|range| range.story == story && range.table == tp) {
+        cols.retain(|g| (range.cols.0..=range.cols.1).contains(g));
     }
     if cols.is_empty() {
         cols.insert(t.grid_col(r, c));
     }
-    if cols.len() >= t.grid.len() {
+    if cols.len() >= ncols {
         return del_table(s, &Value::Null);
     }
     // The cells that go with those columns, and their text: those all of whose columns go
@@ -81,7 +96,7 @@ pub(super) fn del_col(s: &mut Session, _: &Value) -> CmdResult {
     for (rr, row) in t.rows.iter().enumerate() {
         for (cc, x) in row.cells.iter().enumerate() {
             let g = t.grid_col(rr, cc);
-            let covered = g..g.saturating_add(x.span()).min(t.grid.len());
+            let covered = g..g.saturating_add(x.span()).min(ncols);
             if !covered.is_empty() && covered.clone().all(|k| cols.contains(&k)) {
                 prefixes.push(cell_prefix(&tp, rr, cc));
             }
@@ -104,6 +119,25 @@ pub(super) fn del_col(s: &mut Session, _: &Value) -> CmdResult {
 
 pub(super) fn del_table(s: &mut Session, _: &Value) -> CmdResult {
     let (tp, _, _) = cell(s)?;
+    delete_table_at(s, &tp)
+}
+
+/// The table the selection covers whole (Select Table, a drag over all of it), if it does (#1744).
+pub(in crate::cmd) fn selected_table(s: &Session) -> Option<Path> {
+    if let Some(r) = s.cell_range()
+        && let Some(t) = s.doc.table(r.story, &r.table)
+        && r.rows == (0, t.rows.len().saturating_sub(1))
+        && r.cols == (0, t.cols().saturating_sub(1))
+    {
+        return Some(r.table.clone());
+    }
+    let (a, b) = s.sel.ordered();
+    s.doc.whole_table(&a, &b)
+}
+
+/// Delete Table for the table at `tp` (in the selection's story): tracked when Track Changes is on.
+pub(in crate::cmd) fn delete_table_at(s: &mut Session, tp: &Path) -> CmdResult {
+    let tp = tp.clone();
     let story = s.sel.focus.story;
     let spans = text_spans(s, story, std::slice::from_ref(&tp.0));
     if let Some(done) = guard_delete(s, &spans)? {
