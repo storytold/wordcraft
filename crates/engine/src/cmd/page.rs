@@ -682,6 +682,10 @@ fn columns(s: &mut Session, v: &Value) -> CmdResult {
         (None, Some("right")) => vec![((tw - space) * 2.0 / 3.0, space), ((tw - space) / 3.0, 0.0)],
         _ => Vec::new(),
     };
+    // A preset on narrow text must not store columns that custom widths would refuse.
+    if widths.iter().any(|w| w.0 < MIN_COLUMN_WIDTH) {
+        return Err(CmdError::Params(format!("the text ({tw:.0} pt) is too narrow for these columns: each must be at least 0.25\" wide")));
+    }
     // Equal columns keep one spacing; unequal ones remember the first gap for a later switch back.
     let space = widths.first().map(|w| w.1).unwrap_or(space);
     let cols = Columns { count: count as u32, space, separator: sep, widths };
@@ -758,6 +762,9 @@ fn selection_to_sections(s: &mut Session) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// The narrowest column of unequal columns, in points (0.25").
+const MIN_COLUMN_WIDTH: f32 = 18.0;
+
 /// `[[width, space after], …]` in points: 1–12 columns, each at least 0.25", that fit the text
 /// width (`tw`).
 fn column_widths(v: &Value, tw: f32) -> Result<Vec<(f32, f32)>, CmdError> {
@@ -769,7 +776,7 @@ fn column_widths(v: &Value, tw: f32) -> Result<Vec<(f32, f32)>, CmdError> {
         let w = num(0).ok_or_else(bad)?;
         // The last column has no space after it.
         let sp = if i + 1 == a.len() { 0.0 } else { num(1).unwrap_or(0.0) };
-        if w < 18.0 || !(0.0..=300.0).contains(&sp) {
+        if w < MIN_COLUMN_WIDTH || !(0.0..=300.0).contains(&sp) {
             return Err(CmdError::Params("each column must be at least 0.25\" wide, with 0–300 pt after it".into()));
         }
         out.push((w, sp));

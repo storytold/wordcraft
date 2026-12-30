@@ -43,6 +43,11 @@ impl WordApp {
                     Ok(()) => control::handle(self, ctx, &req),
                     Err(refused) => Reply::from_result(Err(refused)),
                 };
+                // Requests of one pass can close File and open it again before the window's
+                // next frame; the failed Browse's notice must not outlive the close (#1464).
+                if !self.ui.backstage {
+                    self.backstage_state.browse_error = None;
+                }
                 let document = self.capture_document();
                 channel.settle(req, reply, document, f64::from(ctx.global_style().animation_time) * 1000.0);
             }
