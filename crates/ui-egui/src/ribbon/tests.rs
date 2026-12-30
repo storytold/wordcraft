@@ -1209,6 +1209,8 @@ fn a_colour_buttons_bar_is_the_only_colour_on_it_and_follows_a_change() {
 /// applies, as on the ribbon, and follow a change of it. Shading shows none there, since a click takes shading off.
 #[test]
 fn colour_buttons_on_the_toolbar_and_in_a_custom_group_show_the_colour_a_click_applies() {
+    use wordcraft_doc::{Rgb, props::Highlight};
+
     let commands = ["format.highlight", "draw.highlighter", "para.shading"];
     let toolbar = commands.map(|id| json!({"qatAdd": id})).to_vec();
     let mut group = vec![json!({"newTab": {"name": "Mine"}}), json!({"newGroup": {"tab": "Mine", "name": "Colours"}})];
@@ -1227,22 +1229,26 @@ fn colour_buttons_on_the_toolbar_and_in_a_custom_group_show_the_colour_a_click_a
         }
         app.run("ui.tab", json!({"tab": tab})).unwrap();
         let mut h = app_harness(app, vec2(1440.0, 500.0));
-        for (name, hex, color) in RED_AND_GREEN {
-            for (button, shown) in [("Text Highlight Color", vec![color]), ("Highlighter", vec![color]), ("Shading", vec![])] {
-                // One colour at a time, set in the state, so that nothing else tells the window to draw again. Its own
-                // last highlight colour stays yellow, as after a pick in another window.
-                let app = h.state_mut();
-                match button {
-                    "Text Highlight Color" => app.session.last_highlight = wordcraft_doc::props::Highlight::from_ooxml(name),
-                    "Highlighter" => app.session.view.draw.highlighter.color = wordcraft_doc::Rgb::parse(hex).unwrap(),
-                    _ => app.canvas.last_shading = hex.into(),
-                }
-                crate::test_harness::frames(&mut h, 3);
-                let painted = bars(&mut h, button);
+        let mut check = |h: &mut Harness, highlight, Rgb(r, g, b)| {
+            crate::test_harness::frames(h, 3);
+            for (button, shown) in [("Text Highlight Color", vec![highlight]), ("Highlighter", vec![[r, g, b]]), ("Shading", vec![])] {
+                let painted = bars(h, button);
                 if painted != shown {
-                    wrong.push(format!("{button} {place} in {name} has bars in {painted:?}"));
+                    wrong.push(format!("{button} {place}: expected bars in {shown:?}, got {painted:?}"));
                 }
             }
+        };
+        // Keep the colours distinct and change one at a time so that a redraw for one cannot hide a stale bar on the other.
+        // The window's own highlight stays yellow, as after a pick in another window.
+        let [red, green] = RED_AND_GREEN;
+        for ((name, hex, color), pen) in [(red, Rgb(0, 0, 255)), (green, Rgb(255, 0, 255))] {
+            let previous_pen = h.state().session.view.draw.highlighter.color;
+            h.state_mut().session.last_highlight = Highlight::from_ooxml(name);
+            check(&mut h, color, previous_pen);
+            h.state_mut().session.view.draw.highlighter.color = pen;
+            check(&mut h, color, pen);
+            h.state_mut().canvas.last_shading = hex.into();
+            check(&mut h, color, pen);
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
