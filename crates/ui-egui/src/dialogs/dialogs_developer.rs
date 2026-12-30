@@ -441,21 +441,26 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
                 return Err("this Visual Basic editor belongs to another document: open that document to save its drafts".into());
             }
             let mut committed = false;
+            let mut skipped = Vec::new();
             if e.dirty
                 && let Some(m) = e.modules.get(e.current).cloned()
-                && !module_removed_while_parked(app, &e, &m.0)?
             {
-                let text = e.text.clone();
-                save_module(app, &mut e, m.0.clone(), text)?;
-                e.parked.retain(|(name, _)| name != &m.0);
-                e.parked_baselines.retain(|(name, _)| name != &m.0);
-                e.dirty = false;
-                committed = true;
+                if module_removed_while_parked(app, &e, &m.0)? {
+                    // A reload can move a parked draft into the selected editor; its module is
+                    // still gone outside, so this Save did not commit it (#8297).
+                    skipped.push(m.0);
+                } else {
+                    let text = e.text.clone();
+                    save_module(app, &mut e, m.0.clone(), text)?;
+                    e.parked.retain(|(name, _)| name != &m.0);
+                    e.parked_baselines.retain(|(name, _)| name != &m.0);
+                    e.dirty = false;
+                    committed = true;
+                }
             }
             let mut rest = std::mem::take(&mut e.parked);
             let mut index = 0;
             let mut failure = None;
-            let mut skipped = Vec::new();
             while index < rest.len() {
                 let (name, source) = rest[index].clone();
                 match module_removed_while_parked(app, &e, &name) {
@@ -491,7 +496,7 @@ pub(crate) fn save_drafts(app: &mut WordApp) -> Result<(), String> {
             if !skipped.is_empty() {
                 let what = if skipped.len() == 1 { format!("module {}", skipped[0]) } else { format!("modules {}", skipped.join(", ")) };
                 return Err(format!(
-                    "{what} was removed outside this editor: its parked draft was kept and not saved; select the draft and choose Save to recreate the module"
+                    "{what} was removed outside this editor: its draft was kept and not saved; select the draft and choose Save to recreate the module"
                 ));
             }
             if committed {
@@ -573,6 +578,22 @@ done
         let Some(OfficeDialog::Developer(DevDialog::VisualBasic(e))) = &app.dialog else { panic!("the editor stays open") };
         assert_eq!(e.parked, vec![("Gone".to_string(), "gone new source".to_string())], "Keep committed, Gone kept");
         assert_eq!(e.error.as_deref(), Some("earlier failure"), "an incomplete commit does not clear the editor's error");
+        // A reload moved a parked draft into the selected editor (only its baseline remains in
+        // parked_baselines); removed outside, it must still make the Save an incomplete commit.
+        app.dialog = Some(OfficeDialog::Developer(DevDialog::VisualBasic(Editor {
+            modules: vec![("Gone".into(), "module".into(), "gone old source".into())],
+            current: 0,
+            dirty: true,
+            text: "gone new source".into(),
+            parked_baselines: vec![("Gone".into(), Some("gone old source".into()))],
+            document: Some(doc),
+            plugin: Some(PLUGIN.into()),
+            ..Default::default()
+        })));
+        let err = save_drafts(&mut app).unwrap_err();
+        assert!(err.contains("Gone"), "{err}");
+        let Some(OfficeDialog::Developer(DevDialog::VisualBasic(e))) = &app.dialog else { panic!("the editor stays open") };
+        assert!(e.dirty, "the removed module's selected draft stays unsaved");
     }
 }
 

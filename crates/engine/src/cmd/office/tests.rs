@@ -576,6 +576,34 @@ fn deleting_a_controls_content_records_the_restored_placeholder() {
 }
 
 #[test]
+fn replacing_a_controls_content_collapses_consumed_ranges_instead_of_naming_the_placeholder() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000c7", "ReadWriteDocument");
+    let mut s = session("abc");
+    s.run("select.text", &json!({"text": "abc"})).unwrap();
+    s.run("developer.plainText", &json!({"tag": "field", "title": "Field"})).unwrap();
+    s.run("developer.properties", &json!({"control": "field", "placeholder": "Pick a name"})).unwrap();
+    let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let n = p.len();
+    p.insert_text(n, "XYZ", &wordcraft_doc::props::CharProps::default()).unwrap();
+    let r = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "call", "path": body(), "method": "search", "args": ["b"]},
+            {"op": "call", "path": range(&json!("r:0:3-0:6")), "method": "insertText", "args": ["", "Replace"]},
+        ]),
+    );
+    let id = r[0]["items"][0]["id"].as_str().unwrap();
+    let (from, to) = id.strip_prefix("r:0:").and_then(|r| r.split_once('-')).unwrap();
+    assert_eq!(
+        from.trim_start_matches("0:"),
+        to.trim_start_matches("0:"),
+        "the deleted match collapses to an empty range, not placeholder text: {id}"
+    );
+    assert!(s.doc.plain_text(StoryRef::Body).contains("Pick a name"), "the placeholder came back");
+}
+
+#[test]
 fn office_structural_insertion_is_refused_while_markdown_source_is_open() {
     let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-0000000000c3", "ReadWriteDocument");
     let mut s = Session::new(crate::io::open_bytes("a.md", b"# Title\n\nBody\n").unwrap());

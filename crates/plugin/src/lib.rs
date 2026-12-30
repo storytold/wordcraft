@@ -412,8 +412,8 @@ pub struct Plugin {
     pub source: Option<Json>,
     /// Sends to the running process without its lock (protocol 2's notifications).
     notifier: Mutex<Option<Notifier>>,
-    /// Kills the running process without the state lock (shutdown/retire).
-    kill: Mutex<Option<KillHandle>>,
+    /// Kills the running process without the state lock (shutdown/retire), with its generation.
+    kill: Mutex<Option<(u64, KillHandle)>>,
     /// Failures recorded while a request held the state lock, applied when it is free.
     pending_failures: AtomicU32,
     /// Why it can't run (manifest 1.3): empty unless blocked. Set by [`refresh`].
@@ -427,8 +427,8 @@ pub struct Plugin {
     rollback_reload: AtomicBool,
     /// This plugin was loaded over a replaced backup and owns settling that update.
     update_backup: AtomicBool,
-    /// A blocked cleanup could not take the state lock because a reader held it; retry later.
-    stop_pending: AtomicBool,
+    /// The generation a blocked cleanup killed and still has to retire (0: none); retry later.
+    stop_pending: AtomicU64,
     publication: Option<String>,
 }
 
@@ -465,7 +465,7 @@ impl Plugin {
             failure_counted: AtomicU64::new(0),
             rollback_reload: AtomicBool::new(false),
             update_backup: AtomicBool::new(update_backup),
-            stop_pending: AtomicBool::new(false),
+            stop_pending: AtomicU64::new(0),
             publication,
         }
     }
@@ -761,7 +761,7 @@ impl Plugin {
         }
         let mut conn = match Connection::start(&self.manifest, &self.dir) {
             Ok(conn) => {
-                *kill_guard = Some(conn.kill_handle());
+                *kill_guard = Some((conn.generation(), conn.kill_handle()));
                 drop(kill_guard);
                 conn
             }
@@ -840,12 +840,29 @@ impl Plugin {
     /// request holds the state lock). Non-blocking: if a reader briefly holds the lock, record
     /// the cleanup obligation and retry it when that reader finishes or on the next request.
     fn stop_if_blocked(&self) {
-        if !self.is_blocked() && !self.stop_pending.load(Ordering::Relaxed) {
+        let pending = self.stop_pending.load(Ordering::Relaxed);
+        if !self.is_blocked() && pending == 0 {
+            return;
+        }
+        // Retire the generation the blocker stopped, or the deferred one: a replacement
+        // connection started later keeps its handle and state (#8297).
+        let target = if pending != 0 {
+            pending
+        } else {
+            lock(&self.kill).as_ref().map(|(g, _)| *g).unwrap_or_else(|| self.current_generation.load(Ordering::Acquire))
+        };
+        if target == 0 {
             return;
         }
         // Kill the child before checking the blocker again: once termination started, the
         // connection must be retired even if a refresh clears the blocker meanwhile (#8297).
-        let handle = lock(&self.kill).take();
+        let handle = {
+            let mut kill = lock(&self.kill);
+            match kill.as_ref() {
+                Some((generation, _)) if *generation == target => kill.take().map(|(_, handle)| handle),
+                _ => None,
+            }
+        };
         if let Some(handle) = handle {
             handle.terminate();
         }
@@ -854,20 +871,21 @@ impl Plugin {
                 Ok(g) => g,
                 Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    self.stop_pending.store(true, Ordering::Relaxed);
+                    self.stop_pending.store(target, Ordering::Relaxed);
                     return;
                 }
             };
-            self.stop_pending.store(false, Ordering::Relaxed);
-            *lock(&self.notifier) = None;
-            if matches!(&guard.0, State::Running(_)) {
-                match self.store_state(&mut guard.0, State::Idle) {
-                    State::Running(conn) => Some(conn),
-                    _ => None,
+            if guard.0.generation() != Some(target) {
+                // The target already retired; a newer connection may be running: drop the
+                // obligation without touching it.
+                if self.stop_pending.load(Ordering::Relaxed) == target {
+                    self.stop_pending.store(0, Ordering::Relaxed);
                 }
-            } else {
-                None
+                return;
             }
+            self.stop_pending.store(0, Ordering::Relaxed);
+            *lock(&self.notifier) = None;
+            if let State::Running(conn) = self.store_state(&mut guard.0, State::Idle) { Some(conn) } else { None }
         };
         if let Some(conn) = conn {
             conn.shutdown();
@@ -876,7 +894,7 @@ impl Plugin {
 
     fn retry_stop_if_needed(&self) {
         self.apply_pending_failures();
-        if self.stop_pending.load(Ordering::Relaxed) {
+        if self.stop_pending.load(Ordering::Relaxed) != 0 {
             self.stop_if_blocked();
         }
     }
@@ -917,7 +935,7 @@ impl Plugin {
                     // Clear only the retired connection's handles while the state lock is held,
                     // so a plugin restarted in the meantime keeps its own (#8297).
                     *lock(&self.notifier) = None;
-                    retired_kill = lock(&self.kill).take();
+                    retired_kill = lock(&self.kill).take().map(|(_, handle)| handle);
                     conn = Some(old);
                 }
             }
@@ -1274,7 +1292,7 @@ impl Plugin {
     fn stop(&self) {
         // Terminate the child first: a slow request (a document event, say) holds the state lock
         // while waiting for the plugin, and killing it unblocks that request before we wait here (#8297).
-        let handle = lock(&self.kill).take();
+        let handle = lock(&self.kill).take().map(|(_, handle)| handle);
         if let Some(handle) = handle {
             handle.terminate();
         }
@@ -1551,7 +1569,7 @@ pub fn set_enabled(id: &str, on: bool) -> Result<bool, String> {
         plugin.store_state(&mut guard.0, State::Idle);
         guard.1 = 0;
         plugin.pending_failures.store(0, Ordering::Relaxed);
-        plugin.stop_pending.store(false, Ordering::Relaxed);
+        plugin.stop_pending.store(0, Ordering::Relaxed);
         plugin.failed.store(false, Ordering::Relaxed);
         plugin.enabled.store(true, Ordering::Relaxed);
     } else {
@@ -1574,7 +1592,7 @@ pub fn retire_all() {
     };
     for p in &plugins {
         p.enabled.store(false, Ordering::Relaxed);
-        let handle = lock(&p.kill).take();
+        let handle = lock(&p.kill).take().map(|(_, handle)| handle);
         if let Some(handle) = handle {
             handle.terminate();
         }

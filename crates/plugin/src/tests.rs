@@ -1057,8 +1057,13 @@ done
     #[test]
     fn a_blocked_stop_retires_the_killed_connection_even_if_the_blocker_clears() {
         let loaded = load_script("stop-blocked", RESPONDER);
-        let p = &loaded.plugin;
+        // Unregistered: its synthetic blocker is not overwritten by another test's refresh().
+        let p = std::sync::Arc::new(crate::Plugin::new(loaded.plugin.manifest.clone(), loaded.plugin.dir.clone()));
         p.ensure_running().unwrap();
+        let generation = match &crate::lock(&p.state).0 {
+            crate::State::Running(conn) => conn.generation(),
+            _ => panic!("the scripted plugin should be running"),
+        };
         *crate::lock(&p.blocked) = vec![crate::requires::Blocker {
             id: None,
             kind: crate::requires::Kind::Addin,
@@ -1068,13 +1073,50 @@ done
         }];
         let guard = crate::lock(&p.state);
         p.stop_if_blocked();
-        assert!(p.stop_pending.load(Ordering::Relaxed), "the busy state lock defers cleanup");
+        assert_eq!(p.stop_pending.load(Ordering::Relaxed), generation, "the busy state lock defers cleanup of that connection");
         crate::lock(&p.blocked).clear();
         drop(guard);
         p.stop_if_blocked();
-        assert!(!p.stop_pending.load(Ordering::Relaxed));
+        assert_eq!(p.stop_pending.load(Ordering::Relaxed), 0);
         assert!(!p.is_running(), "the killed connection remained running after the blocker cleared");
         assert_eq!(p.status(), "ready");
+        p.stop();
+    }
+
+    #[test]
+    fn a_pending_blocked_cleanup_does_not_retire_a_replacement_connection() {
+        let loaded = load_script("stop-replacement", RESPONDER);
+        let p = std::sync::Arc::new(crate::Plugin::new(loaded.plugin.manifest.clone(), loaded.plugin.dir.clone()));
+        p.ensure_running().unwrap();
+        let first = match &crate::lock(&p.state).0 {
+            crate::State::Running(conn) => conn.generation(),
+            _ => panic!("the scripted plugin should be running"),
+        };
+        *crate::lock(&p.blocked) = vec![crate::requires::Blocker {
+            id: None,
+            kind: crate::requires::Kind::Addin,
+            need: "another add-in".into(),
+            have: None,
+            message: "blocked for the test".into(),
+        }];
+        let mut guard = crate::lock(&p.state);
+        p.stop_if_blocked();
+        assert_eq!(p.stop_pending.load(Ordering::Relaxed), first, "the old connection's retirement is deferred");
+        // The request holding the state lock reports the failure and puts the state back to Idle.
+        p.store_state(&mut guard.0, crate::State::Idle);
+        drop(guard);
+        crate::lock(&p.blocked).clear();
+        // The replacement starts while the old cleanup obligation is still pending.
+        p.ensure_running_inner(None).unwrap();
+        let second = match &crate::lock(&p.state).0 {
+            crate::State::Running(conn) => conn.generation(),
+            _ => panic!("the replacement should be running"),
+        };
+        assert_ne!(first, second);
+        p.stop_if_blocked();
+        assert_eq!(p.stop_pending.load(Ordering::Relaxed), 0, "the retired generation's obligation is cleared");
+        assert!(p.is_running(), "delayed cleanup of the first connection must not retire its replacement");
+        p.stop();
     }
 
     #[test]

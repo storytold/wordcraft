@@ -1264,10 +1264,18 @@ fn insert_text(s: &mut Session, at: &Pos, to: &Pos, text: &str) -> R<Value> {
             run(s, "text.delete", json!({}))?;
             if at.path == to.path && !s.doc.settings.track_changes {
                 // Deleting an editable control's whole content restores its placeholder: record
-                // the committed net change, not only the selected bytes removed (#8297).
+                // the deletion and the placeholder insertion separately, so consumed range ids
+                // collapse instead of being shifted into the placeholder (#8297).
                 let delta = para_len(s, &at.path) as isize - before_len as isize;
                 if delta != 0 {
-                    note(Edit::Text(at.path.clone(), at.off, delta));
+                    let removed = to.off.saturating_sub(at.off);
+                    if removed > 0 {
+                        note(Edit::Text(at.path.clone(), at.off, -(removed as isize)));
+                    }
+                    let restored = delta + removed as isize;
+                    if restored != 0 {
+                        note(Edit::Text(at.path.clone(), at.off, restored));
+                    }
                 }
             }
         }
@@ -1471,59 +1479,71 @@ fn search(s: &Session, text: &str, opts: &Value) -> R<Value> {
         pi[i] = k;
     }
     let mut items = Vec::new();
+    let push_item = |items: &mut Vec<Value>, hay: &str, path: &Path, a: usize, b: usize| -> bool {
+        let boundary = |i: usize| hay.get(..i).and_then(|h| h.chars().last()).is_none_or(|c| !c.is_alphanumeric());
+        let after = hay.get(b..).and_then(|h| h.chars().next()).is_none_or(|c| !c.is_alphanumeric());
+        if hay.is_char_boundary(b) && (!whole || (boundary(a) && after)) {
+            let (pa, pb) = (Pos::new(StoryRef::Body, path.clone(), a), Pos::new(StoryRef::Body, path.clone(), b));
+            items.push(json!({"id": range_id(&pa, &pb), "text": hay.get(a..b).unwrap_or("")}));
+            return items.len() >= MAX_ITEMS;
+        }
+        false
+    };
     for path in paths(s) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         let hay = &p.text;
-        // Fold the paragraph once, keeping each folded character's source byte span so returned
-        // offsets still address the original text.
-        let mut chars = Vec::new();
-        let mut from: Vec<usize> = Vec::new();
-        let mut to: Vec<usize> = Vec::new();
-        if match_case {
-            for (i, c) in hay.char_indices() {
-                chars.push(c);
-                from.push(i);
-                to.push(i + c.len_utf8());
-            }
-        } else {
-            for (i, c) in hay.char_indices() {
-                let end = i + c.len_utf8();
-                for folded in fold_char(c) {
-                    chars.push(folded);
-                    from.push(i);
-                    to.push(end);
+        // Stream the folded characters through KMP with only the last `m` source spans kept, so a
+        // long paragraph is never copied into per-character vectors (#8297).
+        let mut spans: std::collections::VecDeque<(usize, usize)> = std::collections::VecDeque::with_capacity(m);
+        let mut before: Option<(usize, usize)> = None;
+        let mut j = 0usize;
+        let mut folded = 0usize;
+        // A match waits for the next folded character (or the paragraph's end) to know whether it
+        // ends on a whole source character: (a, b, starts_char, last char's source start).
+        let mut pending: Option<(usize, usize, bool, usize)> = None;
+        macro_rules! feed {
+            ($fc:expr, $i:expr, $end:expr) => {{
+                if let Some((a, b, starts_char, last_from)) = pending.take() {
+                    if $i != last_from && starts_char && push_item(&mut items, hay, &path, a, b) {
+                        return Ok(json!({"items": items}));
+                    }
+                }
+                if spans.len() == m {
+                    before = spans.pop_front();
+                }
+                spans.push_back(($i, $end));
+                folded += 1;
+                while j > 0 && $fc != needle[j] {
+                    j = pi[j - 1];
+                }
+                if $fc == needle[j] {
+                    j += 1;
+                }
+                if j == m {
+                    // A match starts and ends on whole source characters, as folding one source
+                    // character at a time does: one inside a multi-character fold is not a match.
+                    let first = spans.front().copied().unwrap_or(($i, $end));
+                    let starts_char = folded == m || before.is_some_and(|(f, _)| f != first.0);
+                    pending = Some((first.0, $end, starts_char, $i));
+                    j = pi[j - 1];
+                }
+            }};
+        }
+        for (i, c) in hay.char_indices() {
+            let end = i + c.len_utf8();
+            if match_case {
+                feed!(c, i, end);
+            } else {
+                for fc in fold_char(c) {
+                    feed!(fc, i, end);
                 }
             }
         }
-        let mut j = 0usize;
-        for (i, c) in chars.iter().copied().enumerate() {
-            while j > 0 && c != needle[j] {
-                j = pi[j - 1];
-            }
-            if c == needle[j] {
-                j += 1;
-            }
-            if j == m {
-                let first = i + 1 - m;
-                let last = i;
-                // A match starts and ends on whole source characters, as folding one character at
-                // a time does: one inside another character's multi-character fold is not a match.
-                let starts_char = first == 0 || from[first] != from[first - 1];
-                let ends_char = last + 1 == chars.len() || from[last + 1] != from[last];
-                if starts_char && ends_char {
-                    let (a, b) = (from[first], to[last]);
-                    let boundary = |i: usize| hay.get(..i).and_then(|h| h.chars().last()).is_none_or(|c| !c.is_alphanumeric());
-                    let after = hay.get(b..).and_then(|h| h.chars().next()).is_none_or(|c| !c.is_alphanumeric());
-                    if hay.is_char_boundary(b) && (!whole || (boundary(a) && after)) {
-                        let (pa, pb) = (Pos::new(StoryRef::Body, path.clone(), a), Pos::new(StoryRef::Body, path.clone(), b));
-                        items.push(json!({"id": range_id(&pa, &pb), "text": hay.get(a..b).unwrap_or("")}));
-                        if items.len() >= MAX_ITEMS {
-                            return Ok(json!({"items": items}));
-                        }
-                    }
-                }
-                j = pi[j - 1];
-            }
+        if let Some((a, b, starts_char, _)) = pending.take()
+            && starts_char
+            && push_item(&mut items, hay, &path, a, b)
+        {
+            return Ok(json!({"items": items}));
         }
     }
     Ok(json!({"items": items}))

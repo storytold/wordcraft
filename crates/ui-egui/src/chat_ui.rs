@@ -112,6 +112,8 @@ pub fn track(app: &mut WordApp) {
     let (seen_doc, _, seen_cleared) = st.seen.clone();
     if seen_doc != doc || seen_cleared != cleared {
         let switching = seen_doc != doc;
+        let open: std::collections::HashSet<u64> =
+            if switching { app.session.documents().into_iter().map(|d| d.id).collect() } else { std::collections::HashSet::new() };
         if !switching && seen_cleared != cleared {
             // The chat was cleared (locally or remotely): targets pointing at removed messages
             // are stale, and an active edit draft belongs to the removed message.
@@ -120,8 +122,14 @@ pub fn track(app: &mut WordApp) {
             }
             st.reply_to = None;
         }
-        if switching && seen_doc != 0 {
-            st.states.insert(seen_doc, (st.seen.clone(), st.seen_ids.clone(), st.unread, st.flash_until));
+        if switching {
+            // Closed documents get new ids when reopened: drop their state so drafts and seen
+            // message ids are not kept until the app exits (#8297).
+            st.states.retain(|id, _| open.contains(id));
+            st.compositions.retain(|id, _| open.contains(id));
+            if seen_doc != 0 && open.contains(&seen_doc) {
+                st.states.insert(seen_doc, (st.seen.clone(), st.seen_ids.clone(), st.unread, st.flash_until));
+            }
         }
         // Another document, or the chat was cleared: restore that document's state or start
         // counting from here.
@@ -140,7 +148,7 @@ pub fn track(app: &mut WordApp) {
         }
         if switching {
             let old = (std::mem::take(&mut st.draft), st.reply_to.take(), st.editing.take());
-            if seen_doc != 0 {
+            if seen_doc != 0 && open.contains(&seen_doc) {
                 st.compositions.insert(seen_doc, old);
             }
             if let Some((draft, reply, edit)) = st.compositions.remove(&doc) {
@@ -789,6 +797,27 @@ mod tests {
         track(&mut app);
         assert_eq!(app.collab.chat.unread, 1);
         assert!(app.collab.chat.flash_until > crate::now_ms(), "the merged mention flashes the button");
+    }
+
+    #[test]
+    fn closed_documents_do_not_keep_chat_state() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+        let first = app.session.document_id();
+        let second = app.session.add_document(wordcraft_doc::Document::from_text("Two"));
+        if app.session.document_id() != first {
+            app.session.activate(first).unwrap();
+        }
+        app.collab.chat.draft = "draft for one".into();
+        track(&mut app);
+        app.session.activate(second).unwrap();
+        track(&mut app);
+        assert!(app.collab.chat.states.contains_key(&first), "the still-open document keeps its state");
+        app.session.activate(first).unwrap();
+        track(&mut app);
+        app.session.close_document(first).unwrap();
+        track(&mut app);
+        assert!(!app.collab.chat.states.contains_key(&first), "a closed document's seen state is pruned");
+        assert!(!app.collab.chat.compositions.contains_key(&first), "a closed document's draft is pruned");
     }
 
     #[test]
