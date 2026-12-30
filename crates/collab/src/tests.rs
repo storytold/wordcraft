@@ -144,7 +144,12 @@ fn a_document_nested_past_the_protocol_limit_is_refused() {
 #[test]
 fn concurrent_row_deletions_empty_the_table_without_replacing_paragraphs() {
     let mut d = doc_of(&[]);
-    d.body = vec![Arc::new(Block::Table(Table::new(2, 1, 100.0))), para_block(Paragraph::with_text("After", CharProps::default()))];
+    // The rows differ so the local deletions target different shared rows; identical rows would
+    // align to the same shared row and leave one, not an empty table.
+    let mut table = Table::new(2, 1, 100.0);
+    table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("One");
+    table.rows[1].cells[0] = wordcraft_doc::Cell::with_text("Two");
+    d.body = vec![Arc::new(Block::Table(table)), para_block(Paragraph::with_text("After", CharProps::default()))];
     let (mut ra, mut a, mut rb, mut b) = pair(&d);
     // Each editor deletes a different row of the two-row table: locally both leave one row.
     a.table_mut(StoryRef::Body, &Path::top(0)).unwrap().delete_row(0);
