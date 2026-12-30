@@ -385,6 +385,25 @@ fn a_copy_pasted_inside_an_editable_region_of_a_protected_document_has_a_comment
     assert_eq!(on_text.len(), 2);
 }
 
+/// A comment or reply that the user writes is not taken for a pasted copy, also when it says what
+/// a comment of the document says, by the same author in the same second: read only still refuses
+/// it. Twice over, so that a second that ends between the two comments can't hide a comment that
+/// is let through.
+#[test]
+fn a_new_comment_that_reads_like_one_the_document_has_is_still_refused_when_read_only() {
+    for round in 0..2 {
+        let (mut s, original) = commented();
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "review.restrict", json!({"exception": "add"}));
+        run(&mut s, "review.restrict", json!({"mode": "readOnly"}));
+        run(&mut s, "select.text", json!({"text": "Gamma"}));
+        assert!(s.run("review.newComment", &json!({"text": "Original comment."})).is_err(), "round {round}: no new comment");
+        assert!(s.run("review.reply", &json!({"id": original, "text": "A reply."})).is_err(), "round {round}: no new reply");
+        let (on_text, replies) = listed(&mut s);
+        assert_eq!((on_text.len(), replies.len()), (1, 1), "round {round}");
+    }
+}
+
 /// A reply from a file can have a range of its own. A copy that holds it, and not the whole range
 /// of the comment it answers, brings no comment: the reply's copy would join the original
 /// discussion.

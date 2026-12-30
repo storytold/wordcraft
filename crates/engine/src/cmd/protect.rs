@@ -334,7 +334,7 @@ pub(crate) fn greyed_out(s: &Session, id: &str, facts: impl FnOnce() -> Facts) -
 
 /// What a protected document lets command `id` do before it runs: `Err` refuses it; `Ok(true)`
 /// lets it run as long as it only changes the exceptions (checked afterwards with
-/// [`outside_unchanged`]).
+/// [`kept_outside`]).
 pub(crate) fn check_before(s: &Session, id: &str, params: &Value) -> Result<bool, CmdError> {
     // Refuse before Session::run forces tracking on. An explicit original is checked after load.
     if id == "review.compare" && p::str(params, "original").is_none() {
@@ -448,6 +448,16 @@ enum HoleMode {
     Controls,
 }
 
+/// Did command `id` leave everything outside the editable regions as it was ([`outside_unchanged`])?
+/// A command that writes comments made none: [`copied_comment_stories`] passes a new comment that
+/// says what one of the document's says as a pasted copy, and a comment the user writes can say
+/// the same, by the same author in the same second. Its story is outside every region, so it was
+/// refused before copies were let through, and stays so.
+pub(crate) fn kept_outside(id: &str, before: &Document, after: &Document, author: &str) -> bool {
+    let wrote_a_comment = id.starts_with("review.") && after.comments.keys().any(|c| !before.comments.contains_key(c));
+    !wrote_a_comment && outside_unchanged(before, after, author)
+}
+
 /// Did a command leave everything outside the editable regions as it was? Compares the text,
 /// run formatting and paragraph formatting outside the ranges `author` may edit, in every story
 /// (filling in forms: and that every field is still there, around its interior),
@@ -455,7 +465,7 @@ enum HoleMode {
 /// reaches the whole document: page setup, the document defaults and the existing styles
 /// (applying a style may add one), the glossary's building blocks, the document's settings and
 /// its metadata.
-pub(crate) fn outside_unchanged(before: &Document, after: &Document, author: &str) -> bool {
+fn outside_unchanged(before: &Document, after: &Document, author: &str) -> bool {
     // Protection can't change mid-command (`protection_lifted` guards undo and redo).
     let mode = if Some("forms") == before.settings.protection.as_deref() { HoleMode::Controls } else { HoleMode::Perms(author.into()) };
     let (b, a) = (&before.styles, &after.styles);
@@ -478,7 +488,8 @@ pub(crate) fn outside_unchanged(before: &Document, after: &Document, author: &st
 /// author, date, state and text. Pasting commented text inside an editable region gives the copy
 /// a comment of its own (#11741), whose story is in no region; like a new list or source, it
 /// changes nothing the document had. Any other new comment's story is compared, so a command that
-/// writes a new comment stays refused.
+/// writes a new comment stays refused; one that says what a comment here says is refused by
+/// [`kept_outside`].
 fn copied_comment_stories(before: &Document, after: &Document) -> HashSet<u32> {
     let new: Vec<&Comment> = after.comments.iter().filter(|(id, _)| !before.comments.contains_key(id)).map(|(_, c)| c).collect();
     if new.is_empty() {
