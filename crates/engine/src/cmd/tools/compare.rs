@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::{
     Arc, Block, CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, RevisionKind, Selection, Session, StoryRef, Value, json, p,
@@ -8,7 +8,7 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Parameters for `review.compare`.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one; refused under enforced tracked-changes protection), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
 
 /// Parameters for `review.combine`.
 pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables and fields, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
@@ -57,7 +57,8 @@ struct DiffCtx<'a> {
 /// character level, so the comparison table stays small.
 const MAX_CHAR_DIFF: usize = 2000;
 
-/// Compare the current document (original, or `original` from a file) with a revised one:
+/// Compare the current document (original, or `original` from a file) with a revised one.
+/// An original under enforced tracked-changes protection is refused. Otherwise,
 /// pre-existing tracked deletions in both inputs are accepted before diffing, and the result shows
 /// the differences as tracked insertions, deletions and formatting changes, labelled with `author`. Options Word offers that the comparison can't honour yet (moves, comments,
 /// headers and footers, text boxes) are accepted and listed in the result; tables and fields are
@@ -95,8 +96,11 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     if !matches!(show_in, "original" | "revised" | "new") {
         return Err(CmdError::Params("`showIn` is \"original\", \"revised\" or \"new\"".into()));
     }
-    if let Some(path) = p::str(v, "original") {
-        let doc = crate::io::open_path(std::path::Path::new(path)).map_err(CmdError::Failed)?;
+    let original = p::str(v, "original").map(|path| crate::io::open_path(std::path::Path::new(path))).transpose().map_err(CmdError::Failed)?;
+    if accept_deletions {
+        crate::cmd::protect::check_compare_original(original.as_ref().unwrap_or(&s.doc))?;
+    }
+    if let Some(doc) = original {
         s.doc = doc;
         s.doc.ensure_nonempty();
         s.note_body_replaced();
@@ -3147,10 +3151,17 @@ impl<'a> TokRuns<'a> {
 fn emit_tok_runs(p: &mut Paragraph, text: &str, runs: &TokRuns<'_>, map_props: impl Fn(&CharProps) -> CharProps) {
     match runs {
         TokRuns::Single(props) => {
-            p.append_text_runs(text, std::iter::once((text.len(), map_props(props))));
+            append_text_segment(p, text, &map_props(props));
         }
         TokRuns::Multi(v) => {
-            p.append_text_runs(text, v.iter().map(|&(len, props)| (len, map_props(props))));
+            let mut off = 0;
+            for &(len, props) in v {
+                let end = off + len;
+                if let Some(segment) = text.get(off..end) {
+                    append_text_segment(p, segment, &map_props(props));
+                }
+                off = end;
+            }
         }
     }
 }
@@ -3655,6 +3666,76 @@ fn tok_run_list<'a>(text: &str, runs: &TokRuns<'a>) -> Vec<(usize, &'a CharProps
     }
 }
 
+/// Consume a prefix of the remaining runs. A token can contain many tabs and many
+/// formatting changes, so each piece starts where the previous one ended.
+fn take_token_runs<'a>(runs: &mut VecDeque<(usize, &'a CharProps)>, mut len: usize) -> Vec<(usize, &'a CharProps)> {
+    let mut slice = Vec::new();
+    while len > 0 {
+        let Some((size, props)) = runs.pop_front() else { break };
+        let used = size.min(len);
+        slice.push((used, props));
+        if used < size {
+            runs.push_front((size - used, props));
+        }
+        len -= used;
+    }
+    slice
+}
+
+/// The gaps before, between and after the words used by CompareOptions::key.
+/// Include empty end gaps so a newly added leading or trailing separator lines up too.
+fn separators(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut start = 0;
+    text.split_whitespace().map(str::len).chain(std::iter::once(0)).map(move |word_len| {
+        let end = text.len() - text[start..].trim_start().len();
+        let gap = start..end;
+        start = end + word_len;
+        gap
+    })
+}
+
+/// #12100, #12163: when an adjacent word changed, Reject All must recover the original
+/// separators in a matched token, even tabs and no-break spaces inside it. The two sides
+/// have the same normalized words but may have different byte lengths.
+fn emit_separator_change(
+    doc: &mut Document,
+    ctx: &mut DiffCtx<'_>,
+    p: &mut Paragraph,
+    (a, runs_a): (&str, &TokRuns<'_>),
+    (b, runs_b): (&str, &TokRuns<'_>),
+    fallback: (&CharProps, &CharProps),
+) {
+    let mut left = VecDeque::from(tok_run_list(a, runs_a));
+    let mut right = VecDeque::from(tok_run_list(b, runs_b));
+    let last = left.back().map_or(fallback.0, |&(_, props)| props);
+    let mut from_a = 0;
+    let mut from_b = 0;
+    let changes = separators(a).zip(separators(b)).filter(|(x, y)| a[x.clone()] != b[y.clone()]);
+    // The final empty pair flushes the remaining matched text, including any common suffix.
+    for (x, y) in changes.chain(std::iter::once((a.len()..a.len(), b.len()..b.len()))) {
+        let suffix: usize = a[x.clone()].chars().rev().zip(b[y.clone()].chars().rev()).take_while(|(c, d)| c == d).map(|(c, _)| c.len_utf8()).sum();
+        let (end_a, end_b) = (x.end - suffix, y.end - suffix);
+        let same_a = take_token_runs(&mut left, x.start - from_a);
+        let same_b = take_token_runs(&mut right, y.start - from_b);
+        if !same_b.is_empty() {
+            emit_same_multi(doc, ctx, p, (&a[from_a..x.start], &same_a), (&b[from_b..y.start], &same_b), fallback, None);
+        }
+        let old = take_token_runs(&mut left, end_a - x.start);
+        let new = take_token_runs(&mut right, end_b - y.start);
+        // Plain revised text takes the formatting of the original run at the insertion.
+        let src = old.first().or_else(|| left.front()).map_or(last, |&(_, props)| props);
+        emit_tok_runs(p, &a[x.start..end_a], &TokRuns::Multi(old.into_boxed_slice()), |props| CharProps {
+            del: Some(ctx.del),
+            ..strip_char_props(props)
+        });
+        emit_tok_runs(p, &b[y.start..end_b], &TokRuns::Multi(new.into_boxed_slice()), |props| CharProps {
+            ins: Some(ctx.ins),
+            ..strip_char_props(if ctx.plain_revised { src } else { props })
+        });
+        (from_a, from_b) = (end_a, end_b);
+    }
+}
+
 fn advance_run<'a>(runs: &[(usize, &'a CharProps)], idx: &mut usize, acc: &mut usize, byte_idx: usize, base: &'a CharProps) -> &'a CharProps {
     while let Some(&(len, _)) = runs.get(*idx) {
         let next = *acc + len;
@@ -3739,13 +3820,9 @@ fn emit_same_multi(
         };
         slices.push((slice, props));
     }
-    let mut text = String::with_capacity(text_b.len());
-    let mut runs = Vec::with_capacity(slices.len());
     for (s, props) in slices {
-        text.push_str(s);
-        runs.push((s.len(), props));
+        append_text_segment(p, s, &props);
     }
-    p.append_text_runs(&text, runs);
 }
 
 /// Append plain text (dropping any `OBJ` sentinel) at the end of `p` in O(1) amortized time;
@@ -3882,6 +3959,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     // a short interior match need folding back into its surrounding edit.
     // An unchanged field is never noise, so it is not folded into the edits around it.
     let ops = if chars { collapse_noise_matches(&ops, |j| matches!(tb.get(j), Some(Tok::Obj(InlineObject::Field { .. }, _)))) } else { ops };
+    // A matched token can be entirely whitespace, including a single character (#12189).
+    let keep_separators = !ctx.opts.white_space && ctx.preserve_del.is_none() && ops.iter().any(|op| *op != Op::Same);
     let mut p = Paragraph::new();
     // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
     // (`tok_props`) and the mark, because `fmt_change`/`num_change` are indices into the revised
@@ -3925,7 +4004,14 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     while let Some(&first) = ops.get(k) {
         if first == Op::Same {
             let mode = revised_preserve_del.map(|del| RevisedDel { del, keep_ins: false });
-            if let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
+            if keep_separators
+                && let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
+                && text_a != text_b
+                && (!chars || text_a.trim_end().is_empty())
+                && ctx.opts.key(text_a.trim_end()) == ctx.opts.key(text_b.trim_end())
+            {
+                emit_separator_change(doc, ctx, &mut p, (text_a, runs_a), (text_b, runs_b), (&fallback, &fallback_b));
+            } else if let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
                 && (matches!(runs_a, TokRuns::Multi(_)) || matches!(runs_b, TokRuns::Multi(_)))
             {
                 let (list_a, list_b) = (tok_run_list(text_a, runs_a), tok_run_list(text_b, runs_b));

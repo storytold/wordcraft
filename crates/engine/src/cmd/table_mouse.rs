@@ -354,6 +354,16 @@ pub fn selection_rects(l: &DocLayout, doc: &Document, a: &Pos, b: &Pos, page_hin
     if a.story != b.story {
         return text;
     }
+    // A selection confined to paragraphs in one block list cannot take a whole row.
+    // This includes text inside a cell, but a nested table between the ends still
+    // needs the cell pass. Avoid walking every page for a local selection (#11797).
+    if a.path.parent() == b.path.parent()
+        && let Some(blocks) = doc.container(a.story, &a.path)
+        && let Some(span) = blocks.get(a.path.last()..=b.path.last())
+        && span.iter().all(|block| block.as_para().is_some())
+    {
+        return text;
+    }
     let mut seen = BTreeMap::new();
     let mut cells = Vec::new();
     for (pi, pg) in l.pages.iter().enumerate() {
