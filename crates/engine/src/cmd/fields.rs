@@ -154,7 +154,7 @@ pub fn show_results(s: &mut Session) -> Result<(), CmdError> {
 fn set_code(s: &mut Session, v: &Value) -> CmdResult {
     let code = p::req_str(v, "code")?.trim().to_string();
     if code.is_empty() || code.len() > MAX_CODE || code.contains(OBJ) {
-        return Err(CmdError::Params("bad field code".into()));
+        return Err(CmdError::Params("`code` must be non-empty, at most 4096 UTF-8 bytes, and contain no U+FFFC object markers".into()));
     }
     let Some(f) = selected(s).into_iter().next() else { return Err(none_selected()) };
     with_field(s, &f.at, |o| match o {
@@ -284,21 +284,6 @@ mod tests {
         p
     }
 
-    // Advancing thread CPU counters exclude scheduler wait. Systems without working counters
-    // use elapsed samples, as in the layout scaling checks.
-    fn field_cost(f: &mut impl FnMut()) -> f64 {
-        let ran = || {
-            let s = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
-            s.split_whitespace().next()?.parse::<u64>().ok()
-        };
-        let (t, before) = (std::time::Instant::now(), ran());
-        f();
-        match (before, ran()) {
-            (Some(a), Some(b)) if b > a => (b - a) as f64 * 1e-9,
-            _ => t.elapsed().as_secs_f64(),
-        }
-    }
-
     #[test]
     fn field_enumeration_scales_with_marker_count() {
         use wordcraft_doc::{Document, StoryRef, para_block};
@@ -323,18 +308,10 @@ mod tests {
             assert_eq!(fields[0].at, wordcraft_doc::Pos::body(0, 2 + n * wordcraft_doc::para::OBJ.len_utf8()));
             assert_eq!(fields[0].instr, "AUTHOR");
             assert!(fields[0].locked);
-            std::hint::black_box(fields);
         };
-        check(&small, 2_000);
-        check(&big, 16_000);
-        let (mut t1, mut t8) = (f64::INFINITY, f64::INFINITY);
-        for _ in 0..5 {
-            t1 = t1.min(field_cost(&mut || (0..8).for_each(|_| check(&small, 2_000))) / 8.0);
-            t8 = t8.min(field_cost(&mut || check(&big, 16_000)));
-        }
-        let ratio = t8 / t1.max(1e-9);
-        eprintln!("field enumeration: small={t1:.6}s big={t8:.6}s ratio={ratio:.2}");
-        assert!(ratio < 24.0, "8x markers must not require quadratic prefix scans: {ratio:.2}x");
+        let a = wordcraft_doc::work::count(|| check(&small, 2_000));
+        let b = wordcraft_doc::work::count(|| check(&big, 16_000));
+        assert!(a > 0 && b <= 12 * a, "lookup steps for 8x markers grew from {a} to {b}");
     }
 
     #[test]
@@ -582,18 +559,18 @@ mod tests {
     #[test]
     fn f11_is_full_screen_and_alt_f1_walks_fields() {
         let s = Session::new(wordcraft_doc::Document::new());
-        let key = |k: &str| s.keymap.resolve(&s.registry, k).map(|c| c.id);
-        assert_eq!(key("F11"), Some("view.fullScreen"));
-        assert_eq!(key("Alt+F1"), Some("fields.next"));
-        assert_eq!(key("Alt+Shift+F1"), Some("fields.previous"));
-        assert_eq!(key("Shift+F11"), Some("fields.previous"));
-        assert_eq!(key("Mod+F11"), Some("fields.lock"));
-        // ⌃⌘F is macOS' own full-screen key; elsewhere Mod is Ctrl, so "Mod+Ctrl+F" would read
-        // Ctrl+Ctrl+F: F11 only there.
+        let keymap = crate::keymap::registry_keymap(&s.registry, s.keymap());
+        let chord = |c: &str| craft_keymap::Chord::parse(c).unwrap();
+        let key = |k: &str| keymap.holder(&chord(k)).map(|c| c.id);
+        assert_eq!(key("F11").as_deref(), Some("view.fullScreen"));
+        assert_eq!(key("Alt+F1").as_deref(), Some("fields.next"));
+        assert_eq!(key("Alt+Shift+F1").as_deref(), Some("fields.previous"));
+        assert_eq!(key("Shift+F11").as_deref(), Some("fields.previous"));
+        assert_eq!(key("Mod+F11").as_deref(), Some("fields.lock"));
         let shortcut = s.registry.get("view.fullScreen").map(|c| c.shortcut);
         if cfg!(target_os = "macos") {
             assert_eq!(shortcut, Some("Mod+Ctrl+F / F11"));
-            assert_eq!(key("Mod+Ctrl+F"), Some("view.fullScreen"));
+            assert_eq!(key("Mod+Ctrl+F").as_deref(), Some("view.fullScreen"));
         } else {
             assert_eq!(shortcut, Some("F11"));
         }
@@ -620,7 +597,10 @@ mod tests {
         s.run("fields.setCode", &json!({"code": "TITLE"})).unwrap();
         let objs = |s: &Session| s.doc.body.first().and_then(|b| b.as_para()).map(|p| p.objects.clone()).unwrap_or_default();
         assert!(matches!(objs(&s).first(), Some(InlineObject::Field { instr, result, .. }) if instr == "TITLE" && result == "Report"));
-        assert!(s.run("fields.setCode", &json!({"code": ""})).is_err());
+        assert!(matches!(
+            s.run("fields.setCode", &json!({"code": ""})),
+            Err(crate::CmdError::Params(message)) if message == "`code` must be non-empty, at most 4096 UTF-8 bytes, and contain no U+FFFC object markers"
+        ));
 
         // A locked field keeps its result.
         s.run("fields.lock", &json!({})).unwrap();
