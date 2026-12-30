@@ -448,6 +448,34 @@ impl PageBuilder<'_> {
         self.cap_columns();
         self.open_column_lines(first_block);
     }
+    /// Give a fresh page holding only empty closing section-break marks (no body content or
+    /// footnotes) to the continuous section starting at `first_block`, so its first-page header
+    /// and footer appear there instead of the earlier section's (#12638).
+    pub(crate) fn adopt_empty_page(&mut self, first_block: usize, body_top: f32, foot_top: f32) {
+        self.close_column_lines();
+        self.foot_top = foot_top;
+        let s = self.sect;
+        let bottom = self.body_bottom(body_top);
+        self.leading_floor = (s.page_h - s.margin_bottom.abs()).min(self.foot_top);
+        if let Some(page) = self.pages.last_mut() {
+            page.section = self.sect_idx;
+            page.body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(36.0));
+            page.sect_frames.push((self.sect_idx, std::sync::Arc::new(s.clone())));
+        }
+        self.page_valign = s.valign;
+        self.col = 0;
+        self.cols = s.column_boxes();
+        self.top = body_top;
+        self.page_top = body_top;
+        self.prev_at_top = false;
+        self.bottom = if self.web { f32::MAX / 8.0 } else { bottom };
+        self.orig_bottom = self.bottom;
+        self.y = self.top;
+        self.max_y = self.top;
+        self.content_bottom = self.top;
+        self.cap_columns();
+        self.open_column_lines(first_block);
+    }
     /// Start the lines between the current section's columns at `top` on this page, when it has
     /// them (Line between, `w:sep`).
     pub(crate) fn open_column_lines(&mut self, first_block: usize) {

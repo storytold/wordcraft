@@ -23063,6 +23063,51 @@ fn continuous_section_first_page_header_is_not_shown_on_its_second_page() {
     }
 }
 
+/// #12638: when a section ends with a page break and an empty closing `sectPr` paragraph at the
+/// top of a new page, a following continuous section with `title_page` owns that page and shows
+/// its first-page header and footer there, then its default ones on the next page.
+#[test]
+fn continuous_section_with_title_page_after_empty_sect_pr_gets_first_page_hf() {
+    use wordcraft_doc::para::PAGE_BREAK;
+    use wordcraft_doc::section::SectionStart;
+
+    let mut paras: Vec<String> = (0..10).map(|i| format!("Section one {i}")).collect();
+    paras.push(PAGE_BREAK.to_string());
+    paras.push(String::new());
+    paras.extend((0..80).map(|i| format!("Section two {i}")));
+    let mut d = Document::from_text(&paras.join("\n"));
+    let head = |d: &mut Document, t: &str| {
+        d.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(Paragraph::with_text(t, Default::default()))])
+    };
+    let foot = |d: &mut Document, t: &str| {
+        d.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(Paragraph::with_text(t, Default::default()))])
+    };
+    let h1 = head(&mut d, "HEADER S1 DEFAULT");
+    let f1 = foot(&mut d, "FOOTER S1 DEFAULT");
+    let f2 = foot(&mut d, "FOOTER S2 DEFAULT");
+    let f3 = foot(&mut d, "FOOTER S2 FIRST");
+    let mut s1 = d.last_section.clone();
+    s1.headers.default = Some(h1);
+    s1.footers.default = Some(f1);
+    d.para_mut(StoryRef::Body, &Path::top(11)).unwrap().section = Some(Box::new(s1));
+    d.last_section.start = SectionStart::Continuous;
+    d.last_section.title_page = true;
+    d.last_section.footers.default = Some(f2);
+    d.last_section.footers.first = Some(f3);
+
+    let l = lay(&d);
+    let begins = l.caret(&Pos::body(12, 0)).unwrap().page;
+    assert!(begins > 0, "section 2 starts on a new page after the page break");
+    assert!(l.pages.len() > begins + 1, "section 2 spans multiple pages");
+    assert_eq!(l.pages[begins].section, 1, "the empty closing mark does not claim the new page");
+    assert_eq!(l.pages[begins].hf_slot, crate::HfSlot::First);
+    assert_eq!(l.pages[begins].header_story, None, "section 2 inherits no first-page header from section 1");
+    assert_eq!(l.pages[begins].footer_story, Some(f3), "section 2 shows its first-page footer");
+    assert_eq!(l.pages[begins + 1].hf_slot, crate::HfSlot::Default);
+    assert_eq!(l.pages[begins + 1].header_story, Some(h1), "section 2 inherits section 1's default header on later pages");
+    assert_eq!(l.pages[begins + 1].footer_story, Some(f2), "section 2 shows its default footer on later pages");
+}
+
 /// The same when the continuous section's first paragraph begins part-way down a page and runs
 /// over onto the next: the section began on the page before, so the next shows its default
 /// header, not its first-page one.
