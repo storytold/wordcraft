@@ -65,7 +65,11 @@ fn older_office_file(s: &Session, part: &str) -> Option<EmbeddedFile> {
     Some(EmbeddedFile { part: part.to_string(), name: format!("{stem}.{extension}"), bytes: Arc::clone(bytes) })
 }
 
-/// The extension of the older Office file that `storage` is, or `None` for any other content.
+/// The extension of the older Office file `storage` looks like, or `None`. This goes by the name of
+/// its main stream; it doesn't check that the file is sound. Storage that can't be read is refused,
+/// but a file with damaged contents is still saved as stored, so the user can try to repair it, and
+/// another program's storage with a stream of the same name would be saved too. That is safe only
+/// because these files are never opened from here, just saved.
 fn older_office_extension(storage: &[u8]) -> Option<&'static str> {
     let file = OleStorage::open(storage).ok()?;
     let (stream, extension) = OLDER_OFFICE.into_iter().find(|(stream, _)| file.has_stream(stream))?;
