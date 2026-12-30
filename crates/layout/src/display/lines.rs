@@ -736,7 +736,8 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                     out.push(Draw::Mark { x: cx + ((nx - cx) / 2.0 - size * 0.3).max(0.0), baseline: base, size, ch: arrow, color: None, font: None })
                 }
                 ClKind::LineBreak if marks.paragraphs => {
-                    out.push(Draw::Mark { x: cx + 1.0, baseline: base, size, ch: '↵', color: None, font: None })
+                    let ch = if opts.chinese_break_marks { '↓' } else { '↵' };
+                    out.push(Draw::Mark { x: cx + 1.0, baseline: base, size, ch, color: None, font: None })
                 }
                 ClKind::PageBreak | ClKind::ColumnBreak if marks.paragraphs => {
                     let label = if c.kind == ClKind::PageBreak { '⤓' } else { '⇥' };
@@ -781,14 +782,14 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 let (x0, x1) = if line.rtl { (x + line.left, ex - 2.0) } else { (ex + 2.0, x + line.right) };
                 section_break_mark(start, x0, x1, base, size, alpha, out);
             } else {
-                // Drawn in the paragraph mark's own font, weight and slant, as Word does (the
-                // mark's style is the paragraph's first); a face without a ¶ keeps the fixed one.
-                let font = pl.styles.first().filter(|s| s.face.glyph_for('¶') != 0).map(|s| MarkFont {
+                // Use the paragraph mark's font, weight and slant when it covers the chosen sign.
+                let ch = if opts.chinese_break_marks { '↵' } else { '¶' };
+                let font = pl.styles.first().filter(|s| s.face.glyph_for(ch) != 0).map(|s| MarkFont {
                     face: s.face,
                     synth_bold: s.synth_bold,
                     synth_italic: s.synth_italic,
                 });
-                out.push(Draw::Mark { x: mx, baseline: base, size, ch: '¶', color, font });
+                out.push(Draw::Mark { x: mx, baseline: base, size, ch, color, font });
             }
         }
     }

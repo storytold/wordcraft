@@ -35,6 +35,8 @@ pub struct DisplayOptions {
     pub marks: bool,
     /// Marks shown while `marks` is off (File › Options › Display).
     pub always: FormattingMarks,
+    /// Use ↵ for a paragraph end and ↓ for a manual break in the Chinese interface.
+    pub chinese_break_marks: bool,
     /// Dim headers/footers (editing the body) or the body (editing a header/footer).
     pub dim_header: bool,
     pub dim_body: bool,
@@ -56,6 +58,7 @@ impl Default for DisplayOptions {
         DisplayOptions {
             marks: false,
             always: FormattingMarks::default(),
+            chinese_break_marks: false,
             dim_header: true,
             dim_body: false,
             markup: true,

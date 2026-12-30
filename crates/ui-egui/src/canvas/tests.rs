@@ -243,6 +243,39 @@ fn caret_contrasts_with_what_lies_under_it() {
     assert_eq!(at(&mut a, 2), Color32::WHITE, "again, from the cache");
 }
 
+/// #4037: switching the interface changes the paragraph sign on an already laid-out page.
+/// A manual break on the same page must still look different.
+#[test]
+fn chinese_paragraph_marks_follow_the_interface() {
+    use crate::i18n::{self, Lang};
+    use wordcraft_layout::display::{Draw, page_display};
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("text")), Default::default());
+    app.run("text.lineBreak", json!({})).unwrap();
+    app.session.prefs.marks.paragraphs = true;
+    let layout = app.session.layout();
+    let marks = || {
+        let opts = page_render_options(&app, false);
+        page_display(&app.session.doc, &layout.pages[0], &opts.display)
+            .into_iter()
+            .filter_map(|draw| match draw {
+                Draw::Mark { ch, .. } => Some(ch),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    i18n::apply_language(Lang::EN);
+    let english = view_key(&app, false, None);
+    assert_eq!(marks(), "↵¶");
+    for code in ["zh-hans", "zh-hant"] {
+        i18n::fixture_host(&egui::Context::default(), code, "\tHome\tHome-FX\n");
+        assert_eq!(marks(), "↓↵", "{code}");
+        assert_ne!(view_key(&app, false, None), english, "the page needs a fresh raster");
+    }
+    i18n::apply_language(Lang::EN);
+    assert_eq!(marks(), "↵¶");
+}
+
 /// Read Mode › View › Page Color: the reading columns are drawn on white, sepia or a dark
 /// page, in place of the document's page color; other views keep the page color.
 #[test]
