@@ -13084,6 +13084,85 @@ fn a_floating_table_taller_than_a_page_starts_at_its_offset() {
     assert!(top < 80.0, "which starts at the top of the next page, without room there either: {top}");
 }
 
+/// Where the first line of a tall floating table after `lines` lines of text lands.
+fn tall_float_start_at(lines: usize, y: f32, edit: impl Fn(&mut Document, &mut Table)) -> (usize, f32) {
+    crate::test_fonts();
+    use wordcraft_doc::para::Anchor;
+    let mut d = Document::from_text(&vec!["Text"; lines].join("\n"));
+    let mut t = Table::new(80, 1, 300.0);
+    for r in &mut t.rows {
+        r.cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Row", Default::default()))];
+    }
+    t.props.float = Some(wordcraft_doc::props::TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Page, y, overlap: false, ..Default::default() });
+    edit(&mut d, &mut t);
+    d.insert_block(StoryRef::Body, &Path::top(lines), wordcraft_doc::Block::Table(t)).unwrap();
+    d.insert_block(StoryRef::Body, &Path::top(lines + 1), wordcraft_doc::Block::Para(Default::default())).unwrap();
+    let c = lay(&d).caret(&Pos { story: StoryRef::Body, path: Path(vec![lines as u32, 0, 0, 0]), off: 0 }).unwrap();
+    (c.page, c.top)
+}
+
+/// The header and the first body row start together: where only the header fits at the offset, both
+/// go to the next page, at the offset there.
+#[test]
+fn a_tall_floating_table_moves_with_its_header_to_its_offset_on_the_next_page() {
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::HeightRule;
+    let start = |lines: usize| {
+        tall_float_start_at(lines, 40.0, |_, t| {
+            t.props.float.as_mut().unwrap().v_rel = Anchor::Paragraph;
+            for r in &mut t.rows {
+                (r.props.height, r.props.height_rule) = (Some(60.0), HeightRule::Exact);
+            }
+            t.rows[0].props.header = true;
+        })
+    };
+    let (_, first) = start(1);
+    let starts: Vec<(usize, f32)> = (1..60).map(start).collect();
+    let moved = starts.iter().position(|s| s.0 == 1).unwrap();
+    // Room for both rows, 120 points, on the last page it starts on.
+    assert!(starts[moved - 1].1 + 120.0 <= 722.0 + 8.0, "{:?}", starts[moved - 1]);
+    let line = starts[1].1 - starts[0].1;
+    assert!((starts[moved].1 - (first - line)).abs() < 0.5, "at its offset from the top: {} {first} {line}", starts[moved].1);
+}
+
+/// A first row whose least height is more than a page starts at the offset and splits.
+#[test]
+fn a_tall_floating_table_whose_first_row_is_taller_than_a_page_starts_at_its_offset() {
+    use wordcraft_doc::props::HeightRule;
+    for lines in [1, 3] {
+        let (page, top) = tall_float_start_at(lines, 300.0, |_, t| {
+            (t.rows[0].props.height, t.rows[0].props.height_rule) = (Some(900.0), HeightRule::AtLeast);
+            let line = wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Row", Default::default()));
+            t.rows[0].cells[0].blocks = vec![line; 50];
+        });
+        assert!(page == 0 && (top - 300.0).abs() < 5.0, "{page} {top}");
+    }
+}
+
+/// The space an ODT table has above counts for where it starts.
+#[test]
+fn a_tall_floating_table_has_its_space_above_at_its_offset() {
+    let start = |y: f32, space: f32| tall_float_start_at(3, y, |_, t| t.props.space_before = Some(space));
+    let (plain, spaced) = (start(300.0, 0.0), start(300.0, 50.0));
+    assert!(plain.0 == 0 && spaced.0 == 0 && (spaced.1 - plain.1 - 50.0).abs() < 0.5, "{plain:?} {spaced:?}");
+    // Room for the row alone, not with the space: neither here nor on the next page.
+    let (page, top) = start(680.0, 50.0);
+    assert!(page == 1 && top < 80.0, "{page} {top}");
+}
+
+/// A continuous section starting mid-page is at its top, but below the text before it.
+#[test]
+fn a_tall_floating_table_in_a_continuous_section_stays_below_the_text_before_it() {
+    let (page, top) = tall_float_start_at(12, 100.0, |d, _| {
+        let mut before = d.last_section.clone();
+        before.columns.count = 1;
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut d.body[11]) else { panic!("a paragraph") };
+        p.section = Some(Box::new(before));
+        d.last_section.start = wordcraft_doc::section::SectionStart::Continuous;
+    });
+    assert!(page == 0 && top > 200.0, "{page} {top}");
+}
+
 /// #534: a table placed on the page (`w:tblpPr w:vertAnchor="page"`) whose anchor comes after a
 /// page full of text goes to the next page with it, like Word, instead of covering that text.
 #[test]
