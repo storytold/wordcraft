@@ -496,3 +496,30 @@ fn a_field_that_ends_behind_its_content_control_is_put_back_as_found() {
         assert_eq!((written(&s).to_string(), objects(&s)), before, "{way:?}");
     }
 }
+
+#[test]
+fn two_pictures_change_places_in_front_of_a_quote_that_stays_curled() {
+    for way in WAYS {
+        let mut s = Session::new(Document::from_text("\u{2019}"));
+        (s.prefs.autocorrect.enabled, s.prefs.autocorrect.smart_quotes) = (true, true);
+        for media in ["second.png", "first.png"] {
+            let image = InlineObject::Image {
+                media: media.into(),
+                w: 10.0,
+                h: 10.0,
+                alt: String::new(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            };
+            s.doc.insert_object(&Pos::body(0, 0), image, &Default::default()).unwrap();
+        }
+        let mut before = objects(&s);
+        // The replacement reads as the match does, quote and all, but asks for the pictures the other way round.
+        assert_eq!(replace(&mut s, way, "(?)(?)\u{2019}", r"\2\1'", "wildcards"), (1, 0), "{way:?}");
+        before.reverse();
+        assert_eq!(written(&s), "\u{FFFC}\u{FFFC}\u{2019}", "{way:?}");
+        assert_eq!(objects(&s), before, "{way:?}");
+    }
+}

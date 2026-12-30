@@ -786,6 +786,9 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 // An object's character in the replacement stands for an object of the match.
                 let group = |n: usize| caps.get_group(n).map(|g| g.range());
                 let from = find_objects::sources(pieces.as_deref().unwrap_or_default(), &hay, m.range(), &group, &s.clipboard_text);
+                // Objects that change places read alike: the match is as its replacement only
+                // when each object is put back in its own place.
+                let keep = keep && from.iter().copied().eq(found.match_indices(wordcraft_doc::para::OBJ).map(|(i, _)| Some(m.start() + i)));
                 let from = from.into_iter().map(|x| x.and_then(|x| pos_of(x, false))).collect();
                 let carried = find_objects::carried(&s.doc, &a, &b, from, &mut controls, &mut linked);
                 if let SearchMode::ReplaceAll { limit, .. } = mode {
