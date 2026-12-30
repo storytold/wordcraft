@@ -100,8 +100,11 @@ fn found_text_that_is_put_back_keeps_its_objects() {
                 let (body, stories) = (s.doc.body.clone(), s.doc.shown_stories());
                 let (replaced, skipped) = replace(&mut s, way, find, with, mode);
                 let case = format!("{kind}: {find} by {with}, {way:?}");
-                assert!(replaced > 0 && skipped == 0, "{case}: {replaced} replaced, {skipped} left alone");
-                if around && matches!(way, Way::Tracked) {
+                // With Track Changes on, an end of a range that is found alone is left as found: it
+                // would be struck out and go when the change is accepted, its other end left behind.
+                let alone = around && matches!(way, Way::Tracked) && find == "^g";
+                assert_eq!((replaced > 0, skipped > 0), (!alone, alone), "{case}: {replaced} replaced, {skipped} left alone");
+                if around && matches!(way, Way::Tracked) && !alone {
                     // A range around text stays with the struck-out text, and goes with it when
                     // the change is accepted (`a_tracked_replacement_does_not_copy_a_range`).
                     assert_eq!(written(&s), "one two", "{case}");
@@ -332,7 +335,29 @@ fn a_tracked_replace_does_not_open_an_editable_range_a_second_time() {
         let (ranges, end) = (s.doc.perm_ranges(), s.doc.end_of(StoryRef::Body));
         assert!(!ranges.is_empty(), "{way:?}");
         assert!(ranges.iter().all(|r| r.end < end && s.doc.plain_text(StoryRef::Body).contains("more")), "{way:?}: {ranges:?}");
-        assert_eq!((done, ranges.len()), ((1, 0), 1), "{way:?}");
+        if matches!(way, Way::Tracked) {
+            // The start would be struck out with the text and go when the change is accepted.
+            assert_eq!((done, ranges.len()), ((0, 1), 1), "left as found and reported");
+        } else {
+            assert_eq!((done, ranges.len()), ((1, 0), 1), "{way:?}");
+        }
+    }
+}
+
+/// With Track Changes on, a range with one end in the found text is not taken apart: that end
+/// stays with the struck-out text and would go when the change is accepted, its other end left
+/// behind. A replacement that puts the end back is left as found; accepted, the range is as it was.
+#[test]
+fn a_tracked_replacement_does_not_take_apart_a_range_it_puts_back() {
+    let editable: Kind = ("editable range", true, |s| drop(run(s, "review.restrict", json!({"exception": "add"}))));
+    for (kind, _, at) in KINDS.into_iter().filter(|(_, around, _)| *around).chain([editable]) {
+        // The range is around "ne": "o" and its start, or its end and " two", are found.
+        for find in ["o?", "? two"] {
+            let mut s = one_two(true, &at);
+            let before = (written(&s).to_string(), objects(&s));
+            assert_eq!(replace(&mut s, Way::Tracked, find, "^&", "wildcards"), (0, 1), "{kind}, {find}");
+            assert_eq!((written(&s).to_string(), objects(&s)), before, "{kind}, {find}");
+        }
     }
 }
 

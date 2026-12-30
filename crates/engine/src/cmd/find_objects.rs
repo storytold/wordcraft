@@ -167,6 +167,9 @@ fn nests(obj: &InlineObject) -> bool {
 /// them with no mark of who inserted or deleted them, so a copy in the insertion would stand
 /// beside the struck-out one for good once the document is saved and opened again: two bookmarks
 /// of one name, a comment listed twice, and neither Accept nor Reject taking one away.
+/// That holds for a range with both ends in the match. One end alone, put back by the replacement,
+/// would be struck out with the text and go when the change is accepted, its other end left
+/// behind: such a match is left alone.
 pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, controls: &mut Option<Vec<ControlRange>>) -> Option<Vec<Carried>> {
     if from.is_empty() {
         return Some(Vec::new());
@@ -226,6 +229,8 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
             }
         }
     }
+    // The ends of the ranges that have both ends in the match.
+    let paired: BTreeSet<&Pos> = pairs.iter().flat_map(|(start, end)| [*start, *end]).collect();
     // Each whole field's or content control's start, by its end.
     let mut nest_starts: BTreeMap<&Pos, &Pos> = fields.clone();
     nest_starts.extend(pairs.iter().filter(|(start, _)| whole.contains(start)).map(|(start, end)| (*end, *start)));
@@ -250,6 +255,11 @@ pub(crate) fn carried(doc: &Document, a: &Pos, b: &Pos, from: Vec<Option<Pos>>, 
             return None;
         }
         if doc.settings.track_changes && untracked(obj) {
+            // One end alone would be struck out with the text and go when the change is accepted,
+            // with its other end left behind: the range the replacement asks to keep comes apart.
+            if !paired.contains(pos) {
+                return None;
+            }
             continue;
         }
         if !whole.contains(pos) && matches!(obj, InlineObject::ControlStart { .. } | InlineObject::ControlEnd) {
