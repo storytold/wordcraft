@@ -367,7 +367,10 @@ fn field_ends(s: &Session) -> Vec<Option<String>> {
 fn fields_around(s: &Session, letter: char) -> i32 {
     let p = s.doc.body[0].as_para().unwrap();
     let at = p.text.find(letter).unwrap();
-    p.objects_with_offsets().filter(|(off, _)| *off < at).map(|(_, o)| i32::from(matches!(o, InlineObject::FieldStart { .. })) - i32::from(*o == InlineObject::FieldEnd)).sum()
+    p.objects_with_offsets()
+        .filter(|(off, _)| *off < at)
+        .map(|(_, o)| i32::from(matches!(o, InlineObject::FieldStart { .. })) - i32::from(*o == InlineObject::FieldEnd))
+        .sum()
 }
 
 #[test]

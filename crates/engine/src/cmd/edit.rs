@@ -1303,7 +1303,10 @@ mod replace_all_tests {
         // The two other matches are as many as the limit allows.
         let result = replace_all(&mut s, &json!({"text": "a(?)", "with": r"b\1", "wildcards": true}), 2).unwrap();
         assert_eq!((result["replaced"].as_u64(), result["skipped"].as_u64()), (Some(2), Some(1)));
-        assert!(replace_all(&mut s, &json!({"text": "b(?)", "with": r"c\1", "wildcards": true}), 1).is_err(), "one more than the limit is still refused");
+        assert!(
+            replace_all(&mut s, &json!({"text": "b(?)", "with": r"c\1", "wildcards": true}), 1).is_err(),
+            "one more than the limit is still refused"
+        );
     }
 
     #[test]
