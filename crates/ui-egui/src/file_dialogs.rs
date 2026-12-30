@@ -27,11 +27,38 @@ const MAX_FONTS_PER_PICK: usize = 2000;
 /// mistake must not bury the desktop in windows.
 const MAX_DOCUMENTS_PER_PICK: usize = 50;
 
+/// Most files the Open page's notice gives with their causes when none of several picked files
+/// opened in the empty window; the notice counts the rest. It is read out whole, so it stays short.
+const MAX_CAUSES_SHOWN: usize = 5;
+
+/// Most characters of one file's cause in that notice; a longer one is cut and ends in an ellipsis.
+const MAX_CAUSE_CHARS: usize = 160;
+
 /// Drop the picked documents past [`MAX_DOCUMENTS_PER_PICK`]; returns how many were dropped.
 fn cap_documents<T>(picked: &mut Vec<T>) -> usize {
     let skipped = picked.len().saturating_sub(MAX_DOCUMENTS_PER_PICK);
     picked.truncate(MAX_DOCUMENTS_PER_PICK);
     skipped
+}
+
+/// Each file that didn't open with its cause ("a.docx: cause; b.docx: cause"), the first
+/// [`MAX_CAUSES_SHOWN`] of them and then how many more there were. A cause is one line of at most
+/// [`MAX_CAUSE_CHARS`] characters.
+fn listed_causes(causes: &[(String, String)]) -> String {
+    let one = |(name, cause): &(String, String)| {
+        let mut cause: String = cause.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cause.chars().count() > MAX_CAUSE_CHARS {
+            cause = cause.chars().take(MAX_CAUSE_CHARS).chain(['…']).collect();
+        }
+        crate::i18n::fmt(tl!("{name}: {error}"), &[("name", name), ("error", &cause)])
+    };
+    let shown = causes.iter().take(MAX_CAUSES_SHOWN).map(one).collect::<Vec<_>>().join("; ");
+    if causes.len() > MAX_CAUSES_SHOWN {
+        let more = (causes.len() - MAX_CAUSES_SHOWN).to_string();
+        crate::i18n::fmt(tl!("{causes}; {n} more didn't open either"), &[("causes", &shown), ("n", &more)])
+    } else {
+        shown
+    }
 }
 
 /// Picture suffixes shared by native/web choosers, drop dispatch and copied-file paste.
@@ -441,6 +468,8 @@ impl WordApp {
     /// instead). A protected file is not asked for its password here, because the next open would
     /// cancel the prompt: it is named as one to open on its own. One status line says which files
     /// didn't open and how many of a selection past the cap were `skipped`; an error when none did.
+    /// When none did and no document is open, there is no status line to read: File › Open stays
+    /// and its notice gives each file with its cause ([`MAX_CAUSES_SHOWN`] of them at most).
     fn open_documents(&mut self, document: u64, files: Vec<(String, Result<Value, String>)>, skipped: usize) -> Result<Value, String> {
         // The answer arrives while any window draws: start from the document that asked.
         if document != self.session.document_id() && self.session.is_open(document) {
@@ -449,6 +478,8 @@ impl WordApp {
         let file_name = |path: &str| std::path::Path::new(path).file_name().map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
         let total = files.len();
         let (mut opened, mut failed, mut protected) = (0usize, Vec::new(), Vec::new());
+        // Each file that didn't open with its cause, in the order picked.
+        let mut causes: Vec<(String, String)> = Vec::new();
         for (path, params) in files {
             let was = std::mem::replace(&mut self.opening_several, true);
             let result = params.and_then(|params| self.run("file.open", params));
@@ -456,9 +487,21 @@ impl WordApp {
             match result {
                 // Whatever else an open waits for, the file is not open: don't count it as opened.
                 Ok(result) if result.get("pending").is_some() => failed.push((path, tl!("it is waiting for an answer").to_string())),
-                Ok(_) => opened += 1,
-                Err(e) if wordcraft_engine::io::needs_password(&e) => protected.push(file_name(&path)),
+                Ok(_) => {
+                    opened += 1;
+                    continue;
+                }
+                Err(e) if wordcraft_engine::io::needs_password(&e) => {
+                    causes.push((file_name(&path), tl!("it needs a password; open it on its own").to_string()));
+                    protected.push(file_name(&path));
+                    continue;
+                }
                 Err(e) => failed.push((path, e)),
+            }
+            if let Some((path, error)) = failed.last() {
+                // The notice names the file already: a cause that begins with its path drops it.
+                let cause = error.strip_prefix(path.as_str()).and_then(|rest| rest.strip_prefix(": ")).unwrap_or(error);
+                causes.push((file_name(path), cause.to_string()));
             }
         }
         // Backstage hides the status bar and the documents: leave it, as one opened file does.
@@ -506,6 +549,18 @@ impl WordApp {
             msg = Some(crate::i18n::fmt(tl!("{added}; {n} skipped (limit {max})"), &[("added", &said), ("n", &n), ("max", &max)]));
             shown = false;
         }
+        // With no document there is no status bar (#1464): File › Open stays and its notice says
+        // why, as it does after one file that didn't open. Names alone would leave the causes
+        // nowhere, so each file comes with its own. One failed file already reads that way.
+        let empty_window = opened == 0 && !self.has_document();
+        if empty_window && !shown {
+            let mut said = crate::i18n::fmt(tl!("No file was opened. {causes}"), &[("causes", &listed_causes(&causes))]);
+            if skipped > 0 {
+                let (n, max) = (skipped.to_string(), MAX_DOCUMENTS_PER_PICK.to_string());
+                said = crate::i18n::fmt(tl!("{added}; {n} skipped (limit {max})"), &[("added", &said), ("n", &n), ("max", &max)]);
+            }
+            msg = Some(said);
+        }
         if let Some(msg) = &msg
             && !shown
         {
@@ -514,9 +569,7 @@ impl WordApp {
         }
         if opened == 0 {
             let msg = msg.unwrap_or_default();
-            // With no document there is no status bar (#1464): File › Open stays and says why,
-            // as it does after one file that didn't open.
-            if !self.has_document() {
+            if empty_window {
                 self.ui.backstage = true;
                 self.ui.backstage_page = "open".into();
                 self.backstage_state.open_error = None;

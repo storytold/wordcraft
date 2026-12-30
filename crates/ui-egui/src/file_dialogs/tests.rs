@@ -1922,30 +1922,68 @@ fn a_picked_file_the_browser_did_not_read_is_not_opened_as_a_blank_document() {
 }
 
 /// Several files picked from the empty window, none of which opens (#2158 with #1464): no
-/// document means no status bar, so File › Open stays and names them, as it does for one file.
-/// When one of them opens, the window shows it and the notice is gone.
+/// document means no status bar, so File › Open stays and its notice gives each file with its own
+/// cause, as it does for one file. A protected file is among them. When one of the files opens,
+/// the window shows it and the notice is gone.
 #[test]
 fn several_picked_files_that_all_fail_in_the_empty_window_are_named_on_the_open_page() {
     let dir = scratch("open-several-empty-window");
-    let missing = dir.join("missing.docx").to_string_lossy().into_owned();
-    let gone = dir.join("gone.docx").to_string_lossy().into_owned();
+    let missing = dir.join("missing.docx");
+    // An interrupted copy: it fails for another reason than the file that isn't there.
+    let partial = dir.join("partial.docx");
+    let whole = wordcraft_engine::io::save_bytes("partial.docx", &wordcraft_doc::Document::from_text("Cut short")).unwrap();
+    std::fs::write(&partial, &whole[..whole.len() / 2]).unwrap();
+    // The cause without the path it may begin with: the notice names the file itself.
+    let causes = [&missing, &partial].map(|path| {
+        let cause = wordcraft_engine::io::open_path(path).expect_err("the file does not open");
+        cause.strip_prefix(&format!("{}: ", path.display())).map(str::to_owned).unwrap_or(cause)
+    });
+    assert_ne!(causes[0], causes[1], "two causes to tell apart");
+    let (missing, partial) = (missing.to_string_lossy().into_owned(), partial.to_string_lossy().into_owned());
+    let locked = protected_file(&dir, "locked.docx", "Locked one");
     let good = text_files(&dir, &["good.txt"]);
     let (mut a, files) = async_app();
     assert!(a.start_screen());
     a.ui.backstage = false;
     a.open_dialog();
-    answer_all(&files, &[&missing, &gone]);
+    answer_all(&files, &[&missing, &partial, &locked]);
     let error = a.poll_file_dialog().unwrap().unwrap_err();
     assert!(!a.has_document(), "nothing opened");
     assert!(a.ui.backstage && a.ui.backstage_page == "open", "File › Open shows why");
     assert_eq!(a.backstage_state.browse_error.as_deref(), Some(error.as_str()));
-    assert!(error.contains("missing.docx") && error.contains("gone.docx"), "{error}");
+    let at = |text: &str| error.find(text).unwrap_or_else(|| panic!("{text:?} is not in {error:?}"));
+    for (name, cause) in [("missing.docx", &causes[0]), ("partial.docx", &causes[1])] {
+        assert!(at(name) < at(cause), "{name} comes with its own cause: {error}");
+    }
+    assert!(at(&causes[0]) < at("partial.docx"), "each cause is beside its file: {error}");
+    assert!(at("locked.docx") < at("password"), "{error}");
+    assert!(a.dialog_host.open_dialogs().is_empty(), "no password prompt opened");
 
     a.open_dialog();
     answer_all(&files, &[&missing, &good[0]]);
     a.poll_file_dialog().unwrap().unwrap();
     assert!(a.has_document() && !a.ui.backstage, "the file that opened shows");
     assert!(a.backstage_state.browse_error.is_none(), "the old notice is gone");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Many picked files that all fail in the empty window: the notice stays short enough to read
+/// and to hear. The first files come with their causes and the rest are counted, none dropped
+/// without a word.
+#[test]
+fn many_failed_files_in_the_empty_window_are_counted_past_the_first() {
+    let dir = scratch("open-many-empty-window");
+    let extra = 7;
+    let paths: Vec<String> = (0..MAX_CAUSES_SHOWN + extra).map(|i| dir.join(format!("absent{i}.docx")).to_string_lossy().into_owned()).collect();
+    let (mut a, files) = async_app();
+    assert!(a.start_screen());
+    a.open_dialog();
+    answer_all(&files, &paths.iter().map(String::as_str).collect::<Vec<_>>());
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert_eq!(a.backstage_state.browse_error.as_deref(), Some(error.as_str()));
+    let named = (0..paths.len()).filter(|i| error.contains(&format!("absent{i}.docx"))).count();
+    assert_eq!(named, MAX_CAUSES_SHOWN, "{error}");
+    assert!(error.contains("absent0.docx") && error.contains(&extra.to_string()), "the first are named and the rest counted: {error}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
