@@ -2,6 +2,8 @@
 
 > **Empty Recent list** · 2026-12-16 · File › Home and File › Open share the WordCraft catalog entry for “Documents you open will show up here.” Both pages expose the translated message to assistive technology (#10815).
 
+> **Size check** · 2026-12-30 · Remeasured the four embedded hyphenation files in v0.22.0 (#9180).
+
 > **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-27 · **Change:** minor (Bengali, Marathi, Telugu, Malayalam and Odia interfaces: `bn`, `mr`, `te`, `ml` and `or` in the language list, their system locales and interface faces, catalogs in storytold/craft-i18n); previously minor (Gujarati interface: `gu` in the language list, `gu-IN` system locales, Gujarati interface face, catalog in storytold/craft-i18n); previously trivial (craft-i18n.rev at 02f5956: Hindi shared catalog, 889 rows such as File, Home, Bold and Undo, craft-i18n#678; 233 more Hindi WordCraft rows, craft-i18n#668); previously trivial (RFC-0011 cutover confirmation (#7861): documented release `CRAFT_I18N_DIR`/`CRAFT_I18N_REQUIRED=1` enforcement and recorded the measured binary and web sizes for English and the carry-over packs); previously minor (Hindi interface: `hi` in the language list, `hi-IN` system locales, Devanagari interface face, catalog in storytold/craft-i18n); previously minor (checker findings use translated presentation templates; spelling headings, original values and engine reports are preserved); previously minor (Bosnian interface: `bs` in the language list, `bs-BA` system locales, catalog in storytold/craft-i18n); previously trivial (Arabic: the Home tab's Styles gallery reads from the right, its arrows at the left (#5566); readiness unchanged); previously trivial (table sort and formulas read the Panamanian balboa's `B/.` around a number (`B/. 1,250.50`, `1,250.50 B/.`), as Word does, matched only at the ends of the text so `1/.5` stays a fraction); previously trivial (Arabic: the dialogs of the mirrored Arabic interface read right to left: label-and-field rows, tables (list columns, the Models table), tile galleries and the Add/Remove arrows follow the reading direction, through one `rtl::Table` helper that draws exactly as before in English; no ranked gap closed, readiness estimates unchanged); previously minor (Options › Language redesign: Your languages, Add a language…, Set as default; the Dictionaries folder moved from Proofing); previously trivial (Language packs: the missing-pack bar works on a fresh install and counts the caret's language); previously trivial (Language lists: every installed and available Language pack's language can be chosen in Set Proofing Language, installed ones in Review › Language and the status bar; craft-i18n.rev at 9d6d54d: region names and the Language (Region) template in 35 locales, craft-i18n#145); previously trivial (craft-i18n.rev at cde4900: rows for Options › Language, the missing-pack bar and 28 Language pack language names in 35 locales, craft-i18n#136); previously trivial (craft-proof pin: French elision suggestions first, ca-ES-valencia reads the ca-valencia pack); previously minor (Arabic `ar` interface: craft-i18n catalog, mirrored shell, font fallback, #1195; 28 languages); previously trivial (Language packs: language-packs-2 is published and pinned: 75 packs, adding Danish, German (Germany, Austria, Switzerland), Esperanto, Estonian, Persian, Croatian, Hungarian, Norwegian (Bokmål, Nynorsk), Dutch and Swedish (Sweden, Finland)); previously trivial (Language packs: language-packs-1 is published and pinned, 61 packs; the language requests it covers); previously minor (Language packs: languages beyond English install their spelling dictionary and hyphenation as a pack from File › Options › Language or the missing-pack bar; the default build embeds English Language data only) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
 
 Interface languages, script support and proofing per language. How translation works (adding a
@@ -222,13 +224,35 @@ pinned pack index and installed through the font store into `<font store>/langua
   plus the small `*-extra.txt` supplements (2,629,371 bytes raw English data plus 7,498 bytes
   `ru-extra.txt`) add 2,672,384 bytes to the stripped Linux x86_64 release binary (+1,253,249 bytes
   gzip-9, +809,089 bytes zstd) and 2,675,400 bytes to the `wasm-opt -Oz` `.wasm` (+1,252,928 bytes
-  gzip-9, +805,898 bytes zstd); the four carry-over pattern files (`de`, `pl`, `pt`, `it`; 319,225
-  bytes raw) add a further 320,000 bytes to the stripped native binary (+138,475 bytes gzip-9,
-  +129,241 bytes zstd) and 319,637 bytes to the default-embed `.wasm` (+138,849 bytes gzip-9,
-  +99,764 bytes zstd; omitted when built with `CRAFT_PROOF_EMBED=en`).
+  gzip-9, +805,898 bytes zstd). The default build also includes the four pattern files
+  [measured below](#embedded-hyphenation-patterns).
 - Lithuanian [#4707](https://github.com/storytold/wordcraft/issues/4707), Romanian [#3438](https://github.com/storytold/wordcraft/issues/3438), Catalan [#2895](https://github.com/storytold/wordcraft/issues/2895)/[#4947](https://github.com/storytold/wordcraft/issues/4947), French [#1325](https://github.com/storytold/wordcraft/issues/1325), Greek [#2561](https://github.com/storytold/wordcraft/issues/2561), Slovak [#3806](https://github.com/storytold/wordcraft/issues/3806), Serbian [#4968](https://github.com/storytold/wordcraft/issues/4968) and Latvian [#4438](https://github.com/storytold/wordcraft/issues/4438) are available as Language packs, with Polish, Portuguese, Italian, Russian, Czech, Spanish, Bulgarian, Bosnian, Slovenian and the rest; language-packs-2 (75 packs) adds Dutch [#4145](https://github.com/storytold/wordcraft/issues/4145)/[#2505](https://github.com/storytold/wordcraft/issues/2505), German (Germany, Austria, Switzerland), Danish, Persian, Esperanto, Estonian, Croatian, Hungarian, Norwegian and Swedish through craft-proof's flag-based compounding. Mongolian (slow suggestions) and Thai (word segmentation) wait on craft-proof; Basque, Ukrainian and Uyghur are excluded on licence grounds. A language craft-proof has no rules of its own for
   (Lithuanian, Romanian, Dutch…) is spell-checked from its pack alone (`ProofLang::Pack`: the
   shared affix engine with default tuning, the pack's hyphenation, no grammar rules).
+
+#### Embedded hyphenation patterns
+
+The [v0.22.0 release](https://github.com/storytold/wordcraft/releases/tag/v0.22.0) contains
+the same 319,225 bytes of hyphenation patterns on Linux and the web. Concatenate
+`language-data/<locale>/hyphenation.pat` from craft-i18n `02f5956` in the order `de`, `it`,
+`pl`, `pt`. Those files are unchanged since `217f413`. The sequence occurs once in each
+file below, starting at the given byte offset. `CRAFT_PROOF_EMBED=en` omits all four.
+
+| Measurement in bytes | Offset from zero | gzip 1.13 | zstd 1.5.7 |
+|---|---:|---:|---:|
+| Four files compressed together | — | 140,086 | 146,874 |
+| Linux x86_64 `usr/bin/wordcraft` size difference | 15,241,751 | 146,887 | 137,840 |
+| Web `*_bg.wasm` size difference | 114,086,151 | 139,453 | 147,087 |
+
+For each difference, extract the file from the Linux `.pkg.tar.zst` or web `.zip`.
+Compress it with `gzip -n -9 -c` and `zstd --single-thread -3 -c`, each given a file name.
+Subtract the respective compressed sizes of a copy with just that byte range removed.
+Use the copy only for measurement. Removing the range shifts the following bytes, which
+can change how they compress. For example, replacing those bytes with zeros instead
+changes the zstd differences to 148,122 bytes on Linux and 144,531 bytes on the web.
+The earlier figures from separate builds in
+[#9129](https://github.com/storytold/wordcraft/pull/9129) also included changes to
+the layout of each binary (#9180).
 
 ## Sorting and numbers in the text's language
 
@@ -302,6 +326,7 @@ WordCraft keeps 2,54 cm).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-30 | trivial | Separated the compressed pattern size from its effect on each release file (#9180). |
 | 2026-12-25 | minor | Gujarati interface (`gu`): listed in `LANGUAGES`, `gu-IN` system locales, saved preference and bundled-font tests; catalog in storytold/craft-i18n (`locales/gu/wordcraft.tsv`), `craft-i18n.rev` at 78b1108e; doesn't set the language of new documents |
 | 2026-12-24 | minor | Five Indian interface languages (Bengali `bn`, Marathi `mr`, Telugu `te`, Malayalam `ml` and Odia `or`): listed in `LANGUAGES`, system locales, saved preference and bundled-font tests, macOS bundle languages; `craft-i18n.rev` at 78b1108e for their catalogs (craft-i18n#901, #1011); the web build no longer starts by itself in these languages, Hindi, Arabic or Korean, whose scripts it has no face for |
 | 2026-12-16 | trivial | Added a Swedish regression for the empty Recent message on Home and Open. No catalog changes (#10815). |
