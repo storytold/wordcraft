@@ -337,6 +337,139 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A document made from a template is created now, not when the template was: it has no
+    /// creation date until it is saved, so CREATEDATE in it shows today.
+    #[test]
+    fn new_from_template_has_no_creation_date_of_its_own_yet() {
+        let d = scratch("created");
+        let path = d.join("Dated.dotx");
+        let mut t = Session::new(wordcraft_doc::Document::new());
+        t.run("document.setText", &json!({"text": "Dated"})).unwrap();
+        t.doc.core.created = "2019-05-05T12:00:00Z".into();
+        crate::io::save_path(&path, &t.doc).unwrap();
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("file.newFromTemplate", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(s.doc.core.created, "");
+        s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy""#, "result": "2019"})).unwrap();
+        s.run("references.updateFields", &json!({})).unwrap();
+        assert!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).contains(&crate::cmd::insert::format_date("yyyy")));
+        // The template itself keeps its date.
+        let mut again = Session::new(wordcraft_doc::Document::new());
+        again.run("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(again.doc.core.created, "2019-05-05T12:00:00Z");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn new_from_template_refreshes_creation_and_summary_fields_in_every_story() {
+        use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, PartKind, StoryRef};
+
+        let d = scratch("cached-fields");
+        let path = d.join("Report.dotx");
+        let mut doc = Document::new();
+        doc.core.created = "2019-05-05T12:00:00Z".into();
+        doc.core.creator = "Ada".into();
+        doc.core.subject = "Lab report".into();
+        let add = |p: &mut Paragraph, instr: &str, result: &str, locked: bool| {
+            let field = InlineObject::Field { instr: instr.into(), result: result.into(), locked, dirty: true, code: false, form: String::new() };
+            p.insert_object(p.len(), field, &CharProps::default()).unwrap();
+        };
+        let body = doc.para_paths(StoryRef::Body).remove(0);
+        let p = doc.para_mut(StoryRef::Body, &body).unwrap();
+        add(p, r#"CREATEDATE \@ "yyyy""#, "2019", false);
+        add(p, "AUTHOR", "", false);
+        add(p, r"DOCPROPERTY Author \* Upper", "Stale", false);
+        add(p, r#"SUBJECT "Draft""#, "Kept", false);
+        let mut header = Paragraph::new();
+        add(&mut header, r"SUBJECT \* Upper", "", false);
+        add(&mut header, "AUTHOR", "Signed", true);
+        add(&mut header, "SAVEDATE", "Last save", false);
+        add(&mut header, "TITLE", "Untitled", false);
+        let id = doc.add_part(PartKind::Header, vec![std::sync::Arc::new(Block::Para(header))]);
+        doc.last_section.headers.default = Some(id);
+        crate::io::save_path(&path, &doc).unwrap();
+
+        let mut s = Session::new(Document::new());
+        let params = json!({"path": path.to_string_lossy()});
+        s.run("file.newFromTemplate", &params).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{}AdaADAKept", crate::cmd::insert::format_date("yyyy")));
+        let paragraph = s.doc.para(StoryRef::Body, &body).unwrap();
+        assert!(paragraph.objects.iter().take(3).all(|o| matches!(o, InlineObject::Field { dirty: false, .. })));
+        assert_eq!(s.doc.core.subject, doc.core.subject);
+        assert_eq!(s.doc.plain_text(StoryRef::Part(s.doc.last_section.headers.default.unwrap())), "LAB REPORTSignedLast saveUntitled");
+
+        s.run("file.open", &params).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "2019StaleKept");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #3433: a template the platform hands the app takes an untouched blank document's place
+    /// (`replaceBlank`), as a file `file.open` opens does; otherwise, and without the flag, the
+    /// new document opens beside the others, as File › New's does. Either way the template on
+    /// disk is only read: the new document has no path, so a save can't write over it.
+    #[test]
+    fn new_from_template_replaces_an_untouched_blank_document_only_when_asked() {
+        let d = scratch("replace-blank");
+        let path = d.join("Letterhead.dotx");
+        template(&path, "Letterhead text", "");
+        let bytes = std::fs::read(&path).unwrap();
+        let from = json!({"path": path.to_string_lossy(), "replaceBlank": true});
+
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("file.newFromTemplate", &from).unwrap();
+        assert_eq!(s.documents().len(), 1, "the untouched blank document gave way");
+        assert_eq!(s.path, None);
+        assert!(s.dirty);
+        assert_eq!(s.doc.settings.attached_template.as_deref(), Some(path.to_string_lossy().as_ref()));
+        assert!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Letterhead text"));
+        let saved = s.run("file.save", &json!({})).unwrap();
+        assert_eq!(saved["saved"], json!(false), "no file to save to: Save As asks where");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the template is never written over");
+
+        // The new document has unsaved changes, so a second one opens beside it.
+        s.run("file.newFromTemplate", &from).unwrap();
+        assert_eq!(s.documents().len(), 2);
+        // Without the flag, even an untouched blank document stays (File › New).
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("file.newFromTemplate", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(s.documents().len(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #3433: a protected template asks for its password like `file.open`, and the document made
+    /// from it isn't protected; a template's bytes can come in `data` (a file name that isn't
+    /// valid Unicode, #1440), its path then only naming it.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new_from_template_reads_a_protected_template_and_bytes_like_file_open() {
+        let d = scratch("protected");
+        let path = d.join("Locked.dotx");
+        let mut t = Session::new(wordcraft_doc::Document::from_text("Locked template"));
+        t.run("file.save", &json!({"path": path.to_string_lossy(), "password": "sesame"})).unwrap();
+        let name = path.to_string_lossy();
+
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let e = s.run("file.newFromTemplate", &json!({"path": name})).unwrap_err().to_string();
+        assert!(crate::io::needs_password(&e), "{e}");
+        let e = s.run("file.newFromTemplate", &json!({"path": name, "password": "wrong"})).unwrap_err().to_string();
+        assert!(crate::io::wrong_password(&e), "{e}");
+        assert_eq!(s.documents().len(), 1, "nothing opened yet");
+        s.run("file.newFromTemplate", &json!({"path": name, "password": "sesame", "replaceBlank": true})).unwrap();
+        assert!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Locked template"));
+        assert_eq!((s.path.as_ref(), s.password.is_some()), (None, false));
+
+        let plain = d.join("Plain.dotx");
+        template(&plain, "From bytes", "");
+        let data = crate::cmd::insert::base64_encode(&std::fs::read(&plain).unwrap());
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("file.newFromTemplate", &json!({"path": "Pl\u{FFFD}in.dotx", "data": data, "replaceBlank": true})).unwrap();
+        assert!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("From bytes"));
+        assert_eq!(s.doc.settings.attached_template.as_deref(), Some("Pl\u{FFFD}in.dotx"));
+        assert_eq!(s.path, None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn the_templates_folder_option_is_saved_and_checked() {
         let d = scratch("option");
