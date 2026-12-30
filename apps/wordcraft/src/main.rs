@@ -26,6 +26,8 @@ mod launch_profile;
 #[cfg(any(target_os = "macos", test))]
 mod native_menu;
 mod nightly_session;
+#[cfg(any(target_os = "macos", test))]
+mod paste_requests;
 mod prefs;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod primary;
@@ -272,6 +274,9 @@ struct ChildWindows {
     drops: IntakeSender,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     dialogs: Arc<DialogWindows>,
+    /// The paste requests of the windows, which eframe leaves unanswered for immediate viewports (#11842).
+    #[cfg(target_os = "macos")]
+    pastes: Arc<paste_requests::PasteRequests>,
 }
 
 /// Native attachment identities prevent a detached window from removing its viewport's replacement.
@@ -285,6 +290,18 @@ impl DialogWindows {
         let windows = self.0.lock().ok()?;
         windows.iter().find(|(key, _)| key.viewport_id() == viewport)?.1.upgrade()
     }
+}
+
+impl ChildWindows {
+    /// Puts the pastes asked of this input's window in it, from the clipboard as it is now.
+    #[cfg(target_os = "macos")]
+    fn answer_pastes(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.pastes.answer(raw, || paste_requests::clipboard_event(ctx));
+    }
+
+    /// Elsewhere the windows' own key handling pastes.
+    #[cfg(not(target_os = "macos"))]
+    fn answer_pastes(&self, _: &egui::Context, _: &mut egui::RawInput) {}
 }
 
 impl eframe::ViewportHooks for ChildWindows {
@@ -303,11 +320,12 @@ impl eframe::ViewportHooks for ChildWindows {
         }
     }
 
-    fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if raw.viewport_id != egui::ViewportId::ROOT && !raw.dropped_files.is_empty() {
             self.drops.dropped(dropped_files(raw));
             raw.dropped_files.clear();
         }
+        self.answer_pastes(ctx, raw);
     }
 }
 
@@ -903,10 +921,14 @@ fn main() -> eframe::Result {
     let drops = intake.sender();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let dialog_windows = Arc::new(DialogWindows::default());
+    #[cfg(target_os = "macos")]
+    let paste_requests = Arc::new(paste_requests::PasteRequests::default());
     options.viewport_hooks = Some(Arc::new(ChildWindows {
         drops: drops.clone(),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         dialogs: dialog_windows.clone(),
+        #[cfg(target_os = "macos")]
+        pastes: paste_requests.clone(),
     }));
     #[cfg(target_os = "macos")]
     let _apple_events = craft::platform::open::apple_events::install(sender);
@@ -972,6 +994,9 @@ fn main() -> eframe::Result {
         }
         // PLAN: assumed `wordcraft_ui_egui::ui_fonts` re-exports sh.A10's `app::fonts::ui_fonts` (`mod app` is private; app-hub/shell-w11).
         embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)).map_err(|e| format!("the runtime could not be installed: {e}"))?;
+        // Every window is an immediate viewport here, and eframe answers no paste request of those (#11842).
+        #[cfg(target_os = "macos")]
+        paste_requests::install(&ctx, paste_requests);
         // The system region picks the new document's paper, the units and the decimal
         // separator (#838).
         let region = region::system();
