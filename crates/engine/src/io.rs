@@ -2,6 +2,8 @@
 
 use wordcraft_doc::Document;
 
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+pub(crate) mod link_safe;
 #[cfg(not(target_arch = "wasm32"))]
 mod safe_save;
 #[cfg(all(test, not(target_arch = "wasm32")))]
