@@ -22,6 +22,78 @@ fn deleting_a_preceding_empty_heading_keeps_the_body_paragraph_style() {
     assert_eq!(wordcraft_layout::outline::levels(&s.doc), [wordcraft_layout::outline::BODY]);
 }
 
+/// #12629: the caret is outside the invisible boundary, not on the mark inside the box.
+#[test]
+fn delete_and_backspace_take_an_adjacent_check_box_whole() {
+    for (key, checked) in [("text.delete", false), ("text.backspace", true)] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Aé"));
+        let start = Pos::body(0, 1);
+        run(&mut s, "caret.set", json!({"pos": start}));
+        run(&mut s, "developer.checkBox", json!({"tag": "box", "checked": checked}));
+        let end = s.doc.end_of(StoryRef::Body).off - 'é'.len_utf8();
+        let at = if key == "text.delete" { start.clone() } else { Pos::body(0, end) };
+        run(&mut s, "caret.set", json!({"pos": at}));
+        let before = s.doc.clone();
+        run(&mut s, key, json!({}));
+        assert_eq!(s.doc.para_at(&start).unwrap().text, "Aé", "{key}");
+        assert_eq!(s.sel.focus, start);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+
+        run(&mut s, "developer.properties", json!({"control": "box", "lockDelete": true}));
+        run(&mut s, "caret.set", json!({"pos": at}));
+        let locked = s.doc.clone();
+        assert!(s.run(key, &json!({})).is_err());
+        assert_eq!(s.doc, locked);
+    }
+}
+
+#[test]
+fn adjacent_check_box_deletion_respects_forms_and_tracked_changes() {
+    for key in ["text.delete", "text.backspace"] {
+        let mut s = s();
+        run(&mut s, "developer.checkBox", json!({}));
+        let start = Pos::body(0, 0);
+        let end = s.doc.end_of(StoryRef::Body);
+        let at = if key == "text.delete" { &start } else { &end };
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": at}));
+        run(&mut s, key, json!({}));
+        assert_eq!(&s.sel.focus, if key == "text.delete" { &end } else { &start });
+        run(&mut s, "review.rejectAll", json!({}));
+        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1);
+        run(&mut s, "caret.set", json!({"pos": at}));
+        run(&mut s, key, json!({}));
+        run(&mut s, "review.acceptAll", json!({}));
+        assert!(s.doc.para_at(&start).unwrap().text.is_empty());
+
+        let mut form = Session::new(wordcraft_doc::Document::new());
+        run(&mut form, "developer.checkBox", json!({}));
+        run(&mut form, "review.restrict", json!({"mode": "forms"}));
+        run(&mut form, "caret.set", json!({"pos": at}));
+        let protected = form.doc.clone();
+        assert!(form.run(key, &json!({})).is_err());
+        assert_eq!(form.doc, protected);
+    }
+}
+
+/// A file can contain more than the mark between a check box's boundaries.
+#[test]
+fn deleting_beside_a_check_box_does_not_remove_other_contents() {
+    for key in ["text.delete", "text.backspace"] {
+        let mut s = s();
+        run(&mut s, "developer.checkBox", json!({}));
+        let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+        s.doc.insert_text(&r.end, "keep", &Default::default()).unwrap();
+        let at = if key == "text.delete" { r.start } else { s.doc.end_of(StoryRef::Body) };
+        run(&mut s, "caret.set", json!({"pos": at}));
+        let before = paras(&s);
+        run(&mut s, key, json!({}));
+        assert_eq!(paras(&s), before);
+        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1);
+    }
+}
+
 /// Create an empty session for command-driven typing fixtures.
 fn s() -> Session {
     Session::new(wordcraft_doc::Document::new())

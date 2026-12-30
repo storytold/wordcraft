@@ -24,6 +24,32 @@ pub(in crate::cmd) fn delete_text_selection_effect(s: &mut Session) -> Result<su
     Ok(effect)
 }
 
+/// The far edge of a one-symbol check box, seen from outside. Taking just the near marker
+/// would leave it in place (the other marker is outside the deletion). Never sweep up extra
+/// content, and keep the usual single steps through a pending deletion.
+fn adjacent_check_box(p: &wordcraft_doc::Paragraph, caret: usize, backwards: bool) -> Option<usize> {
+    use wordcraft_doc::{InlineObject, control::ControlKind};
+
+    let start = if backwards {
+        let before_end = p.text.get(..caret)?.strip_suffix(OBJ)?;
+        before_end.char_indices().next_back()?.0.checked_sub(OBJ.len_utf8())?
+    } else {
+        caret
+    };
+    let InlineObject::ControlStart { control } = p.object_at(start)? else { return None };
+    let ControlKind::CheckBox { checked_char, unchecked_char, .. } = control.kind else { return None };
+    let mark = start.checked_add(OBJ.len_utf8())?;
+    let ch = p.text.get(mark..)?.chars().next()?;
+    if ch == OBJ || (ch != checked_char && ch != unchecked_char) || !control.lock.can_edit() {
+        return None;
+    }
+    let end = mark.checked_add(ch.len_utf8())?;
+    if !matches!(p.object_at(end), Some(InlineObject::ControlEnd)) || [start, mark, end].iter().any(|&i| p.props_of_char(i).del.is_some()) {
+        return None;
+    }
+    if backwards { Some(start) } else { end.checked_add(OBJ.len_utf8()) }
+}
+
 pub(super) fn backspace(s: &mut Session, v: &Value) -> CmdResult {
     let r = backspace_inner(s, v)?;
     crate::cmd::controls::restore_placeholder(s)?;
@@ -106,7 +132,8 @@ fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
         f.off = 0;
     }
     if f.off > 0 {
-        let a = Pos { off: para.backspace_from(f.off), ..f.clone() };
+        let off = adjacent_check_box(para, f.off, true).unwrap_or_else(|| para.backspace_from(f.off));
+        let a = Pos { off, ..f.clone() };
         let carried = deleted_char_props(s, &a, &f);
         let (content_changed, state_changed, transformed) = if let Some(start) =
             s.autocap.as_ref().and_then(|c| c.pronoun_before_separator(&a, &f, s.undo_steps_so_far()))
@@ -233,7 +260,8 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
     let Some(para) = s.doc.para_at(&f) else { return sel_result(s) };
     let len = para.len();
     if f.off < len {
-        let b = Pos { off: para.next_boundary(f.off), ..f.clone() };
+        let off = adjacent_check_box(para, f.off, false).unwrap_or_else(|| para.next_boundary(f.off));
+        let b = Pos { off, ..f.clone() };
         let selected_bytes = b.off.saturating_sub(f.off);
         s.sel = Selection { anchor: f, focus: b };
         let effect = delete_text_selection_effect(s)?;
