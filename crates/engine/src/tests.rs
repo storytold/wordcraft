@@ -37,6 +37,7 @@ mod read_line_breaks;
 mod replace_all_caret;
 mod revision_checks;
 mod run_guard;
+mod shrink_font_steps;
 mod similar;
 mod table_sort;
 mod typing;
