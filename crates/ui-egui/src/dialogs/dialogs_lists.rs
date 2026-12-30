@@ -773,6 +773,13 @@ impl WordForm for TrackForm {
     /// `review.trackingOptions` runs: a failed command puts the document back but not the preferences, so a refusal
     /// part-way would leave the other options and the earlier authors' colours saved.
     fn check(&self, app: &WordApp) -> Result<(), Label> {
+        // The list names each author once as the form makes it; one set as a field value may not. An author named
+        // twice would be sent twice, a reset and a colour in the order of `author_params`, not the list's.
+        let mut named = std::collections::BTreeSet::new();
+        if let Some(twice) = self.author_colors.iter().find(|a| !named.insert(a.author.as_str())) {
+            let text = tl!("{author} is in the author colors more than once. Name each author once.");
+            return Err(word(crate::i18n::fmt(text, &[("author", twice.name())])));
+        }
         let saved = &app.session.prefs.markup.author_colors;
         let mut after: std::collections::BTreeSet<&str> = saved.keys().map(String::as_str).collect();
         for author in &self.author_colors {
@@ -1192,6 +1199,33 @@ mod tests {
         confirm(&mut h, id);
         assert!(h.state().session.prefs.markup == before, "a refused OK saves none of the form");
         assert!(h.query_all_by_label_contains("Ben is not a color").next().is_some(), "the form says which colour and why");
+    }
+
+    /// A field value that names an author twice is refused whole. With every place taken, a reset of that author
+    /// would make room for another one and the author's second entry would then take a place that is not there,
+    /// after the other options were saved.
+    #[test]
+    fn track_changes_options_saves_nothing_when_an_author_is_named_twice() {
+        let most = wordcraft_engine::cmd::review::MAX_AUTHOR_COLORS;
+        let mut a = app();
+        a.session.author = "Ben".into();
+        for n in 0..most {
+            a.session.prefs.markup.author_colors.insert(format!("Reviewer {n}"), wordcraft_doc::Rgb(0x80, 0x00, 0x20));
+        }
+        let before = a.session.prefs.markup.clone();
+        let (mut h, id) = track_options(a);
+        set_field(&mut h, id, "comments", json!(!before.comments));
+        let twice = json!([{"author": "Ben", "color": "004080"}, {"author": "Reviewer 0", "color": "004080"}, {"author": "Reviewer 0", "color": ""}]);
+        set_field(&mut h, id, "authorColors", twice);
+        h.run_steps(2);
+        confirm(&mut h, id);
+        assert!(h.state().session.prefs.markup == before, "a refused OK saves none of the form");
+        match h.state().dialog_host.held_state(id) {
+            Some(craft::ui::dialog::HeldOk::Refused(message)) => {
+                assert!(message.as_str().contains("Reviewer 0"), "the refusal says who: {message:?}")
+            }
+            other => panic!("OK is refused with a reason: {other:?}"),
+        }
     }
 
     /// The By author colour choice's swatch shows the first three author colours side by side, as it did before the
