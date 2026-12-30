@@ -186,6 +186,49 @@ fn concurrent_row_deletions_empty_the_table_without_replacing_paragraphs() {
 }
 
 #[test]
+fn concurrent_cell_deletions_keep_the_surviving_row_shared() {
+    let mut d = doc_of(&[]);
+    let mut table = Table::new(2, 2, 100.0);
+    table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("A1");
+    table.rows[0].cells[1] = wordcraft_doc::Cell::with_text("B1");
+    table.rows[1].cells[0] = wordcraft_doc::Cell::with_text("A2");
+    table.rows[1].cells[1] = wordcraft_doc::Cell::with_text("B2");
+    d.body = vec![Arc::new(Block::Table(table))];
+    let (mut ra, mut a, mut rb, mut b) = pair(&d);
+    // Each peer deletes a different cell of the first row: the shared row keeps no cells.
+    a.table_mut(StoryRef::Body, &Path::top(0)).unwrap().rows[0].cells.remove(0);
+    b.table_mut(StoryRef::Body, &Path::top(0)).unwrap().rows[0].cells.remove(1);
+    let ua = ra.commit(&a, false).unwrap();
+    let ub = rb.commit(&b, false).unwrap();
+    a = deliver(ub, &mut ra, &a);
+    b = deliver(ua, &mut rb, &b);
+    assert_eq!(a.table(StoryRef::Body, &Path::top(0)).unwrap().rows.len(), 1, "the empty shared row is omitted from the model");
+    // The peers edit different cells of the surviving row before exchanging again: the row is
+    // updated in place, so both edits merge instead of two replacement rows surviving.
+    a.table_mut(StoryRef::Body, &Path::top(0)).unwrap().rows[0].cells[0] = wordcraft_doc::Cell::with_text("A2a");
+    b.table_mut(StoryRef::Body, &Path::top(0)).unwrap().rows[0].cells[1] = wordcraft_doc::Cell::with_text("B2b");
+    let ua = ra.commit(&a, false).unwrap();
+    let ub = rb.commit(&b, false).unwrap();
+    a = deliver(ub, &mut ra, &a);
+    b = deliver(ua, &mut rb, &b);
+    assert_eq!(canonical(&a), canonical(&b));
+    let t = a.table(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(t.rows.len(), 1, "the surviving row was edited in place, not recreated: {:?}", t.rows.len());
+    let cell_text = |c: &wordcraft_doc::Cell| {
+        c.blocks
+            .iter()
+            .filter_map(|b| match &**b {
+                Block::Para(p) => Some(p.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(cell_text(&t.rows[0].cells[0]), "A2a");
+    assert_eq!(cell_text(&t.rows[0].cells[1]), "B2b");
+}
+
+#[test]
 fn concurrent_tracked_inserts_keep_their_own_revision_author() {
     use wordcraft_doc::{Revision, RevisionKind};
     let d = doc_of(&["Hello"]);

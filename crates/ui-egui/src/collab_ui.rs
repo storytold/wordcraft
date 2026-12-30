@@ -389,6 +389,10 @@ pub struct ShareDialog {
     pub link: String,
     /// Joining replaces the document: the user agreed to lose its unsaved changes.
     pub discard: bool,
+    /// The document and revision the consent was ticked at: an edit made afterwards (in another
+    /// window sharing the session) is not covered by it and asks for the box again.
+    #[serde(skip)]
+    pub discard_rev: Option<(u64, u64)>,
     /// The document the consent was given for; a window switch must not carry it to another.
     pub document: u64,
     pub error: String,
@@ -412,6 +416,7 @@ impl ShareDialog {
             encrypt: true,
             link: String::new(),
             discard: false,
+            discard_rev: None,
             error: String::new(),
         }
     }
@@ -438,7 +443,8 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
         if in_room {
             session_popover(ui, app);
         } else {
-            action = body(ui, &mut d, dirty);
+            let doc_rev = (app.session.document_id(), app.session.rev());
+            action = body(ui, &mut d, dirty, doc_rev);
         }
     });
     if let Some(shown) = &shown {
@@ -471,7 +477,7 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
     }
 }
 
-fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool) -> Action {
+fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool, doc_rev: (u64, u64)) -> Action {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         ui.radio_value(&mut d.join, false, tl!("Start a live session"));
@@ -515,9 +521,22 @@ fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool) -> Action {
     });
     if d.join {
         if dirty {
+            // The consent covers only the revision the box was ticked at: a later edit (from
+            // another window on the same document) drops it and has to be ticked again.
+            if d.discard && d.discard_rev != Some(doc_rev) {
+                d.discard = false;
+                d.discard_rev = None;
+                d.error = tl!("This document changed since you agreed to discard changes; review Join again.").to_string();
+            }
             ui.add_space(4.0);
             ui.label(RichText::new(tl!("Joining replaces this document, which has unsaved changes.")).color(t.orange));
+            let before = d.discard;
             ui.checkbox(&mut d.discard, tl!("Discard my unsaved changes"));
+            if d.discard && !before {
+                d.discard_rev = Some(doc_rev);
+            } else if !d.discard {
+                d.discard_rev = None;
+            }
         }
     } else {
         ui.checkbox(&mut d.encrypt, tl!("Encrypt end to end"));
@@ -544,7 +563,8 @@ fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool) -> Action {
 /// Runs the transport's `share` or `join` command; its answer's `collab.join` starts the session
 /// (see `plugin_ui::after_run`).
 fn go(app: &mut WordApp, d: &ShareDialog) -> Result<(), String> {
-    if d.join && d.discard && d.document != app.session.document_id() {
+    let doc_rev = (app.session.document_id(), app.session.rev());
+    if d.join && d.discard && d.discard_rev != Some(doc_rev) {
         return Err(tl!("This document changed since you agreed to discard changes; review Join again.").to_string());
     }
     let (plugin, _) = d.transports.get(d.transport).cloned().ok_or_else(|| tl!("Choose a connection").to_string())?;
@@ -558,8 +578,9 @@ fn go(app: &mut WordApp, d: &ShareDialog) -> Result<(), String> {
     let params = if d.join {
         if d.discard {
             // The user chose to lose the unsaved changes: joining may replace the document. Keep
-            // the consent for a dialog continuation, which runs collab.join later.
-            app.collab.join_discard = Some((d.document, app.session.rev()));
+            // the consent the box was ticked for (its document and revision) for a dialog
+            // continuation, which runs collab.join later.
+            app.collab.join_discard = Some(doc_rev);
             app.session.dirty = false;
         }
         json!({"link": d.link.trim(), "name": d.name.trim(), "color": d.color})
@@ -582,4 +603,29 @@ fn go(app: &mut WordApp, d: &ShareDialog) -> Result<(), String> {
         return Err(tl!("The add-in didn't start a live session").to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_engine::Session;
+
+    /// Consent to discard covers the document revision the box was ticked at: an edit made after
+    /// it (from another window sharing the session) is not covered and Join refuses it.
+    #[test]
+    fn a_discard_consent_does_not_cover_an_edit_made_after_it() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Draft")), crate::Services::default());
+        app.session.dirty = true;
+        let mut d = ShareDialog::new(&mut app, true);
+        d.transports = vec![("fake".into(), "Fake".into())];
+        d.link = "wordcraft://live/room".into();
+        d.discard = true;
+        d.discard_rev = Some((app.session.document_id(), app.session.rev()));
+        // Another window sharing the session edits the document after the box was ticked.
+        app.session.run("text.insert", &json!({"text": " later"})).unwrap();
+        let err = go(&mut app, &d).expect_err("the stale consent does not allow the join");
+        assert!(err.contains("changed since you agreed"), "{err}");
+        assert!(app.session.dirty, "the document stays dirty and unsaved");
+        assert!(app.collab.join_discard.is_none(), "no discard consent was recorded");
+    }
 }

@@ -382,10 +382,10 @@ pub fn service() -> Box<dyn OfficeHost> {
 }
 
 /// Once a frame, after the UI: the web views follow the panes.
-pub fn flush(window: &impl HasWindowHandle) {
+pub fn flush(viewport: egui::ViewportId, window: &impl HasWindowHandle) {
     HOST.with(|h| {
         if let Some(host) = h.borrow().as_ref() {
-            host.flush(window);
+            host.flush(viewport, window);
         }
     });
 }

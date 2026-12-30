@@ -1537,8 +1537,9 @@ pub(crate) fn works_without_document(id: &str) -> bool {
     ) || id.starts_with("help.")
 }
 
-/// Commands that save, export, print, send or replace the document: comment text still being
-/// typed is written before them (#1348).
+/// Commands that save, export, print, send or replace the document, and add-in commands: comment
+/// text still being typed is written before them (#1348). An add-in's own edit is then the later
+/// undo step, so a failed open's rollback takes back the add-in's edit, not the comment (#8297).
 fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
     matches!(
         id,
@@ -1553,6 +1554,7 @@ fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
             | "file.share"
             | "ui.print"
             | "ui.printSubmit"
+            | "plugins.run"
     ) || discards_document(id, params)
 }
 
@@ -1706,5 +1708,21 @@ mod tests {
         assert!(r.is_ok(), "Don't Save closes the document: {r:?}");
         assert!(!app.session.is_open(other), "the forced close closed the non-host document");
         assert!(app.session.is_open(host));
+    }
+
+    /// An add-in command writes a pending comment draft before the add-in runs, so the add-in's
+    /// own edit is the later undo step: a failed open's rollback undoes the add-in's edit, not
+    /// the comment (#8297).
+    #[test]
+    fn an_add_in_command_writes_a_pending_comment_draft_first() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        app.session.run("review.newComment", &json!({"text": "Original"})).unwrap();
+        let id = *app.session.doc.comments.keys().next().expect("the comment");
+        crate::panes::set_comment_draft(&mut app, id, "Edited comment text".into());
+        let _ = app.run("plugins.run", json!({"plugin": "org.wordcraft.not-loaded", "command": "go"}));
+        assert!(app.canvas.comment_draft_id.is_none(), "the pending draft was written before the add-in could edit");
+        let part = app.session.doc.comments.get(&id).expect("the comment").part;
+        let text = app.session.doc.plain_text(wordcraft_doc::StoryRef::Part(part));
+        assert_eq!(text, "Edited comment text", "the comment holds the draft");
     }
 }

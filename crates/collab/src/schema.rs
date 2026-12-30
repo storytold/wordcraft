@@ -814,6 +814,14 @@ pub(crate) fn update_para(txn: &mut TransactionMut, el: &XmlElementRef, old: &Pa
 /// blocks), cells, and the cells' blocks.
 fn update_table(txn: &mut TransactionMut, el: &XmlElementRef, old: &Table, new: &Table, depth: usize) {
     write_table_attrs(txn, el, Some(old), new);
+    // Concurrent Delete Cells can empty a shared row. `read_block` omits a row with no cells, so
+    // the model has fewer rows than the shared table; remove those rows before aligning, or the
+    // count mismatch would recreate every surviving row and duplicate its concurrent edits.
+    for (raw, tr) in children_tagged(txn, el, "tr").into_iter().rev() {
+        if children_tagged(txn, &tr, "tc").is_empty() {
+            el.remove_range(txn, raw, 1);
+        }
+    }
     let trs = children_tagged(txn, el, "tr");
     if trs.len() != old.rows.len() {
         let n = el.len(txn);

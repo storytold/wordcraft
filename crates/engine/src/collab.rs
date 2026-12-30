@@ -270,7 +270,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{plugin, room, user?, role?, key?, title?, invitation?} → the room. Shares the open document in a live session through a transport plugin (protocol 2); with no params, the interface asks")
             .pure(),
         CommandSpec::new("collab.join", "Join Live Session", SHARE, join)
-            .params("{plugin, room, mode: share|join, user?: {id, name, color}, role?: edit|view, key?: base64 of 32 bytes, path?, title?, invitation?} → {room, clientId, state}. `share` starts a room from the open document (or `path`); `join` replaces the document (unless it has unsaved changes) with the room's, or merges `path` into it")
+            .params("{plugin, room, mode: share|join, user?: {id, name, color}, role?: edit|view, key?: base64 of 32 bytes, path?, title?, invitation?} → {room, clientId, state}. `share` starts a room from the open document (or `path`); `join` replaces the document (unless it has unsaved changes) with the room's, or merges `path` into it (a view-only join takes no `path`)")
             .pure(),
         CommandSpec::new("collab.leave", "Leave Live Session", SHARE, leave).params("{room?} → {left}. The document stays open with every edit, as an ordinary document").pure(),
         CommandSpec::new("collab.status", "Live Session", SHARE, status)
@@ -409,6 +409,14 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         } else {
             "this document is already in a live session".into()
         }));
+    }
+    // A view-only join never merges the local file into the room: it opens and replaces it with
+    // the room's content, which would leave the room's text attached to the unmerged file's save
+    // path. Refuse the combination before anything is opened.
+    if mode == "join" && view_only && path.is_some() {
+        return Err(bad(
+            "a view-only join cannot open a local file: the room replaces the document instead of merging it; join without `path`, or join with `role`: edit to merge it",
+        ));
     }
     if key.is_some() {
         // Encryption needs random nonces: refuse now rather than at the first edit.
@@ -1951,6 +1959,26 @@ mod tests {
         assert_eq!(s.doc.plain_text(StoryRef::Body), "", "the opened file did not replace the blank document");
         assert!(s.path.is_none(), "the failed join leaves no opened path");
         assert_eq!(s.doc.body.len(), 1, "just the blank document's paragraph");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A view-only join never merges a local file into the room: it would replace the file's
+    /// content with the room's while keeping its save path, so the combination is refused before
+    /// anything is opened.
+    #[test]
+    fn a_view_only_join_with_a_path_is_refused_before_opening_it() {
+        let dir = scratch("view-path");
+        let path = dir.join("local.docx");
+        let mut saved = Session::new(Document::from_text("Local file"));
+        saved.run("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut s = Session::new(Document::from_text("Open document"));
+        let previous_id = s.document_id();
+        let r = s.collab_join_in_memory(json!({"room": "view", "mode": "join", "role": "view", "path": path.to_string_lossy()}));
+        assert!(r.is_err(), "a view-only join with a path is refused: {r:?}");
+        assert_eq!(s.document_id(), previous_id, "the open document stays");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Open document");
+        assert!(s.path.is_none(), "the local file was not opened");
+        assert!(s.active_room().is_none(), "no room was joined");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

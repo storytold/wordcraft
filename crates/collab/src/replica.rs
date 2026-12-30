@@ -1695,39 +1695,488 @@ fn shared_revisions<T: ReadTxn>(txn: &T) -> Vec<(u32, wordcraft_doc::Revision)> 
     out
 }
 
-/// The local revision indexes that `cur`'s shared content references through `ins`, `del` or
-/// `rev` fields, exactly as `write_doc` translates them to shared ids (#8297).
-fn referenced_revisions(cur: &Document) -> HashSet<u32> {
-    fn walk(v: &Json, out: &mut HashSet<u32>) {
-        match v {
-            Json::Array(a) => a.iter().for_each(|x| walk(x, out)),
-            Json::Object(o) => {
-                for (k, x) in o {
-                    if matches!(k.as_str(), "ins" | "del" | "rev")
-                        && let Some(n) = x.as_u64().and_then(|n| u32::try_from(n).ok())
-                    {
-                        out.insert(n);
-                    }
-                    walk(x, out);
-                }
-            }
-            _ => {}
+/// The key a value is serialized under, when it names a revision reference.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefKey {
+    None,
+    Ins,
+    Del,
+    Rev,
+}
+
+impl RefKey {
+    fn of(key: &str) -> RefKey {
+        match key {
+            "ins" => RefKey::Ins,
+            "del" => RefKey::Del,
+            "rev" => RefKey::Rev,
+            _ => RefKey::None,
         }
     }
-    let mut out = HashSet::new();
-    let shared = [
-        serde_json::to_value(&cur.body),
-        serde_json::to_value(&cur.parts),
-        serde_json::to_value(&cur.styles),
-        serde_json::to_value(&cur.numbering),
-        serde_json::to_value(&cur.last_section),
-        serde_json::to_value(&cur.footnote_separators),
-        serde_json::to_value(&cur.endnote_separators),
-        serde_json::to_value(&cur.glossary),
-    ];
-    for v in shared.into_iter().flatten() {
-        walk(&v, &mut out);
+}
+
+/// A `Serialize` sink that records the numbers under `ins`/`del`/`rev` keys into a set: it walks
+/// the model's own serialization without building a JSON tree (or any string), so checking an
+/// undone revision slot's references costs no per-edit document copy.
+struct RefScan<'a> {
+    out: &'a mut HashSet<u32>,
+    key: RefKey,
+}
+
+impl<'a> RefScan<'a> {
+    fn unsigned(self, n: u64) {
+        if self.key != RefKey::None
+            && let Ok(n) = u32::try_from(n)
+        {
+            self.out.insert(n);
+        }
     }
+
+    fn signed(self, n: i64) {
+        if self.key != RefKey::None
+            && let Ok(n) = u32::try_from(n)
+        {
+            self.out.insert(n);
+        }
+    }
+
+    fn seq(self) -> SeqScan<'a> {
+        SeqScan { out: self.out }
+    }
+
+    fn map(self) -> MapScan<'a> {
+        MapScan { out: self.out, key: RefKey::None }
+    }
+
+    fn fields(self) -> StructScan<'a> {
+        StructScan { out: self.out }
+    }
+}
+
+/// Why a value could not be scanned: never.
+#[derive(Debug)]
+struct RefScanError;
+
+impl std::fmt::Display for RefScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("revision scan")
+    }
+}
+
+impl std::error::Error for RefScanError {}
+
+impl serde::ser::Error for RefScanError {
+    fn custom<T: std::fmt::Display>(_: T) -> Self {
+        RefScanError
+    }
+}
+
+impl<'a> serde::Serializer for RefScan<'a> {
+    type Ok = ();
+    type Error = RefScanError;
+    type SerializeSeq = SeqScan<'a>;
+    type SerializeTuple = SeqScan<'a>;
+    type SerializeTupleStruct = SeqScan<'a>;
+    type SerializeTupleVariant = SeqScan<'a>;
+    type SerializeMap = MapScan<'a>;
+    type SerializeStruct = StructScan<'a>;
+    type SerializeStructVariant = StructScan<'a>;
+
+    fn serialize_bool(self, _: bool) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<(), RefScanError> {
+        self.signed(i64::from(v));
+        Ok(())
+    }
+
+    fn serialize_i16(self, v: i16) -> Result<(), RefScanError> {
+        self.signed(i64::from(v));
+        Ok(())
+    }
+
+    fn serialize_i32(self, v: i32) -> Result<(), RefScanError> {
+        self.signed(i64::from(v));
+        Ok(())
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<(), RefScanError> {
+        self.signed(v);
+        Ok(())
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<(), RefScanError> {
+        self.unsigned(u64::from(v));
+        Ok(())
+    }
+
+    fn serialize_u16(self, v: u16) -> Result<(), RefScanError> {
+        self.unsigned(u64::from(v));
+        Ok(())
+    }
+
+    fn serialize_u32(self, v: u32) -> Result<(), RefScanError> {
+        self.unsigned(u64::from(v));
+        Ok(())
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<(), RefScanError> {
+        self.unsigned(v);
+        Ok(())
+    }
+
+    fn serialize_f32(self, _: f32) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_f64(self, _: f64) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_char(self, _: char) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_str(self, _: &str) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_none(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> Result<(), RefScanError> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(self, _: &'static str, value: &T) -> Result<(), RefScanError> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<(), RefScanError> {
+        value.serialize(RefScan { out: self.out, key: RefKey::of(variant) })
+    }
+
+    fn serialize_seq(self, _: Option<usize>) -> Result<SeqScan<'a>, RefScanError> {
+        Ok(self.seq())
+    }
+
+    fn serialize_tuple(self, _: usize) -> Result<SeqScan<'a>, RefScanError> {
+        Ok(self.seq())
+    }
+
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<SeqScan<'a>, RefScanError> {
+        Ok(self.seq())
+    }
+
+    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<SeqScan<'a>, RefScanError> {
+        Ok(self.seq())
+    }
+
+    fn serialize_map(self, _: Option<usize>) -> Result<MapScan<'a>, RefScanError> {
+        Ok(self.map())
+    }
+
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<StructScan<'a>, RefScanError> {
+        Ok(self.fields())
+    }
+
+    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<StructScan<'a>, RefScanError> {
+        Ok(self.fields())
+    }
+}
+
+struct SeqScan<'a> {
+    out: &'a mut HashSet<u32>,
+}
+
+impl SeqScan<'_> {
+    fn element<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), RefScanError> {
+        value.serialize(RefScan { out: self.out, key: RefKey::None })
+    }
+}
+
+impl serde::ser::SerializeSeq for SeqScan<'_> {
+    type Ok = ();
+    type Error = RefScanError;
+
+    fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), RefScanError> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTuple for SeqScan<'_> {
+    type Ok = ();
+    type Error = RefScanError;
+
+    fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), RefScanError> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTupleStruct for SeqScan<'_> {
+    type Ok = ();
+    type Error = RefScanError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), RefScanError> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTupleVariant for SeqScan<'_> {
+    type Ok = ();
+    type Error = RefScanError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), RefScanError> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+}
+
+/// Captures a map key as the key for the following value.
+struct KeyScan<'a> {
+    key: &'a mut RefKey,
+}
+
+impl serde::Serializer for KeyScan<'_> {
+    type Ok = ();
+    type Error = RefScanError;
+    type SerializeSeq = serde::ser::Impossible<(), RefScanError>;
+    type SerializeTuple = serde::ser::Impossible<(), RefScanError>;
+    type SerializeTupleStruct = serde::ser::Impossible<(), RefScanError>;
+    type SerializeTupleVariant = serde::ser::Impossible<(), RefScanError>;
+    type SerializeMap = serde::ser::Impossible<(), RefScanError>;
+    type SerializeStruct = serde::ser::Impossible<(), RefScanError>;
+    type SerializeStructVariant = serde::ser::Impossible<(), RefScanError>;
+
+    fn serialize_bool(self, _: bool) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_i8(self, _: i8) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_i16(self, _: i16) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_i32(self, _: i32) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_i64(self, _: i64) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_u8(self, _: u8) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_u16(self, _: u16) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_u32(self, _: u32) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_u64(self, _: u64) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_f32(self, _: f32) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_f64(self, _: f64) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_char(self, _: char) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_str(self, value: &str) -> Result<(), RefScanError> {
+        *self.key = RefKey::of(value);
+        Ok(())
+    }
+
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_none(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> Result<(), RefScanError> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(self, _: &'static str, value: &T) -> Result<(), RefScanError> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), RefScanError> {
+        Ok(())
+    }
+
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, RefScanError> {
+        Err(RefScanError)
+    }
+
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, RefScanError> {
+        Err(RefScanError)
+    }
+
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, RefScanError> {
+        Err(RefScanError)
+    }
+
+    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, RefScanError> {
+        Err(RefScanError)
+    }
+
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, RefScanError> {
+        Err(RefScanError)
+    }
+
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, RefScanError> {
+        Err(RefScanError)
+    }
+
+    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, RefScanError> {
+        Err(RefScanError)
+    }
+}
+
+struct MapScan<'a> {
+    out: &'a mut HashSet<u32>,
+    key: RefKey,
+}
+
+impl serde::ser::SerializeMap for MapScan<'_> {
+    type Ok = ();
+    type Error = RefScanError;
+
+    fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, key: &T) -> Result<(), RefScanError> {
+        self.key = RefKey::None;
+        key.serialize(KeyScan { key: &mut self.key })
+    }
+
+    fn serialize_value<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), RefScanError> {
+        value.serialize(RefScan { out: self.out, key: self.key })
+    }
+
+    fn end(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+}
+
+struct StructScan<'a> {
+    out: &'a mut HashSet<u32>,
+}
+
+impl StructScan<'_> {
+    fn field<T: ?Sized + serde::Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), RefScanError> {
+        value.serialize(RefScan { out: self.out, key: RefKey::of(key) })
+    }
+}
+
+impl serde::ser::SerializeStruct for StructScan<'_> {
+    type Ok = ();
+    type Error = RefScanError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), RefScanError> {
+        self.field(key, value)
+    }
+
+    fn end(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStructVariant for StructScan<'_> {
+    type Ok = ();
+    type Error = RefScanError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), RefScanError> {
+        self.field(key, value)
+    }
+
+    fn end(self) -> Result<(), RefScanError> {
+        Ok(())
+    }
+}
+
+/// The local revision indexes that `cur`'s shared content references through `ins`, `del` or
+/// `rev` fields (on runs, paragraph marks, properties and styles), exactly as `write_doc`
+/// translates them to shared ids (#8297). Walks the model's `Serialize` form into a set without
+/// building a JSON copy of the document.
+fn referenced_revisions(cur: &Document) -> HashSet<u32> {
+    fn scan<T: ?Sized + serde::Serialize>(value: &T, out: &mut HashSet<u32>) {
+        let _ = value.serialize(RefScan { out, key: RefKey::None });
+    }
+    let mut out = HashSet::new();
+    scan(&cur.body, &mut out);
+    scan(&cur.parts, &mut out);
+    scan(&cur.styles, &mut out);
+    scan(&cur.numbering, &mut out);
+    scan(&cur.last_section, &mut out);
+    scan(&cur.footnote_separators, &mut out);
+    scan(&cur.endnote_separators, &mut out);
+    scan(&cur.glossary, &mut out);
     out
 }
 
