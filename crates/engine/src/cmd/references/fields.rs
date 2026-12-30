@@ -663,6 +663,79 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     update_toc(s)
 }
 
+/// A tracked DOCX result is ordinary text between two markers. F9 replaces its
+/// old insertions and deletions (#9878), keeping the visible result's formatting.
+/// Leave structural content, moves and independently revised formatting alone.
+fn page_result_props(doc: &wordcraft_doc::Document, field: &wordcraft_doc::FieldRange) -> Option<CharProps> {
+    let p = doc.para_at(&field.start)?;
+    let start = field.start.off + wordcraft_doc::para::OBJ.len_utf8();
+    let end = field.end.off;
+    if start == end || p.text.get(start..end)?.chars().any(|c| c == wordcraft_doc::para::OBJ || c.is_control()) {
+        return None;
+    }
+    for off in [field.start.off, end] {
+        let props = p.props_of_char(off);
+        if props.ins.is_some() || props.del.is_some() || props.fmt_change.is_some() {
+            return None;
+        }
+    }
+    let mut visible = None;
+    for (_, props) in p.run_ranges().filter(|(r, _)| r.start < end && r.end > start) {
+        if props.fmt_change.is_some() || doc.move_name(props.ins).is_some() || doc.move_name(props.del).is_some() {
+            return None;
+        }
+        if props.del.is_none() {
+            let mut plain = props.clone();
+            plain.ins = None;
+            if visible.get_or_insert_with(|| plain.clone()) != &plain {
+                return None;
+            }
+        }
+    }
+    visible
+}
+
+pub(super) fn update_page_ranges(s: &mut Session) -> Result<(), CmdError> {
+    use wordcraft_layout::fields::{FieldCtx, field_name, field_text};
+
+    let body = StoryRef::Body;
+    let mut fields = s.doc.field_ranges(body);
+    fields.retain(|f| !f.locked && f.depth == 0 && f.start.path == f.end.path && matches!(field_name(&f.instr).as_str(), "PAGE" | "NUMPAGES"));
+    if fields.is_empty() || s.doc.settings.protection.as_deref() == Some("trackedChanges") {
+        return Ok(());
+    }
+    let controls = s.doc.control_ranges(body);
+    // Take one print-layout snapshot after rebuilding the generated lists. Work
+    // backwards so both the layout positions and the original byte offsets hold.
+    s.touch();
+    let layout = s.page_layout();
+    let formats = page_formats(s);
+    let pages = layout.pages.len() as u32;
+    for field in fields.into_iter().rev() {
+        if controls.iter().any(|r| !r.control.lock.can_edit() && r.contains(&field.start)) {
+            continue;
+        }
+        let Some(props) = page_result_props(&s.doc, &field) else { continue };
+        let Some((_, page, page_format)) = page_at(&layout, &formats, &field.start) else { continue };
+        let ctx = FieldCtx { page, page_format, pages, ..Default::default() };
+        let (text, _) = field_text(&field.instr, "", &ctx);
+        let start = field.start.off + wordcraft_doc::para::OBJ.len_utf8();
+        let end = field.end.off;
+        let p = s.doc.para_mut(body, &field.start.path)?;
+        p.delete(start, end)?;
+        let len = p.insert_text(start, &text, &props)?;
+        if let Some(InlineObject::FieldStart { dirty, .. }) = p.object_at_mut(field.start.off) {
+            *dirty = false;
+        }
+        for pos in [&mut s.sel.anchor, &mut s.sel.focus] {
+            if pos.story == body && pos.path == field.start.path && pos.off > start {
+                pos.off = start + len + pos.off.saturating_sub(end);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refresh every unlocked `DATE` and `TIME` field to now, as Word does whenever it shows,
 /// prints or exports a document: a letter written from a template carries today's date, not the
 /// date the template was last saved (#1672).

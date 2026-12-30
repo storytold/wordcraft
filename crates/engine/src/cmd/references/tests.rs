@@ -2210,3 +2210,157 @@ fn rejecting_one_reference_keeps_the_caret_in_a_still_referenced_note() {
     assert!(s.doc.shown_stories().contains(&caret.story));
     assert_eq!(s.sel.focus, caret);
 }
+
+fn append_tracked_page_range(para: &mut Paragraph, instr: &str, locked: bool, del_rev: u32, ins_rev: u32) {
+    let plain = CharProps::default();
+    let del = CharProps { del: Some(del_rev), ..Default::default() };
+    let ins = CharProps { ins: Some(ins_rev), ..Default::default() };
+    para.insert_object(para.len(), InlineObject::FieldStart { instr: instr.into(), locked, dirty: false }, &plain).unwrap();
+    para.insert_text(para.len(), "8", &del).unwrap();
+    para.insert_text(para.len(), "9", &ins).unwrap();
+    para.insert_object(para.len(), InlineObject::FieldEnd, &plain).unwrap();
+}
+
+fn synthetic_tracked_page_ranges_doc() -> wordcraft_doc::Document {
+    let mut doc = wordcraft_doc::Document::new();
+    doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Reviewer", "2026-12-13T10:00:00Z"));
+    doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Reviewer", "2026-12-13T10:00:00Z"));
+    let plain = CharProps::default();
+
+    let page_one = Paragraph::with_text("Page one untouched.", plain.clone());
+    let mut page_two_fields = Paragraph::new();
+    page_two_fields.props.page_break_before = Some(true);
+    page_two_fields.insert_text(0, "Open page: ", &plain).unwrap();
+    append_tracked_page_range(&mut page_two_fields, "PAGE", false, 0, 1);
+    page_two_fields.insert_text(page_two_fields.len(), " of ", &plain).unwrap();
+    append_tracked_page_range(&mut page_two_fields, "NUMPAGES", false, 0, 1);
+    page_two_fields.insert_text(page_two_fields.len(), "; locked page: ", &plain).unwrap();
+    append_tracked_page_range(&mut page_two_fields, "PAGE", true, 0, 1);
+    page_two_fields.insert_text(page_two_fields.len(), " of ", &plain).unwrap();
+    append_tracked_page_range(&mut page_two_fields, "NUMPAGES", true, 0, 1);
+    page_two_fields.insert_text(page_two_fields.len(), ".", &plain).unwrap();
+    let page_two_tail = Paragraph::with_text("Page two untouched.", plain);
+
+    doc.body = vec![para_block(page_one), para_block(page_two_fields), para_block(page_two_tail)];
+    doc
+}
+
+fn assert_two_page_body_layout(s: &mut Session) {
+    let layout = s.layout();
+    assert_eq!(layout.pages.len(), 2, "expected a two-page synthetic document");
+    assert_eq!(layout.pages[0].number, 1);
+    assert_eq!(layout.pages[1].number, 2);
+    assert_eq!(body_para_layout(&layout, &Path::top(0)).map(|(page, _, _)| page), Some(0), "first paragraph on page 1");
+    assert_eq!(body_para_layout(&layout, &Path::top(1)).map(|(page, _, _)| page), Some(1), "fields paragraph on page 2");
+    assert_eq!(body_para_layout(&layout, &Path::top(2)).map(|(page, _, _)| page), Some(1), "trailing paragraph on page 2");
+}
+
+/// #9878: updating a tracked result replaces both old revisions. The same
+/// field with a lock must retain them across a save.
+#[test]
+fn update_fields_refreshes_unlocked_tracked_page_and_numpages_ranges() {
+    let seed = synthetic_tracked_page_ranges_doc();
+    let reopen = |doc: &wordcraft_doc::Document| {
+        let bytes = crate::io::save_bytes("tracked-page-ranges.docx", doc).unwrap();
+        Session::new(crate::io::open_bytes("tracked-page-ranges.docx", &bytes).unwrap())
+    };
+    let check = |s: &mut Session, updated: bool| {
+        assert_two_page_body_layout(s);
+        assert_eq!(s.doc.body.len(), 3);
+        for (i, text) in [(0, "Page one untouched."), (2, "Page two untouched.")] {
+            let outer = s.doc.para(StoryRef::Body, &Path::top(i)).unwrap();
+            assert_eq!(outer.text, text);
+            assert!(outer.objects.is_empty() && outer.run_ranges().all(|(_, props)| props.del.is_none() && props.ins.is_none()));
+        }
+        assert!(!s.doc.has_unbalanced_field_ranges());
+        let fields = crate::cmd::fields::story_fields(s, StoryRef::Body);
+        let cases = [("Open page: ", "PAGE", false), (" of ", "NUMPAGES", false), ("; locked page: ", "PAGE", true), (" of ", "NUMPAGES", true)];
+        assert_eq!(fields.len(), cases.len());
+        let path = Path::top(1);
+        let p = s.doc.para(StoryRef::Body, &path).unwrap();
+        let mut cursor = 0;
+        for (field, (prefix, instr, locked)) in fields.iter().zip(cases) {
+            assert_eq!(field.at.path, path);
+            assert_eq!((field.instr.trim(), field.locked), (instr, locked));
+            assert_eq!(&p.text[cursor..field.at.off], prefix);
+            let start = field.at.off + OBJ.len_utf8();
+            let tracked = locked || !updated;
+            if let Some(end) = &field.end {
+                assert_eq!(end.path, path);
+                assert_eq!(&p.text[start..end.off], if tracked { "89" } else { "2" }, "{instr}, locked={locked}");
+                cursor = end.off + OBJ.len_utf8();
+            } else {
+                // A clean result can reopen as a single field object.
+                assert!(!tracked);
+                assert!(matches!(p.object_at(field.at.off), Some(InlineObject::Field { result, .. }) if result == "2"));
+                cursor = start;
+            }
+        }
+        assert_eq!(&p.text[cursor..], ".");
+        // Only the two stale digits in each retained result may carry revisions.
+        for (off, ch) in p.text.char_indices() {
+            let props = p.props_of_char(off);
+            let revision = |id: u32| &s.doc.revisions[id as usize];
+            assert_eq!(props.del.map(revision), (ch == '8').then_some(&seed.revisions[0]));
+            assert_eq!(props.ins.map(revision), (ch == '9').then_some(&seed.revisions[1]));
+        }
+        assert_eq!(p.final_text(), if updated { "Open page: 2 of 2; locked page: 9 of 9." } else { "Open page: 9 of 9; locked page: 9 of 9." });
+        assert_eq!(p.plain_text(), if updated { "Open page: 2 of 2; locked page: 89 of 89." } else { "Open page: 89 of 89; locked page: 89 of 89." });
+    };
+
+    let mut s = reopen(&seed);
+    check(&mut s, false);
+    s.run("references.updateFields", &json!({"all": true})).unwrap();
+    check(&mut s, true);
+    check(&mut reopen(&s.doc), true);
+    assert!(s.undo());
+    check(&mut s, false);
+}
+
+#[test]
+fn inserting_an_unrelated_field_preserves_tracked_page_results() {
+    let mut s = Session::new(synthetic_tracked_page_ranges_doc());
+    let before = s.doc.para_at(&Pos::body(1, 0)).unwrap().clone();
+    s.run("insert.field", &json!({"instr": "TITLE"})).unwrap();
+    let after = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(after.plain_text(), before.plain_text());
+    assert_eq!(after, &before);
+}
+
+#[test]
+fn update_fields_uses_the_print_page_and_preserves_the_surrounding_selection() {
+    let mut doc = synthetic_tracked_page_ranges_doc();
+    let mut first = Paragraph::new();
+    append_tracked_page_range(&mut first, r"PAGE \* ROMAN", false, 0, 1);
+    first.format(OBJ.len_utf8() + 1, OBJ.len_utf8() + 2, &|props| props.bold = Some(true)).unwrap();
+    first.insert_text(first.len(), " / ", &CharProps::default()).unwrap();
+    append_tracked_page_range(&mut first, r"NUMPAGES \* CHINESENUM1", false, 0, 1);
+    first.insert_text(first.len(), " end", &CharProps::default()).unwrap();
+    doc.body[0] = para_block(first);
+    let mut s = Session::new(doc);
+    s.run("select.text", &json!({"text":" / "})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.plain_text(), "I / 二 end");
+    assert_eq!(p.props_of_char(OBJ.len_utf8()).bold, Some(true));
+    assert_eq!(&p.text[s.sel.anchor.off..s.sel.focus.off], " / ");
+}
+
+#[test]
+fn update_fields_leaves_moves_and_embedded_objects_in_page_results_alone() {
+    let mut doc = synthetic_tracked_page_ranges_doc();
+    doc.revisions[1].move_name = Some("moved".into());
+    let mut first = Paragraph::new();
+    append_tracked_page_range(&mut first, "PAGE", false, 0, 1);
+    doc.body[0] = para_block(first);
+    let mut s = Session::new(doc);
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().plain_text(), "89");
+    s.doc.revisions[1].move_name = None;
+    let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.insert_object(OBJ.len_utf8(), InlineObject::FieldStart { instr: "PAGE".into(), locked: false, dirty: false }, &CharProps::default()).unwrap();
+    p.insert_object(p.len() - OBJ.len_utf8(), InlineObject::FieldEnd, &CharProps::default()).unwrap();
+    let before = p.clone();
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap(), &before);
+}

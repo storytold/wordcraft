@@ -107,7 +107,14 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"label"?: "Figure|Table|Equation|any label", "text"?: string, "position"?: "below|above", "excludeLabel"?: bool, "format"?: "ARABIC|alphabetic|ALPHABETIC|roman|ROMAN", "chapter"?: heading level 1-9, "separator"?: "-|.|:|—|–"}"#),
         // F9: update fields; the selected ones that showed their code show their result again.
         CommandSpec::new("references.updateFields", "Update Field", "References", |s, v| {
-            update_fields_in(s, v.get("all").and_then(Value::as_bool).unwrap_or(false))?;
+            let all = v.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let in_body = all || s.sel.focus.story == StoryRef::Body;
+            update_fields_in(s, all)?;
+            // Only an explicit update may discard old result revisions. Inserting or
+            // editing an unrelated field also runs the shared field refresh.
+            if in_body {
+                fields::update_page_ranges(s)?;
+            }
             super::fields::show_results(s)?;
             sel_result(s)
         })
