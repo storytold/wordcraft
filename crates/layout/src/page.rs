@@ -455,12 +455,33 @@ impl PageBuilder<'_> {
         self.close_column_lines();
         self.foot_top = foot_top;
         let s = self.sect;
+        let (w, h) = if self.web { (s.page_w, f32::MAX / 4.0) } else { (s.page_w, s.page_h) };
         let bottom = self.body_bottom(body_top);
         self.leading_floor = (s.page_h - s.margin_bottom.abs()).min(self.foot_top);
+        let old_start = self.page_items_start;
+        let behind = self.behind.last().copied().unwrap_or(0);
+        let decor = if self.web { Vec::new() } else { page_border_rules(s) };
+        let new_start = decor.len();
         if let Some(page) = self.pages.last_mut() {
+            let prefix_start = behind.min(page.items.len());
+            let prefix_end = behind.saturating_add(old_start).min(page.items.len());
+            page.w = w;
+            page.h = h;
             page.section = self.sect_idx;
             page.body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(36.0));
+            page.items.splice(prefix_start..prefix_end, decor);
             page.sect_frames.push((self.sect_idx, std::sync::Arc::new(s.clone())));
+            self.page_items_start = new_start;
+            let shift = |i: usize| i.saturating_sub(old_start).saturating_add(new_start);
+            for m in &mut self.block_marks {
+                *m = shift(*m);
+            }
+            if let Some(front) = self.front.last_mut() {
+                for r in front {
+                    r.start = shift(r.start);
+                    r.end = shift(r.end);
+                }
+            }
         }
         self.page_valign = s.valign;
         self.col = 0;

@@ -23108,6 +23108,89 @@ fn continuous_section_with_title_page_after_empty_sect_pr_gets_first_page_hf() {
     assert_eq!(l.pages[begins + 1].footer_story, Some(f2), "section 2 shows its default footer on later pages");
 }
 
+/// Adopting an empty page for a continuous `title_page` section updates the page dimensions and
+/// replaces the page-border prefix, keeping mirrored even-page margins aligned (#12638).
+#[test]
+fn adopted_empty_page_updates_dimensions_and_borders() {
+    use wordcraft_doc::para::PAGE_BREAK;
+    use wordcraft_doc::props::{Border, Borders};
+    use wordcraft_doc::section::SectionStart;
+
+    for entering_has_border in [true, false] {
+        let mut paras: Vec<String> = (0..10).map(|i| format!("Section one {i}")).collect();
+        paras.push(PAGE_BREAK.to_string());
+        paras.push(String::new());
+        paras.extend((0..10).map(|i| format!("Section two {i}")));
+        let mut d = Document::from_text(&paras.join("\n"));
+        d.settings.mirror_margins = true;
+        let f3 =
+            d.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(Paragraph::with_text("FOOTER S2 FIRST", Default::default()))]);
+        let mut s1 = d.last_section.clone();
+        s1.page_borders = if entering_has_border { None } else { Some(Borders::box_(Border::single(1.0))) };
+        d.para_mut(StoryRef::Body, &Path::top(11)).unwrap().section = Some(Box::new(s1.clone()));
+        let want_w = s1.page_w + 100.0;
+        let want_h = s1.page_h + 400.0;
+        d.last_section.start = SectionStart::Continuous;
+        d.last_section.title_page = true;
+        d.last_section.page_w = want_w;
+        d.last_section.page_h = want_h;
+        d.last_section.margin_left = 108.0;
+        d.last_section.margin_right = 54.0;
+        d.last_section.gutter = 0.0;
+        d.last_section.footers.first = Some(f3);
+        d.last_section.page_borders = if entering_has_border { Some(Borders::box_(Border::single(1.0))) } else { None };
+
+        let l = lay(&d);
+        let begins = l.caret(&Pos::body(12, 0)).unwrap().page;
+        let page = &l.pages[begins];
+        assert_eq!(page.number % 2, 0, "entering_has_border={entering_has_border}: adopted page is even");
+        assert_eq!(page.section, 1);
+        assert_eq!(page.hf_slot, crate::HfSlot::First);
+        assert_eq!(page.footer_story, Some(f3));
+        assert!((page.w - want_w).abs() < 0.01, "adopted width {} != {want_w}", page.w);
+        assert!((page.h - want_h).abs() < 0.01, "adopted height {} != {want_h}", page.h);
+        let rules = page.items.iter().filter(|it| matches!(it, Placed::Rule { .. })).count();
+        if entering_has_border {
+            assert_eq!(rules, 4, "entering section box border replaces empty prefix");
+            assert!(page.items.iter().take(4).all(|it| matches!(it, Placed::Rule { .. })));
+            let bottom = page
+                .items
+                .iter()
+                .take(4)
+                .filter_map(|it| match it {
+                    Placed::Rule { y0, y1, .. } if (y0 - y1).abs() < 0.01 => Some(*y0),
+                    _ => None,
+                })
+                .fold(0.0f32, f32::max);
+            let right = page
+                .items
+                .iter()
+                .take(4)
+                .filter_map(|it| match it {
+                    Placed::Rule { x0, x1, .. } if (x0 - x1).abs() < 0.01 => Some(*x0),
+                    _ => None,
+                })
+                .fold(0.0f32, f32::max);
+            assert!((bottom - want_h).abs() < 0.01, "bottom border {bottom} != {want_h}");
+            assert!((right - want_w).abs() < 0.01, "right border {right} != {want_w}");
+        } else {
+            assert_eq!(rules, 0, "previous section box border is removed");
+        }
+        let line_x = page
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { story: StoryRef::Body, path, x, .. } if *path == Path::top(12) => Some(*x),
+                _ => None,
+            })
+            .expect("first line of section 2");
+        assert!(
+            (line_x - 54.0).abs() < 0.01,
+            "entering_has_border={entering_has_border}: mirrored even page shifts section 2 text to right margin, got {line_x}"
+        );
+    }
+}
+
 /// The same when the continuous section's first paragraph begins part-way down a page and runs
 /// over onto the next: the section began on the page before, so the next shows its default
 /// header, not its first-page one.
