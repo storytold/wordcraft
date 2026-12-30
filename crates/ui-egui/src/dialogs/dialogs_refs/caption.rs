@@ -166,6 +166,11 @@ impl WordForm for CaptionForm {
         self.preview = Some(CaptionPreview { document, revision, selection: session.sel.clone(), number_options: options, prefix });
     }
 
+    fn keep_on_set(&mut self, before: &Self) {
+        self.document_only = before.document_only.clone();
+        self.deleted = before.deleted.clone();
+    }
+
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, asks: &mut Vec<Asks>) -> bool {
         let caption = Label::from(tl!("Caption:").to_string());
         if let Some(text) = Field::new(caption.clone())

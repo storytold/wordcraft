@@ -100,6 +100,35 @@ fn caption_dialog_can_continue_a_documents_labels_without_importing_them() {
     assert_eq!(CaptionForm::read(&a).labels.iter().filter(|s| *s == "Figură").count(), 1);
 }
 
+/// Setting a field from outside, as an agent does, rebuilds the form from its JSON. A label that
+/// only the document has still can't be deleted.
+#[test]
+fn a_documents_label_cannot_be_deleted_after_a_field_is_set_from_outside() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut a = app("Chart\nPhoto");
+    a.ui.caption_labels.push("Plate".into());
+    a.run("select.text", json!({"text": "Chart"})).unwrap();
+    a.run("references.caption", json!({"label": "Map", "text": "First"})).unwrap();
+    let id = crate::dialogs::open(&mut a, "caption", &json!({})).expect("Insert Caption opens");
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    for (label, deletable) in [("Plate", true), ("Map", false)] {
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "label", json!(label)).expect("the label is a field");
+        h.run_steps(3);
+        let button = h.get_by_role_and_label(Role::Button, "Delete Label");
+        assert_eq!(!button.accesskit_node().is_disabled(), deletable, "{label}");
+    }
+}
+
 /// Two processes have the same profile open. The idle one has no local change to trigger
 /// a settings merge before Insert Caption opens.
 #[test]
