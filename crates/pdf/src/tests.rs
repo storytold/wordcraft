@@ -4125,7 +4125,7 @@ fn imposed_grids_are_bounded_and_invalid_modes_fail() {
     use crate::imposition::Imposition;
     let doc = Document::from_text("a\u{c}b\u{c}c\u{c}d\u{c}e");
     let lay = layout(&doc, &mut Default::default(), &Default::default());
-    for n in [2, 4, 6, 9, 16] {
+    for n in [2, 4, 6, 8, 9, 16] {
         let sheets = Imposition::NUp(n).sheets(&lay, &[4, 1, 3, 0, 2], Some((595.0, 842.0))).unwrap();
         assert_eq!(sheets.len(), 5usize.div_ceil(n as usize));
         assert_eq!(sheets.iter().flat_map(|s| &s.slots).map(|s| s.page).collect::<Vec<_>>(), [4, 1, 3, 0, 2]);
@@ -4135,6 +4135,16 @@ fn imposed_grids_are_bounded_and_invalid_modes_fail() {
             }
         }
     }
+    // Eight-up starts a second row after four pages, then a fresh sheet after eight.
+    let sheets = Imposition::NUp(8).sheets(&lay, &[4, 1, 3, 0, 2, 1, 0, 3, 4], Some((595.0, 842.0))).unwrap();
+    assert_eq!(sheets.len(), 2);
+    let first = &sheets[0];
+    assert!(first.width > first.height);
+    assert_eq!(first.slots.len(), 8);
+    assert!(first.slots[3].x > first.slots[0].x && first.slots[3].y == first.slots[0].y);
+    assert!(first.slots[4].x == first.slots[0].x && first.slots[4].y > first.slots[0].y);
+    assert_eq!(sheets[1].slots.len(), 1);
+    assert_eq!(sheets[1].slots[0].page, 4);
     for n in [0, 1, 3, 255] {
         assert!(Imposition::NUp(n).sheets(&lay, &[0], None).is_err());
     }

@@ -151,11 +151,12 @@ pub(crate) const PARITIES: [(&str, &str); 3] = [("all", "All pages in the range"
 pub(crate) const NO_SCALING: &str = "none";
 pub(crate) const ORIENTATIONS: [(&str, &str); 3] = [("auto", "Auto orientation"), ("portrait", "Portrait"), ("landscape", "Landscape")];
 /// The Pages per sheet choices: grids and the two booklet bindings.
-pub(crate) const PAGES_PER_SHEET: [(&str, &str); 8] = [
+pub(crate) const PAGES_PER_SHEET: [(&str, &str); 9] = [
     ("1", "1"),
     ("2", "2"),
     ("4", "4"),
     ("6", "6"),
+    ("8", "8"),
     ("9", "9"),
     ("16", "16"),
     ("booklet", "Booklet (left binding)"),
@@ -383,7 +384,7 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
         print.settings.preview = 0;
     }
     let sheet = &mut print.settings;
-    if sheet.pages_per_sheet == "2" || sheet.pages_per_sheet.starts_with("booklet") {
+    if matches!(sheet.pages_per_sheet.as_str(), "2" | "8") || sheet.pages_per_sheet.starts_with("booklet") {
         Field::new(tl!("Orientation")).id_salt("print_orientation").layout(FieldLayout::Above).show(ui, |ui, _| {
             Text::new(tl!("Landscape")).show(ui);
         });

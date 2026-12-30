@@ -167,11 +167,11 @@ pub fn imposition(v: &Value) -> Result<wordcraft_pdf::imposition::Imposition, Cm
         None => Ok(Imposition::Single),
         Some(Value::Number(n)) => match n.as_u64() {
             Some(1) => Ok(Imposition::Single),
-            Some(n @ (2 | 4 | 6 | 9 | 16)) => Ok(Imposition::NUp(n as u8)),
-            _ => Err(CmdError::Params("pagesPerSheet must be 1, 2, 4, 6, 9, 16, booklet or bookletReverse".into())),
+            Some(n @ (2 | 4 | 6 | 8 | 9 | 16)) => Ok(Imposition::NUp(n as u8)),
+            _ => Err(CmdError::Params("pagesPerSheet must be 1, 2, 4, 6, 8, 9, 16, booklet or bookletReverse".into())),
         },
         Some(Value::String(s)) if s == "booklet" || s == "bookletReverse" => Ok(Imposition::Booklet { reverse: s == "bookletReverse" }),
-        _ => Err(CmdError::Params("pagesPerSheet must be 1, 2, 4, 6, 9, 16, booklet or bookletReverse".into())),
+        _ => Err(CmdError::Params("pagesPerSheet must be 1, 2, 4, 6, 8, 9, 16, booklet or bookletReverse".into())),
     }
 }
 
@@ -422,9 +422,16 @@ mod imposition_tests {
     fn print_imposition_is_pure_and_rejects_hostile_modes() {
         let s = Session::new(wordcraft_doc::Document::from_text("one\u{c}two\u{c}three\u{c}four\u{c}five"));
         let before = (s.rev(), s.dirty, s.sel.clone(), serde_json::to_value(&s.doc).unwrap());
-        for (mode, sides) in
-            [(json!(2), 3), (json!(4), 2), (json!(6), 1), (json!(9), 1), (json!(16), 1), (json!("booklet"), 4), (json!("bookletReverse"), 4)]
-        {
+        for (mode, sides) in [
+            (json!(2), 3),
+            (json!(4), 2),
+            (json!(6), 1),
+            (json!(8), 1),
+            (json!(9), 1),
+            (json!(16), 1),
+            (json!("booklet"), 4),
+            (json!("bookletReverse"), 4),
+        ] {
             let params = json!({"pagesPerSheet":mode, "copies":2});
             let lay = s.export_layout();
             assert_eq!(sheets(&params, &lay, s.current_pages(&lay)).unwrap().len(), sides);
