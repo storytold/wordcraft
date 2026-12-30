@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use craft::behavior::{ColumnKey, ColumnWidth, Flow, IconId, Proposal, SelectionChange, keyed};
 use craft::theme::variant::Tone;
-use craft::theme::{Emphasis, Variant};
+use craft::theme::{Contrast, Emphasis, Rgba, Variant, contrast_ratio, text_contrast_min};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{
     ActivateOn, Bind, BodyCx, CollectionEvent, ColumnSpec, CommandSet as _, Commands as _, Gap, Politeness, Props as _, Remember as _, SelectMode,
@@ -21,6 +21,7 @@ use craft::ui::runtime::env::{Env, Label, ThemeScope};
 use craft::ui::shell::{
     RecentFile, RecentSort, RecentView, ShellWords, StartAction, StartLayout, StartPlace, StartRecentCommands, StartScreen, Template,
 };
+use craft::ui::style::StyleCx;
 use craft::ui::table::Table;
 use egui::Ui;
 use serde_json::json;
@@ -67,11 +68,17 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
     }
 }
 
+/// Whether Home's link to New needs a panel behind it: the page's surround is `surface.canvas`, where the theme
+/// does not hold `accent.text` to the text minimum (in light high contrast it falls short).
+pub(super) fn link_needs_panel(text: Rgba, surround: Rgba, contrast: Contrast) -> bool {
+    contrast_ratio(text, surround) < text_contrast_min(contrast)
+}
+
 /// Home: a greeting, Blank plus a short row of templates with a link to New, then Recent.
 pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     use craft::ui::buttons::Link;
 
-    use super::{Pad, Row, Stack, SurfaceKind, TypeRole};
+    use super::{Pad, Row, Stack, SurfaceKind};
 
     // The fixed-zoom template grid leaves one inline gap before the first card.
     fn aligned(ui: &mut Ui, mut body: impl FnMut(&mut Ui)) {
@@ -105,7 +112,8 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
         .offers_open(false)
         .section(StartPlace::BeforeRecent, |ui, _| {
             aligned(ui, |ui| {
-                let _ = Text::new(label(greeting)).role(TypeRole::PageTitle).show(ui);
+                // The same heading as every other File page, so the titles share one size.
+                heading(ui, greeting);
             });
             templates.extend(super::new_page::built_in_templates(ui, &cards, &source, true));
         })
@@ -114,10 +122,18 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
         .section(StartPlace::AfterSections, |ui, _| {
             aligned(ui, |ui| {
                 let _ = Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
-                    // A link's text contrast is defined on a panel.
-                    let panel = Stack::new().id_salt("more-templates-panel").surface(SurfaceKind::Panel).pad(Pad::Control);
-                    let more = panel.show(ui, |ui, _| clicked(&Link::new(label("More templates →")).id_salt("more-templates").show(ui)));
-                    if more.inner == Some(true) {
+                    // The link sits on the page itself, and on a panel only where it would not read there.
+                    let env = Env::of(ui);
+                    let color = &env.tokens.color;
+                    let contrast = StyleCx::of_env(ui.ctx(), &env).contrast();
+                    let link = |ui: &mut Ui| clicked(&Link::new(label("More templates →")).id_salt("more-templates").show(ui));
+                    let more = if link_needs_panel(color.accent.text, color.surface.canvas, contrast) {
+                        let panel = Stack::new().id_salt("more-templates-panel").surface(SurfaceKind::Panel).pad(Pad::Control);
+                        panel.show(ui, |ui, _| link(ui)).inner == Some(true)
+                    } else {
+                        link(ui)
+                    };
+                    if more {
                         actions.push(StartAction::MoreTemplates);
                     }
                     if app.ui.recent_shown() > 0 {

@@ -875,9 +875,11 @@ impl WordApp {
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {
-                    let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
+                    // Opening File from its tab starts at Home, not at the page of the last visit.
+                    if !self.ui.backstage {
+                        self.ui.backstage_page = "home".into();
+                    }
                     self.ui.backstage = true;
-                    self.enter_print_draft(was_shown, &was_page);
                 } else {
                     self.ui.tab = tab;
                     self.ui.backstage = false;
