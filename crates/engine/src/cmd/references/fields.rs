@@ -666,7 +666,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
 /// A tracked DOCX result is ordinary text between two markers. F9 replaces its
 /// old insertions and deletions (#9878), keeping the visible result's formatting.
 /// Leave structural content, moves and independently revised formatting alone.
-fn page_result_props(doc: &wordcraft_doc::Document, field: &wordcraft_doc::FieldRange) -> Option<CharProps> {
+fn page_result_props(doc: &wordcraft_doc::Document, field: &wordcraft_doc::FieldRange, text: &str) -> Option<CharProps> {
     let p = doc.para_at(&field.start)?;
     let start = field.start.off + wordcraft_doc::para::OBJ.len_utf8();
     let end = field.end.off;
@@ -680,10 +680,12 @@ fn page_result_props(doc: &wordcraft_doc::Document, field: &wordcraft_doc::Field
         }
     }
     let mut visible = None;
+    let mut revised = false;
     for (_, props) in p.run_ranges().filter(|(r, _)| r.start < end && r.end > start) {
         if props.fmt_change.is_some() || doc.move_name(props.ins).is_some() || doc.move_name(props.del).is_some() {
             return None;
         }
+        revised |= props.ins.is_some() || props.del.is_some();
         if props.del.is_none() {
             let mut plain = props.clone();
             plain.ins = None;
@@ -692,45 +694,137 @@ fn page_result_props(doc: &wordcraft_doc::Document, field: &wordcraft_doc::Field
             }
         }
     }
+    if !revised && p.text.get(start..end) == Some(text) && matches!(p.object_at(field.start.off), Some(InlineObject::FieldStart { dirty: false, .. }))
+    {
+        return None;
+    }
     visible
+}
+
+/// Mark only the temporary range list. Controls may start or end on a table
+/// rather than a paragraph marker, and a wrap can cover several rows or cells.
+fn protect_page_ranges(blocks: &wordcraft_doc::Blocks, fields: &mut [wordcraft_doc::FieldRange], level: usize) {
+    use wordcraft_doc::FieldRange;
+    use wordcraft_doc::control::{ControlEvent, ControlWrap, control_events, pair_events};
+
+    fn at(fields: &mut [FieldRange], index: usize, n: usize) -> &mut [FieldRange] {
+        let start = fields.partition_point(|f| (f.start.path.0[index] as usize) < n);
+        let count = fields[start..].partition_point(|f| f.start.path.0[index] as usize == n);
+        &mut fields[start..start + count]
+    }
+
+    fn wrapped(stack: &mut Vec<bool>, wrap: &ControlWrap) -> bool {
+        for control in &wrap.open {
+            stack.push(stack.last() == Some(&true) || !control.lock.can_edit());
+        }
+        let locked = stack.last() == Some(&true);
+        stack.truncate(stack.len().saturating_sub(wrap.close as usize));
+        locked
+    }
+
+    if fields.is_empty() {
+        return;
+    }
+    let events = control_events(blocks);
+    for (open, close, _) in pair_events(&events).0 {
+        let ControlEvent::Open { block, off, control } = &events[open] else { continue };
+        if !control.lock.can_edit() {
+            let key = |f: &FieldRange| (f.start.path.0[level] as usize, f.start.off);
+            let start = fields.partition_point(|f| key(f) < (*block, off.unwrap_or(0)));
+            let end = fields.partition_point(|f| key(f) <= (events[close].block(), events[close].off().unwrap_or(usize::MAX)));
+            for f in &mut fields[start..end] {
+                f.locked = true;
+            }
+        }
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        let Block::Table(t) = &**block else { continue };
+        let within = at(fields, level, i);
+        if within.is_empty() {
+            continue;
+        }
+        let mut rows = Vec::new();
+        for (r, row) in t.rows.iter().enumerate() {
+            let row_locked = wrapped(&mut rows, &row.controls);
+            let row_fields = at(within, level + 1, r);
+            if row_fields.is_empty() {
+                continue;
+            }
+            let mut cells = Vec::new();
+            for (c, cell) in row.cells.iter().enumerate() {
+                let cell_fields = at(row_fields, level + 2, c);
+                if row_locked || wrapped(&mut cells, &cell.controls) {
+                    for f in cell_fields {
+                        f.locked = true;
+                    }
+                } else {
+                    protect_page_ranges(&cell.blocks, cell_fields, level + 3);
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn update_page_ranges(s: &mut Session) -> Result<(), CmdError> {
     use wordcraft_layout::fields::{FieldCtx, field_name, field_text};
 
     let body = StoryRef::Body;
-    let mut fields = s.doc.field_ranges(body);
-    fields.retain(|f| !f.locked && f.depth == 0 && f.start.path == f.end.path && matches!(field_name(&f.instr).as_str(), "PAGE" | "NUMPAGES"));
-    if fields.is_empty() || s.doc.settings.protection.as_deref() == Some("trackedChanges") {
+    if s.doc.settings.protection.as_deref() == Some("trackedChanges") {
         return Ok(());
     }
-    let controls = s.doc.control_ranges(body);
-    // Take one print-layout snapshot after rebuilding the generated lists. Work
-    // backwards so both the layout positions and the original byte offsets hold.
-    s.touch();
-    let layout = s.page_layout();
-    let formats = page_formats(s);
-    let pages = layout.pages.len() as u32;
-    for field in fields.into_iter().rev() {
-        if controls.iter().any(|r| !r.control.lock.can_edit() && r.contains(&field.start)) {
-            continue;
-        }
-        let Some(props) = page_result_props(&s.doc, &field) else { continue };
-        let Some((_, page, page_format)) = page_at(&layout, &formats, &field.start) else { continue };
-        let ctx = FieldCtx { page, page_format, pages, ..Default::default() };
-        let (text, _) = field_text(&field.instr, "", &ctx);
-        let start = field.start.off + wordcraft_doc::para::OBJ.len_utf8();
-        let end = field.end.off;
-        let p = s.doc.para_mut(body, &field.start.path)?;
-        p.delete(start, end)?;
-        let len = p.insert_text(start, &text, &props)?;
-        if let Some(InlineObject::FieldStart { dirty, .. }) = p.object_at_mut(field.start.off) {
-            *dirty = false;
-        }
-        for pos in [&mut s.sel.anchor, &mut s.sel.focus] {
-            if pos.story == body && pos.path == field.start.path && pos.off > start {
-                pos.off = start + len + pos.off.saturating_sub(end);
+    // A changed result can move the following fields onto another page. Stop
+    // when the results settle, bounding the work if pagination oscillates.
+    for _ in 0..3 {
+        let mut fields = s.doc.field_ranges(body);
+        // Ranges are sorted by start. The nesting depth resets inside each
+        // cell, so also skip tables enclosed by an outer field.
+        let mut outer_end = None;
+        fields.retain(|f| {
+            if outer_end.as_ref().is_some_and(|end| f.start < *end) {
+                return false;
             }
+            outer_end = Some(f.end.clone());
+            !f.locked
+                && f.start.path == f.end.path
+                && !f.instr.trim_start().starts_with('=')
+                && matches!(field_name(&f.instr).as_str(), "PAGE" | "NUMPAGES")
+        });
+        if fields.is_empty() {
+            break;
+        }
+        protect_page_ranges(&s.doc.body, &mut fields, 0);
+        // Continuous sections can share a page but use different number formats.
+        let formats: Vec<_> = s.doc.sections().into_iter().map(|(end, sec)| (end, sec.page_num_format)).collect();
+        s.touch();
+        let layout = s.page_layout();
+        let pages = layout.pages.len() as u32;
+        let mut changed = false;
+        // Work backwards to keep the layout positions and byte offsets valid.
+        for field in fields.into_iter().rev().filter(|f| !f.locked) {
+            let Some(page) = layout.caret(&field.start).and_then(|c| layout.pages.get(c.page)) else { continue };
+            let Some(&block) = field.start.path.0.first() else { continue };
+            let section = formats.partition_point(|(end, _)| *end < block as usize);
+            let Some(&(_, page_format)) = formats.get(section) else { continue };
+            let ctx = FieldCtx { page: page.number, page_format, pages, ..Default::default() };
+            let (text, _) = field_text(&field.instr, "", &ctx);
+            let Some(props) = page_result_props(&s.doc, &field, &text) else { continue };
+            let start = field.start.off + wordcraft_doc::para::OBJ.len_utf8();
+            let end = field.end.off;
+            let p = s.doc.para_mut(body, &field.start.path)?;
+            changed = true;
+            p.delete(start, end)?;
+            let len = p.insert_text(start, &text, &props)?;
+            if let Some(InlineObject::FieldStart { dirty, .. }) = p.object_at_mut(field.start.off) {
+                *dirty = false;
+            }
+            for pos in [&mut s.sel.anchor, &mut s.sel.focus] {
+                if pos.story == body && pos.path == field.start.path && pos.off > start {
+                    pos.off = start + len + pos.off.saturating_sub(end);
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
     Ok(())

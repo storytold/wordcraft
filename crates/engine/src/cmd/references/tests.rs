@@ -2364,3 +2364,97 @@ fn update_fields_leaves_moves_and_embedded_objects_in_page_results_alone() {
     s.run("references.updateFields", &json!({})).unwrap();
     assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap(), &before);
 }
+
+fn table_page_range() -> wordcraft_doc::Table {
+    let mut table = wordcraft_doc::Table::new(1, 1, 180.0);
+    let mut p = Paragraph::new();
+    append_tracked_page_range(&mut p, "PAGE", false, 0, 1);
+    table.rows[0].cells[0].blocks = vec![para_block(p)];
+    table
+}
+
+#[test]
+fn page_ranges_inside_an_outer_field_stay_unchanged_across_a_table() {
+    let mut doc = synthetic_tracked_page_ranges_doc();
+    let mut first = Paragraph::new();
+    first.insert_object(0, InlineObject::FieldStart { instr: "QUOTE".into(), locked: true, dirty: false }, &CharProps::default()).unwrap();
+    let mut last = Paragraph::new();
+    last.insert_object(0, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+    doc.body = vec![para_block(first), Block::Table(table_page_range()).into(), para_block(last)];
+    assert!(!doc.has_unbalanced_field_ranges());
+    let table = doc.body[1].clone();
+    let mut s = Session::new(doc);
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(s.doc.body[1], table);
+}
+
+#[test]
+fn page_ranges_respect_table_row_and_cell_content_locks() {
+    use wordcraft_doc::{ContentControl, ControlKind, ControlLock};
+    for level in ["editable", "table", "row", "cell"] {
+        let mut doc = synthetic_tracked_page_ranges_doc();
+        let mut t = table_page_range();
+        let wrap = match level {
+            "row" => &mut t.rows[0].controls,
+            "cell" => &mut t.rows[0].cells[0].controls,
+            _ => &mut t.controls,
+        };
+        let mut control = ContentControl::new(ControlKind::RichText);
+        if level != "editable" {
+            control.lock = ControlLock::ContentLocked;
+        }
+        wrap.open.push(control);
+        wrap.close = 1;
+        doc.body[1] = Block::Table(t).into();
+        let mut s = Session::new(doc);
+        s.run("references.updateFields", &json!({})).unwrap();
+        let p = s.doc.para(StoryRef::Body, &Path(vec![1, 0, 0, 0])).unwrap();
+        assert_eq!(p.plain_text(), if level == "editable" { "1" } else { "89" }, "{level}");
+    }
+}
+
+#[test]
+fn page_ranges_use_the_paragraphs_continuous_section_format() {
+    let mut doc = synthetic_tracked_page_ranges_doc();
+    let mut first = Paragraph::new();
+    first.section = Some(Box::default());
+    let mut second = Paragraph::new();
+    append_tracked_page_range(&mut second, "PAGE", false, 0, 1);
+    doc.body = vec![para_block(first), para_block(second)];
+    doc.last_section.start = wordcraft_doc::section::SectionStart::Continuous;
+    doc.last_section.page_num_format = NumFormat::LowerRoman;
+    let mut s = Session::new(doc);
+    assert_eq!(s.page_layout().pages.len(), 1);
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().plain_text(), "i");
+}
+
+#[test]
+fn page_ranges_leave_formulas_named_like_page_fields_alone() {
+    let mut doc = synthetic_tracked_page_ranges_doc();
+    let mut p = Paragraph::new();
+    append_tracked_page_range(&mut p, " =PAGE", false, 0, 1);
+    append_tracked_page_range(&mut p, "=NUMPAGES", false, 0, 1);
+    doc.body[0] = para_block(p.clone());
+    let mut s = Session::new(doc);
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap(), &p);
+}
+
+#[test]
+fn page_ranges_follow_repagination_when_a_long_stale_result_shrinks() {
+    let mut doc = synthetic_tracked_page_ranges_doc();
+    let mut first = Paragraph::new();
+    append_tracked_page_range(&mut first, "NUMPAGES", false, 0, 1);
+    first.insert_text(OBJ.len_utf8() + 1, &"9 ".repeat(4000), &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    let mut second = Paragraph::new();
+    append_tracked_page_range(&mut second, "PAGE", false, 0, 1);
+    doc.body = vec![para_block(first), para_block(second)];
+    let mut s = Session::new(doc);
+    assert!(s.page_layout().pages.len() > 1);
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(s.page_layout().pages.len(), 1);
+    for block in [0, 1] {
+        assert_eq!(s.doc.para_at(&Pos::body(block, 0)).unwrap().plain_text(), "1");
+    }
+}
