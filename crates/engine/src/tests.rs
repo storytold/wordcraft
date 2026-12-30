@@ -15792,6 +15792,61 @@ fn spacing_toggles_read_the_spacing_the_table_style_gives() {
     assert_eq!(shown(&s).space_after, 0.0, "the second click removes it");
 }
 
+#[test]
+fn align_left_keeps_an_ltr_paragraph_left_in_an_rtl_table() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    run(&mut s, "table.newStyle", json!({"name": "RTL table", "para": {"bidi": true}}));
+    let first = s.sel.focus.clone();
+    run(&mut s, "text.insert", json!({"text": "First\nSecond", "paragraphs": true}));
+    let second = Pos { off: 1, ..s.sel.focus.clone() };
+    run(&mut s, "caret.set", json!({"pos": first}));
+    run(&mut s, "styles.create", json!({"name": "LTR", "fromSelection": false}));
+    run(&mut s, "styles.modify", json!({"style": "LTR", "para": {"bidi": false}}));
+
+    run(&mut s, "select.range", json!({"anchor": first, "focus": second}));
+    run(&mut s, "para.align", json!({"value": "left"}));
+    assert_eq!(s.doc.para_at(&first).unwrap().props.align, Some(wordcraft_doc::Align::Left));
+}
+
+#[test]
+fn a_left_aligned_table_header_centres_on_the_first_click() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 1}));
+    run(&mut s, "text.insert", json!({"text": "Heading"}));
+    run(&mut s, "table.look", json!({"headerRow": true}));
+    run(&mut s, "table.newStyle", json!({"name": "Left header", "para": {"align": "center"}, "firstRow": {"align": "left"}}));
+
+    run(&mut s, "para.alignCenter", json!({}));
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props.align, Some(wordcraft_doc::Align::Center));
+}
+
+#[test]
+fn selection_ending_just_after_a_table_reads_the_cells_spacing() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    let cell = s.sel.focus.clone();
+    run(&mut s, "text.insert", json!({"text": "Cell"}));
+    run(&mut s, "table.newStyle", json!({"name": "Spaced", "para": {"spaceBeforeLines": 1, "spaceAfterAuto": true}}));
+
+    run(&mut s, "select.range", json!({"anchor": cell, "focus": Pos::body(1, 0)}));
+    let p = cmd::para::selection_para(&s);
+    assert!(p.space_before > 0.0 && p.space_lines[0] > 0.0 && p.after_auto);
+}
+
+#[test]
+fn remove_space_after_closes_the_gaps_of_text_selected_with_a_table() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Text"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+    let text = s.doc.body[0].as_para().unwrap();
+    assert_eq!(s.doc.styles.resolve_para(&text.props).space_after, 0.0);
+}
+
 /// Spacing in lines (`w:beforeLines`, from WPS Office and East Asian Word files) wins over the
 /// points, so setting the space in points cancels it (`Some(0.0)`, which also beats lines
 /// inherited from the style), as Word does; spacing in lines left alone is kept.
