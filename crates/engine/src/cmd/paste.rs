@@ -879,9 +879,7 @@ pub(crate) fn unlink_sections(blocks: &mut [Block]) {
     for b in blocks {
         each_para(b, 0, &mut |p| {
             if let Some(sec) = p.section.as_deref_mut() {
-                sec.headers = Default::default();
-                sec.footers = Default::default();
-                sec.title_page = false;
+                sec.unlink_stories();
             }
         });
     }

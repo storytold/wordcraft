@@ -454,8 +454,10 @@ impl ClipHistory {
         if bytes > CLIP_ITEM_BYTES || f.blocks.is_empty() {
             return;
         }
-        // Copying the same thing again doesn't add a second item.
-        if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f) {
+        // A second copy of the same content replaces the first: a section can have the same
+        // part numbers but now link to different stories. The stamps aren't document content.
+        if let Some(first) = self.items.first_mut().filter(|i| i.text == text && i.fragment == *f) {
+            first.fragment = f.clone();
             return;
         }
         self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes });

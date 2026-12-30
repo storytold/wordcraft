@@ -1,5 +1,5 @@
 use super::block::{Block, Blocks, BoxBudget};
-use super::compare::{para_block, same_blocks, same_bytes, same_glossary, same_parts};
+use super::compare::{para_block, same_blocks, same_bytes, same_parts};
 use super::error::{DocError, Result};
 use super::parts::{MAX_LINKED_BOXES, NoteSeparators, Part, PartKind, PermRange, TextBody, free_id};
 use super::position::{Path, Pos, StoryRef};
@@ -66,6 +66,7 @@ impl Document {
             body: vec![para_block(Paragraph::new())],
             last_section: SectionProps::default(),
             parts: BTreeMap::new(),
+            section_links: section::SectionLinks::new(),
             styles: Arc::new(StyleSheet::builtin()),
             numbering: Arc::default(),
             comments: BTreeMap::new(),
@@ -158,7 +159,8 @@ impl Document {
             endnote_separators,
             media,
             passthrough,
-            glossary,
+            glossary: _,
+            section_links: _,
             media_index: _,
             kept: _,
             missing_pictures: _,
@@ -181,7 +183,8 @@ impl Document {
             endnote_separators: other_endnotes,
             media: other_media,
             passthrough: other_passthrough,
-            glossary: other_glossary,
+            glossary: _,
+            section_links: _,
             media_index: _,
             kept: _,
             missing_pictures: _,
@@ -203,8 +206,32 @@ impl Document {
             && endnote_separators == other_endnotes
             && same_bytes(media, other_media)
             && same_bytes(passthrough, other_passthrough)
-            && same_glossary(glossary, other_glossary)
+            && self.same_glossary(other)
             && compare_hf == other_compare_hf
+    }
+
+    /// Native files have part numbers but no creation stamps. Save what the entry would
+    /// insert now, without changing the entry that Undo can make local again.
+    pub(crate) fn saved_glossary(&self) -> Vec<crate::BuildingBlock> {
+        let mut glossary = self.glossary.clone();
+        for block in glossary.iter_mut().flat_map(|entry| &mut entry.blocks) {
+            *block = self.glossary_block(block);
+        }
+        glossary
+    }
+
+    pub(crate) fn glossary_block(&self, block: &Arc<Block>) -> Arc<Block> {
+        let mut copy = block.clone();
+        if let Some(section) = block.as_para().and_then(|p| p.section.as_ref()) {
+            let mut live = section.clone();
+            live.paste_links(self);
+            if live != *section
+                && let Block::Para(p) = Arc::make_mut(&mut copy)
+            {
+                p.section = Some(live);
+            }
+        }
+        copy
     }
 
     pub fn story(&self, s: StoryRef) -> Option<&Blocks> {
@@ -493,8 +520,17 @@ impl Document {
         if part.blocks.is_empty() {
             part.blocks.push(para_block(Paragraph::new()));
         }
-        self.parts.insert(id, part);
+        self.insert_part(id, part);
         Ok(id)
+    }
+
+    /// Insert a new story at an id the caller has chosen, as for each letter in a merge.
+    /// Editing a story in place, unlike reusing its id, keeps copied breaks linked to it.
+    pub fn insert_part(&mut self, id: u32, part: Part) {
+        if matches!(part.kind, PartKind::Header | PartKind::Footer) {
+            self.section_links.record_creation(id);
+        }
+        self.parts.insert(id, part);
     }
 
     /// Count words like Word's status bar ([`crate::count_words`], plus generated numbered-list labels).

@@ -467,7 +467,7 @@ pub(crate) fn outside_unchanged(before: &Document, after: &Document, author: &st
         && before.settings == after.settings
         && before.core == after.core
         && before.custom_props == after.custom_props
-        && before.glossary == after.glossary
+        && before.same_glossary(after)
         && comments_unchanged(before, after)
         && lists_unchanged(before, after)
         && sources_unchanged(before, after)

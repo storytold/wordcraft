@@ -1660,10 +1660,17 @@ impl Document {
         self.with_link_marks(Fragment::new(blocks, parts, media))
     }
 
-    /// `f`, built from this document's stories, with its boxes and the boxes they link to marked,
-    /// and the boxes that link to them noted, so a paste can tell them from later boxes given the
-    /// same ids and keep a cut box's links (#10051); [`Document::copy_range`] marks its own.
+    /// `f`, built from this document's stories, with its section links and linked boxes marked.
+    /// A paste can tell them from later stories given the same ids, and keep a cut box's links
+    /// (#10051); [`Document::copy_range`] marks its own.
     pub fn with_link_marks(&self, mut f: Fragment) -> Fragment {
+        for block in &mut f.blocks {
+            if let Block::Para(p) = block
+                && let Some(section) = p.section.as_deref_mut()
+            {
+                section.copy_links(self);
+            }
+        }
         let targets: Vec<u32> = f.parts.values().filter_map(|p| p.body.next).collect();
         for id in f.parts.keys().copied().chain(targets) {
             if let Some(mark) = link_mark(self, id) {
@@ -2494,7 +2501,12 @@ impl Document {
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
         let mut blocks = Vec::with_capacity(frag.blocks.len());
-        for b in frag.blocks.iter().cloned() {
+        for mut b in frag.blocks.iter().cloned() {
+            if let Block::Para(p) = &mut b
+                && let Some(section) = p.section.as_deref_mut()
+            {
+                section.paste_links(self);
+            }
             fit_tables(b, room, &mut blocks);
         }
         if blocks.is_empty() {

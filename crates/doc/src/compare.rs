@@ -1,6 +1,6 @@
 use super::block::{Block, Blocks};
 use super::parts::Part;
-use super::{Arc, BTreeMap, BuildingBlock, Cell, Paragraph, Row, Table};
+use super::{Arc, BTreeMap, BuildingBlock, Cell, Document, Paragraph, Row, Table};
 
 pub fn para_block(p: Paragraph) -> Arc<Block> {
     Arc::new(Block::Para(p))
@@ -47,10 +47,10 @@ fn same_row(a: &Row, b: &Row) -> bool {
         })
 }
 
-/// The same building blocks, their content compared by address first.
-pub(crate) fn same_glossary(a: &[BuildingBlock], b: &[BuildingBlock]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
+impl Document {
+    /// The same building blocks, including the links that each would insert in its document.
+    pub fn same_glossary(&self, other: &Self) -> bool {
+        let same_entry = |(x, y): (&BuildingBlock, &BuildingBlock)| {
             let BuildingBlock { name, gallery, category, description, guid, style, types, behaviors, blocks } = x;
             let BuildingBlock {
                 name: other_name,
@@ -71,8 +71,17 @@ pub(crate) fn same_glossary(a: &[BuildingBlock], b: &[BuildingBlock]) -> bool {
                 && style == other_style
                 && types == other_types
                 && behaviors == other_behaviors
-                && same_blocks(blocks, other_blocks)
-        })
+                && blocks.len() == other_blocks.len()
+                && blocks.iter().zip(other_blocks).all(|(x, y)| {
+                    // Even a shared break can lose a link if only one document replaced the story.
+                    if Arc::ptr_eq(x, y) && x.as_para().is_none_or(|p| p.section.is_none()) {
+                        return true;
+                    }
+                    same_block(&self.glossary_block(x), &other.glossary_block(y))
+                })
+        };
+        self.glossary.len() == other.glossary.len() && self.glossary.iter().zip(&other.glossary).all(same_entry)
+    }
 }
 
 /// The same parts: the same keys, and each part the same.

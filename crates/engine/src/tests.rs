@@ -2899,6 +2899,211 @@ fn quick_parts_keep_section_references_only_in_the_source_document() {
 }
 
 #[test]
+fn a_saved_break_keeps_only_live_links_after_native_reopen() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("AB"));
+    select(&mut s, (0, 1), (0, 1));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "insert.footer", json!({"text": "Local"}));
+    select(&mut s, (0, 0), (0, 0));
+    let old = run(&mut s, "insert.createHeader", json!({}));
+    select(&mut s, (0, 0), (1, 0));
+    run(&mut s, "insert.quickParts", json!({"save": "Opening", "in": "document"}));
+    run(&mut s, "insert.closeHeader", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    assert_eq!(run(&mut s, "insert.header", json!({"text": "Later"}))["story"], old["story"]);
+    run(&mut s, "insert.closeHeader", json!({}));
+
+    let bytes = crate::io::save_bytes("parts.json", &s.doc).unwrap();
+    let mut back = Session::new(crate::io::open_bytes("parts.json", &bytes).unwrap());
+    run(&mut back, "caret.docEnd", json!({}));
+    run(&mut back, "insert.quickParts", json!({"insert": "Opening"}));
+    let sections = back.doc.sections();
+    assert_eq!(sections[1].1.headers.default, None);
+    assert_eq!(sections[1].1.footers.default, sections[0].1.footers.default);
+    assert_eq!(back.layout().pages[1].header_story, None);
+}
+
+#[test]
+fn a_saved_break_in_a_merged_letter_inherits_that_recipients_header() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("ABC"));
+    for block in [0, 1] {
+        select(&mut s, (block, 1), (block, 1));
+        run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    }
+    run(&mut s, "mailings.recipients", json!({"rows": [{"Name": "Alpha"}, {"Name": "Beta"}]}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "insert.header", json!({"text": ""}));
+    run(&mut s, "mailings.insertField", json!({"field": "Name"}));
+    run(&mut s, "insert.closeHeader", json!({}));
+    select(&mut s, (1, 0), (1, 0));
+    run(&mut s, "insert.createHeader", json!({}));
+    select(&mut s, (1, 0), (2, 0));
+    run(&mut s, "insert.quickParts", json!({"save": "Middle", "in": "document"}));
+    run(&mut s, "insert.closeHeader", json!({}));
+    run(&mut s, "mailings.finish", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.quickParts", json!({"insert": "Middle"}));
+    let story = s.layout().pages[5].header_story.unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Part(story)), "Beta");
+}
+
+// Saving the same selection again would link Opening to Later instead of inheriting.
+fn saved_break_with_replaced_header() -> (Session, serde_json::Value) {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("AB"));
+    select(&mut s, (0, 1), (0, 1));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    let header = |s: &mut Session, text: &str| {
+        run(s, "caret.docStart", json!({}));
+        run(s, "insert.header", json!({"text": text}));
+        run(s, "insert.closeHeader", json!({}));
+        select(s, (0, 0), (1, 0));
+    };
+    let save = json!({"save": "Opening", "in": "document"});
+    header(&mut s, "Old");
+    run(&mut s, "insert.quickParts", save.clone());
+    run(&mut s, "file.inspect", json!({"remove": ["headers"]}));
+    header(&mut s, "Later");
+    (s, save)
+}
+
+#[test]
+fn a_saved_break_cannot_be_relinked_in_a_read_only_document() {
+    let (mut s, save) = saved_break_with_replaced_header();
+    select(&mut s, (1, 0), (1, 1));
+    run(&mut s, "review.restrict", json!({"exception": "add"}));
+    run(&mut s, "review.restrict", json!({"mode": "readOnly"}));
+    select(&mut s, (0, 0), (1, 0));
+    assert!(matches!(s.run("insert.quickParts", &save), Err(crate::CmdError::Disabled(_))));
+
+    run(&mut s, "review.restrict", json!({"stop": true}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.quickParts", json!({"insert": "Opening"}));
+    assert_eq!(s.doc.sections()[1].1.headers.default, None, "Opening must still inherit");
+}
+
+#[test]
+fn a_saved_break_linked_to_a_replacement_header_is_an_undoable_edit() {
+    let (mut s, save) = saved_break_with_replaced_header();
+    s.dirty = false;
+    run(&mut s, "insert.quickParts", save.clone());
+    assert!(s.dirty);
+    let depth = s.undo_depth();
+    run(&mut s, "insert.quickParts", save);
+    assert_eq!(s.undo_depth(), depth, "repeating the save is not an edit");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.quickParts", json!({"insert": "Opening"}));
+    let sections = s.doc.sections();
+    let header = sections[0].1.headers.default.unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Part(header)), "Later");
+    assert_eq!(sections[1].1.headers.default, None, "Undo restored the old entry, not a link to Later");
+}
+
+#[test]
+fn a_saved_break_inherits_in_place_of_a_removed_header_but_keeps_its_footer() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("OneTwoEnd"));
+    for block in [0, 1] {
+        select(&mut s, (block, 3), (block, 3));
+        run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    }
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "insert.header", json!({"text": "Previous"}));
+    select(&mut s, (1, 0), (1, 0));
+    run(&mut s, "insert.footer", json!({"text": "Before"}));
+    select(&mut s, (1, 0), (1, 0));
+    run(&mut s, "insert.createHeader", json!({}));
+    select(&mut s, (1, 0), (2, 0));
+    run(&mut s, "insert.quickParts", json!({"save": "Middle"}));
+    run(&mut s, "insert.closeHeader", json!({})); // Discard the unwritten header.
+    select(&mut s, (1, 0), (1, 0));
+    run(&mut s, "insert.footer", json!({"text": "Local"}));
+    run(&mut s, "insert.closeHeader", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.quickParts", json!({"insert": "Middle"}));
+
+    let check = |s: &mut Session| {
+        let page = &s.layout().pages[2];
+        let story = |id| s.doc.plain_text(StoryRef::Part(id));
+        assert_eq!(page.header_story.map(story).as_deref(), Some("Previous"));
+        assert_eq!(page.footer_story.map(story).as_deref(), Some("Local"));
+        let sections = s.doc.sections();
+        assert_eq!(sections[2].1.headers.default, None);
+        assert_eq!(sections[2].1.footers.default, sections[1].1.footers.default);
+    };
+    check(&mut s);
+    // Save with a new, unwritten header open in the last section.
+    run(&mut s, "insert.createHeader", json!({}));
+    let saved = cmd::insert::saved_copy(&s).unwrap();
+    let bytes = wordcraft_docx::write(&saved).unwrap();
+    check(&mut Session::new(wordcraft_docx::read(&bytes).unwrap()));
+}
+
+#[test]
+fn a_saved_break_does_not_follow_a_reused_story_number() {
+    for command in ["insert.header", "insert.footer"] {
+        let mut s = Session::new(reusable_section("Original"));
+        let header = s.doc.sections()[0].1.headers.first.unwrap();
+        select(&mut s, (0, 0), (1, 0));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "file.inspect", json!({"remove": ["headers"]}));
+        run(&mut s, "caret.docEnd", json!({}));
+        assert_eq!(run(&mut s, command, json!({"text": "Later"}))["story"], header);
+        run(&mut s, "insert.closeHeader", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteClipboardItem", json!({"index": 0}));
+        let pasted = s.doc.sections()[1].1;
+        assert!(pasted.title_page);
+        assert_eq!((pasted.headers, pasted.footers), Default::default());
+        assert_eq!(s.layout().pages.iter().find(|p| p.section == 1).unwrap().header_story, None);
+    }
+}
+
+#[test]
+fn a_saved_break_cannot_restore_a_foreign_first_page_on_reject() {
+    let mut s = Session::new(reusable_section("Source"));
+    run(&mut s, "review.trackingOptions", json!({"trackFormatting": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "layout.orientation", json!({"value": "landscape"}));
+    select(&mut s, (0, 6), (1, 0));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(wordcraft_doc::Document::from_text("HeadAB"));
+    run(&mut s, "insert.header", json!({"text": "Header"}));
+    run(&mut s, "insert.footer", json!({"text": "Footer"}));
+    select(&mut s, (0, 4), (0, 4));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    select(&mut s, (1, 1), (1, 1));
+    run(&mut s, "edit.paste", json!({}));
+    assert!(s.doc.sections()[1].1.landscape);
+    select(&mut s, (1, 1), (2, 0));
+    run(&mut s, "review.reject", json!({}));
+    assert!(!s.doc.sections()[1].1.landscape);
+    let layout = s.layout();
+    let previous = &layout.pages[0];
+    let page = layout.pages.iter().find(|p| p.section == 1).unwrap();
+    assert!(previous.header_story.is_some() && previous.footer_story.is_some());
+    assert_eq!((page.header_story, page.footer_story), (previous.header_story, previous.footer_story));
+}
+
+#[test]
+fn a_saved_break_with_only_a_foreign_first_page_change_still_tracks_the_inserted_mark() {
+    let mut s = Session::new(reusable_section("Source"));
+    run(&mut s, "review.trackingOptions", json!({"trackFormatting": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "layout.differentFirstPage", json!({"value": false}));
+    select(&mut s, (0, 6), (1, 0));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(wordcraft_doc::Document::from_text("AB"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    select(&mut s, (0, 1), (0, 1));
+    run(&mut s, "edit.paste", json!({}));
+    let changes = run(&mut s, "review.changes", json!({}));
+    assert_eq!(changes.as_array().unwrap().len(), 1);
+    assert_eq!(changes[0]["kind"], "insert");
+    assert_eq!(changes[0]["text"], "\n");
+}
+
+#[test]
 fn spike_keeps_section_references_per_piece_in_either_document() {
     let mut s = Session::new(reusable_section("One"));
     let first = s.document_id();

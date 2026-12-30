@@ -1,8 +1,11 @@
 //! Section properties: page setup, columns, headers/footers, page numbering.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::props::Borders;
+use crate::{Document, PartKind};
 
 /// How a section's text sits on its pages, top to bottom (`w:vAlign`, ECMA-376 §17.6.23,
 /// ST_VerticalJc). Table cells and text boxes use [`crate::props::VAlign`], which has no
@@ -650,6 +653,32 @@ pub struct HeaderSet {
     pub even: Option<u32>,
 }
 
+/// A copy can outlive a header, or even the part table (Compare with another original).
+/// Clones, edits and undo keep these stamps. Loading starts a new table: its glossary and
+/// parts agree without stamps, and only stories created afterwards need individual ones.
+/// Like the paragraph change counters, these are not document content.
+#[derive(Clone, Debug, Default)]
+pub struct SectionLinks {
+    table: Option<u64>,
+    created: BTreeMap<u32, u64>,
+}
+
+impl PartialEq for SectionLinks {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl SectionLinks {
+    pub(crate) fn new() -> Self {
+        Self { table: Some(crate::para::next_rev()), ..Self::default() }
+    }
+
+    pub(crate) fn record_creation(&mut self, id: u32) {
+        self.created.insert(id, crate::para::next_rev());
+    }
+}
+
 /// A section's `title_page` as it was before Compare changed it (#5837).
 ///
 /// Carried on the section itself, so adding or removing section breaks keeps it with the section
@@ -812,6 +841,10 @@ pub struct SectionProps {
     pub columns: Columns,
     pub headers: HeaderSet,
     pub footers: HeaderSet,
+    /// On a copied break, the source of just these links. A glossary entry keeps the blocks
+    /// of the copy, not the enclosing fragment.
+    #[serde(skip)]
+    pub copied_links: SectionLinks,
     /// Different first page header/footer.
     pub title_page: bool,
     pub page_num_start: Option<u32>,
@@ -886,6 +919,7 @@ impl Default for SectionProps {
             columns: Columns::default(),
             headers: HeaderSet::default(),
             footers: HeaderSet::default(),
+            copied_links: SectionLinks::default(),
             title_page: false,
             page_num_start: None,
             page_num_format: NumFormat::Decimal,
@@ -922,6 +956,54 @@ fn is_horizontal(d: &crate::props::TextDirection) -> bool {
 }
 
 impl SectionProps {
+    fn retain_links(&mut self, doc: &Document, mut keep: impl FnMut(u32) -> bool) {
+        for (set, kind) in [(&mut self.headers, PartKind::Header), (&mut self.footers, PartKind::Footer)] {
+            for slot in [&mut set.default, &mut set.first, &mut set.even] {
+                *slot = slot.filter(|&id| doc.parts.get(&id).is_some_and(|p| p.kind == kind) && keep(id));
+            }
+        }
+    }
+
+    pub(crate) fn copy_links(&mut self, doc: &Document) {
+        let mut links = SectionLinks { table: doc.section_links.table, ..Default::default() };
+        self.retain_links(doc, |id| {
+            if let Some(&stamp) = doc.section_links.created.get(&id) {
+                links.created.insert(id, stamp);
+            }
+            true
+        });
+        self.copied_links = links;
+    }
+
+    pub(crate) fn paste_links(&mut self, doc: &Document) {
+        let links = std::mem::take(&mut self.copied_links);
+        if links.table.is_some() && links.table != doc.section_links.table {
+            self.unlink_stories();
+        } else {
+            self.retain_links(doc, |id| links.created.get(&id) == doc.section_links.created.get(&id));
+        }
+    }
+
+    fn clear_stories(&mut self) {
+        self.headers = HeaderSet::default();
+        self.footers = HeaderSet::default();
+        self.copied_links = SectionLinks::default();
+        self.title_page = false;
+        self.compare_title_page = CompareTitlePage::default();
+    }
+
+    /// A foreign break inherits here. Reject must not restore the source's different first page,
+    /// and a change to just that setting no longer changes anything.
+    pub fn unlink_stories(&mut self) {
+        self.clear_stories();
+        if let Some(mut change) = self.fmt_change.take() {
+            change.old.clear_stories();
+            if change.old != *self {
+                self.fmt_change = Some(change);
+            }
+        }
+    }
+
     /// Join the section before this one into it, as when the break between them is deleted:
     /// this section's setup stays, as in Word, and the headers and footers it leaves out (linked
     /// to the previous section) are taken from `before`, so its text keeps showing them.

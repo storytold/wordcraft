@@ -321,7 +321,6 @@ pub(crate) fn json_depth(bytes: &[u8]) -> usize {
 
 /// A native `.json` document, nested at most [`NATIVE_MAX_DEPTH`] deep.
 fn read_native(bytes: &[u8]) -> Result<Document, String> {
-    use serde::Deserialize;
     if json_depth(bytes) > NATIVE_MAX_DEPTH {
         return Err(format!("nested more than {NATIVE_MAX_DEPTH} levels deep"));
     }
