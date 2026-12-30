@@ -436,9 +436,10 @@ impl<'e> Breaker<'e> {
             LevelSuffix::Tab if lab.width <= 0.01 && (end - self.rp.indent_left).abs() <= 0.01 => end,
             LevelSuffix::Tab => {
                 let t = next_tab(end, &self.rp.tabs, self.default_tab, self.hanging_at, self.tab_origin).pos;
-                // The level's own tab stop after the number, when it comes first.
+                // The level's own tab stop after the number: the text after the label goes to
+                // it, ahead of any other stop between (#12641).
                 match self.level.and_then(|l| l.tab).filter(|p| p.is_finite() && *p > end + 0.01) {
-                    Some(p) if p < t => p,
+                    Some(p) => p,
                     _ => t,
                 }
             }

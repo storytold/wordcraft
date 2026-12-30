@@ -6,6 +6,7 @@ mod drop_cap;
 mod empty_paragraph_merge;
 mod find_validation;
 mod leading_tabs;
+mod list_num_tab;
 mod macro_packages;
 mod odt_charts;
 mod odt_fields;
