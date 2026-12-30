@@ -17,5 +17,6 @@ thiserror = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
+wordcraft-doc = { workspace = true, features = ["test-support"] }
 wordcraft-docx = { workspace = true }
 proptest = { workspace = true }

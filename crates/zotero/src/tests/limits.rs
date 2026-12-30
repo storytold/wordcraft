@@ -22,6 +22,23 @@ fn objects_para(objects: Vec<InlineObject>) -> Paragraph {
     p
 }
 
+#[test]
+fn note_reference_lookup_steps_grow_linearly() {
+    let lookup = |n: u32| {
+        let refs = (1..=n).map(|id| InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() }).collect();
+        let mut doc = Document::from_text("");
+        doc.body = vec![para_block(objects_para(refs))];
+        let session = Session::new(doc);
+        wordcraft_doc::work::count(|| {
+            let at = crate::bridge::note_ref_pos(&session, n).expect("last note reference");
+            assert_eq!(at.off, (n as usize - 1) * OBJ.len_utf8());
+        })
+    };
+    let small = lookup(16);
+    let large = lookup(32);
+    assert!(small >= 16 && large > small && large <= 2 * small, "16 notes: {small} steps; 32 notes: {large} steps");
+}
+
 /// `n` empty Zotero citation fields in a row.
 fn citations(n: usize) -> Vec<InlineObject> {
     (0..n).flat_map(|_| [InlineObject::FieldStart { instr: CITE.into(), locked: false, dirty: false }, InlineObject::FieldEnd]).collect()
