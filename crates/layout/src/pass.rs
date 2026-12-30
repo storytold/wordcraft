@@ -535,6 +535,14 @@ fn finish_pages(pb: PageBuilder, doc: &Document, sections: &[(usize, &SectionPro
     // margin when the next one starts.
     pb.finish_page();
     let last_block = doc.body.len().saturating_sub(1);
+    // A final manual break keeps its paragraph mark on the preceding page (#6432).
+    // Only take back the page it started if no endnote or continued footnote used it.
+    if !web
+        && pb.pages.last().is_some_and(|page| page.first_block == last_block)
+        && doc.body.last().and_then(|b| b.as_para()).is_some_and(|p| p.section.is_none())
+    {
+        pb.take_back_break_page();
+    }
     for _ in 0..MAX_NOTE_PAGES {
         if pb.carry.is_empty() {
             break;

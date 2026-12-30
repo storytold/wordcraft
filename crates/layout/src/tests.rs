@@ -2168,8 +2168,30 @@ fn page_break_char_starts_new_page() {
     crate::test_fonts();
     let mut d = Document::from_text("one");
     d.insert_text(&Pos::body(0, 3), "\u{000C}", &Default::default()).unwrap();
+    // With only its own paragraph mark after it the break has no text to move (#6432).
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 1);
+    assert_eq!(l.page_of(&Pos::body(0, 4)), Some(0));
+
+    d.insert_text(&Pos::body(0, 4), "two", &Default::default()).unwrap();
     let l = lay(&d);
     assert_eq!(l.pages.len(), 2);
+    assert_eq!(l.page_of(&Pos::body(0, 1)), Some(0));
+    assert_eq!(l.page_of(&Pos::body(0, 5)), Some(1));
+}
+
+#[test]
+fn only_the_unused_page_after_the_last_break_is_omitted() {
+    crate::test_fonts();
+    for (text, pages) in [("one\u{c}\u{c}", 2), ("one\n\u{c}\n\u{c}", 2), ("one\n\u{c}\n\u{c}\n", 3)] {
+        assert_eq!(lay(&Document::from_text(text)).pages.len(), pages, "{text:?}");
+    }
+    let mut d = Document::from_text("one\u{c}");
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::default());
+    assert_eq!(lay(&d).pages.len(), 2, "the next section still starts a page");
+    let mut d = Document::from_text("one\n");
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+    assert_eq!(lay(&d).pages.len(), 2, "a paragraph with page break before keeps its page");
 }
 
 /// Legacy form fields are drawn as Word draws them: a check box is a square as tall as the text's
