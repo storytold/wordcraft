@@ -2003,3 +2003,107 @@ fn clicking_and_dragging_inside_a_canvas_works_on_its_members() {
     let is_box = matches!(story, StoryRef::Part(id) if h.state().session.doc.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox));
     assert!(is_box, "the caret is in the text box's text: {story:?}");
 }
+
+/// #12681: dragging a selected floating text box along its border between the resize handles
+/// (including directly on the border line and just outside it within the grab band) moves the
+/// box instead of resizing it via `TransformBox`'s side band, while the resize handles still
+/// resize and the interior still selects text.
+#[test]
+fn dragging_a_selected_text_box_along_its_border_moves_it() {
+    use crate::table_resize::tests::{H, button, steps};
+    use egui::Event;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    a.run("insert.textBox", json!({"text": "Move or resize", "width": 160, "height": 60})).unwrap();
+    let bx = a.session.layout().find_object(0, |o| o.text_box.is_some()).expect("the box");
+    let pos = bx.pos();
+    let end = Pos { off: bx.off + OBJ.len_utf8(), ..pos.clone() };
+    a.run("select.range", json!({"anchor": pos, "focus": end})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "inFrontOfText"})).unwrap();
+    a.run("arrange.bounds", json!({"page": 0, "x": 150, "y": 200})).unwrap();
+
+    let mut h: H = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+
+    let box_rect = |h: &mut H| h.state_mut().session.layout().object(&pos, 0).expect("laid out").rect;
+    let drag = |h: &mut H, x: f32, y: f32, by: egui::Vec2| {
+        let from = crate::canvas::page_to_screen(h.state_mut(), 0, x, y).expect("on screen");
+        let to = from + by;
+        h.event(Event::PointerMoved(from));
+        button(h, from, true);
+        h.step();
+        for k in 1..=4 {
+            h.event(Event::PointerMoved(from + by * (k as f32 / 4.0)));
+            h.step();
+        }
+        let gestures = (h.state().canvas.object_gesture().is_some(), h.state().canvas.frame_gesture());
+        button(h, to, false);
+        steps(h, 3);
+        gestures
+    };
+
+    // Dragging on the top border line (dy = 0) and just outside it (dy = -2.0 pt) away from the
+    // corner and midpoint handles moves the text box without changing its size, and does the same
+    // on the side/bottom borders.
+    for (label, dx, dy) in [("top line", 0.25, 0.0f32), ("top outer", 0.25, -2.0), ("bottom outer", 0.75, 2.0)] {
+        let before = box_rect(&mut h);
+        let x = before.x + before.w * dx;
+        let y = if dy >= 0.0 && label.starts_with("bottom") { before.bottom() + dy } else { before.y + dy };
+        let hover = crate::canvas::page_to_screen(h.state_mut(), 0, x, y).expect("on screen");
+        h.event(Event::PointerMoved(hover));
+        steps(&mut h, 2);
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Move, "{label}: border hover shows Move cursor");
+        let (moved_gesture, frame_gesture) = drag(&mut h, x, y, egui::vec2(40.0, 30.0));
+        let after = box_rect(&mut h);
+        assert!(moved_gesture && !frame_gesture, "{label}: border drag uses ObjectGesture, not TransformBox");
+        assert!(after.x > before.x + 10.0 && after.y > before.y + 10.0, "{label}: box moved: {before:?} -> {after:?}");
+        assert!((after.w - before.w).abs() < 0.5 && (after.h - before.h).abs() < 0.5, "{label}: size kept: {before:?} -> {after:?}");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        steps(&mut h, 2);
+    }
+
+    // Dragging on a rotated text box's border between handles also moves it instead of resizing.
+    h.state_mut().run("arrange.rotation", json!({"degrees": 30.0})).unwrap();
+    steps(&mut h, 2);
+    let before = box_rect(&mut h);
+    let (cx, cy) = (before.x + before.w / 2.0, before.y + before.h / 2.0);
+    let (rx, ry) = wordcraft_geom::Spin::new(30.0, false, false).apply(cx, cy, before.x + before.w * 0.25, before.y - 2.0);
+    let (moved_gesture, frame_gesture) = drag(&mut h, rx, ry, egui::vec2(30.0, 20.0));
+    let after = box_rect(&mut h);
+    assert!(moved_gesture && !frame_gesture, "rotated border drag uses ObjectGesture, not TransformBox");
+    assert!(after.x > before.x + 10.0 && after.y > before.y + 10.0, "rotated box moved: {before:?} -> {after:?}");
+    assert!((after.w - before.w).abs() < 0.5 && (after.h - before.h).abs() < 0.5, "rotated box keeps size: {before:?} -> {after:?}");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    steps(&mut h, 2);
+
+    // Dragging outside the border grab band away from handles must not resize the box either.
+    let before = box_rect(&mut h);
+    let (_, frame_gesture) = drag(&mut h, before.x + before.w * 0.25, before.y - 7.0, egui::vec2(0.0, -30.0));
+    let after = box_rect(&mut h);
+    assert!(!frame_gesture, "outside grab band away from handles does not trigger TransformBox resize");
+    assert!((after.w - before.w).abs() < 0.5 && (after.h - before.h).abs() < 0.5, "outside grab band leaves size unchanged: {before:?} -> {after:?}");
+
+    // Re-select and confirm the top midpoint resize handle still resizes vertically.
+    h.state_mut().run("select.range", json!({"anchor": pos, "focus": end})).unwrap();
+    steps(&mut h, 2);
+    let before = box_rect(&mut h);
+    let (moved_gesture, frame_gesture) = drag(&mut h, before.x + before.w / 2.0, before.y, egui::vec2(0.0, 20.0));
+    let after = box_rect(&mut h);
+    assert!(!moved_gesture && frame_gesture, "top midpoint handle uses TransformBox");
+    assert!(after.h < before.h - 5.0, "top midpoint handle resizes height: {before:?} -> {after:?}");
+
+    // Inside the text box (past EDGE) still enters text selection rather than moving or resizing.
+    let before = box_rect(&mut h);
+    let (moved_gesture, frame_gesture) = drag(&mut h, before.x + before.w * 0.25, before.y + 15.0, egui::vec2(20.0, 0.0));
+    assert!(!moved_gesture && !frame_gesture, "interior selects text instead of moving or resizing");
+    assert!(matches!(h.state().session.sel.focus.story, StoryRef::Part(_)), "caret entered text box story");
+}

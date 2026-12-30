@@ -33,12 +33,12 @@ use craft::behavior::kurbo::{BezPath, Point, Rect as DocRect, Vec2};
 use craft::behavior::{Axis, CanvasView, Cursor, CursorIcon, GesturePhase, Input, Metrics, Sense};
 use craft::draw::ui::transform::{LineEnd, LineEnds, LineLook, RotateZone, TransformBox};
 use craft::keymap::Mods;
-use craft::pages::ui::{PageBody, PageSnap, PlacedPage};
+use craft::pages::ui::{PageBody, PageRegion, PageSnap, PlacedPage};
 use craft::ui::canvas::{ToolContext, ToolPointer};
 use craft::ui::canvas_controls::SelectionOutline;
 use craft::ui::contract::{Bind, Common, Component, Cx, MeasureCx, PaintUi, Props, Role, Show as _};
 use craft::ui::primitives::{Draw, PaintShape, StrokeWidth};
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
 use egui::{Color32, CornerRadius, Pos2, Rect, Ui};
 use serde_json::json;
@@ -1102,13 +1102,73 @@ fn drop(app: &mut WordApp, d: &ObjectGesture) {
     }
 }
 
-/// The corners of `o`'s frame in document space, clockwise from the top left, turned by its spin.
-fn box_quad(pp: &PlacedPage, view: &CanvasView, o: &ObjectHit) -> [Point; 4] {
+/// The corners of `o`'s frame in page points, clockwise from the top left, turned by its spin.
+fn page_quad(o: &ObjectHit) -> [Point; 4] {
     let r = o.rect;
     let (s, c) = f64::from(o.spin.deg).to_radians().sin_cos();
     let (cx, cy) = (f64::from(r.x + r.w / 2.0), f64::from(r.y + r.h / 2.0));
     let (hw, hh) = (f64::from(r.w / 2.0), f64::from(r.h / 2.0));
-    [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(dx, dy)| pp.to_doc(view, Point::new(cx + dx * c - dy * s, cy + dx * s + dy * c)))
+    [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(dx, dy)| Point::new(cx + dx * c - dy * s, cy + dx * s + dy * c))
+}
+
+/// The corners of `o`'s frame in document space, clockwise from the top left, turned by its spin.
+fn box_quad(pp: &PlacedPage, view: &CanvasView, o: &ObjectHit) -> [Point; 4] {
+    page_quad(o).map(|p| pp.to_doc(view, p))
+}
+
+/// The border bands between the resize handles of a selected text box: claimed as tool regions
+/// so dragging along the border (including its outer edge where `TransformBox` places `Edge(k)`
+/// side bands) moves the text box via [`ObjectGesture`] instead of resizing it (#12681).
+/// The 8 resize handles and the rotate handle remain clear for resizing and rotating.
+pub(crate) fn border_drag_regions(app: &WordApp, ui: &Ui, layout: &DocLayout, page_scale: f32, fitted: bool) -> Vec<PageRegion> {
+    if app.canvas.table_tool.is_some() || crate::crop::active(app).is_some() {
+        return Vec::new();
+    }
+    let Some((o, editing)) = active(app, layout) else { return Vec::new() };
+    if editing || o.text_box.is_none() || !selectable_story(app, o.story) || fixed(app, &o) || size_only(app, &o) || !movable(app, &o) {
+        return Vec::new();
+    }
+    let scale =
+        if fitted { app.canvas.shown.pages.iter().find(|p| p.page == o.page).map_or(page_scale, |p| p.scale as f32) } else { page_scale }.max(0.01);
+    let size = &Env::of(ui).tokens.size;
+    // Match `TransformBox`'s handle reach (`handle.md`) and side band (`1.375 * handle.md`) in screen points.
+    let handle_reach = size.handle.md;
+    let side_band = size.handle.md * 1.375;
+    let outer_screen = (side_band + 0.5).max(size.hit.target / 2.0 + 0.5);
+    let outer = f64::from(outer_screen / scale);
+    let inner = f64::from(1.0 / scale);
+    let handle_pt = f64::from(handle_reach / scale);
+    let band_pt = f64::from(side_band / scale);
+    let corners = page_quad(&o);
+    let mut regions = Vec::new();
+    for k in 0..4 {
+        let a = corners[k];
+        let b = corners[(k + 1) % 4];
+        let diff = b - a;
+        let len = diff.hypot();
+        if len <= 1e-3 {
+            continue;
+        }
+        let along = diff / len;
+        let out = Vec2::new(along.y, -along.x);
+        // Clamp inward depth to a quarter of the perpendicular box span so narrow boxes stay clear.
+        let across = if k % 2 == 0 { f64::from(o.rect.h) } else { f64::from(o.rect.w) };
+        let inward = inner.min((across * 0.25).max(0.0));
+        // Clear both the corner handle circle and `TransformBox`'s `corner_reach` strip along each end.
+        let corner_pad = handle_pt.max((len * 0.25).min(band_pt));
+        let mid_pad = handle_pt;
+        for (t0, t1) in [(corner_pad, len / 2.0 - mid_pad), (len / 2.0 + mid_pad, len - corner_pad)] {
+            if t1 <= t0 + 0.5 / f64::from(scale) {
+                continue;
+            }
+            let p0 = a + along * t0 - out * inward;
+            let p1 = a + along * t1 - out * inward;
+            let p2 = a + along * t1 + out * outer;
+            let p3 = a + along * t0 + out * outer;
+            regions.push(PageRegion::polygon(o.page, vec![p0, p1, p2, p3]));
+        }
+    }
+    regions
 }
 
 /// `l` page points as document units, along the page's x axis.
