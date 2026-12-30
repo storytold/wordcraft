@@ -513,13 +513,8 @@ fn show_placeholder(s: &mut Session, r: &ControlRange) -> Result<usize, CmdError
 pub fn after_replacement(s: &mut Session, a: &Pos, mut at: Pos) -> Result<Pos, CmdError> {
     let mut reached: Vec<ControlRange> = s.doc.control_ranges(a.story).into_iter().filter(|r| r.content_start() <= at && *a <= r.end).collect();
     for r in reached.iter().filter(|r| r.control.showing_placeholder && !r.is_empty()) {
-        let own = r.control.run_props.as_ref().map(|rp| content_props(&s.doc, rp));
-        let placeholder = placeholder_style_id(&s.doc);
-        s.doc.format_range(&r.content_start(), &r.end, &|p| match &own {
-            Some(own) => *p = own.clone(),
-            None if p.style.as_deref().is_some_and(|id| id == PLACEHOLDER_STYLE || id == placeholder) => p.style = None,
-            None => {}
-        })?;
+        let props = replacement_props(s, r);
+        s.doc.format_range(&r.content_start(), &r.end, &|p| *p = props.clone())?;
         if let Some(c) = s.doc.control_mut(&r.start) {
             c.showing_placeholder = false;
         }
@@ -1750,26 +1745,60 @@ mod editing_tests {
         }
     }
 
-    /// Replacing with nothing is deleting: the control it empties shows its placeholder, whether it
-    /// was the placeholder or content that went.
+    /// Replace All with nothing is deleting: the control it empties shows its placeholder, whether
+    /// it was the placeholder or content that went.
     #[test]
-    fn a_control_that_replace_empties_shows_its_placeholder() {
+    fn a_control_that_replace_all_empties_shows_its_placeholder() {
         let placeholder = name_field().1;
-        for command in ["edit.replaceAll", "edit.replace"] {
-            for content in [None, Some("cat")] {
-                let (mut s, _) = name_field();
-                if content.is_some() {
-                    run(&mut s, "text.insert", json!({"text": "cat"}));
-                }
-                let find = content.unwrap_or(&placeholder);
-                run(&mut s, "edit.find", json!({"text": find}));
-                run(&mut s, command, json!({"text": find, "with": ""}));
-                let r = s.doc.control_ranges(StoryRef::Body).remove(0);
-                assert!(r.control.showing_placeholder, "{command} {find}");
-                assert_eq!(text(&s), format!("Name: {placeholder}"), "{command} {find}");
-                type_at_its_end(&mut s);
-                assert_eq!(text(&s), "Name: !", "{command} {find}");
+        for content in [None, Some("cat")] {
+            let (mut s, _) = name_field();
+            if content.is_some() {
+                run(&mut s, "text.insert", json!({"text": "cat"}));
             }
+            let find = content.unwrap_or(&placeholder);
+            run(&mut s, "edit.replaceAll", json!({"text": find, "with": ""}));
+            let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+            assert!(r.control.showing_placeholder, "{find}");
+            assert_eq!(text(&s), format!("Name: {placeholder}"), "{find}");
+            type_at_its_end(&mut s);
+            assert_eq!(text(&s), "Name: !", "{find}");
+        }
+    }
+
+    /// Replace, one match at a time, comes to an end when it replaces a word of a placeholder with
+    /// nothing: the placeholder must not come back to be found again.
+    #[test]
+    fn replace_with_nothing_in_a_placeholder_runs_out_of_matches() {
+        let (mut s, placeholder) = name_field();
+        let word = placeholder.split(' ').next_back().unwrap();
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+        let mut remaining = serde_json::Value::Null;
+        for _ in 0..3 {
+            remaining = run(&mut s, "edit.replace", json!({"text": word, "with": ""}))["remaining"].clone();
+        }
+        assert_eq!(remaining, 0);
+    }
+
+    /// What Replace All leaves in place of a placeholder is formatted as text typed there is: in the
+    /// control's own run properties, else without the placeholder's style, also one that a producer
+    /// gave its own id and name.
+    #[test]
+    fn replace_all_over_a_localized_placeholder_takes_the_controls_formatting() {
+        use wordcraft_doc::props::CharProps;
+        use wordcraft_doc::styles::{Style, StyleKind};
+        let eingabe = CharProps { style: Some("Eingabe".into()), ..Default::default() };
+        for run_props in [None, Some(eingabe)] {
+            let (mut s, placeholder) = name_field();
+            for id in ["Platzhaltertext", "Eingabe"] {
+                let style = Style { id: id.into(), name: id.into(), kind: StyleKind::Character, ..Default::default() };
+                Arc::make_mut(&mut s.doc.styles).styles.push(style);
+            }
+            let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+            s.doc.format_range(&r.content_start(), &r.end, &|c| c.style = Some("Platzhaltertext".into())).unwrap();
+            s.doc.control_mut(&r.start).unwrap().run_props = run_props.clone();
+            run(&mut s, "edit.replaceAll", json!({"text": placeholder, "with": "NEW"}));
+            let style = s.doc.para_at(&r.start).unwrap().props_of_char(r.content_start().off).style.clone();
+            assert_eq!(style, run_props.and_then(|p| p.style));
         }
     }
 }

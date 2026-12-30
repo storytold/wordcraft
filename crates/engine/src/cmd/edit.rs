@@ -945,10 +945,6 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         let spanned = if !s.doc.settings.track_changes { capture_spanned_para_state(&s.doc, &f.a, &f.b) } else { Vec::new() };
         let parts_count = rep.split(['\r', '\u{2029}']).count();
         super::paste_text(s, &rep)?;
-        // Replacing with nothing is deleting: a control left empty shows its placeholder again.
-        if rep.is_empty() {
-            super::controls::restore_placeholder(s)?;
-        }
         restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned);
         if parts_count > 1 && spanned.len() > 1 {
             direct_new_paras(s, &f.a);
