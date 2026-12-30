@@ -5162,6 +5162,12 @@ fn reopen_docx(s: &Session) -> wordcraft_doc::Document {
     wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap()
 }
 
+/// Whether a row height is at least the 2 cm that turning a single-row cell gives an automatic row.
+/// In twips, as DOCX stores it, so that a round trip makes no difference.
+fn at_least_two_cm(height: Option<f32>) -> bool {
+    height.is_some_and(|h| wordcraft_geom::to_twips(h) >= wordcraft_geom::to_twips(2.0 * wordcraft_geom::PT_PER_CM))
+}
+
 #[test]
 fn table_text_direction_saves_room_for_a_label_and_wraps_long_text() {
     use wordcraft_doc::props::{HeightRule, TextDirection};
@@ -5171,7 +5177,7 @@ fn table_text_direction_saves_room_for_a_label_and_wraps_long_text() {
         let mut s = table_from(&format!("{label}\tStock\nSpare\t5"));
         run(&mut s, "table.textDirection", json!({}));
         let minimum = s.doc.body[0].as_table().unwrap().rows[0].props.height;
-        assert!(minimum.is_some_and(|h| h > 0.0), "{label}: {minimum:?}");
+        assert!(at_least_two_cm(minimum), "{label}: {minimum:?}");
         let back = reopen_docx(&s);
         let t = back.body.iter().find_map(|b| b.as_table()).unwrap();
         let row = &t.rows[0];
@@ -5207,7 +5213,7 @@ fn table_text_direction_changes_automatic_rows_with_the_selection_in_one_undo() 
             assert_eq!(row.props, old.props);
         } else {
             assert_eq!(row.props.height_rule, HeightRule::AtLeast);
-            assert!(row.props.height.is_some());
+            assert!(at_least_two_cm(row.props.height));
         }
     }
     run(&mut s, "edit.undo", json!({}));
@@ -5299,6 +5305,7 @@ fn table_text_direction_gives_saved_automatic_rows_a_minimum_without_shrinking_t
     assert!(rows.iter().all(|row| row.cells[0].props.text_direction == TextDirection::Down));
     assert!(rows[..3].iter().all(|row| row.props.height_rule == HeightRule::AtLeast));
     assert_eq!(rows[0].props.height, rows[1].props.height);
+    assert!(at_least_two_cm(rows[0].props.height));
     assert!(rows[1].props.height.unwrap() > before.rows[1].props.height.unwrap());
     assert_eq!(rows[2].props.height, before.rows[2].props.height);
     assert_eq!(rows[3].props, before.rows[3].props);
@@ -5318,7 +5325,7 @@ fn table_text_direction_does_not_assign_a_height_to_each_row_of_a_vertical_merge
     let rows = &s.doc.body[1].as_table().unwrap().rows;
     assert_eq!(rows[0].cells[1].props.text_direction, TextDirection::Down);
     assert!(rows[0].props.height.is_none() && rows[1].props.height.is_none());
-    assert!(rows[2].props.height.is_some());
+    assert!(at_least_two_cm(rows[2].props.height));
 
     // Deleting the lower row from the next column leaves a merge start with no continuation.
     run(&mut s, "edit.undo", json!({}));
@@ -5329,7 +5336,7 @@ fn table_text_direction_does_not_assign_a_height_to_each_row_of_a_vertical_merge
     let row = &s.doc.body[1].as_table().unwrap().rows[0];
     assert_eq!(row.cells[1].props.text_direction, TextDirection::Down);
     assert_eq!(row.props.height_rule, HeightRule::AtLeast);
-    assert!(row.props.height.is_some_and(|h| h > 0.0));
+    assert!(at_least_two_cm(row.props.height));
 }
 
 #[test]
@@ -5354,7 +5361,7 @@ fn table_text_direction_leaves_a_reopened_automatic_row_alone_until_a_turn() {
     let row = &saved.body[0].as_table().unwrap().rows[0];
     assert_eq!(row.cells[0].props.text_direction, TextDirection::Up);
     assert_eq!(row.props.height_rule, HeightRule::AtLeast);
-    assert!(row.props.height.is_some_and(|h| h > 0.0));
+    assert!(at_least_two_cm(row.props.height));
 }
 
 #[test]
@@ -5368,7 +5375,7 @@ fn table_text_direction_from_page_layout_turns_the_whole_selected_column() {
         assert_eq!(row.cells[0].props.text_direction, TextDirection::Up);
         assert_eq!(row.cells[1].props.text_direction, TextDirection::Horizontal);
     }
-    assert!(rows.iter().all(|row| row.props.height_rule == HeightRule::AtLeast && row.props.height.is_some()));
+    assert!(rows.iter().all(|row| row.props.height_rule == HeightRule::AtLeast && at_least_two_cm(row.props.height)));
 }
 
 #[test]
