@@ -294,6 +294,47 @@ fn margin_handles_of_another_sections_page_are_disabled() {
     assert!(h.get_by_label("Left Margin").accesskit_node().is_disabled(), "another section's margins are not editable");
 }
 
+/// #9172: Draft and Web Layout reserve only the top strip. The ruler edits the paragraph
+/// at the same screen position as the text, and turning it off gives the space back.
+#[test]
+fn continuous_views_have_an_editable_horizontal_ruler() {
+    for mode in ["view.draft", "view.webLayout"] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text": "Name\tScore"})).unwrap();
+        a.run(mode, json!({})).unwrap();
+        a.run("view.ruler", json!({"value": false})).unwrap();
+        let mut h = window_dt(a, Some(1.0 / 60.0));
+        let without = h.state().canvas.view_rect().unwrap();
+        assert!(h.query_all_by_label_contains("Tab Selector").next().is_none());
+
+        h.state_mut().run("view.ruler", json!({"value": true})).unwrap();
+        steps(&mut h, 5);
+        let view = h.state().canvas.view_rect().unwrap();
+        assert!(view.top() > without.top(), "{mode} reserves room above the text");
+        assert_eq!(view.left(), without.left(), "{mode} has no vertical strip");
+        assert!(h.query_by_label("Top Margin").is_none());
+        let y = h.query_all_by_label_contains("Tab Selector").next().expect("horizontal ruler").rect().center().y;
+        assert!(y < view.top(), "the ruler is outside the editing area");
+        let body = h.state_mut().session.layout().pages[0].body;
+        let x = page_to_screen(h.state_mut(), 0, body.x + 144.0, body.y).unwrap().x;
+        let depth = h.state().session.undo_depth();
+        click_at(&mut h, pos2(x, y));
+        steps(&mut h, 4);
+        let marker = h.query_all_by_label_contains("Tab at").next().expect("tab stop").rect();
+        assert!((marker.center().x - x).abs() < marker.width(), "the stop is at the click in {mode}");
+        let s = &h.state().session;
+        let para = s.doc.para_at(&s.sel.focus).unwrap();
+        let tabs = s.doc.styles.resolve_para(&para.props).tabs;
+        assert!(tabs.iter().any(|stop| (stop.pos - 144.0).abs() <= 4.5), "the stop is measured from the text edge in {mode}");
+        assert_eq!(s.undo_depth(), depth + 1);
+
+        h.state_mut().run("view.ruler", json!({"value": false})).unwrap();
+        steps(&mut h, 4);
+        assert!(h.query_all_by_label_contains("Tab Selector").next().is_none());
+        assert_eq!(h.state().canvas.view_rect().unwrap().top(), without.top());
+    }
+}
+
 /// Tab stops on the ruler: the corner selector picks the kind, a click sets a stop, dragging
 /// moves it, dragging it off clears it, and each gesture is one undo step.
 #[test]

@@ -942,9 +942,19 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let selected = selection_page_rects(app, layout);
     let areas = mark_areas(app, layout, &selected);
     let bodies = app.canvas.cached_page_bodies(layout);
-    let show_rulers = app.session.view.ruler
-        && app.session.view.mode == wordcraft_layout::ViewMode::Print
-        && crate::chrome::Screen::of(&app.session.view) == crate::chrome::Screen::Normal;
+    let rulers_on = app.session.view.ruler && crate::chrome::Screen::of(&app.session.view) == crate::chrome::Screen::Normal;
+    let page_rulers = rulers_on && app.session.view.mode == wordcraft_layout::ViewMode::Print;
+    // PageView reserves both strips together. The continuous views need just the top one:
+    // keep the full width for Web Layout's line breaks and the ruler out of the text hit area.
+    let horizontal = if rulers_on && matches!(app.session.view.mode, wordcraft_layout::ViewMode::Draft | wordcraft_layout::ViewMode::Web) {
+        let (top, _, corner) = craft::ui::canvas::Rulers::strips(ui, full);
+        (top.is_positive() && top.bottom() < full.bottom()).then(|| {
+            ui.add_space(top.height());
+            (top.union(corner), corner)
+        })
+    } else {
+        None
+    };
     let options =
         LayoutOptions { markup: f64::from(markup_width(app)), min_columns: if app.session.view.multi_page { 2 } else { 1 }, ..LayoutOptions::WORD };
     let paper = DataColor::new(paper_color(app));
@@ -978,7 +988,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .editor(craft::ui::primitives::EditorPurpose::Text)
         .keeps_tab(true)
         .inactive_edits(inactive_edits)
-        .rulers(show_rulers)
+        .rulers(page_rulers)
         .snap(crate::objects::snap(app, layout))
         .tool_regions(regions)
         .access(&describer)
@@ -1184,8 +1194,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         app.canvas.mini_dismissed = None;
     }
     balloons::balloons(app, ui, &out, layout, view_rect);
-    if show_rulers {
-        rulers::page_rulers(app, ui, &out, layout);
+    if page_rulers || horizontal.is_some() {
+        rulers::page_rulers(app, ui, &out, layout, horizontal);
     } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {
         // Hidden rulers can't finish a border drag they started: drop it with its preview.
         app.canvas.table_resize = None;
