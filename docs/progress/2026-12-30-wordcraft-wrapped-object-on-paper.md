@@ -1,0 +1,1 @@
+- 2026-12-30 · An object that text wraps around and that is placed from its paragraph moves up instead of running off the foot of the paper.

@@ -9176,6 +9176,30 @@ fn an_object_dropped_near_the_bottom_of_a_page_lands_there() {
     }
 }
 
+/// Dropped past the foot of the paper, an object with text around it keeps its height on the page:
+/// placed from its paragraph, layout would move it up. One behind the text goes by its paragraph.
+#[test]
+fn an_object_dropped_past_the_foot_of_the_paper_keeps_its_height_on_the_page() {
+    use wordcraft_doc::para::{Anchor, Wrap};
+    for (wrap, v_rel) in [(Wrap::Square, Anchor::Page), (Wrap::BehindText, Anchor::Paragraph)] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(&vec!["Some text"; 60].join("\n")));
+        run(&mut s, "insert.textBox", json!({"text": "Box"}));
+        let o = box_area(&mut s);
+        let p = s.doc.para_mut(StoryRef::Body, &o.path).unwrap();
+        let Some(wordcraft_doc::InlineObject::Shape { float, .. }) = p.object_at_mut(o.off) else { panic!() };
+        float.wrap = wrap;
+        s.touch();
+        select_box(&mut s);
+        run(&mut s, "arrange.bounds", json!({"width": 200, "height": 300}));
+        select_box(&mut s);
+        run(&mut s, "arrange.bounds", json!({"page": 0, "x": 80, "y": 600}));
+        let o = box_area(&mut s);
+        assert!(o.page == 0 && (o.rect.y - 600.0).abs() < 0.01, "{wrap:?}: page {}, {:?}", o.page, o.rect);
+        let Some(wordcraft_doc::InlineObject::Shape { float, .. }) = s.doc.para(StoryRef::Body, &o.path).unwrap().object_at(o.off) else { panic!() };
+        assert_eq!(float.v_rel, v_rel, "{wrap:?}");
+    }
+}
+
 #[test]
 fn nudging_an_aligned_object_moves_it_from_where_it_is() {
     use wordcraft_doc::para::{Anchor, FloatAlign};
