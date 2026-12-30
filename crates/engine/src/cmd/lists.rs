@@ -155,14 +155,15 @@ pub fn levels_of(s: &Session, num: u32) -> Option<Vec<Level>> {
 /// An item is moving to `level` of list `num`: define that level when the list leaves it out (a file
 /// can define the first one alone), or the item would lose its bullet or number and its indent.
 /// In a protected document the definitions stay as they are, so the move is still allowed in an
-/// editable region.
-pub(in crate::cmd) fn define_missing_level(s: &mut Session, num: u32, level: u8) -> Result<(), CmdError> {
+/// editable region. Returns true only when a definition was added.
+pub(in crate::cmd) fn define_missing_level(s: &mut Session, num: u32, level: u8) -> Result<bool, CmdError> {
     let settings = &s.doc.settings;
     let guarded = settings.protection.as_deref().is_some_and(|m| settings.protect_formatting || !matches!(m, "none" | "trackedChanges"));
     if guarded || !s.doc.numbering.lacks_level(num, level) || !Arc::make_mut(&mut s.doc.numbering).define_missing_level(num, level) {
-        return Ok(());
+        return Ok(false);
     }
-    touch_lists(s, &[num])
+    touch_lists(s, &[num])?;
+    Ok(true)
 }
 
 /// Level `i` of a new multilevel list: 1. a. i.
