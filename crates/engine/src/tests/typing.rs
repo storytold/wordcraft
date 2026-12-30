@@ -889,6 +889,61 @@ fn bold_and_italic_marks_become_formatting() {
 }
 
 #[test]
+fn bold_and_italic_marks_convert_after_a_closing_bracket_or_quote() {
+    // The closing trigger accepts the brackets and quotes the opening side allows, so the span
+    // converts as the `)` of `(*see note*)` is typed, not only after a space or `,.;:!?`.
+    let mut s = self::s();
+    run(&mut s, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+    typ(&mut s, "(*see note*)");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "(see note)");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let at = |t: &str| p.props_of_char(p.text.find(t).unwrap());
+    assert_eq!((at("see").bold, at("note").bold), (Some(true), Some(true)));
+    assert_eq!((at("(").bold, at(")").bold), (None, None));
+    // The caret stays behind the closer: what is typed next lands after it, unformatted.
+    typ(&mut s, "x");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.text, "(see note)x");
+    assert_eq!(p.props_of_char(p.text.find("x").unwrap()).bold, None);
+    // Each closer the opening side mirrors converts, straight with smart quotes off.
+    for (keys, text, bold) in [
+        ("*bold*)", "bold)", true),
+        ("*bold*]", "bold]", true),
+        ("*bold*}", "bold}", true),
+        ("_italic_\"", "italic\"", false),
+        ("_italic_'", "italic'", false),
+    ] {
+        let mut s = self::s();
+        run(&mut s, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+        typ(&mut s, keys);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), text, "{keys:?}");
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        let c = p.props_of_char(0);
+        assert_eq!((c.bold, c.italic), if bold { (Some(true), None) } else { (None, Some(true)) }, "{keys:?}");
+    }
+    // With smart quotes on the typed quote goes in curly and still converts.
+    let mut s = self::s();
+    run(&mut s, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false}));
+    typ(&mut s, "_word_'");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "word\u{2019}");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.props_of_char(0).italic, Some(true));
+    // Without a trigger the marks stay, and a character that is no trigger keeps them: the
+    // conversion fires as the closer is typed, not later.
+    let mut s = self::s();
+    run(&mut s, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+    typ(&mut s, "*bold*");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "*bold*");
+    typ(&mut s, "x ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "*bold*x ");
+    // A span whose opening mark does not start a word stays with its closer, as without one.
+    let mut s = self::s();
+    run(&mut s, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+    typ(&mut s, "2*3*)");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "2*3*)");
+}
+
+#[test]
 fn autocorrect_goes_on_after_bold_and_italic_marks() {
     // After a space or punctuation, the word without its marks is replaced and capitalized.
     let mut s = s();

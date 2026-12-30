@@ -308,6 +308,12 @@ pub fn has_emphasis(s: &Session, on_enter: bool) -> bool {
     emphasis_at_caret(s, on_enter).is_some()
 }
 
+/// Closing brackets and quotes that finish a `*bold*`/`_italic_` word for the emphasis trigger
+/// ([`emphasis_at_caret`]): the counterparts of the opening marks [`emphasis_span`] accepts
+/// before the opening mark, so `(*see note*)` converts as the `)` is typed. Straight quotes stay
+/// in the set for smart quotes off; `}` matches the `{` the opening side accepts.
+pub const EMPHASIS_CLOSERS: &str = "\"'”’)]}";
+
 /// The `*bold*` or `_italic_` span ending at the caret (see [`emphasis_span`]) when the option is
 /// on. With Track Changes on, only the current author's tracked insertions are converted, since
 /// removing the marks from other text would not be tracked. Nothing is converted while the
@@ -323,7 +329,7 @@ fn emphasis_at_caret(s: &Session, on_enter: bool) -> Option<(usize, usize, bool)
     let before = para.text.get(..f.off)?;
     let trigger = match before.chars().next_back() {
         _ if on_enter => 0,
-        Some(c) if c == ' ' || ",.;:!?".contains(c) => c.len_utf8(),
+        Some(c) if c == ' ' || ",.;:!?".contains(c) || EMPHASIS_CLOSERS.contains(c) => c.len_utf8(),
         _ => return None,
     };
     let span = before.get(..before.len() - trigger).and_then(emphasis_span)?;

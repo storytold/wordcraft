@@ -4,6 +4,8 @@
 
 > **Last updated:** 2026-12-15 · Gap 5 narrowed. Resolving a tracked paragraph break preserves the following mark's pending formatting (#10893). Terminal marks without a following paragraph remain a separate case (#8113).
 
+> **AutoFormat update** · 2026-12-30 · `*bold*` and `_italic_` convert when a closing bracket or quote follows the closing mark, so `(*see note*)` becomes `(see note)` as the `)` is typed (#4098 follow-up).
+
 > **Input method update** · 2026-12-19 · Word-final IME commits run sentence capitalization and other existing word-level AutoCorrect checks (#11595).
 
 > **Syllable justification update** · 2026-12-15 · Gap 4 narrowed for justified Balinese, Javanese and Kawi text (#7869). The layout tests cover cluster positions. Visual comparison with native fonts remains open.
@@ -268,7 +270,6 @@ Small follow-ups from the 2026-10-25 field, table and AutoFormat batch (#4232):
 - Convert Table to Text has no "Convert nested tables" check box; nested tables always stay tables, which is Word's default (#4155).
 - PAGE with a section page-number format of cardinal or ordinal text (`w:pgNumType`) shows the words in lowercase; only a `\* CardText` or `\* OrdText` switch should lowercase them (#4224).
 - A number outside a text format's range (`\* CardText` or `\* OrdText` past 999,999, `\* roman` past 50,000) keeps its digits; Word shows "Error! Number cannot be represented in specified format." (#4224).
-- AutoFormat's `*bold*` and `_italic_` don't convert when a closing bracket or quote follows the closing mark (`(*see note*)`): the trigger checks only space and `,.;:!?` (#4098).
 - The ribbon's Accept and Reject buttons only open their menus; Word's main half runs Accept (Reject) and Move to Next. The ribbon needs a big split button (Paste needs one too) (#4205).
 
 Ink replay, eraser picking, lasso selection and arrow-candidate discovery reuse the paragraph prefixes they have already scanned (#3614). Page item order, stroke geometry and saved data retain their behavior. This narrows the stability work; ink import fidelity, native pen input and broader corpus qualification remain open.
@@ -285,6 +286,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 
 ## Revision history
 
+> 2026-12-30 · AutoFormat's `*bold*` and `_italic_` convert when a closing bracket or quote follows the closing mark, so `(*see note*)` becomes `(see note)` as the `)` is typed (#4098 follow-up).
 > 2026-12-25 · Document the separate AutoFit and wrap gap thresholds (#9142).
 > 2026-12-25 · The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 > 2026-12-25 · CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).

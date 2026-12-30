@@ -143,7 +143,10 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     };
     // An input method can deliver the word and its finishing space or punctuation in one commit.
     // Treat that boundary like the corresponding key without changing scripted bulk insertions.
-    let trigger = text.chars().next_back().is_some_and(autocorrect_delimiter) && (s.is_ime_command() || text.chars().count() == 1);
+    // A closing bracket or quote runs the emphasis trigger too, so `(*see note*)` converts as
+    // the `)` is typed; the word steps still wait for their own delimiters (`autocorrect_word`).
+    let trigger = text.chars().next_back().is_some_and(|c| autocorrect_delimiter(c) || crate::cmd::tools::EMPHASIS_CLOSERS.contains(c))
+        && (s.is_ime_command() || text.chars().count() == 1);
     if raw || !trigger {
         s.set_ime_edit_outcome(outcome);
         return sel_result(s);
