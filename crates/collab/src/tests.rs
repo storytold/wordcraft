@@ -193,7 +193,9 @@ fn concurrent_cell_deletions_keep_the_surviving_row_shared() {
     table.rows[0].cells[1] = wordcraft_doc::Cell::with_text("B1");
     table.rows[1].cells[0] = wordcraft_doc::Cell::with_text("A2");
     table.rows[1].cells[1] = wordcraft_doc::Cell::with_text("B2");
-    d.body = vec![Arc::new(Block::Table(table))];
+    // A document ends with a paragraph (as every engine document does), so the shared story and
+    // the model have the same blocks and only the table is diffed in place.
+    d.body = vec![Arc::new(Block::Table(table)), para_block(Paragraph::with_text("After", CharProps::default()))];
     let (mut ra, mut a, mut rb, mut b) = pair(&d);
     // Each peer deletes a different cell of the first row: the shared row keeps no cells.
     a.table_mut(StoryRef::Body, &Path::top(0)).unwrap().rows[0].cells.remove(0);
