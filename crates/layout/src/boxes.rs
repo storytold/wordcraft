@@ -76,7 +76,7 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     exclusions: &'state mut Vec<WrapArea>,
     float_tables: &'state mut Vec<Rect>,
     table_areas: &'state mut Vec<Rect>,
-    page_table_wraps: &'state mut Vec<WrapArea>,
+    page_wraps: &'state mut Vec<WrapArea>,
     previous_after: &'state mut f32,
     previous_style: &'state mut Option<(String, bool)>,
 }
@@ -144,7 +144,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         exclusions,
         float_tables,
         table_areas,
-        page_table_wraps,
+        page_wraps,
         previous_after,
         previous_style,
     } = input;
@@ -168,7 +168,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
             float_tables.push(area);
             table_areas.push(area);
             if float.v_rel == Anchor::Page {
-                page_table_wraps.push((area, false, None, WrapText::BothSides, AreaKind::Table));
+                page_wraps.push((area, false, None, WrapText::BothSides, AreaKind::Table));
             }
             (rect.x, rect.y)
         }
@@ -204,6 +204,19 @@ fn is_legacy_header(ctx: &Ctx, story: StoryRef) -> bool {
 fn is_legacy_footer(ctx: &Ctx, story: StoryRef) -> bool {
     matches!(ctx.doc.settings.effective_compat_mode(), 12..=14)
         && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footer))
+}
+
+/// A square-wrapped drawing in a footer paragraph excludes body text even when the footer's
+/// own text ignores it. Only the pass with a page frame knows its final position.
+fn footer_drawing_wrap(doc: &Document, story: StoryRef, frame: Option<PageFrame>, float: &Float, rect: Rect) -> Option<WrapArea> {
+    if frame.is_none() || float.wrap != Wrap::Square {
+        return None;
+    }
+    let StoryRef::Part(id) = story else { return None };
+    if doc.parts.get(&id)?.kind != wordcraft_doc::PartKind::Footer {
+        return None;
+    }
+    wrap_area(rect, float, None)
 }
 
 /// How far a top and bottom object at `r` in such a footer, with its distance above, reaches
@@ -296,7 +309,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let legacy_footer_contours = legacy_footer && ctx.doc.settings.effective_compat_mode() == 14;
     let mut reach_above = 0.0f32;
     let mut table_areas = Vec::new();
-    let mut page_table_wraps = Vec::new();
+    let mut page_wraps = Vec::new();
     let mut y = 0.0f32;
     let mut prev_after = 0.0f32;
     let mut prev_after_auto = false;
@@ -430,6 +443,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         let outline = ctx.wrap_outline(o, (r.w, r.h));
                         excl.extend(wrap_area(r, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)));
                     }
+                    page_wraps.extend(footer_drawing_wrap(ctx.doc, story, frame, float, r));
                     floats.insert(oi, AnchoredFloat::new(r));
                 }
                 let rel = rel_exclusions(&excl, 0.0, y, applied);
@@ -527,7 +541,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     exclusions: &mut excl,
                     float_tables: &mut float_tables,
                     table_areas: &mut table_areas,
-                    page_table_wraps: &mut page_table_wraps,
+                    page_wraps: &mut page_wraps,
                     previous_after: &mut prev_after,
                     previous_style: &mut prev_style,
                 }) {
@@ -540,7 +554,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_wraps }
 }
 
 /// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
@@ -640,7 +654,8 @@ pub(crate) fn frame_float(fr: &wordcraft_doc::props::TextFrame) -> Float {
 pub(crate) struct BoxLayout {
     pub(crate) items: Vec<Placed>,
     pub(crate) table_areas: Vec<Rect>,
-    pub(crate) page_table_wraps: Vec<WrapArea>,
+    /// Page-positioned tables and square-wrapped footer drawings, relative to this box.
+    pub(crate) page_wraps: Vec<WrapArea>,
     pub(crate) height: f32,
     /// How far the box's own objects reach above its top and take room there: a legacy footer's
     /// top and bottom object set above its text (#6805). The text stays where `height` puts it.

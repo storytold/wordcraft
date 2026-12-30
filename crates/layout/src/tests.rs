@@ -21350,6 +21350,36 @@ fn footer_absolute_height() {
     }
 }
 
+/// #12640: a footer drawing can reach up into the body without ending the page there.
+#[test]
+fn body_lines_wrap_beside_or_resume_below_a_square_wrapped_footer_box() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::{Paragraph, PartKind, para_block};
+
+    for (wrap, wide) in [(Wrap::Square, true), (Wrap::Square, false), (Wrap::BehindText, true)] {
+        let mut doc = Document::from_text(&["Body text"; 16].join("\n"));
+        let id = doc.add_part(PartKind::Footer, vec![para_block(Paragraph::default())]);
+        doc.last_section.footers.default = Some(id);
+        let at = Pos::new(StoryRef::Part(id), Path::top(0), 0);
+        let width = doc.last_section.text_width() * if wide { 1.0 } else { 0.4 };
+        let float = Float { wrap, h_rel: Anchor::Margin, v_rel: Anchor::Margin, y: 80.0, dist: 9.0, ..Default::default() };
+        text_box_at(&mut doc, &at, "Title block", width, 64.0, float);
+        let layout = lay(&doc);
+        let rect = shapes(&layout.pages[0].footer)[0];
+        let left = doc.last_section.margin_left;
+        let lines: Vec<_> = (0..16).flat_map(|i| line_boxes(&layout, 0, i, left)).collect();
+        assert_eq!(lines.len(), doc.body.len(), "all paragraphs stay on the page");
+        assert!(lines[0].3 <= rect.y && lines.last().unwrap().1 >= rect.bottom(), "text above and below {rect:?}");
+        let overlaps = lines.iter().any(|&(_, top, _, bottom)| bottom > rect.y && top < rect.bottom());
+        if !wide {
+            assert_clear_of(&lines, rect, "footer text box");
+        } else {
+            assert_eq!(overlaps, wrap == Wrap::BehindText, "{wrap:?}: {rect:?} against {lines:?}");
+        }
+    }
+}
+
 #[test]
 fn footer_float_wraps_body() {
     crate::test_fonts();
@@ -23150,7 +23180,7 @@ fn continuous_section_second_page_ignores_first_page_header_table() {
     }
 }
 
-/// The same for `footer_table_wraps`: body lines on a continuous section's second page do not wrap
+/// The same for `footer_wraps`: body lines on a continuous section's second page do not wrap
 /// around a floating table in the section's first-page footer.
 #[test]
 fn continuous_section_second_page_ignores_first_page_footer_table_wrap() {

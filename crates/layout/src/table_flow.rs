@@ -58,8 +58,8 @@ pub(crate) fn cell_pages(doc: &wordcraft_doc::Document, layout: &super::DocLayou
     found
 }
 
-/// Footer page tables wrap only the intersecting body lines, which resume below them.
-pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapArea> {
+/// Body lines wrap around the current footer's page tables and square-wrapped drawings.
+pub(crate) fn footer_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapArea> {
     if pb.web || ctx.opts.view == ViewMode::Read {
         return Vec::new();
     }
@@ -102,7 +102,7 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
             let h = layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, None)).height;
             let y = sect.page_h - sect.footer - h;
             let frame = PageFrame { sect, margin_area: None, origin: (x, y), number: page.number, mirror: ctx.mirror };
-            let mut areas = layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, Some(frame))).page_table_wraps;
+            let mut areas = layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, Some(frame))).page_wraps;
             for (rect, ..) in &mut areas {
                 rect.x += x;
                 rect.y += y;
