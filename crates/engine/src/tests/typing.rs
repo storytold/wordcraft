@@ -6383,19 +6383,29 @@ fn moving_an_item_to_a_level_the_list_leaves_out_keeps_its_bullet() {
         assert!(s.doc.numbering.lacks_level(num, 1), "{command}: undo takes the level back too");
         assert_eq!(label_and_text_x(&mut s), top, "{command}: undone");
     }
-    // At the last level Demote can still repair a missing definition, exactly once.
+    // At the last level Demote repairs the definition once, without moving a hidden subheading.
     let (mut s, num) = first_only();
     let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
     p.props.numbering = Some(NumRef { num, level: 8 });
+    p.props.style = Some("Heading1".into());
     p.touch();
+    s.doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::new().styled("Heading2")));
     s.relayout();
+    run(&mut s, "view.outline", json!({}));
+    run(&mut s, "outline.toggle", json!({"block": 0}));
+    assert_eq!(super::outline_shown(&mut s), [0]);
     assert!(s.doc.numbering.lacks_level(num, 8));
     run(&mut s, "para.demote", json!({}));
     assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.unwrap().level, 8);
+    assert_eq!(wordcraft_layout::outline::levels(&s.doc), [1, 2]);
     assert!(!s.doc.numbering.lacks_level(num, 8));
     assert!(matches!(s.run("para.demote", &json!({})), Err(crate::CmdError::Failed(m)) if m == "nothing to demote"));
     run(&mut s, "edit.undo", json!({}));
     assert!(s.doc.numbering.lacks_level(num, 8));
+    // When the item also moves, Demote still carries its subheading along.
+    run(&mut s, "para.listLevel", json!({"level": 7}));
+    run(&mut s, "para.demote", json!({}));
+    assert_eq!(wordcraft_layout::outline::levels(&s.doc), [1, 3]);
     // Restricting only formatting still protects the list definition when Tab moves an item.
     let (mut s, num) = first_only();
     run(&mut s, "review.restrict", json!({"mode": "none", "formatting": true}));

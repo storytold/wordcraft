@@ -149,7 +149,8 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
         .filter_map(|p| s.doc.para(a.story, &p).and_then(|q| heading_level(s, &q.props)))
         .last()
         .unwrap_or(1);
-    let mut changed = false;
+    let mut moved = false;
+    let mut repaired = false;
     for path in paths {
         let Some(p) = s.doc.para(a.story, &path) else { continue };
         let list = p.props.numbering.filter(|n| n.num != 0);
@@ -158,7 +159,7 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
                 let level = if promote { n.level.saturating_sub(1) } else { n.level.saturating_add(1).min(8) };
                 // Demote can restore a missing label even at the last level.
                 if !promote || level != n.level {
-                    changed |= crate::cmd::lists::define_missing_level(s, n.num, level)?;
+                    repaired |= crate::cmd::lists::define_missing_level(s, n.num, level)?;
                 }
                 if level != n.level {
                     let para = s.doc.para_mut(a.story, &path)?;
@@ -166,7 +167,7 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
                     // As Tab / Shift+Tab: the item takes the new level's indents (#8905).
                     super::format::drop_direct_indents(&mut para.props);
                     para.touch();
-                    changed = true;
+                    moved = true;
                 }
                 continue;
             }
@@ -181,9 +182,12 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
         para.props.style = Some(id);
         para.props.outline_level = None;
         para.touch();
-        changed = true;
+        moved = true;
     }
-    if !changed {
+    if !moved {
+        if repaired {
+            return sel_result(s);
+        }
         return Err(CmdError::Failed(if promote { "nothing to promote".into() } else { "nothing to demote".into() }));
     }
     for (j, h) in carried {
