@@ -176,8 +176,7 @@ enum Encoding {
 /// A part's text, by its byte-order mark: UTF-16 (little or big endian) or UTF-8.
 fn decode_part(bytes: &[u8]) -> Result<(String, Encoding), LawDocxError> {
     let utf16 = |rest: &[u8], le: bool| -> Result<String, LawDocxError> {
-        let units: Vec<u16> =
-            rest.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        let units: Vec<u16> = rest.as_chunks().0.iter().map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) }).collect();
         String::from_utf16(&units).map_err(|e| LawDocxError::Xml(e.to_string()))
     };
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
