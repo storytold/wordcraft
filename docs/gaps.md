@@ -38,6 +38,8 @@
 
 > **Tagged PDF update:** 2026-12-11 · Margin line numbers are artifacts in tagged PDFs. Footnote continuation notices stay in the reading order (#7439).
 
+> **Compare and Combine** · 2026-12-30 · The revised file picker stays within the dialog when the two paths cannot fit side by side (#7714).
+
 > **Compare Documents** · 2026-12-16 · Gap 5 narrowed. A formatting change pending in both copies stays reviewable without increasing the difference count (#11010).
 
 > **2026-12-06 tracked changes update:** Pasting keeps tracked cell merge authors in earlier formatting (#9867).
@@ -293,6 +295,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 > 2026-12-25 · PDF and plain-text exports preserve the active document’s last save time and revision (#12013).
 > 2026-12-25 · Updating a contents table or page cross-reference uses page numbers with hidden text and field codes out of view (#9899).
 > 2026-12-25 · Track Changes records inserted inline fields, including page numbers at the caret and updating dates (#11824).
+> 2026-12-30 · Recorded narrow-window layout for Compare and Combine (#7714).
 > 2026-12-24 · Text from File keeps the source pictures behind table cells when the destination already uses their media keys (#11861, #11862).
 > 2026-12-24 · A failed macro reports the step that stopped it and how many commands completed (#11777).
 
