@@ -235,6 +235,41 @@ fn long_endnotes_continue_on_new_pages() {
 }
 
 #[test]
+fn moving_a_footnote_reference_updates_page_fields_in_the_continuation() {
+    let line = |height, new_page| {
+        let mut p = Paragraph::with_text("Text", Default::default());
+        p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(height));
+        p.props.space_after = Some(0.0);
+        p.props.page_break_before = Some(new_page);
+        para_block(p)
+    };
+    let mut doc = Document::new();
+    doc.last_section.page_h = doc.last_section.margin_top + 200.0 + doc.last_section.margin_bottom;
+    doc.body = vec![line(140.0, false), line(60.0, true), line(20.0, true), line(20.0, false)];
+    let id = doc.add_part(PartKind::Footnote, (0..10).map(|_| line(20.0, false)).collect());
+    let last = doc.para_mut(StoryRef::Part(id), &Path::top(9)).unwrap();
+    last.insert_object(0, pageref("PAGE", ""), &Default::default()).unwrap();
+    let reference = InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: "*".into() };
+    doc.insert_object(&Pos::body(0, 0), reference.clone(), &Default::default()).unwrap();
+    let opts = LayoutOptions { incremental: true, ..Default::default() };
+    let mut cache = LayoutCache::new();
+    let before = layout(&doc, &mut cache, &opts);
+
+    // Two note lines on page one and six on page two become eight on page two.
+    // The same continuation waits at the top of page three, but PAGE has changed.
+    doc.body[0] = line(140.0, false);
+    doc.body[1] = line(20.0, true);
+    doc.insert_object(&Pos::body(1, 0), reference, &Default::default()).unwrap();
+    let updated = layout(&doc, &mut cache, &opts);
+    let full = lay(&doc);
+    let result = |l: &DocLayout| shown_in(l, 2, StoryRef::Part(id));
+    assert_eq!(result(&before), ["1"]);
+    assert_eq!(result(&full), ["2"]);
+    assert_eq!(result(&updated), result(&full));
+    assert_eq!(format!("{:?}", updated.pages), format!("{:?}", full.pages));
+}
+
+#[test]
 fn caret_in_a_continued_footnote_is_found_on_its_page() {
     crate::test_fonts();
     // #457: one long footnote paragraph split over pages 1 and 2.

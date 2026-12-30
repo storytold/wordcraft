@@ -375,7 +375,18 @@ fn same(m: &Mark, pb: &PageBuilder, ctx: &Ctx) -> bool {
 
 /// The same notes waiting for the foot of the page.
 fn notes_same(a: &[NoteBox], b: &[NoteBox]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.h == y.h && x.cont == y.cont && x.items.len() == y.items.len())
+    // A continuation can fit exactly as before but show a different PAGE from its reference.
+    fn same_text(a: &[Placed], b: &[Placed]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| match (x, y) {
+                (Placed::Lines { para: p, l0, l1, .. }, Placed::Lines { para: q, l0: r0, l1: r1, .. }) => {
+                    l0 == r0 && l1 == r1 && (Arc::ptr_eq(p, q) || p.shown == q.shown)
+                }
+                (Placed::Clip { items: p, .. }, Placed::Clip { items: q, .. }) => same_text(p, q),
+                _ => std::mem::discriminant(x) == std::mem::discriminant(y),
+            })
+    }
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.h == y.h && x.cont == y.cont && same_text(&x.items, &y.items))
 }
 
 fn fields_same(a: &FieldCtx, b: &FieldCtx) -> bool {
