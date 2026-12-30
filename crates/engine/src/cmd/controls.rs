@@ -511,11 +511,13 @@ fn show_placeholder(s: &mut Session, r: &ControlRange) -> Result<usize, CmdError
 /// placeholder's words is content too, in the formatting typed text would get; its revision marks
 /// and links are not formatting and stay. A control left empty shows its placeholder: also one
 /// whose marker the match took in from outside, which stays behind the new text with the other
-/// `kept` markers. Returns `at`, moved along with a placeholder that went in before it.
-pub fn after_replacement(s: &mut Session, a: &Pos, mut at: Pos, kept: usize) -> Result<Pos, CmdError> {
+/// `kept` markers. `changed` has the start markers of the controls that lost words to the match or
+/// got the new text: one that the match took only a marker of keeps its placeholder. Returns `at`,
+/// moved along with a placeholder that went in before it.
+pub fn after_replacement(s: &mut Session, a: &Pos, mut at: Pos, kept: usize, changed: &[&Pos]) -> Result<Pos, CmdError> {
     let behind = Pos { off: at.off + kept * OBJ.len_utf8(), ..at.clone() };
     let mut reached: Vec<ControlRange> = s.doc.control_ranges(a.story).into_iter().filter(|r| r.content_start() <= behind && *a <= r.end).collect();
-    for r in reached.iter().filter(|r| r.control.showing_placeholder && !r.is_empty() && r.content_start() <= at) {
+    for r in reached.iter().filter(|r| r.control.showing_placeholder && !r.is_empty() && changed.contains(&&r.start)) {
         let props = replacement_props(s, r);
         s.doc.format_range(&r.content_start(), &r.end, &|p| {
             *p = CharProps { link: p.link.take(), ins: p.ins, del: p.del, fmt_change: p.fmt_change.take(), ..props.clone() };
@@ -1862,5 +1864,22 @@ mod editing_tests {
         assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "cat??dog", "with": "", "wildcards": true}))["replaced"], 1);
         assert_eq!(text(&s), format!("Name: {placeholder}{placeholder}"));
         assert_eq!(shown(&s), 2);
+    }
+
+    /// A match that takes a control's marker and none of its words leaves the marker and the
+    /// placeholder as they are: the next text typed there still takes the placeholder's place.
+    #[test]
+    fn a_match_of_a_controls_marker_alone_leaves_its_placeholder() {
+        for (find, replaced) in [("^g", 2), ("^g end", 1)] {
+            let (mut s, placeholder) = name_field();
+            run(&mut s, "caret.docEnd", json!({}));
+            run(&mut s, "text.insert", json!({"text": " end"}));
+            assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": find, "with": ""}))["replaced"], replaced, "{find}");
+            let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+            assert!(r.control.showing_placeholder, "{find}");
+            assert_eq!(s.doc.control_text(&r), placeholder, "{find}");
+            type_at_its_end(&mut s);
+            assert_eq!(s.doc.control_text(&s.doc.control_ranges(StoryRef::Body)[0]), "!", "{find}");
+        }
     }
 }

@@ -1162,11 +1162,17 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
             }
         }
         restore_spanned_para_state(&mut s.doc, &a, parts_count, &spanned);
-        if (a != b || !with.is_empty()) && controls.iter().any(|r| r.content_start() <= b && a <= r.end) {
-            // A control with one marker in the match keeps it, behind the new text.
-            let taken = |marker: &Pos| a <= *marker && *marker < b;
-            let kept = controls.iter().filter(|r| taken(&r.start) != taken(&r.end)).count();
-            at = super::controls::after_replacement(s, &a, at, kept)?;
+        // What the match did to the controls, told from their ranges as they were before the loop:
+        // up to this match nothing has moved yet. A marker it took alone stays, behind the new text.
+        let taken = |marker: &Pos| a <= *marker && *marker < b;
+        let over = || controls.iter().filter(|r| r.content_start() <= b && a <= r.end);
+        let kept = over().filter(|r| taken(&r.start) != taken(&r.end)).count();
+        // New text among a control's own words, with every marker where it was, changes nothing
+        // about the control: only a placeholder has to be looked at then.
+        if (a != b || !with.is_empty()) && over().any(|r| with.is_empty() || kept > 0 || r.control.showing_placeholder) {
+            // The controls that lost words of theirs or got the new text.
+            let changed: Vec<&Pos> = over().filter(|r| r.start < a && (a < r.end || (a == r.end && !with.is_empty()))).map(|r| &r.start).collect();
+            at = super::controls::after_replacement(s, &a, at, kept, &changed)?;
         }
         keep_place(s, &a, &b, len, &at);
     }
