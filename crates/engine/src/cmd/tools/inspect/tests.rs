@@ -1,5 +1,4 @@
 use super::*;
-use std::hint::black_box;
 use wordcraft_doc::para::{NoteKind, OBJ, Run};
 use wordcraft_doc::props::CharProps;
 
@@ -9,41 +8,22 @@ fn marker_document(n: usize, hidden: bool) -> Document {
     p.text = OBJ.to_string().repeat(n);
     p.runs = vec![Run { len: p.len(), props: CharProps::default() }];
     p.objects = vec![InlineObject::BookmarkStart { name: "Original".into() }; n];
-    doc.styles.default_chr.hidden = Some(hidden);
+    std::sync::Arc::make_mut(&mut doc.styles).default_chr.hidden = Some(hidden);
     doc
 }
 
-// Match the warmed, alternating scaling checks used in layout. Advancing Linux thread CPU
-// time excludes scheduler wait; otherwise use the best elapsed sample for each input size.
-fn cpu_cost(f: &mut impl FnMut()) -> f64 {
-    let ran = || {
-        let s = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
-        s.split_whitespace().next()?.parse::<u64>().ok()
-    };
-    cpu_cost_with(ran, f)
-}
-
-fn cpu_cost_with(mut ran: impl FnMut() -> Option<u64>, f: &mut impl FnMut()) -> f64 {
-    let (t, before) = (std::time::Instant::now(), ran());
-    f();
-    match (before, ran()) {
-        (Some(a), Some(b)) if b > a => (b - a) as f64 * 1e-9,
-        _ => t.elapsed().as_secs_f64(),
-    }
-}
-
 #[test]
-fn inspector_cost_measures_work_when_cpu_counters_do_not_advance() {
-    let mut s = Session::new(marker_document(64, false));
-    for readings in [[Some(0), Some(0)], [Some(10), Some(10)], [Some(10), Some(5)], [None, None], [Some(10), None]] {
-        let mut readings = readings.into_iter();
-        let cost = cpu_cost_with(|| readings.next().flatten(), &mut || {
+fn repeated_inspections_count_work_independently_of_the_clock() {
+    let doc = marker_document(64, false);
+    let mut s = Session::new(doc.clone());
+    for _ in 0..5 {
+        let steps = wordcraft_doc::work::count(|| {
             let report = s.run("file.inspect", &json!({})).unwrap();
             assert_eq!(report["found"]["hiddenCount"], 0);
             assert_eq!(report["found"]["unsupported"], json!([]));
-            black_box(report);
         });
-        assert!(cost > 0.0, "completed inspection work must have a positive elapsed cost: {cost}");
+        assert!(steps >= 64, "each inspection must visit all markers");
+        assert_eq!(s.doc, doc);
     }
 }
 
@@ -65,19 +45,15 @@ fn inspection_cost_is_linear(hidden: bool, alternating: bool) {
         let report = s.run("file.inspect", &json!({})).unwrap();
         assert_eq!(report["found"]["hiddenCount"], 0);
         assert_eq!(report["found"]["unsupported"], json!([]));
-        black_box(report);
     };
-    check(&mut small);
-    check(&mut big);
-    let (mut t1, mut t8) = (f64::INFINITY, f64::INFINITY);
-    for _ in 0..5 {
-        t1 = t1.min(cpu_cost(&mut || (0..SCALE).for_each(|_| check(&mut small))) / SCALE as f64);
-        t8 = t8.min(cpu_cost(&mut || check(&mut big)));
-    }
+    let a = wordcraft_doc::work::count(|| check(&mut small));
+    let b = wordcraft_doc::work::count(|| check(&mut big));
     assert_eq!(small.doc, small_doc);
     assert_eq!(big.doc, big_doc);
-    // Eight times as many markers costs about 8x with a walk and 64x with a prefix scan.
-    assert!(t8 / t1.max(1e-9) < 24.0, "hidden={hidden}: small={t1}, big={t8}, ratio={}", t8 / t1.max(1e-9));
+    assert!(
+        a >= 2_000 && b >= 16_000 && b <= 12 * a,
+        "lookup steps for 8x markers grew from {a} to {b} (hidden={hidden}, alternating={alternating})"
+    );
 }
 
 #[test]
