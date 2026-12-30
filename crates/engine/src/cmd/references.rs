@@ -12,13 +12,22 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 mod fields;
 mod notes;
+mod numbers;
 mod properties;
 mod toc;
 
 use fields::caption;
-pub use fields::{CHAPTER_SEPARATORS, refresh_date_fields, seq_format, update_fields, update_fields_in, update_seq};
+#[cfg(test)]
+use fields::output_fields_with;
+pub use fields::{
+    CHAPTER_SEPARATORS, REFERENCE_NOT_FOUND, caption_preview, output_fields, refresh_date_fields, seq_format, update_fields, update_fields_in,
+    update_seq,
+};
+pub(crate) use fields::{page_at, page_formats, page_label, page_text, refresh_template_fields};
 pub(super) use notes::note_options;
 use notes::{note, note_refs};
+pub(super) use numbers::in_merged_cell;
+pub(crate) use properties::bookmark_holds_equation;
 pub use properties::{bookmark_text, date_picture};
 #[cfg(test)]
 use toc::cached_toc_tabs;
@@ -26,10 +35,18 @@ pub use toc::{caret_in_toc, leader, level_range, toc_instr, update_toc};
 pub(crate) use toc::{headings, toc_bookmark};
 use toc::{insert_toc, remove_toc, toc_range};
 
+// Captions can split a picture paragraph and change its formatting. A revision on just
+// the caption text could not restore that paragraph or remove the inserted block.
+fn can_insert_caption(s: &Session) -> Option<&'static str> {
+    let settings = &s.doc.settings;
+    (settings.track_changes || settings.protection.as_deref() == Some("trackedChanges"))
+        .then_some("Inserting a caption is unavailable while Track Changes is on")
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("references.toc", "Table of Contents", "References › Table of Contents", insert_toc).params(
-            r#"{"levels"?: 1-9, "title"?: string, "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none", "hyperlinks"?: bool, "headingStyles"?: bool, "outlineLevels"?: bool, "tcFields"?: bool, "styleLevels"?: {style name: 1-9}} (replaces an existing table; {} updates it)"#,
+            r#"{"levels"?: 1-9, "title"?: string (at most 1024 characters), "pageNumbers"?: bool, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none", "hyperlinks"?: bool, "headingStyles"?: bool, "outlineLevels"?: bool, "tcFields"?: bool, "styleLevels"?: {style name: 1-9}} (replaces an existing table; {} updates it; while Track Changes is on only updates are available)"#,
         ),
         CommandSpec::new("references.updateToc", "Update Table", "References › Table of Contents", |s, _| {
             update_toc(s)?;
@@ -86,6 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .pure(),
         CommandSpec::new("references.caption", "Insert Caption", "References › Captions", caption)
+            .when(can_insert_caption)
             .params(r#"{"label"?: "Figure|Table|Equation|any label", "text"?: string, "position"?: "below|above", "excludeLabel"?: bool, "format"?: "ARABIC|alphabetic|ALPHABETIC|roman|ROMAN", "chapter"?: heading level 1-9, "separator"?: "-|.|:|—|–"}"#),
         // F9: update fields; the selected ones that showed their code show their result again.
         CommandSpec::new("references.updateFields", "Update Field", "References", |s, v| {
@@ -100,9 +118,9 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// A field instruction split into its name, positional arguments and switches (ECMA-376
 /// §17.16.1): `TOC \o "1-3" \h` → name `TOC`, switches `o` = `1-3` and `h`. Quoted text stays
-/// whole (without the quotes; `\"` and `\\` inside it are a quote and a backslash). A switch
-/// takes the word after it as its argument unless that word is another switch. Legacy
-/// unquoted `CITATION \p` pages extend to the next switch, as older insertions wrote them.
+/// whole (without the quotes; a backslash inside it makes the next character literal, as in Word:
+/// `\"` is a quote, `\\` a backslash, `\*` an asterisk). A switch takes the word after it as its
+/// argument unless that word is another switch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldCode {
     pub name: String,
@@ -111,66 +129,90 @@ pub struct FieldCode {
     pub switches: Vec<(char, Option<String>)>,
 }
 
-impl FieldCode {
-    pub fn parse(instr: &str) -> FieldCode {
-        let mut words = Vec::new();
-        let mut chars = instr.char_indices().peekable();
-        while let Some(&(start, c)) = chars.peek() {
-            if c.is_whitespace() {
-                chars.next();
-            } else if c == '"' {
-                chars.next();
-                let mut w = String::new();
-                while let Some((_, c)) = chars.next() {
-                    match c {
-                        '"' => break,
-                        '\\' if matches!(chars.peek(), Some((_, '"' | '\\'))) => w.extend(chars.next().map(|(_, c)| c)),
-                        c => w.push(c),
-                    }
+/// A field instruction's words, each with whether it was quoted (see [`FieldCode`]).
+pub fn field_words(instr: &str) -> Vec<(String, bool)> {
+    field_words_with_offsets(instr).map(|word| (word.text, word.quoted)).collect()
+}
+
+pub(super) struct FieldWord {
+    pub(super) text: String,
+    pub(super) quoted: bool,
+    /// Byte offset of the word in the instruction, including the opening quote, if any.
+    pub(super) start: usize,
+}
+
+pub(super) fn field_words_with_offsets(instr: &str) -> impl Iterator<Item = FieldWord> + '_ {
+    let mut chars = instr.char_indices().peekable();
+    std::iter::from_fn(move || {
+        let (start, first) = chars.find(|(_, c)| !c.is_whitespace())?;
+        let quoted = first == '"';
+        let mut text = String::new();
+        if quoted {
+            while let Some((_, c)) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' if chars.peek().is_some() => text.extend(chars.next().map(|(_, c)| c)),
+                    c => text.push(c),
                 }
-                words.push((w, true, start..chars.peek().map_or(instr.len(), |(i, _)| *i)));
-            } else {
-                let mut w = String::new();
-                while let Some(&(_, c)) = chars.peek() {
-                    if c.is_whitespace() || (c == '"' && !w.is_empty()) {
-                        break;
-                    }
-                    w.push(c);
-                    chars.next();
+            }
+        } else {
+            text.push(first);
+            while let Some(&(_, c)) = chars.peek() {
+                if c.is_whitespace() || c == '"' {
+                    break;
                 }
-                words.push((w, false, start..chars.peek().map_or(instr.len(), |(i, _)| *i)));
+                text.push(c);
+                chars.next();
             }
         }
-        let mut words = words.into_iter().peekable();
-        let mut f = FieldCode {
-            name: words.next().map(|(w, _, _)| w.trim_start_matches('=').to_ascii_uppercase()).unwrap_or_default(),
-            ..Default::default()
-        };
-        while let Some((w, quoted, _)) = words.next() {
-            let sw = if quoted { None } else { w.strip_prefix('\\').and_then(|r| r.chars().next()) };
-            match sw {
-                Some(c) => {
-                    let legacy_pages = f.name == "CITATION" && c.eq_ignore_ascii_case(&'p');
-                    let arg = match words.peek() {
-                        Some((n, q, _)) if *q || !n.starts_with('\\') || (legacy_pages && n == "\\") => words.next().map(|(n, quoted, mut span)| {
-                            if legacy_pages && !quoted {
-                                while words.peek().is_some_and(|(n, q, _)| *q || !n.starts_with('\\') || n == "\\") {
-                                    if let Some((_, _, next)) = words.next() {
-                                        span.end = next.end;
-                                    }
-                                }
-                                // Token boundaries are UTF-8 boundaries; keep authored spacing.
-                                instr.get(span).unwrap_or(&n).to_string()
-                            } else {
-                                n
-                            }
-                        }),
-                        _ => None,
-                    };
-                    f.switches.push((c.to_ascii_lowercase(), arg));
+        Some(FieldWord { text, quoted, start })
+    })
+}
+
+/// `s` as quoted field-code text, which [`field_words`] reads back as it was.
+pub fn quoted(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        if matches!(c, '"' | '\\') {
+            o.push('\\');
+        }
+        o.push(c);
+    }
+    o.push('"');
+    o
+}
+
+/// `s` as one field-code argument: as it is when it's a single plain word, else [`quoted`].
+pub fn field_arg(s: &str) -> String {
+    if s.is_empty() || s.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\\')) { quoted(s) } else { s.to_string() }
+}
+
+impl FieldCode {
+    pub fn parse(instr: &str) -> FieldCode {
+        let mut words = field_words_with_offsets(instr).peekable();
+        let name = words.next().map(|w| w.text.trim_start_matches('=').to_ascii_uppercase()).unwrap_or_default();
+        let mut f = FieldCode { name, ..Default::default() };
+        while let Some(word) = words.next() {
+            let switch = if word.quoted { None } else { word.text.strip_prefix('\\').and_then(|r| r.chars().next()) };
+            let Some(key) = switch else {
+                f.args.push(word.text);
+                continue;
+            };
+            let key = key.to_ascii_lowercase();
+            // Older citations wrote pages and secondary tags without quotes. Preserve the
+            // original spacing up to the next switch, including a standalone backslash.
+            let legacy = f.name == "CITATION" && matches!(key, 'p' | 'm');
+            let argument = |w: &FieldWord| w.quoted || !w.text.starts_with('\\') || (legacy && w.text == "\\");
+            let arg = words.next_if(argument).map(|first| {
+                if !legacy || first.quoted {
+                    return first.text;
                 }
-                None => f.args.push(w),
-            }
+                while words.next_if(argument).is_some() {}
+                let end = words.peek().map_or(instr.len(), |w| w.start);
+                instr.get(first.start..end).unwrap_or(&first.text).trim_end().to_string()
+            });
+            f.switches.push((key, arg));
         }
         f
     }
