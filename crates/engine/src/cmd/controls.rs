@@ -532,8 +532,12 @@ pub fn first_text(doc: &wordcraft_doc::Document, a: &Pos, b: &Pos) -> Option<Pos
 pub fn after_replacement(s: &mut Session, a: &Pos, mut at: Pos, kept: usize, changed: &[&Pos]) -> Result<Pos, CmdError> {
     let behind = Pos { off: at.off + kept * OBJ.len_utf8(), ..at.clone() };
     let mut reached: Vec<ControlRange> = s.doc.control_ranges(a.story).into_iter().filter(|r| r.content_start() <= behind && *a <= r.end).collect();
-    for r in reached.iter().filter(|r| r.control.showing_placeholder && !r.is_empty() && changed.contains(&&r.start)) {
-        let props = replacement_props(s, r);
+    // A control inside another one is formatted after it, so that its own formatting is what its
+    // content ends with. Each is formatted as typing there would have it before any of them changes.
+    reached.sort_by(|x, y| x.start.cmp(&y.start));
+    let showing = |r: &&ControlRange| r.control.showing_placeholder && !r.is_empty() && changed.contains(&&r.start);
+    let formats: Vec<CharProps> = reached.iter().filter(showing).map(|r| replacement_props(s, r)).collect();
+    for (r, props) in reached.iter().filter(showing).zip(formats) {
         s.doc.format_range(&r.content_start(), &r.end, &|p| {
             *p = CharProps { link: p.link.take(), ins: p.ins, del: p.del, fmt_change: p.fmt_change.take(), ..props.clone() };
         })?;
@@ -542,8 +546,7 @@ pub fn after_replacement(s: &mut Session, a: &Pos, mut at: Pos, kept: usize, cha
         }
     }
     // The last one first: a placeholder that goes in moves what is behind it in its paragraph.
-    reached.sort_by(|x, y| y.start.cmp(&x.start));
-    for r in reached.iter().filter(|r| r.is_empty()) {
+    for r in reached.iter().rev().filter(|r| r.is_empty()) {
         let len = show_placeholder(s, r)?;
         if r.end.path == at.path && r.end < at {
             at.off += len;
@@ -1931,5 +1934,38 @@ mod editing_tests {
         let r = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "name").unwrap();
         assert_eq!((r.control.showing_placeholder, s.doc.control_text(&r)), (true, placeholder));
         assert!(!s.doc.has_unbalanced_controls(), "the control around the table still ends");
+    }
+
+    /// New text in the placeholder of a control inside another one is formatted for the inner
+    /// control, whether it is typed there or Replace All puts it there.
+    #[test]
+    fn replace_all_in_a_nested_placeholder_formats_as_typing_there_does() {
+        use wordcraft_doc::props::CharProps;
+        let bold = CharProps { bold: Some(true), ..Default::default() };
+        let italic = CharProps { italic: Some(true), ..Default::default() };
+        for inner in [Some(italic), None] {
+            let new_text = |replace: bool| {
+                let mut s = Session::new(wordcraft_doc::Document::new());
+                run(&mut s, "developer.richText", json!({"tag": "outer"}));
+                run(&mut s, "developer.plainText", json!({"tag": "inner"}));
+                run(&mut s, "developer.properties", json!({"control": "inner", "placeholder": "Inner words"}));
+                for r in s.doc.control_ranges(StoryRef::Body) {
+                    let own = if r.control.tag == "inner" { inner.clone() } else { Some(bold.clone()) };
+                    s.doc.control_mut(&r.start).unwrap().run_props = own;
+                }
+                let r = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "inner").unwrap();
+                assert!(r.control.showing_placeholder);
+                if replace {
+                    run(&mut s, "edit.replaceAll", json!({"text": "Inner words", "with": "NEW"}));
+                } else {
+                    s.sel = crate::Selection::caret(r.content_start());
+                    run(&mut s, "text.insert", json!({"text": "NEW"}));
+                }
+                assert!(text(&s).contains("NEW") && !text(&s).contains("Inner"));
+                let props = s.doc.para_at(&r.start).unwrap().props_of_char(r.content_start().off).clone();
+                (props.bold, props.italic, props.style)
+            };
+            assert_eq!(new_text(true), new_text(false), "inner run properties: {}", inner.is_some());
+        }
     }
 }
